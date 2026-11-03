@@ -424,7 +424,10 @@ async fn prepare_from_package(
         )?;
         selected.wait_until_ready().await?;
     }
-    if let Err(error) = crate::release_pruning::prune(daemon, &root, settings).await {
+    // Merge-safety anchor: local lane retirement belongs to agent-operated promotion, not the generic pruner that retains the previous release.
+    if daemon.local_package_lane().is_none()
+        && let Err(error) = crate::release_pruning::prune(daemon, &root, settings).await
+    {
         tracing::debug!(%error, "skipped daemon release pruning");
     }
     Ok(true)
