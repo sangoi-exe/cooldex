@@ -3162,15 +3162,37 @@ async fn fork_option_disables_mcp_servers(
         })
         .collect();
     assert_eq!(notice_counts, [0, usize::from(disables_mcp), 0]);
-    for request in &requests[1..] {
+    for (index, request) in requests.iter().enumerate().skip(1) {
         if disables_mcp {
             assert_eq!(request.inputs_of_type("additional_tools"), declarations);
         }
-        assert!(
-            !request
-                .input()
-                .iter()
-                .any(|item| item.to_string().contains("no longer available"))
+        let removals: Vec<_> = request
+            .input()
+            .into_iter()
+            .filter(|item| item.to_string().contains("no longer available"))
+            .map(|item| {
+                responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(
+                    item,
+                ))
+            })
+            .collect();
+        // Merge-safety anchor: an incremental Lite prediction fork retaining MCPs reports only the ephemeral child's recall removal.
+        let expected_removals = if index == 1 && !disable_mcp && incremental_tools && responses_lite
+        {
+            vec![json!({
+                "type": "message",
+                "role": "developer",
+                "content": [{
+                    "type": "input_text",
+                    "text": "The following tools are no longer available. Do not call them:\n- functions.recall",
+                }],
+            })]
+        } else {
+            vec![]
+        };
+        assert_eq!(
+            removals, expected_removals,
+            "unexpected tool removals in request {index}"
         );
     }
     Ok(())
