@@ -5,8 +5,9 @@ pub use backoff::backoff;
 use std::future::Future;
 use tokio_util::sync::CancellationToken;
 
+// Merge-safety anchor: codex-main, its Tokio workers and blocking-pool threads, and approval-review threads share this stack budget.
 /// Stack budget for threads that poll Codex async work.
-pub const THREAD_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
+pub const THREAD_STACK_SIZE_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum CancelErr {
