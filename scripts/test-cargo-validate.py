@@ -1217,6 +1217,50 @@ class CargoValidateTests(unittest.TestCase):
                     )
                 self.assertIn("windows_runtime", plan)
 
+    def test_multi_env_snapshot_selects_owner_without_changing_full_aggregate(
+        self,
+    ) -> None:
+        snapshot = (
+            "codex-rs/ext/multi-env-copy-file/tests/suite/snapshots/"
+            "copy_file__suite__transfers__multi_env_copy_file.snap"
+        )
+        package = "codex-multi-env-copy-file"
+        test_filter = "test(copy_file_transfers_between_selected_and_native_executors)"
+        plan = self.plan_json(
+            "--file", snapshot, "--mode", "standard", "--test-filter", test_filter
+        )
+        self.assertEqual([snapshot], plan["changed_files"])
+        self.assertEqual([package], plan["selected_packages"])
+        self.assertEqual(["cli"], plan["selected_surfaces"])
+        native = next(
+            command
+            for command in plan["commands"]
+            if command["kind"] == "windows-nextest-packages"
+        )
+        argv = native["argv"]
+        self.assertEqual(
+            [package, "codex-cli"],
+            [value for flag, value in zip(argv, argv[1:]) if flag == "-p"],
+        )
+        workspace_argv = self.windows_workspace_aggregate_argv()
+        workspace_filter = workspace_argv[workspace_argv.index("-E") + 1]
+        self.assertEqual(
+            f"(package({package})) & ({workspace_filter}) & ({test_filter})",
+            argv[argv.index("-E") + 1],
+        )
+        full = self.plan_json("--file", snapshot, "--mode", "full")
+        self.assertEqual([package], full["selected_packages"])
+        native_commands = [
+            command
+            for command in full["commands"]
+            if command["kind"].startswith("windows-nextest-")
+        ]
+        self.assertEqual(
+            ["windows-nextest-workspace"],
+            [command["kind"] for command in native_commands],
+        )
+        self.assertEqual(workspace_argv, native_commands[0]["argv"])
+
     def test_guard_help_and_plan_forward_native_runtime_focus(self) -> None:
         env = {**os.environ, "WSL_DISTRO_NAME": "cargo-validate-test-distro"}
         for action in ([], ["plan"]):

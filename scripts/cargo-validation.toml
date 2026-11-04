@@ -619,7 +619,6 @@ patterns = [
   "codex-rs/ext/items/**",
   "codex-rs/ext/mcp/**",
   "codex-rs/ext/memories/**",
-  "codex-rs/ext/multi-env-copy-file/**",
   "codex-rs/ext/queue/**",
   "codex-rs/ext/skills/**",
   "codex-rs/ext/web-search/**",
@@ -685,6 +684,12 @@ patterns = [
   "codex-rs/windows-sandbox-service/**",
   "codex-rs/workload-identity/**",
 ]
+surfaces = ["cli"]
+
+# Non-Rust inputs under this root also belong to the multi-env package.
+[[path_rules]]
+patterns = ["codex-rs/ext/multi-env-copy-file/**"]
+packages = ["codex-multi-env-copy-file"]
 surfaces = ["cli"]
 
 # Core's board integration tests also consume the MCP plugin resources.
