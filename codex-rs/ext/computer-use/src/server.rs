@@ -454,20 +454,18 @@ where
 }
 
 fn success_call_tool_result(output: ComputerUseOutput) -> Result<CallToolResult, ErrorData> {
-    let content = match &output {
+    Ok(match &output {
         ComputerUseOutput::Screenshot { screenshot, .. } => {
-            vec![ContentBlock::Image(screenshot_content_block(screenshot))]
+            CallToolResult::success(vec![ContentBlock::Image(screenshot_content_block(
+                screenshot,
+            ))])
         }
         ComputerUseOutput::Running { .. }
         | ComputerUseOutput::Operation { .. }
-        | ComputerUseOutput::Stopped { .. } => Vec::new(),
-    };
-
-    let mut result = CallToolResult::success(content);
-    if !matches!(&output, ComputerUseOutput::Screenshot { .. }) {
-        result.structured_content = Some(output.structured_content());
-    }
-    Ok(result)
+        | ComputerUseOutput::Stopped { .. } => {
+            CallToolResult::structured(output.structured_content())
+        }
+    })
 }
 
 fn error_call_tool_result(error: ComputerUseError) -> CallToolResult {

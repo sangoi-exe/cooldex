@@ -9,6 +9,7 @@ use codex_protocol::models::ImageReference;
 use pretty_assertions::assert_eq;
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::CallToolRequestParams;
+use rmcp::model::CallToolResult;
 use rmcp::model::ToolAnnotations;
 use serde_json::Value;
 use serde_json::json;
@@ -262,17 +263,61 @@ async fn dispatch_routes_click_to_runtime_and_returns_structured_operation() {
             key: Some("Shift+Tab".to_string()),
         })]
     );
-    assert!(result.content.is_empty());
-    assert_eq!(
-        result.structured_content,
-        Some(json!({
+    assert_structured_success(
+        &result,
+        json!({
             "ok": true,
             "state": "running",
             "session_id": "session-123",
             "operation": CLICK_TOOL_NAME,
-        }))
+        }),
     );
-    assert_eq!(result.is_error, Some(false));
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_returns_visible_session_state_on_start_and_stop() {
+    let cases = [
+        (
+            START_TOOL_NAME,
+            ComputerUseOutput::Running {
+                session_id: "session-123".to_string(),
+                environment: DesktopEnvironment::new(":99", "/tmp/.Xauthority"),
+            },
+            json!({
+                "ok": true,
+                "state": "running",
+                "session_id": "session-123",
+                "environment": {
+                    "display": ":99",
+                    "xauthority": "/tmp/.Xauthority",
+                    "width": 1440,
+                    "height": 900,
+                    "depth": 24,
+                    "dpi": 96,
+                    "scale": 1,
+                },
+            }),
+        ),
+        (
+            STOP_TOOL_NAME,
+            ComputerUseOutput::Stopped {
+                session_id: "session-123".to_string(),
+            },
+            json!({
+                "ok": true,
+                "state": "stopped",
+                "session_id": "session-123",
+            }),
+        ),
+    ];
+
+    for (tool_name, output, expected) in cases {
+        let runtime = FakeRuntime::success(output);
+        let result = dispatch_tool_call(&runtime, CallToolRequestParams::new(tool_name))
+            .await
+            .expect("dispatch session state");
+        assert_structured_success(&result, expected);
+    }
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -365,6 +410,16 @@ async fn dispatch_maps_parse_failures_to_invalid_argument_without_runtime_call()
                 "retryable": false,
             }
         }))
+    );
+}
+
+fn assert_structured_success(result: &CallToolResult, expected: Value) {
+    assert_eq!(result.is_error, Some(false));
+    assert_eq!(result.structured_content.as_ref(), Some(&expected));
+    assert_eq!(result.content.len(), 1);
+    assert_eq!(
+        result.content[0].as_text().expect("text content").text,
+        expected.to_string()
     );
 }
 
