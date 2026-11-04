@@ -279,6 +279,8 @@ but the planner must exclude only its validation and visibly retain its unvalida
 <!-- Merge-safety anchor: capacity retries share the existing stream budget, while remembered safety-buffering actions stay client-owned and use the active user configuration destination. -->
 - `codex-rs/protocol/src/error.rs` and `codex-rs/core/src/responses_retry.rs` — shared capacity/backoff policy and bounded stream retries; independent HTTP and remote V2 compaction budgets remain unchanged.
 - `codex-rs/config/src/types.rs`, `codex-rs/tui/src/local_settings.rs`, `codex-rs/tui/src/chatwidget/safety_buffering.rs`, and `codex-rs/tui/src/app/safety_buffering.rs` — typed remembered safety actions, semantic preselection or optional automatic application, active-user-file persistence, and the existing interrupt/fork/resubmit path.
+- `codex-rs/async-utils/src/lib.rs`, `codex-rs/arg0/src/lib.rs`, and `codex-rs/core/src/guardian/decision.rs` — shared thread stack budget and its main-runtime, Tokio, and Guardian approval-review consumers.
+- `codex-rs/tui/src/startup_orchestration.rs`, `codex-rs/tui/src/lib.rs`, `codex-rs/tui/src/session_start.rs`, and `codex-rs/tui/src/app/` — effective server selection, command-center capability, navigation, and exit behavior; InstanceChild excludes the command center while embedded, local-daemon, and remote targets retain it.
 
 - `/home/lucas/work/codex/AGENTS.md` — fork-local durable workspace policy and stable root owner map.
 - `/home/lucas/.codex/.base_instructions/sangoi_base_instructions.md` and
