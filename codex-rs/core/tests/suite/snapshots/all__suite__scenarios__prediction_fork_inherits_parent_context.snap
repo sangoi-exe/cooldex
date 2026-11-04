@@ -1,8 +1,9 @@
 ---
 source: core/tests/suite/scenarios.rs
-expression: "context_snapshot::format_request_history_snapshot(\"A parent pins high request effort, then selects low. Its ephemeral prediction fork inherits the context and baseline, then selects medium on its first turn. Continuing the parent at medium produces the same request.\",\n&requests, &ContextSnapshotOptions::default().include_request_settings(),)"
+assertion_line: 3094
+expression: "context_snapshot::format_request_history_snapshot(\"A parent pins high request effort, then selects low. Its ephemeral prediction fork inherits the context and baseline, then selects medium on its first turn. Continuing the parent at medium matches the child's context, settings, and effort behavior, except that the durable parent exposes recall and its ephemeral child does not.\",\n&requests, &ContextSnapshotOptions::default().include_request_settings(),)"
 ---
-Scenario: A parent pins high request effort, then selects low. Its ephemeral prediction fork inherits the context and baseline, then selects medium on its first turn. Continuing the parent at medium produces the same request.
+Scenario: A parent pins high request effort, then selects low. Its ephemeral prediction fork inherits the context and baseline, then selects medium on its first turn. Continuing the parent at medium matches the child's context, settings, and effort behavior, except that the durable parent exposes recall and its ephemeral child does not.
 
 ## Window 1
 Settings:
@@ -16,10 +17,11 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=7b4c6a992fd91f91):
-        - namespace/functions; hash=101d32aa59ea258b
+00:additional_tools/developer (2; hash=76e16bc3b03164a1):
+        - namespace/functions; hash=fcd44fb8d51d7e9f
           - function/exec_command
           - function/write_stdin
+          - function/recall
           - function/request_user_input
           - custom/apply_patch
           - function/view_image
@@ -86,17 +88,21 @@ Settings:
 10:reasoning:summary=Keep the existing context.:encrypted=true
 11:message/assistant:
     Ready to continue.
-12:message/user:
+12:message/developer:
+    The following tools are no longer available. Do not call them:
+    - functions.recall
+13:message/user:
     continue identically
-13:configuration_update:reasoning={"effort":"medium"}
+14:configuration_update:reasoning={"effort":"medium"}
 
-## Window 2 (after request 3: input repeated)
+## Window 2 (after request 3: input diverged at item 12)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=7b4c6a992fd91f91):
-        - namespace/functions; hash=101d32aa59ea258b
+00:additional_tools/developer (2; hash=76e16bc3b03164a1):
+        - namespace/functions; hash=fcd44fb8d51d7e9f
           - function/exec_command
           - function/write_stdin
+          - function/recall
           - function/request_user_input
           - custom/apply_patch
           - function/view_image
