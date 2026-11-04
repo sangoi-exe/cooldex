@@ -48,6 +48,8 @@ const INVALID_PACKAGE_SKY_REASON: &str = "invalid packaged Computer Use Sky runt
 const INVALID_OVERRIDE_XVFB_REASON: &str = "invalid Computer Use xvfb";
 const INVALID_OVERRIDE_OPENBOX_REASON: &str = "invalid Computer Use openbox";
 const INVALID_OVERRIDE_TEMP_ROOT_REASON: &str = "invalid Computer Use temp_root";
+const INVALID_SCREENSHOT_DIR_ENCODING_REASON: &str =
+    "Computer Use screenshot_dir must be valid UTF-8 for the MCP transport";
 const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LSB: u8 = 1;
 const ELF_MACHINE_X86_64: u16 = 62;
@@ -73,6 +75,7 @@ struct ResolvedRuntimeConfig {
     xvfb: Option<PathBuf>,
     openbox: Option<PathBuf>,
     temp_root: Option<PathBuf>,
+    screenshot_dir: String,
     display_ready_timeout_ms: Option<u64>,
     shutdown_grace_period_ms: Option<u64>,
 }
@@ -197,6 +200,18 @@ impl RuntimeLocator {
                     .or(configured.temp_root.as_deref()),
                 INVALID_OVERRIDE_TEMP_ROOT_REASON,
             )?,
+            screenshot_dir: config
+                .codex_home
+                .as_path()
+                .join(
+                    configured
+                        .screenshot_dir
+                        .as_deref()
+                        .unwrap_or_else(|| Path::new("screenshots")),
+                )
+                .into_os_string()
+                .into_string()
+                .map_err(|_| INVALID_SCREENSHOT_DIR_ENCODING_REASON)?,
             display_ready_timeout_ms: configured.display_ready_timeout_ms,
             shutdown_grace_period_ms: configured.shutdown_grace_period_ms,
         })
@@ -325,6 +340,8 @@ pub(crate) fn install_with_locator(
 
 fn stdio_server_config(paths: &ResolvedRuntimeConfig) -> McpServerConfig {
     let mut args = vec!["--sky-bin".to_string(), paths.sky_bin.display().to_string()];
+    args.push("--screenshot-dir".to_string());
+    args.push(paths.screenshot_dir.clone());
     push_path_arg(&mut args, "--xvfb", paths.xvfb.as_ref());
     push_path_arg(&mut args, "--openbox", paths.openbox.as_ref());
     push_path_arg(&mut args, "--temp-root", paths.temp_root.as_ref());

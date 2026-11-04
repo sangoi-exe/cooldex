@@ -14,15 +14,7 @@ const UNSUPPORTED_PLATFORM_MESSAGE: &str =
 pub struct LocalComputerUseRuntimeConfig {
     pub session: DesktopSessionConfig,
     pub sky_binary_path: PathBuf,
-}
-
-impl Default for LocalComputerUseRuntimeConfig {
-    fn default() -> Self {
-        Self {
-            session: DesktopSessionConfig::default(),
-            sky_binary_path: PathBuf::from("sky"),
-        }
-    }
+    pub screenshot_dir: String,
 }
 
 #[derive(Clone)]

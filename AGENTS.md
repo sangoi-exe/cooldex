@@ -83,7 +83,8 @@
 ## Computer Use Operator Contract
 
 - The canonical local config owner for Computer Use runtime knobs is `[features.computer_use]`.
-- The supported keys are `mcp_bin`, `sky_bin`, `xvfb`, `openbox`, `temp_root`, `display_ready_timeout`, and `shutdown_grace_period`; `display_ready_timeout` and `shutdown_grace_period` are millisecond values.
+- The supported keys are `mcp_bin`, `sky_bin`, `xvfb`, `openbox`, `temp_root`, `screenshot_dir`, `display_ready_timeout`, and `shutdown_grace_period`; `display_ready_timeout` and `shutdown_grace_period` are millisecond values.
+- `save_screenshot` explicitly saves to the configured `screenshot_dir`. Relative values resolve against the effective Codex home; if unset, the directory defaults to `screenshots` under that home.
 - MCP/Sky resolution requires a complete pair and uses this exact precedence: a complete explicit process override pair; otherwise a complete package-local pair for a recognized local package; otherwise a complete shared `config.toml` pair only for unbundled, source, or legacy execution. A missing or one-sided package pair fails loud without mixing sources or falling back to shared config.
 - Xvfb, Openbox, and temporary-root paths use their matching environment override when supplied, then the shared configuration; the timeout values remain configuration-owned.
 - The supported path override environment variables are `CODEX_COMPUTER_USE_MCP_BIN`, `CODEX_COMPUTER_USE_SKY_BIN`, `CODEX_COMPUTER_USE_XVFB_BIN`, `CODEX_COMPUTER_USE_OPENBOX_BIN`, and `CODEX_COMPUTER_USE_TEMP_ROOT`.

@@ -828,6 +828,7 @@ sky_bin = "/tmp/sky"
 xvfb = "/usr/bin/Xvfb"
 openbox = "/usr/bin/openbox"
 temp_root = "/tmp/codex-computer-use"
+screenshot_dir = "captures/screenshots"
 display_ready_timeout = 7000
 shutdown_grace_period = 3000
 "#,
@@ -847,10 +848,21 @@ shutdown_grace_period = 3000
             xvfb: Some(PathBuf::from("/usr/bin/Xvfb")),
             openbox: Some(PathBuf::from("/usr/bin/openbox")),
             temp_root: Some(PathBuf::from("/tmp/codex-computer-use")),
+            screenshot_dir: Some(PathBuf::from("captures/screenshots")),
             display_ready_timeout: Some(7000),
             shutdown_grace_period: Some(3000),
         }))
     );
+
+    let features: FeaturesToml = toml::from_str("[computer_use]\nenabled = true\n")
+        .expect("features table without a screenshot directory should deserialize");
+    assert!(matches!(
+        features.computer_use,
+        Some(FeatureToml::Config(crate::ComputerUseConfigToml {
+            screenshot_dir: None,
+            ..
+        }))
+    ));
 }
 
 #[test]

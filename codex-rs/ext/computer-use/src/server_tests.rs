@@ -29,10 +29,12 @@ use crate::protocol::GetScreenshotArgs;
 use crate::protocol::InputOperation;
 use crate::protocol::MOVE_TOOL_NAME;
 use crate::protocol::PRESS_KEY_TOOL_NAME;
+use crate::protocol::SAVE_SCREENSHOT_TOOL_NAME;
 use crate::protocol::SCREENSHOT_MIME_TYPE;
 use crate::protocol::SCROLL_TOOL_NAME;
 use crate::protocol::START_TOOL_NAME;
 use crate::protocol::STOP_TOOL_NAME;
+use crate::protocol::SaveScreenshotArgs;
 use crate::protocol::TYPE_TEXT_TOOL_NAME;
 use crate::sky::validated_screenshot_payload_from_jpeg;
 use image::DynamicImage;
@@ -92,6 +94,7 @@ fn tool_inventory_matches_contract() {
             START_TOOL_NAME.to_string(),
             GET_ENVIRONMENT_TOOL_NAME.to_string(),
             GET_SCREENSHOT_TOOL_NAME.to_string(),
+            SAVE_SCREENSHOT_TOOL_NAME.to_string(),
             CLICK_TOOL_NAME.to_string(),
             "drag".to_string(),
             MOVE_TOOL_NAME.to_string(),
@@ -107,6 +110,7 @@ fn tool_inventory_matches_contract() {
             "Start or reuse the owned Computer Use desktop session. Call this before get_environment, get_screenshot, or any input tool.".to_string(),
             "Return DISPLAY and XAUTHORITY for the running Computer Use session so shell or exec can launch GUI apps into this desktop.".to_string(),
             "Capture the current desktop as an original-detail JPEG. Use this to observe state before coordinate-based input and again after each mutating action.".to_string(),
+            "Capture the current desktop as an original-detail JPEG and save it to the configured screenshot directory. Returns the image and its saved path.".to_string(),
             "Click one desktop coordinate in the Computer Use display, then refresh your observation before the next action.".to_string(),
             "Drag from one desktop coordinate to another in the Computer Use display, then refresh your observation before the next action.".to_string(),
             "Move the pointer to one desktop coordinate in the Computer Use display. Treat hover or focus changes as state changes and refresh before the next action.".to_string(),
@@ -132,6 +136,11 @@ fn tool_inventory_matches_contract() {
             .read_only(true)
             .destructive(false)
             .idempotent(true)
+            .open_world(false),
+        ToolAnnotations::new()
+            .read_only(false)
+            .destructive(false)
+            .idempotent(false)
             .open_world(false),
         ToolAnnotations::new()
             .read_only(false)
@@ -380,6 +389,113 @@ async fn dispatch_returns_original_detail_image_for_screenshot() {
                 detail: Some(ImageDetail::Original),
             }]
             .as_slice()
+        )
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_save_screenshot_projects_image_and_absolute_path() {
+    let screenshot = validated_screenshot_payload_from_jpeg(&valid_jpeg(
+        crate::SCREENSHOT_VIEWPORT_WIDTH,
+        crate::SCREENSHOT_VIEWPORT_HEIGHT,
+    ))
+    .expect("valid screenshot payload");
+    let path = std::path::PathBuf::from("/home/test/screenshots/one.jpg");
+    let runtime = FakeRuntime::success(ComputerUseOutput::SavedScreenshot {
+        session_id: "session-saved".to_string(),
+        screenshot: screenshot.clone(),
+        path: path.clone(),
+    });
+    let result = dispatch_tool_call(
+        &runtime,
+        CallToolRequestParams::new(SAVE_SCREENSHOT_TOOL_NAME).with_arguments(arguments(json!({}))),
+    )
+    .await
+    .expect("dispatch save_screenshot");
+    assert_eq!(
+        runtime.requests(),
+        vec![ComputerUseRequest::SaveScreenshot(SaveScreenshotArgs {})]
+    );
+    assert_eq!(result.is_error, Some(false));
+    assert_eq!(result.structured_content, None);
+    assert_eq!(result.content.len(), 2);
+    let image = result.content[0].as_image().expect("image content");
+    assert_eq!(image.mime_type, SCREENSHOT_MIME_TYPE);
+    assert_eq!(
+        image
+            .meta
+            .as_ref()
+            .and_then(|meta| meta.0.get(crate::IMAGE_DETAIL_META_KEY)),
+        Some(&json!(crate::IMAGE_DETAIL_ORIGINAL))
+    );
+    let text = format!("Saved screenshot: {}", path.display());
+    assert_eq!(result.content[1].as_text().expect("path text").text, text);
+
+    let model_result = ProtocolCallToolResult {
+        content: result
+            .content
+            .into_iter()
+            .map(|content| serde_json::to_value(content).expect("serialize MCP content"))
+            .collect(),
+        structured_content: result.structured_content,
+        is_error: result.is_error,
+        meta: result.meta.and_then(|meta| serde_json::to_value(meta).ok()),
+    };
+    let payload = model_result.into_function_call_output_payload();
+    assert_eq!(
+        payload.content_items(),
+        Some(
+            [
+                FunctionCallOutputContentItem::InputImage {
+                    image: ImageReference::Inline {
+                        image_url: format!(
+                            "data:{SCREENSHOT_MIME_TYPE};base64,{}",
+                            base64::engine::general_purpose::STANDARD.encode(&screenshot.bytes)
+                        )
+                    },
+                    detail: Some(ImageDetail::Original),
+                },
+                FunctionCallOutputContentItem::InputText { text },
+            ]
+            .as_slice()
+        )
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn dispatch_save_screenshot_rejects_arguments_and_preserves_error_format() {
+    let runtime = FakeRuntime {
+        response: Err(ComputerUseError::new(
+            crate::ComputerUseErrorCode::ScreenshotSaveFailed,
+            "failed to save",
+            true,
+        )),
+        requests: Arc::new(Mutex::new(Vec::new())),
+    };
+    let invalid = dispatch_tool_call(
+        &runtime,
+        CallToolRequestParams::new(SAVE_SCREENSHOT_TOOL_NAME)
+            .with_arguments(arguments(json!({ "path": "ignored" }))),
+    )
+    .await
+    .expect("invalid arguments");
+    assert_eq!(invalid.is_error, Some(true));
+    assert!(runtime.requests().is_empty());
+    let result = dispatch_tool_call(
+        &runtime,
+        CallToolRequestParams::new(SAVE_SCREENSHOT_TOOL_NAME),
+    )
+    .await
+    .expect("save failure");
+    assert_eq!(result.is_error, Some(true));
+    assert_eq!(
+        result.content[0].as_text().expect("error text").text,
+        "failed to save"
+    );
+    assert_eq!(
+        result.structured_content,
+        Some(
+            json!({ "ok": false, "error": { "code": "screenshot_save_failed", "message": "failed to save", "retryable": true } })
         )
     );
 }

@@ -1,6 +1,8 @@
 use std::fs;
 use std::io;
+use std::io::Write as _;
 use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::OpenOptionsExt as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Component;
 use std::path::Path;
@@ -47,15 +49,7 @@ const INVOCATION_DIR_MODE: u32 = 0o700;
 pub struct LocalComputerUseRuntimeConfig {
     pub session: DesktopSessionConfig,
     pub sky_binary_path: PathBuf,
-}
-
-impl Default for LocalComputerUseRuntimeConfig {
-    fn default() -> Self {
-        Self {
-            session: DesktopSessionConfig::default(),
-            sky_binary_path: PathBuf::from("sky"),
-        }
-    }
+    pub screenshot_dir: String,
 }
 
 #[derive(Clone)]
@@ -229,7 +223,8 @@ impl RuntimeState {
         let environment = session.environment().clone();
         let sky_output_root = session.sky_output_dir().to_path_buf();
 
-        run_sky_invocation(
+        let save_screenshot = matches!(&request, ComputerUseRequest::SaveScreenshot(_));
+        let output = run_sky_invocation(
             &session_id,
             &environment,
             &sky_output_root,
@@ -237,7 +232,31 @@ impl RuntimeState {
             sky_invocation,
             &cancellation,
         )
-        .await
+        .await?;
+        if !save_screenshot {
+            return Ok(output);
+        }
+
+        let ComputerUseOutput::Screenshot {
+            session_id,
+            screenshot,
+        } = output
+        else {
+            return Err(ComputerUseError::new(
+                ComputerUseErrorCode::InternalError,
+                "save_screenshot did not produce a screenshot",
+                /*retryable*/ false,
+            ));
+        };
+        if cancellation.is_cancelled() {
+            return Err(sky_cancelled_error());
+        }
+        let path = save_screenshot_payload(Path::new(&config.screenshot_dir), &screenshot.bytes)?;
+        Ok(ComputerUseOutput::SavedScreenshot {
+            session_id,
+            screenshot,
+            path,
+        })
     }
 
     async fn stop_current_session_best_effort(&mut self) {
@@ -723,6 +742,60 @@ fn load_screenshot_payload(
     Ok(payload)
 }
 
+fn save_screenshot_payload(directory: &Path, bytes: &[u8]) -> Result<PathBuf, ComputerUseError> {
+    if !directory.is_absolute() {
+        return Err(screenshot_save_error(
+            "screenshot directory must be absolute",
+        ));
+    }
+    fs::create_dir_all(directory).map_err(|error| {
+        screenshot_save_error(format!("failed to create screenshot directory: {error}"))
+    })?;
+    for _ in 0..16 {
+        let path = directory.join(format!("screenshot-{:016x}.jpg", random_u64()));
+        let mut file = match create_new_screenshot_file(&path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => {
+                return Err(screenshot_save_error(format!(
+                    "failed to create screenshot file: {error}"
+                )));
+            }
+        };
+        if let Err(error) = file.write_all(bytes) {
+            drop(file);
+            let message = match fs::remove_file(&path) {
+                Ok(()) => format!("failed to write screenshot file: {error}"),
+                Err(cleanup_error) => format!(
+                    "failed to write screenshot file: {error}; failed to remove incomplete file {}: {cleanup_error}",
+                    path.display()
+                ),
+            };
+            return Err(screenshot_save_error(message));
+        }
+        return Ok(path);
+    }
+    Err(screenshot_save_error(
+        "failed to allocate a unique screenshot filename",
+    ))
+}
+
+pub(super) fn create_new_screenshot_file(path: &Path) -> io::Result<fs::File> {
+    fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(path)
+}
+
+fn screenshot_save_error(message: impl Into<String>) -> ComputerUseError {
+    ComputerUseError::new(
+        ComputerUseErrorCode::ScreenshotSaveFailed,
+        message,
+        /*retryable*/ true,
+    )
+}
+
 fn input_operation(request: &ComputerUseRequest) -> Option<InputOperation> {
     match request {
         ComputerUseRequest::Click(_) => Some(InputOperation::Click),
@@ -732,6 +805,7 @@ fn input_operation(request: &ComputerUseRequest) -> Option<InputOperation> {
         ComputerUseRequest::Scroll(_) => Some(InputOperation::Scroll),
         ComputerUseRequest::TypeText(_) => Some(InputOperation::TypeText),
         ComputerUseRequest::GetScreenshot(_)
+        | ComputerUseRequest::SaveScreenshot(_)
         | ComputerUseRequest::GetEnvironment(_)
         | ComputerUseRequest::Start(_)
         | ComputerUseRequest::Stop(_) => None,

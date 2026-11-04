@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+
 use serde::Deserialize;
 use serde::Serialize;
 use serde_json::Value;
@@ -20,6 +22,7 @@ pub const SKY_DEFAULT_POST_ACTION_SLEEP_MS: u64 = 100;
 pub const START_TOOL_NAME: &str = "start";
 pub const GET_ENVIRONMENT_TOOL_NAME: &str = "get_environment";
 pub const GET_SCREENSHOT_TOOL_NAME: &str = "get_screenshot";
+pub const SAVE_SCREENSHOT_TOOL_NAME: &str = "save_screenshot";
 pub const CLICK_TOOL_NAME: &str = "click";
 pub const DRAG_TOOL_NAME: &str = "drag";
 pub const MOVE_TOOL_NAME: &str = "move";
@@ -39,6 +42,10 @@ pub struct GetEnvironmentArgs {}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
 pub struct GetScreenshotArgs {}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
+#[serde(deny_unknown_fields)]
+pub struct SaveScreenshotArgs {}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, Default)]
 #[serde(deny_unknown_fields)]
@@ -192,6 +199,7 @@ pub enum ComputerUseRequest {
     Start(StartArgs),
     GetEnvironment(GetEnvironmentArgs),
     GetScreenshot(GetScreenshotArgs),
+    SaveScreenshot(SaveScreenshotArgs),
     Click(ClickArgs),
     Drag(DragArgs),
     Move(MoveArgs),
@@ -207,6 +215,7 @@ impl ComputerUseRequest {
             Self::Start(_) => START_TOOL_NAME,
             Self::GetEnvironment(_) => GET_ENVIRONMENT_TOOL_NAME,
             Self::GetScreenshot(_) => GET_SCREENSHOT_TOOL_NAME,
+            Self::SaveScreenshot(_) => SAVE_SCREENSHOT_TOOL_NAME,
             Self::Click(_) => CLICK_TOOL_NAME,
             Self::Drag(_) => DRAG_TOOL_NAME,
             Self::Move(_) => MOVE_TOOL_NAME,
@@ -308,6 +317,11 @@ pub enum ComputerUseOutput {
         session_id: String,
         screenshot: ScreenshotPayload,
     },
+    SavedScreenshot {
+        session_id: String,
+        screenshot: ScreenshotPayload,
+        path: PathBuf,
+    },
     Stopped {
         session_id: String,
     },
@@ -345,6 +359,19 @@ impl ComputerUseOutput {
                 "height": screenshot.height,
                 "mime_type": screenshot.mime_type,
             }),
+            Self::SavedScreenshot {
+                session_id,
+                screenshot,
+                path,
+            } => serde_json::json!({
+                "ok": true,
+                "state": SessionState::Running,
+                "session_id": session_id,
+                "width": screenshot.width,
+                "height": screenshot.height,
+                "mime_type": screenshot.mime_type,
+                "path": path,
+            }),
             Self::Stopped { session_id } => serde_json::json!({
                 "ok": true,
                 "state": SessionState::Stopped,
@@ -374,6 +401,7 @@ pub enum ComputerUseErrorCode {
     ScreenshotTooLarge,
     ScreenshotDecodeFailed,
     ScreenshotCleanupFailed,
+    ScreenshotSaveFailed,
     InternalError,
 }
 

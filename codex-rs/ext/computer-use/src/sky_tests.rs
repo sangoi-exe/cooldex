@@ -18,6 +18,7 @@ use crate::protocol::SCREENSHOT_MIME_TYPE;
 use crate::protocol::SKY_DEFAULT_MOUSE_SIZE_PX;
 use crate::protocol::SKY_DEFAULT_POST_ACTION_SLEEP_MS;
 use crate::protocol::SKY_DEFAULT_TIMEOUT_MS;
+use crate::protocol::SaveScreenshotArgs;
 use crate::sky::parse_screenshot_stdout;
 use crate::sky::screenshot_content_block;
 use crate::sky::sky_invocation_for_request;
@@ -84,6 +85,12 @@ fn sky_invocation_uses_empty_json_for_get_screenshot() {
     );
     assert_eq!(invocation.stdin_json, json!({}));
     assert_eq!(invocation.post_action_sleep, None);
+    let save_invocation = sky_invocation_for_request(
+        PathBuf::from("/tmp/sky_linux_x64"),
+        &ComputerUseRequest::SaveScreenshot(SaveScreenshotArgs {}),
+    )
+    .expect("save screenshot invocation");
+    assert_eq!(save_invocation, invocation);
 }
 
 #[test]

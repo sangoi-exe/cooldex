@@ -24,6 +24,7 @@ use crate::SCREENSHOT_VIEWPORT_WIDTH;
 use crate::protocol::GetEnvironmentArgs;
 use crate::protocol::GetScreenshotArgs;
 use crate::protocol::InputOperation;
+use crate::protocol::SaveScreenshotArgs;
 use crate::protocol::StartArgs;
 use crate::protocol::StopArgs;
 use crate::protocol::TypeTextArgs;
@@ -142,6 +143,112 @@ async fn runtime_screenshot_returns_jpeg_and_cleans_invocation_dir() {
     let sky_output_dir = harness.temp_root.join(session_id).join("sky-output");
     let mut entries = fs::read_dir(&sky_output_dir).expect("read sky-output dir");
     assert!(entries.next().is_none());
+    assert!(!harness.screenshot_dir.exists());
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_save_screenshot_writes_unique_bytes_and_survives_stop() {
+    let mut harness = RuntimeHarness::with_relative_screenshot_sky();
+    harness.screenshot_dir = harness.screenshot_dir.join("capturas-é");
+    let runtime = harness.runtime();
+    let start = runtime
+        .execute(ComputerUseRequest::Start(StartArgs {}))
+        .await
+        .expect("start session");
+    let session_id = running_session_id(&start);
+    let fixture = fs::read(&harness.fixture_jpeg).expect("read fixture");
+    let mut paths = Vec::new();
+    for _ in 0..2 {
+        let output = runtime
+            .execute(ComputerUseRequest::SaveScreenshot(SaveScreenshotArgs {}))
+            .await
+            .expect("save screenshot");
+        let ComputerUseOutput::SavedScreenshot {
+            session_id: output_session,
+            screenshot,
+            path,
+        } = output
+        else {
+            panic!("expected saved screenshot output");
+        };
+        assert_eq!(output_session, session_id);
+        assert_eq!(screenshot.bytes, fixture);
+        assert_eq!(path.parent(), Some(harness.screenshot_dir.as_path()));
+        assert_eq!(path.extension().and_then(|ext| ext.to_str()), Some("jpg"));
+        assert_eq!(fs::read(&path).expect("read saved screenshot"), fixture);
+        paths.push(path);
+    }
+    assert_ne!(paths[0], paths[1]);
+    let sky_output_dir = harness.temp_root.join(session_id).join("sky-output");
+    assert!(
+        fs::read_dir(sky_output_dir)
+            .expect("read sky-output dir")
+            .next()
+            .is_none()
+    );
+    runtime
+        .execute(ComputerUseRequest::Stop(StopArgs {}))
+        .await
+        .expect("stop session");
+    for path in paths {
+        assert_eq!(
+            fs::read(path).expect("saved screenshot survives stop"),
+            fixture
+        );
+    }
+}
+
+#[test]
+fn runtime_screenshot_creation_never_overwrites_existing_file() {
+    let tempdir = TempDir::new().expect("create tempdir");
+    let path = tempdir.path().join("existing.jpg");
+    fs::write(&path, b"existing bytes").expect("write existing file");
+    let error = crate::runtime::create_new_screenshot_file(&path)
+        .expect_err("exclusive creation must fail");
+    assert_eq!(error.kind(), std::io::ErrorKind::AlreadyExists);
+    assert_eq!(
+        fs::read(path).expect("read existing file"),
+        b"existing bytes"
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn runtime_save_screenshot_reports_write_failure_after_cleanup() {
+    let harness = RuntimeHarness::with_relative_screenshot_sky();
+    fs::write(&harness.screenshot_dir, b"not a directory").expect("block screenshot directory");
+    let runtime = harness.runtime();
+    let start = runtime
+        .execute(ComputerUseRequest::Start(StartArgs {}))
+        .await
+        .expect("start session");
+    let session_id = running_session_id(&start);
+    let error = runtime
+        .execute(ComputerUseRequest::SaveScreenshot(SaveScreenshotArgs {}))
+        .await
+        .expect_err("save must fail");
+    assert_eq!(
+        error.code,
+        crate::ComputerUseErrorCode::ScreenshotSaveFailed
+    );
+    assert!(
+        error
+            .message
+            .contains("failed to create screenshot directory")
+    );
+    assert_eq!(
+        fs::read(&harness.screenshot_dir).expect("read blocker"),
+        b"not a directory"
+    );
+    assert!(
+        fs::read_dir(harness.temp_root.join(session_id).join("sky-output"))
+            .expect("read sky-output dir")
+            .next()
+            .is_none()
+    );
+    runtime
+        .execute(ComputerUseRequest::Stop(StopArgs {}))
+        .await
+        .expect("stop session");
 }
 
 #[tokio::test(flavor = "current_thread")]
@@ -327,6 +434,7 @@ async fn runtime_running_cancellation_terminates_sky_before_later_mutation() {
 struct RuntimeHarness {
     _tempdir: TempDir,
     temp_root: PathBuf,
+    screenshot_dir: PathBuf,
     xvfb_script: PathBuf,
     openbox_script: PathBuf,
     sky_script: PathBuf,
@@ -363,6 +471,7 @@ impl RuntimeHarness {
     fn new(mode: SkyScriptMode) -> Self {
         let tempdir = TempDir::new().expect("create tempdir");
         let temp_root = tempdir.path().join("sessions");
+        let screenshot_dir = tempdir.path().join("saved-screenshots");
         let xvfb_script = tempdir.path().join("fake-xvfb.sh");
         let openbox_script = tempdir.path().join("fake-openbox.sh");
         let sky_script = tempdir.path().join("fake-sky.sh");
@@ -451,6 +560,7 @@ printf 'mutated\n' >> {sky_mutation_log:?}
         Self {
             _tempdir: tempdir,
             temp_root,
+            screenshot_dir,
             xvfb_script,
             openbox_script,
             sky_script,
@@ -476,6 +586,11 @@ printf 'mutated\n' >> {sky_mutation_log:?}
                 shutdown_grace_period: Duration::from_secs(1),
             },
             sky_binary_path: self.sky_script.clone(),
+            screenshot_dir: self
+                .screenshot_dir
+                .to_str()
+                .expect("UTF-8 test directory")
+                .to_owned(),
         })
     }
 }

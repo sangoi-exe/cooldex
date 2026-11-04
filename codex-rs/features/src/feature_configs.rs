@@ -88,6 +88,9 @@ pub struct ComputerUseConfigToml {
     /// Session temp root for Computer Use working files.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub temp_root: Option<PathBuf>,
+    /// Directory for screenshots saved with `save_screenshot`. Relative paths resolve against the effective Codex home; defaults to its `screenshots` directory.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub screenshot_dir: Option<PathBuf>,
     /// Maximum time to wait for Xvfb/Openbox startup, in milliseconds.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub display_ready_timeout: Option<u64>,

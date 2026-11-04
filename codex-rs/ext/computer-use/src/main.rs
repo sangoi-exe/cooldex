@@ -13,6 +13,9 @@ struct Args {
     #[arg(long = "sky-bin")]
     sky_bin: PathBuf,
 
+    #[arg(long = "screenshot-dir")]
+    screenshot_dir: String,
+
     #[arg(long = "xvfb")]
     xvfb: Option<PathBuf>,
 
@@ -55,6 +58,7 @@ async fn main() -> anyhow::Result<()> {
     let runtime = LocalComputerUseRuntime::new(LocalComputerUseRuntimeConfig {
         session,
         sky_binary_path: args.sky_bin,
+        screenshot_dir: args.screenshot_dir,
     });
     let service = ComputerUseServer::new(runtime);
     let running = service.serve(stdio()).await?;

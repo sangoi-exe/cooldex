@@ -40,9 +40,11 @@ use crate::protocol::MOVE_TOOL_NAME;
 use crate::protocol::MoveArgs;
 use crate::protocol::PRESS_KEY_TOOL_NAME;
 use crate::protocol::PressKeyArgs;
+use crate::protocol::SAVE_SCREENSHOT_TOOL_NAME;
 use crate::protocol::SCROLL_TOOL_NAME;
 use crate::protocol::START_TOOL_NAME;
 use crate::protocol::STOP_TOOL_NAME;
+use crate::protocol::SaveScreenshotArgs;
 use crate::protocol::ScrollArgs;
 use crate::protocol::StartArgs;
 use crate::protocol::StopArgs;
@@ -61,6 +63,7 @@ const GET_ENVIRONMENT_TOOL_DESCRIPTION: &str = "Return DISPLAY and XAUTHORITY fo
 launch GUI apps into this desktop.";
 const GET_SCREENSHOT_TOOL_DESCRIPTION: &str = "Capture the current desktop as an original-detail JPEG. Use this to observe state before \
 coordinate-based input and again after each mutating action.";
+const SAVE_SCREENSHOT_TOOL_DESCRIPTION: &str = "Capture the current desktop as an original-detail JPEG and save it to the configured screenshot directory. Returns the image and its saved path.";
 const CLICK_TOOL_DESCRIPTION: &str = "Click one desktop coordinate in the Computer Use display, then refresh your observation \
 before the next action.";
 const DRAG_TOOL_DESCRIPTION: &str = "Drag from one desktop coordinate to another in the Computer Use display, then refresh your \
@@ -263,6 +266,15 @@ pub fn computer_use_tools() -> Vec<Tool> {
                 .idempotent(true)
                 .open_world(false),
         ),
+        tool_definition::<SaveScreenshotArgs>(
+            SAVE_SCREENSHOT_TOOL_NAME,
+            SAVE_SCREENSHOT_TOOL_DESCRIPTION,
+            ToolAnnotations::new()
+                .read_only(false)
+                .destructive(false)
+                .idempotent(false)
+                .open_world(false),
+        ),
         tool_definition::<ClickArgs>(
             CLICK_TOOL_NAME,
             CLICK_TOOL_DESCRIPTION,
@@ -401,6 +413,8 @@ fn parse_call_tool_request(
             .map(ComputerUseRequest::GetEnvironment),
         GET_SCREENSHOT_TOOL_NAME => parse_tool_args::<GetScreenshotArgs>(arguments, &tool_name)
             .map(ComputerUseRequest::GetScreenshot),
+        SAVE_SCREENSHOT_TOOL_NAME => parse_tool_args::<SaveScreenshotArgs>(arguments, &tool_name)
+            .map(ComputerUseRequest::SaveScreenshot),
         CLICK_TOOL_NAME => {
             parse_tool_args::<ClickArgs>(arguments, &tool_name).map(ComputerUseRequest::Click)
         }
@@ -460,6 +474,12 @@ fn success_call_tool_result(output: ComputerUseOutput) -> Result<CallToolResult,
                 screenshot,
             ))])
         }
+        ComputerUseOutput::SavedScreenshot {
+            screenshot, path, ..
+        } => CallToolResult::success(vec![
+            ContentBlock::Image(screenshot_content_block(screenshot)),
+            ContentBlock::text(format!("Saved screenshot: {}", path.display())),
+        ]),
         ComputerUseOutput::Running { .. }
         | ComputerUseOutput::Operation { .. }
         | ComputerUseOutput::Stopped { .. } => {

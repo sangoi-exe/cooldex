@@ -799,6 +799,10 @@
           "description": "Command or path used to start Openbox for the local desktop session.",
           "type": "string"
         },
+        "screenshot_dir": {
+          "description": "Directory for screenshots saved with `save_screenshot`. Relative paths resolve against the effective Codex home; defaults to its `screenshots` directory.",
+          "type": "string"
+        },
         "shutdown_grace_period": {
           "description": "Grace period before force-terminating owned session processes, in milliseconds.",
           "format": "uint64",

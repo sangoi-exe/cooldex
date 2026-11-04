@@ -46,12 +46,14 @@ pub fn sky_invocation_for_request(
         ComputerUseRequest::Start(_)
         | ComputerUseRequest::GetEnvironment(_)
         | ComputerUseRequest::Stop(_) => None,
-        ComputerUseRequest::GetScreenshot(_) => Some(SkyInvocation {
-            binary_path,
-            argv: sky_argv(GET_SCREENSHOT_TOOL_NAME),
-            stdin_json: json!({}),
-            post_action_sleep: None,
-        }),
+        ComputerUseRequest::GetScreenshot(_) | ComputerUseRequest::SaveScreenshot(_) => {
+            Some(SkyInvocation {
+                binary_path,
+                argv: sky_argv(GET_SCREENSHOT_TOOL_NAME),
+                stdin_json: json!({}),
+                post_action_sleep: None,
+            })
+        }
         ComputerUseRequest::Click(arguments) => Some(SkyInvocation {
             binary_path,
             argv: sky_argv(request.tool_name()),

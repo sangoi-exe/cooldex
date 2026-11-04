@@ -1298,6 +1298,7 @@ pub struct ComputerUseConfig {
     pub xvfb: Option<PathBuf>,
     pub openbox: Option<PathBuf>,
     pub temp_root: Option<PathBuf>,
+    pub screenshot_dir: Option<PathBuf>,
     pub display_ready_timeout_ms: Option<u64>,
     pub shutdown_grace_period_ms: Option<u64>,
 }
@@ -2944,6 +2945,7 @@ fn resolve_computer_use_config(config_toml: &ConfigToml) -> ComputerUseConfig {
         xvfb: base.and_then(|config| config.xvfb.clone()),
         openbox: base.and_then(|config| config.openbox.clone()),
         temp_root: base.and_then(|config| config.temp_root.clone()),
+        screenshot_dir: base.and_then(|config| config.screenshot_dir.clone()),
         display_ready_timeout_ms: base.and_then(|config| config.display_ready_timeout),
         shutdown_grace_period_ms: base.and_then(|config| config.shutdown_grace_period),
     }

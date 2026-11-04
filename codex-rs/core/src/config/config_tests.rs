@@ -721,6 +721,7 @@ sky_bin = "/tmp/sky"
 xvfb = "/usr/bin/Xvfb"
 openbox = "/usr/bin/openbox"
 temp_root = "/tmp/codex-computer-use"
+screenshot_dir = "captures/screenshots"
 display_ready_timeout = 7000
 shutdown_grace_period = 3000
 "#,
@@ -753,9 +754,23 @@ shutdown_grace_period = 3000
         config.computer_use.temp_root,
         Some(std::path::PathBuf::from("/tmp/codex-computer-use"))
     );
+    assert_eq!(
+        config.computer_use.screenshot_dir,
+        Some(std::path::PathBuf::from("captures/screenshots"))
+    );
     assert_eq!(config.computer_use.display_ready_timeout_ms, Some(7_000));
     assert_eq!(config.computer_use.shutdown_grace_period_ms, Some(3_000));
     assert!(config.features.enabled(Feature::ComputerUse));
+
+    let config_toml: ConfigToml = toml::from_str("[features.computer_use]\nenabled = true\n")
+        .expect("TOML without a screenshot directory should deserialize");
+    let config = Config::load_from_base_config_with_overrides(
+        config_toml,
+        ConfigOverrides::default(),
+        codex_home.abs(),
+    )
+    .await?;
+    assert_eq!(config.computer_use.screenshot_dir, None);
     Ok(())
 }
 
