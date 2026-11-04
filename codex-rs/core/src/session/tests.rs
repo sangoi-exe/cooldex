@@ -363,6 +363,8 @@ impl StepContext {
 #[path = "dynamic_tools_tests.rs"]
 mod dynamic_tools_tests;
 mod guardian_tests;
+// Merge-safety anchor: fork-owned admission lifecycle tests remain registered after upstream merges.
+mod user_message_admission_lifecycle_tests;
 
 fn user_message(text: &str) -> ResponseItem {
     ResponseItem::Message {
