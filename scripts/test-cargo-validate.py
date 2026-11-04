@@ -997,6 +997,7 @@ class CargoValidateTests(unittest.TestCase):
                 "codex-exec",
                 "codex-code-mode-host",
                 "codex-rmcp-client",
+                "codex-message-board-mcp",
             ],
             [
                 package
@@ -1090,6 +1091,7 @@ class CargoValidateTests(unittest.TestCase):
                 "codex-cli",
                 "codex-exec",
                 "codex-rmcp-client",
+                "codex-message-board-mcp",
             ],
             [
                 package
@@ -1159,6 +1161,18 @@ class CargoValidateTests(unittest.TestCase):
                 "codex-rs/app-server/tests/common/test_app_server.rs",
                 "codex-app-server",
                 ["codex-code-mode-host", "codex-rmcp-client", "codex-cli"],
+                False,
+            ),
+            (
+                "codex-rs/core/tests/suite/scenarios_agent_message_board_http.rs",
+                "codex-core",
+                [
+                    "codex-cli",
+                    "codex-exec",
+                    "codex-code-mode-host",
+                    "codex-rmcp-client",
+                    "codex-message-board-mcp",
+                ],
                 False,
             ),
             (
@@ -1353,6 +1367,7 @@ class CargoValidateTests(unittest.TestCase):
                             "codex-exec",
                             "codex-code-mode-host",
                             "codex-rmcp-client",
+                            "codex-message-board-mcp",
                         ):
                             index = expected_argv.index(prerequisite)
                             self.assertEqual("-p", expected_argv[index - 1])
@@ -5722,6 +5737,7 @@ class CargoValidateTests(unittest.TestCase):
                 "codex-exec",
                 "codex-code-mode-host",
                 "codex-rmcp-client",
+                "codex-message-board-mcp",
             ],
             [
                 package

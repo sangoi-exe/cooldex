@@ -169,7 +169,7 @@ async fn root_denial_and_interruption_retain_input_and_grants_span_execution() -
     assert!(pending.is_closed());
 
     responses::mount_function_call_agent_response(&server, "hold", "{}", "hold_turn").await;
-    let (_, grant) = start(&test, &mut attempts, "Continue the work.").await?;
+    let (granted_turn_id, grant) = start(&test, &mut attempts, "Continue the work.").await?;
     let released = CancellationToken::new();
     assert!(
         grant
@@ -191,8 +191,17 @@ async fn root_denial_and_interruption_retain_input_and_grants_span_execution() -
             },
         })
         .await?;
-    wait_for_successful_turn(&test.codex).await;
-    assert!(released.is_cancelled());
+    let event = wait_for_event(
+        &test.codex,
+        |event| matches!(event, EventMsg::TurnComplete(done) if done.turn_id == granted_turn_id),
+    )
+    .await;
+    assert!(
+        matches!(&event, EventMsg::TurnComplete(done) if done.error.is_none()),
+        "turn failed: {event:?}"
+    );
+    // Merge-safety anchor: the fork retains the task through terminal delivery, so its admission guard may release afterward.
+    tokio::time::timeout(Duration::from_secs(10), released.cancelled()).await?;
     insta::assert_snapshot!(
         "retained_input_after_admission",
         context_snapshot::format_request_history_snapshot(

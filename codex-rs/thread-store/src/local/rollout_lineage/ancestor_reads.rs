@@ -60,6 +60,7 @@ impl AncestorReads {
         }
     }
 
+    // Merge-safety anchor: ancestors use bounded prefix readers, leaves stay unbounded, and ancestor open errors are recorded for alternate-copy retries.
     pub(in crate::local) async fn open_line_reader(
         &self,
         path: &Path,

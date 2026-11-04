@@ -707,10 +707,10 @@ pub(crate) enum AppEvent {
     /// Attach a conversation through the registered backend that owns it.
     ResumeBackendSession(crate::resume_picker::SessionTarget),
 
-    /// Archive the current active main thread and return to the command center.
+    /// Archive the current active main thread; on success, InstanceChild exits and supported targets return to the command center.
     ArchiveCurrentThread,
 
-    /// Permanently delete the current active main thread and return to the command center.
+    /// Permanently delete the current active main thread; on success, InstanceChild exits and supported targets return to the command center.
     DeleteCurrentThread,
 
     /// Fork the current session into a new thread, optionally assigning it a name.
