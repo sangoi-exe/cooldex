@@ -100,6 +100,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-mcp": "codex-mcp",
             "codex-memories-read": "memories/read",
             "codex-message-board": "message-board",
+            "codex-message-board-mcp": "message-board-mcp",
             "codex-message-history": "message-history",
             "codex-mermaid": "mermaid",
             "codex-model-provider": "model-provider",
@@ -194,6 +195,12 @@ class CargoValidateTests(unittest.TestCase):
             elif package_name == "codex-multi-env-copy-file":
                 packages[-1]["targets"] = [
                     {"kind": ["lib"], "test": False, "doctest": False},
+                    {"kind": ["test"], "test": True, "doctest": False},
+                ]
+            elif package_name == "codex-message-board-mcp":
+                packages[-1]["targets"] = [
+                    {"kind": ["lib"], "test": False, "doctest": False},
+                    {"kind": ["bin"], "test": False, "doctest": False},
                     {"kind": ["test"], "test": True, "doctest": False},
                 ]
             elif package_name in {"codex-guardian-v3", "codex-utils-redacted-string"}:
@@ -1560,7 +1567,11 @@ class CargoValidateTests(unittest.TestCase):
             "standard",
             "--test-filter",
             "test(=portable_case)",
-            *(argument for pair in filters for argument in ("--wsl-test-filter", *pair)),
+            *(
+                argument
+                for pair in filters
+                for argument in ("--wsl-test-filter", *pair)
+            ),
             "--python-test",
             "validate-tests",
             "CargoValidateTests.test_first",
@@ -1677,7 +1688,9 @@ class CargoValidateTests(unittest.TestCase):
                     plan = self.plan_json(*file_args, "--mode", "standard", *focus)
                 self.assertNotIn("windows_runtime", plan)
                 self.assertFalse(
-                    any(command["platform"] == "windows" for command in plan["commands"])
+                    any(
+                        command["platform"] == "windows" for command in plan["commands"]
+                    )
                 )
                 self.assertTrue(
                     any("caller-selected" in warning for warning in plan["warnings"])
@@ -1876,7 +1889,10 @@ class CargoValidateTests(unittest.TestCase):
                 action="plan",
                 stage="validation",
                 mode="standard",
-                files=["codex-rs/linux-sandbox/Cargo.toml", "scripts/cargo-validate.py"],
+                files=[
+                    "codex-rs/linux-sandbox/Cargo.toml",
+                    "scripts/cargo-validate.py",
+                ],
                 explicit_surfaces=[],
                 repo_root=self.repo_root,
                 config=config,
@@ -1889,7 +1905,11 @@ class CargoValidateTests(unittest.TestCase):
                 {"wsl_test_filters": [("codex-linux-sandbox", "test(=first)")]},
                 {"wsl_test_filters": [("codex-linux-sandbox", "test(=second)")]},
                 {"python_tests": [("validate-tests", "CargoValidateTests.test_first")]},
-                {"python_tests": [("validate-tests", "CargoValidateTests.test_second")]},
+                {
+                    "python_tests": [
+                        ("validate-tests", "CargoValidateTests.test_second")
+                    ]
+                },
             )
         ]
         self.assertEqual(
@@ -1904,7 +1924,9 @@ class CargoValidateTests(unittest.TestCase):
             for plan in plans[:2]
         ]
         python_commands = [
-            next(command for command in plan.commands if command.kind == "validate-tests")
+            next(
+                command for command in plan.commands if command.kind == "validate-tests"
+            )
             for plan in plans[2:]
         ]
         for selected in (wsl_commands, python_commands):
@@ -5995,6 +6017,12 @@ class CargoValidateTests(unittest.TestCase):
                 "codex-rs/message-board/src/local/connection.rs",
                 "codex-rs/message-board/tests/local_board.rs",
             ),
+            "codex-message-board-mcp": (
+                "codex-rs/message-board-mcp/Cargo.toml",
+                "codex-rs/message-board-mcp/src/lib.rs",
+                "codex-rs/message-board-mcp/src/main.rs",
+                "codex-rs/message-board-mcp/tests/startup.rs",
+            ),
             "codex-multi-env-copy-file": (
                 "codex-rs/ext/multi-env-copy-file/Cargo.toml",
                 "codex-rs/ext/multi-env-copy-file/src/extension.rs",
@@ -6046,6 +6074,83 @@ class CargoValidateTests(unittest.TestCase):
                         ["just", "clippy-strict", "-p", package_name],
                         self.command_lines(plan),
                     )
+
+    def test_message_board_plugin_inputs_select_direct_follower_packages(self) -> None:
+        paths = (
+            "codex-rs/message-board-mcp/plugin/.codex-plugin/plugin.json",
+            "codex-rs/message-board-mcp/plugin/.mcp.json",
+        )
+        expected_packages = ["codex-core", "codex-message-board-mcp"]
+        cargo_check = ["./scripts/cargo-guard.sh", "cargo", "check", "-p"]
+        normal_filter = None
+        cases = [(path, "standard") for path in paths] + [(paths[0], "strict")]
+        for file_path, mode in cases:
+            with self.subTest(file_path=file_path, mode=mode):
+                plan = self.plan_json("--file", file_path, "--mode", mode)
+                self.assertEqual([file_path], plan["changed_files"])
+                self.assertEqual([], plan["warnings"])
+                self.assertEqual(expected_packages, plan["selected_packages"])
+                self.assertEqual(["cli"], plan["selected_surfaces"])
+                self.assertEqual(["runtime"], plan["flags"])
+                native = next(
+                    command
+                    for command in plan["commands"]
+                    if command["kind"] == "windows-nextest-packages"
+                )
+                argv = native["argv"]
+                if (file_path, mode) == (paths[0], "standard"):
+                    normal_filter = argv[argv.index("-E") + 1]
+                for package in expected_packages:
+                    self.assertIn([*cargo_check, package], self.command_lines(plan))
+                    self.assertIn(f"package({package})", argv[argv.index("-E") + 1])
+
+        self.assertIsNotNone(normal_filter)
+        test_filter = "test(=synthetic_plugin_case)"
+        focused = self.plan_json(
+            "--file", paths[0], "--mode", "standard", "--test-filter", test_filter
+        )
+        self.assertEqual(expected_packages, focused["selected_packages"])
+        focused_native = next(
+            command
+            for command in focused["commands"]
+            if command["kind"] == "windows-nextest-packages"
+        )
+        focused_argv = focused_native["argv"]
+        self.assertEqual(
+            f"{normal_filter} & ({test_filter})",
+            focused_argv[focused_argv.index("-E") + 1],
+        )
+        self.assertFalse(
+            any(
+                command["resource_profile"] == "package_test"
+                or command["argv"][:1] == ["python3"]
+                for command in focused["commands"]
+            )
+        )
+        python_case = "CargoValidateTests.test_synthetic"
+        python_focused = self.plan_json(
+            "--file",
+            paths[0],
+            "--file",
+            "scripts/cargo-validate.py",
+            "--mode",
+            "standard",
+            "--python-test",
+            "validate-tests",
+            python_case,
+        )
+        self.assertEqual(expected_packages, python_focused["selected_packages"])
+        self.assertFalse(
+            any(
+                command["kind"] == "windows-nextest-packages"
+                or command["resource_profile"] == "package_test"
+                for command in python_focused["commands"]
+            )
+        )
+        self.assertIn(
+            ["python3", "scripts/test-cargo-validate.py", python_case],
+            self.command_lines(python_focused),
+        )
 
     def test_deleted_unowned_rust_path_does_not_block_current_workspace_validation(
         self,
@@ -6277,7 +6382,7 @@ class CargoValidateTests(unittest.TestCase):
     def test_unmapped_durable_paths_fail_loudly_for_plan_and_verify(self) -> None:
         for file_path in (
             ".github/workflows/unmapped.yml",
-            "scripts/test-remote-env.sh",
+            "scripts/test-unmapped-env.sh",
             "scripts/install/unmapped.sh",
             "sdk/python/unmapped.py",
             "sdk/typescript/src/unmapped.ts",
@@ -6382,6 +6487,7 @@ class CargoValidateTests(unittest.TestCase):
             ".cargo/config.toml",
             "codex-rs/.cargo/config.toml",
             "codex-rs/agent-message-board-client/README.md",
+            "codex-rs/message-board-mcp/README.md",
         ):
             with self.subTest(file_path=file_path):
                 plan = self.plan_json("--file", file_path, "--mode", "standard")
@@ -6407,6 +6513,7 @@ class CargoValidateTests(unittest.TestCase):
         for file_path in (
             ".bazelrc",
             ".bazelversion",
+            ".github/scripts/run_bazel_with_buildbuddy.py",
             ".github/scripts/rusty_v8_bazel.py",
             ".github/scripts/test_rusty_v8_bazel.py",
             "bazel/extensions/codex_release_archive.bzl",
@@ -6555,17 +6662,22 @@ class CargoValidateTests(unittest.TestCase):
             ".github/scripts/check_github_canary.py",
             ".github/scripts/compute-bazel-windows-path.ps1",
             ".github/scripts/contract_releases.py",
+            ".github/scripts/fixtures/codex-0.167.0-alpha.2-assets.txt",
+            ".github/scripts/macos-signing/codex-exec-server.entitlements.plist",
             ".github/scripts/macos-signing/provisioned_macos_cli_package.py",
+            ".github/scripts/macos-signing/sign_macos_cli_package.py",
             ".github/scripts/macos-signing/sign_macos_code.sh",
             ".github/scripts/macos-signing/test_sign_macos_cli_package.py",
             ".github/scripts/npm_alpha_tag.py",
             ".github/scripts/publish_r2_release.py",
             ".github/scripts/releases.py",
             ".github/scripts/resolve_exec_server_releases.py",
+            ".github/scripts/run-argument-comment-lint-bazel.sh",
             ".github/scripts/run-bazel-ci.sh",
             ".github/scripts/select_windows_bazel_targets.py",
             ".github/scripts/test_contract_releases.py",
             ".github/scripts/test_releases.py",
+            ".github/scripts/test_run_bazel_with_buildbuddy.py",
             ".github/scripts/test_select_windows_bazel_targets.py",
             ".github/scripts/test_v8_canary_changes.py",
             ".github/scripts/v8_canary_changes.py",
@@ -6574,6 +6686,7 @@ class CargoValidateTests(unittest.TestCase):
             ".github/scripts/voice_windows_tools.py",
             ".github/workflows/bazel.yml",
             ".github/workflows/blob-size-policy.yml",
+            ".github/workflows/blocking-ci.yml",
             ".github/workflows/cargo-deny.yml",
             ".github/workflows/issue-labeler.yml",
             ".github/workflows/python-runtime-build.yml",
@@ -6595,7 +6708,10 @@ class CargoValidateTests(unittest.TestCase):
             ".github/workflows/v8-canary.yml",
             ".nvmrc",
             "codex-cli/bin/codex.js",
+            "codex-cli/scripts/README.md",
+            "codex-cli/scripts/build_npm_package.py",
             "codex-cli/tests/exit-status.test.mjs",
+            "codex-cli/tests/test_build_npm_package.py",
             "codex-rs/.cargo/audit.toml",
             "codex-rs/deny.toml",
             "codex-rs/docs/bazel.md",
@@ -6607,6 +6723,7 @@ class CargoValidateTests(unittest.TestCase):
             "package.json",
             "pnpm-lock.yaml",
             "scripts/codex_package/README.md",
+            "scripts/codex_package/cargo.py",
             "scripts/codex_package/cli.py",
             "scripts/codex_package/dotslash.py",
             "scripts/codex_package/layout.py",
@@ -6614,11 +6731,13 @@ class CargoValidateTests(unittest.TestCase):
             "scripts/codex_package/smoke_tests/test_codex_package.py",
             "scripts/codex_package/symbols.py",
             "scripts/codex_package/targets.py",
+            "scripts/codex_package/test_cargo.py",
             "scripts/codex_package/test_layout.py",
             "scripts/install/install.ps1",
             "scripts/install/install.sh",
             "scripts/install/test_install_sh.py",
             "scripts/mcp_conformance/README.md",
+            "scripts/test-remote-env.sh",
             "sdk/python/docs/api-reference.md",
             "sdk/python/pyproject.toml",
             "sdk/python/tests/requirements-uv.txt",
@@ -6637,13 +6756,12 @@ class CargoValidateTests(unittest.TestCase):
             "tools/argument-comment-lint/README.md",
             "tools/argument-comment-lint/argument-comment-lint",
             "tools/argument-comment-lint/rust-toolchain",
+            "tools/argument-comment-lint/test-with-clippy-compat.sh",
             "tools/argument-comment-lint/ui/uncommented_literal.stderr",
             "tools/argument-comment-lint/wrapper_common.py",
             "CHANGELOG.md",
             "third_party/v8/README.md",
             "third_party/v8/native_windows_link_probe.c",
-            "third_party/voice/BUILD.bazel",
-            "third_party/voice/native.bzl",
         ):
             with self.subTest(file_path=file_path):
                 plan = self.plan_json("--file", file_path, "--mode", "standard")
@@ -6652,6 +6770,61 @@ class CargoValidateTests(unittest.TestCase):
                 self.assertEqual([], plan["selected_packages"])
                 self.assertEqual([], plan["selected_surfaces"])
                 self.assertEqual([], self.command_lines(plan))
+
+    def test_voice_external_inputs_warn_without_selecting_voice_execution(self) -> None:
+        warning = "codex-voice-host validation is excluded and remains unvalidated"
+        paths = (
+            "third_party/voice/BUILD.bazel",
+            "third_party/voice/cargo-ci/produce/action.yml",
+            "third_party/voice/cargo-ci/setup/action.yml",
+            "third_party/voice/cargo_ci.py",
+            "third_party/voice/native.bzl",
+            "third_party/voice/test_cargo_ci.py",
+        )
+        representative = "third_party/voice/cargo_ci.py"
+        prep_plan = self.action_json(
+            "prep-plan", "--file", representative, "--mode", "full"
+        )
+        self.assertEqual(["codex-voice-host"], prep_plan["selected_packages"])
+        self.assertEqual(
+            [warning + ", including in the full native Windows workspace aggregate"],
+            prep_plan["warnings"],
+        )
+        self.assertEqual([], self.command_lines(prep_plan))
+        cases = [(path, "standard") for path in paths] + [
+            (representative, mode) for mode in ("quick", "strict", "full")
+        ]
+        for file_path, mode in cases:
+            with self.subTest(file_path=file_path, mode=mode):
+                plan = self.plan_json("--file", file_path, "--mode", mode)
+                self.assertEqual([file_path], plan["changed_files"])
+                self.assertEqual(["codex-voice-host"], plan["selected_packages"])
+                self.assertEqual([], plan["selected_surfaces"])
+                self.assertEqual([], plan["flags"])
+                expected_warning = warning
+                if mode == "full":
+                    expected_warning += (
+                        ", including in the full native Windows workspace aggregate"
+                    )
+                self.assertEqual([expected_warning], plan["warnings"])
+                if mode != "full":
+                    self.assertEqual([], self.command_lines(plan))
+                else:
+                    aggregate = next(
+                        command
+                        for command in plan["commands"]
+                        if command["kind"] == "windows-nextest-workspace"
+                    )
+                    pairs = list(zip(aggregate["argv"], aggregate["argv"][1:]))
+                    self.assertIn(("--exclude", "codex-voice-host"), pairs)
+                    self.assertNotIn(("-p", "codex-voice-host"), pairs)
+                    self.assertFalse(
+                        any(
+                            "codex-voice-host" in command["argv"]
+                            for command in plan["commands"]
+                            if command is not aggregate
+                        )
+                    )
 
     def test_resource_profile_env_includes_adaptive_job_contract(self) -> None:
         plan = self.plan_json(

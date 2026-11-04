@@ -16,23 +16,26 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=d6b24ffe984752db):
-        - namespace/functions; hash=cb06abd077827951
+00:additional_tools/developer (2; hash=f1d0adb3566d1b59):
+        - namespace/functions; hash=dfb4b8684addc20d
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
-          - function/recall
           - function/request_user_input
           - function/new_context
           - function/get_context_remaining
           - custom/apply_patch
           - function/view_image
-        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=400cd6ac61d524a9
+        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer:
-    <PERMISSIONS_INSTRUCTIONS>
+02:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        </tools>
 03:message/developer[3]:
     [01] <context_window>
     [02]
@@ -54,61 +57,26 @@ Settings:
 ## Window 2 (after request 2: input diverged at item 03)
 Settings: same as window 1
 -- request 3 (turn) --
-00:additional_tools/developer (2; hash=d6b24ffe984752db):
-        - namespace/functions; hash=cb06abd077827951
+00:additional_tools/developer (2; hash=f1d0adb3566d1b59):
+        - namespace/functions; hash=dfb4b8684addc20d
           - custom/exec
           - function/wait
           - function/exec_command
           - function/write_stdin
-          - function/recall
           - function/request_user_input
           - function/new_context
           - function/get_context_remaining
           - custom/apply_patch
           - function/view_image
-        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=400cd6ac61d524a9
+        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/developer:
-    <PERMISSIONS_INSTRUCTIONS>
-03:message/developer[3]:
-    [01] <context_window>
-    [02]
-        Agent name: /root
-        First context window id: <UUID 1>
-        Current context window id: <UUID 2>
-        Previous context window id: <UUID 1>
-
-    [03] </context_window>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
-05:message/developer:
-    <POST_COMPACT_RECOVERY>
-06:message/user:
-    <ENVIRONMENT_CONTEXT>
-07:message/user:
-    Continue in the new window with incremental tools.
-
-## Window 3 (after request 3: input diverged at item 05)
-Settings: same as window 1
--- request 4 (turn) --
-00:additional_tools/developer (2; hash=d6b24ffe984752db):
-        - namespace/functions; hash=cb06abd077827951
-          - custom/exec
-          - function/wait
-          - function/exec_command
-          - function/write_stdin
-          - function/recall
-          - function/request_user_input
-          - function/new_context
-          - function/get_context_remaining
-          - custom/apply_patch
-          - function/view_image
-        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=400cd6ac61d524a9
-01:message/developer:
-    <MODEL_INSTRUCTIONS>
-02:message/developer:
-    <PERMISSIONS_INSTRUCTIONS>
+02:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        </tools>
 03:message/developer[3]:
     [01] <context_window>
     [02]
@@ -124,6 +92,7 @@ Settings: same as window 1
     <ENVIRONMENT_CONTEXT>
 06:message/user:
     Continue in the new window with incremental tools.
+-- request 4 (turn) --
 07:message/user:
     <ENVIRONMENT_CONTEXT>
 08:message/user:

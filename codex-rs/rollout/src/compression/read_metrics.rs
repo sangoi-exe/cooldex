@@ -122,3 +122,44 @@ impl Drop for ReadMetrics {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::io;
+
+    use pretty_assertions::assert_eq;
+
+    // Merge-safety anchor: a physical short read of a bounded prefix is a failure, not EOF.
+    #[tokio::test]
+    async fn short_prefix_records_failure_after_first_line() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let path = home.path().join("short.jsonl");
+        std::fs::write(&path, b"first\n")?;
+
+        let mut reader = crate::open_rollout_prefix_line_reader(&path, 7).await?;
+        assert_eq!(reader.next_line().await?.as_deref(), Some("first"));
+        assert!(reader.metrics.failure.is_none());
+        assert_eq!(
+            reader.next_line().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        let failure = reader.metrics.failure.as_ref().expect("read failure");
+        assert_eq!(
+            (
+                failure.stage,
+                failure.error_kind,
+                failure.reason,
+                failure.read_progress,
+                reader.metrics.reached_eof,
+            ),
+            (
+                "read",
+                "unexpected_eof",
+                "stream_error",
+                "after_first_line",
+                false
+            )
+        );
+        Ok(())
+    }
+}

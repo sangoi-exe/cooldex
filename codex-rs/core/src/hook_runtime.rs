@@ -768,6 +768,8 @@ pub(crate) async fn record_pending_input(
             client_id,
             metadata,
         } => {
+            // Merge-safety anchor: prompt telemetry can contain full text, so emit it once for each selected user input before the durable admission branch can return.
+            turn_context.session_telemetry.user_prompt(&content);
             let awaiting_admission = client_id.as_deref().is_some_and(|client_id| {
                 sess.pending_user_message_admissions
                     .contains_client_id(client_id)

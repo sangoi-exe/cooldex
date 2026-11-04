@@ -254,10 +254,25 @@ async fn local_lane_packages_are_isolated_and_pinned() {
 
 #[tokio::test]
 async fn selected_cdx_dev_package_uses_only_its_managed_domain() {
+    use std::os::unix::fs::PermissionsExt;
+
     let temp = tempfile::TempDir::new().expect("temp");
     let home = temp.path().join("home");
     let source = home.join("packages/local-cdx-dev/releases/source");
     let source_bin = package(&source, "0.153.0");
+    let source_exec_server = source.join("bin/codex-exec-server");
+    codex_utils_cargo_bin::write_executable(&source_exec_server, "executor fixture")
+        .expect("source executor");
+    let manifest_path = source.join("codex-package.json");
+    let mut manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&manifest_path).expect("source manifest"))
+            .expect("parse source manifest");
+    manifest["execServer"] = "bin/codex-exec-server".into();
+    std::fs::write(
+        &manifest_path,
+        serde_json::to_vec(&manifest).expect("serialize manifest"),
+    )
+    .expect("write source manifest");
     let daemon = local_daemon(&home, LocalPackageLane::CdxDev);
 
     prepare_from_package(
@@ -290,6 +305,28 @@ async fn selected_cdx_dev_package_uses_only_its_managed_domain() {
         std::fs::read(selected.join("bin/codex")).expect("managed cdx-dev binary"),
         std::fs::read(&source_bin).expect("source cdx-dev binary")
     );
+    let managed_exec_server = selected.join("bin/codex-exec-server");
+    assert_eq!(
+        std::fs::read(&managed_exec_server).expect("managed executor"),
+        std::fs::read(&source_exec_server).expect("source executor")
+    );
+    let source_mode = std::fs::metadata(&source_exec_server)
+        .expect("source executor metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    let managed_mode = std::fs::metadata(&managed_exec_server)
+        .expect("managed executor metadata")
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_ne!(source_mode & 0o111, 0);
+    assert_eq!(managed_mode, source_mode);
+    let managed_manifest: serde_json::Value = serde_json::from_slice(
+        &std::fs::read(selected.join("codex-package.json")).expect("managed manifest"),
+    )
+    .expect("parse managed manifest");
+    assert_eq!(managed_manifest["execServer"], "bin/codex-exec-server");
     for resource in [
         "codex-resources/codex-computer-use-mcp",
         "codex-resources/nested/runtime",
@@ -630,6 +667,8 @@ async fn broken_selection_is_not_a_missing_installation() {
             .to_string()
             .contains("repair the existing installation")
     );
+    let start_error = daemon.start(&BTreeMap::new()).await.unwrap_err();
+    assert_eq!(start_error.failure_reason(), "install");
     assert_eq!(
         std::fs::read_link(current).unwrap(),
         PathBuf::from("missing-release")

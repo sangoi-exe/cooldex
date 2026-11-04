@@ -29,9 +29,13 @@ where
             let file = lines.into_inner().into_inner().into_std().await;
             io::BufReader::new(Box::new(file) as Box<dyn io::Read + Send>).lines()
         }
-        RolloutLineReaderInner::Blocking(Some(lines)) => lines,
+        // Merge-safety anchor: unbounded scans may transfer the buffer into a lines iterator, but bounded readers retain it for a raw finish.
+        RolloutLineReaderInner::Blocking(Some(reader)) => reader.lines(),
         RolloutLineReaderInner::Blocking(None) => {
             return Err(io::Error::other("compressed rollout reader is busy"));
+        }
+        RolloutLineReaderInner::PlainPrefix(_) | RolloutLineReaderInner::BlockingPrefix(_) => {
+            unreachable!("the unbounded opener cannot return a prefix reader");
         }
     };
     scan_lines(lines, reader.metrics, read).await

@@ -12,8 +12,12 @@ use crate::keymap::keymap_action_ids;
 mod select_mode;
 
 impl App {
-    pub(super) fn should_recover_vim_insert_escape(&self, key_event: KeyEvent) -> bool {
-        let active_contexts = self.active_keymap_contexts();
+    pub(super) fn should_recover_vim_insert_escape(
+        &self,
+        tui: &tui::Tui,
+        key_event: KeyEvent,
+    ) -> bool {
+        let active_contexts = self.key_chord_contexts(tui);
         let rename_active = self
             .chat_widget
             .selected_index_for_active_view(AGENTS_OVERVIEW_VIEW_ID)
@@ -92,6 +96,7 @@ impl App {
         if self.overlay.is_none() && self.chat_widget.handle_quick_dial_menu(key_event) {
             return None;
         }
+        let contexts = self.key_chord_contexts(tui);
         let select_mode_chord = self.select_mode_owns_chord(tui, key_event);
         if (matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.owns_interaction_key(key_event))
             || (tui.is_owned_screen()
@@ -103,36 +108,43 @@ impl App {
                     || crate::transcript_view::JumpTarget::from_key(key_event).is_none())))
             && !select_mode_chord
         {
-            let close_chord = tui.is_owned_screen()
+            let close = tui.is_owned_screen()
                 && self.overlay.is_none()
                 && self.transcript_view.is_detailed()
                 && !self.transcript_view.has_active_interaction()
-                && !self.backtrack.overlay_preview_active
-                && match self.key_chord_matcher.clone().advance(
-                    key_event,
-                    &self.keymap.chords,
-                    self.active_keymap_contexts(),
-                ) {
-                    crate::keymap::KeyChordMatch::Completed(event) => {
-                        self.keymap.pager.close_transcript.is_pressed(event)
-                    }
-                    crate::keymap::KeyChordMatch::Pending(prefix) => {
-                        self.keymap.chords.bindings.iter().any(|binding| {
-                            binding.action.context == crate::keymap::KeymapContext::Pager
-                                && binding.action.action == "close_transcript"
-                                && binding.chord.prefix == prefix
-                        })
-                    }
-                    crate::keymap::KeyChordMatch::PassThrough
-                    | crate::keymap::KeyChordMatch::Cancelled
-                    | crate::keymap::KeyChordMatch::Ignored => false,
-                };
-            if !close_chord {
+                && !self.backtrack.overlay_preview_active;
+            let allowed = |action: crate::keymap::KeymapActionId| {
+                (close
+                    && action.context == crate::keymap::KeymapContext::Pager
+                    && action.action == "close_transcript")
+                    || (action.is_side_pane() && contexts.contains_action(action))
+            };
+            let chord = match self.key_chord_matcher.clone().advance(
+                key_event,
+                &self.keymap.chords,
+                contexts,
+            ) {
+                crate::keymap::KeyChordMatch::Completed(event) => {
+                    self.keymap.chords.bindings.iter().any(|binding| {
+                        allowed(binding.action)
+                            && crate::keymap::dispatch_event(binding.action) == Some(event)
+                    })
+                }
+                crate::keymap::KeyChordMatch::Pending(prefix) => self
+                    .keymap
+                    .chords
+                    .bindings
+                    .iter()
+                    .any(|binding| binding.chord.prefix == prefix && allowed(binding.action)),
+                crate::keymap::KeyChordMatch::PassThrough
+                | crate::keymap::KeyChordMatch::Cancelled
+                | crate::keymap::KeyChordMatch::Ignored => false,
+            };
+            if !chord {
                 self.cancel_pending_key_chord();
                 return Some(key_event);
             }
         }
-        let contexts = self.active_keymap_contexts();
         let was_pending = self.key_chord_matcher.is_pending();
         if !was_pending
             && contexts.is_warnings()
@@ -184,7 +196,7 @@ impl App {
             }
             crate::keymap::KeyChordMatch::Completed(dispatch_event) => {
                 self.set_key_chord_hint_override(/*items*/ None);
-                // Keep the real key so the newly opened config editor ignores it until release.
+                // A view transition needs the physical completion key to suppress held input.
                 self.routed_key_activation = Some(KeyBinding::from_event(key_event));
                 Some(dispatch_event)
             }
@@ -196,11 +208,11 @@ impl App {
         }
     }
 
-    pub(super) fn expire_pending_key_chord(&mut self) {
+    pub(super) fn expire_pending_key_chord(&mut self, tui: &tui::Tui) {
         if self.chat_widget.take_key_chord_reset() {
             self.cancel_pending_key_chord();
         }
-        let contexts = self.active_keymap_contexts();
+        let contexts = self.key_chord_contexts(tui);
         if self.key_chord_matcher.expire(contexts) {
             self.set_key_chord_hint_override(/*items*/ None);
         }
@@ -223,6 +235,19 @@ impl App {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .key_chord_hint = items.clone();
         self.chat_widget.set_footer_hint_override(items);
+    }
+
+    fn key_chord_contexts(&self, tui: &tui::Tui) -> crate::keymap::KeymapContextSet {
+        let contexts = self.active_keymap_contexts();
+        if !self.main_composer_shortcut_available(tui) {
+            return contexts;
+        }
+        let contexts = contexts.with_main_composer_focus();
+        if self.side_pane_switch_available() {
+            contexts.with_side_pane()
+        } else {
+            contexts
+        }
     }
 
     pub(super) fn active_keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
@@ -407,21 +432,42 @@ impl App {
         if self.chat_widget.fork_in_progress {
             return;
         }
+        if self.chat_widget.has_provider_error()
+            && self.overlay.is_none()
+            && self.chat_widget.no_modal_or_popup_active()
+            && key_event.kind == KeyEventKind::Press
+            && key_event.modifiers == KeyModifiers::NONE
+        {
+            match key_event.code {
+                KeyCode::Char('c') if self.chat_widget.rollout_path().is_some() => {
+                    if let Some(thread_id) = self.chat_widget.thread_id() {
+                        self.app_event_tx
+                            .send(AppEvent::ContinueProviderChat { thread_id });
+                    }
+                    return;
+                }
+                KeyCode::Char('n') => {
+                    self.app_event_tx.send(AppEvent::NewSession { name: None });
+                    return;
+                }
+                KeyCode::Esc => {
+                    self.app_event_tx.send(AppEvent::OpenResumePicker);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if self.chat_widget.is_external_writer_view()
             && self.overlay.is_none()
             && self.chat_widget.no_modal_or_popup_active()
             && key_event.kind == KeyEventKind::Press
         {
             let modifiers = key_event.modifiers;
-            if key_event.code == KeyCode::Esc
-                && modifiers == KeyModifiers::NONE
-                && self.app_server_target.supports_command_center()
-            {
+            if key_event.code == KeyCode::Esc && modifiers == KeyModifiers::NONE {
                 self.open_agents_overview(app_server);
                 return;
             }
             let quit = match key_event.code {
-                KeyCode::Esc => modifiers == KeyModifiers::NONE,
                 KeyCode::Char('q' | 'Q') => {
                     modifiers == KeyModifiers::NONE || modifiers == KeyModifiers::SHIFT
                 }
@@ -525,12 +571,7 @@ impl App {
             let mut running_side_thread_id =
                 running_thread_id.filter(|thread_id| self.side_threads.contains_key(thread_id));
             if running_side_thread_id.is_none() {
-                for thread_id in self.side_threads.keys().copied() {
-                    if self.active_turn_id_for_thread(thread_id).await.is_some() {
-                        running_side_thread_id = Some(thread_id);
-                        break;
-                    }
-                }
+                running_side_thread_id = self.running_side_thread_id().await;
             }
             if running_thread_id.is_none() {
                 running_thread_id = running_side_thread_id;
@@ -626,7 +667,6 @@ impl App {
                 && key_event.code == KeyCode::Left
                 && key_event.modifiers == KeyModifiers::NONE
                 && self.chat_widget.agents_navigation_key_available()
-                && self.app_server_target.supports_command_center()
             {
                 self.open_agents_overview(app_server);
             }
@@ -772,8 +812,7 @@ impl App {
                 self.chat_widget
                     .add_error_message(format!("Failed to clear terminal UI: {err}"));
             } else {
-                self.reset_app_ui_state_after_clear();
-                self.queue_clear_ui_header(tui);
+                self.start_cleared_display(tui);
                 tui.frame_requester().schedule_frame();
             }
             return true;
@@ -793,6 +832,7 @@ impl App {
 
     pub(crate) fn should_handle_backtrack_esc(&self, key_event: KeyEvent) -> bool {
         !self.chat_widget.is_external_writer_view()
+            && !self.chat_widget.has_provider_error()
             && !self.chat_widget.side_conversation_active()
             && !self.chat_widget.shortcut_overlay_visible()
             && self.chat_widget.is_normal_backtrack_mode()

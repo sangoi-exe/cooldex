@@ -7,6 +7,7 @@ use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_rollout::RolloutItem;
 
 use super::LocalThreadStore;
+use super::rollout_lineage::AncestorReads;
 use super::thread_rollout_resolver;
 use crate::LoadThreadHistoryParams;
 use crate::ThreadStoreError;
@@ -62,47 +63,54 @@ pub(super) async fn load_latest_thread_settings_snapshot(
     let lineage = store
         .resolve_rollout_lineage(params.thread_id, Some(path))
         .await?;
-    let mut latest_snapshot = None;
-    for segment in lineage.segments() {
-        if let Some(snapshot) = scan_segment_for_latest_thread_settings(
-            params.thread_id,
-            segment.rollout_path.as_path(),
-            segment.end_ordinal(),
-        )
-        .await?
-        {
-            latest_snapshot = Some(snapshot);
-        }
-    }
-    Ok(latest_snapshot)
+    let thread_id = params.thread_id;
+    lineage
+        .read_with_fallback(store, move |lineage| async move {
+            let mut latest_snapshot = None;
+            for segment in lineage.segments() {
+                if let Some(snapshot) = scan_segment_for_latest_thread_settings(
+                    thread_id,
+                    segment.rollout_path.as_path(),
+                    segment.end_ordinal(),
+                    &lineage.reads,
+                )
+                .await?
+                {
+                    latest_snapshot = Some(snapshot);
+                }
+            }
+            Ok(latest_snapshot)
+        })
+        .await
 }
 
 async fn scan_segment_for_latest_thread_settings(
     thread_id: ThreadId,
     rollout_path: &Path,
     end_ordinal_exclusive: Option<u64>,
+    reads: &AncestorReads,
 ) -> ThreadStoreResult<Option<ThreadSettingsSnapshot>> {
-    let mut reader = codex_rollout::open_rollout_line_reader(rollout_path)
-        .await
-        .map_err(|err| ThreadStoreError::Internal {
-            message: format!(
-                "failed to open thread settings lineage segment {}: {err}",
-                rollout_path.display()
-            ),
-        })?;
-    let mut latest_snapshot = None;
-
-    while let Some(raw_line) =
-        reader
-            .next_line()
+    let mut reader =
+        reads
+            .open_line_reader(rollout_path)
             .await
             .map_err(|err| ThreadStoreError::Internal {
                 message: format!(
-                    "failed to read thread settings lineage segment {}: {err}",
+                    "failed to open thread settings lineage segment {}: {err}",
                     rollout_path.display()
                 ),
-            })?
-    {
+            })?;
+    let mut latest_snapshot = None;
+
+    while let Some(raw_line) = reader.next_line().await.map_err(|err| {
+        reads.record_failure(rollout_path);
+        ThreadStoreError::Internal {
+            message: format!(
+                "failed to read thread settings lineage segment {}: {err}",
+                rollout_path.display()
+            ),
+        }
+    })? {
         let raw_line = raw_line.trim();
         if raw_line.is_empty() {
             continue;
@@ -137,6 +145,19 @@ async fn scan_segment_for_latest_thread_settings(
         {
             latest_snapshot = Some(event.thread_settings);
         }
+    }
+
+    // The ordinal stop limits applied records, not validation of the frozen byte prefix.
+    if reads.tracks(rollout_path) {
+        reader.finish_prefix().await.map_err(|err| {
+            reads.record_failure(rollout_path);
+            ThreadStoreError::Internal {
+                message: format!(
+                    "failed to finish thread settings lineage segment {}: {err}",
+                    rollout_path.display()
+                ),
+            }
+        })?;
     }
 
     Ok(latest_snapshot)

@@ -651,7 +651,7 @@ PYTHONPATH="${V8_FIXTURE_DIR}" expect_command_ok just build-local-codex-package-
 assert_file_contains "${CURRENT_LOG}" "cargo-v8\|command=build\|archive=${CURRENT_HOME}/[.]cache/codex/cargo-validation/rusty-v8/archive[.]a[.]gz\|binding=${CURRENT_HOME}/[.]cache/codex/cargo-validation/rusty-v8/binding[.]rs"
 assert_file_contains "${CURRENT_LOG}" "v8\|target=x86_64-unknown-linux-gnu\|cache=${CURRENT_HOME}/[.]cache/codex/cargo-validation/rusty-v8"
 assert_order 'v8\|target=' 'args=build '
-assert_file_contains "${CURRENT_LOG}" 'args=build --target x86_64-unknown-linux-gnu -p codex-cli --bin codex -p codex-code-mode-host --bin codex-code-mode-host -p codex-bwrap --bin bwrap -p codex-computer-use-extension --bin codex-computer-use-mcp \|jobs=4\|'
+assert_file_contains "${CURRENT_LOG}" 'args=build --target x86_64-unknown-linux-gnu -p codex-cli --bin codex -p codex-code-mode-host --bin codex-code-mode-host -p codex-exec-server-cli --bin codex-exec-server -p codex-bwrap --bin bwrap -p codex-computer-use-extension --bin codex-computer-use-mcp \|jobs=4\|'
 assert_file_contains "${CURRENT_OUT}" 'resource-profile: build'
 assert_file_contains "${CURRENT_OUT}" 'cargo-build-jobs: selected=4 cap=12 '
 assert_clean_count 0

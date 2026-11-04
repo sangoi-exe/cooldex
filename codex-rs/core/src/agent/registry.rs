@@ -1,5 +1,6 @@
 use crate::agent::AgentIdentitySnapshot;
 use crate::agent::types::AgentMetadata;
+use crate::config::Config;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
@@ -39,9 +40,10 @@ struct ActiveAgents {
     nickname_reset_count: usize,
 }
 
-/// Thread defaults and executor bindings retained while a child's runtime is unloaded.
+/// Effective configuration and executor bindings retained while a child's runtime is unloaded.
 #[derive(Clone)]
 pub(crate) struct EvictedEnvironments {
+    pub(crate) config: Arc<Config>,
     pub(crate) selections: Vec<TurnEnvironmentSelection>,
     pub(crate) bindings: TurnEnvironmentSnapshot,
 }

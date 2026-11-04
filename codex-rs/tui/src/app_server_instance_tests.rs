@@ -533,7 +533,7 @@ async fn two_instance_children_use_distinct_endpoints_and_reap_cleanly() -> Resu
         .await?
         .expect("second child identity");
 
-    let first_session = crate::app_server_session::AppServerSession::new_instance_child(
+    let mut first_session = crate::app_server_session::AppServerSession::new_instance_child(
         crate::backend_id::BackendId::new(),
         first.client,
         first.supervisor,
@@ -544,7 +544,20 @@ async fn two_instance_children_use_distinct_endpoints_and_reap_cleanly() -> Resu
         second.supervisor,
     );
     assert!(first_session.is_instance_child());
+    assert!(first_session.uses_embedded_app_server());
     assert!(second_session.is_instance_child());
+    let mut picker_view = first_session.request_view();
+    assert!(!picker_view.is_instance_child());
+    assert!(picker_view.instance_child_endpoint().is_none());
+    assert!(picker_view.next_event().await.is_none());
+    let list_params = || codex_app_server_protocol::ThreadLoadedListParams {
+        cursor: None,
+        limit: None,
+    };
+    picker_view.thread_loaded_list(list_params()).await?;
+    picker_view.shutdown().await?;
+    assert!(identity_is_active(&first_identity).await?);
+    first_session.thread_loaded_list(list_params()).await?;
     first_session.shutdown().await?;
     assert!(!identity_is_active(&first_identity).await?);
     assert!(identity_is_active(&second_identity).await?);

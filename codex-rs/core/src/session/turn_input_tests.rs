@@ -1165,6 +1165,7 @@ async fn recipient_daybreak_rejection_does_not_publish_started_input_settings() 
     assert_eq!(
         current_model
             .available_access_programs
+            .as_ref()
             .and_then(|programs| programs.daybreak()),
         Some(CyberAccessProgram::DaybreakBlue)
     );

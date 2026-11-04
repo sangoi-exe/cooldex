@@ -1,5 +1,6 @@
 use std::fs::File;
 use std::io;
+use std::io::BufRead;
 use std::io::Read;
 use std::io::Write;
 use std::path::Path;
@@ -65,11 +66,29 @@ pub(crate) async fn file_modified_time(path: &Path) -> io::Result<Option<time::O
 /// If the requested path disappears during a representation transition, this briefly retries
 /// resolution so callers do not need to know which representation is on disk.
 pub async fn open_rollout_line_reader(path: &Path) -> io::Result<RolloutLineReader> {
+    open_line_reader(path, /*decoded_byte_limit*/ None).await
+}
+
+/// Opens a line reader limited to the first `decoded_byte_limit` original rollout bytes.
+///
+/// The limit includes line endings and UTF-8 bytes. Call [`RolloutLineReader::finish_prefix`] after stopping early to verify the remainder of the prefix without parsing it as lines.
+pub async fn open_rollout_prefix_line_reader(
+    path: &Path,
+    decoded_byte_limit: u64,
+) -> io::Result<RolloutLineReader> {
+    open_line_reader(path, Some(decoded_byte_limit)).await
+}
+
+// Merge-safety anchor: prefix limits apply to decoded bytes before line buffering, and a short physical stream must not be mistaken for successful exhaustion of the requested prefix.
+async fn open_line_reader(
+    path: &Path,
+    decoded_byte_limit: Option<u64>,
+) -> io::Result<RolloutLineReader> {
     let started_at = Instant::now();
     let mut metrics = ReadMetrics::default();
     let result = async {
         for _ in 0..MAX_NOT_FOUND_RETRIES {
-            match reader::open_once(path, &mut metrics).await {
+            match reader::open_once(path, decoded_byte_limit, &mut metrics).await {
                 Ok(reader) => return Ok(reader),
                 Err(err) if err.kind() == io::ErrorKind::NotFound => {
                     tokio::time::sleep(OPEN_ROLLOUT_LINE_READER_RETRY_DELAY).await;
@@ -77,7 +96,7 @@ pub async fn open_rollout_line_reader(path: &Path) -> io::Result<RolloutLineRead
                 Err(err) => return Err(err),
             }
         }
-        reader::open_once(path, &mut metrics).await
+        reader::open_once(path, decoded_byte_limit, &mut metrics).await
     }
     .await;
     metrics.duration = started_at.elapsed();
@@ -259,7 +278,7 @@ impl RolloutFile {
     }
 }
 
-/// Line-oriented rollout reader returned by [`open_rollout_line_reader`].
+/// Line-oriented rollout reader returned by the rollout line reader openers.
 pub struct RolloutLineReader {
     inner: RolloutLineReaderInner,
     metrics: ReadMetrics,
@@ -267,30 +286,44 @@ pub struct RolloutLineReader {
 
 enum RolloutLineReaderInner {
     Plain(tokio::io::Lines<tokio::io::BufReader<tokio::fs::File>>),
-    Blocking(Option<BlockingLineReader>),
+    PlainPrefix(
+        tokio::io::Lines<
+            tokio::io::BufReader<reader::StrictPrefix<tokio::io::Take<tokio::fs::File>>>,
+        >,
+    ),
+    Blocking(Option<BlockingReader>),
+    BlockingPrefix(Option<BlockingReader>),
 }
 
 impl RolloutLineReader {
     /// Reads the next JSONL record from the rollout.
     pub async fn next_line(&mut self) -> io::Result<Option<String>> {
         let started_at = Instant::now();
+        let bounded = matches!(
+            self.inner,
+            RolloutLineReaderInner::PlainPrefix(_) | RolloutLineReaderInner::BlockingPrefix(_)
+        );
         self.metrics.reached_eof = false;
         let mut failure_source = ReadFailureSource::Stream;
         let result = async {
             match &mut self.inner {
                 RolloutLineReaderInner::Plain(lines) => lines.next_line().await,
-                RolloutLineReaderInner::Blocking(slot) => {
+                RolloutLineReaderInner::PlainPrefix(lines) => lines.next_line().await,
+                RolloutLineReaderInner::Blocking(slot)
+                | RolloutLineReaderInner::BlockingPrefix(slot) => {
                     let Some(mut reader) = slot.take() else {
                         failure_source = ReadFailureSource::ReaderBusy;
                         return Err(io::Error::other("compressed rollout reader is busy"));
                     };
-                    let (line, reader) =
-                        tokio::task::spawn_blocking(move || (reader.next().transpose(), reader))
-                            .await
-                            .map_err(|err| {
-                                failure_source = ReadFailureSource::TaskJoin;
-                                io::Error::other(err)
-                            })?;
+                    let (line, reader) = tokio::task::spawn_blocking(move || {
+                        let line = (&mut reader).lines().next().transpose();
+                        (line, reader)
+                    })
+                    .await
+                    .map_err(|err| {
+                        failure_source = ReadFailureSource::TaskJoin;
+                        io::Error::other(err)
+                    })?;
                     *slot = Some(reader);
                     line
                 }
@@ -300,10 +333,59 @@ impl RolloutLineReader {
         self.metrics.duration = self.metrics.duration.saturating_add(started_at.elapsed());
         match &result {
             Ok(line) => {
-                self.metrics.reached_eof = line.is_none();
+                self.metrics.reached_eof = line.is_none() && !bounded;
                 self.metrics.read_any_line |= line.is_some();
             }
             Err(err) => self.metrics.failed("read", failure_source, err),
+        }
+        result
+    }
+
+    /// Drains and verifies the rest of a bounded prefix without decoding its records.
+    ///
+    /// The reader must have been opened by [`open_rollout_prefix_line_reader`]. A physical EOF before the requested byte limit is an error, even when the caller stopped reading lines.
+    pub async fn finish_prefix(mut self) -> io::Result<()> {
+        if !matches!(
+            self.inner,
+            RolloutLineReaderInner::PlainPrefix(_) | RolloutLineReaderInner::BlockingPrefix(_)
+        ) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "rollout reader is not bounded to a prefix",
+            ));
+        }
+
+        let started_at = Instant::now();
+        let mut failure_source = ReadFailureSource::Stream;
+        let result = async {
+            match &mut self.inner {
+                RolloutLineReaderInner::PlainPrefix(lines) => {
+                    // Keep the BufReader so bytes already fetched from the stream are drained too.
+                    tokio::io::copy(lines.get_mut(), &mut tokio::io::sink())
+                        .await
+                        .map(|_| ())
+                }
+                RolloutLineReaderInner::BlockingPrefix(slot) => {
+                    let Some(mut reader) = slot.take() else {
+                        failure_source = ReadFailureSource::ReaderBusy;
+                        return Err(io::Error::other("compressed rollout reader is busy"));
+                    };
+                    tokio::task::spawn_blocking(move || {
+                        io::copy(&mut reader, &mut io::sink()).map(|_| ())
+                    })
+                    .await
+                    .map_err(|err| {
+                        failure_source = ReadFailureSource::TaskJoin;
+                        io::Error::other(err)
+                    })?
+                }
+                _ => unreachable!("bounded reader checked above"),
+            }
+        }
+        .await;
+        self.metrics.duration = self.metrics.duration.saturating_add(started_at.elapsed());
+        if let Err(err) = &result {
+            self.metrics.failed("read", failure_source, err);
         }
         result
     }
@@ -321,7 +403,7 @@ impl RolloutLineReader {
             }
             return Ok(None);
         };
-        blocking_reader::scan_lines(reader, self.metrics, move |lines| {
+        blocking_reader::scan_lines(reader.lines(), self.metrics, move |lines| {
             for line in lines {
                 if let Some(found) = find(&line?) {
                     return Ok(Some(found));
@@ -333,7 +415,9 @@ impl RolloutLineReader {
     }
 }
 
-type BlockingLineReader = std::io::Lines<std::io::BufReader<Box<dyn Read + Send>>>;
+// std::io::Lines has no buffer accessor, so retain the BufReader for a raw prefix finish.
+type BlockingReader = std::io::BufReader<Box<dyn Read + Send>>;
+type BlockingLineReader = std::io::Lines<BlockingReader>;
 
 mod worker {
     use std::ffi::OsStr;
@@ -1369,18 +1453,62 @@ mod file_name {
 mod reader {
     use std::fs::File;
     use std::io;
-    use std::io::BufRead;
     use std::io::Read;
     use std::path::Path;
+    use std::pin::Pin;
+    use std::task::Context;
+    use std::task::Poll;
 
     use super::ReadFailureSource;
     use super::ReadMetrics;
     use super::RolloutLineReaderInner;
     use super::path;
     use tokio::io::AsyncBufReadExt;
+    use tokio::io::AsyncRead;
+    use tokio::io::AsyncReadExt;
+
+    // Take returns zero for both a short physical stream and limit exhaustion; its remaining limit distinguishes them.
+    pub(super) struct StrictPrefix<R>(R);
+
+    impl<R: Read> Read for StrictPrefix<io::Take<R>> {
+        fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+            if buffer.is_empty() || self.0.limit() == 0 {
+                return Ok(0);
+            }
+            let read = self.0.read(buffer)?;
+            if read == 0 {
+                return Err(short_prefix());
+            }
+            Ok(read)
+        }
+    }
+
+    impl<R: AsyncRead + Unpin> AsyncRead for StrictPrefix<tokio::io::Take<R>> {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buffer: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if buffer.remaining() == 0 || self.0.limit() == 0 {
+                return Poll::Ready(Ok(()));
+            }
+            let filled = buffer.filled().len();
+            match Pin::new(&mut self.0).poll_read(cx, buffer) {
+                Poll::Ready(Ok(())) if buffer.filled().len() == filled => {
+                    Poll::Ready(Err(short_prefix()))
+                }
+                result => result,
+            }
+        }
+    }
+
+    fn short_prefix() -> io::Error {
+        io::Error::new(io::ErrorKind::UnexpectedEof, "rollout prefix is incomplete")
+    }
 
     pub(super) async fn open_once(
         path: &Path,
+        decoded_byte_limit: Option<u64>,
         metrics: &mut ReadMetrics,
     ) -> io::Result<RolloutLineReaderInner> {
         let path = path::existing_rollout_path(path)
@@ -1391,20 +1519,29 @@ mod reader {
             let reader = tokio::task::spawn_blocking(move || {
                 let input = File::open(path.as_path())?;
                 let decoder = super::read_diagnostics::DiagnosticDecoder::new(input)?;
-                Ok::<_, io::Error>(
-                    io::BufReader::new(Box::new(decoder) as Box<dyn Read + Send>).lines(),
-                )
+                let input: Box<dyn Read + Send> = match decoded_byte_limit {
+                    Some(limit) => Box::new(StrictPrefix(decoder.take(limit))),
+                    None => Box::new(decoder),
+                };
+                Ok::<_, io::Error>(io::BufReader::new(input))
             })
             .await
             .map_err(io::Error::other)
             .inspect_err(|err| metrics.failed("open", ReadFailureSource::TaskJoin, err))??;
-            return Ok(RolloutLineReaderInner::Blocking(Some(reader)));
+            return Ok(if decoded_byte_limit.is_some() {
+                RolloutLineReaderInner::BlockingPrefix(Some(reader))
+            } else {
+                RolloutLineReaderInner::Blocking(Some(reader))
+            });
         }
         metrics.format = "plain";
         let file = tokio::fs::File::open(path).await?;
-        Ok(RolloutLineReaderInner::Plain(
-            tokio::io::BufReader::new(file).lines(),
-        ))
+        Ok(match decoded_byte_limit {
+            Some(limit) => RolloutLineReaderInner::PlainPrefix(
+                tokio::io::BufReader::new(StrictPrefix(file.take(limit))).lines(),
+            ),
+            None => RolloutLineReaderInner::Plain(tokio::io::BufReader::new(file).lines()),
+        })
     }
 }
 

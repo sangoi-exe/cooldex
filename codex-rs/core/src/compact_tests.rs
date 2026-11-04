@@ -1,5 +1,6 @@
 use super::*;
 use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
+use crate::session::tests::update_turn_settings_for_test;
 use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolPayload;
 use crate::tools::router::ToolCall;
@@ -23,6 +24,128 @@ use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use test_case::test_case;
+
+#[test_case(false; "successful response without reasoning header")]
+#[test_case(true; "successful response with reasoning header")]
+#[tokio::test]
+async fn local_compaction_publishes_only_successful_attempt_reasoning_and_output(
+    successful_header: bool,
+) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = responses::start_mock_server().await;
+    let failed = responses::sse_response(responses::sse(vec![responses::ev_assistant_message(
+        "discarded",
+        "DISCARDED_ATTEMPT",
+    )]))
+    .insert_header("X-Reasoning-Included", "true");
+    let mut completed = responses::sse_response(responses::sse(vec![
+        responses::ev_assistant_message("summary", "SUCCESSFUL_SUMMARY"),
+        responses::ev_completed_with_tokens("compact-response", 1_234),
+    ]));
+    if successful_header {
+        completed = completed.insert_header("X-Reasoning-Included", "true");
+    }
+    let mock = responses::mount_response_sequence(&server, vec![failed, completed]).await;
+    let provider = ModelProviderInfo::create_openai_provider(Some(format!("{}/v1", server.uri())));
+    let (session, mut turn, events) = make_session_and_context_with_auth_and_config_and_rx(
+        CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+        Vec::new(),
+        move |config| {
+            config.model = Some("gpt-5.2".to_string());
+            config.model_provider = provider;
+            config.model_provider.supports_websockets = false;
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+        },
+    )
+    .await;
+    update_turn_settings_for_test(
+        Arc::get_mut(&mut turn).expect("unshared test turn"),
+        |settings| {
+            Arc::make_mut(&mut settings.model_info).use_responses_lite = true;
+        },
+    );
+
+    let cancellation_token = CancellationToken::new();
+    let mut step = session
+        .capture_step_context(Arc::clone(&turn), &cancellation_token)
+        .await?;
+    let model_info = &mut Arc::make_mut(&mut Arc::make_mut(&mut step).settings).model_info;
+    let model_info = Arc::make_mut(model_info);
+    model_info.slug = "gpt-5.4".to_string();
+    model_info.use_responses_lite = false;
+    let world_state = Arc::new(
+        session
+            .build_world_state_for_step(&step, /*new_window*/ true)
+            .await?,
+    );
+    run_compact_task(
+        Arc::clone(&session),
+        step,
+        world_state,
+        vec![UserInput::Text {
+            text: "Summarize the conversation.".to_string(),
+            text_elements: Vec::new(),
+        }],
+        &cancellation_token,
+    )
+    .await?;
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 2);
+    for request in &requests {
+        assert_eq!(request.body_json()["model"], json!("gpt-5.4"));
+    }
+    assert!(
+        !requests[1]
+            .body_json()
+            .to_string()
+            .contains("DISCARDED_ATTEMPT")
+    );
+
+    let mut summaries = Vec::new();
+    let mut completed_response = false;
+    let mut published_reasoning = None;
+    while let Ok(event) = events.try_recv() {
+        match event.msg {
+            EventMsg::RawResponseItem(event) => {
+                if let ResponseItem::Message { role, content, .. } = event.item
+                    && role == "assistant"
+                    && let Some(text) = content_items_to_text(&content)
+                    && (text == "DISCARDED_ATTEMPT" || text == "SUCCESSFUL_SUMMARY")
+                {
+                    summaries.push(text);
+                }
+            }
+            EventMsg::RawResponseCompleted(event) if event.response_id == "compact-response" => {
+                assert_eq!(summaries, ["SUCCESSFUL_SUMMARY"]);
+                completed_response = true;
+            }
+            EventMsg::TokenCount(event) if completed_response && published_reasoning.is_none() => {
+                let info = event.info.expect("compaction token usage");
+                assert_eq!(info.last_token_usage.total_tokens, 1_234);
+                published_reasoning = Some(info.last_usage_includes_reasoning);
+            }
+            _ => {}
+        }
+    }
+    assert!(completed_response);
+    assert_eq!(summaries, ["SUCCESSFUL_SUMMARY"]);
+    assert_eq!(published_reasoning, Some(Some(successful_header)));
+
+    let compacted_history = session.clone_history().await;
+    let expected_summary = format!("{SUMMARY_PREFIX}\nSUCCESSFUL_SUMMARY");
+    assert!(compacted_history.raw_items().any(|item| {
+        matches!(item, ResponseItem::Message { role, content, .. }
+            if role == "user"
+                && content_items_to_text(content).as_deref() == Some(expected_summary.as_str()))
+    }));
+    assert!(!compacted_history.raw_items().any(|item| {
+        matches!(item, ResponseItem::Message { content, .. }
+            if content_items_to_text(content).is_some_and(|text| text.contains("DISCARDED_ATTEMPT")))
+    }));
+    Ok(())
+}
 
 #[test_case(true; "metadata enabled")]
 #[test_case(false; "metadata disabled after capture")]
@@ -103,6 +226,7 @@ async fn local_compaction_retries_preserve_instructions_and_tool_metadata(
                 arguments: "{}".to_string(),
             },
             encrypted_function_args: None,
+            native_call: None,
         },
         &ToolCallSource::CodeMode {
             cell_id: cell.as_str().to_string(),

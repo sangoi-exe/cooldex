@@ -189,6 +189,251 @@ async fn returns_found_legacy_snapshot_when_shell_state_is_missing() {
     assert_eq!(snapshot.shell_tool_enabled, None);
 }
 
+#[tokio::test]
+async fn rejects_short_ancestor_or_recovers_from_an_archived_copy() {
+    for compressed in [false, true] {
+        let temp = TempDir::new().expect("temp dir");
+        let home = temp.path().canonicalize().expect("canonical home");
+        let root_id = ThreadId::new();
+        let root_path = write_paginated_rollout(
+            &home,
+            root_id,
+            None,
+            vec![thread_settings_applied_item(
+                root_id,
+                settings_snapshot(&home, "root-model", None),
+            )],
+        );
+        let cutoff = history_position(&root_path, root_id, /*end_ordinal_exclusive*/ 2);
+        let original = fs::read(&root_path).expect("read intact root");
+        let header = original
+            .split_inclusive(|byte| *byte == b'\n')
+            .next()
+            .expect("root header");
+        fs::write(&root_path, header).expect("shorten root after its header");
+        let selected_path = if compressed {
+            compress_rollout(&root_path);
+            root_path.with_extension("jsonl.zst")
+        } else {
+            root_path.clone()
+        };
+        let child_id = ThreadId::new();
+        write_paginated_rollout(
+            &home,
+            child_id,
+            Some(cutoff),
+            vec![thread_settings_applied_item(
+                child_id,
+                settings_snapshot(&home, "child-model", Some(true)),
+            )],
+        );
+        let store = LocalThreadStore::new(test_config(&home), /*state_db*/ None);
+        let load = || {
+            store.load_latest_thread_settings_snapshot(LoadThreadHistoryParams {
+                thread_id: child_id,
+                include_archived: false,
+            })
+        };
+
+        let error = load().await.expect_err("short ancestor must fail");
+        assert!(
+            error.to_string().contains(&format!(
+                "failed to read thread settings lineage segment {}",
+                selected_path.display()
+            )),
+            "{error}"
+        );
+
+        let archive = archive_path(&home, &root_path);
+        fs::write(archive, original).expect("write intact archived alternate");
+        let snapshot = load()
+            .await
+            .expect("recover from archived alternate")
+            .expect("leaf snapshot");
+        assert_eq!(snapshot.model, "child-model");
+        assert_eq!(snapshot.shell_tool_enabled, Some(true));
+    }
+}
+
+#[tokio::test]
+async fn retry_discards_snapshots_from_the_failed_parent_chain() {
+    let temp = TempDir::new().expect("temp dir");
+    let home = temp.path().canonicalize().expect("canonical home");
+    let child_id = ThreadId::new();
+    let first_root_id = ThreadId::new();
+    let first_root = write_paginated_rollout(
+        &home,
+        first_root_id,
+        None,
+        vec![thread_settings_applied_item(
+            child_id,
+            settings_snapshot(&home, "first-model", None),
+        )],
+    );
+    let second_root_id = ThreadId::new();
+    let second_root = write_paginated_rollout(
+        &home,
+        second_root_id,
+        None,
+        vec![thread_settings_applied_item(
+            second_root_id,
+            settings_snapshot(&home, "first-model", None),
+        )],
+    );
+    let first_base = history_position(&first_root, first_root_id, /*end_ordinal_exclusive*/ 2);
+    let second_base = history_position(
+        &second_root,
+        second_root_id,
+        /*end_ordinal_exclusive*/ 2,
+    );
+    assert_eq!(first_base.end_byte_offset, second_base.end_byte_offset);
+
+    let middle_id = ThreadId::new();
+    let middle = write_paginated_rollout(
+        &home,
+        middle_id,
+        Some(first_base),
+        vec![thread_settings_applied_item(
+            middle_id,
+            settings_snapshot(&home, "middle-model", None),
+        )],
+    );
+    let cutoff = history_position(&middle, middle_id, /*end_ordinal_exclusive*/ 4);
+    write_paginated_rollout(&home, child_id, Some(cutoff), Vec::new());
+    let store = LocalThreadStore::new(test_config(&home), /*state_db*/ None);
+    let load = || {
+        store.load_latest_thread_settings_snapshot(LoadThreadHistoryParams {
+            thread_id: child_id,
+            include_archived: false,
+        })
+    };
+    let first_snapshot = load()
+        .await
+        .expect("read first parent chain")
+        .expect("first parent snapshot");
+    assert_eq!(first_snapshot.model, "first-model");
+
+    let original = fs::read_to_string(&middle).expect("read middle rollout");
+    let (header, remaining) = original.split_once('\n').expect("middle header");
+    let mut alternate_header: serde_json::Value =
+        serde_json::from_str(header).expect("parse middle header");
+    alternate_header["payload"]["history_base"] =
+        serde_json::to_value(second_base).expect("serialize alternate parent");
+    let alternate = format!(
+        "{}\n{remaining}",
+        serde_json::to_string(&alternate_header).expect("serialize alternate header")
+    );
+    assert_eq!(original.len(), alternate.len());
+    fs::write(archive_path(&home, &middle), alternate).expect("write alternate middle rollout");
+    fs::write(&middle, format!("{header}\n")).expect("shorten active middle rollout");
+
+    assert_eq!(
+        load().await.expect("retry with the alternate parent chain"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn ordinal_stop_finishes_the_remaining_prefix_as_raw_bytes() {
+    let temp = TempDir::new().expect("temp dir");
+    let home = temp.path().canonicalize().expect("canonical home");
+    let root_id = ThreadId::new();
+    let child_id = ThreadId::new();
+    let root = write_paginated_rollout(
+        &home,
+        root_id,
+        None,
+        vec![
+            thread_settings_applied_item(child_id, settings_snapshot(&home, "before-cutoff", None)),
+            thread_settings_applied_item(child_id, settings_snapshot(&home, "after-cutoff", None)),
+        ],
+    );
+    let mut cutoff = history_position(&root, root_id, /*end_ordinal_exclusive*/ 2);
+    let mut contents = fs::read(&root).expect("read root");
+    contents.extend_from_slice(&[0xff, 0xfe, b'\n']);
+    cutoff.end_byte_offset = u64::try_from(contents.len()).expect("fixture length");
+    fs::write(&root, &contents).expect("write raw suffix");
+    write_paginated_rollout(&home, child_id, Some(cutoff), Vec::new());
+    let store = LocalThreadStore::new(test_config(&home), /*state_db*/ None);
+    let load = || {
+        store.load_latest_thread_settings_snapshot(LoadThreadHistoryParams {
+            thread_id: child_id,
+            include_archived: false,
+        })
+    };
+
+    let snapshot = load()
+        .await
+        .expect("finish raw suffix")
+        .expect("snapshot before cutoff");
+    assert_eq!(snapshot.model, "before-cutoff");
+
+    contents.pop();
+    fs::write(&root, contents).expect("shorten raw suffix");
+    let error = load().await.expect_err("short raw suffix must fail");
+    assert!(
+        error.to_string().contains(&format!(
+            "failed to finish thread settings lineage segment {}",
+            root.display()
+        )),
+        "{error}"
+    );
+}
+
+#[tokio::test]
+async fn missing_ancestor_ordinal_is_not_retried_as_an_io_failure() {
+    let temp = TempDir::new().expect("temp dir");
+    let home = temp.path().canonicalize().expect("canonical home");
+    let root_id = ThreadId::new();
+    let child_id = ThreadId::new();
+    let root = write_paginated_rollout(
+        &home,
+        root_id,
+        None,
+        vec![thread_settings_applied_item(
+            child_id,
+            settings_snapshot(&home, "alternate-model", None),
+        )],
+    );
+    let cutoff = history_position(&root, root_id, /*end_ordinal_exclusive*/ 2);
+    let original = fs::read_to_string(&root).expect("read root");
+    fs::write(archive_path(&home, &root), &original).expect("write valid alternate");
+    let (header, record) = original.split_once('\n').expect("root header");
+    let mut record: serde_json::Value = serde_json::from_str(record).expect("parse record");
+    record
+        .as_object_mut()
+        .expect("record object")
+        .remove("ordinal");
+    let mut missing_ordinal = format!(
+        "{header}\n{}\n",
+        serde_json::to_string(&record).expect("serialize record")
+    );
+    let cutoff_len = usize::try_from(cutoff.end_byte_offset).expect("fixture length");
+    assert!(missing_ordinal.len() <= cutoff_len);
+    missing_ordinal.push_str(&" ".repeat(cutoff_len - missing_ordinal.len()));
+    fs::write(&root, missing_ordinal).expect("remove record ordinal");
+    write_paginated_rollout(&home, child_id, Some(cutoff), Vec::new());
+    let store = LocalThreadStore::new(test_config(&home), /*state_db*/ None);
+
+    let error = store
+        .load_latest_thread_settings_snapshot(LoadThreadHistoryParams {
+            thread_id: child_id,
+            include_archived: false,
+        })
+        .await
+        .expect_err("decoded ancestor record requires an ordinal");
+    assert!(
+        matches!(&error, ThreadStoreError::InvalidRequest { message } if message.contains("is missing an ordinal") && message.contains(&root.display().to_string())),
+        "{error}"
+    );
+}
+
+fn archive_path(home: &Path, path: &Path) -> PathBuf {
+    let directory = home.join("archived_sessions");
+    fs::create_dir_all(&directory).expect("create archive directory");
+    directory.join(path.file_name().expect("rollout filename"))
+}
+
 fn write_paginated_rollout(
     home: &Path,
     thread_id: ThreadId,

@@ -394,6 +394,7 @@ async fn run_compact_task_inner_impl(
                     e.details(),
                     CodexErrorDetails::SessionBudgetExceeded
                         | CodexErrorDetails::ResponseIncomplete(_)
+                        | CodexErrorDetails::Fatal(_)
                 ) =>
             {
                 return Err(e);
@@ -430,7 +431,7 @@ async fn run_compact_task_inner_impl(
         }
     };
 
-    // Merge-safety anchor: local compaction keeps failed attempts private, publishes successful non-post-turn originals through the native recorder before response completion, and installs replacement history only through the durable handoff/recovery boundary.
+    // Merge-safety anchor: local compaction keeps failed-attempt output private, publishes successful non-post-turn originals through the native recorder before their response-completed event, and installs replacement history only through the durable handoff/recovery boundary.
     if !matches!(compaction_metadata.phase(), CompactionPhase::PostTurn) {
         for item in &compaction_response.items {
             sess.record_annotated_conversation_items(
@@ -457,6 +458,7 @@ async fn run_compact_task_inner_impl(
     sess.update_token_usage_info(
         turn_context.as_ref(),
         compaction_response.token_usage.as_ref(),
+        compaction_response.includes_reasoning,
     )
     .await?;
 
@@ -918,6 +920,7 @@ struct CompactionResponse {
     items: Vec<ResponseItem>,
     token_usage: Option<TokenUsage>,
     usage_metadata: Option<ResponseUsageMetadata>,
+    includes_reasoning: bool,
 }
 
 async fn drain_to_completed(
@@ -928,8 +931,7 @@ async fn drain_to_completed(
     prompt: &Prompt,
 ) -> CodexResult<CompactionResponse> {
     let turn_context = step_context.turn.as_ref();
-    sess.set_server_reasoning_included(step_context.settings.model_info.use_responses_lite)
-        .await;
+    let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
     let mut stream = client_session
         .stream(
             prompt,
@@ -957,12 +959,12 @@ async fn drain_to_completed(
             ));
         };
         match event {
-            // Keep each attempt isolated until its response completes successfully.
+            // Buffer output until its response completes successfully.
             Ok(ResponseEvent::OutputItemDone(item)) => {
                 items.push(item);
             }
             Ok(ResponseEvent::ServerReasoningIncluded(included)) => {
-                sess.set_server_reasoning_included(included).await;
+                includes_reasoning = included;
             }
             Ok(ResponseEvent::RateLimits(snapshot)) => {
                 sess.update_rate_limits(turn_context, snapshot).await;
@@ -978,6 +980,7 @@ async fn drain_to_completed(
                     items,
                     token_usage,
                     usage_metadata,
+                    includes_reasoning,
                 });
             }
             Ok(_) => continue,

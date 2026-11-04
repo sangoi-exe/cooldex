@@ -8,11 +8,35 @@ use codex_features::Feature;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::config_types::ModeKind;
+use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::AudioReference;
+use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use std::sync::Arc;
 
+/// Uploaded files need the admission checks on typed turn input before entering history.
+pub(crate) fn validate_injected_response_item(item: &ResponseItem) -> CodexResult<()> {
+    if let ResponseItem::Message { content, .. } = item
+        && content.iter().any(|part| {
+            matches!(
+                part,
+                ContentItem::InputAudio {
+                    audio: AudioReference::File { .. }
+                }
+            )
+        })
+    {
+        return Err(CodexErr::InvalidRequest(
+            "Uploaded audio files must be submitted as turn input.".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 impl Session {
+    // Merge-safety anchor: only installed, nonfinishing tasks accept injection, which retains upstream activity classification.
     /// Returns the input if there is no active turn to inject into.
     #[expect(
         clippy::await_holding_invalid_type,
@@ -31,7 +55,7 @@ impl Session {
         };
         let turn_state = Arc::clone(&active_turn.turn_state);
         self.input_queue
-            .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(
+            .extend_pending_input_and_notify_for_turn_state(
                 turn_state.as_ref(),
                 input
                     .into_iter()
@@ -62,7 +86,7 @@ impl Session {
         };
         let turn_state = Arc::clone(&active_turn.turn_state);
         self.input_queue
-            .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(
+            .extend_pending_input_and_notify_for_turn_state(
                 turn_state.as_ref(),
                 input
                     .into_iter()
@@ -119,7 +143,7 @@ impl Session {
             }
             let turn_state = Arc::clone(&turn.turn_state);
             self.input_queue
-                .extend_pending_input_and_accept_mailbox_delivery_for_turn_state(
+                .extend_pending_input_and_notify_for_turn_state(
                     turn_state.as_ref(),
                     items.into_iter().map(TurnInput::ResponseItem).collect(),
                 )

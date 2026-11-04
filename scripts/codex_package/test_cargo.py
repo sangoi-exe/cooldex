@@ -21,6 +21,7 @@ class SourceBinariesForTargetTest(unittest.TestCase):
                 PACKAGE_VARIANTS["codex"],
                 build_entrypoint=False,
                 build_code_mode_host=False,
+                build_exec_server=False,
                 build_bwrap=False,
                 build_codex_command_runner=False,
                 build_codex_windows_sandbox_setup=False,
@@ -37,6 +38,7 @@ class SourceBinariesForTargetTest(unittest.TestCase):
                 PACKAGE_VARIANTS["codex"],
                 build_entrypoint=False,
                 build_code_mode_host=False,
+                build_exec_server=False,
                 build_bwrap=False,
                 build_codex_command_runner=False,
                 build_codex_windows_sandbox_setup=False,
@@ -44,6 +46,7 @@ class SourceBinariesForTargetTest(unittest.TestCase):
             [],
         )
 
+    # Merge-safety anchor: local GNU source-target selection excludes the separately supplied Computer Use sidecars.
     def test_linux_source_targets_exclude_computer_use_sidecars(self) -> None:
         self.assertEqual(
             source_binaries_for_target(
@@ -51,11 +54,12 @@ class SourceBinariesForTargetTest(unittest.TestCase):
                 PACKAGE_VARIANTS["codex"],
                 build_entrypoint=True,
                 build_code_mode_host=True,
+                build_exec_server=True,
                 build_bwrap=True,
                 build_codex_command_runner=False,
                 build_codex_windows_sandbox_setup=False,
             ),
-            ["codex", "codex-code-mode-host", "bwrap"],
+            ["codex", "codex-code-mode-host", "codex-exec-server", "bwrap"],
         )
 
     def test_windows_package_with_prebuilt_entrypoint_and_helpers_builds_nothing(
@@ -67,6 +71,7 @@ class SourceBinariesForTargetTest(unittest.TestCase):
                 PACKAGE_VARIANTS["codex"],
                 build_entrypoint=False,
                 build_code_mode_host=False,
+                build_exec_server=False,
                 build_bwrap=False,
                 build_codex_command_runner=False,
                 build_codex_windows_sandbox_setup=False,
@@ -81,6 +86,7 @@ class SourceBinariesForTargetTest(unittest.TestCase):
                 PACKAGE_VARIANTS["codex"],
                 build_entrypoint=False,
                 build_code_mode_host=False,
+                build_exec_server=False,
                 build_bwrap=False,
                 build_codex_command_runner=True,
                 build_codex_windows_sandbox_setup=True,
@@ -95,11 +101,12 @@ class SourceBinariesForTargetTest(unittest.TestCase):
                 PACKAGE_VARIANTS["codex-app-server"],
                 build_entrypoint=False,
                 build_code_mode_host=True,
+                build_exec_server=True,
                 build_bwrap=False,
                 build_codex_command_runner=False,
                 build_codex_windows_sandbox_setup=False,
             ),
-            ["codex-code-mode-host"],
+            ["codex-code-mode-host", "codex-exec-server"],
         )
 
     def test_build_uses_prebuilt_windows_helpers_without_running_cargo(self) -> None:
@@ -117,6 +124,7 @@ class SourceBinariesForTargetTest(unittest.TestCase):
                 profile="release",
                 entrypoint_bin=entrypoint,
                 code_mode_host_bin=code_mode_host,
+                exec_server_bin=code_mode_host,
                 bwrap_bin=None,
                 codex_command_runner_bin=command_runner,
                 codex_windows_sandbox_setup_bin=sandbox_setup,

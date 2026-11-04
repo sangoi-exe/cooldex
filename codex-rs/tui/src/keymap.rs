@@ -102,7 +102,12 @@ pub(crate) struct RuntimeKeymap {
 
 #[derive(Clone, Debug)]
 pub(crate) struct AppKeymap {
-    /// Open the daemon-wide agent-session overview.
+    /// Change where a new conversation runs.
+    pub(crate) change_host: Vec<KeyBinding>,
+    pub(crate) focus_main_composer: Vec<KeyBinding>,
+    pub(crate) focus_sidebar_content: Vec<KeyBinding>,
+    pub(crate) hide_pane: Vec<KeyBinding>,
+    /// Open the agent command center.
     pub(crate) open_agents: Vec<KeyBinding>,
     /// Open transcript overlay.
     pub(crate) open_transcript: Vec<KeyBinding>,
@@ -452,7 +457,7 @@ impl ListKeymap {
     }
 }
 
-/// Task-management shortcuts specific to the shared agents dashboard.
+/// Task-management shortcuts specific to the agents dashboard.
 #[derive(Clone, Debug)]
 pub(crate) struct AgentsKeymap {
     pub(crate) resume: Vec<KeyBinding>,
@@ -652,7 +657,7 @@ impl RuntimeKeymap {
 
         DEFAULTS
             .get_or_init(|| {
-                Self::from_config(&TuiKeymap::default()).unwrap_or_else(|error| {
+                Self::resolve(&TuiKeymap::default(), /*workspace*/ false).unwrap_or_else(|error| {
                     panic!("built-in keymap defaults must be valid: {error}")
                 })
             })
@@ -670,6 +675,21 @@ impl RuntimeKeymap {
     /// Calling code should not merge bindings across unrelated contexts before
     /// dispatch, or conflict guarantees from this resolver no longer hold.
     pub(crate) fn from_config(keymap: &TuiKeymap) -> Result<Self, String> {
+        if keymap == &TuiKeymap::default() {
+            return Ok(Self::defaults());
+        }
+        Self::resolve(keymap, /*workspace*/ false)
+    }
+
+    pub(crate) fn for_session(keymap: &TuiKeymap, workspace: bool) -> Result<Self, String> {
+        if workspace {
+            Self::resolve(keymap, workspace)
+        } else {
+            Self::from_config(keymap)
+        }
+    }
+
+    fn resolve(keymap: &TuiKeymap, workspace: bool) -> Result<Self, String> {
         let defaults = Self::built_in_defaults();
         let chords = Arc::new(RuntimeChordKeymap::from_config(keymap)?);
         let side_toggle_default_is_shadowed = keymap.global.toggle_side_conversation.is_none()
@@ -716,6 +736,26 @@ impl RuntimeKeymap {
             .collect();
 
         let app = AppKeymap {
+            change_host: resolve_bindings(
+                keymap.global.change_host.as_ref(),
+                &defaults.app.change_host,
+                "tui.keymap.global.change_host",
+            )?,
+            focus_main_composer: resolve_bindings(
+                keymap.global.focus_main_composer.as_ref(),
+                &[],
+                "tui.keymap.global.focus_main_composer",
+            )?,
+            focus_sidebar_content: resolve_bindings(
+                keymap.global.focus_sidebar_content.as_ref(),
+                &[],
+                "tui.keymap.global.focus_sidebar_content",
+            )?,
+            hide_pane: resolve_bindings(
+                keymap.global.hide_pane.as_ref(),
+                &[],
+                "tui.keymap.global.hide_pane",
+            )?,
             open_agents: resolve_bindings(
                 keymap.global.open_agents.as_ref(),
                 &defaults.app.open_agents,
@@ -1664,7 +1704,7 @@ impl RuntimeKeymap {
             }
         }
         resolved.configure_search(keymap)?;
-        chords::leader_defaults::register(keymap, &mut resolved);
+        chords::leader_defaults::register(keymap, &mut resolved, workspace);
         resolved.validate_conflicts()?;
         chords::validate_chord_conflicts(&resolved)?;
         chords::install_dispatch_bindings(&mut resolved)?;
@@ -1690,6 +1730,10 @@ impl RuntimeKeymap {
     fn built_in_defaults() -> Self {
         Self {
             app: AppKeymap {
+                change_host: Vec::new(),
+                focus_main_composer: Vec::new(),
+                focus_sidebar_content: Vec::new(),
+                hide_pane: Vec::new(),
                 open_agents: default_bindings![],
                 open_transcript: default_bindings![ctrl(KeyCode::Char('t'))],
                 find_transcript: default_bindings![plain(KeyCode::F(3))],
@@ -2016,15 +2060,16 @@ impl RuntimeKeymap {
     ///    backtracking, intentionally stay outside this configurable keymap.
     fn validate_conflicts(&self) -> Result<(), String> {
         for (action, bindings) in [
-            ("open_presets", &self.chat.open_presets),
-            ("toggle_voice", &self.chat.toggle_voice),
+            ("global.change_host", &self.app.change_host),
+            ("chat.open_presets", &self.chat.open_presets),
+            ("chat.toggle_voice", &self.chat.toggle_voice),
             (
-                "previous_permission_mode",
+                "chat.previous_permission_mode",
                 &self.chat.previous_permission_mode,
             ),
-            ("next_permission_mode", &self.chat.next_permission_mode),
-            ("prompt_stack_back", &self.chat.prompt_stack_back),
-            ("skip_question", &self.chat.skip_question),
+            ("chat.next_permission_mode", &self.chat.next_permission_mode),
+            ("chat.prompt_stack_back", &self.chat.prompt_stack_back),
+            ("chat.skip_question", &self.chat.skip_question),
         ] {
             if bindings.iter().any(|binding| {
                 let (code, modifiers) = binding.parts();
@@ -2032,13 +2077,20 @@ impl RuntimeKeymap {
                     || matches!(code, KeyCode::Char(_)) && crate::key_hint::is_altgr(modifiers)
             }) {
                 return Err(format!(
-                    "tui.keymap.chat.{action}: printable keys are reserved for text input"
+                    "tui.keymap.{action}: printable keys are reserved for text input"
                 ));
             }
         }
         #[cfg(unix)]
         for (action, bindings) in [
+            ("global.change_host", &self.app.change_host),
             ("global.open_agents", &self.app.open_agents),
+            ("global.focus_main_composer", &self.app.focus_main_composer),
+            (
+                "global.focus_sidebar_content",
+                &self.app.focus_sidebar_content,
+            ),
+            ("global.hide_pane", &self.app.hide_pane),
             ("chat.open_presets", &self.chat.open_presets),
             ("chat.toggle_voice", &self.chat.toggle_voice),
         ] {
@@ -2067,6 +2119,16 @@ impl RuntimeKeymap {
         }
 
         let main_bindings = [
+            ("change_host", self.app.change_host.as_slice()),
+            (
+                "focus_main_composer",
+                self.app.focus_main_composer.as_slice(),
+            ),
+            (
+                "focus_sidebar_content",
+                self.app.focus_sidebar_content.as_slice(),
+            ),
+            ("hide_pane", self.app.hide_pane.as_slice()),
             ("open_agents", self.app.open_agents.as_slice()),
             ("open_transcript", self.app.open_transcript.as_slice()),
             ("find_transcript", self.app.find_transcript.as_slice()),
@@ -2235,6 +2297,15 @@ impl RuntimeKeymap {
         validate_no_shadow_with_allowed_overlaps(
             "main",
             [
+                (
+                    "focus_main_composer",
+                    self.app.focus_main_composer.as_slice(),
+                ),
+                (
+                    "focus_sidebar_content",
+                    self.app.focus_sidebar_content.as_slice(),
+                ),
+                ("hide_pane", self.app.hide_pane.as_slice()),
                 ("open_agents", self.app.open_agents.as_slice()),
                 ("open_transcript", self.app.open_transcript.as_slice()),
                 ("find_transcript", self.app.find_transcript.as_slice()),
@@ -2361,6 +2432,15 @@ impl RuntimeKeymap {
             "transcript",
             [
                 (
+                    "global.focus_main_composer",
+                    self.app.focus_main_composer.as_slice(),
+                ),
+                (
+                    "global.focus_sidebar_content",
+                    self.app.focus_sidebar_content.as_slice(),
+                ),
+                ("global.hide_pane", self.app.hide_pane.as_slice()),
+                (
                     "global.select_transcript",
                     self.app.select_transcript.as_slice(),
                 ),
@@ -2392,6 +2472,15 @@ impl RuntimeKeymap {
         validate_unique(
             "activity",
             context_bindings(KeymapContext::List).chain([
+                (
+                    "global.focus_main_composer",
+                    self.app.focus_main_composer.as_slice(),
+                ),
+                (
+                    "global.focus_sidebar_content",
+                    self.app.focus_sidebar_content.as_slice(),
+                ),
+                ("global.hide_pane", self.app.hide_pane.as_slice()),
                 ("global.focus_activity", self.app.focus_activity.as_slice()),
                 (
                     "global.find_transcript",
@@ -3853,6 +3942,32 @@ mod tests {
 
     #[test]
     fn toggle_side_conversation_can_be_remapped_and_rejects_conflicts() {
+        for (pane, section, action) in [
+            ("hide_pane", "pager", "page_up"),
+            ("hide_pane", "list", "move_down"),
+            ("focus_main_composer", "pager", "page_up"),
+            ("focus_sidebar_content", "list", "move_down"),
+        ] {
+            let config: TuiKeymap = toml::from_str(&format!(
+                "[global]\n{pane} = 'f8'\n[{section}]\n{action} = 'f8'"
+            ))
+            .unwrap();
+            let error = RuntimeKeymap::for_session(&config, /*workspace*/ true).unwrap_err();
+            assert!(
+                error.contains(&format!("global.{pane}")) && error.contains(action),
+                "{error}"
+            );
+        }
+        #[cfg(unix)]
+        for action in ["hide_pane", "focus_main_composer", "focus_sidebar_content"] {
+            let config: TuiKeymap =
+                toml::from_str(&format!("[global]\n{action} = 'ctrl-z'")).unwrap();
+            assert!(
+                RuntimeKeymap::for_session(&config, /*workspace*/ true)
+                    .unwrap_err()
+                    .contains("suspend")
+            );
+        }
         let mut keymap = TuiKeymap::default();
         keymap.global.toggle_side_conversation = Some(one("f12"));
 
@@ -4045,6 +4160,16 @@ mod tests {
         keymap.composer.toggle_shortcuts = Some(KeybindingsSpec::Many(vec![]));
         let runtime = RuntimeKeymap::from_config(&keymap).expect("config should parse");
         assert!(runtime.composer.toggle_shortcuts.is_empty());
+        keymap.global.hide_pane = Some(KeybindingsSpec::Many(vec![]));
+        keymap.global.focus_sidebar_content = Some(KeybindingsSpec::Many(vec![]));
+        let runtime = RuntimeKeymap::for_session(&keymap, /*workspace*/ true).unwrap();
+        for action in ["hide_pane", "focus_sidebar_content"] {
+            assert!(
+                runtime
+                    .primary_hint(KeymapContext::Global, action)
+                    .is_none()
+            );
+        }
     }
 
     #[test]

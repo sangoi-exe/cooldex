@@ -1,8 +1,11 @@
+use crate::CatalogModel;
+use crate::ModelOrigin;
 use crate::ModelsManagerConfig;
 use crate::manager::ModelsManager;
 use crate::manager::OpenAiModelsManager;
 use crate::manager::RefreshStrategy;
 use crate::manager::construct_model_info_from_candidates;
+use crate::model_info;
 use codex_protocol::openai_models::TruncationPolicyConfig;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
@@ -49,31 +52,48 @@ async fn catalog_resolved_full_responses_exceptions_preserve_raw_and_unrelated_m
     );
 
     let actual = [
-        construct_model_info_from_candidates("gpt-6-astra", &candidates, &config),
-        construct_model_info_from_candidates("gpt-6-astra-2026-10-11", &candidates, &config),
-        construct_model_info_from_candidates("openai/gpt-6-astra-2026-10-11", &candidates, &config),
-        construct_model_info_from_candidates("gpt-6.1-sol", &candidates, &config),
-        construct_model_info_from_candidates("gpt-6.1-sol-2026-10-11", &candidates, &config),
-        construct_model_info_from_candidates("openai/gpt-6.1-sol-2026-10-11", &candidates, &config),
-        construct_model_info_from_candidates("gpt-5.6-sol", &candidates, &config),
-        construct_model_info_from_candidates("gpt-5.6-sol-2026-07-20", &candidates, &config),
-        construct_model_info_from_candidates("openai/gpt-5.6-sol-2026-07-20", &candidates, &config),
-        construct_model_info_from_candidates("gpt-5.6-terra", &candidates, &config),
-        construct_model_info_from_candidates("gpt-5.6-terra-2026-07-20", &candidates, &config),
-        construct_model_info_from_candidates(
-            "openai/gpt-5.6-terra-2026-07-20",
-            &candidates,
-            &config,
-        ),
-        construct_model_info_from_candidates("gpt-5.6-luna", &candidates, &config),
-        construct_model_info_from_candidates("gpt-5.6-luna-2026-07-20", &candidates, &config),
-        construct_model_info_from_candidates(
-            "openai/gpt-5.6-luna-2026-07-20",
-            &candidates,
-            &config,
-        ),
-        construct_model_info_from_candidates("gpt-5.6-codex-2026-07-20", &candidates, &config),
-    ];
+        "gpt-6-astra",
+        "gpt-6-astra-2026-10-11",
+        "openai/gpt-6-astra-2026-10-11",
+        "gpt-6.1-sol",
+        "gpt-6.1-sol-2026-10-11",
+        "openai/gpt-6.1-sol-2026-10-11",
+        "gpt-5.6-sol",
+        "gpt-5.6-sol-2026-07-20",
+        "openai/gpt-5.6-sol-2026-07-20",
+        "gpt-5.6-terra",
+        "gpt-5.6-terra-2026-07-20",
+        "openai/gpt-5.6-terra-2026-07-20",
+        "gpt-5.6-luna",
+        "gpt-5.6-luna-2026-07-20",
+        "openai/gpt-5.6-luna-2026-07-20",
+        "gpt-5.6-codex-2026-07-20",
+    ]
+    .map(|slug| {
+        construct_model_info_from_candidates(slug, &candidates, ModelOrigin::Provider, &config)
+    });
+
+    let mut longer_match = remote_model("gpt-6-astra-custom", "Custom", /*priority*/ 1);
+    longer_match.use_responses_lite = true;
+    for slug in [
+        "gpt-6-astra-custom-version",
+        "openai/gpt-6-astra-custom-version",
+    ] {
+        let mut expected = longer_match.clone();
+        expected.slug = slug.to_string();
+        assert_eq!(
+            construct_model_info_from_candidates(
+                slug,
+                &[astra.clone(), longer_match.clone()],
+                ModelOrigin::Provider,
+                &config,
+            ),
+            CatalogModel {
+                model: expected.into(),
+                origin: ModelOrigin::Provider,
+            }
+        );
+    }
 
     let mut expected_astra = astra;
     expected_astra.use_responses_lite = false;
@@ -127,7 +147,21 @@ async fn catalog_resolved_full_responses_exceptions_preserve_raw_and_unrelated_m
             expected_luna.clone(),
             unrelated.clone(),
         ]
+        .map(|model| CatalogModel {
+            model: model.into(),
+            origin: ModelOrigin::Provider,
+        })
     );
+
+    for slug in ["gpt-6-astra-2026-10-11", "openai/gpt-6-astra"] {
+        assert_eq!(
+            manager.get_model_info(slug, &config).await,
+            CatalogModel {
+                model: model_info::model_info_from_slug(slug).into(),
+                origin: ModelOrigin::Synthetic,
+            }
+        );
+    }
 
     let mut expected_unrelated = unrelated;
     expected_unrelated.slug = "gpt-5.6-codex-2026-07-20".to_string();
@@ -152,6 +186,17 @@ async fn catalog_resolved_full_responses_exceptions_preserve_raw_and_unrelated_m
             expected_luna_namespaced,
             expected_unrelated,
         ]
+        .map(|model| CatalogModel {
+            model: model.into(),
+            origin: ModelOrigin::Provider,
+        })
+    );
+    assert_eq!(
+        manager
+            .raw_model_catalog(RefreshStrategy::InMemory, DEFAULT_HTTP_CLIENT_FACTORY)
+            .await
+            .models,
+        candidates.to_vec()
     );
 }
 

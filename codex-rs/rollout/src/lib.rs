@@ -99,6 +99,8 @@ pub use compression::RolloutCompressionTrigger;
 pub use compression::RolloutLineReader;
 pub use compression::existing_rollout_path;
 pub use compression::open_rollout_line_reader;
+// Merge-safety anchor: settings prefix scans use the same opened rollout stream for reading and verification.
+pub use compression::open_rollout_prefix_line_reader;
 pub use compression::plain_rollout_path;
 pub use compression::spawn_rollout_compression_worker;
 pub use seekable_reader::open_rollout_seekable_reader;
@@ -123,6 +125,8 @@ pub use list::ThreadSortKey;
 pub use list::ThreadsPage;
 pub use list::find_archived_thread_path_by_id_str;
 pub use list::find_rollout_path_by_rollout_id;
+pub use list::find_rollout_path_by_rollout_id_excluding;
+pub use list::find_rollout_paths_by_rollout_ids;
 pub use list::find_thread_path_by_id_str;
 #[deprecated(note = "use find_thread_path_by_id_str")]
 pub use list::find_thread_path_by_id_str as find_conversation_path_by_id_str;

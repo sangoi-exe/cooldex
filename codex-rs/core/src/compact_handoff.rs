@@ -47,7 +47,7 @@ impl PreCompactHandoffSettings {
     pub(crate) fn from_step_context(step_context: &StepContext) -> Self {
         let settings = &step_context.settings;
         Self {
-            model_info: Arc::clone(&settings.model_info),
+            model_info: Arc::clone(&settings.model_info.model),
             reasoning_effort: settings.reasoning_effort().cloned(),
             reasoning_summary: settings.reasoning_summary,
             service_tier: settings.service_tier.clone(),

@@ -204,7 +204,8 @@ async fn build_and_install_compaction(
     if prefix.is_none()
         && let Some(token_usage) = token_usage.as_ref()
     {
-        sess.record_rollout_budget_usage(token_usage).await?;
+        sess.record_rollout_budget_usage(&compaction_turn_context.sub_id, token_usage)
+            .await?;
         analytics_details.active_context_tokens_before = Some(token_usage.input_tokens);
     }
     let (compacted_history, retained_images) = build_v2_compacted_history(
@@ -245,6 +246,10 @@ async fn build_and_install_compaction(
                 prepared_handoff,
                 prefix_context,
                 initial_context,
+                reset_world_state_sections: world_state
+                    .full_context_excluded_section_ids()
+                    .chain(cutoff_world_state.full_context_excluded_section_ids())
+                    .collect(),
                 model_info: &model_info,
                 compaction_response_id,
                 reviewer_compaction_hash,

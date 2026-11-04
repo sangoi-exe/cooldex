@@ -233,6 +233,7 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
                 prepared_handoff,
                 prefix_context: Vec::new(),
                 initial_context: Vec::new(),
+                reset_world_state_sections: Vec::new(),
                 model_info: &step.settings.model_info,
                 compaction_response_id: "prepared".to_string(),
                 reviewer_compaction_hash: None,

@@ -173,6 +173,7 @@ build-local-codex-package-inputs:
         "cargo", "build", "--target", spec.target,
         "-p", "codex-cli", "--bin", "codex",
         "-p", "codex-code-mode-host", "--bin", "codex-code-mode-host",
+        "-p", "codex-exec-server-cli", "--bin", "codex-exec-server",
         "-p", "codex-bwrap", "--bin", "bwrap",
         "-p", "codex-computer-use-extension", "--bin", "codex-computer-use-mcp",
     ])

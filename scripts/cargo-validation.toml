@@ -637,6 +637,7 @@ patterns = [
   "codex-rs/memories/write/**",
   "codex-rs/mermaid/**",
   "codex-rs/message-board/**",
+  "codex-rs/message-board-mcp/**",
   "codex-rs/message-history/**",
   "codex-rs/model-provider-info/**",
   "codex-rs/models-manager/**",
@@ -685,6 +686,16 @@ patterns = [
   "codex-rs/workload-identity/**",
 ]
 surfaces = ["cli"]
+
+# Core's board integration tests also consume the MCP plugin resources.
+[[path_rules]]
+patterns = [
+  "codex-rs/message-board-mcp/plugin/.codex-plugin/plugin.json",
+  "codex-rs/message-board-mcp/plugin/.mcp.json",
+]
+packages = ["codex-core", "codex-message-board-mcp"]
+surfaces = ["cli"]
+flags = ["runtime"]
 
 # Merge-safety anchor: WSL runtime and test preparation are explicit for
 # Linux/Unix package owners in every mode; voice source remains explicitly
@@ -756,6 +767,7 @@ commands = ["bazel-lock-check"]
 patterns = [
   ".bazelrc",
   ".bazelversion",
+  ".github/scripts/run_bazel_with_buildbuddy.py",
   ".github/scripts/rusty_v8_bazel.py",
   ".github/scripts/test_rusty_v8_bazel.py",
   "BUILD.bazel",
@@ -863,17 +875,22 @@ patterns = [
   ".github/scripts/check_github_canary.py",
   ".github/scripts/compute-bazel-windows-path.ps1",
   ".github/scripts/contract_releases.py",
+  ".github/scripts/fixtures/codex-0.167.0-alpha.2-assets.txt",
+  ".github/scripts/macos-signing/codex-exec-server.entitlements.plist",
   ".github/scripts/macos-signing/provisioned_macos_cli_package.py",
+  ".github/scripts/macos-signing/sign_macos_cli_package.py",
   ".github/scripts/macos-signing/sign_macos_code.sh",
   ".github/scripts/macos-signing/test_sign_macos_cli_package.py",
   ".github/scripts/npm_alpha_tag.py",
   ".github/scripts/publish_r2_release.py",
   ".github/scripts/releases.py",
   ".github/scripts/resolve_exec_server_releases.py",
+  ".github/scripts/run-argument-comment-lint-bazel.sh",
   ".github/scripts/run-bazel-ci.sh",
   ".github/scripts/select_windows_bazel_targets.py",
   ".github/scripts/test_contract_releases.py",
   ".github/scripts/test_releases.py",
+  ".github/scripts/test_run_bazel_with_buildbuddy.py",
   ".github/scripts/test_select_windows_bazel_targets.py",
   ".github/scripts/test_v8_canary_changes.py",
   ".github/scripts/v8_canary_changes.py",
@@ -882,6 +899,7 @@ patterns = [
   ".github/scripts/voice_windows_tools.py",
   ".github/workflows/bazel.yml",
   ".github/workflows/blob-size-policy.yml",
+  ".github/workflows/blocking-ci.yml",
   ".github/workflows/cargo-deny.yml",
   ".github/workflows/issue-labeler.yml",
   ".github/workflows/python-runtime-build.yml",
@@ -931,6 +949,7 @@ patterns = [
   "tools/argument-comment-lint/README.md",
   "tools/argument-comment-lint/argument-comment-lint",
   "tools/argument-comment-lint/rust-toolchain",
+  "tools/argument-comment-lint/test-with-clippy-compat.sh",
   "tools/argument-comment-lint/ui/uncommented_literal.stderr",
   "tools/argument-comment-lint/wrapper_common.py",
 ]
@@ -940,6 +959,7 @@ patterns = [
 patterns = [
   ".gitattributes",
   "CHANGELOG.md",
+  "codex-cli/scripts/README.md",
   "codex-rs/docs/bazel.md",
   "codex-rs/docs/protocol_v1.md",
   "codex-rs/responses-api-proxy/README.md",
@@ -954,10 +974,13 @@ patterns = [
 patterns = [
   ".nvmrc",
   "codex-cli/bin/codex.js",
+  "codex-cli/scripts/build_npm_package.py",
   "codex-cli/tests/exit-status.test.mjs",
+  "codex-cli/tests/test_build_npm_package.py",
   "codex-rs/responses-api-proxy/npm/bin/codex-responses-api-proxy.js",
   "package.json",
   "pnpm-lock.yaml",
+  "scripts/codex_package/cargo.py",
   "scripts/codex_package/cli.py",
   "scripts/codex_package/dotslash.py",
   "scripts/codex_package/layout.py",
@@ -965,14 +988,28 @@ patterns = [
   "scripts/codex_package/smoke_tests/test_codex_package.py",
   "scripts/codex_package/symbols.py",
   "scripts/codex_package/targets.py",
+  "scripts/codex_package/test_cargo.py",
   "scripts/codex_package/test_layout.py",
   "scripts/install/install.ps1",
   "scripts/install/install.sh",
   "scripts/install/test_install_sh.py",
 ]
 
+# Select only the excluded package to disclose the unvalidated voice boundary.
 [[path_rules]]
-patterns = ["third_party/voice/BUILD.bazel", "third_party/voice/native.bzl"]
+patterns = [
+  "third_party/voice/BUILD.bazel",
+  "third_party/voice/cargo-ci/produce/action.yml",
+  "third_party/voice/cargo-ci/setup/action.yml",
+  "third_party/voice/cargo_ci.py",
+  "third_party/voice/native.bzl",
+  "third_party/voice/test_cargo_ci.py",
+]
+packages = ["codex-voice-host"]
+
+# Classify the privileged helper without sourcing it or starting containers.
+[[path_rules]]
+patterns = ["scripts/test-remote-env.sh"]
 
 [[path_rules]]
 patterns = ["scripts/check-module-bazel-lock.sh"]

@@ -13,8 +13,10 @@ pub(crate) mod provider_selection;
 #[cfg(test)]
 #[path = "app_server_session/provider_selection_tests.rs"]
 mod provider_selection_tests;
+mod read_state;
 mod realtime;
 mod rollout_history;
+pub(crate) use read_state::unread_revision;
 mod startup_launch;
 mod thread_list;
 mod web_search;
@@ -165,6 +167,8 @@ use std::sync::Mutex;
 use std::sync::atomic::AtomicU64;
 use std::time::Duration;
 use std::time::Instant;
+use tokio::sync::Semaphore;
+use tokio_util::sync::CancellationToken;
 use uuid::Uuid;
 
 const JSONRPC_INVALID_REQUEST: i64 = -32600;
@@ -328,13 +332,24 @@ pub(crate) struct AppServerBootstrap {
 
 pub(crate) struct AppServerSession {
     backend_id: crate::backend_id::BackendId,
-    client: AppServerClient,
-    // Merge-safety anchor: an instance-owned child remains supervised by this session so shutdown
-    // closes its client before the owned process and picker callers can reuse its endpoint.
+    /// Owns events and the connection lifetime for live sessions. Request-only views share the
+    /// request handle below and have no connection owner.
+    connection_owner: Option<AppServerClient>,
+    request_handle: AppServerRequestHandle,
+    request_id_namespace: Option<Uuid>,
+    // Merge-safety anchor: the live session owns its InstanceChild supervisor, while request-only
+    // views leave connection and child shutdown to that owner.
     #[cfg(target_os = "linux")]
     instance_supervisor: Option<AppServerInstance>,
     next_request_id: i64,
+    automatic_name_writes: HashMap<ThreadId, Arc<Semaphore>>,
+    /// The newest docked replay refresh on this connection.
+    pub(crate) pending_side_skills_refresh: Option<Uuid>,
     history_pagination: HashMap<ThreadId, history::ThreadHistoryPagination>,
+    pub(crate) focused_conversation: Option<ThreadId>,
+    pub(crate) attempted_revision: Option<String>,
+    pub(crate) frozen_receipt: Option<(ThreadId, String)>,
+    pub(crate) unread_revisions: HashMap<ThreadId, String>,
     task_tool_threads: HashSet<ThreadId>,
     task_tool_capabilities_dir: Option<AbsolutePathBuf>,
     task_search_generation: Arc<AtomicU64>,
@@ -352,6 +367,35 @@ pub(crate) struct AppServerSession {
     dynamic_tool_mcp: Option<Arc<DynamicToolMcpServer>>,
     pub(crate) worktree_source_config_builder:
         Option<Box<crate::legacy_core::config::ConfigBuilder>>,
+}
+
+/// An automatic save holds the gate only while writing, so a manual rename can skip a slow read.
+pub(crate) struct AutomaticThreadName {
+    session: AppServerSession,
+    thread_id: ThreadId,
+    gate: Arc<Semaphore>,
+}
+
+impl AutomaticThreadName {
+    pub(crate) async fn save(mut self, title: String, cancellation: &CancellationToken) {
+        let read = self
+            .session
+            .thread_read(self.thread_id, /*include_turns*/ false);
+        let Some(Ok(thread)) = cancellation.run_until_cancelled(read).await else {
+            return;
+        };
+        if thread.name.is_some() {
+            return;
+        }
+        let Ok(_permit) = self.gate.acquire().await else {
+            return;
+        };
+        if !cancellation.is_cancelled()
+            && let Err(error) = self.session.thread_set_name(self.thread_id, title).await
+        {
+            tracing::debug!(%error, "failed to apply generated thread title");
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -408,6 +452,20 @@ pub(crate) struct AppServerStartedThread {
     pub(crate) task_tools_available: bool,
 }
 
+/// Recognize typed server errors without depending on wording or an older server's behavior.
+pub(crate) fn model_provider_error(
+    error: &color_eyre::eyre::Report,
+) -> Option<codex_app_server_protocol::ModelProviderError> {
+    error.chain().find_map(|cause| {
+        let codex_app_server_client::TypedRequestError::Server { source, .. } =
+            cause.downcast_ref::<codex_app_server_client::TypedRequestError>()?
+        else {
+            return None;
+        };
+        serde_json::from_value(source.data.clone()?).ok()
+    })
+}
+
 pub(crate) fn is_active_writer_error(err: &color_eyre::eyre::Report) -> bool {
     err.chain()
         .any(|cause| cause.to_string().contains("already has an active writer"))
@@ -460,11 +518,15 @@ pub(crate) struct UnsupportedLegacyPermissionProfile;
 impl AppServerSession {
     /// Platform of the app-server process, not necessarily its executor.
     pub(crate) fn app_server_platform_family(&self) -> Option<&str> {
-        self.client.platform_family()
+        self.connection_owner
+            .as_ref()
+            .and_then(AppServerClient::platform_family)
     }
 
     pub(crate) fn app_server_platform_os(&self) -> Option<&str> {
-        self.client.platform_os()
+        self.connection_owner
+            .as_ref()
+            .and_then(AppServerClient::platform_os)
     }
 
     pub(crate) fn new(
@@ -472,13 +534,31 @@ impl AppServerSession {
         client: AppServerClient,
         thread_params_mode: ThreadParamsMode,
     ) -> Self {
+        let request_handle = client.request_handle();
+        Self::from_parts(backend_id, Some(client), request_handle, thread_params_mode)
+    }
+
+    fn from_parts(
+        backend_id: crate::backend_id::BackendId,
+        connection_owner: Option<AppServerClient>,
+        request_handle: AppServerRequestHandle,
+        thread_params_mode: ThreadParamsMode,
+    ) -> Self {
         Self {
             backend_id,
-            client,
+            connection_owner,
+            request_handle,
+            request_id_namespace: None,
             #[cfg(target_os = "linux")]
             instance_supervisor: None,
             next_request_id: 1,
+            automatic_name_writes: HashMap::new(),
+            pending_side_skills_refresh: None,
             history_pagination: HashMap::new(),
+            focused_conversation: None,
+            attempted_revision: None,
+            frozen_receipt: None,
+            unread_revisions: HashMap::new(),
             task_tool_threads: HashSet::new(),
             task_tool_capabilities_dir: None,
             task_search_generation: Arc::new(AtomicU64::new(0)),
@@ -499,6 +579,24 @@ impl AppServerSession {
 
     pub(crate) fn backend_id(&self) -> crate::backend_id::BackendId {
         self.backend_id
+    }
+
+    /// Creates a request-only view without transferring the live connection's events.
+    pub(crate) fn request_view(&self) -> Self {
+        let mut view = Self::from_parts(
+            self.backend_id,
+            /*connection_owner*/ None,
+            self.request_handle(),
+            self.thread_params_mode,
+        );
+        view.request_id_namespace = Some(Uuid::new_v4());
+        view.remote_cwd_override = self.remote_cwd_override.clone();
+        view.model_provider_override = self.model_provider_override.clone();
+        view.history_support = self.history_support;
+        view.thread_settings_update_supported = self.thread_settings_update_supported;
+        view.default_model = self.default_model.clone();
+        view.available_models = self.available_models.clone();
+        view
     }
 
     pub(crate) async fn start_dynamic_tool_mcp(
@@ -547,14 +645,11 @@ impl AppServerSession {
         } else {
             None
         };
-        let services = crate::dynamic_tools_mcp::ToolServices {
-            task_tools: !self.uses_embedded_app_server(),
-            worktrees,
-        };
-        if !services.task_tools && services.worktrees.is_none() {
-            return Ok(());
-        }
-        if config.mcp_servers.get().contains_key(services.namespace()) {
+        if config
+            .mcp_servers
+            .get()
+            .contains_key(crate::dynamic_tools::NAMESPACE)
+        {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::AlreadyExists,
                 "a user-configured MCP server already owns the TUI tools namespace",
@@ -566,12 +661,15 @@ impl AppServerSession {
             .mcp_servers
             .as_ref()
             .map(|requirements| {
-                requirements.value.get(services.namespace()).ok_or_else(|| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::PermissionDenied,
-                        "managed MCP requirements do not permit the TUI task-tools server",
-                    )
-                })
+                requirements
+                    .value
+                    .get(crate::dynamic_tools::NAMESPACE)
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::PermissionDenied,
+                            "managed MCP requirements do not permit the TUI task-tools server",
+                        )
+                    })
             })
             .transpose()?;
         let mut thread_start_params = thread_start_params_from_config(
@@ -604,7 +702,7 @@ impl AppServerSession {
                 app_event_tx,
                 status_updates,
                 managed_requirement,
-                services,
+                worktrees,
             )
             .await?,
         ));
@@ -614,8 +712,6 @@ impl AppServerSession {
     pub(crate) fn thread_tool_transport(&self) -> ThreadToolTransport {
         if let Some(server) = self.dynamic_tool_mcp.as_ref() {
             ThreadToolTransport::Mcp(Arc::clone(server))
-        } else if self.uses_embedded_app_server() {
-            ThreadToolTransport::Disabled
         } else {
             ThreadToolTransport::Dynamic
         }
@@ -658,7 +754,8 @@ impl AppServerSession {
     }
 
     pub(crate) fn uses_embedded_app_server(&self) -> bool {
-        matches!(&self.client, AppServerClient::InProcess(_)) || self.is_instance_child()
+        matches!(&self.connection_owner, Some(AppServerClient::InProcess(_)))
+            || self.is_instance_child()
     }
 
     pub(crate) fn is_instance_child(&self) -> bool {
@@ -717,18 +814,20 @@ impl AppServerSession {
         &self,
         local_codex_home: &AbsolutePathBuf,
     ) -> Option<AppServerPath> {
-        self.client.codex_home(local_codex_home)
+        self.connection_owner
+            .as_ref()
+            .and_then(|client| client.codex_home(local_codex_home))
     }
 
     pub(crate) fn server_version(&self) -> Option<&str> {
-        let AppServerClient::Remote(client) = &self.client else {
+        let Some(AppServerClient::Remote(client)) = &self.connection_owner else {
             return None;
         };
         client.server_version()
     }
 
     pub(crate) fn server_codex_home(&self) -> Option<&str> {
-        let AppServerClient::Remote(client) = &self.client else {
+        let Some(AppServerClient::Remote(client)) = &self.connection_owner else {
             return None;
         };
         client.codex_home()
@@ -780,7 +879,7 @@ impl AppServerSession {
         let requirements_request_id = self.next_request_id();
         let (models, requirements, collaboration_modes) = tokio::try_join!(
             async {
-                self.client
+                self.request_handle
                     .request_typed::<ModelListResponse>(ClientRequest::ModelList {
                         request_id: model_request_id,
                         params: ModelListParams {
@@ -796,7 +895,7 @@ impl AppServerSession {
             },
             async {
                 match self
-                    .client
+                    .request_handle
                     .request_typed::<ConfigRequirementsReadResponse>(
                         ClientRequest::ConfigRequirementsRead {
                             request_id: requirements_request_id,
@@ -953,7 +1052,7 @@ impl AppServerSession {
     /// (to check auth mode without the overhead of a full bootstrap).
     pub(crate) async fn read_account(&mut self) -> Result<GetAccountResponse> {
         let account_request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::GetAccount {
                 request_id: account_request_id,
                 params: GetAccountParams {
@@ -965,13 +1064,18 @@ impl AppServerSession {
     }
 
     pub(crate) async fn next_event(&mut self) -> Option<AppServerSessionEvent> {
-        self.client
-            .next_event()
-            .await
-            .map(|event| AppServerSessionEvent {
-                backend_id: self.backend_id,
-                event,
-            })
+        let event = self.connection_owner.as_mut()?.next_event().await?;
+        if let codex_app_server_client::AppServerEvent::ServerNotification(notification) = &event
+            && let codex_app_server_protocol::ServerNotification::ThreadReadStateChanged(change) =
+                notification.as_ref()
+            && let Ok(id) = ThreadId::from_string(&change.thread_id)
+        {
+            self.remember_read_state(id, Some(change.read_state.clone()));
+        }
+        Some(AppServerSessionEvent {
+            backend_id: self.backend_id,
+            event,
+        })
     }
 
     #[cfg(test)]
@@ -1239,7 +1343,7 @@ impl AppServerSession {
         self.thread_tool_transport()
             .configure_mcp(&mut params.config);
         let response: ThreadForkResponse = match self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadFork {
                 request_id,
                 params: params.clone(),
@@ -1253,7 +1357,7 @@ impl AppServerSession {
                 self.history_support = ThreadHistorySupport::LegacyOnly;
                 params.exclude_turns = false;
                 let request_id = self.next_request_id();
-                self.client
+                self.request_handle
                     .request_typed(ClientRequest::ThreadFork { request_id, params })
                     .await
                     .map_err(|err| {
@@ -1382,7 +1486,7 @@ impl AppServerSession {
         params: ThreadLoadedListParams,
     ) -> Result<ThreadLoadedListResponse> {
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::ThreadLoadedList { request_id, params })
             .await
             .wrap_err("failed to list loaded threads from app server")
@@ -1395,7 +1499,7 @@ impl AppServerSession {
     ) -> Result<Thread> {
         let request_id = self.next_request_id();
         let response = self
-            .client
+            .request_handle
             .request_typed::<ThreadReadResponse>(ClientRequest::ThreadRead {
                 request_id,
                 params: ThreadReadParams {
@@ -1405,14 +1509,20 @@ impl AppServerSession {
             })
             .await;
         let mut response: ThreadReadResponse = match response {
-            Ok(response) => return Ok(response.thread),
+            Ok(response) => {
+                // Freeze the metadata revision observed before history hydration.
+                if !include_turns {
+                    self.remember_read_state(thread_id, response.read_state);
+                }
+                return Ok(response.thread);
+            }
             Err(TypedRequestError::Server { source, .. })
                 if include_turns
                     && source.message
                         == "paginated threads do not support thread/read(includeTurns=true)" =>
             {
                 let request_id = self.next_request_id();
-                self.client
+                self.request_handle
                     .request_typed(ClientRequest::ThreadRead {
                         request_id,
                         params: ThreadReadParams {
@@ -1440,7 +1550,7 @@ impl AppServerSession {
     pub(crate) async fn thread_archive(&mut self, thread_id: ThreadId) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ThreadArchiveResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadArchive {
                 request_id,
                 params: ThreadArchiveParams {
@@ -1455,7 +1565,7 @@ impl AppServerSession {
     pub(crate) async fn thread_delete(&mut self, thread_id: ThreadId) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ThreadDeleteResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadDelete {
                 request_id,
                 params: ThreadDeleteParams {
@@ -1470,7 +1580,7 @@ impl AppServerSession {
     pub(crate) async fn thread_unarchive(&mut self, thread_id: ThreadId) -> Result<Thread> {
         let request_id = self.next_request_id();
         let response: ThreadUnarchiveResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadUnarchive {
                 request_id,
                 params: ThreadUnarchiveParams {
@@ -1488,7 +1598,7 @@ impl AppServerSession {
         branch: String,
     ) -> Result<ThreadMetadataUpdateResponse> {
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::ThreadMetadataUpdate {
                 request_id,
                 params: ThreadMetadataUpdateParams {
@@ -1515,7 +1625,7 @@ impl AppServerSession {
         }
         let request_id = self.next_request_id();
         match self
-            .client
+            .request_handle
             .request_typed::<ThreadSettingsUpdateResponse>(ClientRequest::ThreadSettingsUpdate {
                 request_id,
                 params,
@@ -1549,7 +1659,7 @@ impl AppServerSession {
             .collect::<std::result::Result<Vec<_>, _>>()
             .wrap_err("failed to encode thread/inject_items payload")?;
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::ThreadInjectItems {
                 request_id,
                 params: ThreadInjectItemsParams {
@@ -1606,7 +1716,7 @@ impl AppServerSession {
             params.summary = summary;
             params.collaboration_mode = collaboration_mode;
         }
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::TurnStart { request_id, params })
             .await
             .wrap_err("turn/start failed in TUI")
@@ -1619,7 +1729,7 @@ impl AppServerSession {
     ) -> std::result::Result<(), TypedRequestError> {
         let request_id = self.next_request_id();
         let _: TurnInterruptResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::TurnInterrupt {
                 request_id,
                 params: TurnInterruptParams {
@@ -1646,7 +1756,7 @@ impl AppServerSession {
         items: Vec<UserInput>,
     ) -> std::result::Result<TurnSteerResponse, TypedRequestError> {
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::TurnSteer {
                 request_id,
                 params: TurnSteerParams {
@@ -1662,14 +1772,37 @@ impl AppServerSession {
             .await
     }
 
+    pub(crate) fn automatic_thread_name_writer(
+        &mut self,
+        thread_id: ThreadId,
+    ) -> AutomaticThreadName {
+        self.automatic_name_writes
+            .retain(|_, gate| Arc::strong_count(gate) > 1);
+        let session = self.request_view();
+        let gate = self
+            .automatic_name_writes
+            .entry(thread_id)
+            .or_insert_with(|| Arc::new(Semaphore::new(/*permits*/ 1)));
+        AutomaticThreadName {
+            session,
+            thread_id,
+            gate: Arc::clone(gate),
+        }
+    }
+
     pub(crate) async fn thread_set_name(
         &mut self,
         thread_id: ThreadId,
         name: String,
     ) -> Result<()> {
+        let gate = self.automatic_name_writes.get(&thread_id).cloned();
+        let _permit = match &gate {
+            Some(gate) => Some(gate.acquire().await?),
+            None => None,
+        };
         let request_id = self.next_request_id();
         let _: ThreadSetNameResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadSetName {
                 request_id,
                 params: ThreadSetNameParams {
@@ -1679,6 +1812,10 @@ impl AppServerSession {
             })
             .await
             .wrap_err("thread/name/set failed in TUI")?;
+        if let Some(gate) = gate.as_ref() {
+            gate.close();
+            self.automatic_name_writes.remove(&thread_id);
+        }
         Ok(())
     }
 
@@ -1689,7 +1826,7 @@ impl AppServerSession {
     ) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ThreadMemoryModeSetResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadMemoryModeSet {
                 request_id,
                 params: ThreadMemoryModeSetParams {
@@ -1705,7 +1842,7 @@ impl AppServerSession {
     pub(crate) async fn memory_reset(&mut self) -> Result<()> {
         let request_id = self.next_request_id();
         let _: MemoryResetResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::MemoryReset {
                 request_id,
                 params: None,
@@ -1720,7 +1857,7 @@ impl AppServerSession {
         thread_id: ThreadId,
     ) -> Result<ThreadGoalGetResponse> {
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::ThreadGoalGet {
                 request_id,
                 params: ThreadGoalGetParams {
@@ -1739,7 +1876,7 @@ impl AppServerSession {
         token_budget: Option<Option<i64>>,
     ) -> Result<ThreadGoalSetResponse> {
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::ThreadGoalSet {
                 request_id,
                 params: ThreadGoalSetParams {
@@ -1759,7 +1896,7 @@ impl AppServerSession {
         thread_id: ThreadId,
     ) -> Result<ThreadGoalClearResponse> {
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::ThreadGoalClear {
                 request_id,
                 params: ThreadGoalClearParams {
@@ -1774,7 +1911,7 @@ impl AppServerSession {
     pub(crate) async fn logout_account(&mut self) -> Result<()> {
         let request_id = self.next_request_id();
         let _: LogoutAccountResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::LogoutAccount {
                 request_id,
                 params: None,
@@ -1787,7 +1924,7 @@ impl AppServerSession {
     pub(crate) async fn thread_unsubscribe(&mut self, thread_id: ThreadId) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ThreadUnsubscribeResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadUnsubscribe {
                 request_id,
                 params: ThreadUnsubscribeParams {
@@ -1802,7 +1939,7 @@ impl AppServerSession {
     pub(crate) async fn thread_compact_start(&mut self, thread_id: ThreadId) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ThreadCompactStartResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadCompactStart {
                 request_id,
                 params: ThreadCompactStartParams {
@@ -1821,7 +1958,7 @@ impl AppServerSession {
     ) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ThreadShellCommandResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadShellCommand {
                 request_id,
                 params: ThreadShellCommandParams {
@@ -1842,7 +1979,7 @@ impl AppServerSession {
     ) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ThreadApproveGuardianDeniedActionResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadApproveGuardianDeniedAction {
                 request_id,
                 params: ThreadApproveGuardianDeniedActionParams {
@@ -1862,7 +1999,7 @@ impl AppServerSession {
     ) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ThreadBackgroundTerminalsCleanResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ThreadBackgroundTerminalsClean {
                 request_id,
                 params: ThreadBackgroundTerminalsCleanParams {
@@ -1880,7 +2017,7 @@ impl AppServerSession {
         target: ReviewTarget,
     ) -> Result<ReviewStartResponse> {
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::ReviewStart {
                 request_id,
                 params: ReviewStartParams {
@@ -1897,8 +2034,9 @@ impl AppServerSession {
         &mut self,
         params: SkillsListParams,
     ) -> Result<SkillsListResponse> {
+        self.pending_side_skills_refresh = None;
         let request_id = self.next_request_id();
-        self.client
+        self.request_handle
             .request_typed(ClientRequest::SkillsList { request_id, params })
             .await
             .wrap_err("skills/list failed in TUI")
@@ -1907,7 +2045,7 @@ impl AppServerSession {
     pub(crate) async fn reload_user_config(&mut self) -> Result<()> {
         let request_id = self.next_request_id();
         let _: ConfigWriteResponse = self
-            .client
+            .request_handle
             .request_typed(ClientRequest::ConfigBatchWrite {
                 request_id,
                 params: ConfigBatchWriteParams {
@@ -1927,57 +2065,58 @@ impl AppServerSession {
         request_id: RequestId,
         result: serde_json::Value,
     ) -> std::io::Result<()> {
-        self.client.resolve_server_request(request_id, result).await
+        let client = self.connection_owner.as_ref().ok_or_else(|| {
+            std::io::Error::other("request-only session cannot resolve server requests")
+        })?;
+        client.resolve_server_request(request_id, result).await
     }
 
-    pub(crate) async fn shutdown(mut self) -> std::io::Result<()> {
+    pub(crate) async fn shutdown(self) -> std::io::Result<()> {
         #[cfg(target_os = "linux")]
-        let instance_supervisor = self.instance_supervisor.take();
-        #[cfg(target_os = "linux")]
-        let client_shutdown_started_at = Instant::now();
-        #[cfg(target_os = "linux")]
-        let client_result = if instance_supervisor.is_some() {
-            match tokio::time::timeout(Duration::from_secs(5), self.client.shutdown()).await {
-                Ok(result) => result,
-                Err(_) => Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "timed out closing instance-owned app-server client",
-                )),
-            }
-        } else {
-            self.client.shutdown().await
-        };
-        #[cfg(not(target_os = "linux"))]
-        let client_result = self.client.shutdown().await;
-        #[cfg(target_os = "linux")]
-        let supervisor_result = match instance_supervisor {
-            Some(supervisor) => {
-                supervisor
-                    .shutdown_after_client(client_shutdown_started_at.elapsed())
-                    .await
-            }
-            None => Ok(()),
-        };
-        #[cfg(not(target_os = "linux"))]
-        let supervisor_result: std::io::Result<()> = Ok(());
+        if let Some(supervisor) = self.instance_supervisor {
+            let client_shutdown_started_at = Instant::now();
+            let client_result = match self.connection_owner {
+                Some(client) => {
+                    match tokio::time::timeout(Duration::from_secs(5), client.shutdown()).await {
+                        Ok(result) => result,
+                        Err(_) => Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            "timed out closing instance-owned app-server client",
+                        )),
+                    }
+                }
+                None => Ok(()),
+            };
+            let supervisor_result = supervisor
+                .shutdown_after_client(client_shutdown_started_at.elapsed())
+                .await;
 
-        match (client_result, supervisor_result) {
-            (Ok(()), Ok(())) => Ok(()),
-            (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
-            (Err(client_err), Err(supervisor_err)) => Err(std::io::Error::other(format!(
-                "app-server client shutdown failed: {client_err}; child shutdown failed: {supervisor_err}"
-            ))),
+            return match (client_result, supervisor_result) {
+                (Ok(()), Ok(())) => Ok(()),
+                (Err(err), Ok(())) | (Ok(()), Err(err)) => Err(err),
+                (Err(client_err), Err(supervisor_err)) => Err(std::io::Error::other(format!(
+                    "app-server client shutdown failed: {client_err}; child shutdown failed: {supervisor_err}"
+                ))),
+            };
+        }
+
+        match self.connection_owner {
+            Some(client) => client.shutdown().await,
+            None => Ok(()),
         }
     }
 
     pub(crate) fn request_handle(&self) -> AppServerRequestHandle {
-        self.client.request_handle()
+        self.request_handle.clone()
     }
 
     pub(crate) fn next_request_id(&mut self) -> RequestId {
         let request_id = self.next_request_id;
         self.next_request_id += 1;
-        RequestId::Integer(request_id)
+        self.request_id_namespace.map_or_else(
+            || RequestId::Integer(request_id),
+            |namespace| RequestId::String(format!("picker-{namespace}-{request_id}")),
+        )
     }
 }
 
@@ -2873,6 +3012,49 @@ mod tests {
             .build()
             .await
             .expect("config should build")
+    }
+
+    #[test]
+    fn picker_views_use_distinct_request_id_namespaces() {
+        let (client, _commands, _events) =
+            codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+        let mut session = AppServerSession::new(
+            crate::backend_id::BackendId::new(),
+            AppServerClient::Cloud(client),
+            ThreadParamsMode::Cloud,
+        );
+        let mut first = session.request_view();
+        let mut second = session.request_view();
+
+        let first_id = first.next_request_id();
+        assert_ne!(session.next_request_id(), first_id);
+        assert_ne!(first_id, second.next_request_id());
+    }
+
+    #[tokio::test]
+    async fn picker_view_shutdown_preserves_live_event_stream() {
+        let (client, _commands, events) =
+            codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+        let backend_id = crate::backend_id::BackendId::new();
+        let mut session = AppServerSession::new(
+            backend_id,
+            AppServerClient::Cloud(client),
+            ThreadParamsMode::Cloud,
+        );
+
+        session.request_view().shutdown().await.unwrap();
+        events
+            .send(codex_app_server_client::AppServerEvent::Disconnected {
+                message: "still live".to_string(),
+            })
+            .unwrap();
+
+        let event = session.next_event().await.unwrap();
+        assert_eq!(event.backend_id, backend_id);
+        assert!(matches!(
+            event.event,
+            codex_app_server_client::AppServerEvent::Disconnected { .. }
+        ));
     }
 
     #[tokio::test]

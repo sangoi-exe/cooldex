@@ -104,11 +104,19 @@ pub(super) async fn suspend_turn_and_shutdown(
             let _ = task_handle.await;
         }
     }
-    // Pending accepted input and interactive waiters live only in this process. Handoff
-    // intentionally drops that state; persisting or replaying it needs a separate protocol.
+    // If host admission was pending, preserve the initial input before closing the writer so a new worker can recover the same turn.
+    let recorded = session
+        .record_unadmitted_input(
+            &task.turn_context,
+            turn_state.as_ref(),
+            task.pending_admission_input,
+            /*abort_reason*/ None,
+        )
+        .await;
     session
         .pending_user_message_admissions
         .complete_task_end(&turn_id);
+    // Other pending input and interactive waiters remain best effort across handoff.
     session
         .input_queue
         .clear_pending_for_turn_state(turn_state.as_ref())
@@ -129,8 +137,9 @@ pub(super) async fn suspend_turn_and_shutdown(
     live_thread.shutdown().await.map_err(|error| {
         CodexErr::Fatal(format!("close suspended root turn writer failed: {error}"))
     })?;
-    // Announce completion only after extension cleanup and writer closure so a replacement
-    // worker cannot write the same thread concurrently.
+    recorded?;
+    // Announce completion only after extension cleanup and writer closure so a
+    // replacement worker cannot write the same thread concurrently.
     session
         .deliver_event_raw(Event {
             id: submission_id,

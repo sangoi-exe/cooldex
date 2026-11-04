@@ -1,4 +1,5 @@
 use codex_utils_absolute_path::test_support::PathExt;
+use std::collections::HashMap;
 use std::fs;
 use std::fs::FileTimes;
 #[cfg(unix)]
@@ -30,6 +31,160 @@ use crate::append_rollout_item_to_path;
 use crate::first_rollout_content_match_snippet;
 use crate::read_session_meta_line;
 use crate::search_rollout_matches;
+
+// Merge-safety anchor: prefix offsets count original decoded bytes, including line endings and multibyte characters.
+#[tokio::test]
+async fn prefix_reader_byte_boundaries_and_metrics() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let contents = "α\r\n界🙂\ntail\n";
+    for compressed in [false, true] {
+        let path = home.path().join(format!("prefix-{compressed}.jsonl"));
+        write_line_reader_fixture(&path, contents.as_bytes(), compressed)?;
+        for (prefix, expected) in [
+            ("", vec![]),
+            ("α\r", vec!["α\r"]),
+            ("α\r\n", vec!["α"]),
+            ("α\r\n界🙂\n", vec!["α", "界🙂"]),
+            (contents, vec!["α", "界🙂", "tail"]),
+        ] {
+            let mut reader =
+                crate::open_rollout_prefix_line_reader(&path, prefix.len() as u64).await?;
+            for line in &expected {
+                assert_eq!(reader.next_line().await?.as_deref(), Some(*line));
+            }
+            assert_eq!(reader.next_line().await?, None);
+            assert_eq!(reader.metrics.read_any_line, !expected.is_empty());
+            assert!(!reader.metrics.reached_eof);
+            reader.finish_prefix().await?;
+        }
+
+        let mut split_character = crate::open_rollout_prefix_line_reader(&path, 1).await?;
+        assert_eq!(
+            split_character.next_line().await.unwrap_err().kind(),
+            io::ErrorKind::InvalidData
+        );
+        crate::open_rollout_prefix_line_reader(&path, 1)
+            .await?
+            .finish_prefix()
+            .await?;
+
+        let mut unbounded = open_rollout_line_reader(&path).await?;
+        assert!(!unbounded.metrics.read_any_line);
+        assert!(!unbounded.metrics.reached_eof);
+        assert_eq!(unbounded.next_line().await?.as_deref(), Some("α"));
+        assert!(unbounded.metrics.read_any_line);
+        assert!(!unbounded.metrics.reached_eof);
+        assert_eq!(unbounded.next_line().await?.as_deref(), Some("界🙂"));
+        assert_eq!(unbounded.next_line().await?.as_deref(), Some("tail"));
+        assert_eq!(unbounded.next_line().await?, None);
+        assert!(unbounded.metrics.reached_eof);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prefix_line_reader_rejects_a_physically_short_stream() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let contents = b"first\n";
+    for compressed in [false, true] {
+        let path = home.path().join(format!("short-{compressed}.jsonl"));
+        write_line_reader_fixture(&path, contents, compressed)?;
+        let limit = contents.len() as u64 + 1;
+
+        let mut reader = crate::open_rollout_prefix_line_reader(&path, limit).await?;
+        assert_eq!(reader.next_line().await?.as_deref(), Some("first"));
+        assert_eq!(
+            reader.next_line().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+        assert!(reader.metrics.read_any_line);
+        assert!(!reader.metrics.reached_eof);
+
+        let mut reader = crate::open_rollout_prefix_line_reader(&path, limit).await?;
+        assert_eq!(reader.next_line().await?.as_deref(), Some("first"));
+        assert_eq!(
+            reader.finish_prefix().await.unwrap_err().kind(),
+            io::ErrorKind::UnexpectedEof
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prefix_finish_drains_raw_buffered_and_remaining_bytes() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let mut contents = b"first\n\xff".to_vec();
+    contents.extend(vec![b'x'; 16 * 1024]);
+    contents.extend_from_slice(b"\nignored\n");
+    for compressed in [false, true] {
+        let path = home.path().join(format!("raw-{compressed}.jsonl"));
+        write_line_reader_fixture(&path, &contents, compressed)?;
+        let mut reader =
+            crate::open_rollout_prefix_line_reader(&path, contents.len() as u64).await?;
+        assert_eq!(reader.next_line().await?.as_deref(), Some("first"));
+        reader.finish_prefix().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prefix_finish_uses_the_original_open_stream() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let mut contents = b"first\n".to_vec();
+    contents.extend(vec![b'x'; 16 * 1024]);
+    for compressed in [false, true] {
+        let path = home.path().join(format!("opened-{compressed}.jsonl"));
+        let actual_path = write_line_reader_fixture(&path, &contents, compressed)?;
+        let mut reader =
+            crate::open_rollout_prefix_line_reader(&path, contents.len() as u64).await?;
+        assert_eq!(reader.next_line().await?.as_deref(), Some("first"));
+
+        fs::rename(&actual_path, actual_path.with_extension("original"))?;
+        fs::write(&actual_path, b"short replacement")?;
+        reader.finish_prefix().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn prefix_reader_stops_before_incomplete_zstd_frame() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let path = home.path().join("frames.jsonl.zst");
+    let contents = b"first\nsecond\n";
+    let mut frames = zstd::stream::encode_all(contents.as_slice(), 0)?;
+    frames.push(0x28);
+    fs::write(&path, frames)?;
+
+    let mut reader = crate::open_rollout_prefix_line_reader(&path, contents.len() as u64).await?;
+    assert_eq!(reader.next_line().await?.as_deref(), Some("first"));
+    assert_eq!(reader.next_line().await?.as_deref(), Some("second"));
+    assert_eq!(reader.next_line().await?, None);
+    assert!(!reader.metrics.reached_eof);
+    reader.finish_prefix().await?;
+
+    let mut unbounded = open_rollout_line_reader(&path).await?;
+    assert_eq!(unbounded.next_line().await?.as_deref(), Some("first"));
+    assert_eq!(unbounded.next_line().await?.as_deref(), Some("second"));
+    assert_eq!(
+        unbounded.next_line().await.unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    Ok(())
+}
+
+fn write_line_reader_fixture(
+    path: &Path,
+    contents: &[u8],
+    compressed: bool,
+) -> anyhow::Result<PathBuf> {
+    fs::write(path, contents)?;
+    if compressed {
+        compress_now(path)?;
+        Ok(compressed_rollout_path(path))
+    } else {
+        Ok(path.to_path_buf())
+    }
+}
 
 #[tokio::test]
 async fn load_rollout_items_reads_compressed_rollout() -> anyhow::Result<()> {
@@ -1070,12 +1225,30 @@ async fn find_thread_path_by_id_handles_compressed_rollout_filenames() -> anyhow
     );
     assert_eq!(
         crate::find_rollout_path_by_rollout_id(home.path(), thread_id).await?,
-        Some(rollout_path)
+        Some(rollout_path.clone())
     );
     let missing_rollout_id = ThreadId::from_string(&Uuid::from_u128(2000).to_string())?;
     assert_eq!(
         crate::find_rollout_path_by_rollout_id(home.path(), missing_rollout_id).await?,
         None
+    );
+    let archived_id = ThreadId::new();
+    let archived_path = home
+        .path()
+        .join(crate::ARCHIVED_SESSIONS_SUBDIR)
+        .join(format!("rollout-2025-01-03T12-00-00-{archived_id}.jsonl"));
+    write_rollout(&archived_path, archived_id, "archived original")?;
+    compress_now(&archived_path)?;
+    assert_eq!(
+        crate::find_rollout_paths_by_rollout_ids(
+            home.path(),
+            &[thread_id, archived_id, missing_rollout_id],
+        )
+        .await,
+        HashMap::from([
+            (thread_id, rollout_path),
+            (archived_id, compressed_rollout_path(&archived_path)),
+        ])
     );
     assert_eq!(
         crate::find_thread_path_by_id_str(home.path(), "not-a-uuid", /*state_db_ctx*/ None).await?,
@@ -1121,6 +1294,7 @@ fn write_rollout(path: &std::path::Path, thread_id: ThreadId, message: &str) -> 
     fs::create_dir_all(parent)?;
     let session_meta_line = SessionMetaLine {
         meta: SessionMeta {
+            account_scoped: false,
             attached_thread: false,
             creator_user_id: None,
             creator_account_id: None,
