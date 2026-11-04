@@ -74,6 +74,38 @@ fn message(role: &str, text: &str) -> Value {
     })
 }
 
+fn assert_prediction_fork_recall_removal(child: &mut Value, expected_child: &Value) {
+    assert_eq!(expected_child["input"][0]["type"], "additional_tools");
+    assert_eq!(child["input"][0], expected_child["input"][0]);
+    let parent_functions = expected_child["input"][0]["tools"]
+        .as_array()
+        .expect("parent tools")
+        .iter()
+        .find(|tool| tool["type"] == "namespace" && tool["name"] == "functions")
+        .expect("parent functions namespace")["tools"]
+        .as_array()
+        .expect("parent function tools");
+    assert_eq!(
+        parent_functions
+            .iter()
+            .filter(|tool| tool["name"] == "recall")
+            .count(),
+        1,
+    );
+    let child_input = child["input"].as_array_mut().expect("child input");
+    let notice_index = child_input
+        .len()
+        .checked_sub(3)
+        .expect("child input has a notice, user message, and effort update");
+    assert_eq!(
+        child_input.remove(notice_index),
+        message(
+            "developer",
+            "The following tools are no longer available. Do not call them:\n- functions.recall",
+        )
+    );
+}
+
 pub(super) async fn prediction_fork_requests() -> anyhow::Result<Vec<ResponsesRequest>> {
     let server = responses::start_mock_server().await;
     let mut mocks = Vec::new();
@@ -172,27 +204,10 @@ pub(super) async fn prediction_fork_requests() -> anyhow::Result<Vec<ResponsesRe
             .remove("client_metadata");
         responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(body))
     };
-    let child = comparable(2);
-    let mut expected_child = comparable(3);
-    // Merge-safety anchor: Lite embeds tools in input; only the durable parent's recall is unavailable to the ephemeral child, leaving the full residual request equality intact.
-    assert_eq!(expected_child["input"][0]["type"], "additional_tools");
-    assert_eq!(child["input"][0]["type"], "additional_tools");
-    let parent_functions = expected_child["input"][0]["tools"]
-        .as_array_mut()
-        .expect("parent tools")
-        .iter_mut()
-        .find(|tool| tool["type"] == "namespace" && tool["name"] == "functions")
-        .expect("parent functions namespace")["tools"]
-        .as_array_mut()
-        .expect("parent function tools");
-    assert_eq!(
-        parent_functions
-            .iter()
-            .filter(|tool| tool["name"] == "recall")
-            .count(),
-        1,
-    );
-    parent_functions.retain(|tool| tool["name"] != "recall");
+    let mut child = comparable(2);
+    let expected_child = comparable(3);
+    // Merge-safety anchor: Lite retains the parent's recall declaration in history and marks it unavailable to the ephemeral prediction child before its next user turn.
+    assert_prediction_fork_recall_removal(&mut child, &expected_child);
     assert_eq!(child, expected_child);
     Ok(requests)
 }
@@ -286,27 +301,10 @@ async fn prediction_fork_pins_effort_from_parent_with_overrides_disabled(
             .remove("client_metadata");
         responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(body))
     };
-    let mut expected_child = comparable(1);
+    let expected_child = comparable(1);
     let mut child = comparable(2);
-    assert_eq!(expected_child["input"][0]["type"], "additional_tools");
-    assert_eq!(child["input"][0]["type"], "additional_tools");
-    // Merge-safety anchor: the parent is durable and the prediction child is ephemeral, independently of effort policy; only recall differs in their remaining tool configuration.
-    let parent_functions = expected_child["input"][0]["tools"]
-        .as_array_mut()
-        .expect("parent tools")
-        .iter_mut()
-        .find(|tool| tool["type"] == "namespace" && tool["name"] == "functions")
-        .expect("parent functions namespace")["tools"]
-        .as_array_mut()
-        .expect("parent function tools");
-    assert_eq!(
-        parent_functions
-            .iter()
-            .filter(|tool| tool["name"] == "recall")
-            .count(),
-        1,
-    );
-    parent_functions.retain(|tool| tool["name"] != "recall");
+    // Merge-safety anchor: the prediction child receives the recall-removal notice even when the parent's effort overrides are disabled.
+    assert_prediction_fork_recall_removal(&mut child, &expected_child);
     let child_input = child["input"].as_array_mut().expect("child input");
     assert_eq!(
         child_input.pop(),
