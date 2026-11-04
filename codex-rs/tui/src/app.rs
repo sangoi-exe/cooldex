@@ -1092,6 +1092,8 @@ impl App {
             if self.overlay.is_none()
                 && self.chat_widget.no_modal_or_popup_active()
                 && self.chat_widget.is_external_writer_view()
+                // Merge-safety anchor: a disconnected private child has no dashboard to navigate to.
+                && self.app_server_target.supports_command_center()
                 && (crate::key_hint::plain(KeyCode::Esc).is_press(*key)
                     || (crate::key_hint::plain(KeyCode::Left).is_press(*key)
                         && self.chat_widget.agents_navigation_key_available()))

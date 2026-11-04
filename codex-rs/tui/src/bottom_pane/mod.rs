@@ -494,6 +494,20 @@ impl BottomPane {
         self.composer.command_center_enabled = true;
     }
 
+    pub(crate) fn set_command_center_enabled(&mut self, enabled: bool) {
+        self.composer.command_center_enabled = enabled;
+        self.composer.set_agents_command_hidden(!enabled);
+        self.request_redraw();
+    }
+
+    pub(crate) fn command_center_enabled(&self) -> bool {
+        self.composer.command_center_enabled
+    }
+
+    pub(crate) fn agents_command_hidden(&self) -> bool {
+        self.composer.agents_command_hidden
+    }
+
     pub(crate) fn agents_navigation_key_available(&self) -> bool {
         let left = KeyEvent::from(KeyCode::Left);
         self.composer.agents_navigation_key_available()

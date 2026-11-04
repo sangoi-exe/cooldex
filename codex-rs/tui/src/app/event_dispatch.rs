@@ -4104,9 +4104,14 @@ impl App {
                         thread_id: thread_id.to_string(),
                     },
                 ));
-                self.return_to_agents_after_removal(tui, app_server, thread_id)
-                    .await?;
-                AppRunControl::Continue
+                // Merge-safety anchor: an instance-owned child exits after removal instead of opening the dashboard.
+                if self.app_server_target.supports_command_center() {
+                    self.return_to_agents_after_removal(tui, app_server, thread_id)
+                        .await?;
+                    AppRunControl::Continue
+                } else {
+                    self.handle_exit_mode(app_server, ExitMode::Immediate).await
+                }
             }
             Err(err) => {
                 self.chat_widget
@@ -4154,9 +4159,14 @@ impl App {
                         thread_id: thread_id.to_string(),
                     },
                 ));
-                self.return_to_agents_after_removal(tui, app_server, thread_id)
-                    .await?;
-                AppRunControl::Continue
+                // Merge-safety anchor: an instance-owned child exits after removal instead of opening the dashboard.
+                if self.app_server_target.supports_command_center() {
+                    self.return_to_agents_after_removal(tui, app_server, thread_id)
+                        .await?;
+                    AppRunControl::Continue
+                } else {
+                    self.handle_exit_mode(app_server, ExitMode::Immediate).await
+                }
             }
             Err(err) => {
                 self.chat_widget

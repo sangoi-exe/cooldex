@@ -40,7 +40,7 @@
 //!
 //! # Key Event Routing
 //!
-//! Plain Left opens agents from an empty, active composer connected to a local daemon or remote App Server.
+//! Plain Left opens agents from an empty, active composer when the command center is enabled.
 //! Explicit editor remaps take precedence.
 //! Most key handling goes through [`ChatComposer::handle_key_event`], which dispatches to a
 //! popup-specific handler if a popup is visible and otherwise to
@@ -77,6 +77,7 @@
 //! Slash-command dismissal is tracked separately. Pressing `Esc` while the command popup is active
 //! records the first-line `/name` token and keeps the popup closed while that token is unchanged.
 //! Editing the command token clears the dismissal and allows the popup to reopen.
+//! Private-child sessions hide `/agents` from completion, while exact input still reaches dispatch.
 //!
 //! # History Navigation (↑/↓)
 //!
@@ -633,6 +634,7 @@ pub(crate) struct ChatComposer {
     app_event_tx: AppEventSender,
     history: ChatComposerHistory,
     pub(super) command_center_enabled: bool,
+    pub(super) agents_command_hidden: bool,
     // Keep the footer payload out of the composer's stack frame during session navigation.
     footer: Box<FooterState>,
     has_focus: bool,
@@ -782,6 +784,7 @@ impl ChatComposer {
             app_event_tx,
             history: ChatComposerHistory::new(),
             command_center_enabled: false,
+            agents_command_hidden: false,
             footer: Box::new(FooterState {
                 quit_shortcut_expires_at: None,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
@@ -1011,6 +1014,19 @@ impl ChatComposer {
     pub fn set_token_activity_command_enabled(&mut self, enabled: bool) {
         self.update_slash_command_catalog(|composer| {
             composer.token_activity_command_enabled = enabled
+        });
+    }
+
+    pub(crate) fn set_agents_command_hidden(&mut self, hidden: bool) {
+        if self.agents_command_hidden == hidden {
+            return;
+        }
+        self.update_slash_command_catalog(|composer| {
+            composer.agents_command_hidden = hidden;
+            // Merge-safety anchor: the open popup caches its catalog, so a child-visibility change must rebuild it before synchronizing.
+            if matches!(composer.popups.active, ActivePopup::Command(_)) {
+                composer.popups.active = ActivePopup::None;
+            }
         });
     }
 

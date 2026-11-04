@@ -346,6 +346,14 @@ pub(crate) enum AppServerTarget {
 }
 
 impl AppServerTarget {
+    fn supports_command_center(&self) -> bool {
+        // Merge-safety anchor: private-child sessions cannot use the command center; embedded sessions retain upstream navigation.
+        match self {
+            Self::InstanceChild => false,
+            Self::Embedded | Self::LocalDaemon { .. } | Self::Remote { .. } => true,
+        }
+    }
+
     fn preserve_selected_backend(&mut self, selection: &resume_picker::SessionSelection) {
         if matches!(
             selection,
@@ -2159,7 +2167,8 @@ async fn run_ratatui_app(
             trust_cwd,
             onboarding::DirectoryTrustOptions {
                 resumed_thread: resumed_thread.as_ref(),
-                ..Default::default()
+                cancel: (!app_server_target.supports_command_center())
+                    .then_some(onboarding::TrustCancelAction::Quit),
             },
             Some(&mut startup_draft),
         )
@@ -2208,6 +2217,17 @@ async fn run_ratatui_app(
                 trust_decision_was_made = true;
             }
         } else if consent.should_exit {
+            if !app_server_target.supports_command_center() {
+                shutdown_startup_session(Some(app_server), &mut terminal_restore_guard).await;
+                return Ok(AppExitInfo {
+                    token_usage: crate::token_usage::TokenUsage::default(),
+                    thread_id: None,
+                    resume_hint: None,
+                    disconnect_info: None,
+                    update_action: None,
+                    exit_reason: ExitReason::UserRequested,
+                });
+            }
             if !uses_remote_workspace {
                 config = load_config_or_exit_with_fallback_cwd(
                     cli_kv_overrides.clone(),

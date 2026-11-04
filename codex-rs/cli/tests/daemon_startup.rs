@@ -8,6 +8,11 @@ use std::fs;
 use std::process::Command;
 use std::time::Duration;
 
+#[cfg(target_os = "linux")]
+// Merge-safety anchor: InstanceChild agent admission keeps its dedicated Linux startup fixture.
+#[path = "daemon_startup/agents_admission.rs"]
+mod agents_admission;
+
 #[tokio::test]
 #[cfg(unix)]
 async fn auto_daemon_start_attaches_to_shared_server() -> Result<()> {
@@ -195,6 +200,7 @@ async fn daemon_startup(command: &str) -> Result<()> {
          notice.model_migrations.\"gpt-5.6-terra\" = \"gpt-6-sol\"\n\
          [projects.{}]\ntrust_level = \"{}\"\n",
             if command == "start" {
+                // The removed flag must not prevent automatic daemon startup.
                 "features.daemon_auto_start=false"
             } else if command == "discovered" {
                 "tui.status_line=[\"model\",\"thread-id\",\"thread-name\"]"

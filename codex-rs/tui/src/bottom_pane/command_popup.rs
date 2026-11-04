@@ -46,6 +46,7 @@ pub(crate) struct CommandPopupFlags {
     pub(crate) connectors_enabled: bool,
     pub(crate) plugins_command_enabled: bool,
     pub(crate) token_activity_command_enabled: bool,
+    pub(crate) agents_command_hidden: bool,
     pub(crate) service_tier_commands_enabled: bool,
     pub(crate) daybreak_command_description: Option<&'static str>,
     pub(crate) goal_command_enabled: bool,
@@ -62,6 +63,7 @@ impl From<CommandPopupFlags> for BuiltinCommandFlags {
             connectors_enabled: value.connectors_enabled,
             plugins_command_enabled: value.plugins_command_enabled,
             token_activity_command_enabled: value.token_activity_command_enabled,
+            agents_command_hidden: value.agents_command_hidden,
             service_tier_commands_enabled: value.service_tier_commands_enabled,
             daybreak_command_description: value.daybreak_command_description,
             goal_command_enabled: value.goal_command_enabled,
@@ -392,6 +394,28 @@ mod tests {
     }
 
     #[test]
+    fn hidden_agents_is_absent_from_full_and_prefix_lists_in_side_conversations_too() {
+        for side_conversation_active in [false, true] {
+            let mut popup = CommandPopup::new(
+                CommandPopupFlags {
+                    agents_command_hidden: true,
+                    side_conversation_active,
+                    ..CommandPopupFlags::default()
+                },
+                Vec::new(),
+            );
+            for input in ["/", "/ag", "/agents"] {
+                popup.on_composer_text_change(input.to_string());
+                assert!(
+                    !popup
+                        .filtered_items()
+                        .contains(&CommandItem::Builtin(SlashCommand::Agents))
+                );
+            }
+        }
+    }
+
+    #[test]
     fn selecting_init_by_exact_match() {
         let mut popup = CommandPopup::new(CommandPopupFlags::default(), Vec::new());
         popup.on_composer_text_change("/init".to_string());
@@ -670,6 +694,7 @@ mod tests {
                 connectors_enabled: false,
                 plugins_command_enabled: false,
                 token_activity_command_enabled: false,
+                agents_command_hidden: false,
                 service_tier_commands_enabled: false,
                 daybreak_command_description: None,
                 goal_command_enabled: false,

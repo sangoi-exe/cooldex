@@ -1,6 +1,9 @@
 use super::App;
 use super::AppEvent;
 use super::AppServerSession;
+use super::AppServerTarget;
+use super::ChatWidget;
+use super::ExitMode;
 use super::Result;
 use super::RuntimeKeymap;
 use super::ThreadId;
@@ -180,6 +183,233 @@ async fn global_chord_keeps_hints_and_completes_before_deadline() -> Result<()> 
     press(&mut app, &mut tui, &mut app_server, ctrl('t')).await?;
     assert!(!app.key_chord_matcher.is_pending());
     assert!(app.overlay.is_some());
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_child_ignores_configured_agents_keys_but_keeps_shared_prefix_actions() -> Result<()>
+{
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    app.app_server_target = AppServerTarget::InstanceChild;
+    let config: TuiKeymap = toml::from_str(
+        "[global]\nopen_agents = ['f9', 'ctrl-x a']\ntoggle_raw_output = 'ctrl-x r'",
+    )?;
+    app.keymap = RuntimeKeymap::from_config(&config).expect("valid configured shortcuts");
+    app.chat_widget.apply_keymap_update(config, &app.keymap);
+    while events.try_recv().is_ok() {}
+
+    press(&mut app, &mut tui, &mut server, KeyCode::F(9).into()).await?;
+    assert!(app.chat_widget.no_modal_or_popup_active());
+    press(&mut app, &mut tui, &mut server, ctrl('x')).await?;
+    assert!(app.key_chord_matcher.is_pending());
+    let hint = render_bottom_popup(&app.chat_widget, /*width*/ 100);
+    assert!(hint.contains("toggle raw output"));
+    assert!(!hint.contains("open agents"));
+    press(&mut app, &mut tui, &mut server, KeyCode::Char('a').into()).await?;
+    assert!(app.chat_widget.no_modal_or_popup_active());
+    press(&mut app, &mut tui, &mut server, ctrl('x')).await?;
+    press(&mut app, &mut tui, &mut server, KeyCode::Char('r').into()).await?;
+    assert!(app.chat_widget.raw_output_mode());
+
+    // Reapplying a newly resolved map does not rewrite or reactivate the saved action.
+    let updated: TuiKeymap = toml::from_str("[global]\nopen_agents = 'f10'")?;
+    app.keymap = RuntimeKeymap::from_config(&updated).expect("valid replacement shortcut");
+    app.chat_widget.apply_keymap_update(updated, &app.keymap);
+    assert!(!app.keymap.app.open_agents.is_empty());
+    press(&mut app, &mut tui, &mut server, KeyCode::F(10).into()).await?;
+    assert!(app.chat_widget.no_modal_or_popup_active());
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+        match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                super::lines_to_single_string(&cell.display_lines(100))
+                    .contains("agents dashboard is unavailable")
+            }
+            _ => false,
+        }
+    }));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn configured_agents_keys_remain_available_for_other_targets() -> Result<()> {
+    for target in [
+        AppServerTarget::Embedded,
+        AppServerTarget::LocalDaemon {
+            endpoint: crate::RemoteAppServerEndpoint::UnixSocket {
+                socket_path: super::AbsolutePathBuf::relative_to_current_dir("codex.sock")?,
+            },
+            allow_embedded_fallback: true,
+        },
+        AppServerTarget::Remote {
+            endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
+        },
+    ] {
+        for keys in [
+            vec![KeyCode::F(9).into()],
+            vec![ctrl('x'), KeyCode::Char('a').into()],
+        ] {
+            let (mut app, mut tui, mut server) = chord_app().await?;
+            app.app_server_target = target.clone();
+            let config: TuiKeymap = toml::from_str("[global]\nopen_agents = ['f9', 'ctrl-x a']")?;
+            app.keymap = RuntimeKeymap::from_config(&config).expect("valid configured shortcuts");
+            app.chat_widget.apply_keymap_update(config, &app.keymap);
+            for key in keys {
+                press(&mut app, &mut tui, &mut server, key).await?;
+            }
+            assert!(
+                app.chat_widget
+                    .active_view_is(super::AGENTS_OVERVIEW_VIEW_ID)
+            );
+            server.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_external_writer_does_not_open_agents_from_keys_online_or_offline() -> Result<()> {
+    for offline in [false, true] {
+        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let mut server = start_config_write_test_app_server(&app).await?;
+        app.app_server_target = AppServerTarget::InstanceChild;
+        let init = app.chatwidget_init_for_forked_or_resumed_thread(
+            &mut tui,
+            app.config.clone(),
+            /*initial_user_message*/ None,
+        );
+        app.replace_chat_widget(ChatWidget::new_with_app_event(init));
+        let config: TuiKeymap = toml::from_str("[global]\nopen_agents = ['f9', 'ctrl-x a']")?;
+        app.keymap = RuntimeKeymap::from_config(&config).expect("valid configured shortcuts");
+        app.chat_widget.apply_keymap_update(config, &app.keymap);
+        app.chat_widget.show_external_writer_thread();
+        app.reconnect.offline = offline;
+        while events.try_recv().is_ok() {}
+        for key in [
+            KeyCode::F(9).into(),
+            ctrl('x'),
+            KeyCode::Char('a').into(),
+            KeyCode::Esc.into(),
+            KeyCode::Left.into(),
+        ] {
+            press(&mut app, &mut tui, &mut server, key).await?;
+        }
+        assert!(app.chat_widget.no_modal_or_popup_active());
+        assert!(app.agents_overview.request_id.is_none());
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| {
+            match event {
+                AppEvent::OpenAgentsOverview => true,
+                AppEvent::InsertHistoryCell(cell) => {
+                    super::lines_to_single_string(&cell.display_lines(100))
+                        .contains("agents dashboard is unavailable")
+                }
+                _ => false,
+            }
+        }));
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn embedded_external_writer_keeps_agents_navigation_online_and_offline() -> Result<()> {
+    for offline in [false, true] {
+        for key in [KeyCode::Esc, KeyCode::Left] {
+            let (mut app, _events, _ops) = make_test_app_with_channels().await;
+            let mut tui = crate::tui::test_support::make_test_tui()?;
+            let mut server = start_config_write_test_app_server(&app).await?;
+            app.app_server_target = AppServerTarget::Embedded;
+            let init = app.chatwidget_init_for_forked_or_resumed_thread(
+                &mut tui,
+                app.config.clone(),
+                /*initial_user_message*/ None,
+            );
+            app.replace_chat_widget(ChatWidget::new_with_app_event(init));
+            app.chat_widget.show_external_writer_thread();
+            app.reconnect.offline = offline;
+            press(&mut app, &mut tui, &mut server, key.into()).await?;
+            assert!(
+                app.chat_widget
+                    .active_view_is(super::AGENTS_OVERVIEW_VIEW_ID)
+            );
+            server.shutdown().await?;
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_external_writer_keeps_transcript_fork_and_exit_shortcuts() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    app.app_server_target = AppServerTarget::InstanceChild;
+    let init = app.chatwidget_init_for_forked_or_resumed_thread(
+        &mut tui,
+        app.config.clone(),
+        /*initial_user_message*/ None,
+    );
+    app.replace_chat_widget(ChatWidget::new_with_app_event(init));
+    app.chat_widget.show_external_writer_thread();
+    while events.try_recv().is_ok() {}
+
+    press(&mut app, &mut tui, &mut server, KeyCode::F(3).into()).await?;
+    assert!(app.overlay.is_some());
+    app.overlay = None;
+    press(&mut app, &mut tui, &mut server, KeyCode::Char('f').into()).await?;
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::ForkCurrentSession { name: None }))
+    );
+    app.chat_widget.fork_in_progress = false;
+    press(&mut app, &mut tui, &mut server, KeyCode::Char('q').into()).await?;
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::Exit(ExitMode::Immediate)))
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn private_child_agents_keys_do_not_prevent_legacy_vim_escape_recovery() -> Result<()> {
+    let (mut app, mut tui, mut server) = chord_app().await?;
+    let config: TuiKeymap = toml::from_str(
+        "[global]\nopen_agents = ['alt-q', 'alt-z a', 'ctrl-x alt-h']\ntoggle_raw_output = 'ctrl-x r'",
+    )?;
+    app.keymap = RuntimeKeymap::from_config(&config).expect("valid configured shortcuts");
+    app.chat_widget.apply_keymap_update(config, &app.keymap);
+    app.chat_widget.toggle_vim_mode_and_notify();
+    app.chat_widget.insert_str("abc");
+    press(&mut app, &mut tui, &mut server, KeyCode::Char('i').into()).await?;
+    for character in ['q', 'z'] {
+        let key = KeyEvent::new(KeyCode::Char(character), KeyModifiers::ALT);
+        app.app_server_target = AppServerTarget::InstanceChild;
+        assert!(app.should_recover_vim_insert_escape(&tui, key));
+        app.app_server_target = AppServerTarget::Embedded;
+        assert!(!app.should_recover_vim_insert_escape(&tui, key));
+    }
+    for (target, recover) in [
+        (AppServerTarget::InstanceChild, true),
+        (AppServerTarget::Embedded, false),
+    ] {
+        app.app_server_target = target;
+        press(&mut app, &mut tui, &mut server, ctrl('x')).await?;
+        assert!(app.key_chord_matcher.is_pending());
+        assert_eq!(
+            app.should_recover_vim_insert_escape(
+                &tui,
+                KeyEvent::new(KeyCode::Char('h'), KeyModifiers::ALT),
+            ),
+            recover
+        );
+        app.cancel_pending_key_chord();
+    }
+    server.shutdown().await?;
     Ok(())
 }
 

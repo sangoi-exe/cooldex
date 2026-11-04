@@ -423,6 +423,12 @@ pub(super) async fn run_main_inner(
         workload_identity_selected,
         std::env::var_os(codex_exec_server::CODEX_EXEC_SERVER_URL_ENV_VAR).as_deref(),
     )?;
+    // Merge-safety anchor: reject only the effective private-child target before any app server starts.
+    if cli.agents_overview && !app_server_target.supports_command_center() {
+        return Err(std::io::Error::other(
+            "`codex agents` is unavailable with `tui.app_server_mode = \"instance_child\"`; use a shared server or an explicit --remote endpoint.",
+        ));
+    }
     let remote_cwd_override = cli
         .cwd
         .clone()
@@ -655,6 +661,10 @@ pub(super) async fn run_main_inner(
     }
     let mut managed_daemon = false;
     if auto_start_daemon && daemon_exclusion.is_none() {
+        // Merge-safety anchor: implicit agents must admit the applied managed configuration before normal daemon startup.
+        if cli.agents_overview {
+            config.config_layer_stack.ensure_config_server_applied()?;
+        }
         let output = startup_draft
             .run_until(async {
                 // Daemon startup needs no terminal input. Keep the composer visible and

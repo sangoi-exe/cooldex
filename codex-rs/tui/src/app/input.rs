@@ -251,6 +251,17 @@ impl App {
     }
 
     pub(super) fn active_keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
+        let contexts = self.focus_keymap_contexts();
+        // Merge-safety anchor: filter the effective target at routing time, not in the saved or reloaded keymap.
+        let contexts = if !self.app_server_target.supports_command_center() {
+            contexts.without_open_agents()
+        } else {
+            contexts
+        };
+        contexts.with_voice_toggle(&self.keymap)
+    }
+
+    fn focus_keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
         use crate::keymap::KeymapContext;
         use crate::keymap::KeymapContextSet;
 
@@ -266,26 +277,25 @@ impl App {
                     KeymapContextSet::transcript()
                 } else {
                     KeymapContextSet::new(context)
-                }
-                .with_voice_toggle(&self.keymap);
+                };
             return if self.backtrack.overlay_preview_active && context == KeymapContext::Pager {
-                KeymapContextSet::browsing().with_voice_toggle(&self.keymap)
+                KeymapContextSet::browsing()
             } else {
                 contexts
             };
         }
         if self.transcript_view.is_search_editing() && self.chat_widget.no_modal_or_popup_active() {
-            return KeymapContextSet::new(KeymapContext::Editor).with_voice_toggle(&self.keymap);
+            return KeymapContextSet::new(KeymapContext::Editor);
         }
         if self.transcript_view.is_select_mode() && self.chat_widget.no_modal_or_popup_active() {
-            return KeymapContextSet::transcript().with_voice_toggle(&self.keymap);
+            return KeymapContextSet::transcript();
         }
         if self.transcript_view.is_activity_focused() && self.chat_widget.no_modal_or_popup_active()
         {
-            return KeymapContextSet::activity().with_voice_toggle(&self.keymap);
+            return KeymapContextSet::activity();
         }
         if self.backtrack.overlay_preview_active && self.chat_widget.no_modal_or_popup_active() {
-            return KeymapContextSet::browsing().with_voice_toggle(&self.keymap);
+            return KeymapContextSet::browsing();
         }
         let voice_available = self.chat_widget.realtime_microphone_shortcut_available()
             || self.voice_owner_thread_id().is_some();
@@ -307,7 +317,7 @@ impl App {
         } else {
             contexts
         };
-        contexts.with_voice_toggle(&self.keymap)
+        contexts
     }
 
     pub(super) async fn launch_external_editor(&mut self, tui: &mut tui::Tui) {
@@ -463,7 +473,11 @@ impl App {
             && key_event.kind == KeyEventKind::Press
         {
             let modifiers = key_event.modifiers;
-            if key_event.code == KeyCode::Esc && modifiers == KeyModifiers::NONE {
+            // Merge-safety anchor: a private-child writer view cannot navigate to the command center.
+            if self.app_server_target.supports_command_center()
+                && key_event.code == KeyCode::Esc
+                && modifiers == KeyModifiers::NONE
+            {
                 self.open_agents_overview(app_server);
                 return;
             }
@@ -784,7 +798,9 @@ impl App {
             return true;
         }
 
-        if self.keymap.app.open_agents.is_pressed(key_event) {
+        if self.app_server_target.supports_command_center()
+            && self.keymap.app.open_agents.is_pressed(key_event)
+        {
             self.open_agents_overview(app_server);
             return true;
         }

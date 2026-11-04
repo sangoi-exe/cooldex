@@ -261,6 +261,47 @@ async fn queued_slash_compact_dispatches_after_active_turn() {
 }
 
 #[tokio::test]
+async fn hidden_agents_command_still_resolves_when_dequeued() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.set_command_center_enabled(false);
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+
+    queue_composer_text_with_tab(&mut chat, "/agents");
+    assert_eq!(
+        chat.input_queue
+            .queued_user_messages
+            .front()
+            .unwrap()
+            .action,
+        QueuedInputAction::ParseSlash
+    );
+    complete_turn_with_message(&mut chat, "turn-1", Some("done"));
+
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok())
+            .any(|event| matches!(event, AppEvent::OpenAgentsOverview))
+    );
+}
+
+#[tokio::test]
+async fn command_center_capability_updates_navigation_and_open_command_popup() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.bottom_pane
+        .set_composer_text("/ag".to_string(), Vec::new(), Vec::new());
+
+    for enabled in [true, false, true] {
+        chat.set_command_center_enabled(enabled);
+        assert_eq!(chat.agents_navigation_key_available(), enabled);
+        assert_eq!(chat.bottom_pane.agents_command_hidden(), !enabled);
+        assert_eq!(
+            render_bottom_popup(&chat, /*width*/ 80).contains("/agents"),
+            enabled
+        );
+    }
+}
+
+#[tokio::test]
 async fn queued_slash_review_with_args_dispatches_after_active_turn() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
@@ -3117,15 +3158,23 @@ async fn slash_archive_confirmation_requests_current_thread_archive() {
 
 #[tokio::test]
 async fn slash_delete_confirmation_requests_current_thread_delete() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.dispatch_command(SlashCommand::Delete);
-    assert!(chat.bottom_pane.has_active_view());
-    assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
-    let popup = render_bottom_popup(&chat, /*width*/ 80);
-    assert_chatwidget_snapshot!("slash_delete_confirmation_command_center", popup);
-    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
-    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-    assert_matches!(rx.try_recv(), Ok(AppEvent::DeleteCurrentThread));
+    for enabled in [true, false] {
+        let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.set_command_center_enabled(enabled);
+        chat.dispatch_command(SlashCommand::Delete);
+        assert!(chat.bottom_pane.has_active_view());
+        assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
+        let popup = render_bottom_popup(&chat, /*width*/ 80);
+        if enabled {
+            assert_chatwidget_snapshot!("slash_delete_confirmation_command_center", popup);
+        } else {
+            assert!(popup.contains("Yes, delete"));
+            assert!(!popup.contains("return to command center"));
+        }
+        chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        assert_matches!(rx.try_recv(), Ok(AppEvent::DeleteCurrentThread));
+    }
 }
 
 #[tokio::test]

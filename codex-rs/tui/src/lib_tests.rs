@@ -932,6 +932,7 @@ fn app_server_target_for_launch_prefers_explicit_remote_endpoint() -> color_eyre
         }
     );
     assert!(target.uses_remote_workspace());
+    assert!(target.supports_command_center());
     assert_eq!(target.thread_params_mode(), ThreadParamsMode::Remote);
     Ok(())
 }
@@ -1066,19 +1067,52 @@ fn app_server_target_for_launch_selects_instance_child_without_remote() -> color
 }
 
 #[test]
+fn app_server_target_projects_command_center_capability() {
+    let endpoint = resolve_remote_addr("ws://127.0.0.1:4500").unwrap();
+    // Merge-safety anchor: only the private child disables command-center navigation.
+    for (target, command_center) in [
+        (AppServerTarget::Embedded, true),
+        (AppServerTarget::InstanceChild, false),
+        (
+            AppServerTarget::LocalDaemon {
+                endpoint: endpoint.clone(),
+                allow_embedded_fallback: true,
+            },
+            true,
+        ),
+        (
+            AppServerTarget::LocalDaemon {
+                endpoint: endpoint.clone(),
+                allow_embedded_fallback: false,
+            },
+            true,
+        ),
+        (AppServerTarget::Remote { endpoint }, true),
+    ] {
+        assert_eq!(
+            target.supports_command_center(),
+            command_center,
+            "{target:?}"
+        );
+    }
+}
+
+#[test]
 fn workload_identity_requires_an_embedded_app_server() -> color_eyre::Result<()> {
     let default_socket = AbsolutePathBuf::relative_to_current_dir("default.sock")?;
-    assert_eq!(
-        app_server_target_for_launch(
-            /*explicit_remote_endpoint*/ None,
-            Some(default_socket),
-            /*can_reuse_implicit_local_daemon*/ true,
-            AppServerMode::Upstream,
-            /*workload_identity_selected*/ true,
-            /*exec_server_url*/ None,
-        )?,
-        AppServerTarget::Embedded
-    );
+    for app_server_mode in [AppServerMode::Upstream, AppServerMode::InstanceChild] {
+        assert_eq!(
+            app_server_target_for_launch(
+                /*explicit_remote_endpoint*/ None,
+                Some(default_socket.clone()),
+                /*can_reuse_implicit_local_daemon*/ true,
+                app_server_mode,
+                /*workload_identity_selected*/ true,
+                /*exec_server_url*/ None,
+            )?,
+            AppServerTarget::Embedded
+        );
+    }
 
     let explicit_endpoint = RemoteAppServerEndpoint::UnixSocket {
         socket_path: AbsolutePathBuf::relative_to_current_dir("explicit.sock")?,

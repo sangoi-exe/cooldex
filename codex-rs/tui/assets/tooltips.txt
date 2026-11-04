@@ -32,7 +32,8 @@ When worktree support is available, use **/worktree** to start or continue a con
 Coming back to a conversation? Use **/recap** to summarize it.
 When voice is available, use **/voice** to start or stop a voice conversation, or **/voice settings** to choose a voice.
 When goals are enabled, use **/goal** to set or inspect the objective for a long-running task.
-Use **/agents** to open the agent command center.
+# Merge-safety anchor: the agent command center is not available for every app-server target.
+Use **/agents** to open the agent command center when available.
 Use **/subagents** to switch between this session’s subagents.
 Use **/export** to save your conversation as Markdown.
 When signed in with ChatGPT, use **/usage** to check your account usage and access available usage limit resets.

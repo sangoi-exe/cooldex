@@ -1,6 +1,7 @@
 //! Interactive recovery when starting an archived session.
 //! Retries preserve the launch-resolved local presentation settings from the first attempt.
 
+use crate::AppServerTarget;
 use crate::app::AppExitInfo;
 use crate::app::ExitReason;
 use crate::app_server_session::AppServerSession;
@@ -82,6 +83,7 @@ pub(crate) struct SessionStartConfig<'a> {
 pub(crate) async fn complete_session_start(
     app_server: &mut AppServerSession,
     config: SessionStartConfig<'_>,
+    app_server_target: &AppServerTarget,
     target: &SessionTarget,
     action: SessionStartAction,
     initial_result: Result<AppServerStartedThread>,
@@ -103,6 +105,10 @@ pub(crate) async fn complete_session_start(
     }
 
     match confirm().await? {
+        // Merge-safety anchor: private-child cancellation exits instead of opening the command center.
+        UnarchiveChoice::Cancel if !app_server_target.supports_command_center() => {
+            return Ok(SessionStartOutcome::Exit);
+        }
         UnarchiveChoice::Cancel => return Ok(SessionStartOutcome::CommandCenter),
         UnarchiveChoice::Quit => return Ok(SessionStartOutcome::Exit),
         UnarchiveChoice::Unarchive => {}

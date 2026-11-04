@@ -83,6 +83,7 @@ async fn foreign_backend_selection_cannot_resume_same_id_or_unarchive() -> Resul
                 config: &app.config,
                 local_settings: &app.local_settings,
             },
+            &app.app_server_target,
             &target,
             action,
             Err(color_eyre::eyre::eyre!(

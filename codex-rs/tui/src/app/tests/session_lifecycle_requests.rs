@@ -994,13 +994,17 @@ async fn in_app_remote_resume_picker_lists_all_providers_after_provider_switch()
 #[tokio::test]
 async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
     let endpoint = crate::resolve_remote_addr("ws://127.0.0.1:4500")?;
-    for target in [
-        AppServerTarget::Embedded,
-        AppServerTarget::LocalDaemon {
-            allow_embedded_fallback: true,
-            endpoint: endpoint.clone(),
-        },
-        AppServerTarget::Remote { endpoint },
+    for (target, command_center) in [
+        (AppServerTarget::Embedded, true),
+        (AppServerTarget::InstanceChild, false),
+        (
+            AppServerTarget::LocalDaemon {
+                allow_embedded_fallback: true,
+                endpoint: endpoint.clone(),
+            },
+            true,
+        ),
+        (AppServerTarget::Remote { endpoint }, true),
     ] {
         let (mut app, _codex_home) = make_history_test_app().await?;
         let thread_id =
@@ -1076,6 +1080,15 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
         assert!(app.side_threads.contains_key(&side_id));
         assert!(!app.chat_widget.has_active_view());
         assert_eq!(recorded_params(&requests, "thread/delete").len(), 1);
+        if !command_center {
+            app.dynamic_tool_tasks.insert(
+                AppServerRequestId::Integer(105),
+                (
+                    thread_id.to_string(),
+                    tokio::spawn(std::future::pending::<()>()),
+                ),
+            );
+        }
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         app.app_event_tx = AppEventSender::new(tx);
         let control =
@@ -1087,7 +1100,6 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
                 .await
                 .is_err()
         );
-        assert_matches!(control, AppRunControl::Continue);
         assert_eq!(
             app.side_threads.keys().copied().collect::<Vec<_>>(),
             vec![unrelated_side]
@@ -1096,26 +1108,46 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
             recorded_params(&requests, "thread/unsubscribe"),
             vec![serde_json::json!({"threadId": side_id.to_string()}); 2]
         );
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
-                .await?
-                .expect("command center refresh");
-            let refreshed = matches!(&event, AppEvent::AgentsOverviewThreadsLoaded { .. });
-            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
-            if refreshed {
-                break;
+        if command_center {
+            assert_matches!(control, AppRunControl::Continue);
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
+                    .await?
+                    .expect("command center refresh");
+                let refreshed = matches!(&event, AppEvent::AgentsOverviewThreadsLoaded { .. });
+                Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+                if refreshed {
+                    break;
+                }
             }
+            assert_eq!(
+                (
+                    app.active_thread_id,
+                    app.primary_thread_id,
+                    app.chat_widget.thread_id()
+                ),
+                (None, None, None)
+            );
+            assert!(app.chat_widget.composer_is_empty());
+            assert!(app.chat_widget.has_active_view());
+        } else {
+            assert_matches!(control, AppRunControl::Exit(ExitReason::UserRequested));
+            assert!(app.agents_overview.removed_threads.contains(&thread_id));
+            assert!(app.dynamic_tool_tasks.is_empty());
+            assert!(!app.chat_widget.has_active_view());
+            tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+                loop {
+                    if recorded_params(&requests, "server/request/response")
+                        .iter()
+                        .any(|response| response["success"] == false)
+                    {
+                        break;
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await?;
         }
-        assert_eq!(
-            (
-                app.active_thread_id,
-                app.primary_thread_id,
-                app.chat_widget.thread_id()
-            ),
-            (None, None, None)
-        );
-        assert!(app.chat_widget.composer_is_empty());
-        assert!(app.chat_widget.has_active_view());
         assert_eq!(
             recorded_params(&requests, "thread/delete"),
             vec![
@@ -1279,58 +1311,72 @@ async fn external_transport_registers_dynamic_tools_and_finds_task_mentions() ->
 
 #[tokio::test]
 async fn archive_current_thread_reports_success_only_after_archiving() -> Result<()> {
-    let (mut app, _codex_home) = make_history_test_app().await?;
-    let thread_id = ThreadId::from_string(
-        &create_fake_rollout(
-            &app.config.codex_home,
-            "2026-08-25T01-00-00",
-            "2026-08-25T01:00:00Z",
-            "archive me",
-            Some(&app.config.model_provider_id),
-            /*git_info*/ None,
-        )
-        .expect("create rollout"),
-    )?;
-    let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    for (target, command_center) in [
+        (AppServerTarget::Embedded, true),
+        (AppServerTarget::InstanceChild, false),
+    ] {
+        let (mut app, _codex_home) = make_history_test_app().await?;
+        app.app_server_target = target;
+        let thread_id = ThreadId::from_string(
+            &create_fake_rollout(
+                &app.config.codex_home,
+                "2026-08-25T01-00-00",
+                "2026-08-25T01:00:00Z",
+                "archive me",
+                Some(&app.config.model_provider_id),
+                /*git_info*/ None,
+            )
+            .expect("create rollout"),
+        )?;
+        let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
 
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    app.active_thread_id = Some(ThreadId::new());
-    assert_matches!(
-        app.archive_current_thread(&mut tui, &mut app_server)
-            .await?,
-        AppRunControl::Continue
-    );
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        app.active_thread_id = Some(ThreadId::new());
+        assert_matches!(
+            app.archive_current_thread(&mut tui, &mut app_server)
+                .await?,
+            AppRunControl::Continue
+        );
 
-    app.active_thread_id = Some(thread_id);
-    assert_matches!(
-        app.archive_current_thread(&mut tui, &mut app_server)
-            .await?,
-        AppRunControl::Continue
-    );
-
-    assert!(app.chat_widget.active_view_is(AGENTS_OVERVIEW_VIEW_ID));
-    app_server.shutdown().await?;
+        app.active_thread_id = Some(thread_id);
+        let control = app
+            .archive_current_thread(&mut tui, &mut app_server)
+            .await?;
+        if command_center {
+            assert_matches!(control, AppRunControl::Continue);
+            assert!(app.chat_widget.active_view_is(AGENTS_OVERVIEW_VIEW_ID));
+        } else {
+            assert_matches!(control, AppRunControl::Exit(ExitReason::UserRequested));
+            assert!(app.agents_overview.removed_threads.contains(&thread_id));
+            assert!(!app.chat_widget.has_active_view());
+        }
+        app_server.shutdown().await?;
+    }
     Ok(())
 }
 
 #[tokio::test]
-async fn archive_current_thread_returns_to_agents() -> Result<()> {
+async fn archive_current_thread_shuts_down_side_threads_before_navigation_or_exit() -> Result<()> {
     let endpoint = crate::resolve_remote_addr("ws://127.0.0.1:4500")?;
-    for (target, attachment, side_exists) in [
-        AppServerTarget::LocalDaemon {
-            allow_embedded_fallback: true,
-            endpoint: endpoint.clone(),
-        },
-        AppServerTarget::Remote { endpoint },
+    for (target, command_center, attachment, side_exists) in [
+        (AppServerTarget::InstanceChild, false),
+        (
+            AppServerTarget::LocalDaemon {
+                allow_embedded_fallback: true,
+                endpoint: endpoint.clone(),
+            },
+            true,
+        ),
+        (AppServerTarget::Remote { endpoint }, true),
     ]
     .into_iter()
-    .flat_map(|target| {
+    .flat_map(|(target, command_center)| {
         [
             (ThreadEventAttachment::Live, true),
             (ThreadEventAttachment::ReplayOnly, true),
             (ThreadEventAttachment::ReplayOnly, false),
         ]
-        .map(|(attachment, side_exists)| (target.clone(), attachment, side_exists))
+        .map(|(attachment, side_exists)| (target.clone(), command_center, attachment, side_exists))
     }) {
         let (mut app, _codex_home) = make_history_test_app().await?;
         let thread_id =
@@ -1380,32 +1426,45 @@ async fn archive_current_thread_returns_to_agents() -> Result<()> {
         let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
         app.app_event_tx = AppEventSender::new(tx);
 
-        assert_matches!(
+        let control =
             Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::ArchiveCurrentThread))
-                .await?,
-            AppRunControl::Continue
-        );
-        loop {
-            let event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
-                .await?
-                .expect("expected command center refresh");
-            let refreshed = matches!(&event, AppEvent::AgentsOverviewThreadsLoaded { .. });
-            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
-            if refreshed {
-                break;
+                .await?;
+        if command_center {
+            assert_matches!(control, AppRunControl::Continue);
+            loop {
+                let event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
+                    .await?
+                    .expect("expected command center refresh");
+                let refreshed = matches!(&event, AppEvent::AgentsOverviewThreadsLoaded { .. });
+                Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+                if refreshed {
+                    break;
+                }
             }
+            assert!(app.agents_overview.initialized);
+            assert_eq!(
+                (
+                    app.active_thread_id,
+                    app.primary_thread_id,
+                    app.chat_widget.thread_id()
+                ),
+                (None, None, None)
+            );
+            assert!(app.thread_event_channels.is_empty());
+            assert!(app.chat_widget.composer_is_empty());
+            assert!(
+                app.chat_widget
+                    .selected_index_for_present_view(
+                        crate::app::agents_overview::AGENTS_OVERVIEW_VIEW_ID
+                    )
+                    .is_some()
+            );
+        } else {
+            assert_matches!(control, AppRunControl::Exit(ExitReason::UserRequested));
+            assert!(app.agents_overview.removed_threads.contains(&thread_id));
+            assert!(!app.chat_widget.has_active_view());
         }
-        assert!(app.agents_overview.initialized);
-        assert_eq!(
-            (
-                app.active_thread_id,
-                app.primary_thread_id,
-                app.chat_widget.thread_id()
-            ),
-            (None, None, None)
-        );
         assert!(!app.agents_overview.threads.contains_key(&thread_id));
-        assert!(app.thread_event_channels.is_empty());
         assert!(app.side_threads.is_empty());
         assert_eq!(
             recorded_params(&requests, "thread/unsubscribe"),
@@ -1415,17 +1474,9 @@ async fn archive_current_thread_returns_to_agents() -> Result<()> {
             recorded_params(&requests, "turn/interrupt"),
             vec![serde_json::json!({"threadId": side_id.to_string(), "turnId": ""})]
         );
-        assert!(app.chat_widget.composer_is_empty());
         assert_eq!(
             recorded_params(&requests, "thread/archive"),
             vec![serde_json::json!({"threadId": thread_id.to_string()})]
-        );
-        assert!(
-            app.chat_widget
-                .selected_index_for_present_view(
-                    crate::app::agents_overview::AGENTS_OVERVIEW_VIEW_ID
-                )
-                .is_some()
         );
         server.shutdown().await?;
         proxy.await??;
@@ -3413,6 +3464,87 @@ async fn agents_overview_stop_uses_history_mode_for_turn_lookup() -> Result<()> 
 }
 
 #[tokio::test]
+async fn instance_child_typed_agents_reports_unavailable() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (client, mut requests, _server_events) =
+        codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+    let mut server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        codex_app_server_client::AppServerClient::Cloud(client),
+        crate::app_server_session::ThreadParamsMode::Cloud,
+    );
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.app_server_target = AppServerTarget::InstanceChild;
+    app.chat_widget.set_command_center_enabled(false);
+    while events.try_recv().is_ok() {}
+
+    app.chat_widget.insert_str("/agents");
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let event = std::iter::from_fn(|| events.try_recv().ok())
+        .find(|event| matches!(event, AppEvent::OpenAgentsOverview))
+        .expect("typed /agents should dispatch even when hidden");
+    assert_matches!(
+        app.handle_event(&mut tui, &mut server, event).await?,
+        AppRunControl::Continue
+    );
+    assert!(next_history_message(&mut events).contains("agents dashboard is unavailable"));
+    assert!(!app.chat_widget.has_active_view());
+    assert!(app.agents_overview.request_id.is_none());
+    assert!(matches!(
+        requests.try_recv(),
+        Err(tokio::sync::mpsc::error::TryRecvError::Empty)
+    ));
+    Ok(())
+}
+
+#[tokio::test]
+async fn instance_child_never_spawns_visible_dashboard_discovery() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    app.app_server_target = AppServerTarget::InstanceChild;
+    let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
+    app.chat_widget.show_bottom_pane_view(Box::new(view));
+    requests.lock().unwrap().clear();
+
+    for initialized in [false, true] {
+        app.agents_overview.initialized = initialized;
+        app.refresh_agents_overview_threads(&server);
+        app.refresh_changed_agents_overview_threads(&server);
+        assert!(app.agents_overview.request_id.is_none());
+        assert!(app.agents_overview.refresh_task.is_none());
+    }
+    tokio::task::yield_now().await;
+    assert!(recorded_params(&requests, "thread/list").is_empty());
+    assert!(recorded_params(&requests, "thread/loaded/list").is_empty());
+
+    // Preserve the existing visible-view refresh path for Embedded.
+    app.app_server_target = AppServerTarget::Embedded;
+    app.agents_overview.initialized = false;
+    app.refresh_agents_overview_threads(&server);
+    assert!(app.agents_overview.request_id.is_some());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.expect("expected overview refresh");
+            if matches!(event, AppEvent::AgentsOverviewThreadsLoaded { .. }) {
+                break;
+            }
+        }
+    })
+    .await?;
+    assert!(!recorded_params(&requests, "thread/list").is_empty());
+    assert!(!recorded_params(&requests, "thread/loaded/list").is_empty());
+
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable() -> Result<()> {
     for (capabilities, expected_sort_keys) in [
         (
@@ -4896,17 +5028,35 @@ fn fresh_session_keeps_its_name_and_draft_when_cycling_backends() -> Result<()> 
 
 #[test]
 fn session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
+    session_lifecycle_avoids_redundant_subagent_metadata_reads_for_target(
+        /*private_child*/ false,
+    )
+}
+
+#[test]
+fn instance_child_session_lifecycle_avoids_redundant_subagent_metadata_reads() -> Result<()> {
+    session_lifecycle_avoids_redundant_subagent_metadata_reads_for_target(
+        /*private_child*/ true,
+    )
+}
+
+fn session_lifecycle_avoids_redundant_subagent_metadata_reads_for_target(
+    private_child: bool,
+) -> Result<()> {
     const TEST_STACK_SIZE_BYTES: usize = 16 * 1024 * 1024;
 
     std::thread::Builder::new()
         .name("tui-session-lifecycle-requests".to_string())
         .stack_size(TEST_STACK_SIZE_BYTES)
-        .spawn(|| {
+        .spawn(move || {
             let runtime = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
                 .build()?;
             runtime.block_on(async {
                 let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
+                if private_child {
+                    app.app_server_target = AppServerTarget::InstanceChild;
+                }
                 let codex_home = tempdir()?;
                 app.config.codex_home = codex_home.path().to_path_buf().abs();
                 app.config.sqlite =

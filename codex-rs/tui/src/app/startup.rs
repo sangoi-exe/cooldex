@@ -756,6 +756,7 @@ impl App {
                             config: &config,
                             local_settings: &local_settings,
                         },
+                        &app_server_target,
                         &target_session,
                         action,
                         resumed,
@@ -860,6 +861,7 @@ impl App {
                         config: &config,
                         local_settings: &local_settings,
                     },
+                    &app_server_target,
                     &target_session,
                     action,
                     forked,
@@ -938,6 +940,8 @@ impl App {
             &app_server_target,
             environment_manager.as_ref(),
         ));
+        // Merge-safety anchor: project the target's command-center capability to both navigation and slash visibility.
+        chat_widget.set_command_center_enabled(app_server_target.supports_command_center());
         let thread_and_widget_ms = thread_and_widget_started_at.elapsed().as_millis();
         chat_widget.windows_sandbox_local_server = !app_server_target.uses_remote_workspace()
             && app_server.app_server_platform_os() == Some("windows");

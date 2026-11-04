@@ -635,3 +635,75 @@ fn warning_context_keeps_local_chords_ahead_of_copy_and_hides_unreachable_hints(
     assert!(runtime.list.jump_bottom.is_pressed(event));
     assert!(!runtime.app.copy.is_pressed(event));
 }
+
+#[test]
+fn backend_cycling_and_open_agents_contexts_are_independent() {
+    let open_agents = keymap_action_id("global", "open_agents").unwrap();
+    let change_host = keymap_action_id("global", "change_host").unwrap();
+    let global = KeymapContextSet::new(KeymapContext::Global);
+    for (contexts, agents_enabled, backend_enabled) in [
+        (global, true, false),
+        (global.with_backend_cycling(), true, true),
+        (global.without_open_agents(), false, false),
+        (
+            global.without_open_agents().with_backend_cycling(),
+            false,
+            true,
+        ),
+    ] {
+        assert_eq!(contexts.contains_action(open_agents), agents_enabled);
+        assert_eq!(contexts.contains_action(change_host), backend_enabled);
+    }
+}
+
+#[test]
+fn excluding_open_agents_preserves_shared_chord_actions_and_hints() {
+    let config = serde_json::from_value(serde_json::json!({
+        "global": {"open_agents": ["f9", "ctrl-x a", "alt-q a"], "toggle_raw_output": "ctrl-x r"}
+    }))
+    .unwrap();
+    let runtime = RuntimeKeymap::from_config(&config).unwrap();
+    let global = KeymapContextSet::new(KeymapContext::Global);
+    let child = global.without_open_agents();
+    let mut matcher = KeyChordMatcher::default();
+    let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+    assert_eq!(
+        matcher.advance(
+            KeyEvent::new(KeyCode::Char('q'), KeyModifiers::ALT),
+            &runtime.chords,
+            child,
+        ),
+        KeyChordMatch::PassThrough
+    );
+    assert!(matches!(
+        matcher.advance(prefix, &runtime.chords, child),
+        KeyChordMatch::Pending(_)
+    ));
+    assert_eq!(
+        matcher.pending_hint_items(&runtime.chords, /*width*/ 80),
+        Some(vec![
+            ("⌃x".into(), "then".into()),
+            ("r".into(), "toggle raw output".into()),
+            ("esc".into(), "cancel".into()),
+        ])
+    );
+    assert_eq!(
+        matcher.advance(KeyCode::Char('a').into(), &runtime.chords, child),
+        KeyChordMatch::PassThrough
+    );
+    matcher.advance(prefix, &runtime.chords, child);
+    let KeyChordMatch::Completed(event) =
+        matcher.advance(KeyCode::Char('r').into(), &runtime.chords, child)
+    else {
+        panic!("other shared-prefix action must remain available")
+    };
+    assert!(runtime.app.toggle_raw_output.is_pressed(event));
+
+    matcher.advance(prefix, &runtime.chords, global);
+    let KeyChordMatch::Completed(event) =
+        matcher.advance(KeyCode::Char('a').into(), &runtime.chords, global)
+    else {
+        panic!("shared target must retain the configured dashboard chord")
+    };
+    assert!(runtime.app.open_agents.is_pressed(event));
+}

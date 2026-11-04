@@ -90,6 +90,14 @@ impl Drop for AgentsOverviewState {
 
 impl App {
     pub(super) fn open_agents_overview(&mut self, app_server: &AppServerSession) {
+        // Merge-safety anchor: an instance-owned child must not open the shared agents dashboard.
+        if !self.app_server_target.supports_command_center() {
+            self.chat_widget.add_info_message(
+                "The agents dashboard is unavailable in an instance child session.".to_string(),
+                /*hint*/ None,
+            );
+            return;
+        }
         let threads = self
             .agents_overview
             .threads

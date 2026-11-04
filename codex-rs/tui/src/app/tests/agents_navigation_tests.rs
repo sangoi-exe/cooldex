@@ -2,19 +2,26 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
-async fn agents_navigation_opens_the_command_center_on_every_target() -> Result<()> {
+async fn agents_navigation_opens_the_command_center_on_supported_targets() -> Result<()> {
     let endpoint = crate::RemoteAppServerEndpoint::UnixSocket {
         socket_path: AbsolutePathBuf::relative_to_current_dir("codex.sock")?,
     };
-    for target in [
-        AppServerTarget::Embedded,
-        AppServerTarget::Remote {
-            endpoint: endpoint.clone(),
-        },
-        AppServerTarget::LocalDaemon {
-            endpoint,
-            allow_embedded_fallback: true,
-        },
+    for (target, enabled) in [
+        (AppServerTarget::Embedded, true),
+        (AppServerTarget::InstanceChild, false),
+        (
+            AppServerTarget::Remote {
+                endpoint: endpoint.clone(),
+            },
+            true,
+        ),
+        (
+            AppServerTarget::LocalDaemon {
+                endpoint,
+                allow_embedded_fallback: true,
+            },
+            true,
+        ),
     ] {
         let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
         let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -28,9 +35,12 @@ async fn agents_navigation_opens_the_command_center_on_every_target() -> Result<
         app.replace_chat_widget(ChatWidget::new_with_app_event(init));
         while events.try_recv().is_ok() {}
         let composer = render_bottom_popup(&app.chat_widget, /*width*/ 96);
-        let footer = composer.lines().last().expect("composer footer").trim();
-        insta::allow_duplicates! {
-            insta::assert_snapshot!(normalize_snapshot_paths(footer), @"GPT-5.6-Sol default · /tmp/project · ← for agents");
+        assert_eq!(composer.contains("← for agents"), enabled);
+        if enabled {
+            let footer = composer.lines().last().expect("composer footer").trim();
+            insta::allow_duplicates! {
+                insta::assert_snapshot!(normalize_snapshot_paths(footer), @"GPT-5.6-Sol default · /tmp/project · ← for agents");
+            }
         }
         app.handle_tui_event(
             &mut tui,
@@ -38,12 +48,50 @@ async fn agents_navigation_opens_the_command_center_on_every_target() -> Result<
             TuiEvent::Key(KeyCode::Left.into()),
         )
         .await?;
-        let event = events.try_recv()?;
-        assert_matches!(event, AppEvent::OpenAgentsOverview);
-        app.handle_event(&mut tui, &mut app_server, event).await?;
-        assert!(app.chat_widget.active_view_is(AGENTS_OVERVIEW_VIEW_ID));
+        if enabled {
+            let event = events.try_recv()?;
+            assert_matches!(event, AppEvent::OpenAgentsOverview);
+            app.handle_event(&mut tui, &mut app_server, event).await?;
+            assert!(app.chat_widget.active_view_is(AGENTS_OVERVIEW_VIEW_ID));
+        } else {
+            assert!(events.try_recv().is_err());
+            assert!(app.chat_widget.no_modal_or_popup_active());
+        }
         app_server.shutdown().await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn instance_child_agents_command_is_informational_without_daemon_offer() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    app.app_server_target = AppServerTarget::InstanceChild;
+    while events.try_recv().is_ok() {}
+
+    app.handle_event(&mut tui, &mut server, AppEvent::OpenAgentsOverview)
+        .await?;
+    assert!(app.chat_widget.no_modal_or_popup_active());
+    assert!(app.agents_overview.request_id.is_none());
+    let message = std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        AppEvent::InsertHistoryCell(cell) => {
+            let text = lines_to_single_string(&cell.display_lines(/*width*/ 100));
+            text.contains("agents dashboard").then_some(text)
+        }
+        _ => None,
+    });
+    assert!(
+        message
+            .unwrap()
+            .contains("unavailable in an instance child session")
+    );
+
+    app.app_server_target = AppServerTarget::Embedded;
+    app.handle_event(&mut tui, &mut server, AppEvent::OpenAgentsOverview)
+        .await?;
+    assert!(app.chat_widget.active_view_is(AGENTS_OVERVIEW_VIEW_ID));
+    server.shutdown().await?;
     Ok(())
 }
 

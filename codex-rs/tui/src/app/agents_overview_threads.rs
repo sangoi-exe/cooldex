@@ -265,7 +265,10 @@ impl App {
             .chat_widget
             .selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID)
             .is_some();
-        if !visible && self.agents_overview.initialized {
+        // Merge-safety anchor: an instance-owned child must not start dashboard discovery, even for a visible view.
+        if !self.app_server_target.supports_command_center()
+            || (!visible && self.agents_overview.initialized)
+        {
             return;
         }
         if self.agents_overview.request_id.is_some() {

@@ -59,6 +59,7 @@ pub(crate) struct BuiltinCommandFlags {
     pub(crate) connectors_enabled: bool,
     pub(crate) plugins_command_enabled: bool,
     pub(crate) token_activity_command_enabled: bool,
+    pub(crate) agents_command_hidden: bool,
     pub(crate) service_tier_commands_enabled: bool,
     pub(crate) daybreak_command_description: Option<&'static str>,
     pub(crate) goal_command_enabled: bool,
@@ -77,6 +78,8 @@ pub(crate) fn builtins_for_input(flags: BuiltinCommandFlags) -> Vec<(&'static st
         .filter(|(_, cmd)| flags.connectors_enabled || *cmd != SlashCommand::Apps)
         .filter(|(_, cmd)| flags.plugins_command_enabled || *cmd != SlashCommand::Plugins)
         .filter(|(_, cmd)| flags.token_activity_command_enabled || *cmd != SlashCommand::Usage)
+        // Merge-safety anchor: private-child sessions hide `/agents` in listings, but exact lookup must still reach dispatch.
+        .filter(|(_, cmd)| !flags.agents_command_hidden || *cmd != SlashCommand::Agents)
         .filter(|(_, cmd)| flags.goal_command_enabled || *cmd != SlashCommand::Goal)
         .filter(|(_, cmd)| flags.worktrees_enabled || *cmd != SlashCommand::Worktree)
         .filter(|(_, cmd)| flags.voice_command_enabled || *cmd != SlashCommand::Voice)
@@ -112,9 +115,7 @@ pub(crate) fn commands_for_input(
 
 /// Find a single built-in command by a recognized name or alias, after applying feature gating.
 ///
-/// Side-conversation and token-activity gating are intentionally enforced by dispatch rather than
-/// command lookup so a typed command can produce a specific unavailable message while the popup
-/// still hides it.
+/// Side-conversation, token-activity, and child `/agents` visibility are intentionally enforced by dispatch rather than command lookup so typed commands can produce a specific unavailable message while the popup still hides them.
 pub(crate) fn find_builtin_command(name: &str, flags: BuiltinCommandFlags) -> Option<SlashCommand> {
     let cmd = SlashCommand::from_str(name).ok().or_else(|| {
         let repeated_os = name.strip_prefix('g')?.strip_suffix("al")?;
@@ -123,6 +124,7 @@ pub(crate) fn find_builtin_command(name: &str, flags: BuiltinCommandFlags) -> Op
     })?;
     builtins_for_input(BuiltinCommandFlags {
         token_activity_command_enabled: true,
+        agents_command_hidden: false,
         daybreak_command_description: Some(""),
         side_conversation_active: false,
         ..flags
@@ -183,6 +185,7 @@ mod tests {
             connectors_enabled: true,
             plugins_command_enabled: true,
             token_activity_command_enabled: true,
+            agents_command_hidden: false,
             service_tier_commands_enabled: true,
             daybreak_command_description: Some(""),
             goal_command_enabled: true,

@@ -49,6 +49,7 @@ async fn misalignment_precaution_retires_voice_and_keeps_late_turn_blocked() {
 #[tokio::test]
 async fn misalignment_policy_failure_stops_the_thread_and_renders_once() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.set_command_center_enabled(true);
     let thread_id = ThreadId::new();
     chat.thread_id = Some(thread_id);
     handle_turn_started(&mut chat, "turn-1");
@@ -168,6 +169,46 @@ async fn misalignment_policy_failure_stops_the_thread_and_renders_once() {
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
     assert_matches!(rx.try_recv(), Ok(AppEvent::OpenAgentsOverview));
     assert!(chat.bottom_pane.has_active_view());
+}
+
+#[tokio::test]
+async fn misalignment_precaution_omits_unavailable_command_center() {
+    for has_review in [false, true] {
+        let (mut chat, mut rx, _) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.set_command_center_enabled(false);
+        chat.thread_id = Some(ThreadId::new());
+        handle_turn_started(&mut chat, "turn-1");
+        chat.on_misalignment_error(Some("turn-1".to_string()), has_review.then(review_details));
+
+        let popup = render_bottom_popup(&chat, /*width*/ 80);
+        assert!(!popup.contains("Agent command center"));
+        let new_chat = popup.find("New chat").expect("new chat action");
+        let resume = popup.find("Resume another chat").expect("resume action");
+        assert!(new_chat < resume);
+        if has_review {
+            assert!(popup.find("Review findings").expect("review action") < new_chat);
+            select_review(&mut chat, &mut rx);
+            chat.show_misalignment_policy_precaution();
+            chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+        } else {
+            assert!(!popup.contains("Review findings"));
+        }
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::NewSession { name: None }))
+        );
+
+        chat.show_misalignment_policy_precaution();
+        for _ in 0..(1 + usize::from(has_review)) {
+            chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+        }
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::OpenResumePicker))
+        );
+    }
 }
 
 #[tokio::test]

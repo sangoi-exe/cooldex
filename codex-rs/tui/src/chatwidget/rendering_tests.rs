@@ -231,6 +231,7 @@ async fn owned_live_history_keeps_all_sources_in_each_presentation() {
 #[tokio::test]
 async fn external_writer_view_shows_notice_instead_of_composer() {
     let (mut widget, _sender, _events, _operations) = make_chatwidget_manual_with_sender().await;
+    widget.set_command_center_enabled(true);
     widget.show_external_writer_thread();
 
     let frame = crate::terminal_palette::with_test_default_colors(
@@ -545,11 +546,42 @@ async fn removing_active_cell_invalidates_layout_before_reusing_its_identity() {
 
 #[tokio::test]
 async fn external_writer_notice_offers_command_center() {
+    use codex_config::types::KeybindingSpec;
+    use codex_config::types::KeybindingsSpec;
+    use codex_config::types::TuiKeymap;
+
     let (mut widget, _sender, _events, _operations) = make_chatwidget_manual_with_sender().await;
+    widget.set_command_center_enabled(true);
     widget.show_external_writer_thread();
     for width in [60, 100] {
         let rendered = crate::chatwidget::tests::render_bottom_popup(&widget, width);
         insta::assert_snapshot!(format!("external_writer_command_center_{width}"), rendered);
+    }
+
+    let mut keymap = TuiKeymap::default();
+    keymap.editor.move_left = Some(KeybindingsSpec::One(KeybindingSpec("ctrl-b".into())));
+    keymap.editor.move_up = Some(KeybindingsSpec::One(KeybindingSpec("left".into())));
+    widget.bottom_pane.set_keymap_bindings(
+        &crate::keymap::RuntimeKeymap::from_config(&keymap).expect("valid keymap"),
+    );
+    let rendered = crate::chatwidget::tests::render_bottom_popup(&widget, /*width*/ 100);
+    assert!(rendered.contains("esc command center"));
+    assert!(!rendered.contains("←/esc command center"));
+    assert!(rendered.contains("⌃t transcript"));
+}
+
+#[tokio::test]
+async fn external_writer_notice_omits_unavailable_command_center() {
+    let (mut widget, _sender, _events, _operations) = make_chatwidget_manual_with_sender().await;
+    widget.set_command_center_enabled(false);
+    widget.show_external_writer_thread();
+    for width in [60, 100] {
+        let rendered = crate::chatwidget::tests::render_bottom_popup(&widget, width);
+        assert!(!rendered.contains("command center"));
+        assert!(rendered.contains("Close it there and press R to continue here."));
+        for action in ["r retry", "f fork", "⌃c/q exit", "⌃t transcript"] {
+            assert!(rendered.contains(action), "missing {action}: {rendered}");
+        }
     }
 }
 

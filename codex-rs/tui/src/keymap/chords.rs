@@ -56,6 +56,7 @@ const TRANSCRIPT_ACTIONS: u32 = 1 << 20;
 const BACKEND_CYCLING: u32 = 1 << 21;
 const SIDE_PANE: u32 = 1 << 22;
 const MAIN_COMPOSER_FOCUS: u32 = 1 << 23;
+const OPEN_AGENTS_DISABLED: u32 = 1 << 24;
 
 const TRANSCRIPT_BROWSING: u32 = 1 << 14;
 
@@ -110,6 +111,11 @@ impl KeymapContextSet {
 
     pub(crate) const fn raw_key_capture() -> Self {
         Self(RAW_KEY_CAPTURE)
+    }
+
+    /// Leave configured shortcuts intact while excluding private-child dashboard navigation.
+    pub(crate) const fn without_open_agents(self) -> Self {
+        Self(self.0 | OPEN_AGENTS_DISABLED)
     }
 
     /// Only function-key voice bindings extend beyond chat; other surfaces own editing keys.
@@ -189,6 +195,10 @@ impl KeymapContextSet {
                 && (self.0 & VOICE_TOGGLE != 0 || self.contains(KeymapContext::Chat));
         }
         self.contains(action.context)
+            // Merge-safety anchor: private-child key routing excludes only the dashboard action, including shared chord prefixes and hints.
+            && (self.0 & OPEN_AGENTS_DISABLED == 0
+                || action.context != KeymapContext::Global
+                || action.action != "open_agents")
             && (self.0 & ACTIVITY_FOCUS == 0
                 || action.context != KeymapContext::Global
                 || matches!(

@@ -11,6 +11,7 @@ use tempfile::TempDir;
 async fn start_session(
     app_server: &mut AppServerSession,
     config: &Config,
+    app_server_target: &crate::AppServerTarget,
     target: &SessionTarget,
     action: SessionStartAction,
     confirm: impl AsyncFnOnce() -> Result<UnarchiveChoice>,
@@ -25,6 +26,7 @@ async fn start_session(
             config,
             local_settings: &local_settings,
         },
+        app_server_target,
         target,
         action,
         initial_result,
@@ -74,43 +76,78 @@ async fn archived_session_requires_confirmation_before_resume_or_fork() -> Resul
         };
         let prompts = Cell::new(0);
 
-        for choice in [UnarchiveChoice::Cancel, UnarchiveChoice::Quit] {
-            let outcome = start_session(&mut app_server, &config, &target, action, async || {
-                prompts.set(prompts.get() + 1);
-                Ok(choice)
-            })
-            .await?;
-            assert!(matches!(
-                (choice, outcome),
-                (UnarchiveChoice::Cancel, SessionStartOutcome::CommandCenter)
-                    | (UnarchiveChoice::Quit, SessionStartOutcome::Exit)
-            ));
-            assert_eq!(
-                (archived_path.exists(), active_path.exists()),
-                (true, false)
-            );
-            assert!(
-                app_server
-                    .thread_loaded_list(Default::default())
-                    .await?
-                    .data
-                    .is_empty()
-            );
+        let endpoint = crate::resolve_remote_addr("ws://127.0.0.1:4500")?;
+        // Merge-safety anchor: only private-child cancellation exits instead of opening the command center.
+        for (server_target, cancel_exits) in [
+            (crate::AppServerTarget::Embedded, false),
+            (crate::AppServerTarget::InstanceChild, true),
+            (
+                crate::AppServerTarget::LocalDaemon {
+                    allow_embedded_fallback: true,
+                    endpoint: endpoint.clone(),
+                },
+                false,
+            ),
+            (crate::AppServerTarget::Remote { endpoint }, false),
+        ] {
+            for choice in [UnarchiveChoice::Cancel, UnarchiveChoice::Quit] {
+                let outcome = start_session(
+                    &mut app_server,
+                    &config,
+                    &server_target,
+                    &target,
+                    action,
+                    async || {
+                        prompts.set(prompts.get() + 1);
+                        Ok(choice)
+                    },
+                )
+                .await?;
+                assert!(
+                    matches!(
+                        (choice, cancel_exits, &outcome),
+                        (
+                            UnarchiveChoice::Cancel,
+                            false,
+                            SessionStartOutcome::CommandCenter
+                        ) | (UnarchiveChoice::Cancel, true, SessionStartOutcome::Exit)
+                            | (UnarchiveChoice::Quit, _, SessionStartOutcome::Exit)
+                    ),
+                    "{server_target:?}: {choice:?}: {outcome:?}"
+                );
+                assert_eq!(
+                    (archived_path.exists(), active_path.exists()),
+                    (true, false)
+                );
+                assert!(
+                    app_server
+                        .thread_loaded_list(Default::default())
+                        .await?
+                        .data
+                        .is_empty()
+                );
+            }
         }
 
-        assert_eq!(prompts.get(), 2);
-        let SessionStartOutcome::Started(started) =
-            start_session(&mut app_server, &config, &target, action, async || {
+        assert_eq!(prompts.get(), 8);
+        let SessionStartOutcome::Started(started) = start_session(
+            &mut app_server,
+            &config,
+            &crate::AppServerTarget::Embedded,
+            &target,
+            action,
+            async || {
                 prompts.set(prompts.get() + 1);
                 Ok(UnarchiveChoice::Unarchive)
-            })
-            .await?
+            },
+        )
+        .await?
         else {
             panic!("confirmed session should start")
         };
         assert_eq!(
             (prompts.get(), archived_path.exists(), active_path.exists()),
-            (3, false, true)
+            (9, false, true)
         );
         match action {
             SessionStartAction::Resume(..) => {
@@ -131,6 +168,7 @@ async fn archived_session_requires_confirmation_before_resume_or_fork() -> Resul
         let SessionStartOutcome::Started(resumed) = start_session(
             &mut app_server,
             &config,
+            &crate::AppServerTarget::Embedded,
             &target,
             SessionStartAction::Resume(
                 ResumeModelSettings::RestoreFromThread,
@@ -151,9 +189,14 @@ async fn archived_session_requires_confirmation_before_resume_or_fork() -> Resul
             cwd: None,
             history_mode: None,
         };
-        let error = start_session(&mut app_server, &config, &missing, action, async || {
-            panic!("unrelated failures must not prompt")
-        })
+        let error = start_session(
+            &mut app_server,
+            &config,
+            &crate::AppServerTarget::Embedded,
+            &missing,
+            action,
+            async || panic!("unrelated failures must not prompt"),
+        )
         .await
         .expect_err("missing session should fail");
         assert!(

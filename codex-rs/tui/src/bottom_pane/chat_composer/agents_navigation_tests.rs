@@ -56,6 +56,79 @@ fn parent_owned_thread_allows_safe_command_selected_from_prefix() {
 }
 
 #[test]
+fn agents_visibility_refreshes_open_popup_and_preserves_subagents() {
+    let (mut composer, _rx) = new_test_composer();
+    let popup_items = |composer: &ChatComposer| match &composer.popups.active {
+        ActivePopup::Command(popup) => popup.filtered_items(),
+        _ => Vec::new(),
+    };
+    composer.set_text_content("/".to_string(), Vec::new(), Vec::new());
+    assert!(popup_items(&composer).contains(&CommandItem::Builtin(SlashCommand::Agents)));
+    assert!(popup_items(&composer).contains(&CommandItem::Builtin(SlashCommand::MultiAgents)));
+
+    composer.set_agents_command_hidden(true);
+    assert!(!popup_items(&composer).contains(&CommandItem::Builtin(SlashCommand::Agents)));
+    assert!(popup_items(&composer).contains(&CommandItem::Builtin(SlashCommand::MultiAgents)));
+
+    composer.set_text_content("/ag".to_string(), Vec::new(), Vec::new());
+    assert!(!popup_items(&composer).contains(&CommandItem::Builtin(SlashCommand::Agents)));
+    composer.set_text_content("/sub".to_string(), Vec::new(), Vec::new());
+    assert!(popup_items(&composer).contains(&CommandItem::Builtin(SlashCommand::MultiAgents)));
+
+    composer.set_text_content("/".to_string(), Vec::new(), Vec::new());
+    composer.set_agents_command_hidden(false);
+    assert!(popup_items(&composer).contains(&CommandItem::Builtin(SlashCommand::Agents)));
+}
+
+#[test]
+fn hidden_agents_command_remains_dispatchable_and_queueable() {
+    for queued in [false, true] {
+        let (mut composer, _rx) = new_test_composer();
+        composer.set_agents_command_hidden(true);
+        composer.set_task_running(queued);
+        composer.set_text_content("/agents".to_string(), Vec::new(), Vec::new());
+        let key = if queued { KeyCode::Tab } else { KeyCode::Enter };
+        let result = composer.handle_key_event(key.into()).0;
+        if queued {
+            assert_matches!(
+                result,
+                InputResult::Queued { text, action: QueuedInputAction::ParseSlash, .. } if text == "/agents"
+            );
+        } else {
+            assert_eq!(result, InputResult::Command(SlashCommand::Agents));
+        }
+    }
+}
+
+#[test]
+fn left_navigation_and_hint_follow_effective_target_capability() {
+    let endpoint = crate::resolve_remote_addr("ws://127.0.0.1:4500").unwrap();
+    for (target, expected) in [
+        (crate::AppServerTarget::Embedded, true),
+        (crate::AppServerTarget::InstanceChild, false),
+        (
+            crate::AppServerTarget::LocalDaemon {
+                endpoint: endpoint.clone(),
+                allow_embedded_fallback: true,
+            },
+            true,
+        ),
+        (crate::AppServerTarget::Remote { endpoint }, true),
+    ] {
+        let (mut composer, mut events) = new_test_composer();
+        composer.command_center_enabled = target.supports_command_center();
+        assert_eq!(composer.agents_navigation_key_available(), expected);
+        assert_eq!(composer.footer_props().key_hints.agents.is_some(), expected);
+        composer.handle_key_event(KeyCode::Left.into());
+        assert_eq!(
+            matches!(events.try_recv(), Ok(AppEvent::OpenAgentsOverview)),
+            expected,
+            "{target:?}"
+        );
+    }
+}
+
+#[test]
 fn left_navigates_only_from_an_empty_prompt() {
     let (mut composer, mut events) = new_test_composer();
     composer.command_center_enabled = true;

@@ -11,12 +11,11 @@ impl ChatComposer {
         } else {
             &self.editor_keymap.move_left
         };
-        move_left.is_pressed(KeyCode::Left.into())
+        self.command_center_enabled && move_left.is_pressed(KeyCode::Left.into())
     }
 
     pub(super) fn agents_navigation_available(&self) -> bool {
-        self.command_center_enabled
-            && self.agents_navigation_key_available()
+        self.agents_navigation_key_available()
             && self.has_focus
             && self.draft.input_enabled
             && self.slash_commands_enabled()
