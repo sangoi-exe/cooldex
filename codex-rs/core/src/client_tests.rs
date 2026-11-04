@@ -1276,10 +1276,9 @@ fn maintenance_session_keeps_websocket_and_turn_state_isolated() {
         create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses);
     provider.supports_websockets = true;
     let client = ModelClient::new(
-        /*auth_manager*/ None,
+        codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
         AgentIdentityAuthPolicy::JwtOnly,
         ThreadId::new(),
-        provider,
         SessionSource::Cli,
         "test_originator".to_string(),
         /*model_verbosity*/ None,

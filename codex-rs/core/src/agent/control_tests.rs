@@ -1939,6 +1939,7 @@ enabled = false
                     collaboration_mode_kind: ModeKind::Default,
                 })),
                 RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+                    content_token_count: None,
                     thread_id: spawned_agent.thread_id,
                     turn_id: bounded_turn_id,
                     item: TurnItem::UserMessage(UserMessageItem {
