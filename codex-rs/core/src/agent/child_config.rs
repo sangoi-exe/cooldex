@@ -364,7 +364,7 @@ async fn apply_spawn_agent_base_instructions(
         .await;
     config.base_instructions = Some(render_model_instructions(&model_info));
     config.base_instructions_provenance = Some(BaseInstructionsProvenance::Model {
-        model: model_info.slug,
+        model: model_info.slug.clone(),
     });
     Ok(())
 }

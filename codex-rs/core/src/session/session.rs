@@ -2325,7 +2325,12 @@ impl Session {
             }
             if let Some(err) = startup_error {
                 if startup.is_none() {
-                    super::handlers::shutdown_session_runtime(&sess).await;
+                    // Merge-safety anchor: failed startup aborts the runtime rather than assuming an already retired turn.
+                    super::handlers::shutdown_session_runtime(
+                        &sess,
+                        super::handlers::ActiveTurnShutdown::Abort,
+                    )
+                    .await;
                 }
                 return Err(err.into());
             }

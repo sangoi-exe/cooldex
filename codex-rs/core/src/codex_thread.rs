@@ -860,6 +860,8 @@ impl CodexThread {
             }
         };
         match routing_result.unwrap_or(Err(CodexErr::InternalAgentDied)) {
+            // Merge-safety anchor: user-only admission requires a turn outcome, not inter-agent delivery acceptance.
+            Ok(TurnInputSubmission::Accepted) => unreachable!("user input returns a turn outcome"),
             Ok(TurnInputSubmission::Started { turn_id, .. }) => {
                 self.session.pending_user_message_admissions.complete(
                     &submission_id,
