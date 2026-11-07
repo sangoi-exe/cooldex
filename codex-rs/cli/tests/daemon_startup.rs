@@ -232,7 +232,6 @@ async fn daemon_startup(command: &str) -> Result<()> {
         "CODEX_EXEC_SERVER_URL",
         "CODEX_ACCESS_TOKEN",
         "CODEX_API_KEY",
-        "CODEX_CLOUD_TASKS_MODE",
         "OPENAI_API_KEY",
         "OPENAI_FEDERATION_RULE_ID",
         "OPENAI_IDENTITY_TOKEN_FILE",

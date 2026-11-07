@@ -40,8 +40,8 @@ codex-arg0 = { workspace = true }
 codex-build-info = { workspace = true }
 codex-api = { workspace = true }
 codex-chatgpt = { workspace = true }
+# Merge-safety anchor: the upstream cloud-task dependency is intentionally omitted.
 codex-cloud-config = { workspace = true }
-codex-cloud-tasks = { path = "../cloud-tasks" }
 codex-utils-cli = { workspace = true }
 codex-config = { workspace = true }
 codex-core = { workspace = true }

@@ -135,6 +135,31 @@ fn api_key_auth_commands_work_when_log_dir_is_unavailable() -> Result<()> {
 }
 
 #[test]
+fn login_status_reports_chatgpt_auth() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    write_file_auth_config(codex_home.path())?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("synthetic-access-token").account_id("synthetic-account"),
+        AuthCredentialsStoreMode::File,
+    )?;
+
+    codex_command(codex_home.path())?
+        .current_dir(codex_home.path())
+        .env_remove(CODEX_ACCESS_TOKEN_ENV_VAR)
+        .env_remove("CODEX_API_KEY")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove(OPENAI_FEDERATION_RULE_ID_ENV_VAR)
+        .env_remove(OPENAI_IDENTITY_TOKEN_FILE_ENV_VAR)
+        .args(["login", "status"])
+        .assert()
+        .success()
+        .stderr(contains("Logged in using ChatGPT"));
+
+    Ok(())
+}
+
+#[test]
 fn login_status_reports_auth_storage_errors() -> Result<()> {
     let codex_home = TempDir::new()?;
     write_file_auth_config(codex_home.path())?;

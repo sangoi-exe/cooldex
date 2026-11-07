@@ -19,7 +19,6 @@ use codex_cli::run_login_with_api_key;
 use codex_cli::run_login_with_browser;
 use codex_cli::run_login_with_device_code;
 use codex_cli::run_logout;
-use codex_cloud_tasks::Cli as CloudTasksCli;
 use codex_exec::Cli as ExecCli;
 use codex_exec::Command as ExecCommand;
 use codex_exec::ReviewArgs;
@@ -233,10 +232,7 @@ enum Subcommand {
     /// Fork a previous interactive session (picker by default; use --last to fork the most recent).
     Fork(ForkCommand),
 
-    /// [EXPERIMENTAL] Browse tasks from Codex Cloud and apply changes locally.
-    #[clap(name = "cloud", alias = "cloud-tasks")]
-    Cloud(CloudTasksCli),
-
+    // Merge-safety anchor: Cooldex omits the cloud-task command and alias while retaining the separate `exec` and `apply` commands.
     /// Internal: run the responses API proxy.
     #[clap(hide = true)]
     ResponsesApiProxy(ResponsesApiProxyArgs),
@@ -1788,19 +1784,6 @@ async fn dispatch_cli(
             )
             .await?;
         }
-        Some(Subcommand::Cloud(mut cloud_cli)) => {
-            reject_remote_mode_for_subcommand(
-                root_remote.as_deref(),
-                root_remote_auth_token_env.as_deref(),
-                "cloud",
-            )?;
-            prepend_config_flags(
-                &mut cloud_cli.config_overrides,
-                root_config_overrides.clone(),
-            );
-            codex_cloud_tasks::run_main(cloud_cli, arg0_paths.codex_linux_sandbox_exe.clone())
-                .await?;
-        }
         Some(Subcommand::Sandbox(SandboxCommand {
             host: mut sandbox_cli,
             subcommand,
@@ -2468,7 +2451,6 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::Logout(_)) => Some("logout"),
         Some(Subcommand::Completion(_)) => Some("completion"),
         Some(Subcommand::Update) => Some("update"),
-        Some(Subcommand::Cloud(_)) => Some("cloud"),
         Some(Subcommand::Sandbox(_)) => Some("sandbox"),
         Some(Subcommand::Debug(_)) => Some("debug"),
         Some(Subcommand::Execpolicy(_)) => Some("execpolicy"),
@@ -3620,6 +3602,33 @@ enabled = true
                 .get_subcommands()
                 .all(|subcommand| subcommand.get_name() != "responses")
         );
+    }
+
+    #[test]
+    fn cloud_task_commands_are_not_registered() {
+        let command = MultitoolCli::command();
+        for name in ["cloud", "cloud-tasks"] {
+            assert!(
+                command.find_subcommand(name).is_none(),
+                "{name} is registered"
+            );
+            let cli = MultitoolCli::try_parse_from(["codex", name]).expect("parse prompt");
+            assert!(cli.subcommand.is_none());
+            assert_eq!(cli.interactive.prompt.as_deref(), Some(name));
+        }
+
+        for name in ["exec", "apply"] {
+            let subcommand = command.find_subcommand(name).expect("retained command");
+            assert!(!subcommand.is_hide_set(), "{name} should remain visible");
+        }
+        let cli = MultitoolCli::try_parse_from(["codex", "exec", "hello"]).expect("parse exec");
+        assert!(matches!(cli.subcommand, Some(Subcommand::Exec(_))));
+        let cli =
+            MultitoolCli::try_parse_from(["codex", "apply", "task-123"]).expect("parse apply");
+        let Some(Subcommand::Apply(apply)) = cli.subcommand else {
+            panic!("expected apply subcommand");
+        };
+        assert_eq!(apply.task_id, "task-123");
     }
 
     fn help_from_args(args: &[&str]) -> String {

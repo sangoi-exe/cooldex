@@ -512,12 +512,6 @@ surfaces = ["cli"]
 flags = ["runtime"]
 
 [[path_rules]]
-patterns = ["codex-rs/cloud-tasks/**"]
-packages = ["codex-cloud-tasks"]
-surfaces = ["cli"]
-flags = ["runtime"]
-
-[[path_rules]]
 patterns = ["codex-rs/sandboxing/**"]
 packages = ["codex-sandboxing"]
 surfaces = ["cli", "sandbox_linux"]

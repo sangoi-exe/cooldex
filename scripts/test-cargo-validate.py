@@ -62,7 +62,6 @@ class CargoValidateTests(unittest.TestCase):
             "codex-cli": "cli",
             "codex-cloud-client": "cloud-client",
             "codex-cloud-config": "cloud-config",
-            "codex-cloud-tasks": "cloud-tasks",
             "codex-config": "config",
             "codex-config-schema": "config-schema",
             "codex-core": "core",

@@ -203,7 +203,7 @@ pub(crate) mod onboarding;
 mod oss_selection;
 mod pager_overlay;
 mod projectless;
-pub(crate) mod public_widgets;
+// Merge-safety anchor: omit the cloud-only composer facade, not the shared TUI composer.
 mod render;
 mod resize_reflow_cap;
 mod resume_permissions;
@@ -290,8 +290,6 @@ use crate::tui::Tui;
 pub use cli::Cli;
 use codex_arg0::Arg0DispatchPaths;
 pub use markdown_render::render_markdown_text;
-pub use public_widgets::composer_input::ComposerAction;
-pub use public_widgets::composer_input::ComposerInput;
 // (tests access modules directly within the crate)
 
 const TUI_LOG_FILE_NAME: &str = "codex-tui.log";
