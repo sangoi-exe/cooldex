@@ -630,6 +630,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
                     let pending = id == Some(primary.to_string().as_str());
                     let params = request.params.as_ref().unwrap();
                     if pending {
+                        // Merge-safety anchor: cached reconnect/picker reattachment requests the retained Resolved window rather than re-resolving from the current preference.
                         assert_eq!(params["historyWindow"], json!({"type": "resolved", "window": server_window}));
                         assert_eq!(params["initialTurnsPage"]["itemsView"], "full");
                     } else {
