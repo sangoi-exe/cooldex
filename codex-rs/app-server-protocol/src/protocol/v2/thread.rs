@@ -30,6 +30,9 @@ pub use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 pub use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
 pub use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
 pub use codex_protocol::dynamic_tools::DynamicToolSpec;
+pub use codex_protocol::history_window::ThreadHistoryCheckpoint;
+pub use codex_protocol::history_window::ThreadHistoryExcludedItem;
+pub use codex_protocol::history_window::ThreadHistoryWindow;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::ThreadGoalStatus as CoreThreadGoalStatus;
@@ -428,6 +431,21 @@ pub struct ThreadResumeParams {
     #[experimental("thread/resume.initialTurnsPage")]
     #[ts(optional = nullable)]
     pub initial_turns_page: Option<ThreadResumeInitialTurnsPageParams>,
+    /// Select a fixed display-history window; omitted or null keeps full history.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub history_window: Option<ThreadResumeHistoryWindow>,
+}
+
+// Merge-safety anchor: resume and history pages carry one fixed display window without changing model history.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[ts(tag = "type", rename_all = "camelCase", export_to = "v2/")]
+pub enum ThreadResumeHistoryWindow {
+    /// Resolve the latest persisted compaction, or the beginning if none exists.
+    LatestCompaction,
+    /// Reuse an already resolved display-history window.
+    Resolved { window: ThreadHistoryWindow },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
@@ -473,6 +491,9 @@ pub struct ThreadResumeResponse {
     #[experimental("thread/resume.initialTurnsPage")]
     #[serde(default)]
     pub initial_turns_page: Option<TurnsPage>,
+    /// Resolved display window; a window without a checkpoint fixes the beginning.
+    #[serde(default)]
+    pub history_window: Option<ThreadHistoryWindow>,
     /// Opaque cursor for hydrating paginated turns backwards.
     ///
     /// Pass this as `cursor` to `thread/turns/list` with
@@ -1820,6 +1841,10 @@ pub struct ThreadTurnsListParams {
     /// How much item detail to include for each returned turn; defaults to summary.
     #[ts(optional = nullable)]
     pub items_view: Option<TurnItemsView>,
+    /// Fixed display window returned by resume; reuse it with each page.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub history_window: Option<ThreadHistoryWindow>,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -1856,6 +1881,10 @@ pub struct ThreadItemsListParams {
     /// Optional item pagination direction; defaults to ascending.
     #[ts(optional = nullable)]
     pub sort_direction: Option<SortDirection>,
+    /// Fixed display window returned by resume; reuse it with each page.
+    #[serde(default)]
+    #[ts(optional = nullable)]
+    pub history_window: Option<ThreadHistoryWindow>,
 }
 
 /// Starting position for an item-history page.

@@ -2853,6 +2853,7 @@ fn emit_auth_recovery_event(
     if let (Some(sender), Some(turn_id)) = (event_sender, turn_id) {
         let _ = sender.try_send(ProtocolEvent {
             id: turn_id.to_string(),
+            rollout_origin: None,
             msg: event(AuthRecoveryEvent {
                 provider: provider.info().name.clone(),
                 message: message.to_string(),

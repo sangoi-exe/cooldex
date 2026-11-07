@@ -1442,13 +1442,23 @@ if ! release_dir_is_complete "$release_dir" "$resolved_version" "$vendor_target"
   echo "Installed Codex command did not report expected version $resolved_version." >&2
   exit 1
 fi
+installed_codex="$release_dir/codex"
+if [ "$install_layout" = "package" ]; then
+  installed_codex="$release_dir/bin/codex"
+fi
 if [ "$DAEMON_ONLY" = "1" ] && [ "${CODEX_INSTALL_DEFER_SELECTION:-0}" != "1" ]; then
-  installed_codex="$release_dir/codex"
-  if [ "$install_layout" = "package" ]; then
-    installed_codex="$release_dir/bin/codex"
-  fi
   if ! "$installed_codex" app-server daemon pid-update-loop --check-package-ownership >/dev/null 2>&1; then
     echo "The production release does not support daemon-owned packages; the current selection was left unchanged." >&2
+    exit 1
+  fi
+fi
+# Merge-safety anchor: fresh Cooldex installs initialize their main config through the validated release before selection; existing entries remain untouched.
+if [ "$DAEMON_ONLY" != "1" ] &&
+  [ "$github_repository" = "$COOLDEX_GITHUB_REPOSITORY" ] &&
+  [ ! -e "$CODEX_HOME_DIR/config.toml" ] &&
+  [ ! -L "$CODEX_HOME_DIR/config.toml" ]; then
+  if ! CODEX_HOME="$CODEX_HOME_DIR" "$installed_codex" config update; then
+    echo "Could not initialize Codex configuration; the current selection was left unchanged." >&2
     exit 1
   fi
 fi

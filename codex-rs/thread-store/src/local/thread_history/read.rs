@@ -1,4 +1,5 @@
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::ThreadHistoryMode;
 use serde::Deserialize;
 use serde::Serialize;
@@ -6,6 +7,7 @@ use sqlx::Row;
 
 use super::super::LocalThreadStore;
 use super::super::rollout_lineage::RolloutLineage;
+use super::segment_paging::load_windowed_inherited_summary_items;
 use super::segment_paging::page_item_rows;
 use super::segment_paging::page_turn_rows;
 use super::segment_paging::validate_page_size;
@@ -19,9 +21,14 @@ use crate::StoredTurn;
 use crate::StoredTurnError;
 use crate::StoredTurnItemsView;
 use crate::StoredTurnStatus;
+use crate::ThreadHistoryCheckpoint;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::TurnPage;
+use history_window::ResolvedHistoryWindow;
+
+#[path = "history_window.rs"]
+pub(super) mod history_window;
 
 #[cfg(test)]
 #[path = "read_tests.rs"]
@@ -99,6 +106,29 @@ pub(super) struct StoredThreadItemRow {
     pub item: StoredThreadItem,
 }
 
+impl LocalThreadStore {
+    pub(in crate::local) async fn resolve_paginated_compacted_checkpoint(
+        &self,
+        thread_id: ThreadId,
+        source_frontier: RolloutBytePosition,
+    ) -> ThreadStoreResult<Option<ThreadHistoryCheckpoint>> {
+        if source_frontier.byte_offset == 0 {
+            return Ok(None);
+        }
+        validate_thread_for_paginated_reads(
+            self,
+            thread_id,
+            /*include_archived*/ true,
+            "latest_paginated_compacted_checkpoint",
+        )
+        .await?;
+        self.resolve_rollout_lineage_for_history_page(thread_id)
+            .await?
+            .latest_paginated_compacted_checkpoint(source_frontier)
+            .await
+    }
+}
+
 pub(in crate::local) async fn list_turns(
     store: &LocalThreadStore,
     params: ListTurnsParams,
@@ -114,6 +144,8 @@ pub(in crate::local) async fn list_turns(
     let lineage = store
         .resolve_rollout_lineage_for_history_page(params.thread_id)
         .await?;
+    // Merge-safety anchor: the fixed history window is resolved before any page or summary is selected.
+    let window = ResolvedHistoryWindow::resolve(&lineage, params.history_window.as_ref())?;
     let pool = store.thread_history_db().await?;
     let page = page_turn_rows(
         pool,
@@ -123,6 +155,7 @@ pub(in crate::local) async fn list_turns(
         params.page_size,
         params.sort_direction,
         params.items_view,
+        window.as_ref(),
     )
     .await?;
     let mut turns = Vec::with_capacity(page.rows.len());
@@ -132,11 +165,17 @@ pub(in crate::local) async fn list_turns(
             StoredTurnItemsView::Summary
                 if matches!(turn.status, StoredTurnStatus::Interrupted)
                     && turn.first_user_item_id.is_none()
-                    && turn.final_agent_item_id.is_none() =>
+                    && turn.final_agent_item_id.is_none()
+                    && turn.summary_items.is_empty() =>
             {
                 // Synthetic fork-boundary rows are interrupted without local summary IDs.
                 // Load their summary from the earliest visible source turn.
-                load_inherited_summary_items(pool, &lineage, &turn).await?
+                if let Some(window) = window.as_ref() {
+                    load_windowed_inherited_summary_items(pool, &lineage, &turn.turn_id, window)
+                        .await?
+                } else {
+                    load_inherited_summary_items(pool, &lineage, &turn).await?
+                }
             }
             StoredTurnItemsView::Summary => turn.summary_items,
         };

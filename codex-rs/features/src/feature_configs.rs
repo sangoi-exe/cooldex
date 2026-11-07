@@ -99,6 +99,15 @@ pub struct ComputerUseConfigToml {
     pub shutdown_grace_period: Option<u64>,
 }
 
+// Merge-safety anchor: Computer Use runtime defaults and the global catalog share these values.
+impl ComputerUseConfigToml {
+    pub const DEFAULT_XVFB: &'static str = "Xvfb";
+    pub const DEFAULT_OPENBOX: &'static str = "openbox";
+    pub const DEFAULT_SCREENSHOT_DIR: &'static str = "screenshots";
+    pub const DEFAULT_DISPLAY_READY_TIMEOUT_MS: u64 = 5_000;
+    pub const DEFAULT_SHUTDOWN_GRACE_PERIOD_MS: u64 = 2_000;
+}
+
 impl FeatureConfig for ComputerUseConfigToml {
     fn enabled(&self) -> Option<bool> {
         self.enabled
@@ -243,6 +252,11 @@ pub struct GuardianV2ConfigToml {
     pub review_scope: Option<GuardianV2ReviewScopeConfigToml>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transcript: Option<GuardianV2TranscriptConfigToml>,
+}
+
+// Merge-safety anchor: Guardian runtime and the global catalog share the score-persistence default.
+impl GuardianV2ConfigToml {
+    pub const DEFAULT_PERSIST_SCORES: bool = false;
 }
 
 impl FeatureConfig for GuardianV2ConfigToml {

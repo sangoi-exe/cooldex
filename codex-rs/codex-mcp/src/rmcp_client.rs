@@ -244,6 +244,7 @@ impl CodexAppsStartupReconnect {
                     .tx_event
                     .send(Event {
                         id: context.submit_id,
+                        rollout_origin: None,
                         msg: EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
                             server: context.server_name,
                             status: McpStartupStatus::Ready,

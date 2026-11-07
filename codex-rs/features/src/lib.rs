@@ -321,6 +321,9 @@ pub enum Feature {
     RecommendedPlugins,
     /// Enable plugins.
     Plugins,
+    /// Control automatic acquisition and synchronization of plugins, including bundled skills.
+    /// This does not enable plugins or skills or restrict explicitly requested manual actions.
+    PluginAutoSync,
     /// Use concise developer hints for explicitly selected plugins.
     SimplifiedSelectionHints,
     /// Discover selected-root plugin and skill manifests through one high-level exec-server RPC.
@@ -1113,6 +1116,27 @@ pub trait FeatureConfig {
     fn enabled(&self) -> Option<bool>;
 }
 
+/// Feature key for the app-server's one-shot background rollout migration.
+pub const BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE: &str =
+    "background_paginated_rollout_migration";
+
+// Merge-safety anchor: share the app-server's runtime-enableable feature keys with the global-config catalog so explicit defaults do not block host enablement.
+pub const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &[
+    "api_key_cyber_access_programs",
+    "api_key_model_discovery",
+    "auth_elicitation",
+    BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE,
+    "codex_apps_mcp_2026_07_28",
+    "mcp_2026_07_28",
+    "mcp_connection_sharing",
+    "memories",
+    "mentions_v2",
+    "remote_control",
+    "remote_plugin",
+    "tool_suggest",
+    "windows_sandbox_service",
+];
+
 /// Single, easy-to-read registry of all feature definitions.
 #[derive(Debug, Clone, Copy)]
 pub struct FeatureSpec {
@@ -1854,6 +1878,13 @@ pub const FEATURES: &[FeatureSpec] = &[
         stage: Stage::Stable,
         default_enabled: true,
     },
+    // Merge-safety anchor: automatic plugin and bundled-skill synchronization remains opt-in, independent of activation and manual actions.
+    FeatureSpec {
+        id: Feature::PluginAutoSync,
+        key: "plugin_auto_sync",
+        stage: Stage::Stable,
+        default_enabled: false,
+    },
     FeatureSpec {
         id: Feature::SimplifiedSelectionHints,
         key: "simplified_selection_hints",
@@ -2441,6 +2472,7 @@ pub fn unstable_features_warning_event(
     );
     Some(Event {
         id: String::new(),
+        rollout_origin: None,
         msg: EventMsg::Warning(WarningEvent { message }),
     })
 }

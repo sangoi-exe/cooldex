@@ -4,6 +4,7 @@
 
 use super::*;
 use crate::app_server_session::ResumeModelSettings;
+use crate::app_server_session::ThreadHistoryPagination;
 use crate::app_server_session::is_server_shutting_down_error;
 use crate::dynamic_tools_mcp::ThreadToolTransport;
 
@@ -45,6 +46,7 @@ pub(super) async fn reconnect(
     remote_cwd: Option<PathBuf>,
     task_tools: ThreadToolTransport,
     presentation: ReconnectPresentation,
+    history_pagination: HashMap<ThreadId, ThreadHistoryPagination>,
 ) -> Result<Reconnected> {
     let mode = target.thread_params_mode();
     // Merge-safety anchor: InstanceChild belongs to one TUI process and cannot be reconnected,
@@ -82,12 +84,14 @@ pub(super) async fn reconnect(
                 .with_local_codex_home(&config.codex_home)
                 .with_remote_cwd_override(remote_cwd.clone())
                 .with_thread_tool_transport(task_tools.clone());
+            // Merge-safety anchor: install fixed windows before reattachment, not after its first response.
+            session.set_history_pagination(history_pagination.clone());
             stage = "loading session settings";
             let bootstrap = session.bootstrap(&config).await?;
             let thread = if let Some(thread_id) = thread_id {
                 stage = "resuming the conversation";
                 match session
-                    .resume_thread(
+                    .reattach_thread(
                         &local_settings,
                         config.clone(),
                         thread_id,
@@ -206,6 +210,7 @@ impl App {
 
     pub(super) fn begin_reconnect(&mut self) -> bool {
         self.pending_startup_thread_start = false;
+        self.pending_startup_trust = None;
         self.begin_reconnect_inner(/*preserve_startup_input*/ false)
     }
 

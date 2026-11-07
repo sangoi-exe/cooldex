@@ -332,7 +332,18 @@ async fn v2_merged_skills_preserve_cloud_metadata_and_accepted_plugin_routes() -
         vec!["Executor A warning".into(), "Executor B warning".into()];
     let mut cloud_provider = provider(vec![cloud.clone(), standalone_cloud.clone()]);
     cloud_provider.catalog.warnings = vec!["Cloud warning".into()];
-    let harness = MergeHarness::new(executor_provider, cloud_provider, default_config()).await?;
+    let harness = MergeHarness::new(
+        executor_provider,
+        cloud_provider,
+        config_with_enabled_skills([
+            "deploy:work",
+            "deploy:removed",
+            "deploy:local",
+            "deploy:cloud",
+            "deploy:executor",
+        ]),
+    )
+    .await?;
     let mut selection = selected_plugins(
         &[
             None,
@@ -438,7 +449,11 @@ async fn executor_aliases_survive_cloud_promotion_without_reassigning_remaining_
     }
     let config = TestConfig {
         cloud_skill_enabled: false,
-        ..default_config()
+        ..config_with_enabled_skills(
+            names
+                .into_iter()
+                .flat_map(|name| [format!("deploy:{name}"), format!("local:{name}")]),
+        )
     };
     let mut harness = MergeHarness::new(
         provider(installed.clone()),
@@ -558,7 +573,7 @@ async fn rejected_roots_do_not_starve_accepted_alternate_and_standalone_aliases(
     let harness = MergeHarness::new(
         provider(entries),
         provider(vec![cloud_skill("work")]),
-        default_config(),
+        config_with_enabled_skills(["deploy:work", "local:work"]),
     )
     .await?;
     harness.turn_store.insert(selection);
@@ -595,8 +610,15 @@ async fn cloud_rendering_and_reads_share_aliases_after_a_plugin_is_disabled() ->
             })
         })
         .collect();
-    let harness =
-        MergeHarness::new(provider(Vec::new()), provider(entries), default_config()).await?;
+    let enabled_names = roots
+        .iter()
+        .flat_map(|root| names.map(|name| format!("{root}:{name}")));
+    let harness = MergeHarness::new(
+        provider(Vec::new()),
+        provider(entries),
+        config_with_enabled_skills(enabled_names),
+    )
+    .await?;
     harness.step_store.insert(SelectedPluginSnapshot {
         plugins: roots
             .iter()
@@ -655,24 +677,20 @@ async fn v2_only_complete_cloud_catalog_excludes_unmatched_remote_skills() -> Te
     unavailable.fail_first_list = true;
     let mut partial = provider(Vec::new());
     partial.catalog.is_partial = true;
+    let config = config_with_enabled_skills(["deploy:work", "deploy:local"]);
     for (cloud, config, keeps_remote, cloud_status) in [
         (
             provider(vec![cloud_skill("work")]),
             TestConfig {
                 cloud_skill_enabled: false,
-                ..default_config()
+                ..config.clone()
             },
             true,
             None,
         ),
-        (unavailable, default_config(), true, None),
-        (partial, default_config(), true, Some("partial")),
-        (
-            provider(Vec::new()),
-            default_config(),
-            false,
-            Some("complete"),
-        ),
+        (unavailable, config.clone(), true, None),
+        (partial, config.clone(), true, Some("partial")),
+        (provider(Vec::new()), config, false, Some("complete")),
     ] {
         let harness = MergeHarness::new(
             provider(vec![
@@ -712,7 +730,7 @@ async fn v2_disabled_remote_plugin_blocks_both_read_routes() -> TestResult {
     let harness = MergeHarness::new(
         provider(vec![installed.clone()]),
         provider(vec![cloud.clone()]),
-        default_config(),
+        config_with_enabled_skills(["deploy:work"]),
     )
     .await?;
     harness.turn_store.insert(selected_plugins(
@@ -735,7 +753,7 @@ async fn v1_reads_preserve_response_shape_without_installations_tool() -> TestRe
     let mut disabled = MergeHarness::new(
         provider(vec![executor.clone()]),
         provider(vec![cloud.clone()]),
-        default_config(),
+        config_with_enabled_skills(["deploy:work"]),
     )
     .await?;
     disabled.snapshots = None;
@@ -808,7 +826,12 @@ async fn v2_reads_preserve_content_routes_with_bounded_installations() -> TestRe
     let executor_reads = executor.read_requests.clone();
     let cloud_provider = provider(vec![cloud.clone()]);
     let cloud_reads = cloud_provider.read_requests.clone();
-    let harness = MergeHarness::new(executor, cloud_provider, default_config()).await?;
+    let harness = MergeHarness::new(
+        executor,
+        cloud_provider,
+        config_with_enabled_skills(["deploy:work"]),
+    )
+    .await?;
     harness.turn_store.insert(selection);
     let tools = harness.tools(&harness.step_store).await;
     harness.render().await?;
@@ -879,7 +902,12 @@ async fn v2_reads_preserve_content_routes_with_bounded_installations() -> TestRe
     );
     let executor = provider(vec![first.clone(), second.clone()]);
     let reads = executor.read_requests.clone();
-    let harness = MergeHarness::new(executor, provider(Vec::new()), default_config()).await?;
+    let harness = MergeHarness::new(
+        executor,
+        provider(Vec::new()),
+        config_with_enabled_skills(["deploy:work"]),
+    )
+    .await?;
     let tools = harness.tools(&harness.step_store).await;
     harness.render().await?;
     let locations = ["env-1", "env-2"].map(|environment_id| {
@@ -1029,7 +1057,12 @@ async fn v2_installations_filter_all_matching_locations_and_paginate_within_budg
     let executor_reads = executor.read_requests.clone();
     let cloud_provider = provider(vec![cloud]);
     let cloud_reads = cloud_provider.read_requests.clone();
-    let harness = MergeHarness::new(executor, cloud_provider, default_config()).await?;
+    let harness = MergeHarness::new(
+        executor,
+        cloud_provider,
+        config_with_enabled_skills(["deploy:work", "deploy:other"]),
+    )
+    .await?;
     harness.turn_store.insert(selection);
     let tools = harness.tools(&harness.step_store).await;
     harness.render().await?;
@@ -1122,7 +1155,8 @@ async fn v2_rendering_and_tools_retain_their_step_catalog() -> TestResult {
     let executor_calls = executor.list_calls.clone().unwrap();
     let cloud = provider(vec![cloud_skill("work")]);
     let cloud_calls = cloud.list_calls.clone().unwrap();
-    let harness = MergeHarness::new(executor, cloud, default_config()).await?;
+    let harness =
+        MergeHarness::new(executor, cloud, config_with_enabled_skills(["deploy:work"])).await?;
     harness
         .turn_store
         .insert(selected_plugins(&[None, Some("env-1:matching")], &[]));
@@ -1191,7 +1225,7 @@ async fn v2_implicit_and_explicit_invocations_retain_their_step_catalog() -> Tes
     let harness = MergeHarness::new(
         provider(vec![installed.clone()]),
         cloud_provider,
-        default_config(),
+        config_with_enabled_skills(["deploy:work"]),
     )
     .await?;
     harness
@@ -1275,7 +1309,8 @@ async fn v1_retains_legacy_plugin_disablement() -> TestResult {
         let reads = executor.read_requests.clone();
         let mut cloud = provider(vec![cloud_skill("work")]);
         cloud.catalog.warnings = vec!["Cloud warning".into()];
-        let mut harness = MergeHarness::new(executor, cloud, default_config()).await?;
+        let mut harness =
+            MergeHarness::new(executor, cloud, config_with_enabled_skills(["deploy:work"])).await?;
         harness.snapshots = None;
         harness.discovery = Some(ExecutorCapabilityDiscoverySnapshot::new(
             &[],
@@ -1342,7 +1377,7 @@ async fn v2_shadow_observation_tracks_merged_skills_independently_of_read_route(
         let config = TestConfig {
             include_instructions: false,
             shadow_selection_enabled: true,
-            ..default_config()
+            ..config_with_enabled_skills(["deploy:work"])
         };
         let updated_config = TestConfig {
             shadow_selection_enabled: false,

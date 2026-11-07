@@ -61,6 +61,7 @@ use codex_app_server_protocol::ThreadMetadataGitInfoUpdateParams;
 use codex_app_server_protocol::ThreadMetadataUpdateParams;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
+use codex_app_server_protocol::ThreadResumeHistoryWindow;
 use codex_app_server_protocol::ThreadResumeInitialTurnsPageParams;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
@@ -71,6 +72,7 @@ use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadStatusChangedNotification;
+use codex_app_server_protocol::ThreadTokenUsage;
 use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
@@ -4473,6 +4475,31 @@ async fn thread_resume_emits_restored_token_usage_before_next_turn() -> Result<(
 
 #[tokio::test]
 async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<()> {
+    let _ = assert_cold_paginated_resume_restores_usage(
+        /*checkpoint*/ false, /*windowed*/ false,
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_paginated_windowed_resume_restores_usage_without_loading_turns() -> Result<()> {
+    let unwindowed = assert_cold_paginated_resume_restores_usage(
+        /*checkpoint*/ true, /*windowed*/ false,
+    )
+    .await?;
+    let windowed = assert_cold_paginated_resume_restores_usage(
+        /*checkpoint*/ true, /*windowed*/ true,
+    )
+    .await?;
+    assert_eq!(windowed, unwindowed);
+    Ok(())
+}
+
+async fn assert_cold_paginated_resume_restores_usage(
+    checkpoint: bool,
+    windowed: bool,
+) -> Result<Option<(String, ThreadTokenUsage)>> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
@@ -4499,6 +4526,27 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
         })),
     )
     .await?;
+    if checkpoint {
+        append_rollout_item_to_path(
+            &path,
+            &RolloutItem::Compacted(Box::new(CompactedItem {
+                message: "compacted history".to_string(),
+                replacement_history: Some(Vec::new()),
+                retained_context: None,
+                guardian_history: None,
+                mcp_resource_origins: None,
+                window_number: Some(1),
+                first_window_id: None,
+                previous_window_id: None,
+                window_id: None,
+                post_compact_recovery: None,
+                compaction_response_id: None,
+                latest_token_usage_record: None,
+                resume_metadata: None,
+            })),
+        )
+        .await?;
+    }
     append_rollout_item_to_path(
         &path,
         &RolloutItem::EventMsg(EventMsg::TokenCount(TokenCountEvent {
@@ -4531,42 +4579,90 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: conversation_id,
             exclude_turns: true,
+            history_window: windowed.then_some(ThreadResumeHistoryWindow::LatestCompaction),
             ..Default::default()
         })
         .await?;
-    let ThreadResumeResponse { thread, .. } =
-        timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(resume_id)).await??;
+    let ThreadResumeResponse {
+        thread,
+        history_window,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(resume_id)).await??;
     assert!(thread.turns.is_empty());
+    if windowed {
+        assert!(history_window.is_some_and(|window| window.checkpoint.is_some()));
+    }
 
-    let notification = timeout(
-        DEFAULT_READ_TIMEOUT,
-        app_server.read_stream_until_notification_message("thread/tokenUsage/updated"),
-    )
-    .await??;
-    let ServerNotification::ThreadTokenUsageUpdated(notification) = notification.try_into()? else {
-        panic!("expected thread/tokenUsage/updated notification");
+    if checkpoint {
+        // A warm metadata-only response follows the cold resume's usage send and emits no usage itself.
+        let barrier_id = app_server
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                exclude_turns: true,
+                ..Default::default()
+            })
+            .await?;
+        let _: ThreadResumeResponse =
+            timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(barrier_id)).await??;
+    }
+    let has_notification = !checkpoint
+        || app_server
+            .pending_notification_methods()
+            .iter()
+            .any(|method| method == "thread/tokenUsage/updated");
+    let notification = if has_notification {
+        let notification = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app_server.read_stream_until_notification_message("thread/tokenUsage/updated"),
+        )
+        .await??;
+        let ServerNotification::ThreadTokenUsageUpdated(notification) = notification.try_into()?
+        else {
+            panic!("expected thread/tokenUsage/updated notification");
+        };
+        assert_eq!(notification.thread_id, thread.id);
+        Some(notification)
+    } else {
+        None
     };
-    assert_eq!(notification.thread_id, thread.id);
-    assert_eq!(notification.turn_id, canonical_turn_id);
-    assert_eq!(notification.token_usage.total.total_tokens, 150);
+    if !checkpoint {
+        let notification = notification.as_ref().expect("cold usage notification");
+        assert_eq!(notification.turn_id, canonical_turn_id);
+        assert_eq!(notification.token_usage.total.total_tokens, 150);
+        assert_eq!(notification.token_usage.total.input_tokens, 120);
+        assert_eq!(notification.token_usage.total.output_tokens, 30);
+        assert_eq!(notification.token_usage.last.input_tokens, 70);
+        assert_eq!(notification.token_usage.last.output_tokens, 20);
+        assert_eq!(notification.token_usage.last.total_tokens, 90);
+        assert_eq!(notification.token_usage.model_context_window, Some(200_000));
+    }
 
     let turns_id = app_server
         .send_thread_turns_list_request(ThreadTurnsListParams {
-            thread_id: thread.id,
+            thread_id: thread.id.clone(),
             cursor: None,
             limit: Some(1),
             sort_direction: Some(SortDirection::Desc),
             items_view: Some(TurnItemsView::NotLoaded),
+            history_window: None,
         })
         .await?;
     let turns: ThreadTurnsListResponse =
         timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(turns_id)).await??;
-    assert_eq!(notification.turn_id, turns.data[0].id);
+    if !checkpoint {
+        assert_eq!(
+            notification
+                .as_ref()
+                .expect("cold usage notification")
+                .turn_id,
+            turns.data[0].id
+        );
+    }
 
     let id = app_server
         .send_raw_request(
             "thread/fork",
-            Some(json!({"threadId": notification.thread_id, "attachToSource": true})),
+            Some(json!({"threadId": thread.id, "attachToSource": true})),
         )
         .await?;
     let child: ThreadForkResponse = app_server.read_response(id).await?;
@@ -4595,7 +4691,7 @@ async fn cold_paginated_resume_restores_usage_without_loading_turns() -> Result<
         "an empty attached thread must not replay its parent's usage"
     );
 
-    Ok(())
+    Ok(notification.map(|notification| (notification.turn_id, notification.token_usage)))
 }
 
 #[tokio::test]
@@ -4668,6 +4764,7 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Resul
             limit: Some(1),
             sort_direction: Some(SortDirection::Desc),
             items_view: Some(TurnItemsView::NotLoaded),
+            history_window: None,
         })
         .await?;
     let turns: ThreadTurnsListResponse =
@@ -5936,6 +6033,43 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         "hot paginated resume should wait for a real token usage update"
     );
 
+    let mut fixed_window = None;
+    for choice in [
+        ThreadResumeHistoryWindow::LatestCompaction,
+        ThreadResumeHistoryWindow::Resolved {
+            window: codex_app_server_protocol::ThreadHistoryWindow::default(),
+        },
+    ] {
+        let resume_id = primary
+            .send_thread_resume_request(ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                exclude_turns: true,
+                initial_turns_page: Some(ThreadResumeInitialTurnsPageParams {
+                    limit: Some(1),
+                    sort_direction: Some(SortDirection::Desc),
+                    items_view: Some(TurnItemsView::Full),
+                }),
+                history_window: Some(choice),
+                ..Default::default()
+            })
+            .await?;
+        let resumed: ThreadResumeResponse =
+            timeout(DEFAULT_READ_TIMEOUT, primary.read_response(resume_id)).await??;
+        let window = resumed.history_window.expect("resolved history window");
+        assert_eq!(
+            window,
+            codex_app_server_protocol::ThreadHistoryWindow::default()
+        );
+        if let Some(previous) = &fixed_window {
+            assert_eq!(&window, previous);
+        }
+        fixed_window = Some(window);
+        let page = resumed.initial_turns_page.expect("windowed initial page");
+        assert_eq!(page.data.len(), 1);
+        assert_eq!(page.data[0].id, running_turn.id);
+        assert_eq!(page.data[0].items, live_items);
+    }
+
     let history_db = codex_state::open_thread_history_db(
         &codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
     )
@@ -6039,14 +6173,82 @@ async fn thread_resume_rejoins_running_paginated_thread_with_initial_page() -> R
         status => panic!("unexpected thread status after running resume: {status:?}"),
     }
 
+    let fixed_window = fixed_window.expect("resolved running history window");
+    let resume_id = primary
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread.id.clone(),
+            exclude_turns: true,
+            initial_turns_page: Some(ThreadResumeInitialTurnsPageParams {
+                limit: Some(1),
+                sort_direction: Some(SortDirection::Desc),
+                items_view: Some(TurnItemsView::NotLoaded),
+            }),
+            history_window: Some(ThreadResumeHistoryWindow::Resolved {
+                window: fixed_window.clone(),
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let resumed: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, primary.read_response(resume_id)).await??;
+    assert_eq!(resumed.history_window.as_ref(), Some(&fixed_window));
+    let page = resumed.initial_turns_page.expect("resolved initial page");
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].id, running_turn.id);
+    assert_eq!(page.data[0].items_view, TurnItemsView::NotLoaded);
+    assert!(page.data[0].items.is_empty());
+
     release_running_turn
         .send(())
         .expect("release the running model response");
-    timeout(
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        primary.read_stream_until_matching_notification(
+            "gated assistant completion",
+            |notification| {
+                notification.method == "item/completed"
+                    && notification.params.as_ref().is_some_and(|params| {
+                        params.get("threadId").and_then(serde_json::Value::as_str)
+                            == Some(thread.id.as_str())
+                            && params.get("turnId").and_then(serde_json::Value::as_str)
+                                == Some(running_turn.id.as_str())
+                            && params
+                                .pointer("/item/type")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("agentMessage")
+                            && params
+                                .pointer("/item/id")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("msg-2")
+                            && params
+                                .pointer("/item/text")
+                                .and_then(serde_json::Value::as_str)
+                                == Some("Done")
+                    })
+            },
+        ),
+    )
+    .await??;
+    let ServerNotification::ItemCompleted(completed) = completed.try_into()? else {
+        panic!("expected gated assistant item completion");
+    };
+    assert_eq!(completed.thread_id, thread.id);
+    assert_eq!(completed.turn_id, running_turn.id);
+    assert!(matches!(
+        completed.item.payload,
+        ThreadItemPayload::AgentMessage { id, text, .. } if id == "msg-2" && text == "Done"
+    ));
+    let completed = timeout(
         DEFAULT_READ_TIMEOUT,
         primary.read_stream_until_notification_message("turn/completed"),
     )
     .await??;
+    let ServerNotification::TurnCompleted(completed) = completed.try_into()? else {
+        panic!("expected running turn completion");
+    };
+    assert_eq!(completed.thread_id, thread.id);
+    assert_eq!(completed.turn.id, running_turn.id);
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
     server.shutdown().await;
 
     Ok(())
@@ -6723,6 +6925,15 @@ async fn thread_resume_uses_path_over_non_running_thread_id() -> Result<()> {
 
 #[tokio::test]
 async fn thread_resume_can_load_source_by_external_path() -> Result<()> {
+    assert_resume_from_external_path(/*windowed*/ false).await
+}
+
+#[tokio::test]
+async fn thread_resume_windowed_can_load_source_by_external_path() -> Result<()> {
+    assert_resume_from_external_path(/*windowed*/ true).await
+}
+
+async fn assert_resume_from_external_path(windowed: bool) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     let external_home = TempDir::new()?;
@@ -6745,12 +6956,21 @@ async fn thread_resume_can_load_source_by_external_path() -> Result<()> {
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: "not-a-valid-thread-id".to_string(),
             path: Some(thread_path.clone()),
+            history_window: windowed.then_some(ThreadResumeHistoryWindow::LatestCompaction),
+            initial_turns_page: windowed.then_some(ThreadResumeInitialTurnsPageParams {
+                limit: Some(5),
+                sort_direction: Some(SortDirection::Desc),
+                items_view: Some(TurnItemsView::Full),
+            }),
             ..Default::default()
         })
         .await?;
 
     let ThreadResumeResponse {
-        thread: resumed, ..
+        thread: resumed,
+        history_window,
+        initial_turns_page,
+        ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
     assert_eq!(resumed.id, thread_id);
     let resumed_path = resumed.path.as_ref().expect("resumed thread path");
@@ -6760,6 +6980,31 @@ async fn thread_resume_can_load_source_by_external_path() -> Result<()> {
     );
     assert_eq!(resumed.preview, "external path history");
     assert_eq!(resumed.status, ThreadStatus::Idle);
+    if windowed {
+        assert_eq!(
+            history_window,
+            Some(codex_app_server_protocol::ThreadHistoryWindow::default())
+        );
+        assert_eq!(resumed.history_mode, ThreadHistoryMode::Legacy);
+        assert!(!resumed.turns.is_empty());
+        assert!(
+            resumed
+                .turns
+                .iter()
+                .all(|turn| turn.items_view == TurnItemsView::Full)
+        );
+        assert!(resumed.turns.iter().flat_map(|turn| &turn.items).any(|item| {
+            matches!(
+                &item.payload,
+                ThreadItemPayload::UserMessage { content, .. }
+                    if content.iter().any(|input| matches!(input, UserInput::Text { text, .. } if text == "external path history"))
+            )
+        }));
+        assert_eq!(
+            initial_turns_page.expect("windowed full initial page").data,
+            resumed.turns
+        );
+    }
 
     Ok(())
 }

@@ -2971,7 +2971,10 @@ async fn overview_fork_keeps_idle_source_input_queued() -> Result<()> {
         Box::pin(app.handle_event(
             &mut tui,
             &mut server,
-            AppEvent::ForkAgentsOverviewThreadReady { thread_id: source },
+            AppEvent::ForkAgentsOverviewThreadReady {
+                thread_id: source,
+                trust: None,
+            },
         ))
         .await?;
         assert_eq!(app.current_displayed_thread_id(), Some(source));

@@ -40,7 +40,13 @@ async fn incompatible_daemon_can_run_embedded_for_explicit_features() -> Result<
                             json!({"id": request.id, "result": {"userAgent": "daemon-test/0.0.0", "codexHome": server_home, "platformFamily": std::env::consts::FAMILY, "platformOs": std::env::consts::OS}})
                         }
                         "config/read" => {
-                            json!({"id": request.id, "result": {"config": {}, "layers": []}})
+                            let cwd = request.params.as_ref().unwrap()["cwd"].as_str().unwrap();
+                            let decision =
+                                json!({"trustLevel": null, "source": null, "trustTarget": cwd});
+                            json!({"id": request.id, "result": {"config": {}, "layers": [], "projectTrust": {
+                                "type": "evaluated", "cwd": cwd, "isProjectless": false,
+                                "admission": decision, "effective": decision
+                            }}})
                         }
                         "configRequirements/read" => {
                             json!({"id": request.id, "result": {"requirements": null}})

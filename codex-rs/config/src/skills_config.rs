@@ -76,7 +76,7 @@ impl TryFrom<toml::Value> for SkillsConfig {
     }
 }
 
-/// Selects configured skills by their name or canonical document path.
+/// Selects configured skills by their name or source-appropriate document path.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SkillConfigRuleSelector {
     Name(String),
@@ -96,15 +96,55 @@ pub struct SkillConfigRules {
     pub entries: Vec<SkillConfigRule>,
 }
 
+// Merge-safety anchor: path-rule identity follows the source; host canonicalization must not rewrite executor paths.
+/// Selects the path identity used when extracting skill rules from config layers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SkillConfigPathIdentity {
+    /// Retain the configured path after the loader's native relative-path resolution.
+    Configured,
+    /// Canonicalize on the host when possible for local skill discovery and caches.
+    HostCanonical,
+}
+
 impl SkillConfigRules {
-    /// Applies rules in order; later rules override earlier rules for matching skills.
+    // Merge-safety anchor: ordered opt-in is evaluated independently for each logical skill across its authorized source paths.
+    /// Returns whether the ordered rules enable this logical skill, which is disabled by default.
     ///
-    /// Explicit path selectors remain effective even when no current skill matches.
+    /// Supply only real paths from source routes already authorized to expose the skill. Pathless skills can be selected by name. Path matching uses the supplied URIs without host canonicalization.
+    pub fn is_skill_enabled<'a>(
+        &self,
+        name: &str,
+        source_paths: impl IntoIterator<Item = &'a PathUri> + Clone,
+    ) -> bool {
+        let mut enabled = false;
+        for rule in &self.entries {
+            let matches = match &rule.selector {
+                SkillConfigRuleSelector::Name(rule_name) => rule_name == name,
+                SkillConfigRuleSelector::Path(rule_path) => source_paths
+                    .clone()
+                    .into_iter()
+                    .any(|source_path| source_path == rule_path),
+            };
+            if matches {
+                enabled = rule.enabled;
+            }
+        }
+        enabled
+    }
+
+    // Merge-safety anchor: discovered skills start disabled; ordered explicit rules opt them in without changing selector precedence.
+    /// Applies rules in order to discovered skills, which are disabled by default.
+    ///
+    /// Later rules override earlier rules for matching skills. Explicit path selectors remain effective even when no current skill matches.
     pub fn resolve_disabled_paths<'a>(
         &self,
         skills: impl IntoIterator<Item = (&'a str, &'a PathUri)> + Clone,
     ) -> HashSet<PathUri> {
-        let mut disabled_paths = HashSet::new();
+        let mut disabled_paths = skills
+            .clone()
+            .into_iter()
+            .map(|(_, path)| path.clone())
+            .collect::<HashSet<_>>();
 
         for entry in &self.entries {
             match &entry.selector {
@@ -156,7 +196,10 @@ pub fn bundled_skills_enabled_from_stack(config_layer_stack: &ConfigLayerStack) 
 }
 
 /// Resolves skill enablement rules from user and session configuration layers.
-pub fn skill_config_rules_from_stack(config_layer_stack: &ConfigLayerStack) -> SkillConfigRules {
+pub fn skill_config_rules_from_stack(
+    config_layer_stack: &ConfigLayerStack,
+    path_identity: SkillConfigPathIdentity,
+) -> SkillConfigRules {
     let mut entries = Vec::new();
     for layer in config_layer_stack.all_layers_low_to_high() {
         if !matches!(
@@ -178,7 +221,7 @@ pub fn skill_config_rules_from_stack(config_layer_stack: &ConfigLayerStack) -> S
         };
 
         for entry in skills.config {
-            let Some(selector) = skill_config_rule_selector(&entry) else {
+            let Some(selector) = skill_config_rule_selector(&entry, path_identity) else {
                 continue;
             };
             // Preserve layer order so a later name selector can override an earlier path selector
@@ -194,11 +237,20 @@ pub fn skill_config_rules_from_stack(config_layer_stack: &ConfigLayerStack) -> S
     SkillConfigRules { entries }
 }
 
-fn skill_config_rule_selector(entry: &SkillConfig) -> Option<SkillConfigRuleSelector> {
+fn skill_config_rule_selector(
+    entry: &SkillConfig,
+    path_identity: SkillConfigPathIdentity,
+) -> Option<SkillConfigRuleSelector> {
     match (entry.path.as_ref(), entry.name.as_deref()) {
-        (Some(path), None) => Some(SkillConfigRuleSelector::Path(PathUri::from_abs_path(
-            &path.canonicalize().unwrap_or_else(|_| path.clone()),
-        ))),
+        (Some(path), None) => {
+            let path = match path_identity {
+                SkillConfigPathIdentity::Configured => path.clone(),
+                SkillConfigPathIdentity::HostCanonical => {
+                    path.canonicalize().unwrap_or_else(|_| path.clone())
+                }
+            };
+            Some(SkillConfigRuleSelector::Path(PathUri::from_abs_path(&path)))
+        }
         (None, Some(name)) => {
             let name = name.trim();
             if name.is_empty() {

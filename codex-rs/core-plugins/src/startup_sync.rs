@@ -192,6 +192,8 @@ fn sync_openai_plugins_repo_via_git(
     let local_sha = read_local_git_or_sha_file(&repo_path, &sha_path, git_binary);
 
     if local_sha.as_deref() == Some(remote_sha.as_str()) && repo_path.join(".git").is_dir() {
+        // Merge-safety anchor: a matching Git checkout still needs the SHA sidecar used by installation.
+        write_curated_plugins_sha(&sha_path, &remote_sha)?;
         return Ok(remote_sha);
     }
 

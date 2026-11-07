@@ -49,7 +49,8 @@ fn windows_sandbox_server_policy_controls_setup_choices() {
                 "windows": {"sandbox": configured},
                 "features": {"elevated_windows_sandbox": configured == Some("mxc")}
             },
-            "origins": {}
+            "origins": {},
+            "projectTrust": {"type": "notEvaluated"}
         }))
         .unwrap();
         let requirements = serde_json::from_value(json!({
@@ -76,7 +77,8 @@ fn windows_sandbox_server_policy_controls_setup_choices() {
         for (explicit, expected) in [(None, mode), (Some("elevated"), Elevated)] {
             let config = serde_json::from_value(json!({
                 "config": {"windows": {"sandbox": explicit}, "features": {key: true}},
-                "origins": {}
+                "origins": {},
+                "projectTrust": {"type": "notEvaluated"}
             }))
             .unwrap();
             let requirements = serde_json::from_value(json!({"requirements": null})).unwrap();

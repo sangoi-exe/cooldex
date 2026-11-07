@@ -262,6 +262,7 @@ fn thread_turns_list_params_accepts_items_view() {
 
     assert_eq!(params.thread_id, "thr_123");
     assert_eq!(params.items_view, Some(TurnItemsView::NotLoaded));
+    assert_eq!(params.history_window, None);
 }
 
 #[test]
@@ -277,6 +278,7 @@ fn thread_resume_params_accept_turns_page_bootstrap() {
     .expect("thread resume params should deserialize");
 
     assert_eq!(params.thread_id, "thr_123");
+    assert_eq!(params.history_window, None);
     assert_eq!(
         params.initial_turns_page,
         Some(ThreadResumeInitialTurnsPageParams {
@@ -284,6 +286,80 @@ fn thread_resume_params_accept_turns_page_bootstrap() {
             sort_direction: Some(SortDirection::Asc),
             items_view: Some(TurnItemsView::Full),
         })
+    );
+}
+
+#[test]
+fn thread_history_window_wire_round_trips_resume_choices_and_pages() {
+    let rollout_id = codex_protocol::ThreadId::from_u128(1);
+    let window = ThreadHistoryWindow {
+        checkpoint: Some(ThreadHistoryCheckpoint {
+            rollout_id,
+            byte_offset: 123,
+            ordinal: Some(7),
+        }),
+        excluded_items: vec![ThreadHistoryExcludedItem {
+            rollout_id,
+            turn_id: "turn_1".to_string(),
+            item_id: "item_1".to_string(),
+        }],
+    };
+    let window_json = json!({
+        "checkpoint": {
+            "rolloutId": "00000000-0000-0000-0000-000000000001",
+            "byteOffset": 123,
+            "ordinal": 7,
+        },
+        "excludedItems": [{
+            "rolloutId": "00000000-0000-0000-0000-000000000001",
+            "turnId": "turn_1",
+            "itemId": "item_1",
+        }],
+    });
+    for (choice, expected) in [
+        (
+            ThreadResumeHistoryWindow::LatestCompaction,
+            json!({"type": "latestCompaction"}),
+        ),
+        (
+            ThreadResumeHistoryWindow::Resolved {
+                window: window.clone(),
+            },
+            json!({"type": "resolved", "window": window_json}),
+        ),
+    ] {
+        let params = ThreadResumeParams {
+            thread_id: "thr_123".to_string(),
+            history_window: Some(choice),
+            ..Default::default()
+        };
+        let value = serde_json::to_value(&params).expect("serialize resume params");
+        assert_eq!(value["historyWindow"], expected);
+        assert_eq!(
+            serde_json::from_value::<ThreadResumeParams>(value).expect("deserialize resume params"),
+            params
+        );
+    }
+
+    let turns: ThreadTurnsListParams = serde_json::from_value(json!({
+        "threadId": "thr_123",
+        "historyWindow": window_json,
+    }))
+    .expect("deserialize turn page params");
+    let items: ThreadItemsListParams = serde_json::from_value(json!({
+        "threadId": "thr_123",
+        "historyWindow": window_json,
+    }))
+    .expect("deserialize item page params");
+    assert_eq!(turns.history_window, Some(window.clone()));
+    assert_eq!(items.history_window, Some(window));
+    assert_eq!(
+        serde_json::to_value(turns).unwrap()["historyWindow"],
+        window_json
+    );
+    assert_eq!(
+        serde_json::to_value(items).unwrap()["historyWindow"],
+        window_json
     );
 }
 
@@ -355,6 +431,7 @@ fn thread_resume_response_round_trips_initial_turns_page() {
         }),
         turns_backwards_cursor: Some("turns_head".to_string()),
         items_backwards_cursor: Some("items_head".to_string()),
+        history_window: Some(ThreadHistoryWindow::default()),
     };
 
     let value = serde_json::to_value(&response).expect("serialize thread resume response");
@@ -408,6 +485,18 @@ fn thread_resume_response_round_trips_initial_turns_page() {
         value.get("itemsBackwardsCursor"),
         Some(&json!("items_head"))
     );
+    assert_eq!(
+        value["historyWindow"],
+        json!({"checkpoint": null, "excludedItems": []})
+    );
+    let mut unwindowed = value.clone();
+    unwindowed.as_object_mut().unwrap().remove("historyWindow");
+    assert_eq!(
+        serde_json::from_value::<ThreadResumeResponse>(unwindowed)
+            .expect("deserialize response without a window")
+            .history_window,
+        None
+    );
     let decoded = serde_json::from_value::<ThreadResumeResponse>(value)
         .expect("deserialize thread resume response");
     assert_eq!(decoded, response);
@@ -421,6 +510,7 @@ fn thread_items_list_round_trips() {
         cursor: Some(ThreadItemsListCursor::Opaque("cursor_1".to_string())),
         limit: Some(50),
         sort_direction: Some(SortDirection::Asc),
+        history_window: None,
     };
 
     assert_eq!(
@@ -431,6 +521,7 @@ fn thread_items_list_round_trips() {
             "cursor": "cursor_1",
             "limit": 50,
             "sortDirection": "asc",
+            "historyWindow": null,
         })
     );
     for cursor in [
@@ -501,6 +592,7 @@ fn thread_items_list_round_trips() {
         cursor: None,
         limit: None,
         sort_direction: None,
+        history_window: None,
     };
 
     assert_eq!(
@@ -511,6 +603,7 @@ fn thread_items_list_round_trips() {
             "cursor": null,
             "limit": null,
             "sortDirection": null,
+            "historyWindow": null,
         })
     );
     assert_eq!(

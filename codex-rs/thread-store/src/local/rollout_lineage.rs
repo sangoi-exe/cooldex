@@ -9,8 +9,10 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
+use codex_protocol::history_window::ThreadHistoryCheckpoint;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HistoryPosition;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutItem;
 
@@ -543,6 +545,40 @@ impl RolloutLineage {
                     .end_ordinal()
                     .is_none_or(|end_ordinal| ordinal < end_ordinal)
         })
+    }
+
+    // Merge-safety anchor: resume checkpoints use page-visible lineage and captured source bytes while retaining original rollout identity and ordinal.
+    pub(super) async fn latest_paginated_compacted_checkpoint(
+        &self,
+        source_frontier: RolloutBytePosition,
+    ) -> ThreadStoreResult<Option<ThreadHistoryCheckpoint>> {
+        if source_frontier.byte_offset == 0 {
+            return Ok(None);
+        }
+        let lineage = self.for_history_page().await?;
+        let source_index = lineage
+            .segments()
+            .iter()
+            .position(|segment| segment.rollout_id == source_frontier.rollout_id)
+            .ok_or_else(|| ThreadStoreError::InvalidRequest {
+                message: "source frontier is outside the visible thread lineage".to_string(),
+            })?;
+        for (index, segment) in lineage.segments()[..=source_index].iter().enumerate().rev() {
+            if let Some(checkpoint) =
+                super::thread_history_materialization::latest_paginated_compacted_checkpoint(
+                    segment.rollout_id,
+                    &segment.rollout_path,
+                    &lineage.reads,
+                    segment.start_ordinal,
+                    segment.end,
+                    (index == source_index).then_some(source_frontier.byte_offset),
+                )
+                .await?
+            {
+                return Ok(Some(checkpoint));
+            }
+        }
+        Ok(None)
     }
 
     // Merge-safety anchor: complete paginated replay keeps one current SessionMeta and every inherited non-metadata item within its immutable source byte and ordinal cutoffs.

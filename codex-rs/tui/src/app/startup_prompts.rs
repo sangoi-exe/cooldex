@@ -87,8 +87,8 @@ pub(super) fn project_config_warning(config: &Config) -> Option<String> {
     }
 
     let mut message = concat!(
-        "Project-local config, hooks, and exec policies are disabled in the following folders ",
-        "until the project is trusted, but skills still load.\n",
+        "Project configuration from the following folders was not loaded during discovery. ",
+        "Skill enablement is configured separately.\n",
     )
     .to_string();
     for (index, (folder, reason)) in disabled_folders.iter().enumerate() {

@@ -10,6 +10,7 @@ use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
+use codex_protocol::history_window::ThreadHistoryWindow;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
@@ -156,18 +157,6 @@ pub(crate) fn canonical_history_mode_from_rollout_items(
             _ => None,
         })
         .unwrap_or_default()
-}
-
-/// Parameters for appending rollout items to a live thread.
-#[derive(Clone, Debug)]
-pub struct AppendThreadItemsParams {
-    /// Thread id to append to.
-    pub thread_id: ThreadId,
-    /// Raw rollout items to append in order.
-    ///
-    /// Store implementations are responsible for applying the shared rollout persistence policy
-    /// before writing durable replay history or any implementation-owned projections.
-    pub items: Vec<RolloutItem>,
 }
 
 /// Parameters for loading persisted history for resume, fork, and memory jobs.
@@ -451,6 +440,10 @@ pub struct ListTurnsParams {
     pub include_archived: bool,
     /// Opaque cursor returned by a previous list call.
     pub cursor: Option<String>,
+    // Merge-safety anchor: the fixed turn-history window stays independent of the moving page cursor.
+    /// Fixed checkpoint and excluded item slots, independent of the page cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_window: Option<ThreadHistoryWindow>,
     /// Maximum number of turns to return.
     pub page_size: usize,
     /// Sort direction requested by the caller.
@@ -516,6 +509,10 @@ pub struct ListItemsParams {
     pub include_archived: bool,
     /// Optional starting position; omitted for the first page.
     pub position: Option<ListItemsPosition>,
+    // Merge-safety anchor: item paging carries the same fixed window across creation, update, and exact-ID reads.
+    /// Fixed checkpoint and excluded item slots, independent of the page cursor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub history_window: Option<ThreadHistoryWindow>,
     /// Maximum number of items to return.
     pub page_size: usize,
     /// Direction to sort items by the selected ordinal.

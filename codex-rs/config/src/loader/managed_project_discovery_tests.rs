@@ -2,6 +2,7 @@ use crate::ConfigLayerSource;
 use crate::ConfigLayerStack;
 use crate::LoaderOverrides;
 use crate::NoopThreadConfigLoader;
+use crate::config_toml::ConfigToml;
 use crate::loader::LocalConfigLayers;
 use crate::loader::load_config_layers_state;
 use crate::loader::local::load_local_config_layers_with_overrides;
@@ -297,9 +298,12 @@ async fn managed_project_discovery_ignores_incomplete_nested_git_directory() -> 
         canonical
             .all_layers_low_to_high()
             .filter(|layer| matches!(layer.name, ConfigLayerSource::Project { .. }))
-            .all(|layer| layer.disabled_reason.as_deref().is_some_and(
-                |reason| reason.starts_with(&format!("{trust_key} is marked as untrusted"))
-            ))
+            .all(|layer| layer
+                .disabled_reason
+                .as_deref()
+                .is_some_and(|reason| reason.starts_with(&format!(
+                    "{trust_key} was untrusted when project configuration was discovered."
+                ))))
     );
     Ok(())
 }
@@ -310,10 +314,10 @@ async fn managed_project_discovery_uses_managed_project_trust() -> anyhow::Resul
     let trust_key = project_trust_key(fixture.repo.as_path());
     let user_config = fixture.home.join("config.toml");
     let untrusted_reason = format!(
-        "{trust_key} is marked as untrusted in the effective configuration. To load project-local config, hooks, and exec policies, update its trust setting. If that setting is managed by your organization, contact your administrator."
+        "{trust_key} was untrusted when project configuration was discovered. To load project configuration, update its trust setting. If that setting is managed by your organization, contact your administrator."
     );
     let unknown_reason = format!(
-        "To load project-local config, hooks, and exec policies, add {trust_key} as a trusted project in {}.",
+        "To load project configuration, add {trust_key} as a trusted project in {}.",
         user_config.display()
     );
     for (user, managed, dirs, expected_reason) in [
@@ -352,6 +356,198 @@ async fn managed_project_discovery_uses_managed_project_trust() -> anyhow::Resul
             vec![expected_reason]
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_project_trust_defaults_and_project_local_config_cannot_grant_trust()
+-> anyhow::Result<()> {
+    use codex_protocol::config_types::TrustLevel;
+
+    let fixture = Fixture::new()?;
+    std::fs::write(
+        fixture.cwd.join(".codex/config.toml"),
+        "model = \"child\"\n[projects]\ntrust_level = \"trusted\"\n[projects.\"/other\"]\ntrust_level = \"untrusted\"\n",
+    )?;
+
+    for (user, managed, expected) in [
+        (String::new(), String::new(), None),
+        (
+            "[projects]\ntrust_level = \"trusted\"\n".into(),
+            String::new(),
+            Some(TrustLevel::Trusted),
+        ),
+        (
+            format!(
+                "[projects]\ntrust_level = \"trusted\"\n{}",
+                fixture.trust("untrusted")
+            ),
+            String::new(),
+            Some(TrustLevel::Untrusted),
+        ),
+        (
+            "[projects]\ntrust_level = \"trusted\"\n".into(),
+            "[projects]\ntrust_level = \"untrusted\"\n".into(),
+            Some(TrustLevel::Untrusted),
+        ),
+        (
+            "[projects]\ntrust_level = \"untrusted\"\n".into(),
+            "[projects]\ntrust_level = \"trusted\"\n".into(),
+            Some(TrustLevel::Trusted),
+        ),
+    ] {
+        std::fs::write(fixture.home.join("config.toml"), user)?;
+        std::fs::write(&fixture.managed, managed)?;
+        let (canonical, local) = fixture.load().await?;
+        assert_eq!(
+            canonical
+                .project_trust_discovery()
+                .unwrap()
+                .admission
+                .trust_level,
+            expected,
+        );
+        let enabled = expected == Some(TrustLevel::Trusted);
+        let project_layers = canonical
+            .all_layers_low_to_high()
+            .filter(|layer| matches!(layer.name, ConfigLayerSource::Project { .. }))
+            .collect::<Vec<_>>();
+        assert_eq!(project_layers.len(), 3);
+        assert!(
+            project_layers
+                .iter()
+                .all(|layer| layer.is_disabled() != enabled)
+        );
+        assert_eq!(
+            local
+                .config
+                .layers
+                .iter()
+                .filter(|layer| matches!(layer.source, ConfigLayerSource::Project { .. }))
+                .count(),
+            if enabled { 3 } else { 0 },
+        );
+        let child = project_layers.last().unwrap();
+        assert_eq!(
+            child
+                .config
+                .get("projects")
+                .and_then(|projects| projects.get("trust_level")),
+            None,
+        );
+        assert_eq!(
+            child.config["projects"]["/other"]["trust_level"].as_str(),
+            Some("untrusted"),
+        );
+        if enabled {
+            assert!(
+                canonical
+                    .startup_warnings()
+                    .unwrap()
+                    .iter()
+                    .any(|warning| { warning.contains("projects.trust_level") })
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_trust_respects_custom_marker_and_preserves_admission_provenance()
+-> anyhow::Result<()> {
+    use codex_protocol::config_types::TrustLevel;
+
+    let fixture = Fixture::new()?;
+    let project_key = TomlValue::String(project_trust_key(fixture.project.as_path()));
+    let cwd_key = TomlValue::String(project_trust_key(fixture.cwd.as_path()));
+    std::fs::write(
+        &fixture.managed,
+        "project_root_markers = ['.company-root']\n",
+    )?;
+    for (global, explicit, expected) in [
+        ("trusted", "untrusted", TrustLevel::Untrusted),
+        ("untrusted", "trusted", TrustLevel::Trusted),
+    ] {
+        std::fs::write(
+            fixture.home.join("config.toml"),
+            format!(
+                "[projects]\ntrust_level = '{global}'\n[projects.{project_key}]\ntrust_level = '{explicit}'\n"
+            ),
+        )?;
+        let (stack, _) = fixture.load().await?;
+        let discovery = stack.project_trust_discovery().unwrap();
+        assert_eq!(discovery.cwd, fixture.cwd);
+        assert_eq!(discovery.project_root, fixture.project);
+        assert_eq!(discovery.admission.trust_level, Some(expected));
+        let config = ConfigToml::try_from(stack.effective_config())?;
+        assert_eq!(
+            discovery.effective_decision(&config).trust_level,
+            Some(expected)
+        );
+        assert!(
+            stack
+                .all_layers_low_to_high()
+                .filter(|layer| matches!(layer.name, ConfigLayerSource::Project { .. }))
+                .all(|layer| layer.is_disabled() == (expected == TrustLevel::Untrusted))
+        );
+    }
+
+    std::fs::write(
+        fixture.project.join(".codex/config.toml"),
+        format!(
+            "[projects]\ntrust_level = 'trusted'\n[projects.{cwd_key}]\ntrust_level = 'untrusted'\n"
+        ),
+    )?;
+    let (stack, _) = fixture.load().await?;
+    let discovery = stack.project_trust_discovery().unwrap();
+    let config = ConfigToml::try_from(stack.effective_config())?;
+    assert_eq!(discovery.admission.trust_level, Some(TrustLevel::Trusted));
+    assert_eq!(
+        discovery.effective_decision(&config).trust_level,
+        Some(TrustLevel::Untrusted)
+    );
+    assert_eq!(
+        config.projects.unwrap().trust_level,
+        Some(TrustLevel::Untrusted)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_trust_discovery_distinguishes_skipped_from_undecided() -> anyhow::Result<()> {
+    use codex_protocol::config_types::TrustLevel;
+
+    let fixture = Fixture::new()?;
+    std::fs::write(fixture.home.join("config.toml"), "")?;
+    let skipped = load_config_layers_state(
+        &TestFileSystem,
+        &fixture.home,
+        None,
+        &[],
+        fixture.overrides.clone(),
+        &NoopThreadConfigLoader,
+    )
+    .await?;
+    assert!(skipped.project_trust_discovery().is_none());
+    let (discovered, _) = fixture.load().await?;
+    assert_eq!(
+        discovered
+            .project_trust_discovery()
+            .unwrap()
+            .admission
+            .trust_level,
+        None,
+    );
+    let cwd_key = TomlValue::String(project_trust_key(fixture.cwd.as_path()));
+    std::fs::write(
+        fixture.home.join("config.toml"),
+        format!("{}\n[projects.{cwd_key}]\n", fixture.trust("trusted")),
+    )?;
+    let (legacy, _) = fixture.load().await?;
+    let discovery = legacy.project_trust_discovery().unwrap();
+    let config = ConfigToml::try_from(legacy.effective_config())?;
+    assert_eq!(discovery.admission.trust_level, Some(TrustLevel::Trusted));
+    assert_eq!(discovery.effective_decision(&config).trust_level, None);
     Ok(())
 }
 

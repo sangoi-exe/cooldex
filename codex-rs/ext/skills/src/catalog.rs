@@ -1,5 +1,6 @@
 //! Skill catalog data and reconciliation, retaining source-local policy and read routes.
 
+use codex_config::SkillConfigRules;
 use codex_extension_api::SelectedPluginSnapshot;
 use codex_protocol::protocol::SkillScope;
 use codex_skills::SkillDependencies;
@@ -287,6 +288,22 @@ impl SkillCatalogEntry {
         self.enabled && self.prompt_visible
     }
 
+    // Merge-safety anchor: opt-in may match any authorized non-host route without changing the primary read authority.
+    pub(crate) fn enabled_by_rules(&self, rules: &SkillConfigRules) -> bool {
+        if !self.enabled {
+            return false;
+        }
+        let primary_path = (self.authority.kind != SkillSourceKind::Host)
+            .then(|| self.main_prompt.environment_path().map(|(_, path)| path))
+            .flatten();
+        let alternate_paths = self
+            .sources
+            .iter()
+            .filter(|source| source.enabled && source.authority.kind != SkillSourceKind::Host)
+            .filter_map(|source| source.main_prompt.environment_path().map(|(_, path)| path));
+        rules.is_skill_enabled(&self.name, primary_path.into_iter().chain(alternate_paths))
+    }
+
     pub(crate) fn primary_source(&self) -> SkillSourceLocation {
         SkillSourceLocation {
             authority: self.authority.clone(),
@@ -353,6 +370,16 @@ pub struct SkillCatalog {
 }
 
 impl SkillCatalog {
+    pub(crate) fn apply_custom_skill_rules(&mut self, rules: &SkillConfigRules) {
+        self.entries.retain_mut(|entry| {
+            if !matches!(entry.authority.kind, SkillSourceKind::Custom(_)) {
+                return true;
+            }
+            entry.sources.retain(|source| source.enabled);
+            entry.enabled_by_rules(rules)
+        });
+    }
+
     pub fn extend(&mut self, other: SkillCatalog) {
         for entry in other.entries {
             self.push_entry(entry);

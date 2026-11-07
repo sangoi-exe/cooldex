@@ -47,6 +47,7 @@ pub(crate) struct ConfigManager {
     runtime_feature_enablement: Arc<RwLock<BTreeMap<String, bool>>>,
     loader_overrides: LoaderOverrides,
     strict_config: bool,
+    observe_user_config: bool,
     cloud_config_bundle: Arc<RwLock<CloudConfigBundleLoader>>,
     arg0_paths: Arg0DispatchPaths,
     thread_config_loader: Arc<dyn ThreadConfigLoader>,
@@ -106,6 +107,7 @@ impl ConfigManager {
             runtime_feature_enablement: Arc::new(RwLock::new(BTreeMap::new())),
             loader_overrides,
             strict_config,
+            observe_user_config: false,
             cloud_config_bundle: Arc::new(RwLock::new(cloud_config_bundle)),
             arg0_paths,
             thread_config_loader,
@@ -156,6 +158,12 @@ impl ConfigManager {
     ) -> Self {
         self.network_policy = policy.effective;
         self.local_network_policy = policy.local;
+        self
+    }
+
+    // Merge-safety anchor: startup inspection propagates observation to both manager builder routes.
+    pub(crate) fn observe_user_config(mut self) -> Self {
+        self.observe_user_config = true;
         self
     }
 
@@ -274,6 +282,7 @@ impl ConfigManager {
             .cli_overrides(self.current_cli_overrides())
             .loader_overrides(self.loader_overrides.clone())
             .strict_config(self.strict_config)
+            .observe_user_config(self.observe_user_config)
             .fallback_cwd(Some(self.codex_home.clone()))
             .cloud_config_bundle(policy_load.cloud_config.clone())
             .thread_config_loader(Arc::clone(&self.thread_config_loader))
@@ -466,7 +475,7 @@ impl ConfigManager {
                 config,
                 used_defaults: false,
             }),
-            // Merge-safety anchor: a missing explicitly selected profile is terminal even when non-strict startup may otherwise use defaults.
+            // Merge-safety anchor: a missing selected profile or authoritative appendix error is terminal even when non-strict startup may otherwise use defaults.
             Err(error) if self.strict_config || crate::is_nonrecoverable_config_error(&error) => {
                 Err(error)
             }
@@ -717,6 +726,7 @@ impl ConfigManager {
             .cli_overrides(merged_cli_overrides)
             .loader_overrides(self.loader_overrides.clone())
             .strict_config(self.strict_config)
+            .observe_user_config(self.observe_user_config)
             .harness_overrides(typesafe_overrides)
             .fallback_cwd(fallback_cwd)
             .cloud_config_bundle(policy_load.cloud_config.clone())

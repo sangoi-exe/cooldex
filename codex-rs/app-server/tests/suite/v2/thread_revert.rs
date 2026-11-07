@@ -505,6 +505,7 @@ async fn thread_revert_replaces_paginated_history_before_turn() -> Result<()> {
                 cursor: items_backwards_cursor.map(ThreadItemsListCursor::Opaque),
                 limit: None,
                 sort_direction: None,
+                history_window: None,
             },
         })
         .await?;
@@ -699,7 +700,7 @@ async fn thread_revert_interrupts_active_turn_and_keeps_thread_loaded() -> Resul
             /*sort_direction*/ None,
         )
         .await?,
-        vec![first_turn.turn.id]
+        vec![first_turn.turn.id.clone()]
     );
 
     let resumed: ThreadResumeResponse = mcp
@@ -712,6 +713,22 @@ async fn thread_revert_interrupts_active_turn_and_keeps_thread_loaded() -> Resul
         })
         .await?;
     assert_eq!(resumed.approval_policy, AskForApproval::Never);
+    assert_eq!(
+        resumed
+            .thread
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        vec![first_turn.turn.id.as_str()]
+    );
+    assert!(
+        resumed
+            .thread
+            .turns
+            .iter()
+            .all(|turn| turn.id != active_turn.id)
+    );
 
     mcp.start_turn_and_wait_for_completion(TurnStartParams {
         thread_id: thread.id,
@@ -740,6 +757,7 @@ async fn turn_ids_from_cursor(
                 limit: None,
                 sort_direction,
                 items_view: None,
+                history_window: None,
             },
         })
         .await?;

@@ -167,7 +167,8 @@ impl Session {
             .history
             .record_retained_context(&event)
         {
-            self.persist_rollout_items(&[RolloutItem::RetainedContext(event)])
+            let _ = self
+                .persist_rollout_items(&[RolloutItem::RetainedContext(event)])
                 .await;
         }
     }
@@ -241,7 +242,7 @@ impl Session {
                 };
                 let _guard = thread_settings::acquire_persistence_lock(&persistence_session).await;
                 // A distinct delivery still belongs in the rollout when the live window is full.
-                persistence_session
+                let _ = persistence_session
                     .persist_rollout_items(&[RolloutItem::RetainedContext(event)])
                     .await;
                 drop(recorded);

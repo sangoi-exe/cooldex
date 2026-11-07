@@ -26,6 +26,7 @@ use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::AppendThreadItemsParams;
+use codex_thread_store::AppendThreadItemsResult;
 use codex_thread_store::ArchiveThreadParams;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::DeleteThreadParams;
@@ -408,7 +409,10 @@ impl ThreadStore for GatedRecoveryProofStore {
         fn shutdown_thread(thread_id: ThreadId) -> ();
     }
 
-    fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
+    fn append_items(
+        &self,
+        params: AppendThreadItemsParams,
+    ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>> {
         Box::pin(async move {
             let gate = params
                 .items

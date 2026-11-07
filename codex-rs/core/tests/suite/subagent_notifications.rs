@@ -3683,6 +3683,10 @@ async fn skill_instructions_in_parent_and_spawned_child(include_instructions: bo
         max_context_tokens: config.skill_max_context_tokens,
         bundled_skills_enabled: false,
         cloud_skill_enabled: false,
+        skill_config_rules: codex_config::skill_config_rules_from_stack(
+            &config.config_layer_stack,
+            codex_config::SkillConfigPathIdentity::Configured,
+        ),
         shadow_selection_enabled: false,
     });
     let builder = test_codex()
@@ -3694,12 +3698,19 @@ async fn skill_instructions_in_parent_and_spawned_child(include_instructions: bo
             config.include_skill_instructions = include_instructions;
             // Discover only the fixture's skill, independently of the user's ~/.agents/skills.
             config.config_layer_stack = ConfigLayerStack::new(
-                vec![ConfigLayerEntry::new(
-                    ConfigLayerSource::System {
-                        file: config.codex_home.join("config.toml"),
-                    },
-                    toml::Table::new().into(),
-                )],
+                vec![
+                    ConfigLayerEntry::new(
+                        ConfigLayerSource::System {
+                            file: config.codex_home.join("config.toml"),
+                        },
+                        toml::Table::new().into(),
+                    ),
+                    ConfigLayerEntry::new(
+                        ConfigLayerSource::SessionFlags,
+                        toml::from_str("[[skills.config]]\nname = 'demo-skill'\nenabled = true\n")
+                            .expect("valid skill opt-in"),
+                    ),
+                ],
                 Default::default(),
                 Default::default(),
             )

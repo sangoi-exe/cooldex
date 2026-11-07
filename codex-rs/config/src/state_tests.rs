@@ -8,6 +8,60 @@ fn test_user_config_path(temp_dir: &TempDir, file_name: &str) -> AbsolutePathBuf
 }
 
 #[test]
+fn project_discovery_provenance_follows_retained_project_layers() {
+    let temp_dir = TempDir::new().expect("tempdir");
+    let cwd = AbsolutePathBuf::from_absolute_path(temp_dir.path()).expect("absolute cwd");
+    let user_file = test_user_config_path(&temp_dir, "config.toml");
+    let user = ConfigLayerEntry::new(
+        ConfigLayerSource::User {
+            file: user_file.clone(),
+            profile: None,
+        },
+        toml::from_str("[projects]\ntrust_level = 'trusted'").expect("user config"),
+    );
+    let project = ConfigLayerEntry::new(
+        ConfigLayerSource::Project {
+            dot_codex_folder: cwd.join(".codex"),
+        },
+        toml::from_str("model = 'project'").expect("project config"),
+    );
+    let mut stack =
+        ConfigLayerStack::new(vec![user, project], Default::default(), Default::default())
+            .expect("valid layers");
+    assert!(stack.project_trust_discovery().is_none());
+    let lookup = crate::ProjectTrustLookup::from_native_paths(cwd.as_path(), None);
+    let discovery = crate::ProjectTrustDiscovery {
+        cwd: cwd.clone(),
+        project_root: cwd.clone(),
+        repo_root: None,
+        admission: crate::ProjectTrustDecision {
+            trust_level: Some(codex_protocol::config_types::TrustLevel::Trusted),
+            source: Some(crate::ProjectTrustSource::GlobalDefault),
+            trust_target: crate::loader::project_trust_key(cwd.as_path()),
+        },
+        lookup: lookup.clone(),
+        legacy_lookup: lookup,
+    };
+    stack.set_project_trust_discovery(Some(discovery.clone()));
+    let updated_user =
+        toml::from_str("[projects]\ntrust_level = 'untrusted'").expect("user config");
+    let updated = stack
+        .with_user_config(&user_file, updated_user)
+        .expect("updated user");
+    assert_eq!(updated.project_trust_discovery(), Some(&discovery));
+    let recomposed = stack.with_user_layer_from(&updated);
+    assert_eq!(recomposed.project_trust_discovery(), Some(&discovery));
+    let rebuilt = ConfigLayerStack::new(
+        stack.all_layers_low_to_high().cloned().collect(),
+        Default::default(),
+        Default::default(),
+    )
+    .expect("valid layers")
+    .with_project_trust_from(&stack);
+    assert_eq!(rebuilt.project_trust_discovery(), Some(&discovery));
+}
+
+#[test]
 fn origins_use_canonical_key_aliases() {
     let layer = ConfigLayerEntry::new(
         ConfigLayerSource::SessionFlags,

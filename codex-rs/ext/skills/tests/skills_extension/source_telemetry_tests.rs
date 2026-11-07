@@ -50,7 +50,12 @@ async fn source_events_cover_cached_cloud_and_explicit_executor_reads() -> TestR
     let cloud_reads = cloud_provider.read_requests.clone();
     let executor = provider(vec![installed]);
     let executor_reads = executor.read_requests.clone();
-    let harness = MergeHarness::new(executor, cloud_provider, default_config()).await?;
+    let harness = MergeHarness::new(
+        executor,
+        cloud_provider,
+        config_with_enabled_skills(["deploy:work"]),
+    )
+    .await?;
     harness
         .turn_store
         .insert(selected_plugins(&[None, Some("env-1:matching")], &[]));

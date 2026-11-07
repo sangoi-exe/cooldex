@@ -46,6 +46,11 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         app.local_settings.tui.keymap.chat.edit_queued_message =
             Some(KeybindingsSpec::One(KeybindingSpec("alt-up".into())));
         let id = ThreadId::new();
+        let background_id = ThreadId::new();
+        let unwindowed_id = ThreadId::new();
+        let window = codex_app_server_protocol::ThreadHistoryWindow::default();
+        let expected_window = serde_json::to_value(&window)?;
+        let server_window = expected_window.clone();
         let cwd = app.config.cwd.clone();
         app.config.model = Some("gpt-test".into());
         // Avoid platform-specific path widths in the mode-preservation snapshot.
@@ -148,8 +153,12 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                         let params = request.params.as_ref().unwrap();
                         assert_eq!(params["threadId"], id.to_string());
                         assert!(params["model"].is_null());
+                        assert_eq!(params["historyWindow"], json!({"type": "resolved", "window": server_window}));
+                        assert_eq!(params["initialTurnsPage"]["itemsView"], "full");
                         let mut result = json!({"thread": thread, "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
-                            "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null});
+                            "approvalPolicy": "never", "approvalsReviewer": "user", "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null,
+                            "historyWindow": server_window,
+                            "initialTurnsPage": {"data": thread["turns"], "nextCursor": null, "backwardsCursor": null}});
                         if let Some(mode) = &server_mode {
                             result["collaborationMode"] = json!(mode);
                         }
@@ -173,6 +182,30 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             Ok::<_, color_eyre::Report>(methods)
         });
         let mut session = crate::start_embedded_app_server_for_picker(&app.config).await?;
+        session.set_history_pagination(HashMap::from([
+            (
+                id,
+                crate::app_server_session::ThreadHistoryPagination::for_test(
+                    Some(window.clone()),
+                    None,
+                ),
+            ),
+            (
+                background_id,
+                crate::app_server_session::ThreadHistoryPagination::for_test(
+                    Some(window.clone()),
+                    Some("orphaned".into()),
+                ),
+            ),
+            (
+                unwindowed_id,
+                crate::app_server_session::ThreadHistoryPagination::for_test(None, None),
+            ),
+        ]));
+        assert_eq!(
+            session.begin_older_history_page(background_id).as_deref(),
+            Some("orphaned")
+        );
         std::fs::write(
             app.config
                 .codex_home
@@ -302,6 +335,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             /*remote_cwd*/ None,
             transport,
             ReconnectPresentation::Conversation,
+            session.history_pagination_for_reconnect(),
         )
         .await?;
         let paused = call_mcp().send().await?.text().await?;
@@ -311,6 +345,18 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         );
         app.finish_reconnect(&mut tui, &mut session, &mut events, connected, "2.1.0")
             .await?;
+        assert_eq!(session.thread_history_window(id), Some(window.clone()));
+        assert_eq!(session.thread_history_window(background_id), Some(window));
+        assert_eq!(session.thread_history_window(unwindowed_id), None);
+        assert!(
+            session
+                .history_pagination_for_reconnect()
+                .contains_key(&unwindowed_id)
+        );
+        assert_eq!(
+            session.begin_older_history_page(background_id).as_deref(),
+            Some("orphaned")
+        );
         assert_eq!(session.backend_id(), backend_id);
         if edit_offline {
             assert!(!app.chat_widget.has_active_view());
@@ -461,6 +507,38 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         while let Ok(event) = events.try_recv() {
             app.handle_event(&mut tui, &mut session, event).await?;
         }
+        for notification in [
+            turn_started_notification(id, "live-after-reconnect"),
+            ServerNotification::ItemCompleted(
+                codex_app_server_protocol::ItemCompletedNotification::new(
+                    id.to_string(),
+                    "live-after-reconnect".into(),
+                    ThreadItemPayload::UserMessage {
+                        id: "live-item".into(),
+                        client_id: None,
+                        content: vec![UserInput::Text {
+                            text: "post-reconnect live notification".into(),
+                            text_elements: Vec::new(),
+                        }],
+                    },
+                    /*started_at_ms*/ None,
+                    /*completed_at_ms*/ 0,
+                ),
+            ),
+        ] {
+            app.handle_app_server_event(
+                &session,
+                codex_app_server_client::AppServerEvent::ServerNotification(Box::new(notification)),
+            )
+            .await;
+        }
+        let snapshot = app.thread_event_channels[&id].store.lock().await.snapshot();
+        assert!(snapshot.events.iter().any(|event| matches!(
+            event,
+            ThreadBufferedEvent::Notification(notification)
+                if matches!(notification.as_ref(), ServerNotification::ItemCompleted(item)
+                    if item.item.id() == "live-item")
+        )));
         session.shutdown().await?;
         let methods = server.await??;
         assert_eq!(
@@ -576,6 +654,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
         /*remote_cwd*/ None,
         session.thread_tool_transport(),
         ReconnectPresentation::Conversation,
+        session.history_pagination_for_reconnect(),
     )
     .await?;
     app.finish_reconnect(
@@ -649,6 +728,7 @@ async fn reconnect_exhaustion_and_unknown_initial_thread_stay_offline() -> Resul
             /*remote_cwd*/ None,
             crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
             ReconnectPresentation::Conversation,
+            Default::default(),
         )
     };
     assert!(reconnect_thread(None).await.is_err());
@@ -710,6 +790,7 @@ async fn reconnect_allows_slow_hydration_but_bounds_a_stalled_server() -> Result
             /*remote_cwd*/ None,
             crate::dynamic_tools_mcp::ThreadToolTransport::Dynamic,
             ReconnectPresentation::Conversation,
+            Default::default(),
         )
         .await;
         let elapsed = start.elapsed().as_secs();

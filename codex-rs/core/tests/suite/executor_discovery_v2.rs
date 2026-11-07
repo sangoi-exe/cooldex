@@ -2,6 +2,10 @@
 
 use anyhow::Context;
 use anyhow::Result;
+use codex_config::SkillConfigRule;
+use codex_config::SkillConfigRuleSelector;
+use codex_config::SkillConfigRules;
+use codex_config::types::PluginConfig;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
@@ -76,6 +80,15 @@ use tokio::sync::oneshot;
 use tokio_tungstenite::accept_async;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::task::AbortOnDropHandle;
+
+fn sentinel_skill_rules() -> SkillConfigRules {
+    SkillConfigRules {
+        entries: vec![SkillConfigRule {
+            selector: SkillConfigRuleSelector::Name("inert-sentinel".to_string()),
+            enabled: true,
+        }],
+    }
+}
 
 struct DiscoveryRecorder {
     snapshots: Arc<Mutex<Vec<ExecutorCapabilityDiscoveryV2Snapshot>>>,
@@ -590,6 +603,7 @@ async fn check_acquisition(enabled: bool, version: &'static str) -> Result<()> {
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: sentinel_skill_rules(),
             shadow_selection_enabled: false,
         },
     );
@@ -1103,6 +1117,7 @@ async fn auth_rotation_refreshes_plugin_acceptance_before_merged_skills() -> Res
             max_context_tokens: None,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: sentinel_skill_rules(),
             shadow_selection_enabled: false,
         },
     );
@@ -1139,6 +1154,17 @@ async fn auth_rotation_refreshes_plugin_acceptance_before_merged_skills() -> Res
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
             config.cloud_skill_enabled = true;
+            config.plugins.plugins.insert(
+                "inert-sentinel@market".to_string(),
+                PluginConfig {
+                    enabled: Some(true),
+                    remote_plugin_id: None,
+                    release_id: None,
+                    auto_provision: None,
+                    mcp_servers: Default::default(),
+                    apps: Default::default(),
+                },
+            );
             config.features.enable(Feature::Plugins).unwrap();
             config
                 .features

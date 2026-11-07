@@ -1259,6 +1259,7 @@ impl Session {
                         let message = CodexErr::InvalidRequest(error.to_string()).to_string();
                         self.send_event_raw(Event {
                             id: sub_id,
+                            rollout_origin: None,
                             msg: EventMsg::Error(ErrorEvent {
                                 misalignment: None,
                                 message: message.clone(),

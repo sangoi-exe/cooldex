@@ -79,7 +79,7 @@ fn latest_token_usage_turn_id_from_rollout_items(
         .rposition(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TokenCount(_))))?;
     let mut builder = ThreadHistoryBuilder::new();
     for item in &rollout_items[..token_count_index] {
-        builder.handle_rollout_item(item);
+        builder.handle_rollout_item(item, None);
     }
 
     if turns.is_empty() {

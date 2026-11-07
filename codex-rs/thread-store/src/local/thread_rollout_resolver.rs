@@ -194,7 +194,7 @@ async fn resolve_path(
 }
 
 /// Returns the immutable rollout ID for a path while preserving legacy noncanonical filenames.
-pub(super) fn rollout_id_from_path_or_legacy_thread_id(
+pub fn rollout_id_from_path_or_legacy_thread_id(
     path: &std::path::Path,
     thread_id: ThreadId,
     history_mode: ThreadHistoryMode,

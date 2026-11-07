@@ -400,7 +400,10 @@ impl App {
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
-    ) -> Result<AppRunControl> {
+    ) -> Result<(
+        AppRunControl,
+        Option<crate::config_update::ProjectTrustObservation>,
+    )> {
         Box::pin(self.attach_agents_overview_thread(
             tui, app_server, thread_id, /*started*/ None, /*startup_draft*/ None,
         ))
@@ -412,11 +415,18 @@ impl App {
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         root_thread_id: ThreadId,
-        started: Option<(Config, crate::app_server_session::AppServerStartedThread)>,
+        started: Option<(
+            Config,
+            crate::app_server_session::AppServerStartedThread,
+            crate::config_update::ProjectTrustObservation,
+        )>,
         mut startup_draft: Option<&mut StartupDraftPump>,
-    ) -> color_eyre::Result<AppRunControl> {
+    ) -> color_eyre::Result<(
+        AppRunControl,
+        Option<crate::config_update::ProjectTrustObservation>,
+    )> {
         if self.windows_sandbox_blocks_thread_switch() {
-            return Ok(AppRunControl::Continue);
+            return Ok((AppRunControl::Continue, None));
         }
         let is_new_session = started.is_some();
         if self.current_displayed_thread_id() == Some(root_thread_id)
@@ -428,16 +438,17 @@ impl App {
                 state.completion = Some(crate::bottom_pane::ViewCompletion::Accepted);
             }
             self.chat_widget.pre_draw_tick();
-            return Ok(AppRunControl::Continue);
+            return Ok((AppRunControl::Continue, None));
         }
         if self.reject_pending_permission_root_switch() {
-            return Ok(AppRunControl::Continue);
+            return Ok((AppRunControl::Continue, None));
         }
         if startup_draft.is_none() {
             loading::draw(tui)?;
         }
         let mut restored_blank_session = false;
         let mut provider_resume_checked = false;
+        let mut destination_trust = None;
         if self.primary_thread_id != Some(root_thread_id) {
             let previous_displayed_thread_id = self.current_displayed_thread_id();
             if let Some(id) = previous_displayed_thread_id
@@ -509,7 +520,7 @@ impl App {
                     self.add_agents_overview_error(format!(
                         "Agent session {root_thread_id} is unavailable: {error}"
                     ));
-                    return Ok(AppRunControl::Continue);
+                    return Ok((AppRunControl::Continue, None));
                 }
             };
             let unloaded = matches!(
@@ -517,52 +528,61 @@ impl App {
                 codex_app_server_protocol::ThreadStatus::NotLoaded
             );
             let preserve_explicit_permissions = unloaded || started.is_some();
-            let (mut resume_config, mut local_settings) = if let Some((config, _)) = &started {
-                (config.clone(), self.local_settings.reloaded(config))
-            } else if unloaded {
-                let target_session = SessionTarget {
-                    backend_id: app_server.backend_id(),
-                    path: target_thread.path.clone(),
-                    thread_id: root_thread_id,
-                    cwd: Some(target_thread.cwd.to_path_buf()),
-                    history_mode: Some(target_thread.history_mode),
-                };
-                match self
-                    .resume_config_for_target(
-                        tui,
-                        app_server,
-                        &target_session,
-                        super::resume_preparation::ResumeSource::Active,
+            let (mut resume_config, mut local_settings, mut trust) =
+                if let Some((config, _, trust)) = &started {
+                    (
+                        config.clone(),
+                        self.local_settings.reloaded(config),
+                        trust.clone(),
                     )
-                    .await
-                {
-                    Ok(config) => config,
-                    Err(control) => return Ok(control),
-                }
-            } else {
-                let config_cwd = if self.app_server_target.uses_remote_workspace() {
-                    self.config.cwd.to_path_buf()
-                } else {
-                    target_thread.cwd.to_path_buf()
-                };
-                let current_cwd = self.config.cwd.to_path_buf();
-                match self
-                    .rebuild_config_for_resume_or_fallback(
-                        &current_cwd,
-                        config_cwd,
-                        (&self.config, &self.local_settings),
-                    )
-                    .await
-                {
-                    Ok(config) => config,
-                    Err(error) => {
-                        self.add_agents_overview_error(format!(
-                            "Failed to load task settings: {error}"
-                        ));
-                        return Ok(AppRunControl::Continue);
+                } else if unloaded {
+                    let target_session = SessionTarget {
+                        backend_id: app_server.backend_id(),
+                        path: target_thread.path.clone(),
+                        thread_id: root_thread_id,
+                        cwd: Some(target_thread.cwd.to_path_buf()),
+                        history_mode: Some(target_thread.history_mode),
+                    };
+                    match self
+                        .resume_config_for_target(
+                            tui,
+                            app_server,
+                            &target_session,
+                            super::resume_preparation::ResumeSource::Active,
+                        )
+                        .await
+                    {
+                        Ok(config) => config,
+                        Err(control) => return Ok((control, None)),
                     }
-                }
-            };
+                } else {
+                    let config_cwd = if self.app_server_target.uses_remote_workspace() {
+                        self.config.cwd.to_path_buf()
+                    } else {
+                        target_thread.cwd.to_path_buf()
+                    };
+                    let current_cwd = self.config.cwd.to_path_buf();
+                    match self
+                        .rebuild_config_for_resume_or_fallback(
+                            &current_cwd,
+                            config_cwd,
+                            (&self.config, &self.local_settings),
+                        )
+                        .await
+                    {
+                        Ok((config, local_settings)) => (
+                            config,
+                            local_settings,
+                            crate::config_update::ProjectTrustObservation::Deferred,
+                        ),
+                        Err(error) => {
+                            self.add_agents_overview_error(format!(
+                                "Failed to load task settings: {error}"
+                            ));
+                            return Ok((AppRunControl::Continue, None));
+                        }
+                    }
+                };
             if !unloaded && started.is_none() {
                 match self
                     .confirm_directory_trust(
@@ -578,10 +598,27 @@ impl App {
                     )
                     .await
                 {
-                    Ok(Some(reloaded)) => local_settings = reloaded,
-                    Ok(None) => {}
-                    Err(control) => return Ok(control),
+                    Ok(confirmation) => {
+                        if let Some(reloaded) = confirmation.local_settings {
+                            local_settings = reloaded;
+                        }
+                        trust = confirmation.observation;
+                    }
+                    Err(control) => return Ok((control, None)),
                 }
+            }
+            if !is_new_session
+                && self.app_server_target.uses_remote_workspace()
+                && matches!(
+                    &trust,
+                    crate::config_update::ProjectTrustObservation::Deferred
+                )
+                && let Err(error) = trust
+                    .observe(app_server.request_handle(), target_thread.cwd.as_path())
+                    .await
+            {
+                self.add_agents_overview_error(format!("Unable to check folder trust: {error:#}"));
+                return Ok((AppRunControl::Continue, None));
             }
             // Folder selection and trust prompts can replace or clear the loading frame.
             if startup_draft.is_none() {
@@ -598,7 +635,7 @@ impl App {
                         RuntimePolicyOverrideScope::ExplicitOnly,
                     ) {
                         self.add_agents_overview_error(format!("{error:#}"));
-                        return Ok(AppRunControl::Continue);
+                        return Ok((AppRunControl::Continue, None));
                     }
                     if matches!(self.runtime_approval_policy_override,
                         Some(RuntimeApprovalPolicyOverride::Explicit(policy))
@@ -616,7 +653,7 @@ impl App {
                             "Cannot resume task without preserving the selected permissions."
                                 .to_string(),
                         );
-                        return Ok(AppRunControl::Continue);
+                        return Ok((AppRunControl::Continue, None));
                     }
                     self.resume_model_settings()
                 }
@@ -635,7 +672,7 @@ impl App {
             } else {
                 ThreadAttachPresentation::SessionLineage
             };
-            let (resumed, read_only) = if let Some((_, started)) = started {
+            let (resumed, read_only) = if let Some((_, started, _)) = started {
                 (started, false)
             } else if !unloaded
                 && let Some(blank) = self.agents_overview.blank_sessions.get(&root_thread_id)
@@ -686,7 +723,7 @@ impl App {
                                     "Couldn't load this conversation. Please try again."
                                         .to_string(),
                                 );
-                                return Ok(AppRunControl::Continue);
+                                return Ok((AppRunControl::Continue, None));
                             }
                         }
                     }
@@ -694,7 +731,7 @@ impl App {
                         self.add_agents_overview_error(format!(
                             "Failed to attach to task: {error}"
                         ));
-                        return Ok(AppRunControl::Continue);
+                        return Ok((AppRunControl::Continue, None));
                     }
                 }
             };
@@ -764,6 +801,7 @@ impl App {
             );
             self.file_search
                 .update_search_dir(self.config.cwd.to_path_buf());
+            let trust_cwd = resumed.session.cwd.to_path_buf();
             if let Err(error) = self
                 .replace_chat_widget_with_app_server_thread(
                     tui,
@@ -774,8 +812,9 @@ impl App {
                 .await
             {
                 self.add_agents_overview_error(format!("Failed to attach to task: {error}"));
-                return Ok(AppRunControl::Continue);
+                return Ok((AppRunControl::Continue, None));
             }
+            destination_trust = Some((trust, trust_cwd));
             // Replacing the widget clears the terminal before the remaining server requests.
             if startup_draft.is_none() {
                 loading::draw(tui)?;
@@ -888,7 +927,15 @@ impl App {
                 .await;
         }
 
-        Ok(AppRunControl::Continue)
+        if let Some((trust, cwd)) = destination_trust {
+            // Merge-safety anchor: overview forks carry the observation past both widget replacements.
+            if self.chat_widget.fork_in_progress {
+                return Ok((AppRunControl::Continue, Some(trust)));
+            }
+            self.deliver_project_trust_observation(app_server, trust, &cwd)
+                .await;
+        }
+        Ok((AppRunControl::Continue, None))
     }
 
     pub(super) async fn restore_session_draft(
@@ -935,7 +982,11 @@ impl App {
         app_server: &mut AppServerSession,
         cwd: Option<AbsolutePathBuf>,
         mut startup_draft: Option<&mut StartupDraftPump>,
-    ) -> Option<(Config, Option<PathBuf>)> {
+    ) -> Option<(
+        Config,
+        Option<PathBuf>,
+        crate::config_update::ProjectTrustObservation,
+    )> {
         if self
             .chat_widget
             .thread_id()
@@ -973,7 +1024,7 @@ impl App {
             }
         };
         let trust_cwd = config.cwd.to_path_buf();
-        if self
+        let mut trust = match self
             .confirm_directory_trust(
                 tui,
                 app_server,
@@ -983,10 +1034,17 @@ impl App {
                 startup_draft.as_deref_mut(),
             )
             .await
-            .is_err()
         {
-            return None;
-        }
+            Ok(confirmation) => confirmation.observation,
+            Err(_) => return None,
+        };
+        let needs_defaults_trust = match &trust {
+            crate::config_update::ProjectTrustObservation::Deferred => true,
+            crate::config_update::ProjectTrustObservation::Known { .. } => remote_cwd
+                .as_deref()
+                .is_some_and(|cwd| app_server.remote_cwd_override() != Some(cwd)),
+            crate::config_update::ProjectTrustObservation::ConfigReadUnsupported => false,
+        };
         if let Some(profile) = self.runtime_permission_profile_override.as_ref()
             && profile.turn_override == RuntimePermissionProfileTurnOverride::LegacySandbox
             && profile
@@ -1038,6 +1096,19 @@ impl App {
         .await
         {
             Ok(Some(defaults)) => {
+                if needs_defaults_trust {
+                    match defaults.project_trust_observation() {
+                        Ok(observation) => {
+                            trust = observation;
+                        }
+                        Err(error) => {
+                            self.add_agents_overview_error(format!(
+                                "Unable to check folder trust: {error:#}"
+                            ));
+                            return None;
+                        }
+                    }
+                }
                 crate::projectless::apply_defaults(
                     &mut config,
                     &self.harness_overrides,
@@ -1075,7 +1146,11 @@ impl App {
                         .unwrap_or_else(|| "openai".to_string());
                 }
             }
-            Ok(None) => {}
+            Ok(None) => {
+                if needs_defaults_trust {
+                    trust = crate::config_update::ProjectTrustObservation::ConfigReadUnsupported;
+                }
+            }
             Err(error) => {
                 self.add_agents_overview_error(format!(
                     "Failed to load new session settings: {error}"
@@ -1111,7 +1186,7 @@ impl App {
                 .or_else(|| self.model_catalog.models.first())
                 .map(|model| model.model.clone());
         }
-        Some((config, remote_cwd))
+        Some((config, remote_cwd, trust))
     }
 
     pub(super) async fn stop_agents_overview_thread(

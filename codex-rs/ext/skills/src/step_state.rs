@@ -5,6 +5,7 @@ use crate::catalog::SkillAuthority;
 use crate::catalog::SkillCatalog;
 use crate::catalog::SkillSourceKind;
 use crate::catalog::merge_catalogs;
+use codex_config::SkillConfigRules;
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde::Serialize;
@@ -36,6 +37,7 @@ impl SkillStepCatalog {
         executor: SkillCatalog,
         discovery_v2: bool,
         aliases: SkillCatalogAliases,
+        skill_config_rules: &SkillConfigRules,
     ) -> Self {
         let cloud_skill_count = cloud.as_ref().map(|catalog| catalog.entries.len());
         let executor_skill_count = executor.entries.len();
@@ -55,7 +57,9 @@ impl SkillStepCatalog {
                 return false;
             }
             entry.sources.retain(|source| source.enabled);
-            true
+            // Merge-safety anchor: policy applies after reconciliation, without reviving denied routes.
+            entry.authority.kind == SkillSourceKind::Host
+                || entry.enabled_by_rules(skill_config_rules)
         });
         tracing::debug!(
             discovery_v2,

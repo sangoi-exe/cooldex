@@ -196,7 +196,7 @@ async fn interrupted_one_shot_launch_failure_completes_and_persists() -> Result<
     );
     let mut history = ThreadHistoryBuilder::new();
     for item in &items {
-        history.handle_rollout_item(item);
+        history.handle_rollout_item(item, None);
     }
     let turn = history
         .turn_snapshot(&completed[0].turn_id)

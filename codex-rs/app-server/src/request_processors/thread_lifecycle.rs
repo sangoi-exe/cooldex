@@ -9,9 +9,12 @@ use codex_core::ThreadEvictionOutcome;
 use codex_core::ThreadRegistration;
 use codex_extension_api::ThreadIdleCause;
 use codex_protocol::config_types::MultiAgentMode;
+use codex_protocol::protocol::Event;
 use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SessionSource;
 use std::borrow::Cow;
+use std::ops::ControlFlow;
 
 #[cfg(test)]
 #[path = "thread_listener_shutdown_tests.rs"]
@@ -505,7 +508,7 @@ async fn start_listener(
     } = listener_task_context;
     let outgoing_for_task = Arc::clone(&outgoing);
     tokio::spawn(async move {
-        let shutdown_complete = loop {
+        let shutdown_complete = 'listener: loop {
             tokio::select! {
                 biased;
                 _ = &mut cancel_rx => {
@@ -516,6 +519,39 @@ async fn start_listener(
                     let Some(listener_command) = listener_command else {
                         break false;
                     };
+                    let mut source_frontier = None;
+                    if matches!(&listener_command, ThreadListenerCommand::SendThreadResumeResponse { request, .. } if request.history_window.is_some()) {
+                        let capture = match conversation.capture_thread_history().await {
+                            Ok(capture) => capture,
+                            Err(error) => {
+                                if let ThreadListenerCommand::SendThreadResumeResponse { request, completion_tx } = listener_command {
+                                    outgoing_for_task.send_error(
+                                        request.request_id,
+                                        internal_error(format!("failed to capture thread history: {error}")),
+                                    ).await;
+                                    let _ = completion_tx.send(());
+                                }
+                                continue;
+                            }
+                        };
+                        for _ in 0..capture.queued_event_count {
+                            let event = match conversation.next_event().await {
+                                Ok(event) => event,
+                                Err(err) => {
+                                    tracing::warn!("thread.next_event() failed with: {err}");
+                                    break 'listener false;
+                                }
+                            };
+                            if let ControlFlow::Break(shutdown) = handle_live_thread_event(
+                                conversation_id, &conversation, config.as_ref(), &thread_manager,
+                                &thread_state_manager, &thread_state, &thread_watch_manager,
+                                &outgoing_for_task, turn_cost_worker.as_ref(), event,
+                            ).await {
+                                break 'listener shutdown;
+                            }
+                        }
+                        source_frontier = Some(capture.source_frontier);
+                    }
                     handle_thread_listener_command(
                         conversation_id,
                         Some(&conversation),
@@ -526,6 +562,7 @@ async fn start_listener(
                         &outgoing_for_task,
                         &pending_thread_unloads,
                         listener_command,
+                        source_frontier,
                     )
                     .await;
                 }
@@ -538,66 +575,12 @@ async fn start_listener(
                         }
                     };
 
-                    if let Some(worker) = &turn_cost_worker {
-                        worker.observe_event(
-                            conversation_id,
-                            config.as_ref(),
-                            &event,
-                            || conversation.session_telemetry(),
-                        );
-                    }
-
-                    // Track the event before emitting any typed translations
-                    // so thread-local state such as raw event opt-in stays
-                    // synchronized with the conversation.
-                    let (raw_events_enabled, terminal_summary) = {
-                        let mut thread_state = thread_state.lock().await;
-                        thread_state.track_current_turn_event(&event.id, &event.msg);
-                        let terminal = matches!(event.msg, EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_))
-                            .then(|| thread_state.turn_summary.clone());
-                        (thread_state.experimental_raw_events, terminal)
-                    };
-                    if matches!(
-                        &event.msg,
-                        EventMsg::RawResponseItem(_) | EventMsg::RawResponseCompleted(_) | EventMsg::PrivateSessionEvent(_)
-                    ) && !raw_events_enabled
-                    {
-                        continue;
-                    }
-                    let subscribed_connection_ids = thread_state_manager
-                        .subscribed_connection_ids(conversation_id)
-                        .await;
-                    let thread_outgoing = ThreadScopedOutgoingMessageSender::new(
-                        outgoing_for_task.clone(),
-                        subscribed_connection_ids,
-                        conversation_id,
-                    );
-
-                    // Publish the committed receipt before turn/completed so completion
-                    // remains the last notification for this terminal result.
-                    if let Some(summary) = terminal_summary
-                        && let Some(db) = super::thread_read_state::publish(
-                            &event, conversation_id, &conversation, &summary,
-                        ).await
-                    {
-                        super::thread_read_state::notify(
-                            &db, &thread_state_manager,
-                            &outgoing_for_task, conversation_id,
-                        ).await;
-                    }
-                    let is_shutdown_complete = matches!(event.msg, EventMsg::ShutdownComplete);
-                    apply_bespoke_event_handling(
-                        event,
-                        conversation_id,
-                        conversation.clone(),
-                        thread_manager.clone(),
-                        thread_outgoing,
-                        thread_state.clone(),
-                        thread_watch_manager.clone(),
-                    )
-                    .await;
-                    if is_shutdown_complete {
-                        break true;
+                    if let ControlFlow::Break(shutdown) = handle_live_thread_event(
+                        conversation_id, &conversation, config.as_ref(), &thread_manager,
+                        &thread_state_manager, &thread_state, &thread_watch_manager,
+                        &outgoing_for_task, turn_cost_worker.as_ref(), event,
+                    ).await {
+                        break 'listener shutdown;
                     }
                 }
                 idle_guard = async {
@@ -766,6 +749,7 @@ async fn start_listener(
                     &outgoing_for_task,
                     &pending_thread_unloads,
                     command,
+                    None,
                 )
             };
             // Preserve the existing queue for late request resolutions and ordered
@@ -854,6 +838,77 @@ pub(super) async fn wait_for_thread_shutdown(thread: &Arc<CodexThread>) -> Threa
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+async fn handle_live_thread_event(
+    conversation_id: ThreadId,
+    conversation: &Arc<CodexThread>,
+    config: &Config,
+    thread_manager: &Arc<ThreadManager>,
+    thread_state_manager: &ThreadStateManager,
+    thread_state: &Arc<Mutex<ThreadState>>,
+    thread_watch_manager: &ThreadWatchManager,
+    outgoing: &Arc<OutgoingMessageSender>,
+    turn_cost_worker: Option<&crate::turn_cost_worker::TurnCostWorkerHandle>,
+    event: Event,
+) -> ControlFlow<bool> {
+    if let Some(worker) = turn_cost_worker {
+        worker.observe_event(conversation_id, config, &event, || {
+            conversation.session_telemetry()
+        });
+    }
+    // Merge-safety anchor: both ordinary delivery and the finite resume drain reduce each event with its transient source position before notifications.
+    let (raw_events_enabled, terminal_summary) = {
+        let mut state = thread_state.lock().await;
+        state.track_current_turn_event(&event.id, &event.msg, event.rollout_origin);
+        let terminal = matches!(
+            event.msg,
+            EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)
+        )
+        .then(|| state.turn_summary.clone());
+        (state.experimental_raw_events, terminal)
+    };
+    if matches!(
+        &event.msg,
+        EventMsg::RawResponseItem(_)
+            | EventMsg::RawResponseCompleted(_)
+            | EventMsg::PrivateSessionEvent(_)
+    ) && !raw_events_enabled
+    {
+        return ControlFlow::Continue(());
+    }
+    let subscribed_connection_ids = thread_state_manager
+        .subscribed_connection_ids(conversation_id)
+        .await;
+    let thread_outgoing = ThreadScopedOutgoingMessageSender::new(
+        outgoing.clone(),
+        subscribed_connection_ids,
+        conversation_id,
+    );
+    if let Some(summary) = terminal_summary
+        && let Some(db) =
+            super::thread_read_state::publish(&event, conversation_id, conversation, &summary).await
+    {
+        super::thread_read_state::notify(&db, thread_state_manager, outgoing, conversation_id)
+            .await;
+    }
+    let is_shutdown_complete = matches!(event.msg, EventMsg::ShutdownComplete);
+    apply_bespoke_event_handling(
+        event,
+        conversation_id,
+        conversation.clone(),
+        thread_manager.clone(),
+        thread_outgoing,
+        thread_state.clone(),
+        thread_watch_manager.clone(),
+    )
+    .await;
+    if is_shutdown_complete {
+        ControlFlow::Break(true)
+    } else {
+        ControlFlow::Continue(())
+    }
+}
+
 pub(super) async fn unload_thread_without_subscribers(
     thread_manager: Arc<ThreadManager>,
     outgoing: Arc<OutgoingMessageSender>,
@@ -932,6 +987,7 @@ pub(super) async fn handle_thread_listener_command(
     outgoing: &Arc<OutgoingMessageSender>,
     pending_thread_unloads: &PendingThreadUnloads,
     listener_command: ThreadListenerCommand,
+    source_frontier: Option<Option<RolloutBytePosition>>,
 ) {
     match listener_command {
         ThreadListenerCommand::SendThreadResumeResponse {
@@ -952,6 +1008,7 @@ pub(super) async fn handle_thread_listener_command(
                 outgoing,
                 pending_thread_unloads,
                 *resume_request,
+                source_frontier,
             )
             .await;
             let _ = completion_tx.send(());
@@ -1030,7 +1087,36 @@ pub(super) async fn handle_pending_thread_resume_request(
     outgoing: &Arc<OutgoingMessageSender>,
     pending_thread_unloads: &PendingThreadUnloads,
     mut pending: crate::thread_state::PendingThreadResumeRequest,
+    source_frontier: Option<Option<RolloutBytePosition>>,
 ) {
+    let mut prepared_window = if pending.history_window.is_some() {
+        let Some(frontier) = source_frontier else {
+            outgoing
+                .send_error(
+                    pending.request_id,
+                    internal_error("windowed resume was not captured"),
+                )
+                .await;
+            return;
+        };
+        let snapshot = thread_state.lock().await.active_turn_snapshot_with_births();
+        match super::thread_processor::thread_history_window::prepare_windowed_resume(
+            conversation_id,
+            &mut pending,
+            frontier,
+            snapshot,
+        )
+        .await
+        {
+            Ok(prepared) => Some(prepared),
+            Err(error) => {
+                outgoing.send_error(pending.request_id, error).await;
+                return;
+            }
+        }
+    } else {
+        None
+    };
     let (active_turn_metadata, mut active_turn, active_page_params) = {
         let state = thread_state.lock().await;
         let active_page_params = pending.initial_turns_page.as_ref().filter(|params| {
@@ -1051,8 +1137,18 @@ pub(super) async fn handle_pending_thread_resume_request(
         } else {
             active_page_params.map(|params| params.items_view.unwrap_or(TurnItemsView::Summary))
         };
-        let active_turn =
-            items_view.and_then(|view| state.active_turn_snapshot_with_items_view(view));
+        let active_turn = items_view.and_then(|view| {
+            if let Some(prepared) = prepared_window.as_ref() {
+                let mut turn = prepared.active_turn.clone()?;
+                super::thread_processor::apply_thread_turns_items_view(
+                    std::slice::from_mut(&mut turn),
+                    view,
+                );
+                Some(turn)
+            } else {
+                state.active_turn_snapshot_with_items_view(view)
+            }
+        });
         (
             state.active_turn_metadata_snapshot(),
             active_turn,
@@ -1091,9 +1187,14 @@ pub(super) async fn handle_pending_thread_resume_request(
     let request_id = pending.request_id;
     let connection_id = request_id.connection_id;
     let mut thread = pending.thread_summary;
+    let mut legacy_turns = prepared_window
+        .as_mut()
+        .and_then(|prepared| prepared.legacy_turns.take());
     if pending.include_turns {
         if let Some(turns) = pending.paginated_turns.take() {
             thread.turns = turns;
+        } else if let Some(turns) = legacy_turns.as_ref() {
+            thread.turns = turns.clone();
         } else {
             populate_thread_turns_from_history(
                 &mut thread,
@@ -1136,13 +1237,24 @@ pub(super) async fn handle_pending_thread_resume_request(
         );
         Some(page)
     } else if let Some(params) = pending.initial_turns_page.as_ref() {
-        match super::thread_processor::build_thread_resume_initial_turns_page(
-            &pending.history_items,
-            thread.status.clone(),
-            has_live_in_progress_turn,
-            active_turn,
-            params,
-        ) {
+        let result = if let Some(turns) = legacy_turns.take() {
+            super::thread_processor::build_thread_resume_initial_turns_page_from_turns(
+                turns,
+                thread.status.clone(),
+                has_live_in_progress_turn,
+                active_turn,
+                params,
+            )
+        } else {
+            super::thread_processor::build_thread_resume_initial_turns_page(
+                &pending.history_items,
+                thread.status.clone(),
+                has_live_in_progress_turn,
+                active_turn,
+                params,
+            )
+        };
+        match result {
             Ok(page) => Some(page),
             Err(error) => {
                 outgoing.send_error(request_id, error).await;
@@ -1152,11 +1264,15 @@ pub(super) async fn handle_pending_thread_resume_request(
     } else {
         None
     };
-    let token_usage_turn_id = pending.cold_resume_token_usage_turn_id.or_else(|| {
-        pending
-            .include_turns
-            .then(|| restored_token_usage_turn_id(&pending.history_items, thread.turns.as_slice()))
-    });
+    let token_usage_turn_id = if let Some(prepared) = prepared_window.as_ref() {
+        prepared.token_usage_turn_id.clone()
+    } else {
+        pending.cold_resume_token_usage_turn_id.or_else(|| {
+            pending.include_turns.then(|| {
+                restored_token_usage_turn_id(&pending.history_items, thread.turns.as_slice())
+            })
+        })
+    };
     if pending.initial_turns_page.is_none() {
         initial_turns_page = None;
     }
@@ -1191,24 +1307,24 @@ pub(super) async fn handle_pending_thread_resume_request(
         }
     }
 
-    let (turns_backwards_cursor, items_backwards_cursor) = if let Some(thread_store) =
-        pending.resume_cursor_store.as_ref()
-    {
-        match super::thread_processor::ThreadRequestProcessor::paginated_resume_backwards_cursors(
-            thread_store.as_ref(),
-            conversation_id,
-        )
-        .await
-        {
-            Ok(cursors) => cursors,
-            Err(error) => {
-                outgoing.send_error(request_id, error).await;
-                return;
+    let (turns_backwards_cursor, items_backwards_cursor) =
+        if let Some(thread_store) = pending.resume_cursor_store.as_ref() {
+            match super::thread_processor::thread_history_pages::paginated_backwards_cursors(
+                thread_store.as_ref(),
+                conversation_id,
+                prepared_window.as_ref().map(|prepared| &prepared.window),
+            )
+            .await
+            {
+                Ok(cursors) => cursors,
+                Err(error) => {
+                    outgoing.send_error(request_id, error).await;
+                    return;
+                }
             }
-        }
-    } else {
-        (None, None)
-    };
+        } else {
+            (None, None)
+        };
 
     let config_snapshot = pending.config_snapshot;
     let sandbox = config_snapshot.sandbox_policy().into();
@@ -1252,6 +1368,7 @@ pub(super) async fn handle_pending_thread_resume_request(
         initial_turns_page,
         turns_backwards_cursor,
         items_backwards_cursor,
+        history_window: prepared_window.map(|prepared| prepared.window),
     };
     outgoing
         .send_response_with_thread_originator(request_id, response, originator)

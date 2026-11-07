@@ -9,6 +9,12 @@ mod workspace_switching;
 #[path = "thread_resume_account.rs"]
 mod thread_resume_account;
 
+#[path = "thread_history_pages.rs"]
+pub(super) mod thread_history_pages;
+
+#[path = "thread_history_window.rs"]
+pub(super) mod thread_history_window;
+
 use super::persisted_resume_settings::PersistedResumeSettings;
 use super::persisted_resume_settings::latest_owned_thread_settings;
 use super::persisted_resume_settings::latest_persisted_model_settings;
@@ -25,6 +31,7 @@ use crate::thread_sample::SampleThread;
 use crate::thread_sample::generate_sample;
 use codex_app_server_protocol::SelectedCapabilityRoot;
 use codex_app_server_protocol::ThreadHistoryMode as ApiThreadHistoryMode;
+use codex_app_server_protocol::ThreadHistoryWindow;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadItemsListAnchor;
 use codex_app_server_protocol::ThreadItemsListCursor;
@@ -2377,6 +2384,7 @@ impl ThreadRequestProcessor {
                 let page = self
                     .thread_store
                     .list_turns(codex_thread_store::ListTurnsParams {
+                        history_window: None,
                         thread_id,
                         include_archived: false,
                         cursor: cursor.clone(),
@@ -2428,6 +2436,13 @@ impl ThreadRequestProcessor {
             })
             .await
             .map_err(|err| thread_store_mutation_error("revert", err));
+        // Merge-safety anchor: a successful revert replaces the source before a new listener can attach.
+        if revert_result.is_ok() {
+            thread_state
+                .lock()
+                .await
+                .reset_current_history_for_source_replacement();
+        }
         // Receipt lookup or update errors cannot prevent reload or misreport a committed revert.
         // A concurrent mark wins over this cleanup, even while the thread was being truncated.
         if revert_result.is_ok()
@@ -3365,10 +3380,11 @@ impl ThreadRequestProcessor {
             limit,
             sort_direction,
             items_view,
+            history_window,
         } = params;
         let thread_uuid = ThreadId::from_string(&thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-        match self
+        let stored_thread = match self
             .thread_store
             .read_thread(StoreReadThreadParams {
                 thread_id: thread_uuid,
@@ -3385,13 +3401,17 @@ impl ThreadRequestProcessor {
                         limit,
                         sort_direction,
                         items_view,
+                        history_window.as_ref(),
                     )
                     .await;
             }
-            Ok(_) => {}
+            Ok(thread) => Some(thread),
             Err(ThreadStoreError::InvalidRequest { message })
-                if message == format!("no rollout found for thread id {thread_uuid}") => {}
-            Err(ThreadStoreError::ThreadNotFound { thread_id }) if thread_id == thread_uuid => {}
+                if message == format!("no rollout found for thread id {thread_uuid}") =>
+            {
+                None
+            }
+            Err(ThreadStoreError::ThreadNotFound { thread_id }) if thread_id == thread_uuid => None,
             Err(ThreadStoreError::InvalidRequest { message }) => {
                 return Err(invalid_request(message));
             }
@@ -3399,17 +3419,59 @@ impl ThreadRequestProcessor {
                 return Err(unsupported_thread_store_operation(operation));
             }
             Err(err) => return Err(internal_error(format!("failed to read thread: {err}"))),
-        }
-
-        let items = self
-            .load_thread_turns_list_history(thread_uuid)
-            .await
-            .map_err(thread_read_view_error)?;
+        };
         // This API optimizes network transfer by letting clients page through a
         // thread's turns incrementally, but it still replays the entire rollout on
         // every request. Rollback and compaction events can change earlier turns, so
         // the server has to rebuild the full turn list until turn metadata is indexed
         // separately.
+        if let Some(window) = history_window.as_ref() {
+            let loaded_thread = self.thread_manager.get_thread(thread_uuid).await.ok();
+            let has_live_running_thread = match loaded_thread.as_ref() {
+                Some(thread) => matches!(thread.agent_status().await, AgentStatus::Running),
+                None => false,
+            };
+            let path = loaded_thread
+                .as_ref()
+                .and_then(|thread| thread.rollout_path())
+                .or_else(|| {
+                    stored_thread
+                        .as_ref()
+                        .and_then(|thread| thread.rollout_path.clone())
+                })
+                .ok_or_else(|| internal_error("Legacy thread has no rollout path"))?;
+            let source = thread_history_window::legacy_source_id(&path, thread_uuid)?;
+            let history =
+                thread_history_window::load_legacy_history(&path, thread_uuid, window).await?;
+            let active_turn = if loaded_thread.is_some() {
+                let thread_state = self.thread_state_manager.thread_state(thread_uuid).await;
+                let snapshot = thread_state.lock().await.active_turn_snapshot_with_births();
+                thread_history_window::filter_active_snapshot(snapshot, window, Some(source))?
+            } else {
+                None
+            };
+            let turns = normalize_and_merge_thread_turns(
+                history.turns,
+                self.thread_watch_manager
+                    .loaded_status_for_thread(&thread_uuid.to_string())
+                    .await,
+                has_live_running_thread,
+                active_turn,
+            );
+            return paginate_thread_turns_response(
+                turns,
+                ThreadTurnsPageOptions {
+                    cursor: cursor.as_deref(),
+                    limit,
+                    sort_direction: sort_direction.unwrap_or(SortDirection::Desc),
+                    items_view: items_view.unwrap_or(TurnItemsView::Summary),
+                },
+            );
+        }
+        let items = self
+            .load_thread_turns_list_history(thread_uuid)
+            .await
+            .map_err(thread_read_view_error)?;
         let loaded_thread = self.thread_manager.get_thread(thread_uuid).await.ok();
         let has_live_running_thread = match loaded_thread.as_ref() {
             Some(thread) => matches!(thread.agent_status().await, AgentStatus::Running),
@@ -3500,6 +3562,7 @@ impl ThreadRequestProcessor {
         })
     }
 
+    // Merge-safety anchor: paginated list and resume pages share the fixed window with item hydration before store limits.
     async fn paginated_thread_turns_list_response(
         &self,
         thread_id: ThreadId,
@@ -3507,139 +3570,48 @@ impl ThreadRequestProcessor {
         limit: Option<u32>,
         sort_direction: Option<SortDirection>,
         items_view: Option<TurnItemsView>,
+        window: Option<&ThreadHistoryWindow>,
     ) -> Result<ThreadTurnsListResponse, JSONRPCErrorError> {
-        let items_view = items_view.unwrap_or(TurnItemsView::Summary);
-        let page_size = thread_turns_page_size(limit);
-        let sort_direction = match sort_direction.unwrap_or(SortDirection::Desc) {
-            SortDirection::Asc => StoreSortDirection::Asc,
-            SortDirection::Desc => StoreSortDirection::Desc,
-        };
-        // `Full` is only a temporary compatibility path. Keep it out of ThreadStore's API:
-        // load turn shells here, then hydrate their items below.
-        let stored_items_view = match items_view {
-            TurnItemsView::NotLoaded => StoredTurnItemsView::NotLoaded,
-            TurnItemsView::Summary => StoredTurnItemsView::Summary,
-            TurnItemsView::Full => StoredTurnItemsView::NotLoaded,
-        };
-        let page = self
-            .thread_store
-            .list_turns(StoreListTurnsParams {
-                thread_id,
-                include_archived: true,
-                cursor,
-                page_size,
-                sort_direction,
-                items_view: stored_items_view,
-            })
-            .await
-            .map_err(|err| match err {
-                ThreadStoreError::InvalidRequest { message } => invalid_request(message),
-                ThreadStoreError::Unsupported { operation } => {
-                    unsupported_thread_store_operation(operation)
-                }
-                ThreadStoreError::ThreadNotFound { thread_id } => {
-                    invalid_request(format!("no rollout found for thread id {thread_id}"))
-                }
-                err => internal_error(format!("failed to list thread history: {err}")),
-            })?;
-        let mut turns = Vec::with_capacity(page.turns.len());
-        for turn in page.turns {
-            let mut turn = stored_turn_to_api_turn(turn, items_view)?;
-            if matches!(items_view, TurnItemsView::Full) {
-                turn.items = self
-                    .paginated_turn_full_items(thread_id, turn.id.as_str())
-                    .await?;
-            }
-            turns.push(turn);
-        }
+        let mut page = thread_history_pages::paginated_turns_page(
+            self.thread_store.as_ref(),
+            thread_id,
+            cursor,
+            limit,
+            sort_direction,
+            items_view,
+            window,
+        )
+        .await?;
         let loaded_thread = self.thread_manager.get_thread(thread_id).await.ok();
         let has_live_running_thread = match loaded_thread.as_ref() {
             Some(thread) => matches!(thread.agent_status().await, AgentStatus::Running),
             None => false,
         };
         normalize_thread_turns_status(
-            &mut turns,
+            &mut page.data,
             self.thread_watch_manager
                 .loaded_status_for_thread(&thread_id.to_string())
                 .await,
             has_live_running_thread,
         );
-        Ok(ThreadTurnsListResponse {
-            data: turns,
-            next_cursor: page.next_cursor,
-            backwards_cursor: page.backwards_cursor,
-        })
+        Ok(page)
     }
 
-    // Older clients still request `itemsView: "full"` from turn pages. Keep this
-    // app-server-only hydration path until those clients use `thread/items/list`.
-    async fn paginated_turn_full_items(
-        &self,
-        thread_id: ThreadId,
-        turn_id: &str,
-    ) -> Result<Vec<ThreadItem>, JSONRPCErrorError> {
-        let mut cursor = None;
-        let mut items = Vec::new();
-        loop {
-            let page = self
-                .thread_store
-                .list_items(StoreListItemsParams {
-                    item_ids: None,
-                    thread_id,
-                    turn_id: Some(turn_id.to_string()),
-                    include_archived: true,
-                    position: cursor.clone().map(StoreListItemsPosition::Cursor),
-                    page_size: THREAD_ITEMS_MAX_LIMIT,
-                    sort_direction: StoreSortDirection::Asc,
-                    sort_key: StoreItemSortKey::CreatedAtOrdinal,
-                    after_updated_at_ordinal: None,
-                })
-                .await
-                .map_err(paginated_history_list_error)?;
-            for item in &page.items {
-                items.push(stored_thread_item_to_api_item(item)?);
-            }
-            let Some(next_cursor) = page.next_cursor else {
-                return Ok(items);
-            };
-            if cursor.as_ref() == Some(&next_cursor) {
-                return Err(internal_error(format!(
-                    "failed to load full turn items for {turn_id}: thread store returned a repeated cursor"
-                )));
-            }
-            cursor = Some(next_cursor);
-        }
-    }
-
-    // Older clients expect full `thread.turns` from resume and `thread/read(includeTurns=true)`.
-    // Keep this slow compatibility path until all clients page history directly.
     async fn paginated_thread_full_turns(
         &self,
         thread_id: ThreadId,
     ) -> Result<Vec<Turn>, JSONRPCErrorError> {
-        let mut cursor = None;
-        let mut turns = Vec::new();
-        loop {
-            let page = self
-                .paginated_thread_turns_list_response(
-                    thread_id,
-                    cursor.clone(),
-                    Some(THREAD_TURNS_MAX_LIMIT as u32),
-                    Some(SortDirection::Asc),
-                    Some(TurnItemsView::Full),
-                )
-                .await?;
-            turns.extend(page.data);
-            let Some(next_cursor) = page.next_cursor else {
-                return Ok(turns);
-            };
-            if cursor.as_ref() == Some(&next_cursor) {
-                return Err(internal_error(format!(
-                    "failed to load full thread turns for {thread_id}: thread store returned a repeated cursor"
-                )));
-            }
-            cursor = Some(next_cursor);
-        }
+        thread_history_pages::collect_full_turns(thread_id, |cursor| {
+            self.paginated_thread_turns_list_response(
+                thread_id,
+                cursor,
+                Some(THREAD_TURNS_MAX_LIMIT as u32),
+                Some(SortDirection::Asc),
+                Some(TurnItemsView::Full),
+                None,
+            )
+        })
+        .await
     }
 
     async fn paginated_resume_initial_turns_page(
@@ -3649,10 +3621,11 @@ impl ThreadRequestProcessor {
     ) -> Result<codex_app_server_protocol::TurnsPage, JSONRPCErrorError> {
         self.paginated_thread_turns_list_response(
             thread_id,
-            /*cursor*/ None,
+            None,
             params.limit,
             params.sort_direction,
             params.items_view,
+            None,
         )
         .await
         .map(Into::into)
@@ -3663,13 +3636,8 @@ impl ThreadRequestProcessor {
         thread_id: ThreadId,
         params: &ThreadResumeInitialTurnsPageParams,
     ) -> Result<codex_app_server_protocol::TurnsPage, JSONRPCErrorError> {
-        // A running resume overlays the newest live turn on this durable page.
-        // Reserve one row so the overlay keeps the requested limit and the
-        // durable next cursor still starts after the last returned stored turn.
         let page_size = thread_turns_page_size(params.limit);
         if page_size == 1 {
-            // ThreadStore does not accept an empty page. Use its backwards cursor as
-            // the next cursor so the omitted durable row is returned next.
             let mut page = self
                 .paginated_resume_initial_turns_page(thread_id, params)
                 .await?;
@@ -3677,7 +3645,6 @@ impl ThreadRequestProcessor {
             page.data.clear();
             return Ok(page);
         }
-
         let mut params = params.clone();
         params.limit = Some((page_size - 1) as u32);
         self.paginated_resume_initial_turns_page(thread_id, &params)
@@ -3688,32 +3655,7 @@ impl ThreadRequestProcessor {
         thread_store: &dyn ThreadStore,
         thread_id: ThreadId,
     ) -> Result<(Option<String>, Option<String>), JSONRPCErrorError> {
-        let turns_page = thread_store
-            .list_turns(StoreListTurnsParams {
-                thread_id,
-                include_archived: true,
-                cursor: None,
-                page_size: 1,
-                sort_direction: StoreSortDirection::Desc,
-                items_view: StoredTurnItemsView::NotLoaded,
-            })
-            .await
-            .map_err(paginated_history_list_error)?;
-        let items_page = thread_store
-            .list_items(StoreListItemsParams {
-                item_ids: None,
-                thread_id,
-                turn_id: None,
-                include_archived: true,
-                position: None,
-                page_size: 1,
-                sort_direction: StoreSortDirection::Desc,
-                sort_key: StoreItemSortKey::CreatedAtOrdinal,
-                after_updated_at_ordinal: None,
-            })
-            .await
-            .map_err(paginated_history_list_error)?;
-        Ok((turns_page.backwards_cursor, items_page.backwards_cursor))
+        thread_history_pages::paginated_backwards_cursors(thread_store, thread_id, None).await
     }
 
     async fn thread_items_list_response_inner(
@@ -3726,6 +3668,7 @@ impl ThreadRequestProcessor {
             cursor,
             limit,
             sort_direction,
+            history_window,
         } = params;
         let position = cursor.map(|cursor| match cursor {
             ThreadItemsListCursor::Opaque(cursor) => StoreListItemsPosition::Cursor(cursor),
@@ -3748,6 +3691,7 @@ impl ThreadRequestProcessor {
         let page = self
             .thread_store
             .list_items(StoreListItemsParams {
+                history_window,
                 item_ids: None,
                 thread_id,
                 turn_id,
@@ -3807,6 +3751,7 @@ impl ThreadRequestProcessor {
         let page_size = item_ids.len();
         let page = store
             .list_items(StoreListItemsParams {
+                history_window: None,
                 item_ids: Some(item_ids),
                 thread_id,
                 turn_id: Some(turn_id),
@@ -3984,6 +3929,7 @@ impl ThreadRequestProcessor {
                     app_server_client_name.clone(),
                     app_server_client_version.clone(),
                     /*cold_resume_history*/ None,
+                    /*cold_source_path*/ None,
                 )
                 .await?
             {
@@ -4032,6 +3978,7 @@ impl ThreadRequestProcessor {
             personality,
             exclude_turns,
             initial_turns_page,
+            history_window,
         } = params.clone();
         let include_turns = !exclude_turns;
 
@@ -4137,12 +4084,14 @@ impl ThreadRequestProcessor {
                     )
                 })?;
 
-            let cold_resume_history = paginated_resume.then(|| thread_history.get_rollout_items());
+            let cold_resume_history = (paginated_resume || history_window.is_some())
+                .then(|| thread_history.get_rollout_items());
             // Attach to the resolved child with only the caller's history-paging preferences.
             let attach_params = ThreadResumeParams {
                 thread_id: child_thread_id.to_string(),
                 exclude_turns,
                 initial_turns_page,
+                history_window,
                 ..Default::default()
             };
             return match self
@@ -4152,6 +4101,7 @@ impl ThreadRequestProcessor {
                     app_server_client_name,
                     app_server_client_version,
                     cold_resume_history,
+                    /*cold_source_path*/ None,
                 )
                 .await?
             {
@@ -4426,6 +4376,57 @@ impl ThreadRequestProcessor {
                     return Ok(ControlFlow::Break(()));
                 };
                 let request_id = request_id.clone();
+                if history_window.is_some() {
+                    if session_configured.rollout_path.is_none() {
+                        self.outgoing
+                            .send_error(
+                                request_id,
+                                internal_error(format!(
+                                    "rollout path missing for thread {thread_id}"
+                                )),
+                            )
+                            .await;
+                        return Ok(ControlFlow::Break(()));
+                    }
+                    if paginated_resume {
+                        self.thread_store
+                            .persist_thread(thread_id, PersistContext::Standard)
+                            .await
+                            .map_err(thread_store_resume_read_error)?;
+                    }
+                    self.thread_watch_manager
+                        .upsert_thread(&thread_id.to_string())
+                        .await;
+                    let attach_params = ThreadResumeParams {
+                        thread_id: thread_id.to_string(),
+                        exclude_turns,
+                        initial_turns_page: initial_turns_page.clone(),
+                        history_window: history_window.clone(),
+                        ..Default::default()
+                    };
+                    return match self
+                        .resume_running_thread(
+                            &request_id,
+                            &attach_params,
+                            app_server_client_name,
+                            app_server_client_version,
+                            Some(response_history.get_rollout_items()),
+                            session_configured.rollout_path.as_ref(),
+                        )
+                        .await?
+                    {
+                        RunningThreadResumeResult::Handled(completion) => {
+                            drop(_thread_list_state_permit);
+                            completion
+                                .await
+                                .map_err(|_| thread_closing_for_resume(thread_id))?;
+                            Ok(ControlFlow::Break(()))
+                        }
+                        RunningThreadResumeResult::NotRunning(_) => {
+                            Err(thread_closing_for_resume(thread_id))
+                        }
+                    };
+                }
                 if let Err(err) = Self::set_app_server_client_info(
                     codex_thread.as_ref(),
                     app_server_client_name,
@@ -4606,6 +4607,7 @@ impl ThreadRequestProcessor {
                     initial_turns_page,
                     turns_backwards_cursor,
                     items_backwards_cursor,
+                    history_window: None,
                 };
 
                 let connection_id = request_id.connection_id;
@@ -4694,6 +4696,7 @@ impl ThreadRequestProcessor {
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         cold_resume_history: Option<&[RolloutItem]>,
+        cold_source_path: Option<&PathBuf>,
     ) -> Result<RunningThreadResumeResult, JSONRPCErrorError> {
         let running_thread = if params.history.is_some() {
             if let Ok(existing_thread_id) = ThreadId::from_string(&params.thread_id)
@@ -4714,7 +4717,7 @@ impl ThreadRequestProcessor {
             let source_thread = self
                 .read_stored_thread_for_resume(
                     &params.thread_id,
-                    /*path*/ None,
+                    cold_source_path,
                     /*include_history*/ false,
                 )
                 .await?;
@@ -4823,15 +4826,17 @@ impl ThreadRequestProcessor {
             let redact_resume_payloads =
                 should_redact_thread_resume_payloads(app_server_client_name.as_deref());
             let include_turns = !params.exclude_turns;
-            if paginated_resume && include_turns {
+            let windowed = params.history_window.is_some();
+            if paginated_resume && include_turns && !(windowed && cold_resume_history.is_some()) {
                 self.send_deprecation_notice(
                     request_id.connection_id,
                     PAGINATED_FULL_HISTORY_DEPRECATION_SUMMARY,
                 )
                 .await;
             }
-            let needs_history =
-                !paginated_resume && (include_turns || params.initial_turns_page.is_some());
+            let needs_history = !windowed
+                && !paginated_resume
+                && (include_turns || params.initial_turns_page.is_some());
             if needs_history {
                 let source_thread_id = source_thread.thread_id.to_string();
                 let source_rollout_path = source_thread.rollout_path.clone();
@@ -4887,6 +4892,8 @@ impl ThreadRequestProcessor {
             )
             .await?;
 
+            let history_source_path =
+                existing_thread_rollout_path.or_else(|| source_thread.rollout_path.clone());
             let mut thread_summary = self.stored_thread_to_api_thread(
                 source_thread,
                 config_snapshot.model_provider_id.as_str(),
@@ -4913,12 +4920,12 @@ impl ThreadRequestProcessor {
                 .thread_goal_processor
                 .pending_resume_goal_state(existing_thread.as_ref())
                 .await;
-            let paginated_turns = if paginated_resume && include_turns {
+            let paginated_turns = if !windowed && paginated_resume && include_turns {
                 Some(self.paginated_thread_full_turns(existing_thread_id).await?)
             } else {
                 None
             };
-            let paginated_initial_turns_page = if paginated_resume {
+            let paginated_initial_turns_page = if !windowed && paginated_resume {
                 match params.initial_turns_page.as_ref() {
                     Some(params) => Some(
                         self.paginated_resume_initial_turns_page(existing_thread_id, params)
@@ -4930,6 +4937,7 @@ impl ThreadRequestProcessor {
                 None
             };
             let cold_resume_token_usage_turn_id = cold_resume_history
+                .filter(|_| !windowed)
                 .map(|history| {
                     let turns = paginated_turns
                         .as_deref()
@@ -4943,7 +4951,7 @@ impl ThreadRequestProcessor {
                 })
                 .filter(|turn_id| !turn_id.is_empty())
                 .filter(|_| !paginated_resume || thread_summary.forked_from_id.is_none());
-            let paginated_initial_turns_page_with_active_slot = if paginated_resume {
+            let paginated_initial_turns_page_with_active_slot = if !windowed && paginated_resume {
                 match params.initial_turns_page.as_ref() {
                     Some(params)
                         if matches!(
@@ -4972,6 +4980,11 @@ impl ThreadRequestProcessor {
                     request_id: request_id.clone(),
                     history_items,
                     cold_resume_token_usage_turn_id,
+                    cold_resume_history: if windowed {
+                        cold_resume_history.map(|history| history.to_vec())
+                    } else {
+                        None
+                    },
                     config_snapshot,
                     instruction_sources,
                     thread_summary,
@@ -4979,6 +4992,9 @@ impl ThreadRequestProcessor {
                     thread_goal_state_db,
                     include_turns,
                     initial_turns_page: params.initial_turns_page.clone(),
+                    history_window: params.history_window.clone(),
+                    history_source_path,
+                    window_store: windowed.then(|| Arc::clone(&self.thread_store)),
                     paginated_turns,
                     paginated_initial_turns_page,
                     paginated_initial_turns_page_with_active_slot,
@@ -6371,12 +6387,19 @@ fn build_thread_turns_page_response(
     active_turn: Option<Turn>,
     options: ThreadTurnsPageOptions<'_>,
 ) -> Result<ThreadTurnsListResponse, JSONRPCErrorError> {
-    let mut turns = reconstruct_thread_turns_for_turns_list(
+    let turns = reconstruct_thread_turns_for_turns_list(
         items,
         loaded_status,
         has_live_running_thread,
         active_turn,
     );
+    paginate_thread_turns_response(turns, options)
+}
+
+fn paginate_thread_turns_response(
+    mut turns: Vec<Turn>,
+    options: ThreadTurnsPageOptions<'_>,
+) -> Result<ThreadTurnsListResponse, JSONRPCErrorError> {
     apply_thread_turns_items_view(&mut turns, options.items_view);
     let page = paginate_thread_turns(turns, options.cursor, options.limit, options.sort_direction)?;
     Ok(ThreadTurnsListResponse {
@@ -6384,6 +6407,31 @@ fn build_thread_turns_page_response(
         next_cursor: page.next_cursor,
         backwards_cursor: page.backwards_cursor,
     })
+}
+
+pub(super) fn build_thread_resume_initial_turns_page_from_turns(
+    turns: Vec<Turn>,
+    loaded_status: ThreadStatus,
+    has_live_running_thread: bool,
+    active_turn: Option<Turn>,
+    params: &ThreadResumeInitialTurnsPageParams,
+) -> Result<codex_app_server_protocol::TurnsPage, JSONRPCErrorError> {
+    let turns = normalize_and_merge_thread_turns(
+        turns,
+        loaded_status,
+        has_live_running_thread,
+        active_turn,
+    );
+    paginate_thread_turns_response(
+        turns,
+        ThreadTurnsPageOptions {
+            cursor: None,
+            limit: params.limit,
+            sort_direction: params.sort_direction.unwrap_or(SortDirection::Desc),
+            items_view: params.items_view.unwrap_or(TurnItemsView::Summary),
+        },
+    )
+    .map(Into::into)
 }
 
 pub(super) fn build_thread_resume_initial_turns_page(
@@ -6423,11 +6471,24 @@ fn reconstruct_thread_turns_for_turns_list(
     has_live_running_thread: bool,
     active_turn: Option<Turn>,
 ) -> Vec<Turn> {
+    normalize_and_merge_thread_turns(
+        build_legacy_api_turns_from_rollout_items(items),
+        loaded_status,
+        has_live_running_thread,
+        active_turn,
+    )
+}
+
+fn normalize_and_merge_thread_turns(
+    mut turns: Vec<Turn>,
+    loaded_status: ThreadStatus,
+    has_live_running_thread: bool,
+    active_turn: Option<Turn>,
+) -> Vec<Turn> {
     let has_live_in_progress_turn = has_live_running_thread
         || active_turn
             .as_ref()
             .is_some_and(|turn| matches!(turn.status, TurnStatus::InProgress));
-    let mut turns = build_legacy_api_turns_from_rollout_items(items);
     normalize_thread_turns_status(&mut turns, loaded_status, has_live_in_progress_turn);
     if let Some(active_turn) = active_turn {
         merge_turn_history_with_active_turn(&mut turns, active_turn);

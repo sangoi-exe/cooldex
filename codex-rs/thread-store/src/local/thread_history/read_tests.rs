@@ -5,8 +5,12 @@ use chrono::Utc;
 use codex_app_server_protocol::CodexErrorInfo;
 use codex_app_server_protocol::ThreadTimelineEntry;
 use codex_protocol::ThreadId;
+use codex_protocol::history_window::ThreadHistoryCheckpoint;
+use codex_protocol::history_window::ThreadHistoryExcludedItem;
+use codex_protocol::history_window::ThreadHistoryWindow;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HistoryPosition;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
@@ -16,6 +20,7 @@ use codex_protocol::realtime::RealtimeItem;
 use codex_protocol::realtime::RealtimeItemContent;
 use codex_protocol::realtime::RealtimeSessionOutcome;
 use codex_protocol::realtime::RealtimeTranscriptRole;
+use codex_rollout::CompactedItem;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
 use pretty_assertions::assert_eq;
@@ -29,6 +34,7 @@ use crate::SearchThreadOccurrencesParams;
 use crate::SortDirection;
 use crate::StoredTurnError;
 use crate::StoredTurnStatus;
+use crate::ThreadStore;
 use crate::local::test_support::test_config;
 
 #[tokio::test]
@@ -140,6 +146,79 @@ async fn list_turns_pages_projected_rows_and_applies_item_views() {
         .await
         .expect("backwards turns page");
     assert_eq!(turn_ids(&backwards_page), vec!["turn-3", "turn-2"]);
+}
+
+#[tokio::test]
+async fn paginated_window_rejects_missing_or_out_of_lineage_checkpoint_positions() {
+    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    for checkpoint in [
+        ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: 1,
+            ordinal: None,
+        },
+        ThreadHistoryCheckpoint {
+            rollout_id: ThreadId::from_u128(106),
+            byte_offset: 1,
+            ordinal: Some(1),
+        },
+        ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: 1,
+            ordinal: Some(0),
+        },
+    ] {
+        let window = ThreadHistoryWindow {
+            checkpoint: Some(checkpoint),
+            excluded_items: Vec::new(),
+        };
+        let turns = store
+            .list_turns(ListTurnsParams {
+                history_window: Some(window.clone()),
+                ..turn_params(
+                    thread_id,
+                    None,
+                    10,
+                    SortDirection::Asc,
+                    StoredTurnItemsView::Summary,
+                )
+            })
+            .await;
+        assert!(matches!(
+            turns,
+            Err(ThreadStoreError::InvalidRequest { .. })
+        ));
+        let items = store
+            .list_items(ListItemsParams {
+                history_window: Some(window),
+                ..item_params(thread_id, None, None, 10, SortDirection::Asc)
+            })
+            .await;
+        assert!(matches!(
+            items,
+            Err(ThreadStoreError::InvalidRequest { .. })
+        ));
+    }
+}
+
+#[tokio::test]
+async fn paginated_checkpoint_scan_rejects_legacy_history() {
+    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Legacy).await;
+    let result = ThreadStore::latest_paginated_compacted_checkpoint(
+        &store,
+        thread_id,
+        RolloutBytePosition {
+            rollout_id: thread_id,
+            byte_offset: 1,
+        },
+    )
+    .await;
+    assert!(matches!(
+        result,
+        Err(ThreadStoreError::Unsupported {
+            operation: "latest_paginated_compacted_checkpoint"
+        })
+    ));
 }
 
 #[tokio::test]
@@ -1517,6 +1596,115 @@ async fn lineage_reads_nested_forks() {
     );
 }
 
+#[tokio::test]
+async fn fixed_window_reselects_visible_inherited_summary_candidates() {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let root_id = ThreadId::from_u128(104);
+    let child_id = ThreadId::from_u128(105);
+    let root_path = rollout_path(home.path(), root_id);
+    write_rollout_with_end(root_path.as_path(), root_id, None, /*next_ordinal*/ 6);
+    let contents = fs::read_to_string(&root_path).expect("read root fixture");
+    let mut lines = contents.lines().map(str::to_owned).collect::<Vec<_>>();
+    let mut checkpoint_line =
+        codex_rollout::parse_rollout_line(&lines[3]).expect("checkpoint line");
+    checkpoint_line.item = RolloutItem::Compacted(Box::new(CompactedItem {
+        message: "checkpoint".to_string(),
+        replacement_history: None,
+        guardian_history: None,
+        retained_context: None,
+        mcp_resource_origins: None,
+        window_number: None,
+        first_window_id: None,
+        previous_window_id: None,
+        window_id: None,
+        post_compact_recovery: None,
+        compaction_response_id: None,
+        latest_token_usage_record: None,
+        resume_metadata: None,
+    }));
+    lines[3] = serde_json::to_string(&checkpoint_line).expect("serialize checkpoint");
+    fs::write(&root_path, format!("{}\n", lines.join("\n"))).expect("write root fixture");
+    let cutoff = history_position(&root_path, root_id, /*end_ordinal_exclusive*/ 6);
+    let child_path = rollout_path(home.path(), child_id);
+    write_rollout_with_end(&child_path, child_id, Some(cutoff), /*next_ordinal*/ 2);
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite.clone(),
+        config.default_model_provider_id.clone(),
+    )
+    .await
+    .expect("state runtime");
+    let mut builder = codex_state::ThreadMetadataBuilder::new(
+        child_id,
+        child_path,
+        Utc::now(),
+        SessionSource::Cli,
+    );
+    builder.history_mode = ThreadHistoryMode::Paginated;
+    state_db
+        .upsert_thread(&builder.build(config.default_model_provider_id.as_str()))
+        .await
+        .expect("seed child metadata");
+    let store = LocalThreadStore::new(config, Some(state_db));
+    let db = history_db(&store).await;
+    insert_turn(
+        db,
+        root_id,
+        "shared",
+        1,
+        "completed",
+        None,
+        Some("old-user"),
+        None,
+    )
+    .await;
+    insert_turn(db, child_id, "shared", 7, "interrupted", None, None, None).await;
+    sqlx::query("UPDATE thread_turns SET rollout_end_ordinal = 5 WHERE thread_id = ? AND turn_id = 'shared'")
+        .bind(root_id.to_string())
+        .execute(db)
+        .await
+        .expect("record source terminal ordinal");
+    insert_item(db, root_id, "shared", "old-user", 2).await;
+    insert_item(db, root_id, "shared", "new-user", 4).await;
+    let mut window = ThreadHistoryWindow {
+        checkpoint: Some(ThreadHistoryCheckpoint {
+            rollout_id: root_id,
+            byte_offset: rollout_end_byte_offset(&root_path, 4),
+            ordinal: Some(3),
+        }),
+        excluded_items: Vec::new(),
+    };
+    let params = |window| ListTurnsParams {
+        history_window: Some(window),
+        ..turn_params(
+            child_id,
+            None,
+            10,
+            SortDirection::Asc,
+            StoredTurnItemsView::Summary,
+        )
+    };
+    let page = store
+        .list_turns(params(window.clone()))
+        .await
+        .expect("windowed inherited turn");
+    assert_eq!(turn_ids(&page), vec!["shared"]);
+    assert_eq!(
+        page.turns[0].items,
+        vec![expected_item("shared", "new-user", 4)]
+    );
+    window.excluded_items.push(ThreadHistoryExcludedItem {
+        rollout_id: root_id,
+        turn_id: "shared".to_string(),
+        item_id: "new-user".to_string(),
+    });
+    let page = store
+        .list_turns(params(window))
+        .await
+        .expect("excluded inherited item");
+    assert!(page.turns[0].items.is_empty());
+}
+
 async fn store_with_mode(history_mode: ThreadHistoryMode) -> (TempDir, LocalThreadStore, ThreadId) {
     let home = TempDir::new().expect("temp dir");
     let config = test_config(home.path());
@@ -1713,6 +1901,7 @@ fn turn_params(
     items_view: StoredTurnItemsView,
 ) -> ListTurnsParams {
     ListTurnsParams {
+        history_window: None,
         thread_id,
         include_archived: false,
         cursor,
@@ -1730,6 +1919,7 @@ fn item_params(
     sort_direction: SortDirection,
 ) -> ListItemsParams {
     ListItemsParams {
+        history_window: None,
         item_ids: None,
         thread_id,
         turn_id: turn_id.map(str::to_owned),

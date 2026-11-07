@@ -2134,6 +2134,8 @@ async fn run_ratatui_app(
         }
     }
 
+    // Merge-safety anchor: retain no-dialog trust notices until the selected startup destination attaches.
+    let mut startup_trust = crate::config_update::ProjectTrustObservation::Deferred;
     // The shared overview does not open a workspace; session selection checks trust when needed.
     if !matches!(
         session_selection,
@@ -2157,7 +2159,7 @@ async fn run_ratatui_app(
         let trust_cwd = remote_cwd_override
             .as_deref()
             .unwrap_or(config.cwd.as_path());
-        let consent = onboarding::onboarding_screen::check_directory_trust(
+        let (consent, observations) = onboarding::onboarding_screen::check_directory_trust(
             &mut tui,
             &app_server,
             &config,
@@ -2171,6 +2173,7 @@ async fn run_ratatui_app(
             Some(&mut startup_draft),
         )
         .await?;
+        startup_trust = crate::config_update::ProjectTrustObservation::observed(observations);
         startup_account = None;
         if consent.directory_trust_persisted && !uses_remote_workspace {
             let previous_provider = config.model_provider_id.clone();
@@ -2243,6 +2246,21 @@ async fn run_ratatui_app(
             cli.images.clear();
             startup_draft.update_session_selection(&mut tui, &session_selection)?;
         }
+    }
+
+    if matches!(
+        &startup_trust,
+        crate::config_update::ProjectTrustObservation::Deferred
+    ) && let resume_picker::SessionSelection::Resume(target)
+    | resume_picker::SessionSelection::Fork(target) = &session_selection
+        && let Some(cwd) = target.cwd.as_deref()
+    {
+        startup_draft
+            .run_until(
+                &mut tui,
+                startup_trust.observe(app_server.request_handle(), cwd),
+            )
+            .await??;
     }
     if uses_embedded_network_policy {
         embedded_network_policy.bind_config(&mut config);
@@ -2431,6 +2449,7 @@ async fn run_ratatui_app(
         daemon_startup_warning,
         managed_daemon,
         startup_draft,
+        startup_trust,
         managed_worktree,
         daemon_cli_executable,
     ))

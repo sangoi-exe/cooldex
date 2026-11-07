@@ -1,4 +1,6 @@
 use crate::config_toml::ConfigToml;
+use crate::config_toml::ProjectConfig;
+use crate::config_toml::ProjectsConfig;
 use crate::types::RawMcpServerConfig;
 use codex_features::FEATURES;
 use codex_features::legacy_feature_keys;
@@ -258,14 +260,39 @@ pub fn mcp_servers_schema(schema_gen: &mut SchemaGenerator) -> Schema {
 
 /// Build the config schema for `config.toml`.
 pub fn config_schema() -> RootSchema {
-    let mut schema = SchemaSettings::draft07()
+    let mut generator = SchemaSettings::draft07()
         .with(|settings| {
             settings.option_add_null_type = false;
         })
-        .into_generator()
-        .into_root_schema_for::<ConfigToml>();
+        .into_generator();
+    let project_schema = generator.subschema_for::<ProjectConfig>();
+    let mut schema = generator.into_root_schema_for::<ConfigToml>();
+    add_project_schema_constraints(&mut schema, project_schema);
     add_shell_environment_policy_constraints(&mut schema);
     schema
+}
+
+fn add_project_schema_constraints(schema: &mut RootSchema, project_schema: Schema) {
+    // Merge-safety anchor: flattening drops both the per-path value schema and ProjectConfig's declared closed-object constraint.
+    let Some(Schema::Object(project)) = schema.definitions.get_mut(&ProjectConfig::schema_name())
+    else {
+        panic!("ProjectConfig must have an object schema");
+    };
+    project
+        .object
+        .as_mut()
+        .expect("ProjectConfig must have object validation")
+        .additional_properties = Some(Box::new(Schema::Bool(false)));
+
+    let Some(Schema::Object(projects)) = schema.definitions.get_mut(&ProjectsConfig::schema_name())
+    else {
+        panic!("ProjectsConfig must have an object schema");
+    };
+    projects
+        .object
+        .as_mut()
+        .expect("ProjectsConfig must have object validation")
+        .additional_properties = Some(Box::new(project_schema));
 }
 
 fn add_shell_environment_policy_constraints(schema: &mut RootSchema) {

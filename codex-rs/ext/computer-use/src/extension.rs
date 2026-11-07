@@ -22,6 +22,7 @@ use codex_extension_api::ExtensionWarning;
 use codex_extension_api::McpServerContribution;
 use codex_extension_api::McpServerContributionContext;
 use codex_extension_api::McpServerContributor;
+use codex_features::ComputerUseConfigToml;
 use codex_features::Feature;
 use codex_install_context::InstallContext;
 
@@ -204,10 +205,9 @@ impl RuntimeLocator {
                 .codex_home
                 .as_path()
                 .join(
-                    configured
-                        .screenshot_dir
-                        .as_deref()
-                        .unwrap_or_else(|| Path::new("screenshots")),
+                    configured.screenshot_dir.as_deref().unwrap_or_else(|| {
+                        Path::new(ComputerUseConfigToml::DEFAULT_SCREENSHOT_DIR)
+                    }),
                 )
                 .into_os_string()
                 .into_string()

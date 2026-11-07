@@ -203,6 +203,7 @@ async fn natural_close_finishes_before_successor_and_ignores_old_identity() {
         ));
         sess.send_event_raw(Event {
             id: "B".to_owned(),
+            rollout_origin: None,
             msg: EventMsg::RealtimeConversationStarted(RealtimeConversationStartedEvent {
                 realtime_session_id: Some("B".to_owned()),
                 version: RealtimeConversationVersion::V3,

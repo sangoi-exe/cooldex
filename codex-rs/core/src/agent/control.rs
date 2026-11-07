@@ -203,6 +203,7 @@ impl LocalAgentControl {
             .session
             .send_event_raw(Event {
                 id: turn_id.clone(),
+                rollout_origin: None,
                 msg: EventMsg::ItemStarted(ItemStartedEvent {
                     thread_id,
                     turn_id: turn_id.clone(),
@@ -224,6 +225,7 @@ impl LocalAgentControl {
             .session
             .send_event_raw(Event {
                 id: turn_id.clone(),
+                rollout_origin: None,
                 msg: EventMsg::ItemCompleted(completed.clone()),
             })
             .await;
@@ -232,6 +234,7 @@ impl LocalAgentControl {
                 .session
                 .send_event_raw(Event {
                     id: turn_id.clone(),
+                    rollout_origin: None,
                     msg: legacy,
                 })
                 .await;

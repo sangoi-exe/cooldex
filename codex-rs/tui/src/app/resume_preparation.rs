@@ -32,6 +32,7 @@ pub(super) struct PreparedResume {
     pub(super) read_only: bool,
     pub(super) history_notice: Option<&'static str>,
     pub(super) provider_error: Option<codex_app_server_protocol::ModelProviderError>,
+    pub(super) trust: crate::config_update::ProjectTrustObservation,
 }
 
 impl App {
@@ -50,7 +51,7 @@ impl App {
         target_session: &SessionTarget,
         source: ResumeSource<'_>,
     ) -> std::result::Result<PreparedResume, AppRunControl> {
-        let (mut resume_config, local_settings) = self
+        let (mut resume_config, local_settings, trust) = self
             .resume_config_for_target(tui, app_server, target_session, source)
             .await?;
         if let Err(error) = self.apply_runtime_policy_overrides(
@@ -128,6 +129,7 @@ impl App {
             read_only,
             history_notice,
             provider_error,
+            trust,
         })
     }
 }

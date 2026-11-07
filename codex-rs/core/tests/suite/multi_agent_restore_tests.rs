@@ -17,6 +17,7 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::AppendThreadItemsParams;
+use codex_thread_store::AppendThreadItemsResult;
 use codex_thread_store::ArchiveThreadParams;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::DeleteThreadParams;
@@ -81,7 +82,7 @@ impl ThreadStore for GatedChildMetadataStore {
 
     delegate_store_methods! {
         fn create_thread(params: CreateThreadParams) -> ();
-        fn append_items(params: AppendThreadItemsParams) -> ();
+        fn append_items(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
         fn flush_thread(thread_id: ThreadId) -> ();
         fn shutdown_thread(thread_id: ThreadId) -> ();
         fn discard_thread(thread_id: ThreadId) -> ();

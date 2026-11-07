@@ -208,7 +208,7 @@ where
             if !config.include_instructions {
                 return Vec::new();
             }
-            let catalog = self
+            let mut catalog = self
                 .providers
                 .list_for_turn(SkillListQuery {
                     turn_id: thread_store.level_id().to_string(),
@@ -225,6 +225,8 @@ where
                     executor_capability_discovery_v2: None,
                 })
                 .await;
+            // Merge-safety anchor: custom catalogs cannot bypass opt-in outside the step snapshot.
+            catalog.apply_custom_skill_rules(&config.skill_config_rules);
             for warning in bounded_warnings(&catalog.warnings) {
                 self.emit_warning(thread_store.level_id(), /*turn_id*/ None, warning);
             }
@@ -372,7 +374,9 @@ where
             if !host_catalog_in_world_state && let Some(host_skills) = host_skills {
                 catalog.extend(host_skills.clone());
             }
-            catalog.extend(self.providers.list_for_turn(query).await);
+            let mut separately_listed = self.providers.list_for_turn(query).await;
+            separately_listed.apply_custom_skill_rules(&config.skill_config_rules);
+            catalog.extend(separately_listed);
             for warning in bounded_warnings(&catalog.warnings) {
                 self.emit_warning(thread_store.level_id(), Some(&input.turn_id), warning);
             }

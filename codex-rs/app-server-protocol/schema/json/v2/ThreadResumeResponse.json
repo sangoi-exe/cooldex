@@ -1657,12 +1657,85 @@
       "description": "Extra app-server data for a thread.",
       "type": "object"
     },
+    "ThreadHistoryCheckpoint": {
+      "description": "The source position immediately after an admitted compaction record.",
+      "properties": {
+        "byteOffset": {
+          "description": "Exclusive record end in decoded JSONL bytes, not physical compressed-file bytes.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ordinal": {
+          "description": "Legacy records do not necessarily have an ordinal.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rolloutId": {
+          "$ref": "#/definitions/ThreadId"
+        }
+      },
+      "required": [
+        "byteOffset",
+        "rolloutId"
+      ],
+      "type": "object"
+    },
+    "ThreadHistoryExcludedItem": {
+      "description": "One active item born before the fixed history cut.",
+      "properties": {
+        "itemId": {
+          "type": "string"
+        },
+        "rolloutId": {
+          "$ref": "#/definitions/ThreadId"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "itemId",
+        "rolloutId",
+        "turnId"
+      ],
+      "type": "object"
+    },
     "ThreadHistoryMode": {
       "enum": [
         "legacy",
         "paginated"
       ],
       "type": "string"
+    },
+    "ThreadHistoryWindow": {
+      "description": "A fixed history cut and the active item slots excluded at that cut.",
+      "properties": {
+        "checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadHistoryCheckpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "excludedItems": {
+          "items": {
+            "$ref": "#/definitions/ThreadHistoryExcludedItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "excludedItems"
+      ],
+      "type": "object"
     },
     "ThreadId": {
       "type": "string"
@@ -3264,6 +3337,18 @@
         "type": "string"
       },
       "type": "array"
+    },
+    "historyWindow": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ThreadHistoryWindow"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Resolved display window; a window without a checkpoint fixes the beginning."
     },
     "instructionSources": {
       "default": [],

@@ -434,6 +434,7 @@ impl App {
                                                 limit: Some(1),
                                                 sort_direction: None,
                                                 items_view: None,
+                                                history_window: None,
                                             },
                                         },
                                     )

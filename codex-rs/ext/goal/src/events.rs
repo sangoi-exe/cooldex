@@ -24,6 +24,7 @@ impl GoalEventEmitter {
     ) {
         self.sink.emit(Event {
             id: event_id.into(),
+            rollout_origin: None,
             msg: EventMsg::ThreadGoalUpdated(ThreadGoalUpdatedEvent {
                 thread_id: goal.thread_id,
                 turn_id,

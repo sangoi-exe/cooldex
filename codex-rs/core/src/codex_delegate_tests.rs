@@ -53,6 +53,7 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
     tx_out
         .send(Event {
             id: "full".to_string(),
+            rollout_origin: None,
             msg: EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: Some("turn-1".to_string()),
@@ -83,6 +84,7 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
         tx_events
             .send(Event {
                 id: "delegate-startup".to_string(),
+                rollout_origin: None,
                 msg,
             })
             .await
@@ -104,6 +106,7 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
         tx_events
             .send(Event {
                 id: id.to_string(),
+                rollout_origin: None,
                 msg: visible_msg.clone(),
             })
             .await

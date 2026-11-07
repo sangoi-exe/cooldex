@@ -67,7 +67,7 @@ async fn config_reload_during_preparation_applies_to_next_step_but_reads_still_c
     let session = ExtensionData::new("session");
     let thread = ExtensionData::new("thread");
     let turn = ExtensionData::new("turn");
-    let config = default_config();
+    let config = config_with_enabled_skills(["demo"]);
     let updated = TestConfig {
         cloud_skill_enabled: false,
         bundled_skills_enabled: false,

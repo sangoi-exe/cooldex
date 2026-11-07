@@ -24,6 +24,7 @@ pub(super) async fn run_startup_for_test(
     selection: SessionSelection,
     app_server_target: AppServerTarget,
 ) -> Result<AppExitInfo> {
+    let trust_cwd = config.cwd.to_path_buf();
     App::run(
         tui,
         initial_backends,
@@ -56,6 +57,7 @@ pub(super) async fn run_startup_for_test(
         /*daemon_startup_warning*/ None,
         /*managed_daemon*/ false,
         crate::startup_draft::tests::quiet_startup_test_pump(),
+        crate::config_update::ProjectTrustObservation::known(Vec::new(), trust_cwd),
         /*managed_worktree*/ None,
         /*daemon_cli_executable*/ None,
     )
@@ -257,6 +259,171 @@ async fn run_until_thread_start(
         }
     })
     .await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_start_forwards_actual_sandbox_choices_and_server_project_defaults() -> Result<()> {
+    use codex_protocol::config_types::SandboxMode;
+
+    for (case, typed, profile, raw, expected_sandbox, expected_write, expected_network) in [
+        ("implicit", None, false, false, None, true, false),
+        (
+            "typed",
+            Some(SandboxMode::ReadOnly),
+            false,
+            false,
+            Some("read-only"),
+            false,
+            false,
+        ),
+        (
+            "danger",
+            Some(SandboxMode::DangerFullAccess),
+            false,
+            false,
+            Some("danger-full-access"),
+            true,
+            true,
+        ),
+        ("raw", None, false, true, None, true, true),
+        (
+            "typed_over_raw",
+            Some(SandboxMode::ReadOnly),
+            false,
+            true,
+            Some("read-only"),
+            false,
+            false,
+        ),
+        (
+            "profile_with_typed",
+            Some(SandboxMode::WorkspaceWrite),
+            true,
+            false,
+            Some("workspace-write"),
+            true,
+            false,
+        ),
+    ] {
+        let client_home = tempdir()?;
+        let server_home = tempdir()?;
+        let workspace = tempdir()?;
+        std::fs::write(
+            client_home.path().join("config.toml"),
+            "sandbox_mode = 'read-only'\n",
+        )?;
+        std::fs::write(
+            server_home.path().join("config.toml"),
+            format!(
+                "[projects.{}]\ntrust_level = 'trusted'\nsandbox_mode = 'workspace-write'\n",
+                toml::Value::String(workspace.path().to_string_lossy().into_owned()),
+            ),
+        )?;
+        let mut loader = LoaderOverrides::without_managed_config_for_tests();
+        if profile {
+            let path = client_home.path().join("work.config.toml");
+            std::fs::write(&path, "sandbox_mode = 'read-only'\n")?;
+            loader.user_config_path = Some(path.abs());
+            loader.user_config_profile = Some("work".parse()?);
+        }
+        let cli = if raw {
+            vec![
+                ("sandbox_mode".into(), "workspace-write".into()),
+                ("sandbox_workspace_write.network_access".into(), true.into()),
+            ]
+        } else {
+            Vec::new()
+        };
+        let harness = ConfigOverrides {
+            cwd: Some(workspace.path().to_path_buf()),
+            sandbox_mode: typed,
+            ..Default::default()
+        };
+        let client = ConfigBuilder::default()
+            .codex_home(client_home.path().to_path_buf())
+            .loader_overrides(loader.clone())
+            .cli_overrides(cli.clone())
+            .harness_overrides(harness.clone())
+            .build()
+            .await?;
+        let server_config = ConfigBuilder::default()
+            .codex_home(server_home.path().to_path_buf())
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .harness_overrides(ConfigOverrides {
+                cwd: Some(workspace.path().to_path_buf()),
+                ..Default::default()
+            })
+            .build()
+            .await?;
+        let (mut server, requests, proxy) = start_recording_app_server_with_history(
+            &server_config,
+            HistoryCapabilities::Current,
+            /*blocked_thread_list*/ None,
+            /*failed_thread_name*/ None,
+            crate::app_server_session::ThreadParamsMode::Remote,
+            LoaderOverrides::without_managed_config_for_tests(),
+        )
+        .await?;
+        server = server.with_remote_cwd_override(Some(workspace.path().to_path_buf()));
+        let local_settings = crate::local_settings::LocalSettings::from(&client);
+        let startup = crate::app_server_session::start_thread_with_request_handle(
+            server.request_handle(),
+            &local_settings,
+            client.clone(),
+            server.thread_params_mode(),
+            server.remote_cwd_override().map(Path::to_path_buf),
+            server.thread_tool_transport(),
+            crate::app_server_session::StartupLaunchChoices::from_launch(&cli, &harness, &loader),
+        )
+        .await?;
+        let later = server
+            .start_thread_with_session_start_source(
+                &local_settings,
+                &client,
+                /*session_start_source*/ None,
+                /*remote_cwd_override*/ None,
+                /*selected_profile*/ None,
+                &crate::app_server_session::SandboxLaunchChoices::from_launch(&cli, &harness),
+            )
+            .await?;
+        let starts = recorded_params(&requests, "thread/start");
+        assert_eq!(starts.len(), 2, "{case}");
+        for params in &starts {
+            assert_eq!(
+                params["sandbox"],
+                serde_json::json!(expected_sandbox),
+                "{case}"
+            );
+            assert_eq!(
+                params["config"].get("sandbox_mode"),
+                raw.then(|| serde_json::json!("workspace-write")).as_ref(),
+                "{case}"
+            );
+            assert_eq!(
+                params["config"]["sandbox_workspace_write"].get("network_access"),
+                raw.then(|| serde_json::json!(true)).as_ref(),
+                "{case}"
+            );
+        }
+        for started in [startup, later] {
+            let permissions = &started.session.permission_profile;
+            assert_eq!(
+                permissions
+                    .file_system_sandbox_policy()
+                    .can_write_local_path_with_cwd(workspace.path(), workspace.path()),
+                expected_write,
+                "{case}"
+            );
+            assert_eq!(
+                permissions.network_sandbox_policy().is_enabled(),
+                expected_network,
+                "{case}"
+            );
+        }
+        server.shutdown().await?;
+        proxy.await??;
+    }
     Ok(())
 }
 
@@ -695,6 +862,223 @@ async fn fresh_startup_reads_destination_and_cleared_model_uses_catalog() -> Res
 }
 
 #[tokio::test]
+async fn rejected_startup_keeps_trust_notice_for_retry_and_abandonment_discards_it() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    app.app_server_target = remote_target();
+    app.pending_startup_thread_start = true;
+    let trust_cwd = app.config.cwd.to_path_buf();
+    app.pending_startup_trust = Some(crate::config_update::ProjectTrustObservation::known(
+        vec!["startup destination trust notice".to_string()],
+        trust_cwd.clone(),
+    ));
+    while events.try_recv().is_ok() {}
+    app.handle_startup_thread_started(
+        &mut server,
+        Err(color_eyre::Report::new(TypedRequestError::Server {
+            method: "thread/start".to_string(),
+            source: codex_app_server_protocol::JSONRPCErrorError {
+                code: -32600,
+                message: "not accepting new actions".to_string(),
+                data: Some(serde_json::json!({"reason": "serverShuttingDown"})),
+            },
+        })),
+    )
+    .await?;
+    assert!(app.pending_startup_thread_start);
+    assert!(app.pending_startup_trust.is_some());
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+        event,
+        AppEvent::InsertHistoryCell(cell)
+            if lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains("startup destination trust notice")
+    )));
+
+    let started = server.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    app.handle_startup_thread_started(&mut server, Ok(started))
+        .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
+    assert!(app.pending_startup_trust.is_none());
+    assert_eq!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) =>
+                    Some(lines_to_single_string(&cell.display_lines(/*width*/ 100),)),
+                _ => None,
+            })
+            .filter(|message| message.contains("startup destination trust notice"))
+            .count(),
+        1
+    );
+
+    app.pending_startup_thread_start = true;
+    app.pending_startup_trust = Some(crate::config_update::ProjectTrustObservation::known(
+        vec!["abandoned destination trust notice".to_string()],
+        trust_cwd,
+    ));
+    app.begin_reconnect();
+    assert!(!app.pending_startup_thread_start);
+    assert!(app.pending_startup_trust.is_none());
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+        event,
+        AppEvent::InsertHistoryCell(cell)
+            if lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains("abandoned destination trust notice")
+    )));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_startup_observes_the_response_cwd_and_delivers_the_notice() -> Result<()> {
+    let fixture = tempdir()?;
+    let home = fixture.path().join("server-home");
+    let client_cwd = fixture.path().join("client-cwd");
+    let project = fixture.path().join("remote-project");
+    let destination = project.join("child");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&client_cwd)?;
+    std::fs::create_dir_all(project.join(".git"))?;
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::create_dir_all(project.join(".codex"))?;
+    std::fs::create_dir_all(destination.join(".codex"))?;
+    let key = toml::Value::String(codex_config::loader::project_trust_key(&destination));
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[projects]\ntrust_level = 'trusted'\n[projects.{key}]\ntrust_level = 'untrusted'\n"
+        ),
+    )?;
+    std::fs::write(
+        project.join(".codex/config.toml"),
+        format!("[projects.{key}]\ntrust_level = 'trusted'\n"),
+    )?;
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    app.config.cwd = client_cwd.clone().abs();
+    app.app_server_target = remote_target();
+    let mut server_config = app.config.clone();
+    server_config.codex_home = home.clone().abs();
+    server_config.sqlite = SqliteConfig::new_for_testing(home.abs());
+    server_config.cwd = destination.clone().abs();
+    let (mut server, requests, proxy) = start_recording_app_server_with_history(
+        &server_config,
+        HistoryCapabilities::Current,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+        crate::app_server_session::ThreadParamsMode::Remote,
+        LoaderOverrides::without_managed_config_for_tests(),
+    )
+    .await?;
+    server = server.with_remote_cwd_override(Some(destination.clone()));
+    let started = server.start_thread(&server_config).await?;
+    server = server.with_remote_cwd_override(None);
+    assert_eq!(started.session.cwd.as_path(), destination);
+    let thread_id = started.session.thread_id;
+    app.pending_startup_thread_start = true;
+    app.pending_startup_trust = Some(crate::config_update::ProjectTrustObservation::Deferred);
+    while events.try_recv().is_ok() {}
+    requests.lock().unwrap().clear();
+
+    app.handle_startup_thread_started(&mut server, Ok(started))
+        .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
+    let reads = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            matches!(
+                &request.id,
+                AppServerRequestId::String(id) if id.starts_with("tui-project-trust-read-")
+            )
+        })
+        .map(|request| request.params.clone().expect("config/read parameters"))
+        .collect::<Vec<_>>();
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0]["cwd"], destination.display().to_string());
+    let notices = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                Some(lines_to_single_string(&cell.display_lines(/*width*/ 200)))
+            }
+            _ => None,
+        })
+        .filter(|message| message.contains("Project trust differs"))
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("admission is untrusted"));
+    assert!(notices[0].contains("effective trust is trusted"));
+
+    requests.lock().unwrap().clear();
+    let known = crate::config_update::ProjectTrustObservation::observed(vec![
+        crate::config_update::ProjectTrustNotices {
+            cwd: client_cwd.clone(),
+            notices: vec!["source folder notice".to_string()],
+        },
+        crate::config_update::ProjectTrustNotices {
+            cwd: destination.clone(),
+            notices: vec!["destination folder notice".to_string()],
+        },
+    ]);
+    assert_eq!(
+        known.resolve(server.request_handle(), &destination).await?,
+        vec!["destination folder notice".to_string()]
+    );
+    assert!(recorded_params(&requests, "config/read").is_empty());
+
+    let missing = crate::config_update::ProjectTrustObservation::known(
+        vec!["source folder notice".to_string()],
+        client_cwd,
+    );
+    let notices = missing
+        .resolve(server.request_handle(), &destination)
+        .await?;
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("admission is untrusted"));
+    assert!(!notices[0].contains("source folder notice"));
+    assert_eq!(recorded_params(&requests, "config/read").len(), 1);
+
+    server.shutdown().await?;
+    proxy.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_startup_reports_a_failed_observation_without_losing_the_thread() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    app.app_server_target = remote_target();
+    let (mut server, _, proxy) = start_recording_app_server_with_history(
+        &app.config,
+        HistoryCapabilities::ConfigReadFails,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+        crate::app_server_session::ThreadParamsMode::Remote,
+        LoaderOverrides::without_managed_config_for_tests(),
+    )
+    .await?;
+    let started = server.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    app.pending_startup_thread_start = true;
+    app.pending_startup_trust = Some(crate::config_update::ProjectTrustObservation::Deferred);
+    while events.try_recv().is_ok() {}
+
+    app.handle_startup_thread_started(&mut server, Ok(started))
+        .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) => Some(cell.warning_entries()),
+                _ => None,
+            })
+            .flatten()
+            .any(|entry| entry.details.contains("Unable to check folder trust"))
+    );
+    server.shutdown().await?;
+    proxy.abort();
+    Ok(())
+}
+
+#[tokio::test]
 async fn fresh_startup_observes_config_edits_after_directory_trust() -> Result<()> {
     let home = tempdir()?;
     let destination = tempdir()?;
@@ -734,10 +1118,9 @@ async fn fresh_startup_observes_config_edits_after_directory_trust() -> Result<(
     let trust = crate::config_update::read_remote_project_trust(
         server.request_handle(),
         config.cwd.as_path(),
-        crate::config_update::ProjectTrustHost::Local,
     )
     .await?;
-    assert_eq!(trust, None);
+    assert_eq!(trust.consent, None);
     // A different process can edit this file even when the app server is embedded.
     write_tier("flex")?;
     run_until_thread_start(server, config, bootstrap, &requests).await?;

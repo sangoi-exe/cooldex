@@ -56,6 +56,7 @@ pub(super) struct FreshStartupDefaults {
     pub(super) server_defaults_read: bool,
     pub(super) prompt_windows_sandbox: bool,
     pub(super) approval_policy: Option<codex_protocol::protocol::AskForApproval>,
+    pub(super) effective_config: Option<crate::config_update::EffectiveConfig>,
 }
 
 pub(super) async fn prepare_fresh_startup_config(
@@ -106,6 +107,7 @@ pub(super) async fn prepare_fresh_startup_config(
         server_defaults_read: defaults.is_some(),
         prompt_windows_sandbox: projectless.prompt_windows_sandbox,
         approval_policy: projectless.approval_policy,
+        effective_config: defaults,
     })
 }
 
@@ -132,6 +134,24 @@ pub(super) fn startup_model(
 }
 
 impl App {
+    pub(super) fn sandbox_choices_for_new_thread(
+        &self,
+        config: &Config,
+    ) -> crate::app_server_session::SandboxLaunchChoices {
+        let choices = crate::app_server_session::SandboxLaunchChoices::from_launch(
+            &self.cli_kv_overrides,
+            &self.harness_overrides,
+        );
+        match self
+            .runtime_permission_profile_override
+            .as_ref()
+            .and_then(RuntimePermissionProfileOverride::turn_permission_profile)
+        {
+            Some(profile) => choices.with_permission_profile(profile, config),
+            None => choices,
+        }
+    }
+
     /// Keep explicit local launch choices available for new sessions and reconnect recovery.
     pub(super) fn remember_launch_permissions(&mut self) {
         if self.app_server_target.thread_params_mode()
@@ -266,6 +286,7 @@ impl App {
         daemon_startup_warning: Option<String>,
         managed_daemon: bool,
         mut startup_draft: StartupDraftPump,
+        mut startup_trust: crate::config_update::ProjectTrustObservation,
         managed_worktree: Option<crate::ManagedTuiWorktree>,
         daemon_cli_executable: Option<AbsolutePathBuf>,
     ) -> Result<AppExitInfo> {
@@ -406,6 +427,17 @@ impl App {
         } else {
             FreshStartupDefaults::default()
         };
+        if fresh_start
+            && matches!(
+                &startup_trust,
+                crate::config_update::ProjectTrustObservation::Deferred
+            )
+        {
+            startup_trust = match startup_defaults.effective_config.as_ref() {
+                Some(defaults) => startup_try!(defaults.project_trust_observation()),
+                None => crate::config_update::ProjectTrustObservation::ConfigReadUnsupported,
+            };
+        }
         let mut launch_choices = crate::app_server_session::StartupLaunchChoices::from_launch(
             &cli_kv_overrides,
             &harness_overrides,
@@ -581,6 +613,7 @@ impl App {
             &session_selection,
             SessionSelection::StartFresh | SessionSelection::Exit
         );
+        let mut startup_trust = Some(startup_trust);
         let mut start_in_agents_overview =
             matches!(&session_selection, SessionSelection::AgentsOverview);
         let mut read_only_thread = false;
@@ -1082,6 +1115,11 @@ See the Codex keymap documentation for supported actions and examples."
             dynamic_tool_status_updates,
             dynamic_tool_tasks: HashMap::new(),
             pending_startup_thread_start,
+            pending_startup_trust: if pending_startup_thread_start && !start_in_agents_overview {
+                startup_trust.take()
+            } else {
+                None
+            },
             pending_server_version_notice: if pending_startup_thread_start {
                 initial_server_version_notice
                     .as_ref()
@@ -1143,6 +1181,7 @@ See the Codex keymap documentation for supported actions and examples."
         let initial_session_started_at = Instant::now();
         if let Some(started) = initial_started_thread {
             let thread_id = started.session.thread_id;
+            let trust_cwd = started.session.cwd.to_path_buf();
             app.chat_widget
                 .set_task_mentions_enabled(started.task_tools_available);
             if started.blocks_direct_input {
@@ -1176,6 +1215,21 @@ See the Codex keymap documentation for supported actions and examples."
             if let Some(notice) = history_notice {
                 app.chat_widget
                     .add_info_message(notice.to_string(), /*hint*/ None);
+            }
+            if let Some(trust) = startup_trust.take() {
+                match startup_draft
+                    .run_until(
+                        tui,
+                        app.deliver_project_trust_observation(&app_server, trust, &trust_cwd),
+                    )
+                    .await
+                {
+                    Ok(()) => {}
+                    Err(err) => {
+                        return shutdown_on_startup_error(app_server, &mut other_backends, err)
+                            .await;
+                    }
+                }
             }
             if !read_only_thread
                 && should_prompt_for_paused_goal_after_startup_resume
@@ -1414,6 +1468,9 @@ See the Codex keymap documentation for supported actions and examples."
                             .session_at(displayed_session)
                             .thread_tool_transport(),
                         presentation,
+                        backends
+                            .session_at(displayed_session)
+                            .history_pagination_for_reconnect(),
                     );
                     let future = Box::pin(async move {
                         if let reconnect::ReconnectPresentation::Startup(deadline) = presentation
@@ -1637,6 +1694,7 @@ See the Codex keymap documentation for supported actions and examples."
                             Err(error) => {
                                 if app.pending_startup_thread_start {
                                     app.pending_startup_thread_start = false;
+                                    app.pending_startup_trust = None;
                                     app.chat_widget.cancel_startup_submission();
                                     app.chat_widget
                                         .set_initial_user_message_submit_suppressed(

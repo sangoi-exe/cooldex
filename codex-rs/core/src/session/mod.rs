@@ -160,6 +160,7 @@ use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::PrivateSessionEvent;
 use codex_protocol::protocol::PrivateSessionEventPayload;
 use codex_protocol::protocol::RawResponseItemEvent;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadHistoryMode;
@@ -189,6 +190,8 @@ use codex_sandboxing::SandboxType;
 use codex_sandboxing::policy_transforms::intersect_permission_profiles_with_context;
 use codex_shell_command::parse_command::parse_command;
 use codex_terminal_detection::user_agent;
+use codex_thread_store::AppendThreadItemPosition;
+use codex_thread_store::AppendThreadItemsResult;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::LiveThread;
 use codex_thread_store::LiveThreadInitGuard;
@@ -198,6 +201,7 @@ use codex_thread_store::ReadThreadParams;
 use codex_thread_store::ResumeThreadParams;
 use codex_thread_store::ThreadPersistenceMetadata;
 use codex_thread_store::ThreadStore;
+use codex_thread_store::ThreadStoreResult;
 use codex_thread_store::ThreadStoreResumePreparation;
 use codex_utils_audio::prepare_response_items as prepare_audio_response_items;
 use codex_utils_git_discovery::GitRootDiscovery;
@@ -1111,6 +1115,7 @@ impl Session {
         if let Some(message) = initial_service_tier_warning {
             session
                 .send_event_raw(Event {
+                    rollout_origin: None,
                     id: INITIAL_SUBMIT_ID.to_owned(),
                     msg: EventMsg::Warning(WarningEvent { message }),
                 })
@@ -1855,10 +1860,11 @@ impl Session {
                 self.set_previous_turn_settings(/*previous_turn_settings*/ None)
                     .await;
                 if is_subagent && self.multi_agent_version() == Some(MultiAgentVersion::V2) {
-                    self.persist_rollout_items(&[RolloutItem::EventMsg(
-                        thread_settings::applied_event(self).await,
-                    )])
-                    .await;
+                    let _ = self
+                        .persist_rollout_items(&[RolloutItem::EventMsg(
+                            thread_settings::applied_event(self).await,
+                        )])
+                        .await;
                 }
                 None
             }
@@ -1925,13 +1931,14 @@ impl Session {
                 });
                 // Persist changed effective settings even when no turn follows the resume.
                 if persisted_settings != Some(&current_settings) {
-                    self.persist_rollout_items(&[RolloutItem::EventMsg(
-                        EventMsg::ThreadSettingsApplied(ThreadSettingsAppliedEvent {
-                            thread_id: Some(thread_id),
-                            thread_settings: current_settings,
-                        }),
-                    )])
-                    .await;
+                    let _ = self
+                        .persist_rollout_items(&[RolloutItem::EventMsg(
+                            EventMsg::ThreadSettingsApplied(ThreadSettingsAppliedEvent {
+                                thread_id: Some(thread_id),
+                                thread_settings: current_settings,
+                            }),
+                        )])
+                        .await;
                 }
 
                 // Defer seeding the session's initial context until the first turn starts so
@@ -1982,7 +1989,7 @@ impl Session {
                         rollout_items.push(thread_settings_applied);
                     }
                 }
-                self.persist_rollout_items(&rollout_items).await;
+                let _ = self.persist_rollout_items(&rollout_items).await;
                 if self.preserve_parent_tool_declarations() {
                     let notice = DeveloperInstructions::new(
                         "<mcp_tools>\nMCP tools are unavailable for this request.\n</mcp_tools>",
@@ -2342,6 +2349,7 @@ impl Session {
         if let Some(message) = credential_masking_warning {
             warn!("{message}");
             self.send_event_raw(Event {
+                rollout_origin: None,
                 id: INITIAL_SUBMIT_ID.to_owned(),
                 msg: EventMsg::Warning(WarningEvent {
                     message: message.to_string(),
@@ -2637,6 +2645,7 @@ impl Session {
     pub(crate) async fn emit_instruction_warnings(&self, warnings: Vec<String>) {
         for message in warnings {
             self.send_event_raw(Event {
+                rollout_origin: None,
                 id: INITIAL_SUBMIT_ID.to_owned(),
                 msg: EventMsg::Warning(WarningEvent { message }),
             })
@@ -2707,9 +2716,11 @@ impl Session {
         // config snapshot. This file-based path exists for legacy local reload flows.
         // Retry from the current owner if another publication wins while files are read.
         loop {
-            let (expected_config, config_toml_paths) = {
+            let (expected_config, codex_home, base_config_path, config_toml_paths) = {
                 let state = self.state.lock().await;
                 let config = Arc::clone(&state.session_configuration.original_config_do_not_use);
+                let codex_home = state.session_configuration.codex_home.clone();
+                let base_config_path = codex_home.join(CONFIG_TOML_FILE);
                 let user_config_paths = config
                     .config_layer_stack
                     .all_layers_low_to_high()
@@ -2719,34 +2730,40 @@ impl Session {
                     })
                     .collect::<Vec<_>>();
                 let paths = if user_config_paths.is_empty() {
-                    vec![
-                        state
-                            .session_configuration
-                            .codex_home
-                            .join(CONFIG_TOML_FILE),
-                    ]
+                    vec![base_config_path.clone()]
                 } else {
                     user_config_paths
                 };
-                (config, paths)
+                (config, codex_home, base_config_path, paths)
             };
 
             let mut reloaded_user_configs = Vec::with_capacity(config_toml_paths.len());
             for config_toml_path in config_toml_paths {
-                let user_config = match std::fs::read_to_string(&config_toml_path) {
-                    Ok(contents) => match toml::from_str::<toml::Value>(&contents) {
+                // Merge-safety anchor: only the exact base path composes its authoritative appendix; other User files retain their own source.
+                let user_config = if config_toml_path == base_config_path {
+                    match codex_config::loader::read_local_base_user_config(codex_home.as_path()) {
                         Ok(config) => config,
                         Err(err) => {
-                            warn!("failed to parse user config while reloading layer: {err}");
+                            warn!("failed to read user config while reloading layer: {err}");
                             return;
                         }
-                    },
-                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                        toml::Value::Table(Default::default())
                     }
-                    Err(err) => {
-                        warn!("failed to read user config while reloading layer: {err}");
-                        return;
+                } else {
+                    match std::fs::read_to_string(&config_toml_path) {
+                        Ok(contents) => match toml::from_str::<toml::Value>(&contents) {
+                            Ok(config) => config,
+                            Err(err) => {
+                                warn!("failed to parse user config while reloading layer: {err}");
+                                return;
+                            }
+                        },
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                            toml::Value::Table(Default::default())
+                        }
+                        Err(err) => {
+                            warn!("failed to read user config while reloading layer: {err}");
+                            return;
+                        }
                     }
                 };
                 let Some(config_dir) = config_toml_path.parent() else {
@@ -2873,6 +2890,7 @@ impl Session {
             .rollout_thread_trace
             .record_tool_call_event(turn_context.sub_id.clone(), &legacy_source);
         let event = Event {
+            rollout_origin: None,
             id: turn_context.sub_id.clone(),
             msg,
         };
@@ -2908,6 +2926,7 @@ impl Session {
                 .rollout_thread_trace
                 .record_tool_call_event(turn_context.sub_id.clone(), &legacy);
             let legacy_event = Event {
+                rollout_origin: None,
                 id: turn_context.sub_id.clone(),
                 msg: legacy,
             };
@@ -3075,13 +3094,12 @@ impl Session {
         self.send_event_raw_with_persistence(event, persist).await;
     }
 
-    async fn send_event_raw_with_persistence(&self, event: Event, persist: bool) {
+    async fn send_event_raw_with_persistence(&self, mut event: Event, persist: bool) {
         let flush_guardian_completion = persist
             && matches!(event.msg, EventMsg::TurnComplete(_))
             && self.is_private_guardian_reviewer().await;
-        // Keep realtime reduction, canonical append, and delivery in the same order.
-        // This lock must not acquire SessionState or ActiveTurn: event producers can
-        // already hold those locks. Host presentation policies are synchronous.
+        // Merge-safety anchor: source binding and final enqueue share the capture fence, including realtime effects. Producers can hold settings, SessionState, or ActiveTurn locks, so those locks must not be acquired beneath this fence.
+        let _publication = self.event_publication.lock().await;
         let mut realtime_history = match &self.realtime_history {
             Some(history) => {
                 let history = history.lock().await;
@@ -3105,11 +3123,32 @@ impl Session {
         {
             warn!("failed to persist realtime history: {error}");
         }
-        // Persist the event into rollout storage; the store applies its persistence policy.
-        if persist {
-            let rollout_items = vec![RolloutItem::EventMsg(event.msg.clone())];
-            self.persist_rollout_items(&rollout_items).await;
-        }
+        // The store may filter or redact the persisted form; retain the original live payload.
+        event.rollout_origin = if persist {
+            self.persist_rollout_items(&[RolloutItem::EventMsg(event.msg.clone())])
+                .await
+                .ok()
+                .flatten()
+                .map(|receipt| {
+                    let byte_offset = match &receipt.positions[0] {
+                        AppendThreadItemPosition::Persisted(span) => span.byte_start,
+                        AppendThreadItemPosition::Filtered { byte_frontier } => *byte_frontier,
+                    };
+                    RolloutBytePosition {
+                        rollout_id: receipt.rollout_id,
+                        byte_offset,
+                    }
+                })
+        } else {
+            self.persist_rollout_items(&[])
+                .await
+                .ok()
+                .flatten()
+                .map(|receipt| RolloutBytePosition {
+                    rollout_id: receipt.rollout_id,
+                    byte_offset: receipt.frontier,
+                })
+        };
         self.services
             .rollout_thread_trace
             .record_protocol_event(&event.msg);
@@ -3142,6 +3181,7 @@ impl Session {
                 // They bypass the parent's history and retain the reviewer's identity.
                 let _ = parent_tx
                     .send(Event {
+                        rollout_origin: None,
                         id: event.id.clone(),
                         msg: EventMsg::PrivateSessionEvent(PrivateSessionEvent {
                             thread_id: self.thread_id,
@@ -4334,7 +4374,7 @@ impl Session {
             .map(RolloutItem::EventMsg)
             .chain(items.into_iter().map(RolloutItem::ResponseItem))
             .collect::<Vec<_>>();
-        let persisted = self.persist_rollout_items(&rollout_items).await;
+        let persisted = self.persist_rollout_items(&rollout_items).await.is_ok();
         drop(settings_guard);
         if persisted && let Some(revision) = mcp_revision {
             self.services
@@ -4380,7 +4420,8 @@ impl Session {
             .set_world_state_baseline(world_state_snapshot);
         // Record the patch after the context it describes is present in model history.
         if let Some(world_state_item) = world_state_item {
-            self.persist_rollout_items(&[RolloutItem::WorldState(world_state_item)])
+            let _ = self
+                .persist_rollout_items(&[RolloutItem::WorldState(world_state_item)])
                 .await;
         }
         Ok(Arc::new(world_state))
@@ -4792,13 +4833,14 @@ impl Session {
         if let Some(delivery) = &communication.delivery {
             delivery.consumed(self.thread_id);
         }
-        self.persist_rollout_items(&[
-            RolloutItem::InterAgentCommunicationMetadata {
-                trigger_turn: communication.trigger_turn,
-            },
-            RolloutItem::ResponseItem(response_item),
-        ])
-        .await;
+        let _ = self
+            .persist_rollout_items(&[
+                RolloutItem::InterAgentCommunicationMetadata {
+                    trigger_turn: communication.trigger_turn,
+                },
+                RolloutItem::ResponseItem(response_item),
+            ])
+            .await;
         drop(boundary);
         self.send_raw_response_items(turn_context, items).await;
     }
@@ -5230,7 +5272,7 @@ impl Session {
             world_state_baseline,
         )) = live_recovery
         else {
-            if self.persist_rollout_items(&rollout_items).await
+            if self.persist_rollout_items(&rollout_items).await.is_ok()
                 && let Some(revision) = mcp_revision
             {
                 self.services
@@ -5678,14 +5720,16 @@ impl Session {
     }
 
     #[tracing::instrument(level = "trace", skip_all, fields(item_count = items.len()))]
-    pub(crate) async fn persist_rollout_items(&self, items: &[RolloutItem]) -> bool {
-        if let Some(live_thread) = self.live_thread()
-            && let Err(e) = live_thread.append_items(items).await
-        {
-            error!("failed to record rollout items: {e:#}");
-            return false;
+    pub(crate) async fn persist_rollout_items(
+        &self,
+        items: &[RolloutItem],
+    ) -> ThreadStoreResult<Option<AppendThreadItemsResult>> {
+        match self.live_thread() {
+            Some(live_thread) => live_thread.append_items(items).await.inspect_err(|error| {
+                error!("failed to record rollout items: {error:#}");
+            }),
+            None => Ok(None),
         }
-        true
     }
 
     pub(crate) async fn clone_history(&self) -> ContextManager {
@@ -5928,7 +5972,8 @@ impl Session {
         }
         // Persist state only after any model-visible context generated from it.
         if let Some(world_state_item) = world_state_item {
-            self.persist_rollout_items(&[RolloutItem::WorldState(world_state_item)])
+            let _ = self
+                .persist_rollout_items(&[RolloutItem::WorldState(world_state_item)])
                 .await;
         }
         // A snapshot-only change does not require a duplicate TurnContext record.
@@ -5951,7 +5996,7 @@ impl Session {
                 thread_settings::applied_event(self).await,
             ));
         }
-        self.persist_rollout_items(&rollout_items).await;
+        let _ = self.persist_rollout_items(&rollout_items).await;
 
         // Advance the persisted-settings baseline even when this turn emitted no model-visible
         // context items.
@@ -6047,7 +6092,8 @@ impl Session {
             response_id.to_string(),
             usage,
         );
-        self.persist_rollout_items(&[RolloutItem::TokenUsageRecord(record)])
+        let _ = self
+            .persist_rollout_items(&[RolloutItem::TokenUsageRecord(record)])
             .await;
     }
 

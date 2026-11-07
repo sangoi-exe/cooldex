@@ -96,6 +96,8 @@ impl LocalSettings {
                 // Merge-safety anchor: bootstrap and legacy config adapters retain the same remembered safety actions.
                 safety_buffering_last_choice: config.tui_safety_buffering_last_choice,
                 safety_buffering_auto_apply: config.tui_safety_buffering_auto_apply,
+                // Merge-safety anchor: bootstrap and runtime-config adapters retain the same resume-window preference.
+                resume_from_last_compaction: config.tui_resume_from_last_compaction,
                 resume_cwd: config.tui_resume_cwd,
                 keymap: config.tui_keymap.clone(),
                 quick_dials: config.tui_quick_dials.clone(),

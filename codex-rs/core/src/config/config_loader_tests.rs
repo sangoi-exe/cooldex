@@ -28,6 +28,7 @@ use codex_config::config_error_from_toml;
 use codex_config::config_error_from_typed_toml;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::ProjectConfig;
+use codex_config::config_toml::ProjectsConfig;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::load_requirements_toml;
 use codex_config::permissions_toml::PermissionProfileToml;
@@ -87,18 +88,234 @@ async fn make_config_for_test(
     tokio::fs::write(
         codex_home.join(CONFIG_TOML_FILE),
         toml::to_string(&ConfigToml {
-            projects: Some(HashMap::from([(
-                project_path.to_string_lossy().to_string(),
-                ProjectConfig {
-                    trust_level: Some(trust_level),
-                },
-            )])),
+            projects: Some(ProjectsConfig {
+                projects: HashMap::from([(
+                    project_path.to_string_lossy().to_string(),
+                    ProjectConfig {
+                        trust_level: Some(trust_level),
+                        permissions: Default::default(),
+                    },
+                )]),
+                ..Default::default()
+            }),
             project_root_markers,
             ..Default::default()
         })
         .expect("serialize config"),
     )
     .await
+}
+
+#[tokio::test]
+async fn operational_builders_initialize_the_appendix_without_changing_main() -> anyhow::Result<()>
+{
+    let temp = tempdir()?;
+    let main = "model = 'example'\n[[skills.config]]\nname = 'demo'\nenabled = true\n[plugins.example]\nenabled = false\n";
+    for validate in [false, true] {
+        let home = temp
+            .path()
+            .join(if validate { "validated" } else { "normal" });
+        std::fs::create_dir_all(&home)?;
+        std::fs::write(home.join(CONFIG_TOML_FILE), main)?;
+        let builder = ConfigBuilder::without_managed_config_for_tests()
+            .codex_home(home.clone())
+            .fallback_cwd(Some(temp.path().to_path_buf()));
+        let config = if validate {
+            builder.build_with_validation(|_, _, _| Ok(())).await?
+        } else {
+            builder.build().await?
+        };
+        let appendix =
+            std::fs::read_to_string(codex_config::loader::user_config_appendix_path(&home))?;
+        assert_eq!(std::fs::read_to_string(home.join(CONFIG_TOML_FILE))?, main);
+        assert!(appendix.contains("name = 'demo'"));
+        assert!(appendix.contains("[plugins.example]"));
+        assert_eq!(
+            config.config_layer_stack.effective_config()["plugins"]["example"]["enabled"].as_bool(),
+            Some(false)
+        );
+    }
+
+    let fresh = temp.path().join("new-home");
+    ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(fresh.clone())
+        .fallback_cwd(Some(temp.path().to_path_buf()))
+        .build()
+        .await?;
+    assert!(codex_config::loader::user_config_appendix_path(&fresh).is_file());
+    assert!(!fresh.join(CONFIG_TOML_FILE).exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn observational_and_ignored_user_builders_do_not_create_an_appendix() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    for ignore in [false, true] {
+        let home = temp
+            .path()
+            .join(if ignore { "ignored" } else { "observed" });
+        std::fs::create_dir_all(&home)?;
+        let main = "model = 'example'\n[plugins.example]\nenabled = true\n";
+        std::fs::write(home.join(CONFIG_TOML_FILE), main)?;
+        let mut overrides = LoaderOverrides::without_managed_config_for_tests();
+        overrides.ignore_user_config = ignore;
+        ConfigBuilder::default()
+            .codex_home(home.clone())
+            .loader_overrides(overrides)
+            .observe_user_config(!ignore)
+            .fallback_cwd(Some(temp.path().to_path_buf()))
+            .build()
+            .await?;
+        assert!(!codex_config::loader::user_config_appendix_path(&home).exists());
+        assert_eq!(std::fs::read_to_string(home.join(CONFIG_TOML_FILE))?, main);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn global_project_trust_uses_discovered_custom_marker_root() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let home = temp.path().join("home");
+    let root = temp.path().join("project");
+    let cwd = root.join("nested");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(cwd.join(".codex"))?;
+    std::fs::write(root.join(".project-root"), "")?;
+    std::fs::write(
+        cwd.join(".codex/config.toml"),
+        "model_reasoning_effort = \"high\"\n",
+    )?;
+    let root_key = TomlValue::String(codex_config::loader::project_trust_key(&root));
+    for (global, root_trust, expected) in [
+        ("trusted", "untrusted", TrustLevel::Untrusted),
+        ("untrusted", "trusted", TrustLevel::Trusted),
+    ] {
+        std::fs::write(
+            home.join(CONFIG_TOML_FILE),
+            format!(
+                "project_root_markers = [\".project-root\"]\n[projects]\ntrust_level = \"{global}\"\n[projects.{root_key}]\ntrust_level = \"{root_trust}\"\n"
+            ),
+        )?;
+        let config = ConfigBuilder::without_managed_config_for_tests()
+            .codex_home(home.clone())
+            .fallback_cwd(Some(cwd.clone()))
+            .build()
+            .await?;
+        let discovery = config.config_layer_stack.project_trust_discovery().unwrap();
+        assert_eq!(discovery.project_root.as_path(), root.as_path());
+        assert_eq!(discovery.admission.trust_level, Some(expected));
+        assert_eq!(config.active_project.trust_level, Some(expected));
+        let child_layer = config.config_layer_stack.all_layers_low_to_high().find(|layer| {
+            matches!(&layer.name, ConfigLayerSource::Project { dot_codex_folder } if dot_codex_folder.as_path() == cwd.join(".codex"))
+        }).unwrap();
+        assert_eq!(child_layer.is_disabled(), expected == TrustLevel::Untrusted);
+    }
+
+    // Without the global setting, preserve the old active-project lookup even
+    // though admission also considers custom project roots.
+    std::fs::write(
+        home.join(CONFIG_TOML_FILE),
+        format!(
+            "project_root_markers = [\".project-root\"]\n[projects.{root_key}]\ntrust_level = \"untrusted\"\n"
+        ),
+    )?;
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(home)
+        .fallback_cwd(Some(cwd))
+        .build()
+        .await?;
+    assert_eq!(
+        config
+            .config_layer_stack
+            .project_trust_discovery()
+            .unwrap()
+            .admission
+            .trust_level,
+        Some(TrustLevel::Untrusted),
+    );
+    assert_eq!(config.active_project.trust_level, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn admitted_project_path_entries_affect_effective_but_not_admission_trust()
+-> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let home = temp.path().join("home");
+    let root = temp.path().join("project");
+    let cwd = root.join("nested");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(root.join(".codex"))?;
+    std::fs::create_dir_all(cwd.join(".codex"))?;
+    std::fs::write(root.join(".project-root"), "")?;
+    let root_key = TomlValue::String(codex_config::loader::project_trust_key(&root));
+    let cwd_key = TomlValue::String(codex_config::loader::project_trust_key(&cwd));
+    std::fs::write(
+        home.join(CONFIG_TOML_FILE),
+        format!(
+            "project_root_markers = [\".project-root\"]\n[projects]\ntrust_level = \"untrusted\"\n[projects.{root_key}]\ntrust_level = \"trusted\"\n"
+        ),
+    )?;
+    std::fs::write(
+        root.join(".codex/config.toml"),
+        format!(
+            "[projects]\ntrust_level = \"trusted\"\n[projects.{cwd_key}]\ntrust_level = \"untrusted\"\n"
+        ),
+    )?;
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(home)
+        .fallback_cwd(Some(cwd))
+        .build()
+        .await?;
+    let discovery = config.config_layer_stack.project_trust_discovery().unwrap();
+    assert_eq!(discovery.admission.trust_level, Some(TrustLevel::Trusted));
+    assert_eq!(
+        config.active_project.trust_level,
+        Some(TrustLevel::Untrusted)
+    );
+    assert!(
+        config
+            .config_layer_stack
+            .startup_warnings()
+            .unwrap()
+            .iter()
+            .any(|warning| warning.contains("projects.trust_level"))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn project_trust_discovery_distinguishes_skipped_and_undecided() -> anyhow::Result<()> {
+    let temp = tempdir()?;
+    let options = LoaderOverrides::without_managed_config_for_tests();
+    let skipped = load_config_layers_state(
+        LOCAL_FS.as_ref(),
+        temp.path(),
+        None,
+        &[],
+        options.clone(),
+        &codex_config::NoopThreadConfigLoader,
+    )
+    .await?;
+    assert!(skipped.project_trust_discovery().is_none());
+    let discovered = load_config_layers_state(
+        LOCAL_FS.as_ref(),
+        temp.path(),
+        Some(AbsolutePathBuf::from_absolute_path(temp.path())?),
+        &[],
+        options,
+        &codex_config::NoopThreadConfigLoader,
+    )
+    .await?;
+    assert_eq!(
+        discovered
+            .project_trust_discovery()
+            .unwrap()
+            .admission
+            .trust_level,
+        None
+    );
+    Ok(())
 }
 
 async fn write_linked_worktree_pointer(
@@ -4297,12 +4514,16 @@ async fn project_trust_does_not_match_configured_alias_for_canonical_cwd() -> st
     tokio::fs::write(
         codex_home.join(CONFIG_TOML_FILE),
         toml::to_string(&ConfigToml {
-            projects: Some(HashMap::from([(
-                alias_root.to_string_lossy().to_string(),
-                ProjectConfig {
-                    trust_level: Some(TrustLevel::Trusted),
-                },
-            )])),
+            projects: Some(ProjectsConfig {
+                projects: HashMap::from([(
+                    alias_root.to_string_lossy().to_string(),
+                    ProjectConfig {
+                        trust_level: Some(TrustLevel::Trusted),
+                        permissions: Default::default(),
+                    },
+                )]),
+                ..Default::default()
+            }),
             ..Default::default()
         })
         .expect("serialize config"),

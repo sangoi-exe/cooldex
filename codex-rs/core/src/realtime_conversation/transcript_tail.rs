@@ -45,7 +45,7 @@ pub(super) async fn record(session: &Session, text: String) -> std::io::Result<(
             model_context_window: turn.model_context_window(),
             collaboration_mode_kind: turn.mode(),
         });
-        session
+        let _ = session
             .persist_rollout_items(&[RolloutItem::EventMsg(started)])
             .await;
         session
@@ -85,7 +85,7 @@ pub(super) async fn record(session: &Session, text: String) -> std::io::Result<(
     }
     // Persist the complete history record without advertising a running UI turn
     // or completing the model task that may still be streaming.
-    session
+    let _ = session
         .persist_rollout_items(
             &events
                 .into_iter()

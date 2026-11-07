@@ -31,6 +31,7 @@ pub(super) struct PreparedFreshSession {
     pub(super) started: AppServerStartedThread,
     pub(super) config: Config,
     pub(super) local_settings: crate::local_settings::LocalSettings,
+    pub(super) trust: crate::config_update::ProjectTrustObservation,
 }
 
 /// Reports whether a loaded-thread backfill completed and which descendants already had their
@@ -42,6 +43,24 @@ pub(super) struct LoadedSubagentBackfill {
 }
 
 impl App {
+    pub(super) async fn deliver_project_trust_observation(
+        &mut self,
+        app_server: &AppServerSession,
+        trust: crate::config_update::ProjectTrustObservation,
+        cwd: &Path,
+    ) {
+        match trust.resolve(app_server.request_handle(), cwd).await {
+            Ok(notices) => {
+                for notice in notices {
+                    self.chat_widget.add_info_message(notice, /*hint*/ None);
+                }
+            }
+            Err(error) => self
+                .chat_widget
+                .add_warning_message(format!("Unable to check folder trust: {error:#}")),
+        }
+    }
+
     pub(super) async fn open_agent_picker(&mut self, app_server: &mut AppServerSession) {
         let backfill = if self.primary_thread_id.is_none() {
             self.backfill_loaded_subagent_threads(app_server).await
@@ -409,6 +428,10 @@ impl App {
                 (started.session, started.turns, true)
             }
             Err(resume_err) => {
+                // Merge-safety anchor: a selected window must not widen to full history after a failed resume.
+                if self.local_settings.tui.resume_from_last_compaction {
+                    return Err(resume_err);
+                }
                 tracing::warn!(
                     thread_id = %thread_id,
                     error = %resume_err,
@@ -942,6 +965,7 @@ impl App {
             self.pending_app_server_requests = previous_pending;
         }
         self.pending_startup_thread_start = false;
+        self.pending_startup_trust = None;
         self.pending_server_version_notice = None;
         self.chat_widget.set_pending_thread_approvals(Vec::new());
         self.sync_active_agent_label();
@@ -983,6 +1007,7 @@ impl App {
             .set_queue_submissions_until_session_configured(/*queue*/ false);
         match result {
             Ok(started) => {
+                let trust_cwd = started.session.cwd.to_path_buf();
                 self.chat_widget.mark_fresh_task_for_sparkle(&started);
                 let thread_id = started.session.thread_id;
                 if started.task_tools_available {
@@ -1048,6 +1073,10 @@ impl App {
                 }
                 self.enqueue_primary_thread_session(started.session, started.turns)
                     .await?;
+                if let Some(trust) = self.pending_startup_trust.take() {
+                    self.deliver_project_trust_observation(app_server, trust, &trust_cwd)
+                        .await;
+                }
                 self.apply_backend_banner_fallback(app_server).await;
                 if let Some(notice) = self.pending_server_version_notice.take() {
                     self.chat_widget.add_server_version_warning(notice);
@@ -1093,10 +1122,11 @@ impl App {
         }
         // Dismissing the initial agents overview can expose /new before any folder consent.
         // Resolve trust before loading defaults and applying explicit permission choices.
+        let mut trust = crate::config_update::ProjectTrustObservation::Deferred;
         if self.current_displayed_thread_id().is_none() {
             let mut config = self.chat_widget.config_ref().clone();
             let cwd = config.cwd.to_path_buf();
-            if let Err(control) = self
+            match self
                 .confirm_directory_trust(
                     tui,
                     app_server,
@@ -1107,27 +1137,69 @@ impl App {
                 )
                 .await
             {
-                if matches!(control, AppRunControl::Exit(_)) {
-                    self.app_event_tx.send(AppEvent::Exit(ExitMode::Immediate));
+                Ok(confirmation) => trust = confirmation.observation,
+                Err(control) => {
+                    if matches!(control, AppRunControl::Exit(_)) {
+                        self.app_event_tx.send(AppEvent::Exit(ExitMode::Immediate));
+                    }
+                    return;
                 }
-                return;
             }
         }
         // Start a fresh in-memory session while preserving resumability via persisted rollout
         // history. If an initial message is provided, `enqueue_primary_thread_session` suppresses it
         // until the new session is configured and any replayed turns have been rendered.
-        let (config, local_settings) = match self.load_new_session_config(app_server).await {
-            Ok(config) => config,
-            Err(err) => {
-                if let Some(message) = initial_user_message {
-                    self.chat_widget.restore_user_message_to_composer(message);
+        let (config, local_settings, defaults) =
+            match self.load_new_session_config(app_server).await {
+                Ok(config) => config,
+                Err(err) => {
+                    if let Some(message) = initial_user_message {
+                        self.chat_widget.restore_user_message_to_composer(message);
+                    }
+                    self.chat_widget
+                        .add_error_message(format!("Failed to read new session defaults: {err}"));
+                    tui.frame_requester().schedule_frame();
+                    return;
                 }
-                self.chat_widget
-                    .add_error_message(format!("Failed to read new session defaults: {err}"));
-                tui.frame_requester().schedule_frame();
-                return;
+            };
+        if matches!(
+            &trust,
+            crate::config_update::ProjectTrustObservation::Deferred
+        ) {
+            trust = match defaults.as_ref() {
+                Some(defaults) => match defaults.project_trust_observation() {
+                    Ok(observation) => observation,
+                    Err(error) => {
+                        self.chat_widget
+                            .add_error_message(format!("Unable to check folder trust: {error:#}"));
+                        if let Some(message) = initial_user_message {
+                            self.chat_widget.restore_user_message_to_composer(message);
+                        }
+                        tui.frame_requester().schedule_frame();
+                        return;
+                    }
+                },
+                None => crate::config_update::ProjectTrustObservation::ConfigReadUnsupported,
+            };
+        }
+        if !app_server.uses_remote_workspace()
+            && matches!(
+                &trust,
+                crate::config_update::ProjectTrustObservation::Deferred
+            )
+            && let Err(error) = trust
+                .observe(app_server.request_handle(), config.cwd.as_path())
+                .await
+        {
+            self.chat_widget
+                .add_error_message(format!("Unable to check folder trust: {error:#}"));
+            if let Some(message) = initial_user_message {
+                self.chat_widget.restore_user_message_to_composer(message);
             }
-        };
+            tui.frame_requester().schedule_frame();
+            return;
+        }
+        let sandbox_choices = self.sandbox_choices_for_new_thread(&config);
         match app_server
             .start_thread_with_session_start_source(
                 &self.local_settings,
@@ -1135,6 +1207,7 @@ impl App {
                 session_start_source,
                 /*remote_cwd_override*/ None,
                 /*selected_profile*/ None,
+                &sandbox_choices,
             )
             .await
         {
@@ -1146,6 +1219,7 @@ impl App {
                         started,
                         config,
                         local_settings,
+                        trust,
                     },
                     ThreadAttachPresentation::Fresh,
                     initial_user_message,
@@ -1178,7 +1252,9 @@ impl App {
             mut started,
             config,
             local_settings,
+            trust,
         } = prepared;
+        let trust_cwd = started.session.cwd.to_path_buf();
         if let Some(thread_id) = self.current_displayed_thread_id()
             && let Some(blank) = self.agents_overview.blank_sessions.get_mut(&thread_id)
         {
@@ -1231,8 +1307,12 @@ impl App {
             self.chat_widget.add_error_message(format!(
                 "Failed to attach to fresh app-server thread: {err}"
             ));
-        } else if let Some(err) = name_error {
-            self.chat_widget.add_error_message(err);
+        } else {
+            self.deliver_project_trust_observation(app_server, trust, &trust_cwd)
+                .await;
+            if let Some(err) = name_error {
+                self.chat_widget.add_error_message(err);
+            }
         }
     }
 
@@ -1503,6 +1583,7 @@ impl App {
             read_only,
             history_notice,
             provider_error,
+            trust,
         } = prepared;
         if backend_id != app_server.backend_id() {
             self.add_session_picker_error(
@@ -1512,6 +1593,7 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         let resumed_thread_id = resumed.session.thread_id;
+        let trust_cwd = resumed.session.cwd.to_path_buf();
         let retained_input = ((self.chat_widget.is_external_writer_view()
             || self.chat_widget.has_provider_error())
             && self.chat_widget.thread_id() == Some(resumed_thread_id))
@@ -1538,6 +1620,8 @@ impl App {
             .await
         {
             Ok(()) => {
+                self.deliver_project_trust_observation(app_server, trust, &trust_cwd)
+                    .await;
                 if let Some(mut input) = retained_input {
                     // A successful resume is the authority for clearing the old rejection.
                     input.provider_error = None;

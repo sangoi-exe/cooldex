@@ -1,12 +1,11 @@
 ---
 source: tui/src/onboarding/trust_directory.rs
-expression: "terminal.backend().to_string().replace('\\\\', \"/\")"
+expression: "terminal.backend().to_string().lines().map(str::trim_end).collect::<Vec<_>>().join(\"\\n\").replace('\\\\',\n\"/\")"
 ---
   Folder access
-  Note: You’re in a subdirectory of a 
-  Git project. Trusting will apply to 
-  the repository root:                
-  workspace/…/repository              
+  workspace/…/repository/checkout
+  Trust will apply to this directory:
+  workspace/…/repository
   Trust this folder? Codex can read,
   edit, and run files here, subject to
   your permission settings. Folder
@@ -15,6 +14,6 @@ expression: "terminal.backend().to_string().replace('\\\\', \"/\")"
   Continue only if you trust these
   files. Your trust decision will be
   saved.
-› 1. Trust and continue                 
+› 1. Trust and continue
   2. Quit
   enter continue · esc quit

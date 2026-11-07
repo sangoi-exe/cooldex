@@ -3,6 +3,9 @@
 use super::super::skills_extension::CatalogSkillProvider;
 use super::*;
 use codex_config::ScopedSkillsConfig;
+use codex_config::SkillConfigRule;
+use codex_config::SkillConfigRuleSelector;
+use codex_config::SkillConfigRules;
 use codex_exec_server::RemoteEnvironmentOptions;
 use codex_features::Feature;
 use codex_skills_extension::SkillProviders;
@@ -80,6 +83,12 @@ async fn required_environment_skill_gates_inference(availability: Availability) 
             max_context_tokens: None,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: SkillConfigRules {
+                entries: vec![SkillConfigRule {
+                    selector: SkillConfigRuleSelector::Name("review".to_string()),
+                    enabled: true,
+                }],
+            },
             shadow_selection_enabled: false,
         },
     );

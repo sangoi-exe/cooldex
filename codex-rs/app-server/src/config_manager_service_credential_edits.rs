@@ -261,7 +261,7 @@ impl CredentialProviderEdits {
     }
 }
 
-fn config_edit_at_path(
+pub(super) fn config_edit_at_path(
     config: &TomlValue,
     segments: Vec<String>,
 ) -> Result<ConfigEdit, ConfigManagerError> {

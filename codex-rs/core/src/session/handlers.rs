@@ -71,6 +71,7 @@ pub async fn clean_background_terminals(sess: &Arc<Session>) {
 pub async fn realtime_conversation_list_voices(sess: &Session, sub_id: String) {
     sess.send_event_raw(Event {
         id: sub_id,
+        rollout_origin: None,
         msg: EventMsg::RealtimeConversationListVoicesResponse(
             RealtimeConversationListVoicesResponseEvent {
                 voices: RealtimeVoicesList::builtin(),
@@ -232,6 +233,7 @@ impl Session {
             tracing::warn!("{message}");
             self.send_event_raw(Event {
                 id: turn_id.unwrap_or(approval_id),
+                rollout_origin: None,
                 msg: EventMsg::Warning(WarningEvent { message }),
             })
             .await;
@@ -323,6 +325,7 @@ pub async fn set_thread_memory_mode(sess: &Arc<Session>, sub_id: String, mode: T
         warn!("Failed to persist thread memory mode update to rollout: {err}");
         let event = Event {
             id: sub_id,
+            rollout_origin: None,
             msg: EventMsg::Error(ErrorEvent {
                 misalignment: None,
                 message: err.to_string(),
@@ -434,6 +437,7 @@ pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
         warn!("failed to shutdown thread persistence: {e}");
         let event = Event {
             id: sub_id.clone(),
+            rollout_origin: None,
             msg: EventMsg::Error(ErrorEvent {
                 misalignment: None,
                 message: "Failed to shutdown thread persistence".to_string(),
@@ -445,6 +449,7 @@ pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
 
     let event = Event {
         id: sub_id,
+        rollout_origin: None,
         msg: EventMsg::ShutdownComplete,
     };
     sess.services
@@ -494,6 +499,7 @@ pub async fn review(
         Err(err) => {
             let event = Event {
                 id: sub_id,
+                rollout_origin: None,
                 msg: EventMsg::Error(ErrorEvent {
                     misalignment: None,
                     message: err.to_string(),
@@ -598,6 +604,7 @@ pub(super) async fn submission_loop(
                     {
                         sess.send_event_raw(Event {
                             id: sub.id.clone(),
+                            rollout_origin: None,
                             msg: EventMsg::Error(ErrorEvent {
                                 misalignment: None,
                                 message: err.to_string(),
@@ -727,6 +734,7 @@ pub(super) async fn submission_loop(
                             } else {
                                 sess.send_event_raw(Event {
                                     id: sub.id.clone(),
+                                    rollout_origin: None,
                                     msg: EventMsg::Error(ErrorEvent {
                                         misalignment: None,
                                         message,

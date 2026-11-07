@@ -13,6 +13,7 @@ mod imp {
     use std::time::Duration;
     use std::time::Instant;
 
+    use codex_features::ComputerUseConfigToml;
     use rand::RngCore as _;
     use rand::TryRngCore;
     use rand::rngs::OsRng;
@@ -29,8 +30,6 @@ mod imp {
     use crate::protocol::SCREENSHOT_VIEWPORT_HEIGHT;
     use crate::protocol::SCREENSHOT_VIEWPORT_WIDTH;
 
-    const DEFAULT_DISPLAY_READY_TIMEOUT: Duration = Duration::from_secs(5);
-    const DEFAULT_SHUTDOWN_GRACE_PERIOD: Duration = Duration::from_secs(2);
     const SESSION_DIR_MODE: u32 = 0o700;
     const XAUTHORITY_MODE: u32 = 0o600;
     const XAUTHORITY_PROTOCOL_NAME: &str = "MIT-MAGIC-COOKIE-1";
@@ -50,8 +49,8 @@ mod imp {
     impl Default for DesktopCommandPaths {
         fn default() -> Self {
             Self {
-                xvfb: PathBuf::from("Xvfb"),
-                openbox: PathBuf::from("openbox"),
+                xvfb: PathBuf::from(ComputerUseConfigToml::DEFAULT_XVFB),
+                openbox: PathBuf::from(ComputerUseConfigToml::DEFAULT_OPENBOX),
             }
         }
     }
@@ -69,8 +68,12 @@ mod imp {
             Self {
                 command_paths: DesktopCommandPaths::default(),
                 temp_root: std::env::temp_dir().join("codex-computer-use"),
-                display_ready_timeout: DEFAULT_DISPLAY_READY_TIMEOUT,
-                shutdown_grace_period: DEFAULT_SHUTDOWN_GRACE_PERIOD,
+                display_ready_timeout: Duration::from_millis(
+                    ComputerUseConfigToml::DEFAULT_DISPLAY_READY_TIMEOUT_MS,
+                ),
+                shutdown_grace_period: Duration::from_millis(
+                    ComputerUseConfigToml::DEFAULT_SHUTDOWN_GRACE_PERIOD_MS,
+                ),
             }
         }
     }
@@ -489,6 +492,8 @@ mod imp {
     use std::path::PathBuf;
     use std::time::Duration;
 
+    use codex_features::ComputerUseConfigToml;
+
     use crate::protocol::ComputerUseError;
     use crate::protocol::ComputerUseErrorCode;
     use crate::protocol::DesktopEnvironment;
@@ -502,8 +507,8 @@ mod imp {
     impl Default for DesktopCommandPaths {
         fn default() -> Self {
             Self {
-                xvfb: PathBuf::from("Xvfb"),
-                openbox: PathBuf::from("openbox"),
+                xvfb: PathBuf::from(ComputerUseConfigToml::DEFAULT_XVFB),
+                openbox: PathBuf::from(ComputerUseConfigToml::DEFAULT_OPENBOX),
             }
         }
     }
@@ -521,8 +526,12 @@ mod imp {
             Self {
                 command_paths: DesktopCommandPaths::default(),
                 temp_root: std::env::temp_dir().join("codex-computer-use"),
-                display_ready_timeout: Duration::from_secs(5),
-                shutdown_grace_period: Duration::from_secs(2),
+                display_ready_timeout: Duration::from_millis(
+                    ComputerUseConfigToml::DEFAULT_DISPLAY_READY_TIMEOUT_MS,
+                ),
+                shutdown_grace_period: Duration::from_millis(
+                    ComputerUseConfigToml::DEFAULT_SHUTDOWN_GRACE_PERIOD_MS,
+                ),
             }
         }
     }

@@ -39,6 +39,7 @@ async fn frozen_cloud_skills_with_named_executor_request_history() -> Result<()>
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: enabled_skill_rules(&["demo:work"]),
             shadow_selection_enabled: false,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         },

@@ -46,6 +46,7 @@ pub(super) async fn emit_update(
     tx_event
         .send(Event {
             id: submit_id.to_string(),
+            rollout_origin: None,
             msg: EventMsg::McpStartupUpdate(update),
         })
         .await

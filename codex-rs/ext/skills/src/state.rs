@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use tokio::sync::Mutex as AsyncMutex;
 
+use codex_config::SkillConfigRules;
 use codex_exec_server::EnvironmentAccessKey;
 use codex_extension_api::CatalogRefreshBackoff;
 use codex_extension_api::ExtensionData;
@@ -124,8 +125,15 @@ impl SkillsThreadState {
         cloud: Option<SkillCatalog>,
         executor: SkillCatalog,
         discovery_v2: bool,
+        skill_config_rules: &SkillConfigRules,
     ) -> SkillStepCatalog {
-        let mut step = SkillStepCatalog::new(cloud, executor, discovery_v2, Default::default());
+        let mut step = SkillStepCatalog::new(
+            cloud,
+            executor,
+            discovery_v2,
+            Default::default(),
+            skill_config_rules,
+        );
         step.aliases = self.aliases.capture(
             step.merged
                 .entries

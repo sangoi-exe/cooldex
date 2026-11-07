@@ -72,7 +72,7 @@ async fn cloud_preference_preserves_aliases_reads_and_executor_fallback() -> Tes
         let thread_store = ExtensionData::new("thread");
         let config = TestConfig {
             cloud_skill_enabled: cloud_enabled,
-            ..default_config()
+            ..config_with_enabled_skills(executor_entries.iter().map(|entry| &entry.name))
         };
         registry.thread_lifecycle_contributors()[0]
             .on_thread_start(ThreadStartInput {

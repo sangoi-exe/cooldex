@@ -117,6 +117,8 @@ async fn cloud_skills_reuse_cache_and_invalidate_on_connection_or_auth_change() 
             max_context_tokens: None,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            // Merge-safety anchor: lifecycle transitions retain opt-ins for both fixture identities.
+            skill_config_rules: enabled_skill_rules(["calendar:demo", "gmail:demo"]),
             shadow_selection_enabled: false,
         },
     );

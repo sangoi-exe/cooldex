@@ -6,8 +6,7 @@ expression: "terminal.backend().to_string().lines().map(str::trim_end).collect::
   Folder access
   /srv/remote/project/nested
 
-  Note: You’re in a subdirectory of a Git project. Trusting will
-  apply to the repository root:
+  Trust will apply to this directory:
   /srv/remote/project
 
   Trust this folder? Codex can read, edit, and run files here,

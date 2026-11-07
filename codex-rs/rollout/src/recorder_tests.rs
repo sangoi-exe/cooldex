@@ -111,6 +111,29 @@ fn read_rollout_lines(path: &Path) -> std::io::Result<Vec<RolloutLine>> {
         .collect()
 }
 
+fn assert_record_spans(
+    bytes: &[u8],
+    spans: &[RolloutRecordSpan],
+    items: &[RolloutItem],
+) -> std::io::Result<()> {
+    assert_eq!(spans.len(), items.len());
+    for (span, item) in spans.iter().zip(items) {
+        let start = usize::try_from(span.byte_start).expect("record start fits usize");
+        let end = usize::try_from(span.byte_end).expect("record end fits usize");
+        assert!(start == 0 || bytes[start - 1] == b'\n');
+        let record = &bytes[start..end];
+        assert_eq!(record.last(), Some(&b'\n'));
+        assert_eq!(record.iter().filter(|byte| **byte == b'\n').count(), 1);
+        let decoded = crate::parse_rollout_line_bytes(record)?;
+        assert_eq!(decoded.ordinal, span.ordinal);
+        assert_eq!(
+            serde_json::to_value(decoded.item)?,
+            serde_json::to_value(item)?
+        );
+    }
+    Ok(())
+}
+
 fn write_session_file(root: &Path, ts: &str, uuid: Uuid) -> std::io::Result<PathBuf> {
     let day_dir = root.join("sessions/2025/01/03");
     fs::create_dir_all(&day_dir)?;
@@ -805,6 +828,215 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
 }
 
 #[tokio::test]
+async fn recorder_acknowledges_exact_jsonl_record_spans() -> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::new(
+            ThreadId::new(),
+            /*forked_from_id*/ None,
+            /*parent_thread_id*/ None,
+            SessionSource::Exec,
+            /*thread_source*/ None,
+            "test_originator".to_string(),
+            BaseInstructions::default(),
+            Vec::new(),
+        )
+        .with_history_mode(ThreadHistoryMode::Paginated),
+    )
+    .await?;
+    let prior = agent_message_item("queued before the request");
+    let requested = [
+        agent_message_item("São Paulo 🦀\nsecond line"),
+        agent_message_item("another record"),
+    ];
+    recorder.record_canonical_items(&[prior.clone()]).await?;
+    let result = recorder
+        .record_canonical_items_and_flush(&requested)
+        .await?;
+    let bytes = fs::read(recorder.rollout_path())?;
+
+    let metadata_end = bytes.iter().position(|byte| *byte == b'\n').unwrap() + 1;
+    let prior_end = metadata_end
+        + bytes[metadata_end..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap()
+        + 1;
+    let metadata = crate::parse_rollout_line_bytes(&bytes[..metadata_end])?;
+    assert!(matches!(metadata.item, RolloutItem::SessionMeta(_)));
+    assert_eq!(metadata.ordinal, Some(0));
+    let prior_record = crate::parse_rollout_line_bytes(&bytes[metadata_end..prior_end])?;
+    assert_eq!(prior_record.ordinal, Some(1));
+    assert_eq!(
+        serde_json::to_value(prior_record.item)?,
+        serde_json::to_value(prior)?
+    );
+    assert_eq!(result.records[0].byte_start, prior_end as u64);
+    assert_eq!(result.records[0].ordinal, Some(2));
+    assert_eq!(result.records[1].byte_start, result.records[0].byte_end);
+    assert_eq!(result.records[1].ordinal, Some(3));
+    assert_eq!(result.frontier, bytes.len() as u64);
+    assert_eq!(result.records[1].byte_end, result.frontier);
+    assert!(
+        bytes
+            .windows("São".len())
+            .any(|part| part == "São".as_bytes())
+    );
+    assert!(bytes.windows(2).any(|part| part == b"\\n"));
+    assert_record_spans(&bytes, &result.records, &requested)?;
+
+    let later = recorder
+        .record_canonical_items_and_flush(&[agent_message_item("after the captured frontier")])
+        .await?;
+    assert!(later.frontier > result.frontier);
+    let (loaded, thread_id, parse_errors) = RolloutRecorder::load_rollout_items_with_positions(
+        recorder.rollout_path(),
+        Some(result.frontier),
+    )
+    .await?;
+    assert!(thread_id.is_some());
+    assert_eq!(parse_errors, 0);
+    assert_eq!(loaded.len(), 4);
+    assert_eq!(
+        loaded[2..].iter().map(|(span, _)| span).collect::<Vec<_>>(),
+        result.records.iter().collect::<Vec<_>>()
+    );
+    assert_eq!(
+        serde_json::to_value(loaded[2..].iter().map(|(_, item)| item).collect::<Vec<_>>())?,
+        serde_json::to_value(&requested)?
+    );
+
+    recorder.shutdown().await
+}
+
+#[tokio::test]
+async fn recorder_empty_acknowledged_append_observes_queued_work_without_creating_empty_rollout()
+-> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::new(
+            ThreadId::new(),
+            /*forked_from_id*/ None,
+            /*parent_thread_id*/ None,
+            SessionSource::Exec,
+            /*thread_source*/ None,
+            "test_originator".to_string(),
+            BaseInstructions::default(),
+            Vec::new(),
+        ),
+    )
+    .await?;
+    let empty = recorder.record_canonical_items_and_flush(&[]).await?;
+    assert_eq!(empty.records, Vec::new());
+    assert_eq!(empty.frontier, 0);
+    assert!(!recorder.rollout_path().exists());
+
+    recorder
+        .record_canonical_items(&[agent_message_item("prior queued work")])
+        .await?;
+    let observed = recorder.record_canonical_items_and_flush(&[]).await?;
+    let bytes = fs::read(recorder.rollout_path())?;
+    assert_eq!(observed.records, Vec::new());
+    assert_eq!(observed.frontier, bytes.len() as u64);
+    assert!(
+        bytes
+            .windows(b"prior queued work".len())
+            .any(|part| part == b"prior queued work")
+    );
+    assert_eq!(
+        recorder.record_canonical_items_and_flush(&[]).await?,
+        observed
+    );
+    recorder
+        .record_canonical_items(&[agent_message_item("queued after materialization")])
+        .await?;
+    let later = recorder.record_canonical_items_and_flush(&[]).await?;
+    let later_bytes = fs::read(recorder.rollout_path())?;
+    assert!(later.records.is_empty());
+    assert!(later.frontier > observed.frontier);
+    assert_eq!(later.frontier, later_bytes.len() as u64);
+
+    recorder.shutdown().await
+}
+
+#[tokio::test]
+async fn recorder_acknowledged_append_preserves_legacy_missing_ordinals() -> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::new(
+            ThreadId::new(),
+            /*forked_from_id*/ None,
+            /*parent_thread_id*/ None,
+            SessionSource::Exec,
+            /*thread_source*/ None,
+            "test_originator".to_string(),
+            BaseInstructions::default(),
+            Vec::new(),
+        ),
+    )
+    .await?;
+    let items = [agent_message_item("legacy")];
+    let result = recorder.record_canonical_items_and_flush(&items).await?;
+    let bytes = fs::read(recorder.rollout_path())?;
+    assert_eq!(result.records[0].ordinal, None);
+    assert_eq!(result.frontier, bytes.len() as u64);
+    let values = String::from_utf8(bytes.clone())
+        .expect("JSONL is UTF-8")
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(values.iter().all(|value| value.get("ordinal").is_none()));
+    assert_record_spans(&bytes, &result.records, &items)?;
+    let (loaded, _, parse_errors) = RolloutRecorder::load_rollout_items_with_positions(
+        recorder.rollout_path(),
+        Some(result.frontier),
+    )
+    .await?;
+    assert_eq!(parse_errors, 0);
+    assert_eq!(loaded.last().map(|(span, _)| span), result.records.first());
+
+    recorder.shutdown().await
+}
+
+#[tokio::test]
+async fn resumed_acknowledged_append_starts_after_repaired_existing_stream() -> std::io::Result<()>
+{
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let rollout_path = home.path().join("rollout.jsonl");
+    write_paginated_rollout(&rollout_path, ThreadId::new(), &[4])?;
+    let original = fs::read(&rollout_path)?;
+    fs::write(&rollout_path, &original[..original.len() - 1])?;
+    let recorder =
+        RolloutRecorder::new(&config, RolloutRecorderParams::resume(rollout_path.clone())).await?;
+    assert_eq!(fs::read(&rollout_path)?, original);
+    assert_eq!(
+        recorder
+            .record_canonical_items_and_flush(&[])
+            .await?
+            .frontier,
+        original.len() as u64
+    );
+
+    let items = [agent_message_item("after resume")];
+    let result = recorder.record_canonical_items_and_flush(&items).await?;
+    let bytes = fs::read(&rollout_path)?;
+    assert_eq!(result.records[0].byte_start, original.len() as u64);
+    assert_eq!(result.records[0].ordinal, Some(5));
+    assert_eq!(result.records[0].byte_end, result.frontier);
+    assert_eq!(result.frontier, bytes.len() as u64);
+    assert_record_spans(&bytes, &result.records, &items)?;
+
+    recorder.shutdown().await
+}
+
+#[tokio::test]
 async fn referenced_paginated_rollout_starts_at_history_cutoff_and_resumes() -> std::io::Result<()>
 {
     let home = TempDir::new().expect("temp dir");
@@ -1035,15 +1267,163 @@ async fn persist_reports_filesystem_error_and_retries_buffered_items() -> std::i
 }
 
 #[tokio::test]
+async fn failed_acknowledged_append_returns_no_spans_and_keeps_items_buffered()
+-> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::new(
+            ThreadId::new(),
+            /*forked_from_id*/ None,
+            /*parent_thread_id*/ None,
+            SessionSource::Exec,
+            /*thread_source*/ None,
+            "test_originator".to_string(),
+            BaseInstructions::default(),
+            Vec::new(),
+        ),
+    )
+    .await?;
+    let blocker = home.path().join("sessions");
+    File::create(&blocker)?;
+    let error = recorder
+        .record_canonical_items_and_flush(&[agent_message_item("buffered after failure")])
+        .await
+        .expect_err("blocked sessions directory should fail the append");
+    assert_ne!(error.kind(), std::io::ErrorKind::Interrupted);
+    assert!(!recorder.rollout_path().exists());
+
+    fs::remove_file(blocker)?;
+    let recovered = recorder.record_canonical_items_and_flush(&[]).await?;
+    assert!(recovered.records.is_empty());
+    let bytes = fs::read(recorder.rollout_path())?;
+    assert_eq!(recovered.frontier, bytes.len() as u64);
+    let lines = read_rollout_lines(recorder.rollout_path())?;
+    assert_eq!(lines.len(), 2);
+    assert_eq!(
+        serde_json::to_value(&lines[1].item)?,
+        serde_json::to_value(agent_message_item("buffered after failure"))?
+    );
+
+    let items = [agent_message_item("next request")];
+    let next = recorder.record_canonical_items_and_flush(&items).await?;
+    let bytes = fs::read(recorder.rollout_path())?;
+    assert_eq!(next.records[0].byte_start, recovered.frontier);
+    assert_eq!(next.frontier, bytes.len() as u64);
+    assert_record_spans(&bytes, &next.records, &items)?;
+    recorder.shutdown().await
+}
+
+#[tokio::test]
+async fn failed_acknowledged_append_does_not_acknowledge_a_written_prefix() -> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let rollout_path = home.path().join("rollout.jsonl");
+    write_paginated_rollout(&rollout_path, ThreadId::new(), &[u64::MAX - 1])?;
+    let recorder =
+        RolloutRecorder::new(&config, RolloutRecorderParams::resume(rollout_path.clone())).await?;
+    let items = [
+        agent_message_item("written prefix"),
+        agent_message_item("buffered suffix"),
+    ];
+    let error = recorder
+        .record_canonical_items_and_flush(&items)
+        .await
+        .expect_err("ordinal overflow should fail the whole acknowledgment");
+    assert!(error.to_string().contains("overflow"));
+    let bytes_after_failure = fs::read(&rollout_path)?;
+    let lines = read_rollout_lines(&rollout_path)?;
+    assert_eq!(lines.len(), 3);
+    assert_eq!(lines[2].ordinal, Some(u64::MAX));
+    assert_eq!(
+        serde_json::to_value(&lines[2].item)?,
+        serde_json::to_value(&items[0])?
+    );
+    assert!(recorder.flush().await.is_err());
+    assert_eq!(fs::read(&rollout_path)?, bytes_after_failure);
+    Ok(())
+}
+
+#[tokio::test]
+async fn acknowledged_append_retains_successful_prefix_spans_across_writer_retry()
+-> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let rollout_path = home.path().join("rollout.jsonl");
+    write_paginated_rollout(&rollout_path, ThreadId::new(), &[])?;
+    let initial_bytes = fs::read(&rollout_path)?;
+    let (_, mut writer, ordinal_state) =
+        open_rollout_for_append(&rollout_path, /*writer_lock*/ None).await?;
+    writer.fail_after_successes = Some(2);
+    let mut state = RolloutWriterState {
+        writer: Some(writer),
+        deferred_creation: false,
+        pending_items: Vec::new(),
+        meta: None,
+        cwd: home.path().to_path_buf(),
+        rollout_path: rollout_path.clone(),
+        ordinal_state,
+        last_logged_error: None,
+    };
+    let prior = agent_message_item("earlier buffered record");
+    state.add_items(vec![prior.clone()]);
+    let requested = [
+        agent_message_item("request prefix"),
+        agent_message_item("request suffix"),
+    ];
+    let (tx, rx) = mpsc::channel(1);
+    let writer_task = tokio::spawn(rollout_writer(state, rx));
+    let (ack, result) = oneshot::channel();
+    tx.send(RolloutCmd::AppendAndFlush {
+        items: requested.to_vec(),
+        ack,
+    })
+    .await
+    .expect("queue acknowledged append");
+    let result = result.await.expect("receive append acknowledgment")?;
+    let bytes = fs::read(&rollout_path)?;
+    let prior_start = initial_bytes.len();
+    let prior_end = prior_start
+        + bytes[prior_start..]
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .unwrap()
+        + 1;
+    let prior_line = crate::parse_rollout_line_bytes(&bytes[prior_start..prior_end])?;
+    assert_eq!(prior_line.ordinal, Some(1));
+    assert_eq!(
+        serde_json::to_value(prior_line.item)?,
+        serde_json::to_value(prior)?
+    );
+    assert_eq!(result.records[0].byte_start, prior_end as u64);
+    assert_eq!(result.records[0].ordinal, Some(2));
+    assert_eq!(result.records[1].byte_start, result.records[0].byte_end);
+    assert_eq!(result.records[1].ordinal, Some(3));
+    assert_eq!(result.records[1].byte_end, result.frontier);
+    assert_eq!(result.frontier, bytes.len() as u64);
+    assert_eq!(read_rollout_lines(&rollout_path)?.len(), 4);
+    assert_record_spans(&bytes, &result.records, &requested)?;
+
+    let (ack, shutdown) = oneshot::channel();
+    tx.send(RolloutCmd::Shutdown { ack })
+        .await
+        .expect("queue shutdown");
+    shutdown.await.expect("receive shutdown acknowledgment")?;
+    writer_task.await.map_err(IoError::other)??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn writer_state_retries_write_error_before_reporting_flush_success() -> std::io::Result<()> {
     let home = TempDir::new().expect("temp dir");
     let rollout_path = home.path().join("rollout.jsonl");
     File::create(&rollout_path)?;
     let read_only_file = std::fs::OpenOptions::new().read(true).open(&rollout_path)?;
     let mut state = RolloutWriterState {
-        writer: Some(JsonlWriter {
-            file: tokio::fs::File::from_std(read_only_file),
-        }),
+        writer: Some(JsonlWriter::new(
+            tokio::fs::File::from_std(read_only_file),
+            0,
+        )),
         deferred_creation: false,
         pending_items: Vec::new(),
         meta: None,

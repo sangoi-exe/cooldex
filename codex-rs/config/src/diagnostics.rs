@@ -49,19 +49,75 @@ impl ConfigError {
     }
 }
 
+// Merge-safety anchor: appendix terminality stays on the immediate physical diagnostic used by existing consumers.
 #[derive(Debug)]
 pub struct ConfigLoadError {
     error: ConfigError,
     source: Option<toml::de::Error>,
+    user_config_appendix: bool,
 }
 
 impl ConfigLoadError {
     pub fn new(error: ConfigError, source: Option<toml::de::Error>) -> Self {
-        Self { error, source }
+        Self {
+            error,
+            source,
+            user_config_appendix: false,
+        }
     }
 
     pub fn config_error(&self) -> &ConfigError {
         &self.error
+    }
+
+    pub fn is_user_config_appendix(&self) -> bool {
+        self.user_config_appendix
+    }
+}
+
+#[derive(Debug)]
+struct UserConfigAppendixIoError(io::Error);
+
+impl fmt::Display for UserConfigAppendixIoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.0, f)
+    }
+}
+
+impl std::error::Error for UserConfigAppendixIoError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        Some(&self.0)
+    }
+}
+
+/// Identifies errors for which the authoritative user appendix cannot be ignored.
+pub fn is_user_config_appendix_error(error: &io::Error) -> bool {
+    error.get_ref().is_some_and(|inner| {
+        inner
+            .downcast_ref::<ConfigLoadError>()
+            .is_some_and(ConfigLoadError::is_user_config_appendix)
+            || inner.is::<UserConfigAppendixIoError>()
+    })
+}
+
+pub(crate) fn mark_user_config_appendix_error(error: io::Error) -> io::Error {
+    if is_user_config_appendix_error(&error) {
+        return error;
+    }
+    let kind = error.kind();
+    if error
+        .get_ref()
+        .is_some_and(|inner| inner.is::<ConfigLoadError>())
+    {
+        let mut diagnostic = error
+            .into_inner()
+            .expect("checked diagnostic payload")
+            .downcast::<ConfigLoadError>()
+            .expect("checked diagnostic type");
+        diagnostic.user_config_appendix = true;
+        io::Error::new(kind, *diagnostic)
+    } else {
+        io::Error::new(kind, UserConfigAppendixIoError(error))
     }
 }
 
@@ -143,9 +199,38 @@ fn config_error_from_typed_toml_for_source<T: DeserializeOwned>(
     source: ConfigDiagnosticSource<'_>,
     contents: &str,
 ) -> Option<ConfigError> {
+    config_error_from_typed_toml_with_original::<T>(source, contents, contents)
+}
+
+pub(crate) fn config_error_from_extracted_typed_toml<T: DeserializeOwned>(
+    path: &Path,
+    extracted: &str,
+    original: &str,
+) -> Option<ConfigError> {
+    config_error_from_typed_toml_with_original::<T>(
+        ConfigDiagnosticSource::Path(path),
+        extracted,
+        original,
+    )
+}
+
+fn config_error_from_typed_toml_with_original<T: DeserializeOwned>(
+    source: ConfigDiagnosticSource<'_>,
+    contents: &str,
+    original: &str,
+) -> Option<ConfigError> {
     let deserializer = match toml::de::Deserializer::parse(contents) {
         Ok(deserializer) => deserializer,
-        Err(err) => return Some(config_error_from_toml_for_source(source, contents, err)),
+        Err(err) if contents == original => {
+            return Some(config_error_from_toml_for_source(source, contents, err));
+        }
+        Err(err) => {
+            return Some(ConfigError::new(
+                source.to_path_buf(),
+                default_range(),
+                err.message(),
+            ));
+        }
     };
 
     let result: Result<T, _> = serde_path_to_error::deserialize(deserializer);
@@ -154,9 +239,9 @@ fn config_error_from_typed_toml_for_source<T: DeserializeOwned>(
         Err(err) => {
             let path_hint = err.path().clone();
             let toml_err: toml::de::Error = err.into_inner();
-            let range = span_for_config_path(contents, &path_hint)
-                .or_else(|| toml_err.span())
-                .map(|span| text_range_from_span(contents, span))
+            let range = span_for_config_path(original, &path_hint)
+                .or_else(|| (contents == original).then(|| toml_err.span()).flatten())
+                .map(|span| text_range_from_span(original, span))
                 .unwrap_or_else(default_range);
             Some(ConfigError::new(
                 source.to_path_buf(),
@@ -234,9 +319,15 @@ where
             continue;
         };
         let _guard = AbsolutePathBufGuard::new(parent);
-        if let Some(error) = config_error_from_typed_toml::<T>(&path, &contents) {
-            return Some(error);
-        }
+        // Merge-safety anchor: validate the logical layer, not superseded physical entries, before locating its error in the file.
+        let error = match serde_path_to_error::deserialize::<_, T>(layer.config.clone()) {
+            Ok(_) => continue,
+            Err(error) => error,
+        };
+        let range = span_for_config_path(&contents, error.path())
+            .map(|span| text_range_from_span(&contents, span))
+            .unwrap_or_else(default_range);
+        return Some(ConfigError::new(path, range, error.into_inner().message()));
     }
 
     None

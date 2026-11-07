@@ -1627,8 +1627,9 @@ impl App {
             return true;
         }
 
+        // Merge-safety anchor: automatic snapshot refresh reuses the view's fixed history window.
         match app_server
-            .resume_thread(
+            .reattach_thread(
                 &self.local_settings,
                 self.config.clone(),
                 thread_id,

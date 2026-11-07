@@ -71,6 +71,8 @@ pub(crate) struct Session {
     pub(crate) agent_runtime: AgentRuntimeServices,
     pub(crate) installation_id: String,
     pub(super) tx_event: Sender<Event>,
+    // Merge-safety anchor: ordinary publication and frontier capture share this fence; callers must not acquire settings, session state, or active-turn locks beneath it.
+    pub(crate) event_publication: Mutex<()>,
     /// Installed by Guardian before its first review; forwards items and cancellation without
     /// transferring ownership of the private session's event receiver.
     pub(crate) parent_observer_event_tx: OnceLock<Sender<Event>>,
@@ -1696,6 +1698,7 @@ impl Session {
 
             for usage in config.features.legacy_feature_usages() {
                 post_session_configured_events.push(Event {
+                    rollout_origin: None,
                     id: INITIAL_SUBMIT_ID.to_owned(),
                     msg: EventMsg::DeprecationNotice(DeprecationNoticeEvent {
                         summary: usage.summary.clone(),
@@ -1705,6 +1708,7 @@ impl Session {
             }
             for message in &config.startup_warnings {
                 post_session_configured_events.push(Event {
+                    rollout_origin: None,
                     id: "".to_owned(),
                     msg: EventMsg::Warning(WarningEvent {
                         message: message.clone(),
@@ -1932,6 +1936,7 @@ impl Session {
             agents_md_result?;
             post_session_configured_events.extend(instruction_warnings.into_iter().map(
                 |message| Event {
+                    rollout_origin: None,
                     id: INITIAL_SUBMIT_ID.to_owned(),
                     msg: EventMsg::Warning(WarningEvent { message }),
                 },
@@ -2058,6 +2063,7 @@ impl Session {
             )?;
             for warning in hooks.startup_warnings() {
                 post_session_configured_events.push(Event {
+                    rollout_origin: None,
                     id: INITIAL_SUBMIT_ID.to_owned(),
                     msg: EventMsg::Warning(WarningEvent {
                         message: warning.clone(),
@@ -2283,6 +2289,7 @@ impl Session {
                 agent_runtime,
                 installation_id,
                 tx_event: tx_event.clone(),
+                event_publication: Mutex::new(()),
                 parent_observer_event_tx: OnceLock::new(),
                 agent_status,
                 state: Mutex::new(state),
@@ -2346,6 +2353,7 @@ impl Session {
                 )
                 .await;
             let events = std::iter::once(Event {
+                rollout_origin: None,
                 id: INITIAL_SUBMIT_ID.to_owned(),
                 msg: EventMsg::SessionConfigured(SessionConfiguredEvent {
                     session_id,

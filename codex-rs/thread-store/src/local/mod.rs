@@ -33,6 +33,9 @@ mod compression_writer_tests;
 #[path = "daybreak_metadata_tests.rs"]
 mod daybreak_metadata_tests;
 #[cfg(test)]
+#[path = "live_writer_position_tests.rs"]
+mod live_writer_position_tests;
+#[cfg(test)]
 #[path = "pending_thread_metadata_tests.rs"]
 mod pending_thread_metadata_tests;
 #[cfg(test)]
@@ -45,6 +48,7 @@ mod test_support;
 mod timestamp_metadata_tests;
 
 use codex_protocol::ThreadId;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_rollout::RolloutItem;
@@ -66,6 +70,7 @@ use tokio::sync::RwLock;
 use crate::AddThreadAttachmentOutcome;
 use crate::AddThreadAttachmentParams;
 use crate::AppendThreadItemsParams;
+use crate::AppendThreadItemsResult;
 use crate::ArchiveThreadParams;
 use crate::ArchiveThreadsParams;
 use crate::CreateProjectParams;
@@ -110,6 +115,7 @@ use crate::StoredThreadSection;
 use crate::StoredThreadSectionsPage;
 use crate::ThreadAttachmentOwnerPage;
 use crate::ThreadAttachmentPage;
+use crate::ThreadHistoryCheckpoint;
 use crate::ThreadMetadataPatch;
 use crate::ThreadOccurrenceSearchPage;
 use crate::ThreadPage;
@@ -131,6 +137,7 @@ pub use rollout_migration::RolloutMigrationOutcome;
 pub use rollout_migration::RolloutMigrationProgress;
 pub use rollout_migration::RolloutMigrationReport;
 pub use rollout_migration::RolloutMigrationStatus;
+pub use thread_rollout_resolver::rollout_id_from_path_or_legacy_thread_id;
 
 /// Local filesystem/SQLite-backed implementation of [`ThreadStore`].
 ///
@@ -536,7 +543,10 @@ impl ThreadStore for LocalThreadStore {
         Box::pin(async move { live_writer::resume_thread(self, params).await })
     }
 
-    fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
+    fn append_items(
+        &self,
+        params: AppendThreadItemsParams,
+    ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>> {
         Box::pin(async move { live_writer::append_items(self, params).await })
     }
 
@@ -757,6 +767,14 @@ impl ThreadStore for LocalThreadStore {
 
     fn supports_paginated_history_lists(&self) -> bool {
         self.state_db.is_some()
+    }
+
+    fn latest_paginated_compacted_checkpoint(
+        &self,
+        thread_id: ThreadId,
+        source_frontier: RolloutBytePosition,
+    ) -> ThreadStoreFuture<'_, Option<ThreadHistoryCheckpoint>> {
+        Box::pin(self.resolve_paginated_compacted_checkpoint(thread_id, source_frontier))
     }
 
     fn list_turns(&self, params: ListTurnsParams) -> ThreadStoreFuture<'_, TurnPage> {

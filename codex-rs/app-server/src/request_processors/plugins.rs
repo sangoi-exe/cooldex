@@ -1523,9 +1523,19 @@ impl PluginRequestProcessor {
             marketplace_path,
         };
 
-        let result = match plugins_manager
-            .install_plugin(&config.config_layer_stack, request)
-            .await
+        // Merge-safety anchor: explicit local installation prepares a missing curated source with this request's network policy.
+        let result = match async {
+            plugins_manager
+                .prepare_local_curated_plugin_install(
+                    &config.plugins_config_input(),
+                    &request.marketplace_path,
+                )
+                .await?;
+            plugins_manager
+                .install_plugin(&config.config_layer_stack, request)
+                .await
+        }
+        .await
         {
             Ok(result) => result,
             Err(err) => {
@@ -1555,6 +1565,14 @@ impl PluginRequestProcessor {
         reload_user_config(&self.config_manager, &self.thread_manager).await;
         self.thread_manager.invalidate_mcp_runtimes().await;
         self.thread_manager.refresh_hook_runtimes().await;
+
+        // Merge-safety anchor: installation refreshes runtime state even when activation does not permit auth setup.
+        if !config.plugins.allows_plugin(&result.plugin_id.as_key()) {
+            return Ok(PluginInstallResponse {
+                auth_policy: result.auth_policy.into(),
+                apps_needing_auth: Vec::new(),
+            });
+        }
 
         let plugin_mcp_servers = load_configured_plugin_mcp_servers(
             result.installed_path.as_path(),

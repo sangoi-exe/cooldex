@@ -952,6 +952,133 @@
         }
       ]
     },
+    "ConfigReadProjectTrust": {
+      "description": "Project trust discovered for the requested config context.",
+      "oneOf": [
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "notEvaluated"
+              ],
+              "title": "NotEvaluatedConfigReadProjectTrustType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "NotEvaluatedConfigReadProjectTrust",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "admission": {
+              "$ref": "#/definitions/ConfigReadProjectTrustDecision"
+            },
+            "cwd": {
+              "description": "The server's working directory used for project discovery.",
+              "type": "string"
+            },
+            "effective": {
+              "$ref": "#/definitions/ConfigReadProjectTrustDecision"
+            },
+            "isProjectless": {
+              "type": "boolean"
+            },
+            "type": {
+              "enum": [
+                "evaluated"
+              ],
+              "title": "EvaluatedConfigReadProjectTrustType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "admission",
+            "cwd",
+            "effective",
+            "isProjectless",
+            "type"
+          ],
+          "title": "EvaluatedConfigReadProjectTrust",
+          "type": "object"
+        }
+      ]
+    },
+    "ConfigReadProjectTrustDecision": {
+      "description": "One project-trust decision and the exact server-side key for a trust update.",
+      "properties": {
+        "source": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ConfigReadProjectTrustSource"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trustLevel": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/TrustLevel"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "trustTarget": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "trustTarget"
+      ],
+      "type": "object"
+    },
+    "ConfigReadProjectTrustSource": {
+      "description": "Origin of a project-trust decision.",
+      "oneOf": [
+        {
+          "properties": {
+            "key": {
+              "type": "string"
+            },
+            "type": {
+              "enum": [
+                "project"
+              ],
+              "title": "ProjectConfigReadProjectTrustSourceType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "key",
+            "type"
+          ],
+          "title": "ProjectConfigReadProjectTrustSource",
+          "type": "object"
+        },
+        {
+          "properties": {
+            "type": {
+              "enum": [
+                "globalDefault"
+              ],
+              "title": "GlobalDefaultConfigReadProjectTrustSourceType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "GlobalDefaultConfigReadProjectTrustSource",
+          "type": "object"
+        }
+      ]
+    },
     "ForcedChatgptWorkspaceIds": {
       "anyOf": [
         {
@@ -1071,6 +1198,14 @@
       },
       "type": "object"
     },
+    "TrustLevel": {
+      "description": "Represents the trust level for a project directory. This determines the approval policy and sandbox mode applied.",
+      "enum": [
+        "trusted",
+        "untrusted"
+      ],
+      "type": "string"
+    },
     "Verbosity": {
       "description": "Controls output length/detail on GPT-5 models via the Responses API. Serialized with lowercase values to match the OpenAI API.",
       "enum": [
@@ -1189,11 +1324,15 @@
         "$ref": "#/definitions/ConfigLayerMetadata"
       },
       "type": "object"
+    },
+    "projectTrust": {
+      "$ref": "#/definitions/ConfigReadProjectTrust"
     }
   },
   "required": [
     "config",
-    "origins"
+    "origins",
+    "projectTrust"
   ],
   "title": "ConfigReadResponse",
   "type": "object"

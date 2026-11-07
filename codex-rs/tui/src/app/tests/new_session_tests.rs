@@ -663,7 +663,7 @@ async fn replacement_preserves_remote_launch_paths_and_older_servers() -> Result
         (None, HistoryCapabilities::ConfigReadUnsupported(-32601)),
         (None, HistoryCapabilities::ConfigReadUnsupported(-32600)),
     ] {
-        let (mut app, _events, _ops) = make_test_app_with_channels().await;
+        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
         let home = tempdir()?;
         app.config.codex_home = home.path().to_path_buf().abs();
         app.config.sqlite = SqliteConfig::new_for_testing(home.path().abs());
@@ -709,6 +709,25 @@ async fn replacement_preserves_remote_launch_paths_and_older_servers() -> Result
             ),
         );
         assert_eq!(app.chat_widget.current_model(), "configured-model");
+        let warnings = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) => Some(cell.warning_entries()),
+                _ => None,
+            })
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .details
+                    .contains("project trust metadata is unavailable")
+            })
+            .count();
+        assert_eq!(
+            warnings,
+            usize::from(matches!(
+                capabilities,
+                HistoryCapabilities::ConfigReadUnsupported(_)
+            ))
+        );
         server.shutdown().await?;
         proxy.await??;
     }

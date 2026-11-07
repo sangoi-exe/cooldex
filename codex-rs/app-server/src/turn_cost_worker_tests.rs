@@ -86,6 +86,7 @@ async fn handle_observes_only_matching_model_provider() {
     let thread_id = ThreadId::new();
     let event = Event {
         id: "turn-1".to_string(),
+        rollout_origin: None,
         msg: EventMsg::TurnStarted(TurnStartedEvent {
             turn_attribution: None,
             turn_id: "turn-1".to_string(),

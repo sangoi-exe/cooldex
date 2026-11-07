@@ -15,6 +15,7 @@ use codex_config::RequirementsExecPolicy;
 use codex_config::Sourced;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::ProjectConfig;
+use codex_config::config_toml::ProjectsConfig;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErrKind;
@@ -88,19 +89,21 @@ async fn write_project_trust_config(
     tokio::fs::write(
         codex_home.join(codex_config::CONFIG_TOML_FILE),
         toml::to_string(&ConfigToml {
-            projects: Some(
-                trusted_projects
+            projects: Some(ProjectsConfig {
+                projects: trusted_projects
                     .iter()
                     .map(|(project, trust_level)| {
                         (
                             project.to_string_lossy().to_string(),
                             ProjectConfig {
                                 trust_level: Some(*trust_level),
+                                permissions: Default::default(),
                             },
                         )
                     })
                     .collect::<std::collections::HashMap<_, _>>(),
-            ),
+                ..Default::default()
+            }),
             ..Default::default()
         })
         .expect("serialize config"),

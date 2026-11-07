@@ -1514,6 +1514,13 @@ impl SandboxPolicy {
     }
 }
 
+/// A transient position in the decoded JSONL bytes of the actual source rollout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RolloutBytePosition {
+    pub rollout_id: ThreadId,
+    pub byte_offset: u64,
+}
+
 /// Event Queue Entry - events from agent
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct Event {
@@ -1521,6 +1528,9 @@ pub struct Event {
     pub id: String,
     /// Payload
     pub msg: EventMsg,
+    // Merge-safety anchor: source ordering is transient native metadata, not part of serialized events.
+    #[serde(skip)]
+    pub rollout_origin: Option<RolloutBytePosition>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
@@ -6872,6 +6882,10 @@ mod tests {
         let rollout_file = NamedTempFile::new()?;
         let permission_profile = PermissionProfile::read_only();
         let event = Event {
+            rollout_origin: Some(RolloutBytePosition {
+                rollout_id: thread_id,
+                byte_offset: 42,
+            }),
             id: "1234".to_string(),
             msg: EventMsg::SessionConfigured(SessionConfiguredEvent {
                 session_id,
@@ -6911,6 +6925,8 @@ mod tests {
             }
         });
         assert_eq!(expected, serde_json::to_value(&event)?);
+        let deserialized: Event = serde_json::from_value(expected)?;
+        assert_eq!(deserialized.rollout_origin, None);
         Ok(())
     }
 
@@ -6955,6 +6971,7 @@ mod tests {
     #[test]
     fn serialize_mcp_startup_update_event() -> Result<()> {
         let event = Event {
+            rollout_origin: None,
             id: "init".to_string(),
             msg: EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
                 server: "srv".to_string(),
@@ -6980,6 +6997,7 @@ mod tests {
     #[test]
     fn serialize_mcp_startup_complete_event() -> Result<()> {
         let event = Event {
+            rollout_origin: None,
             id: "init".to_string(),
             msg: EventMsg::McpStartupComplete(McpStartupCompleteEvent {
                 ready: vec!["a".to_string()],

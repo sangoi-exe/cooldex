@@ -99,6 +99,34 @@ fn executor_capability_discovery_is_an_opt_in_map_feature() {
 }
 
 #[test]
+fn plugin_auto_sync_is_disabled_unless_configured() {
+    assert_eq!(Feature::PluginAutoSync.stage(), Stage::Stable);
+
+    for (input, expected) in [
+        ("", false),
+        ("plugin_auto_sync = true", true),
+        ("plugin_auto_sync = false", false),
+    ] {
+        let config: FeaturesToml =
+            toml::from_str(input).expect("features table should deserialize");
+        let features = Features::from_sources(
+            FeatureConfigSource {
+                features: Some(&config),
+                ..Default::default()
+            },
+            FeatureConfigSource::default(),
+            FeatureOverrides::default(),
+        );
+
+        assert_eq!(
+            features.enabled(Feature::PluginAutoSync),
+            expected,
+            "{input:?}"
+        );
+    }
+}
+
+#[test]
 fn cwd_relative_turn_diffs_is_an_opt_in_map_feature() {
     let mut features = Features::with_defaults();
     assert!(!features.enabled(Feature::CwdRelativeTurnDiffs));

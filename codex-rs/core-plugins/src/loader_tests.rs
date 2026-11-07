@@ -83,6 +83,9 @@ async fn concurrent_plugin_loads_preserve_mcp_precedence_and_hook_warnings() {
         );
         write_file(&root.join("hooks/hooks.json"), "not valid json");
         config.push_str(&format!("[plugins.\"{name}@test\"]\nenabled = true\n"));
+        config.push_str(&format!(
+            "[[skills.config]]\nname = \"{name}:{name}\"\nenabled = true\n"
+        ));
     }
     let stack = ConfigLayerStack::new(
         vec![user_layer(
@@ -95,7 +98,8 @@ async fn concurrent_plugin_loads_preserve_mcp_precedence_and_hook_warnings() {
     .expect("valid config layer stack");
     let store = PluginStore::new(temp_dir.path().to_path_buf());
     let config: ConfigToml = stack.effective_config().try_into().expect("plugin config");
-    let skill_config_rules = skill_config_rules_from_stack(&stack);
+    let skill_config_rules =
+        skill_config_rules_from_stack(&stack, SkillConfigPathIdentity::HostCanonical);
     let remote_plugin_id_resolver = RemotePluginIdResolver::default();
     let skill_root_loader = test_skill_root_loader();
     let scope = PluginLoadScope::AllCapabilities {
@@ -781,7 +785,7 @@ enabled = true
         ),
         (
             "[plugins.\"valid@test\".mcp_servers.example]\nenabled = true",
-            true,
+            false,
             HashMap::new(),
         ),
         (
@@ -791,7 +795,7 @@ enabled = true
         ),
         (
             "[plugins.\"valid@test\"]\nremote_plugin_id = 'remote-plugin-123'\nrelease_id = 'plugin-release-123'\nauto_provision = true",
-            true,
+            false,
             HashMap::new(),
         ),
         (

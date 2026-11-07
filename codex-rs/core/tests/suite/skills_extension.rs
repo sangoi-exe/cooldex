@@ -9,6 +9,13 @@ use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
 use codex_config::ConfigRequirements;
 use codex_config::ConfigRequirementsToml;
+use codex_config::SkillConfig;
+use codex_config::SkillConfigPathIdentity;
+use codex_config::SkillConfigRule;
+use codex_config::SkillConfigRuleSelector;
+use codex_config::SkillConfigRules;
+use codex_config::SkillsConfig;
+use codex_config::skill_config_rules_from_stack;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_core::WaitForEnvironmentToolConfig;
@@ -346,6 +353,18 @@ fn write_host_skills(codex_home: &std::path::Path, skills: &[(&str, &str)]) -> R
     Ok(())
 }
 
+fn enabled_skill_rules(names: impl IntoIterator<Item = impl AsRef<str>>) -> SkillConfigRules {
+    SkillConfigRules {
+        entries: names
+            .into_iter()
+            .map(|name| SkillConfigRule {
+                selector: SkillConfigRuleSelector::Name(name.as_ref().to_string()),
+                enabled: true,
+            })
+            .collect(),
+    }
+}
+
 fn catalog_extensions(
     executor_catalog: SkillCatalog,
     include_host_provider: bool,
@@ -371,6 +390,10 @@ fn catalog_extensions(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         }
     });
@@ -396,7 +419,11 @@ async fn wait_for_analytics_events(
     }
 }
 
-fn configure_catalog_test(config: &mut Config) {
+// Merge-safety anchor: test catalogs opt in their exact fixture names without discovering ambient user skills.
+fn configure_catalog_test(
+    config: &mut Config,
+    enabled_skills: impl IntoIterator<Item = impl AsRef<str>>,
+) {
     config.include_skill_instructions = true;
     config
         .features
@@ -405,13 +432,35 @@ fn configure_catalog_test(config: &mut Config) {
     // A user layer also discovers the real `$HOME/.agents/skills`. Use a temporary system layer so
     // exact catalog and omission assertions only see the skills written under this test's home.
     let system_config_path = config.codex_home.join("config.toml");
+    let skill_config = SkillsConfig {
+        config: enabled_skills
+            .into_iter()
+            .map(|name| SkillConfig {
+                path: None,
+                name: Some(name.as_ref().to_string()),
+                enabled: true,
+            })
+            .collect(),
+        ..Default::default()
+    };
+    let session_config = toml::Value::Table(
+        [(
+            "skills".to_string(),
+            toml::Value::try_from(skill_config).expect("serialize skill config"),
+        )]
+        .into_iter()
+        .collect(),
+    );
     config.config_layer_stack = ConfigLayerStack::new(
-        vec![ConfigLayerEntry::new(
-            ConfigLayerSource::System {
-                file: system_config_path,
-            },
-            toml! { skills = { bundled = { enabled = false } } }.into(),
-        )],
+        vec![
+            ConfigLayerEntry::new(
+                ConfigLayerSource::System {
+                    file: system_config_path,
+                },
+                toml! { skills = { bundled = { enabled = false } } }.into(),
+            ),
+            ConfigLayerEntry::new(ConfigLayerSource::SessionFlags, session_config),
+        ],
         ConfigRequirements::default(),
         ConfigRequirementsToml::default(),
     )
@@ -536,6 +585,11 @@ async fn rendered_catalogs_for_turns(
     if !host_skills.is_empty() {
         write_host_skills(codex_home.path(), host_skills)?;
     }
+    let enabled_skills = host_skills
+        .iter()
+        .chain(executor_skills)
+        .map(|(name, _)| (*name).to_string())
+        .collect::<Vec<_>>();
     let (extensions, event_rx) =
         catalog_extensions(executor_catalog(executor_skills), !host_skills.is_empty());
     let mut builder = test_codex()
@@ -545,7 +599,7 @@ async fn rendered_catalogs_for_turns(
             model_info.context_window = Some(context_window);
             model_info.max_context_window = None;
         })
-        .with_config(configure_catalog_test);
+        .with_config(move |config| configure_catalog_test(config, enabled_skills));
     let test = builder.build_with_auto_env(&server).await?;
 
     let mut client_warning_messages = Vec::new();
@@ -630,7 +684,7 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() 
     )?;
     std::fs::write(
         codex_home.path().join("config.toml"),
-        "[features]\nplugins = true\n\n[plugins.\"sample@test\"]\nenabled = true\n",
+        "[features]\nplugins = true\n\n[plugins.\"sample@test\"]\nenabled = true\n\n[[skills.config]]\nname = \"host-search\"\nenabled = true\n\n[[skills.config]]\nname = \"repo-search\"\nenabled = true\n\n[[skills.config]]\nname = \"sample:sample-search\"\nenabled = true\n",
     )?;
 
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
@@ -641,6 +695,10 @@ async fn capability_sections_render_in_order_with_host_repo_and_plugin_skills() 
         max_context_tokens: config.skill_max_context_tokens,
         bundled_skills_enabled: config.bundled_skills_enabled(),
         cloud_skill_enabled: config.cloud_skill_enabled,
+        skill_config_rules: skill_config_rules_from_stack(
+            &config.config_layer_stack,
+            SkillConfigPathIdentity::Configured,
+        ),
         shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
     });
     let mut builder = test_codex()
@@ -803,7 +861,7 @@ async fn agent_plugin_skill_prompt_stays_bounded_without_skills_extension() -> R
     )?;
     std::fs::write(
         codex_home.path().join("config.toml"),
-        "[features]\nplugins = true\n\n[plugins.\"acme.tools@test\"]\nenabled = true\n",
+        "[features]\nplugins = true\n\n[plugins.\"acme.tools@test\"]\nenabled = true\n\n[[skills.config]]\nname = \"acme.tools:review\"\nenabled = true\n",
     )?;
     let skill_path = dunce::canonicalize(skill_dir.join("SKILL.md"))?;
     let mut builder = test_codex().with_home(codex_home);
@@ -867,7 +925,7 @@ async fn explicit_skill_prompt_precedes_plugin_instructions() -> Result<()> {
     )?;
     std::fs::write(
         codex_home.path().join("config.toml"),
-        "[features]\nplugins = true\nsimplified_selection_hints = true\n\n[plugins.\"sample@test\"]\nenabled = true\n",
+        "[features]\nplugins = true\nsimplified_selection_hints = true\n\n[plugins.\"sample@test\"]\nenabled = true\n\n[[skills.config]]\nname = \"sample:sample-search\"\nenabled = true\n",
     )?;
     let skill_path = dunce::canonicalize(skill_dir.join("SKILL.md"))?;
     let (extensions, _) =
@@ -957,7 +1015,7 @@ async fn production_turn_aliases_executor_skill_roots() -> Result<()> {
             model_info.context_window = Some(3_000);
             model_info.max_context_window = None;
         })
-        .with_config(configure_catalog_test);
+        .with_config(|config| configure_catalog_test(config, ["search", "review", "summarize"]));
     let test = builder.build_with_auto_env(&server).await?;
 
     test.submit_turn("Inspect the available skills.").await?;
@@ -1054,6 +1112,10 @@ async fn opted_in_executor_provider_skips_host_discovery_but_injects_discovered_
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
@@ -1096,7 +1158,11 @@ async fn opted_in_executor_provider_skips_host_discovery_but_injects_discovered_
             Ok(())
         })
         .with_config(|config| {
-            configure_catalog_test(config);
+            // Host discovery, not the skill opt-in policy, must exclude the ambient skills.
+            configure_catalog_test(
+                config,
+                [AMBIENT_SKILL_NAME, HOST_SKILL_NAME, EXECUTOR_SKILL_NAME],
+            );
             config
                 .features
                 .enable(Feature::SkipHostSkillDiscovery)
@@ -1285,6 +1351,10 @@ async fn executor_only_provider_preserves_structured_repo_skill_without_discover
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
@@ -1313,7 +1383,7 @@ async fn executor_only_provider_preserves_structured_repo_skill_without_discover
             .await?;
             Ok(())
         })
-        .with_config(configure_catalog_test);
+        .with_config(|config| configure_catalog_test(config, [AMBIENT_SKILL_NAME]));
     let test = builder.build_with_auto_env(&server).await?;
     assert!(
         test.codex
@@ -1436,6 +1506,10 @@ async fn executor_skill_tool_reads_references_under_current_permissions(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
@@ -1444,7 +1518,7 @@ async fn executor_skill_tool_reads_references_under_current_permissions(
         .with_model_info_override("gpt-5.4", |model_info| {
             model_info.truncation_policy = TruncationPolicyConfig::bytes(/*limit*/ 8192);
         })
-        .with_config(configure_catalog_test);
+        .with_config(|config| configure_catalog_test(config, ["skill"]));
     let test = builder.build_with_auto_env(&server).await?;
     let selection = test
         .codex
@@ -1879,12 +1953,16 @@ async fn explicit_executor_skill_prompt_rejects_oversized_resource() -> Result<(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
     let mut builder = test_codex()
         .with_extensions(Arc::new(extensions.build()))
-        .with_config(configure_catalog_test);
+        .with_config(|config| configure_catalog_test(config, ["live"]));
     let test = builder.build_with_environment(&server, environment).await?;
     let first_response = mount_sse_once(
         &server,
@@ -2009,7 +2087,11 @@ async fn executor_skill_invocation_is_environment_scoped_and_deduplicated() -> R
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_extensions(extensions)
         .with_config(move |config| {
-            configure_catalog_test(config);
+            // Both candidates are enabled so the selected environment determines attribution.
+            configure_catalog_test(
+                config,
+                ["selected-environment-skill", "other-environment-skill"],
+            );
             config.chatgpt_base_url = chatgpt_base_url;
         });
     let test = builder.build_with_auto_env(&server).await?;
@@ -2113,6 +2195,10 @@ async fn production_turn_aliases_catalogs_with_separate_cloud_budget() -> Result
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
@@ -2125,7 +2211,16 @@ async fn production_turn_aliases_catalogs_with_separate_cloud_budget() -> Result
             model_info.max_context_window = None;
         })
         .with_config(|config| {
-            configure_catalog_test(config);
+            configure_catalog_test(
+                config,
+                ["host", "executor", "cloud"]
+                    .into_iter()
+                    .flat_map(|prefix| {
+                        ["search", "review", "summarize"]
+                            .into_iter()
+                            .map(move |suffix| format!("{prefix}-{suffix}"))
+                    }),
+            );
             config.cloud_skill_enabled = true;
         });
     let test = builder.build_with_auto_env(&server).await?;
@@ -2254,6 +2349,10 @@ async fn assert_catalog_model_switch(max_context_tokens: Option<usize>) -> Resul
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
@@ -2262,7 +2361,10 @@ async fn assert_catalog_model_switch(max_context_tokens: Option<usize>) -> Resul
         .with_model(MODEL_A)
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
-            configure_catalog_test(config);
+            configure_catalog_test(
+                config,
+                (0..skill_count).map(|index| format!("skill-{index:03}")),
+            );
             config
                 .features
                 .enable(Feature::StepModelSwitching)
@@ -2502,7 +2604,15 @@ async fn production_turn_uses_configured_skill_catalog_token_budget() -> Result<
             model_info.context_window = Some(SHORTENING_CONTEXT_WINDOW);
             model_info.max_context_window = None;
         })
-        .with_config(configure_catalog_test);
+        .with_config(|config| {
+            configure_catalog_test(
+                config,
+                HOST_CATALOG
+                    .iter()
+                    .chain(&EXECUTOR_CATALOG)
+                    .map(|(name, _)| *name),
+            )
+        });
     let test = builder.build_with_auto_env(&server).await?;
 
     test.submit_turn("Inspect the available skills.").await?;
@@ -2587,7 +2697,14 @@ async fn production_turn_preserves_host_alias_root_order_across_turns() -> Resul
             model_info.context_window = Some(SHORTENING_CONTEXT_WINDOW);
             model_info.max_context_window = None;
         })
-        .with_config(configure_catalog_test);
+        .with_config(|config| {
+            configure_catalog_test(
+                config,
+                ["z-first", "a-second"]
+                    .into_iter()
+                    .flat_map(|prefix| (0..6).map(move |index| format!("{prefix}-{index:02}"))),
+            )
+        });
     let test = builder.build_with_auto_env(&server).await?;
     test.thread_manager
         .skills_service()
@@ -2695,13 +2812,17 @@ async fn production_turn_uses_provider_host_catalog_and_core_snapshot_injection(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
     let mut builder = apps_enabled_builder(apps_server.chatgpt_base_url)
         .with_home(Arc::clone(&codex_home))
         .with_extensions(Arc::new(extensions.build()))
-        .with_config(configure_catalog_test);
+        .with_config(|config| configure_catalog_test(config, ["snapshot-backed"]));
     let test = builder.build_with_auto_env(&server).await?;
     wait_for_mcp_server(&test.codex, CODEX_APPS_MCP_SERVER_NAME).await?;
 
@@ -2818,13 +2939,17 @@ async fn production_turn_suppresses_only_the_superseded_host_skill_prompt() -> R
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
     let mut builder = test_codex()
         .with_home(codex_home)
         .with_extensions(Arc::new(extensions.build()))
-        .with_config(configure_catalog_test);
+        .with_config(|config| configure_catalog_test(config, ["first-host", "second-host"]));
     let test = builder.build_with_auto_env(&server).await?;
 
     test.submit_turn("Use $first-host and $second-host.")
@@ -2884,7 +3009,7 @@ async fn production_turn_warns_and_omits_unreadable_host_skill() -> Result<()> {
     let mut builder = test_codex()
         .with_home(Arc::clone(&codex_home))
         .with_extensions(extensions)
-        .with_config(configure_catalog_test);
+        .with_config(|config| configure_catalog_test(config, ["missing-host", "available-host"]));
     let test = builder.build_with_auto_env(&server).await?;
 
     std::fs::remove_file(&missing_skill_path)?;
@@ -2960,7 +3085,7 @@ async fn production_turn_keeps_full_snapshot_host_skill_prompt() -> Result<()> {
         .with_home(Arc::clone(&codex_home))
         .with_extensions(extensions)
         .with_config(|config| {
-            configure_catalog_test(config);
+            configure_catalog_test(config, ["long-host"]);
             config
                 .features
                 .enable(Feature::SkipHostSkillDiscovery)
@@ -3006,7 +3131,7 @@ async fn production_turn_keeps_core_host_injection_when_catalog_listings_are_dis
     let mut builder = test_codex()
         .with_home(Arc::clone(&codex_home))
         .with_extensions(extensions)
-        .with_config(configure_catalog_test)
+        .with_config(|config| configure_catalog_test(config, ["long-host"]))
         .with_config(|config| {
             config.include_skill_instructions = false;
         });
@@ -3074,6 +3199,10 @@ async fn production_turn_keeps_rebalanced_catalogs_stable_after_compaction_and_r
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: config.cloud_skill_enabled,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         },
     );
@@ -3085,7 +3214,11 @@ async fn production_turn_keeps_rebalanced_catalogs_stable_after_compaction_and_r
             model_info.max_context_window = None;
         })
         .with_config(|config| {
-            configure_catalog_test(config);
+            configure_catalog_test(
+                config,
+                std::iter::once("cloud-search")
+                    .chain(EXECUTOR_CATALOG.iter().map(|(name, _)| *name)),
+            );
             config.cloud_skill_enabled = true;
             config.model_provider.name = "Skills compaction test".to_string();
             config.model_post_turn_compact_threshold_percent = 50;
@@ -3587,6 +3720,9 @@ async fn production_turn_fairly_shortens_extension_catalog_descriptions() -> Res
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: enabled_skill_rules(
+                (0..10).map(|index| format!("skill-{index:02}")),
+            ),
             shadow_selection_enabled: false,
         },
     );

@@ -13,6 +13,7 @@ use tokio::sync::Mutex;
 use tracing::warn;
 
 use crate::AppendThreadItemsParams;
+use crate::AppendThreadItemsResult;
 use crate::CreateThreadParams;
 use crate::LoadThreadHistoryParams;
 use crate::LocalThreadStore;
@@ -221,15 +222,22 @@ impl LiveThread {
         ))
     }
 
+    // Merge-safety anchor: retain the store's raw-input positions without replacing the live payload with its persisted representation.
+    /// Appends raw items and returns the store's optional canonical source receipt.
+    ///
+    /// An empty batch still observes the writer without deriving metadata or recording telemetry.
     #[tracing::instrument(
         level = "trace",
         skip_all,
         fields(item_count = raw_items.len())
     )]
-    pub async fn append_items(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        let items = self.persist_appended_items(raw_items).await?;
+    pub async fn append_items(
+        &self,
+        raw_items: &[RolloutItem],
+    ) -> ThreadStoreResult<Option<AppendThreadItemsResult>> {
+        let (items, receipt) = self.persist_appended_items(raw_items).await?;
         if items.is_empty() {
-            return Ok(());
+            return Ok(receipt);
         }
         let update = self
             .metadata_sync
@@ -249,7 +257,7 @@ impl LiveThread {
                 .await
                 .mark_pending_update_applied(&update);
         }
-        Ok(())
+        Ok(receipt)
     }
 
     // Merge-safety anchor: canonical history append/flush is durable before rebuildable metadata
@@ -259,7 +267,7 @@ impl LiveThread {
     /// Rebuildable metadata remains a projection: a projection failure after the
     /// canonical flush is logged and left pending for a later retry.
     pub async fn append_items_durably(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        let items = self.persist_appended_items(raw_items).await?;
+        let (items, _) = self.persist_appended_items(raw_items).await?;
         self.flush_history().await?;
         if items.is_empty() {
             return Ok(());
@@ -299,19 +307,18 @@ impl LiveThread {
     async fn persist_appended_items(
         &self,
         raw_items: &[RolloutItem],
-    ) -> ThreadStoreResult<Vec<RolloutItem>> {
-        // Empty appends are intentionally ignored rather than represented as zero-sized batches.
-        if raw_items.is_empty() {
-            return Ok(Vec::new());
-        }
-        let (items, measurement) = if self.persistence_telemetry.is_enabled() {
+    ) -> ThreadStoreResult<(Vec<RolloutItem>, Option<AppendThreadItemsResult>)> {
+        let (items, measurement) = if raw_items.is_empty() {
+            (Vec::new(), None)
+        } else if self.persistence_telemetry.is_enabled() {
             let (items, measurement) =
                 measure_and_filter_rollout_items(raw_items, self.history_mode);
             (items, Some(measurement))
         } else {
             (persisted_rollout_items(raw_items, self.history_mode), None)
         };
-        self.thread_store
+        let receipt = self
+            .thread_store
             .append_items(AppendThreadItemsParams {
                 thread_id: self.thread_id,
                 items: raw_items.to_vec(),
@@ -321,7 +328,7 @@ impl LiveThread {
             self.persistence_telemetry
                 .record_batch(raw_items, measurement);
         }
-        Ok(items)
+        Ok((items, receipt))
     }
 
     pub async fn persist(&self, context: PersistContext) -> ThreadStoreResult<()> {

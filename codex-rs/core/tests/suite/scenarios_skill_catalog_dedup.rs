@@ -5,6 +5,8 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use anyhow::Result;
+use codex_config::SkillConfigPathIdentity;
+use codex_config::skill_config_rules_from_stack;
 use codex_core::config::Config;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_features::Feature;
@@ -97,6 +99,9 @@ async fn cloud_preference_preserves_executor_aliases_and_description_budget(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: super::enabled_skill_rules(&[
+                "demo:s0", "demo:s1", "demo:s2", "other:s0", "other:s1", "other:s2",
+            ]),
             shadow_selection_enabled: false,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         },
@@ -194,6 +199,20 @@ async fn skill_catalog_deltas_survive_resume_and_rebuild_after_compaction() -> R
             .rand_bytes(186_usize.saturating_sub(temp_root.to_string_lossy().len()))
             .tempdir_in(temp_root)?,
     );
+    std::fs::write(
+        home.path().join("config.toml"),
+        [
+            "code-review",
+            "release-notes",
+            "browser-testing",
+            "incident-summary",
+            "translation",
+            "documentation",
+        ]
+        .into_iter()
+        .map(|name| format!("[[skills.config]]\nname = \"{name}\"\nenabled = true\n"))
+        .collect::<String>(),
+    )?;
     for (name, description) in [
         ("code-review", "Review code changes for correctness."),
         ("release-notes", "Draft release notes from recent commits."),
@@ -216,6 +235,10 @@ async fn skill_catalog_deltas_survive_resume_and_rebuild_after_compaction() -> R
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
             catalog_deltas_enabled: config.features.enabled(Feature::SkillCatalogDeltas),
         },

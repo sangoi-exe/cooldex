@@ -165,6 +165,7 @@ fn emit_abandonment(key: &(String, RequestId), events: Option<&Sender<Event>>) {
     if let Some(events) = events {
         let event = Event {
             id: "mcp_elicitation_abandoned".to_string(),
+            rollout_origin: None,
             msg: EventMsg::ElicitationAbandoned(ElicitationAbandonedEvent {
                 server_name: key.0.clone(),
                 id: match &key.1 {
@@ -321,6 +322,7 @@ impl ElicitationRequestRouter {
             .map(ElicitationLifecycle::start);
         let event = Event {
             id: "mcp_elicitation_request".to_string(),
+            rollout_origin: None,
             msg: EventMsg::ElicitationRequest(ElicitationRequestEvent {
                 turn_id: None,
                 server_name,

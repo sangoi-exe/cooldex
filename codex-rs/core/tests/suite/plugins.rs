@@ -10,6 +10,8 @@ use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::PluginMeasurementRow;
 use codex_analytics::PluginMeasurementsInput;
 use codex_config::LoaderOverrides;
+use codex_config::SkillConfigPathIdentity;
+use codex_config::skill_config_rules_from_stack;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
@@ -98,6 +100,10 @@ fn skills_extensions() -> Arc<ExtensionRegistry<Config>> {
         max_context_tokens: config.skill_max_context_tokens,
         bundled_skills_enabled: config.bundled_skills_enabled(),
         cloud_skill_enabled: config.cloud_skill_enabled,
+        skill_config_rules: skill_config_rules_from_stack(
+            &config.config_layer_stack,
+            SkillConfigPathIdentity::Configured,
+        ),
         shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
     });
     Arc::new(extensions.build())
@@ -167,18 +173,33 @@ fn write_remote_plugin_script_and_config(home: &TempDir) -> std::path::PathBuf {
 }
 
 fn write_plugin_skill_plugin(home: &TempDir) -> std::path::PathBuf {
-    write_sample_plugin_skill(write_sample_plugin_manifest_and_config(home))
+    let skill = write_sample_plugin_skill(write_sample_plugin_manifest_and_config(home));
+    enable_fixture_skills(home, &["sample:sample-search"]);
+    skill
 }
 
 fn write_remote_plugin_skill_plugin(home: &TempDir) -> std::path::PathBuf {
     let plugin_root = home
         .path()
         .join("plugins/cache/openai-curated-remote/sample/local");
-    write_sample_plugin_skill(write_sample_plugin_manifest_and_config_at_root(
+    let skill = write_sample_plugin_skill(write_sample_plugin_manifest_and_config_at_root(
         home,
         plugin_root,
         SAMPLE_REMOTE_PLUGIN_CONFIG_NAME,
-    ))
+    ));
+    enable_fixture_skills(home, &["sample:sample-search"]);
+    skill
+}
+
+fn enable_fixture_skills(home: &TempDir, names: &[&str]) {
+    let path = home.path().join("config.toml");
+    let mut config = std::fs::read_to_string(&path).expect("read fixture config");
+    for name in names {
+        config.push_str(&format!(
+            "\n[[skills.config]]\nname = {name:?}\nenabled = true\n"
+        ));
+    }
+    std::fs::write(path, config).expect("write fixture skill rules");
 }
 
 fn write_sample_plugin_skill(plugin_root: std::path::PathBuf) -> std::path::PathBuf {
@@ -221,6 +242,7 @@ fn write_agent_plugin_skill_plugin(home: &TempDir) -> std::path::PathBuf {
         "[features]\nplugins = true\n\n[plugins.\"acme.tools@test\"]\nenabled = true\n",
     )
     .expect("write Agent Plugin config");
+    enable_fixture_skills(home, &["acme.tools:review", "acme.tools:hidden"]);
     direct_skill.join("SKILL.md")
 }
 
@@ -903,6 +925,7 @@ async fn thread_disabled_plugins_filter_skills_and_tools_without_changing_shared
     )?;
     write_plugin_mcp_plugin(home.as_ref(), &stdio_server_bin()?);
     write_plugin_app_plugin_with_name(home.as_ref(), "sample_app");
+    enable_fixture_skills(home.as_ref(), &["sample:sample-search"]);
     let mut builder = test_codex()
         .with_home(home)
         .with_extensions(skills_extensions())
@@ -1128,6 +1151,7 @@ async fn plugin_skill_product_policy_and_migrated_command_precedence_reach_agent
             "---\nname: source-command-review\ndescription: migrated review command\n---\n",
         )?;
     }
+    enable_fixture_skills(codex_home.as_ref(), &["sample:source-command-review"]);
 
     let mut builder = test_codex()
         .with_home(Arc::clone(&codex_home))
@@ -1288,6 +1312,13 @@ enabled = true
 "#
         ),
     )?;
+    enable_fixture_skills(
+        codex_home.as_ref(),
+        &[
+            &format!("{plugin_name}:bundled-skill"),
+            &format!("{plugin_name}:remote-skill"),
+        ],
+    );
     for (marketplace, skill) in [
         ("openai-bundled", "bundled-skill"),
         ("openai-curated-remote", "remote-skill"),
@@ -1650,6 +1681,7 @@ enabled = true
 enabled = true
 "#,
         )?;
+        enable_fixture_skills(codex_home.as_ref(), CURATED_PLUGIN_SKILLS);
         for (marketplace_name, plugin_name, skill_name, description) in [
             (
                 "openai-curated",
@@ -1873,6 +1905,7 @@ async fn explicit_plugin_mentions_use_apps_for_chatgpt_dual_surface_plugins(
     write_plugin_skill_plugin(codex_home.as_ref());
     write_plugin_mcp_plugin(codex_home.as_ref(), &rmcp_test_server_bin);
     write_plugin_app_plugin(codex_home.as_ref());
+    enable_fixture_skills(codex_home.as_ref(), &["sample:sample-search"]);
     let config_path = codex_home.path().join("config.toml");
     let config = std::fs::read_to_string(&config_path)?;
     std::fs::write(config_path, format!("{config}\n{app_config}\n"))?;
@@ -1963,6 +1996,7 @@ async fn explicit_plugin_mentions_keep_non_conflicting_mcp_for_chatgpt_auth() ->
     write_plugin_skill_plugin(codex_home.as_ref());
     write_plugin_mcp_plugin(codex_home.as_ref(), &rmcp_test_server_bin);
     write_plugin_app_plugin_with_name(codex_home.as_ref(), "sample_app");
+    enable_fixture_skills(codex_home.as_ref(), &["sample:sample-search"]);
 
     let test_codex =
         build_apps_enabled_plugin_test_codex(&server, codex_home, apps_server.chatgpt_base_url)
@@ -2150,6 +2184,7 @@ async fn explicitly_requested_mcp_waits_for_startup(request: ExplicitMcpRequest)
     let skill_path = dunce::canonicalize(write_plugin_skill_plugin(codex_home.as_ref()))?;
     write_plugin_mcp_plugin(codex_home.as_ref(), &rmcp_test_server_bin);
     write_plugin_app_plugin(codex_home.as_ref());
+    enable_fixture_skills(codex_home.as_ref(), &["sample:sample-search"]);
     let initialize_barrier = block_plugin_mcp_startup(codex_home.as_ref(), &rmcp_test_server_bin);
 
     let mut builder = test_codex()

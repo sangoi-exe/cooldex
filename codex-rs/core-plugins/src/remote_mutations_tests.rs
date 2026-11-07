@@ -19,13 +19,14 @@ use wiremock::ResponseTemplate;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 
-#[tokio::test]
+#[tokio::test(flavor = "current_thread")]
 async fn uninstall_serializes_backend_mutations_and_preserves_cache_on_failure() {
     for uninstall_fails in [false, true] {
         let home = TempDir::new().unwrap();
         let server = MockServer::start().await;
         let mut config = load_plugins_config(home.path(), home.path()).await;
         config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+        assert!(!config.plugin_auto_sync_enabled);
         let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
         let auth = auth_manager.auth().await;
         let manager = Arc::new(test_plugins_manager_with_auth_manager(
@@ -91,6 +92,10 @@ async fn uninstall_serializes_backend_mutations_and_preserves_cache_on_failure()
                 Some(Arc::new(move |_| refreshed_callback.notify_one())),
             )
             .await;
+        if !uninstall_fails {
+            // Seed the same inventory before the spawned refresh runs, so only the post-mutation notification policy can produce the callback.
+            assert!(manager.write_remote_installed_plugins_cache(Vec::new()));
+        }
         assert_eq!(
             (
                 gate_held.load(Ordering::SeqCst),
@@ -106,6 +111,8 @@ async fn uninstall_serializes_backend_mutations_and_preserves_cache_on_failure()
             tokio::time::timeout(std::time::Duration::from_secs(5), refreshed.notified())
                 .await
                 .expect("successful uninstall should refresh installed state");
+            assert!(!manager.write_remote_installed_plugins_cache(Vec::new()));
         }
+        server.verify().await;
     }
 }

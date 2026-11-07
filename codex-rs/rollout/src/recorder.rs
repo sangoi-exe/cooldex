@@ -31,7 +31,6 @@ use tokio::sync::oneshot;
 use tokio::task::JoinHandle;
 use tracing::error;
 use tracing::info;
-use tracing::trace;
 use tracing::warn;
 
 use super::ARCHIVED_SESSIONS_SUBDIR;
@@ -72,6 +71,9 @@ use codex_protocol::protocol::ThreadSource;
 use codex_state::StateRuntime;
 use codex_utils_path as path_utils;
 
+#[path = "recorder_load.rs"]
+mod recorder_load;
+
 /// Writes canonical session rollout items to JSONL.
 ///
 /// Rollouts are recorded as JSONL and can be inspected with tools such as:
@@ -85,6 +87,25 @@ pub struct RolloutRecorder {
     tx: Sender<RolloutCmd>,
     writer_task: Arc<RolloutWriterTask>,
     pub(crate) rollout_path: PathBuf,
+}
+
+/// The decoded JSONL byte range and ordinal of one persisted rollout record.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RolloutRecordSpan {
+    /// Inclusive byte offset of the serialized record.
+    pub byte_start: u64,
+    /// Exclusive byte offset, including the terminating newline when present.
+    pub byte_end: u64,
+    pub ordinal: Option<u64>,
+}
+
+/// The requested record spans and ordered writer frontier after an append.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RolloutAppendResult {
+    /// Spans in the same order as the requested canonical items.
+    pub records: Vec<RolloutRecordSpan>,
+    /// Exclusive byte offset in the decoded JSONL stream.
+    pub frontier: u64,
 }
 
 #[derive(Clone)]
@@ -128,6 +149,10 @@ pub enum RolloutRecorderParams {
 
 enum RolloutCmd {
     AddItems(Vec<RolloutItem>),
+    AppendAndFlush {
+        items: Vec<RolloutItem>,
+        ack: oneshot::Sender<std::io::Result<RolloutAppendResult>>,
+    },
     ReadUnpersistedSessionMeta {
         ack: oneshot::Sender<Option<SessionMeta>>,
     },
@@ -1026,10 +1051,10 @@ impl RolloutRecorder {
                 }
             }
             RolloutRecorderParams::Resume { path } => {
-                let (path, file, ordinal_state) =
+                let (path, writer, ordinal_state) =
                     open_rollout_for_append(path.as_path(), writer_lock.clone()).await?;
                 RolloutWriterState {
-                    writer: Some(JsonlWriter { file }),
+                    writer: Some(writer),
                     deferred_creation: false,
                     pending_items: Vec::new(),
                     meta: None,
@@ -1106,6 +1131,34 @@ impl RolloutRecorder {
             })
     }
 
+    /// Append canonical items and return their persisted spans and the ordered writer frontier.
+    ///
+    /// An empty batch flushes prior queued items without materializing an untouched recorder.
+    /// An error returns no spans, while unwritten items remain buffered for the usual retries.
+    /// The recorder must have exclusive write ownership; out-of-band writes are not ordered by its queue.
+    pub async fn record_canonical_items_and_flush(
+        &self,
+        items: &[RolloutItem],
+    ) -> std::io::Result<RolloutAppendResult> {
+        let (ack, result) = oneshot::channel();
+        self.tx
+            .send(RolloutCmd::AppendAndFlush {
+                items: items.to_vec(),
+                ack,
+            })
+            .await
+            .map_err(|e| {
+                self.writer_task.terminal_failure().unwrap_or_else(|| {
+                    IoError::other(format!("failed to queue rollout append and flush: {e}"))
+                })
+            })?;
+        result.await.map_err(|e| {
+            self.writer_task.terminal_failure().unwrap_or_else(|| {
+                IoError::other(format!("failed waiting for rollout append and flush: {e}"))
+            })
+        })?
+    }
+
     /// Materialize the rollout file and persist all buffered items.
     ///
     /// This is idempotent. If materialization fails, the recorder keeps all pending items in memory
@@ -1148,72 +1201,23 @@ impl RolloutRecorder {
         })?
     }
 
+    // Merge-safety anchor: item-only and positioned Legacy replay share the same admission rules and native decoded stream.
     pub async fn load_rollout_items(
         path: &Path,
     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
-        trace!("Resuming rollout from {path:?}");
-        compression::read_rollout_lines(path, |reader| {
-            let mut items: Vec<RolloutItem> = Vec::new();
-            let mut thread_id: Option<ThreadId> = None;
-            let mut parse_errors = 0usize;
-            let mut saw_non_empty_line = false;
-            for line in reader {
-                let line = line?;
-                if line.trim().is_empty() {
-                    continue;
-                }
-                saw_non_empty_line = true;
-                let mut value: Value = match serde_json::from_str(&line) {
-                    Ok(value) => value,
-                    Err(e) => {
-                        warn!("failed to parse line as JSON: {line:?}, error: {e}");
-                        parse_errors = parse_errors.saturating_add(1);
-                        continue;
-                    }
-                };
-                if strip_legacy_ghost_snapshot_rollout_line(&mut value) {
-                    trace!("skipping legacy ghost_snapshot rollout line");
-                    continue;
-                }
-                if thread_id.is_none() {
-                    // The first SessionMeta belongs to this rollout. Later SessionMeta lines
-                    // can be copied from fork history, so only validate unknown history modes
-                    // before we have parsed the rollout's own SessionMeta.
-                    reject_unknown_thread_history_mode(&value)?;
-                }
+        recorder_load::load_rollout_items(path).await
+    }
 
-                let rollout_line = match crate::decode_rollout_line(value) {
-                    Ok(rollout_line) => rollout_line,
-                    Err(e) => {
-                        trace!("failed to parse rollout line: {e}");
-                        parse_errors = parse_errors.saturating_add(1);
-                        continue;
-                    }
-                };
-
-                let item = rollout_line.item;
-                // Use the FIRST SessionMeta encountered in the file as the canonical
-                // thread id and main session information. Keep all items intact.
-                if thread_id.is_none()
-                    && let RolloutItem::SessionMeta(session_meta_line) = &item
-                {
-                    thread_id = Some(session_meta_line.meta.id);
-                }
-                items.push(item);
-            }
-            if !saw_non_empty_line {
-                return Err(IoError::other("empty session file"));
-            }
-
-            tracing::debug!(
-                "Resumed rollout with {} items, thread ID: {:?}, parse errors: {}",
-                items.len(),
-                thread_id,
-                parse_errors,
-            );
-            Ok((items, thread_id, parse_errors))
-        })
-        .await
+    /// Loads admitted records with decoded byte spans, optionally limited to a decoded prefix.
+    pub async fn load_rollout_items_with_positions(
+        path: &Path,
+        decoded_byte_limit: Option<u64>,
+    ) -> std::io::Result<(
+        Vec<(RolloutRecordSpan, RolloutItem)>,
+        Option<ThreadId>,
+        usize,
+    )> {
+        recorder_load::load_rollout_items_with_positions(path, decoded_byte_limit).await
     }
 
     pub async fn get_rollout_history(path: &Path) -> std::io::Result<InitialHistory> {
@@ -1810,6 +1814,12 @@ struct RolloutWriterState {
     last_logged_error: Option<String>,
 }
 
+// Merge-safety anchor: acknowledgments use native JSONL bytes and carry only requested spans across successful-prefix drains and reopen retries.
+struct RequestedRolloutItems {
+    prior_items_remaining: usize,
+    records: Vec<RolloutRecordSpan>,
+}
+
 impl RolloutWriterState {
     fn add_items(&mut self, items: Vec<RolloutItem>) {
         self.pending_items.extend(items);
@@ -1825,36 +1835,71 @@ impl RolloutWriterState {
     }
 
     async fn persist(&mut self) -> std::io::Result<()> {
-        self.write_pending_with_recovery("persist").await
+        self.write_pending_with_recovery("persist", None)
+            .await
+            .map(|_| ())
     }
 
     async fn flush(&mut self) -> std::io::Result<()> {
         if self.is_deferred() && self.pending_items.is_empty() {
             return Ok(());
         }
-        self.write_pending_with_recovery("flush").await
+        self.write_pending_with_recovery("flush", None)
+            .await
+            .map(|_| ())
     }
 
     async fn shutdown(&mut self) -> std::io::Result<()> {
         if self.is_deferred() && self.pending_items.is_empty() {
             return Ok(());
         }
-        self.write_pending_with_recovery("shutdown").await
+        self.write_pending_with_recovery("shutdown", None)
+            .await
+            .map(|_| ())
     }
 
-    async fn write_pending_with_recovery(&mut self, operation: &str) -> std::io::Result<()> {
-        match self.write_pending_once().await {
-            Ok(()) => {
+    async fn append_and_flush(
+        &mut self,
+        items: Vec<RolloutItem>,
+    ) -> std::io::Result<RolloutAppendResult> {
+        let mut requested = RequestedRolloutItems {
+            prior_items_remaining: self.pending_items.len(),
+            records: Vec::with_capacity(items.len()),
+        };
+        self.add_items(items);
+        if self.is_deferred() && self.pending_items.is_empty() {
+            return Ok(RolloutAppendResult {
+                records: requested.records,
+                frontier: 0,
+            });
+        }
+
+        let frontier = self
+            .write_pending_with_recovery("append and flush", Some(&mut requested))
+            .await?;
+        Ok(RolloutAppendResult {
+            records: requested.records,
+            frontier,
+        })
+    }
+
+    async fn write_pending_with_recovery(
+        &mut self,
+        operation: &str,
+        mut requested: Option<&mut RequestedRolloutItems>,
+    ) -> std::io::Result<u64> {
+        match self.write_pending_once(requested.as_deref_mut()).await {
+            Ok(frontier) => {
                 self.last_logged_error = None;
-                Ok(())
+                Ok(frontier)
             }
             Err(first_err) => {
                 self.enter_recovery_mode(&first_err);
                 warn!("failed to {operation} rollout writer; reopening and retrying: {first_err}");
-                match self.write_pending_once().await {
-                    Ok(()) => {
+                match self.write_pending_once(requested).await {
+                    Ok(frontier) => {
                         self.last_logged_error = None;
-                        Ok(())
+                        Ok(frontier)
                     }
                     Err(second_err) => {
                         self.enter_recovery_mode(&second_err);
@@ -1894,9 +1939,8 @@ impl RolloutWriterState {
         }
 
         let file = open_log_file(self.rollout_path.as_path())?;
-        self.writer = Some(JsonlWriter {
-            file: tokio::fs::File::from_std(file),
-        });
+        let position = file.metadata()?.len();
+        self.writer = Some(JsonlWriter::new(tokio::fs::File::from_std(file), position));
         self.deferred_creation = false;
         Ok(())
     }
@@ -1916,19 +1960,27 @@ impl RolloutWriterState {
         Ok(())
     }
 
-    async fn write_pending_once(&mut self) -> std::io::Result<()> {
+    async fn write_pending_once(
+        &mut self,
+        requested: Option<&mut RequestedRolloutItems>,
+    ) -> std::io::Result<u64> {
         self.ensure_writer_open().await?;
         self.write_session_meta_if_needed().await?;
 
-        self.write_pending_items_once().await?;
+        self.write_pending_items_once(requested).await?;
 
-        if let Some(writer) = self.writer.as_mut() {
-            writer.file.flush().await?;
-        }
-        Ok(())
+        let writer = self
+            .writer
+            .as_mut()
+            .ok_or_else(|| IoError::other("rollout writer is not open"))?;
+        writer.file.flush().await?;
+        Ok(writer.position)
     }
 
-    async fn write_pending_items_once(&mut self) -> std::io::Result<()> {
+    async fn write_pending_items_once(
+        &mut self,
+        mut requested: Option<&mut RequestedRolloutItems>,
+    ) -> std::io::Result<()> {
         let Some(writer) = self.writer.as_mut() else {
             return Err(IoError::other("rollout writer is not open"));
         };
@@ -1938,7 +1990,16 @@ impl RolloutWriterState {
         for item in &self.pending_items {
             match self.ordinal_state.current() {
                 Ok(ordinal) => match writer.write_rollout_item(item, ordinal).await {
-                    Ok(()) => self.ordinal_state.advance(),
+                    Ok(record) => {
+                        self.ordinal_state.advance();
+                        if let Some(requested) = requested.as_deref_mut() {
+                            if requested.prior_items_remaining > 0 {
+                                requested.prior_items_remaining -= 1;
+                            } else {
+                                requested.records.push(record);
+                            }
+                        }
+                    }
                     Err(err) => {
                         write_result = Err(err);
                         break;
@@ -1978,6 +2039,9 @@ async fn rollout_writer(
             RolloutCmd::AddItems(items) => {
                 state.add_items(items);
                 state.flush_if_materialized().await;
+            }
+            RolloutCmd::AppendAndFlush { items, ack } => {
+                let _ = ack.send(state.append_and_flush(items).await);
             }
             RolloutCmd::Persist { ack } => {
                 let _ = ack.send(state.persist().await);
@@ -2042,22 +2106,21 @@ pub async fn append_rollout_item_to_path(
     rollout_path: &Path,
     item: &RolloutItem,
 ) -> std::io::Result<()> {
-    let (_rollout_path, file, ordinal_state) =
+    let (_rollout_path, mut writer, ordinal_state) =
         open_rollout_for_append(rollout_path, /*writer_lock*/ None).await?;
     let ordinal = ordinal_state.current()?;
-    let mut writer = JsonlWriter { file };
-    writer.write_rollout_item(item, ordinal).await
+    writer.write_rollout_item(item, ordinal).await.map(|_| ())
 }
 
 async fn open_rollout_for_append(
     path: &Path,
     writer_lock: Option<Arc<crate::WriterLockGuard>>,
-) -> std::io::Result<(PathBuf, tokio::fs::File, RolloutOrdinalState)> {
+) -> std::io::Result<(PathBuf, JsonlWriter, RolloutOrdinalState)> {
     let refresh_modified_time =
         !tokio::fs::try_exists(compression::plain_rollout_path(path)).await?;
     let path = compression::materialize_rollout_for_append(path, writer_lock.clone()).await?;
     let path_for_open = path.clone();
-    let (file, ordinal_state) = tokio::task::spawn_blocking(move || {
+    let (file, position, ordinal_state) = tokio::task::spawn_blocking(move || {
         let _writer_lock = writer_lock;
         let mut file = File::options()
             .read(true)
@@ -2068,11 +2131,16 @@ async fn open_rollout_for_append(
         }
         ensure_rollout_is_newline_terminated(&mut file)?;
         let ordinal_state = ordinal_state_for_rollout(&mut file, path_for_open.as_path())?;
-        Ok::<_, std::io::Error>((file, ordinal_state))
+        let position = file.metadata()?.len();
+        Ok::<_, std::io::Error>((file, position, ordinal_state))
     })
     .await
     .map_err(IoError::other)??;
-    Ok((path, tokio::fs::File::from_std(file), ordinal_state))
+    Ok((
+        path,
+        JsonlWriter::new(tokio::fs::File::from_std(file), position),
+        ordinal_state,
+    ))
 }
 
 fn ensure_rollout_is_newline_terminated(file: &mut File) -> std::io::Result<()> {
@@ -2092,6 +2160,10 @@ fn ensure_rollout_is_newline_terminated(file: &mut File) -> std::io::Result<()> 
 
 struct JsonlWriter {
     file: tokio::fs::File,
+    position: u64,
+    /// Fail once after this many successful writes, to exercise the native retry path.
+    #[cfg(test)]
+    fail_after_successes: Option<usize>,
 }
 
 #[derive(serde::Serialize)]
@@ -2104,11 +2176,26 @@ struct RolloutLineRef<'a> {
 }
 
 impl JsonlWriter {
+    fn new(file: tokio::fs::File, position: u64) -> Self {
+        Self {
+            file,
+            position,
+            #[cfg(test)]
+            fail_after_successes: None,
+        }
+    }
+
     async fn write_rollout_item(
         &mut self,
         rollout_item: &RolloutItem,
         ordinal: Option<u64>,
-    ) -> std::io::Result<()> {
+    ) -> std::io::Result<RolloutRecordSpan> {
+        #[cfg(test)]
+        if self.fail_after_successes == Some(0) {
+            self.fail_after_successes = None;
+            return Err(IoError::other("injected rollout write failure"));
+        }
+
         let timestamp_format: &[FormatItem] = format_description!(
             "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
         );
@@ -2121,14 +2208,30 @@ impl JsonlWriter {
             ordinal,
             item: rollout_item,
         };
-        self.write_line(&line).await
+        let (byte_start, byte_end) = self.write_line(&line).await?;
+        #[cfg(test)]
+        if let Some(remaining) = &mut self.fail_after_successes {
+            *remaining -= 1;
+        }
+        Ok(RolloutRecordSpan {
+            byte_start,
+            byte_end,
+            ordinal,
+        })
     }
-    async fn write_line(&mut self, item: &impl serde::Serialize) -> std::io::Result<()> {
+    async fn write_line(&mut self, item: &impl serde::Serialize) -> std::io::Result<(u64, u64)> {
         let mut json = serde_json::to_string(item)?;
         json.push('\n');
+        let byte_start = self.position;
+        let byte_len = u64::try_from(json.len())
+            .map_err(|_| IoError::other("rollout record byte length exceeds u64"))?;
+        let byte_end = byte_start
+            .checked_add(byte_len)
+            .ok_or_else(|| IoError::other("rollout byte position overflow"))?;
         self.file.write_all(json.as_bytes()).await?;
         self.file.flush().await?;
-        Ok(())
+        self.position = byte_end;
+        Ok((byte_start, byte_end))
     }
 }
 

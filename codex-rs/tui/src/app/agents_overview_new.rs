@@ -115,7 +115,7 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
         // Keep folder consent and config loading off the session-start stack frame.
-        let Some((config, remote_cwd)) = Box::pin(self.agents_overview_session_config(
+        let Some((config, remote_cwd, trust)) = Box::pin(self.agents_overview_session_config(
             tui,
             app_server,
             cwd,
@@ -158,6 +158,7 @@ impl App {
         if let Some(draft) = startup_draft.as_deref_mut() {
             draft.apply_settings(&local_settings, config.cwd.as_path());
         }
+        let sandbox_choices = self.sandbox_choices_for_new_thread(&config);
         let result = StartupDraftPump::run_with_optional_draft(
             startup_draft.as_deref_mut(),
             tui,
@@ -167,6 +168,7 @@ impl App {
                 /*session_start_source*/ None,
                 remote_cwd.as_deref(),
                 selected_profile.as_ref(),
+                &sandbox_choices,
             )),
         )
         .await;
@@ -225,11 +227,11 @@ impl App {
             .insert(thread_id, started.clone());
         // Use the dashboard's existing attachment path, which preserves running agents
         // and unsent input in the previous session. Do not send an initial turn.
-        let control = Box::pin(self.attach_agents_overview_thread(
+        let (control, _) = Box::pin(self.attach_agents_overview_thread(
             tui,
             app_server,
             thread_id,
-            Some((config, started)),
+            Some((config, started, trust)),
             startup_draft,
         ))
         .await?;
@@ -268,7 +270,7 @@ impl App {
             );
             return;
         }
-        let Some((config, _)) = self
+        let Some((config, _, _)) = self
             .agents_overview_session_config(tui, app_server, cwd, /*startup_draft*/ None)
             .await
         else {

@@ -157,6 +157,7 @@ pub(crate) async fn apply_bespoke_event_handling(
     let Event {
         id: event_turn_id,
         msg,
+        rollout_origin: _,
     } = event;
     let approval_starts_command = msg.command_approval_start().is_some();
     match msg {
@@ -2384,6 +2385,7 @@ mod tests {
             apply_bespoke_event_handling(
                 Event {
                     id: event_turn_id,
+                    rollout_origin: None,
                     msg: EventMsg::GuardianAssessment(assessment),
                 },
                 self.conversation_id,
@@ -3186,6 +3188,7 @@ mod tests {
                     model_context_window: None,
                     collaboration_mode_kind: Default::default(),
                 }),
+                None,
             );
             state.track_current_turn_event(
                 "turn-1",
@@ -3197,6 +3200,7 @@ mod tests {
                     text_elements: Vec::new(),
                     ..Default::default()
                 }),
+                None,
             );
         }
         let thread_watch_manager = ThreadWatchManager::new();
@@ -3214,6 +3218,7 @@ mod tests {
         apply_bespoke_event_handling(
             Event {
                 id: "turn-1".to_string(),
+                rollout_origin: None,
                 msg: EventMsg::TurnStarted(codex_protocol::protocol::TurnStartedEvent {
                     turn_attribution: None,
                     turn_id: "turn-1".to_string(),
@@ -3259,6 +3264,7 @@ mod tests {
             apply_bespoke_event_handling(
                 Event {
                     id: "turn-1".to_string(),
+                    rollout_origin: None,
                     msg: event(AuthRecoveryEvent {
                         provider: "test-provider".to_string(),
                         message: message.clone(),
@@ -3330,6 +3336,7 @@ mod tests {
         apply_bespoke_event_handling(
             Event {
                 id: "turn-1".to_string(),
+                rollout_origin: None,
                 msg: EventMsg::ItemCompleted(ItemCompletedEvent {
                     content_token_count: None,
                     thread_id: conversation_id,
@@ -3420,6 +3427,7 @@ mod tests {
         apply_bespoke_event_handling(
             Event {
                 id: "turn-1".to_string(),
+                rollout_origin: None,
                 msg: EventMsg::ItemStarted(ItemStartedEvent {
                     thread_id: conversation_id,
                     turn_id: "turn-1".to_string(),
@@ -3500,6 +3508,7 @@ mod tests {
                     model_context_window: None,
                     collaboration_mode_kind: Default::default(),
                 }),
+                None,
             );
             state.track_current_turn_event(
                 &event_turn_id,
@@ -3525,6 +3534,7 @@ mod tests {
                     started_at_ms: Some(42_123),
                     completed_at_ms: 42_200,
                 }),
+                None,
             );
             state.track_current_turn_event(
                 &event_turn_id,
@@ -3545,8 +3555,13 @@ mod tests {
                     started_at_ms: Some(42_321),
                     completed_at_ms: 42_400,
                 }),
+                None,
             );
-            state.track_current_turn_event(&event_turn_id, &EventMsg::TurnComplete(event.clone()));
+            state.track_current_turn_event(
+                &event_turn_id,
+                &EventMsg::TurnComplete(event.clone()),
+                None,
+            );
         }
 
         handle_turn_complete(

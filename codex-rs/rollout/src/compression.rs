@@ -19,6 +19,7 @@ mod read_diagnostics;
 mod read_metrics;
 
 pub(crate) use blocking_reader::read_rollout_lines;
+pub(crate) use blocking_reader::read_rollout_records;
 use error_metrics::FailureMetric;
 pub(crate) use path_metadata::existing_rollout_with_metadata_sync;
 use read_metrics::ReadFailureSource;
@@ -403,7 +404,7 @@ impl RolloutLineReader {
             }
             return Ok(None);
         };
-        blocking_reader::scan_lines(reader.lines(), self.metrics, move |lines| {
+        blocking_reader::scan_lines(reader, self.metrics, move |lines| {
             for line in lines {
                 if let Some(found) = find(&line?) {
                     return Ok(Some(found));
@@ -417,7 +418,6 @@ impl RolloutLineReader {
 
 // std::io::Lines has no buffer accessor, so retain the BufReader for a raw prefix finish.
 type BlockingReader = std::io::BufReader<Box<dyn Read + Send>>;
-type BlockingLineReader = std::io::Lines<BlockingReader>;
 
 mod worker {
     use std::ffi::OsStr;
@@ -1469,6 +1469,13 @@ mod reader {
 
     // Take returns zero for both a short physical stream and limit exhaustion; its remaining limit distinguishes them.
     pub(super) struct StrictPrefix<R>(R);
+
+    impl StrictPrefix<tokio::io::Take<tokio::fs::File>> {
+        pub(super) async fn into_blocking(self) -> StrictPrefix<io::Take<File>> {
+            let limit = self.0.limit();
+            StrictPrefix(self.0.into_inner().into_std().await.take(limit))
+        }
+    }
 
     impl<R: Read> Read for StrictPrefix<io::Take<R>> {
         fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {

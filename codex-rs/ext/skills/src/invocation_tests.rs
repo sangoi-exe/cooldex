@@ -1,3 +1,6 @@
+use codex_config::SkillConfigRule;
+use codex_config::SkillConfigRuleSelector;
+use codex_config::SkillConfigRules;
 use pretty_assertions::assert_eq;
 
 use super::*;
@@ -9,6 +12,12 @@ use crate::catalog::SkillResourceId;
 
 fn detect_executor_skill(command: &str, environments: &[&str]) -> Option<SkillInvocation> {
     let skill_path = PathUri::parse("file:///skills/demo/SKILL.md").expect("valid skill URI");
+    let rules = SkillConfigRules {
+        entries: vec![SkillConfigRule {
+            selector: SkillConfigRuleSelector::Path(skill_path.clone()),
+            enabled: true,
+        }],
+    };
     let catalog = SkillCatalog {
         is_partial: false,
         entries: environments
@@ -35,6 +44,7 @@ fn detect_executor_skill(command: &str, environments: &[&str]) -> Option<SkillIn
         catalog,
         /*discovery_v2*/ false,
         Default::default(),
+        &rules,
     );
     let step_store = ExtensionData::new("step");
     step_store.insert(crate::step_state::SkillsStepState {
@@ -50,6 +60,7 @@ fn detect_executor_skill(command: &str, environments: &[&str]) -> Option<SkillIn
             max_context_tokens: None,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: rules,
             shadow_selection_enabled: false,
         },
     });

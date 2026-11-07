@@ -1226,6 +1226,7 @@ async fn read_output<R: AsyncRead + Unpin + Send + 'static>(
             });
             let event = Event {
                 id: stream.sub_id.clone(),
+                rollout_origin: None,
                 msg,
             };
             #[allow(clippy::let_unit_value)]

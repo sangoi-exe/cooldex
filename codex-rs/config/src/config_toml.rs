@@ -490,7 +490,8 @@ pub struct ConfigToml {
 
     /// Experimental / do not use. Selects the thread store implementation.
     pub experimental_thread_store: Option<ThreadStoreToml>,
-    pub projects: Option<HashMap<String, ProjectConfig>>,
+    // Merge-safety anchor: the projects table carries a global trust default alongside path entries.
+    pub projects: Option<ProjectsConfig>,
 
     /// Controls the web search tool mode: disabled, cached, indexed, or live.
     pub web_search: Option<WebSearchMode>,
@@ -510,7 +511,7 @@ pub struct ConfigToml {
     /// Memories subsystem settings.
     pub memories: Option<MemoriesToml>,
 
-    /// User-level skill config entries keyed by SKILL.md path.
+    /// Skill settings, including configuration entries selected by name or SKILL.md path.
     pub skills: Option<SkillsConfig>,
 
     /// Lifecycle hooks configured inline in TOML plus user-level overrides.
@@ -622,6 +623,12 @@ pub struct AutoReviewToml {
     pub conversation_history_max_output_tokens: Option<NonZeroUsize>,
 }
 
+// Merge-safety anchor: Guardian and the global catalog share the history-tool fallback.
+impl AutoReviewToml {
+    /// Default per-response Guardian history-tool budget, before serialization allowance.
+    pub const DEFAULT_CONVERSATION_HISTORY_MAX_OUTPUT_TOKENS: usize = 4_000;
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub enum CircuitBreakAction {
@@ -632,10 +639,34 @@ pub enum CircuitBreakAction {
     Strict,
 }
 
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ProjectConfig {
     pub trust_level: Option<TrustLevel>,
+    // Merge-safety anchor: per-project permission settings remain direct project-table keys.
+    #[serde(flatten)]
+    pub permissions: ProjectPermissionOverrides,
+}
+
+/// Optional permission settings attached to an individual project path.
+#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, JsonSchema)]
+pub struct ProjectPermissionOverrides {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub sandbox_mode: Option<SandboxMode>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub network_access: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub inherit_global_writable_roots: Option<bool>,
+}
+
+/// Default trust and per-path project settings in the `[projects]` table.
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
+pub struct ProjectsConfig {
+    /// Default trust used when no applicable project has an explicit decision.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trust_level: Option<TrustLevel>,
+    #[serde(flatten)]
+    pub projects: HashMap<String, ProjectConfig>,
 }
 
 impl ProjectConfig {
@@ -945,9 +976,7 @@ impl ConfigToml {
         }
     }
 
-    /// Resolves the cwd to an existing project, or returns None if ConfigToml
-    /// does not contain a project corresponding to cwd or the resolved git repo
-    /// root for cwd.
+    /// Resolves the cwd or git root to a project, then applies any global default.
     pub fn get_active_project(
         &self,
         resolved_cwd: &Path,
@@ -958,10 +987,12 @@ impl ConfigToml {
         std::iter::once(resolved_cwd)
             .chain(repo_root)
             .find_map(|path| {
-                self.get_active_project_for_lookup(&crate::ProjectTrustLookup::from_native_path(
+                self.get_matching_project_for_lookup(&crate::ProjectTrustLookup::from_native_path(
                     path,
                 ))
+                .map(|(_, project)| project)
             })
+            .or_else(|| self.default_project())
     }
 }
 

@@ -112,6 +112,7 @@ async fn read_startup_config(
         crate::test_user_config_file_from_env(),
     )
     .map_err(startup_error)?;
+    // Merge-safety anchor: startup inspection does not initialize the operational user appendix.
     let manager = ConfigManager::new(
         codex_home.to_path_buf(),
         overrides,
@@ -120,7 +121,8 @@ async fn read_startup_config(
         Default::default(),
         arg0_paths,
         Arc::new(NoopThreadConfigLoader),
-    );
+    )
+    .observe_user_config();
     let cwd = std::env::current_dir().ok();
     let loaded = manager
         .load_managed_startup_config(cwd.clone())

@@ -1341,6 +1341,7 @@ pub(crate) async fn handle_start(
             let message = err.to_string();
             sess.send_event_raw(Event {
                 id: sub_id,
+                rollout_origin: None,
                 msg: EventMsg::RealtimeConversationRealtime(RealtimeConversationRealtimeEvent {
                     payload: RealtimeEvent::Error(message),
                 }),
@@ -1355,6 +1356,7 @@ pub(crate) async fn handle_start(
         let message = err.to_string();
         sess.send_event_raw(Event {
             id: sub_id.clone(),
+            rollout_origin: None,
             msg: EventMsg::RealtimeConversationRealtime(RealtimeConversationRealtimeEvent {
                 payload: RealtimeEvent::Error(message),
             }),
@@ -1811,6 +1813,7 @@ async fn handle_start_inner(
 
     sess.send_event_raw(Event {
         id: sub_id.to_string(),
+        rollout_origin: None,
         msg: EventMsg::RealtimeConversationStarted(RealtimeConversationStartedEvent {
             realtime_session_id: requested_realtime_session_id,
             version,
@@ -1828,6 +1831,7 @@ async fn handle_start_inner(
     if let Some(sdp) = sdp {
         sess.send_event_raw(Event {
             id: sub_id.to_string(),
+            rollout_origin: None,
             msg: EventMsg::RealtimeConversationSdp(RealtimeConversationSdpEvent { sdp }),
         })
         .await;
@@ -1839,6 +1843,7 @@ async fn handle_start_inner(
     let fanout_task = tokio::spawn(async move {
         let ev = |msg| Event {
             id: sub_id.clone(),
+            rollout_origin: None,
             msg,
         };
         let mut end = RealtimeConversationEnd::TransportClosed;
@@ -2912,6 +2917,7 @@ async fn send_conversation_error(
 ) {
     sess.send_event_raw(Event {
         id: sub_id,
+        rollout_origin: None,
         msg: EventMsg::Error(ErrorEvent {
             misalignment: None,
             message,
@@ -2934,6 +2940,7 @@ async fn send_realtime_conversation_closed(
 
     sess.send_event_raw(Event {
         id: sub_id,
+        rollout_origin: None,
         msg: EventMsg::RealtimeConversationClosed(RealtimeConversationClosedEvent { reason }),
     })
     .await;

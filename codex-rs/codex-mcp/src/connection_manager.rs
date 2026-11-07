@@ -1141,6 +1141,7 @@ impl McpConnectionSet {
                 let _ = tx_event
                     .send(Event {
                         id: startup_submit_id,
+                        rollout_origin: None,
                         msg: EventMsg::McpStartupComplete(summary),
                     })
                     .await;

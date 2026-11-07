@@ -168,6 +168,13 @@ text({ names: result.skills.map(skill => skill.name), warnings: result.warnings,
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            // Merge-safety anchor: prompt-hidden remains distinct from a skill denied by opt-in policy.
+            skill_config_rules: enabled_skill_rules([
+                "demo:alpha-visible",
+                "demo:bravo-visible-skill",
+                "demo:explicit-only",
+                "demo:visible",
+            ]),
             shadow_selection_enabled: false,
         },
     );
@@ -513,6 +520,7 @@ async fn production_turn_aliases_discovered_singleton_cloud_locator() -> Result<
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: enabled_skill_rules(["demo:search"]),
             shadow_selection_enabled: false,
         },
     );
@@ -604,6 +612,7 @@ async fn cloud_skill_reads_run_in_parallel() -> Result<()> {
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: enabled_skill_rules(["demo:parallel"]),
             shadow_selection_enabled: false,
         },
     );
@@ -729,6 +738,7 @@ async fn cloud_skill_can_read_referenced_resource_without_an_executor() -> Resul
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: enabled_skill_rules([SKILL_NAME]),
             shadow_selection_enabled: false,
         },
     );

@@ -30,7 +30,7 @@ source = "git"
 url = "https://github.com/openai/plugins.git"
 "#,
         );
-        let blocked = plugins_config_input_with_requirements(
+        let mut blocked = plugins_config_input_with_requirements(
             home.path(),
             &user_config,
             "[marketplaces]\nrestrict_to_allowed_sources = true\n",
@@ -88,6 +88,10 @@ host_pattern = '^github[.]com$'
                 permitted
             );
         }
+        blocked.plugin_auto_sync_enabled = true;
+        assert!(!manager.should_start_curated_repo_sync_for_config(&blocked));
+        // A mistaken curated sync must fail before any Git or HTTP request.
+        std::fs::create_dir_all(home.path().join(".tmp/plugins.sync.lock")).unwrap();
         manager.maybe_start_curated_repo_sync_for_config(
             &blocked, /*on_effective_plugins_changed*/ None,
         );

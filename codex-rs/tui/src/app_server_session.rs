@@ -30,7 +30,9 @@ pub(crate) use history::HISTORY_ITEM_PAGE_LIMIT;
 pub(crate) use history::HISTORY_ITEM_SCAN_LIMIT;
 pub(crate) use history::HistoryHydrationScope;
 pub(crate) use history::INITIAL_HISTORY_TURN_LIMIT;
+pub(crate) use history::ThreadHistoryPagination;
 pub(crate) use history::thread_items_page_params;
+pub(crate) use startup_launch::SandboxLaunchChoices;
 pub(crate) use startup_launch::StartupLaunchChoices;
 
 use crate::app_event::PermissionProfileSelection;
@@ -1086,6 +1088,7 @@ impl AppServerSession {
             /*session_start_source*/ None,
             /*remote_cwd_override*/ None,
             /*selected_profile*/ None,
+            &SandboxLaunchChoices::default(),
         )
         .await
     }
@@ -1097,6 +1100,7 @@ impl AppServerSession {
         session_start_source: Option<ThreadStartSource>,
         remote_cwd_override: Option<&std::path::Path>,
         selected_profile: Option<&PermissionProfileSelection>,
+        sandbox_choices: &SandboxLaunchChoices,
     ) -> Result<AppServerStartedThread> {
         if self.thread_params_mode.settings_owner() == ThreadSettingsOwner::Server
             && selected_profile.is_some()
@@ -1113,6 +1117,9 @@ impl AppServerSession {
             remote_cwd_override.or(self.remote_cwd_override.as_deref()),
             session_start_source,
         );
+        if self.thread_params_mode() == ThreadParamsMode::Remote {
+            sandbox_choices.apply_remote(&mut params);
+        }
         if self.thread_params_mode.settings_owner() == ThreadSettingsOwner::Client {
             params.model_provider = self
                 .model_provider_override
@@ -2140,6 +2147,9 @@ pub(crate) async fn start_thread_with_request_handle(
     );
     if thread_params_mode.settings_owner() == ThreadSettingsOwner::Client {
         thread_tool_transport.validate_config(&config)?;
+        if thread_params_mode == ThreadParamsMode::Remote {
+            launch_choices.sandbox.apply_remote(&mut params);
+        }
         launch_choices.configure(&mut params);
         params.daybreak_enabled = (config.daybreak_enabled && !config.ephemeral).then_some(true);
         thread_tool_transport.configure(&mut params);
@@ -2349,6 +2359,7 @@ fn config_request_overrides_from_config(
 
 fn remove_permission_config_overrides(config: &mut Option<HashMap<String, serde_json::Value>>) {
     if let Some(overrides) = config.as_mut() {
+        overrides.retain(|key, _| key != "sandbox_mode" && !key.starts_with("sandbox_mode."));
         for key in [
             "default_permissions",
             "permissions",
@@ -3483,6 +3494,13 @@ mod tests {
         let mut launch_choices = StartupLaunchChoices::default();
         launch_choices.model = Some("local-model".to_string());
         launch_choices.effort = Some(serde_json::json!("high"));
+        launch_choices.sandbox = SandboxLaunchChoices::from_launch(
+            &[("sandbox_mode".into(), "workspace-write".into())],
+            &crate::legacy_core::config::ConfigOverrides {
+                sandbox_mode: Some(codex_protocol::config_types::SandboxMode::DangerFullAccess),
+                ..Default::default()
+            },
+        );
         let local_settings = LocalSettings::from(&config);
 
         let (start, sent_params) = tokio::join!(
@@ -4887,6 +4905,7 @@ mod tests {
             initial_turns_page: None,
             turns_backwards_cursor: None,
             items_backwards_cursor: None,
+            history_window: None,
         };
 
         let started = started_thread_from_resume_response(

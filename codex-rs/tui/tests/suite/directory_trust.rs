@@ -89,11 +89,31 @@ async fn connected_trust_cancellation_and_acceptance_control_task_creation() -> 
                                 if matches!(&request.id, RequestId::String(id) if id.starts_with("tui-project-trust-read-")) {
                                     trust_reads.fetch_add(1, Ordering::SeqCst);
                                 }
+                                let requested_cwd = request.params.as_ref().and_then(|params| params["cwd"].as_str());
+                                let project_trust = if let Some(requested_cwd) = requested_cwd {
+                                    let level = if requested_cwd == cwd.to_string_lossy().as_ref() {
+                                        if trust_reads.load(Ordering::SeqCst) == 4 { Some("trusted") } else { trust_level }
+                                    } else if requested_cwd == other_cwd.to_string_lossy().as_ref()
+                                        || requested_cwd == cwd.join("moved-folder").to_string_lossy().as_ref()
+                                    {
+                                        Some("untrusted")
+                                    } else {
+                                        None
+                                    };
+                                    let decision = json!({
+                                        "trustLevel": level,
+                                        "source": level.map(|_| json!({"type": "project", "key": requested_cwd})),
+                                        "trustTarget": requested_cwd,
+                                    });
+                                    json!({"type": "evaluated", "cwd": requested_cwd, "isProjectless": false, "admission": decision, "effective": decision})
+                                } else {
+                                    json!({"type": "notEvaluated"})
+                                };
                                 json!({"config": {"model": "gpt-5.6-terra", "projects": {
                                     cwd.to_string_lossy(): {"trust_level": if trust_reads.load(Ordering::SeqCst) == 4 { Some("trusted") } else { trust_level }},
                                     other_cwd.to_string_lossy(): {"trust_level": "untrusted"},
                                     cwd.join("moved-folder").to_string_lossy(): {"trust_level": "untrusted"}
-                                }}, "origins": {}, "layers": []})
+                                }}, "origins": {}, "layers": [], "projectTrust": project_trust})
                             }
                             "config/batchWrite" => json!({"status": "ok", "version": "1", "filePath": cwd.join("config.toml"), "overriddenMetadata": null}),
                             "hooks/list" => json!({"data": if trust_level.is_none() && methods.lock().unwrap().iter().any(|method| method == "config/batchWrite") {

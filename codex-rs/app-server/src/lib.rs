@@ -7,6 +7,7 @@ use codex_code_mode::GrpcCodeModeSessionProvider;
 use codex_config::LoaderOverrides;
 use codex_config::NoopThreadConfigLoader;
 use codex_config::loader::SelectedProfileConfigFileNotFoundError;
+use codex_config::loader::is_user_config_appendix_error;
 use codex_config::types::AppServerMode;
 use codex_core::config::Config;
 use codex_core::config::UnsupportedUntrustedApprovalPolicyError;
@@ -92,13 +93,14 @@ use tracing_subscriber::util::SubscriberInitExt;
 const SQLITE_RECOVERY_CONFIG_WARNING_SUMMARY: &str = "Codex rebuilt its local database";
 
 // Merge-safety anchor: non-strict app-server startup may recover from ordinary
-// config errors, but an absent explicitly selected Profile V2 remains terminal.
+// config errors, but an absent explicitly selected Profile V2 and the authoritative appendix remain terminal.
 fn is_nonrecoverable_config_error(err: &std::io::Error) -> bool {
-    err.get_ref().is_some_and(
-        <dyn std::error::Error + Send + Sync + 'static>::is::<
-            UnsupportedUntrustedApprovalPolicyError,
-        >,
-    )
+    is_user_config_appendix_error(err)
+        || err.get_ref().is_some_and(
+            <dyn std::error::Error + Send + Sync + 'static>::is::<
+                UnsupportedUntrustedApprovalPolicyError,
+            >,
+        )
         || err.get_ref().is_some_and(
             <dyn std::error::Error + Send + Sync + 'static>::is::<
                 SelectedProfileConfigFileNotFoundError,
@@ -430,8 +432,8 @@ fn project_config_warning(config: &Config) -> Option<ConfigWarningNotification> 
     }
 
     let mut message = concat!(
-        "Project-local config, hooks, and exec policies are disabled in the following folders ",
-        "until the project is trusted, but skills still load.\n",
+        "Project configuration from the following folders was not loaded during discovery. ",
+        "Skill enablement is configured separately.\n",
     )
     .to_string();
     for (index, (folder, reason)) in disabled_folders.iter().enumerate() {

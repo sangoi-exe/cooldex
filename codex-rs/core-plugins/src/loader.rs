@@ -25,7 +25,9 @@ use crate::store::plugin_version_for_source;
 use crate::store::plugin_version_for_source_with_fallback_manifest;
 use codex_config::ConfigLayerStack;
 use codex_config::HooksFile;
+use codex_config::SkillConfigPathIdentity;
 use codex_config::SkillConfigRules;
+use codex_config::loader::read_local_base_user_config;
 use codex_config::skill_config_rules_from_stack;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
@@ -63,6 +65,7 @@ use serde_json::Value as JsonValue;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::fs;
+use std::io;
 use std::path::Path;
 use tempfile::TempDir;
 use tracing::instrument;
@@ -75,7 +78,6 @@ const DEFAULT_SKILLS_DIR_NAME: &str = "skills";
 const DEFAULT_HOOKS_CONFIG_FILE: &str = "hooks/hooks.json";
 const DEFAULT_MCP_CONFIG_FILE: &str = ".mcp.json";
 const DEFAULT_APP_CONFIG_FILE: &str = ".app.json";
-const CONFIG_TOML_FILE: &str = "config.toml";
 const CURATED_PLUGIN_CACHE_VERSION_SHA_PREFIX_LEN: usize = 8;
 const MAX_CONCURRENT_PLUGIN_LOADS: usize = 8;
 
@@ -149,7 +151,9 @@ pub(crate) async fn load_plugins_from_layer_stack(
     remote_global_catalog_active: bool,
     skill_root_loader: &dyn SkillRootLoader<PluginSkillRoot>,
 ) -> Vec<LoadedPlugin<McpServerConfig>> {
-    let skill_config_rules = skill_config_rules_from_stack(config_layer_stack);
+    // Merge-safety anchor: local plugin skill loading uses host-canonical rule paths.
+    let skill_config_rules =
+        skill_config_rules_from_stack(config_layer_stack, SkillConfigPathIdentity::HostCanonical);
     let RemoteInstalledPluginsSnapshot {
         configs: extra_plugins,
         remote_plugin_id_resolver,
@@ -764,51 +768,13 @@ fn is_full_git_sha(value: &str) -> bool {
 
 fn configured_plugins_from_config_value(
     user_config: &toml::Value,
-) -> HashMap<String, PluginConfig> {
+) -> io::Result<HashMap<String, PluginConfig>> {
     let Some(plugins_value) = user_config.get("plugins") else {
-        return HashMap::new();
+        return Ok(HashMap::new());
     };
-    match PluginsConfigToml::deserialize(plugins_value.clone()) {
-        Ok(plugins) => plugins.plugins,
-        Err(err) => {
-            warn!("invalid plugins config: {err}");
-            HashMap::new()
-        }
-    }
-}
-
-fn configured_plugins_from_codex_home(
-    codex_home: &Path,
-    read_error_message: &str,
-    parse_error_message: &str,
-) -> HashMap<String, PluginConfig> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let user_config = match fs::read_to_string(&config_path) {
-        Ok(user_config) => user_config,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
-        Err(err) => {
-            warn!(
-                path = %config_path.display(),
-                error = %err,
-                "{read_error_message}"
-            );
-            return HashMap::new();
-        }
-    };
-
-    let user_config = match toml::from_str::<toml::Value>(&user_config) {
-        Ok(user_config) => user_config,
-        Err(err) => {
-            warn!(
-                path = %config_path.display(),
-                error = %err,
-                "{parse_error_message}"
-            );
-            return HashMap::new();
-        }
-    };
-
-    configured_plugins_from_config_value(&user_config)
+    let plugins = PluginsConfigToml::deserialize(plugins_value.clone())
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err))?;
+    Ok(plugins.plugins)
 }
 
 fn configured_plugin_ids(
@@ -845,11 +811,13 @@ fn curated_plugin_ids_from_config_keys(
     configured_curated_plugin_ids
 }
 
-pub fn configured_curated_plugin_ids_from_codex_home(codex_home: &Path) -> Vec<PluginId> {
-    curated_plugin_ids_from_config_keys(configured_plugins_from_codex_home(
-        codex_home,
-        "failed to read user config while refreshing curated plugin cache",
-        "failed to parse user config while refreshing curated plugin cache",
+// Merge-safety anchor: curated cache membership follows the composed local user layer and fails closed on invalid configuration.
+pub fn configured_curated_plugin_ids_from_codex_home(
+    codex_home: &Path,
+) -> io::Result<Vec<PluginId>> {
+    let user_config = read_local_base_user_config(codex_home)?;
+    Ok(curated_plugin_ids_from_config_keys(
+        configured_plugins_from_config_value(&user_config)?,
     ))
 }
 

@@ -4,6 +4,7 @@
 //! Implementations are responsible for resolving that id to local rollout files, RPC requests, or
 //! any other backing store.
 
+mod append;
 mod error;
 mod in_memory;
 mod live_thread;
@@ -17,6 +18,12 @@ mod thread_metadata_sync;
 mod thread_sections;
 mod types;
 
+pub use append::AppendThreadItemPosition;
+pub use append::AppendThreadItemsParams;
+pub use append::AppendThreadItemsResult;
+pub use codex_protocol::history_window::ThreadHistoryCheckpoint;
+pub use codex_protocol::history_window::ThreadHistoryExcludedItem;
+pub use codex_protocol::history_window::ThreadHistoryWindow;
 pub use codex_state::AddThreadAttachmentOutcome;
 pub use codex_state::MAX_QUEUE_ITEMS;
 pub use codex_state::MAX_THREAD_ATTACHMENT_PAYLOAD_BYTES;
@@ -43,6 +50,7 @@ pub use local::RolloutMigrationOutcome;
 pub use local::RolloutMigrationProgress;
 pub use local::RolloutMigrationReport;
 pub use local::RolloutMigrationStatus;
+pub use local::rollout_id_from_path_or_legacy_thread_id;
 pub use local_history_account::LocalHistoryAccount;
 pub use projects::CreateProjectParams;
 pub use projects::CreatedProject;
@@ -71,7 +79,6 @@ pub use thread_sections::ListThreadSectionsParams;
 pub use thread_sections::RenameThreadSectionParams;
 pub use thread_sections::StoredThreadSection;
 pub use thread_sections::StoredThreadSectionsPage;
-pub use types::AppendThreadItemsParams;
 pub use types::ArchiveThreadParams;
 pub use types::ArchiveThreadsParams;
 pub use types::ClearableField;

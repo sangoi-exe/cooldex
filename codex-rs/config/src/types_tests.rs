@@ -31,11 +31,30 @@ fn safety_buffering_preferences_default_and_round_trip() {
 }
 
 #[test]
+// Merge-safety anchor: the resume-window preference is false when omitted and retains explicit values.
+fn resume_from_last_compaction_defaults_and_round_trips() {
+    assert!(!Tui::default().resume_from_last_compaction);
+    for (text, expected) in [
+        ("", false),
+        ("resume_from_last_compaction = false", false),
+        ("resume_from_last_compaction = true", true),
+    ] {
+        let tui: Tui = toml::from_str(text).unwrap();
+        assert_eq!(tui.resume_from_last_compaction, expected);
+        let serialized = toml::to_string(&tui).unwrap();
+        assert_eq!(toml::from_str::<Tui>(&serialized).unwrap(), tui);
+    }
+}
+
+#[test]
+// Merge-safety anchor: plugin opt-in handles absent and empty defaults and preserves explicit overrides.
 fn plugin_activation_inherits_defaults_without_explicit_enablement() {
-    for default_enabled in [None, Some(false), Some(true)] {
-        let default_config = default_enabled.map_or_else(String::new, |enabled| {
-            format!("[_default]\nenabled = {enabled}\n")
-        });
+    for (default_config, default_enabled) in [
+        ("", false),
+        ("[_default]\n", false),
+        ("[_default]\nenabled = false\n", false),
+        ("[_default]\nenabled = true\n", true),
+    ] {
         let config: PluginsConfigToml = toml::from_str(&format!(
             r#"{default_config}
 ["empty@market"]
@@ -77,11 +96,15 @@ auto_provision = true
                 "remote@market"
             ]
             .map(|plugin_id| config.allows_plugin(plugin_id)),
-            match default_enabled {
-                None => [true, true, true, true, true, true, true],
-                Some(false) => [false, false, false, false, true, false, false],
-                Some(true) => [true, true, true, true, true, false, true],
-            },
+            [
+                default_enabled,
+                default_enabled,
+                default_enabled,
+                default_enabled,
+                true,
+                false,
+                default_enabled,
+            ],
         );
         let round_trip: PluginsConfigToml =
             toml::from_str(&toml::to_string(&config).expect("serialize plugin config"))

@@ -143,8 +143,10 @@ exec "$REAL_GIT" "$@"
 "#,
         )?;
 
+        // Merge-safety anchor: the curated refresh fixture deliberately enables automatic sync.
         MockResponsesConfig::new(&responses_server.uri())
             .enable_feature(Feature::Plugins)
+            .enable_feature(Feature::PluginAutoSync)
             .with_root_config(&format!(
                 r#"chatgpt_base_url = "{}/backend-api/""#,
                 responses_server.uri()

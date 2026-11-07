@@ -227,6 +227,7 @@ fn turn_complete_event(
 ) -> Event {
     Event {
         id: turn_id.to_string(),
+        rollout_origin: None,
         msg: EventMsg::TurnComplete(TurnCompleteEvent {
             root_turn_id: None,
             turn_id: turn_id.to_string(),
@@ -243,6 +244,7 @@ fn turn_complete_event(
 fn turn_aborted_event(turn_id: &str) -> Event {
     Event {
         id: turn_id.to_string(),
+        rollout_origin: None,
         msg: EventMsg::TurnAborted(TurnAbortedEvent {
             root_turn_id: None,
             turn_id: Some(turn_id.to_string()),
@@ -806,6 +808,7 @@ async fn wait_for_guardian_review_ignores_prior_turn_errors() {
     tx_event
         .send(Event {
             id: "prior-turn".to_string(),
+            rollout_origin: None,
             msg: EventMsg::Error(ErrorEvent {
                 misalignment: None,
                 message: "stale guardian error".to_string(),
@@ -854,6 +857,7 @@ async fn wait_for_guardian_review_preserves_structured_session_error() {
     tx_event
         .send(Event {
             id: "current-turn".to_string(),
+            rollout_origin: None,
             msg: EventMsg::Error(ErrorEvent {
                 misalignment: None,
                 message: "temporary failure".to_string(),

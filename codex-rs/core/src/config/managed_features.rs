@@ -234,7 +234,8 @@ fn feature_requirements_display(feature_requirements: &BTreeMap<Feature, bool>) 
     format!("[{}]", values.join(", "))
 }
 
-fn parse_feature_requirements(
+// Merge-safety anchor: global-config updates reuse native feature-requirement parsing and diagnostics.
+pub(super) fn parse_feature_requirements(
     feature_requirements: FeatureRequirementsToml,
     source: &RequirementSource,
     mut startup_warnings: Option<&mut Vec<String>>,

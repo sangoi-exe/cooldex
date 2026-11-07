@@ -148,6 +148,7 @@ impl SampleTask {
                 }),
             ThreadHistoryMode::Paginated => store
                 .list_turns(ListTurnsParams {
+                    history_window: None,
                     thread_id: id,
                     include_archived: false,
                     cursor: None,

@@ -48,6 +48,7 @@ use codex_config::RequirementSource;
 use codex_config::RequirementsLayerEntry;
 use codex_config::SkillConfigRules;
 use codex_config::compose_requirements;
+use codex_config::loader::user_config_appendix_path;
 use codex_config::types::McpServerTransportConfig;
 use codex_login::CodexAuth;
 use codex_login::test_support::auth_manager_with_agent_identity;
@@ -75,6 +76,10 @@ use wiremock::matchers::path;
 use wiremock::matchers::query_param;
 
 const MAX_CAPABILITY_SUMMARY_DESCRIPTION_LEN: usize = 1024;
+
+#[cfg(unix)]
+#[path = "manual_curated_install_tests.rs"]
+mod manual_curated_install_tests;
 
 #[path = "marketplace_policy/curated_loading_tests.rs"]
 mod curated_marketplace_policy;
@@ -127,6 +132,7 @@ fn plugins_config_input_with_requirements(
             .plugins,
         String::new(),
         /*plugins_enabled*/ true,
+        /*plugin_auto_sync_enabled*/ false,
         /*remote_plugin_enabled*/ false,
         String::new(),
         test_http_client_factory(),
@@ -164,11 +170,14 @@ async fn plugins_manager_reads_auth_mode_from_auth_manager() {
 fn curated_repo_sync_stays_deferred_for_remote_chatgpt_catalog() {
     CURATED_REPO_SYNC_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
     let tmp = TempDir::new().unwrap();
+    // A mistaken curated sync must fail before any Git or HTTP request.
+    std::fs::write(tmp.path().join(".tmp"), "not a directory").unwrap();
     let config = PluginsConfigInput::new(
         unrestricted_config_layer_stack(),
         Default::default(),
         "openai".to_string(),
         /*plugins_enabled*/ true,
+        /*plugin_auto_sync_enabled*/ true,
         /*remote_plugin_enabled*/ true,
         "https://chatgpt.com".to_string(),
         test_http_client_factory(),
@@ -180,11 +189,112 @@ fn curated_repo_sync_stays_deferred_for_remote_chatgpt_catalog() {
         Some(AuthMode::Chatgpt),
     ));
 
+    assert!(!manager.should_start_curated_repo_sync_for_config(&config));
     manager.maybe_start_curated_repo_sync_for_config(
         &config, /*on_effective_plugins_changed*/ None,
     );
 
     assert!(!CURATED_REPO_SYNC_STARTED.load(std::sync::atomic::Ordering::SeqCst));
+}
+
+#[test]
+fn curated_repo_sync_requires_plugin_infrastructure_and_auto_sync() {
+    let home = TempDir::new().unwrap();
+    // A mistaken curated sync must fail before any Git or HTTP request.
+    std::fs::write(home.path().join(".tmp"), "not a directory").unwrap();
+    let manager = Arc::new(test_plugins_manager(home.path().to_path_buf()));
+    let mut config = PluginsConfigInput::new(
+        unrestricted_config_layer_stack(),
+        Default::default(),
+        "openai".to_string(),
+        /*plugins_enabled*/ true,
+        /*plugin_auto_sync_enabled*/ false,
+        /*remote_plugin_enabled*/ false,
+        String::new(),
+        test_http_client_factory(),
+        /*product_sku*/ None,
+    );
+
+    assert!(!manager.should_start_curated_repo_sync_for_config(&config));
+    CURATED_REPO_SYNC_STARTED.store(false, std::sync::atomic::Ordering::SeqCst);
+    manager.maybe_start_curated_repo_sync_for_config(
+        &config, /*on_effective_plugins_changed*/ None,
+    );
+    assert!(!CURATED_REPO_SYNC_STARTED.load(std::sync::atomic::Ordering::SeqCst));
+    config.plugin_auto_sync_enabled = true;
+    assert!(manager.should_start_curated_repo_sync_for_config(&config));
+    config.plugins_enabled = false;
+    assert!(!manager.should_start_curated_repo_sync_for_config(&config));
+}
+
+#[tokio::test]
+async fn startup_marketplace_upgrade_requires_auto_sync_but_no_auth_cleanup_continues() {
+    let home = TempDir::new().unwrap();
+    // A mistaken curated sync must fail before any Git or HTTP request.
+    std::fs::write(home.path().join(".tmp"), "not a directory").unwrap();
+    let mut config = plugins_config_input_with_requirements(
+        home.path(),
+        "[marketplaces.blocked]\nsource_type = 'git'\nsource = 'file:///nonexistent-marketplace'\n",
+        "[marketplaces]\nrestrict_to_allowed_sources = true\n",
+    );
+    let manager = Arc::new(test_plugins_manager(home.path().to_path_buf()));
+    assert!(manager.write_remote_installed_plugins_cache(vec![remote_installed_plugin("sample")]));
+    let reload_stack = config.config_layer_stack.clone();
+    let reload_config: ConfigLayerReload = Arc::new(move || Ok(reload_stack.clone()));
+    let (warnings, mut received_warnings) = mpsc::unbounded_channel();
+    let (metadata_changed, mut metadata_changes) = mpsc::unbounded_channel();
+    let on_metadata_changed: EffectivePluginsChangedCallback = Arc::new(move |_| {
+        let _ = metadata_changed.send(());
+    });
+
+    manager.maybe_start_plugin_startup_tasks_for_config(
+        &config,
+        /*prefetch_discovery*/ false,
+        Arc::clone(&reload_config),
+        Some(on_metadata_changed),
+        warnings.clone(),
+    );
+    {
+        let state = manager.configured_marketplace_upgrade_state.read().unwrap();
+        assert!(!state.in_flight);
+        assert!(matches!(
+            received_warnings.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+    tokio::time::timeout(Duration::from_secs(5), metadata_changes.recv())
+        .await
+        .expect("no-auth cleanup should continue without auto-sync")
+        .expect("no-auth cleanup should notify about the cleared cache");
+
+    config.plugin_auto_sync_enabled = true;
+    manager.maybe_start_plugin_startup_tasks_for_config(
+        &config,
+        /*prefetch_discovery*/ false,
+        reload_config,
+        /*on_effective_plugins_changed*/ None,
+        warnings,
+    );
+    let warning = tokio::time::timeout(Duration::from_secs(5), received_warnings.recv())
+        .await
+        .expect("enabled auto-upgrade should reach marketplace policy")
+        .expect("marketplace policy rejection should produce a warning");
+    assert!(
+        warning.contains("invalid marketplace source format"),
+        "{warning}"
+    );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while manager
+            .configured_marketplace_upgrade_state
+            .read()
+            .unwrap()
+            .in_flight
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("marketplace auto-upgrade should finish");
 }
 
 #[test]
@@ -1270,7 +1380,7 @@ async fn remote_installed_plugin_preserves_configured_mcp_server_policy() {
 plugins = true
 
 [plugins."linear@openai-curated-remote"]
-enabled = false
+enabled = true
 
 [plugins."linear@openai-curated-remote".mcp_servers.linear]
 enabled = false
@@ -1856,7 +1966,7 @@ async fn unresolved_display_assets_does_not_satisfy_display_cache_reads() {
     let manager = test_plugins_manager(codex_home.path().to_path_buf());
     let auth = manager.auth_manager.auth_cached();
     let plugins = vec![remote_installed_linear_plugin()];
-    let generation = manager
+    let (generation, _) = manager
         .prepare_remote_installed_plugins_cache_generation(auth.as_ref())
         .unwrap();
     assert_eq!(
@@ -3130,6 +3240,7 @@ async fn plugin_cache_reuses_effective_configurations() {
                 .plugins,
             String::new(),
             /*plugins_enabled*/ true,
+            /*plugin_auto_sync_enabled*/ false,
             /*remote_plugin_enabled*/ false,
             "https://chatgpt.com".to_string(),
             test_http_client_factory(),
@@ -3183,6 +3294,7 @@ approval_mode = "prompt""#
 }
 
 #[tokio::test]
+// Merge-safety anchor: plugin opt-in cannot override source or admin denial of an installed plugin.
 async fn plugin_defaults_resolve_remote_enablement_and_separate_cache_entries() {
     let codex_home = TempDir::new().unwrap();
     let cache_root = codex_home
@@ -3226,8 +3338,18 @@ async fn plugin_defaults_resolve_remote_enablement_and_separate_cache_entries() 
     let sample = "sample@openai-curated-remote";
     let other = "other@openai-curated-remote";
     for (policy, expected_names) in [
-        ("", vec![other, sample]),
+        ("", Vec::new()),
+        ("[plugins._default]", Vec::new()),
         ("[plugins._default]\nenabled = false", Vec::new()),
+        ("[plugins._default]\nenabled = true", vec![other, sample]),
+        (
+            "[plugins.\"sample@openai-curated-remote\"]\nenabled = true",
+            vec![sample],
+        ),
+        (
+            "[plugins.\"sample@openai-curated-remote\"]\nenabled = false",
+            Vec::new(),
+        ),
         (
             "[plugins._default]\nenabled = false\n[plugins.\"sample@openai-curated-remote\"]\nenabled = true",
             vec![sample],
@@ -3239,11 +3361,6 @@ async fn plugin_defaults_resolve_remote_enablement_and_separate_cache_entries() 
         (
             "[plugins._default]\nenabled = false\n[plugins.\"sample@openai-curated-remote\".mcp_servers.example]\ndefault_tools_approval_mode = 'approve'",
             Vec::new(),
-        ),
-        // Without the new default, legacy remote account enablement still wins.
-        (
-            "[plugins.\"sample@openai-curated-remote\"]\nenabled = false",
-            vec![other, sample],
         ),
     ] {
         write_file(&config_path, policy);
@@ -3280,13 +3397,15 @@ async fn plugin_defaults_resolve_remote_enablement_and_separate_cache_entries() 
     disabled_plugin.enabled = false;
     disabled_plugin.availability = codex_app_server_protocol::PluginAvailability::DisabledByAdmin;
     manager.write_remote_installed_plugins_cache(vec![disabled_plugin]);
-    write_file(
-        &config_path,
-        "[plugins._default]\nenabled = false\n[plugins.\"sample@openai-curated-remote\"]\nenabled = true",
-    );
-    let config = load_config(codex_home.path(), codex_home.path()).await;
-    let loaded = manager.plugins_for_config(&config).await;
-    assert_active_plugins(&loaded, Vec::new());
+    for policy in [
+        "[plugins._default]\nenabled = true",
+        "[plugins.\"sample@openai-curated-remote\"]\nenabled = true",
+    ] {
+        write_file(&config_path, policy);
+        let config = load_config(codex_home.path(), codex_home.path()).await;
+        let loaded = manager.plugins_for_config(&config).await;
+        assert_active_plugins(&loaded, Vec::new());
+    }
 }
 
 #[tokio::test]
@@ -3513,6 +3632,7 @@ async fn plugins_for_config_discards_in_flight_load_after_account_change() {
         Default::default(),
         String::new(),
         /*plugins_enabled*/ true,
+        /*plugin_auto_sync_enabled*/ false,
         /*remote_plugin_enabled*/ true,
         String::new(),
         test_http_client_factory(),
@@ -3598,15 +3718,61 @@ async fn load_plugins_rejects_invalid_plugin_keys() {
 }
 
 #[tokio::test]
-async fn install_plugin_updates_config_with_relative_path_and_plugin_key() {
-    let tmp = tempfile::tempdir().unwrap();
-    let repo_root = tmp.path().join("repo");
-    fs::create_dir_all(repo_root.join(".git")).unwrap();
-    fs::create_dir_all(repo_root.join(".agents/plugins")).unwrap();
-    write_plugin(&repo_root, "sample-plugin", "sample-plugin");
-    fs::write(
-        repo_root.join(".agents/plugins/marketplace.json"),
-        r#"{
+async fn install_plugin_records_membership_without_overriding_activation() {
+    let default_main = "[features]\nplugins = true\n";
+    let global_opt_in = "[features]\nplugins = true\n\n[plugins._default]\nenabled = true\n";
+    let legacy_main = r#"[features]
+plugins = true
+
+[plugins."sample-plugin@debug"] # retained header
+enabled = false # retained activation
+release_id = "retained-release" # retained field
+"#;
+    let cases = [
+        ("default off", default_main, None, None, false),
+        (
+            "copied existing entry",
+            legacy_main,
+            None,
+            Some(false),
+            false,
+        ),
+        (
+            "explicitly disabled",
+            global_opt_in,
+            Some(
+                r#"[plugins."sample-plugin@debug"] # retained header
+enabled = false # retained activation
+release_id = "retained-release" # retained field
+"#,
+            ),
+            Some(false),
+            false,
+        ),
+        (
+            "explicitly enabled",
+            default_main,
+            Some(
+                r#"[plugins."sample-plugin@debug"] # retained header
+enabled = true # retained activation
+release_id = "retained-release" # retained field
+"#,
+            ),
+            Some(true),
+            true,
+        ),
+        ("global opt-in", global_opt_in, None, None, true),
+    ];
+
+    for (case, initial_main, initial_appendix, activation_override, expected_enabled) in cases {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo_root = tmp.path().join("repo");
+        fs::create_dir_all(repo_root.join(".git")).unwrap();
+        fs::create_dir_all(repo_root.join(".agents/plugins")).unwrap();
+        write_plugin(&repo_root, "sample-plugin", "sample-plugin");
+        fs::write(
+            repo_root.join(".agents/plugins/marketplace.json"),
+            r#"{
   "name": "debug",
   "plugins": [
     {
@@ -3621,37 +3787,97 @@ async fn install_plugin_updates_config_with_relative_path_and_plugin_key() {
     }
   ]
 }"#,
-    )
-    .unwrap();
-
-    let result = test_plugins_manager(tmp.path().to_path_buf())
-        .install_plugin(
-            &unrestricted_config_layer_stack(),
-            PluginInstallRequest {
-                plugin_name: "sample-plugin".to_string(),
-                marketplace_path: AbsolutePathBuf::try_from(
-                    repo_root.join(".agents/plugins/marketplace.json"),
-                )
-                .unwrap(),
-            },
         )
-        .await
         .unwrap();
-
-    let installed_path = tmp.path().join("plugins/cache/debug/sample-plugin/local");
-    assert_eq!(
-        result,
-        PluginInstallOutcome {
-            plugin_id: PluginId::new("sample-plugin".to_string(), "debug".to_string()).unwrap(),
-            plugin_version: "local".to_string(),
-            installed_path: AbsolutePathBuf::try_from(installed_path).unwrap(),
-            auth_policy: MarketplacePluginAuthPolicy::OnUse,
+        let main_path = tmp.path().join(CONFIG_TOML_FILE);
+        let appendix_path = user_config_appendix_path(tmp.path());
+        fs::write(&main_path, initial_main).unwrap();
+        if let Some(appendix) = initial_appendix {
+            fs::write(&appendix_path, appendix).unwrap();
         }
-    );
 
-    let config = fs::read_to_string(tmp.path().join("config.toml")).unwrap();
-    assert!(config.contains(r#"[plugins."sample-plugin@debug"]"#));
-    assert!(config.contains("enabled = true"));
+        let manager = test_plugins_manager(tmp.path().to_path_buf());
+        let result = manager
+            .install_plugin(
+                &unrestricted_config_layer_stack(),
+                PluginInstallRequest {
+                    plugin_name: "sample-plugin".to_string(),
+                    marketplace_path: AbsolutePathBuf::try_from(
+                        repo_root.join(".agents/plugins/marketplace.json"),
+                    )
+                    .unwrap(),
+                },
+            )
+            .await
+            .unwrap();
+
+        let installed_path = tmp.path().join("plugins/cache/debug/sample-plugin/local");
+        assert_eq!(
+            result,
+            PluginInstallOutcome {
+                plugin_id: PluginId::new("sample-plugin".to_string(), "debug".to_string()).unwrap(),
+                plugin_version: "local".to_string(),
+                installed_path: AbsolutePathBuf::try_from(installed_path).unwrap(),
+                auth_policy: MarketplacePluginAuthPolicy::OnUse,
+            },
+            "{case}"
+        );
+
+        let appendix = fs::read_to_string(&appendix_path).unwrap();
+        if let Some(initial_appendix) = initial_appendix {
+            assert_eq!(appendix, initial_appendix, "{case}");
+        } else if activation_override.is_none() {
+            assert!(
+                appendix.contains(r#"[plugins."sample-plugin@debug"]"#),
+                "{case}"
+            );
+            let parsed: toml::Value = toml::from_str(&appendix).unwrap();
+            assert!(
+                parsed["plugins"]["sample-plugin@debug"]
+                    .as_table()
+                    .unwrap()
+                    .is_empty(),
+                "{case}"
+            );
+        }
+        if activation_override.is_some() {
+            assert!(appendix.contains("# retained header"), "{case}");
+            assert!(appendix.contains("# retained activation"), "{case}");
+            assert!(appendix.contains("# retained field"), "{case}");
+        }
+        assert_eq!(
+            fs::read_to_string(main_path).unwrap(),
+            initial_main,
+            "{case}"
+        );
+
+        let config = load_config(tmp.path(), &repo_root).await;
+        let entry = config.plugins.plugins.get("sample-plugin@debug").unwrap();
+        assert_eq!(entry.enabled, activation_override, "{case}");
+        if activation_override.is_some() {
+            assert_eq!(
+                entry.release_id.as_deref(),
+                Some("retained-release"),
+                "{case}"
+            );
+        }
+        let marketplaces = manager
+            .list_marketplaces_for_config(
+                &config,
+                &[AbsolutePathBuf::try_from(repo_root).unwrap()],
+                /*include_openai_curated*/ false,
+            )
+            .unwrap()
+            .marketplaces;
+        let plugin = marketplaces
+            .into_iter()
+            .flat_map(|marketplace| marketplace.plugins)
+            .find(|plugin| plugin.id == "sample-plugin@debug")
+            .expect("installed plugin should appear in the marketplace listing");
+        assert!(plugin.installed, "{case}");
+        assert_eq!(plugin.installed_version.as_deref(), Some("local"), "{case}");
+        assert_eq!(plugin.enabled, expected_enabled, "{case}");
+    }
 }
 
 #[tokio::test]
@@ -4058,15 +4284,13 @@ async fn uninstall_plugin_removes_cache_and_config_entry() {
         "sample-plugin/local",
         "sample-plugin",
     );
-    write_file(
-        &tmp.path().join(CONFIG_TOML_FILE),
-        r#"[features]
+    let main = r#"[features]
 plugins = true
 
 [plugins."sample-plugin@debug"]
 enabled = true
-"#,
-    );
+"#;
+    write_file(&tmp.path().join(CONFIG_TOML_FILE), main);
 
     let manager = test_plugins_manager(tmp.path().to_path_buf());
     manager
@@ -4083,8 +4307,20 @@ enabled = true
             .join("plugins/cache/debug/sample-plugin")
             .exists()
     );
-    let config = fs::read_to_string(tmp.path().join(CONFIG_TOML_FILE)).unwrap();
-    assert!(!config.contains(r#"[plugins."sample-plugin@debug"]"#));
+    let appendix = fs::read_to_string(user_config_appendix_path(tmp.path())).unwrap();
+    let appendix: toml::Value = toml::from_str(&appendix).unwrap();
+    assert!(
+        appendix
+            .get("plugins")
+            .and_then(|plugins| plugins.get("sample-plugin@debug"))
+            .is_none()
+    );
+    let config = load_config(tmp.path(), tmp.path()).await;
+    assert!(!config.plugins.plugins.contains_key("sample-plugin@debug"));
+    assert_eq!(
+        fs::read_to_string(tmp.path().join(CONFIG_TOML_FILE)).unwrap(),
+        main
+    );
 }
 
 #[tokio::test]
@@ -4168,6 +4404,7 @@ enabled = false
                 tmp.path().join("repo/.agents/plugins/marketplace.json"),
             )
             .unwrap(),
+            auto_sync_enabled: false,
             interface: None,
             plugins: vec![
                 ConfiguredMarketplacePlugin {
@@ -5219,6 +5456,7 @@ plugins = true
             name: "openai-curated".to_string(),
             path: AbsolutePathBuf::try_from(curated_root.join(".agents/plugins/marketplace.json"))
                 .unwrap(),
+            auto_sync_enabled: false,
             interface: None,
             plugins: vec![ConfiguredMarketplacePlugin {
                 id: "linear@openai-curated".to_string(),
@@ -5342,6 +5580,7 @@ plugins = true
                 curated_root.join(".agents/plugins/api_marketplace.json")
             )
             .unwrap(),
+            auto_sync_enabled: false,
             interface: Some(MarketplaceInterface {
                 display_name: Some("OpenAI Curated".to_string()),
             }),
@@ -6024,6 +6263,7 @@ enabled = true
                 tmp.path().join("repo/.agents/plugins/marketplace.json"),
             )
             .unwrap(),
+            auto_sync_enabled: false,
             interface: None,
             plugins: vec![ConfiguredMarketplacePlugin {
                 id: "sample-plugin@debug".to_string(),
@@ -6145,8 +6385,14 @@ plugins = true
 
     let mut config = load_config(tmp.path(), tmp.path()).await;
     config.chatgpt_base_url = server.uri();
-    let manager = std::sync::Arc::new(test_plugins_manager(tmp.path().to_path_buf()));
-    let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+    assert!(!config.plugin_auto_sync_enabled);
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let auth = auth_manager.auth_cached().expect("test ChatGPT auth");
+    let manager = Arc::new(test_plugins_manager_with_auth_manager(
+        tmp.path().to_path_buf(),
+        Some(Product::Codex),
+        auth_manager,
+    ));
     let cache_key = recommended_plugins_cache_key(&config);
 
     manager.maybe_start_remote_plugin_caches_refresh(
@@ -6180,6 +6426,10 @@ plugins = true
     );
     manager.clear_recommended_plugins_cache();
     assert_eq!(manager.cached_recommended_plugins_mode(&cache_key), None);
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(requests[0].url.path(), "/ps/plugins/suggested/codex");
+    server.verify().await;
 }
 
 #[tokio::test]
@@ -6663,6 +6913,7 @@ enabled = true
 
     assert_eq!(
         configured_curated_plugin_ids_from_codex_home(tmp.path())
+            .expect("read configured plugins")
             .into_iter()
             .map(|plugin_id| plugin_id.as_key())
             .collect::<Vec<_>>(),
@@ -6680,9 +6931,63 @@ plugins = true
     );
 
     assert_eq!(
-        configured_curated_plugin_ids_from_codex_home(tmp.path()),
+        configured_curated_plugin_ids_from_codex_home(tmp.path()).expect("read updated plugins"),
         Vec::<PluginId>::new()
     );
+}
+
+#[test]
+fn curated_plugin_ids_follow_authoritative_appendix_and_propagate_errors() {
+    let home = tempfile::tempdir().unwrap();
+    let main = home.path().join(CONFIG_TOML_FILE);
+    let appendix = user_config_appendix_path(home.path());
+    let main_contents = "[plugins.\"stale@openai-curated\"]\nenabled = true\n";
+    write_file(&main, main_contents);
+    write_file(
+        &appendix,
+        "[plugins.\"new@openai-curated\"]\nenabled = false\n[plugins.\"api@openai-api-curated\"]\nenabled = true\n[plugins.invalid]\nenabled = true\n[plugins.\"elsewhere@debug\"]\nenabled = true\n",
+    );
+    let ids = configured_curated_plugin_ids_from_codex_home(home.path())
+        .expect("read appendix")
+        .into_iter()
+        .map(|id| id.as_key())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        ids,
+        vec![
+            "api@openai-api-curated".to_string(),
+            "new@openai-curated".to_string(),
+        ]
+    );
+    assert_eq!(fs::read_to_string(&main).unwrap(), main_contents);
+
+    write_file(&appendix, "");
+    assert!(
+        configured_curated_plugin_ids_from_codex_home(home.path())
+            .unwrap()
+            .is_empty()
+    );
+    write_file(
+        &appendix,
+        "# heading\n[plugins.\"bad@openai-curated\"]\nenabled = 'invalid'\n",
+    );
+    let error = configured_curated_plugin_ids_from_codex_home(home.path()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
+    assert!(codex_config::loader::is_user_config_appendix_error(&error));
+    let diagnostic = error
+        .get_ref()
+        .and_then(|inner| inner.downcast_ref::<codex_config::ConfigLoadError>())
+        .expect("appendix diagnostic");
+    assert_eq!(diagnostic.config_error().path, appendix);
+    assert_eq!(diagnostic.config_error().range.start.line, 2);
+
+    fs::remove_file(&appendix).unwrap();
+    write_file(
+        &main,
+        "[plugins.\"bad@openai-curated\"]\nenabled = 'invalid'\n",
+    );
+    let error = configured_curated_plugin_ids_from_codex_home(home.path()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
 }
 
 #[test]
@@ -6802,6 +7107,197 @@ enabled = true
 }
 
 #[tokio::test]
+async fn non_curated_refresh_uses_the_selected_scope_auto_sync_permission() {
+    let codex_home = TempDir::new().unwrap();
+    let first_root = codex_home.path().join("first-repo");
+    let second_root = codex_home.path().join("second-repo");
+    for root in [&first_root, &second_root] {
+        fs::create_dir_all(root.join(".git")).unwrap();
+    }
+    write_plugin_with_version(&first_root, "from-first", "duplicate", Some("1.0.0"));
+    write_plugin_with_version(&second_root, "from-second", "duplicate", Some("2.0.0"));
+    write_plugin_with_version(&second_root, "second-only", "second-only", Some("1.0.0"));
+    write_file(
+        &first_root.join(".agents/plugins/marketplace.json"),
+        r#"{
+  "name": "scoped-sync-m26",
+  "plugins": [{
+    "name": "duplicate",
+    "source": { "source": "local", "path": "./from-first" }
+  }]
+}"#,
+    );
+    write_file(
+        &second_root.join(".agents/plugins/marketplace.json"),
+        r#"{
+  "name": "scoped-sync-m26",
+  "plugins": [
+    { "name": "duplicate", "source": { "source": "local", "path": "./from-second" } },
+    { "name": "second-only", "source": { "source": "local", "path": "./second-only" } }
+  ]
+}"#,
+    );
+    write_file(
+        &codex_home.path().join(CONFIG_TOML_FILE),
+        r#"[features]
+plugins = true
+
+[plugins."duplicate@scoped-sync-m26"]
+enabled = true
+
+[plugins."second-only@scoped-sync-m26"]
+enabled = true
+"#,
+    );
+    let first_config = load_plugins_config_input(codex_home.path(), &first_root).await;
+    let second_config = load_plugins_config_input(codex_home.path(), &second_root).await;
+    assert!(!first_config.plugin_auto_sync_enabled);
+    assert!(!second_config.plugin_auto_sync_enabled);
+    let mut context = PluginMarketplaceContext {
+        global_config: first_config.clone(),
+        scopes: vec![
+            PluginMarketplaceScope {
+                cwd: Some(AbsolutePathBuf::try_from(first_root.clone()).unwrap()),
+                config: first_config,
+            },
+            PluginMarketplaceScope {
+                cwd: Some(AbsolutePathBuf::try_from(second_root.clone()).unwrap()),
+                config: second_config,
+            },
+        ],
+        load_errors: Vec::new(),
+    };
+    let manager = Arc::new(test_plugins_manager(codex_home.path().to_path_buf()));
+    let listed_marketplaces = |manager: &PluginsManager, context: &PluginMarketplaceContext| {
+        manager
+            .list_marketplaces_for_context(context, /*include_openai_curated*/ false)
+            .unwrap()
+            .marketplaces
+            .into_iter()
+            .filter(|marketplace| marketplace.name == "scoped-sync-m26")
+            .collect::<Vec<_>>()
+    };
+    let first_path =
+        AbsolutePathBuf::try_from(first_root.join(".agents/plugins/marketplace.json")).unwrap();
+    let second_path =
+        AbsolutePathBuf::try_from(second_root.join(".agents/plugins/marketplace.json")).unwrap();
+    let marketplaces = listed_marketplaces(&manager, &context);
+    assert_eq!(marketplaces.len(), 2);
+    assert_eq!(marketplaces[0].path, first_path);
+    assert_eq!(marketplaces[1].path, second_path);
+    assert_eq!(marketplaces[0].plugins[0].id, "duplicate@scoped-sync-m26");
+    assert_eq!(marketplaces[1].plugins[0].id, "second-only@scoped-sync-m26");
+    assert!(
+        context
+            .non_curated_cache_refresh_request(
+                &manager,
+                &marketplaces,
+                NonCuratedCacheRefreshMode::IfVersionChanged,
+                PluginGitMode::Automatic,
+            )
+            .is_none()
+    );
+    manager.maybe_start_non_curated_plugin_cache_refresh(&context, &marketplaces);
+    {
+        let state = manager.non_curated_cache_refresh_state.read().unwrap();
+        assert!(!state.in_flight);
+        assert!(state.requested.is_none());
+    }
+    let cache = codex_home.path().join("plugins/cache/scoped-sync-m26");
+    assert!(!cache.exists());
+    let first_version = cache.join("duplicate/1.0.0/.codex-plugin/plugin.json");
+    let second_version = cache.join("duplicate/2.0.0");
+    let updated_first_version = cache.join("duplicate/3.0.0/.codex-plugin/plugin.json");
+    let second_only = cache.join("second-only/1.0.0/.codex-plugin/plugin.json");
+
+    let manual = context
+        .non_curated_cache_refresh_request(
+            &manager,
+            &marketplaces,
+            NonCuratedCacheRefreshMode::IfVersionChanged,
+            PluginGitMode::Manual,
+        )
+        .expect("manual refresh should remain available without auto-sync");
+    assert_eq!(manual.roots, vec![first_path.clone(), second_path.clone()]);
+    assert!(
+        manager
+            .refresh_non_curated_plugin_cache_for_context(&context)
+            .await
+    );
+    assert!(first_version.exists());
+    assert!(second_only.exists());
+    assert!(!second_version.exists());
+
+    context.scopes[1].config.plugin_auto_sync_enabled = true;
+    let marketplaces = listed_marketplaces(&manager, &context);
+    assert!(!marketplaces[0].auto_sync_enabled);
+    assert!(marketplaces[1].auto_sync_enabled);
+    let request = context
+        .non_curated_cache_refresh_request(
+            &manager,
+            &marketplaces,
+            NonCuratedCacheRefreshMode::IfVersionChanged,
+            PluginGitMode::Automatic,
+        )
+        .expect("the second scope may refresh its selected unique plugin");
+    assert_eq!(request.roots, vec![second_path]);
+    assert_eq!(
+        request.configured_plugin_keys,
+        vec!["second-only@scoped-sync-m26"]
+    );
+    assert_eq!(request.configured_plugin_sources.len(), 1);
+    assert_eq!(
+        request.configured_plugin_sources[0].plugin_key,
+        "second-only@scoped-sync-m26"
+    );
+    let mut completion = manager.non_curated_cache_refresh_completion.subscribe();
+    manager.maybe_start_non_curated_plugin_cache_refresh(&context, &marketplaces);
+    tokio::time::timeout(Duration::from_secs(5), completion.changed())
+        .await
+        .expect("second-scope refresh should finish")
+        .expect("refresh completion should remain available");
+    assert!(first_version.exists());
+    assert!(!second_version.exists());
+
+    context.scopes[0].config.plugin_auto_sync_enabled = true;
+    context.scopes[1].config.plugin_auto_sync_enabled = false;
+    write_plugin_with_version(&first_root, "from-first", "duplicate", Some("3.0.0"));
+    let manager = Arc::new(test_plugins_manager(codex_home.path().to_path_buf()));
+    let marketplaces = listed_marketplaces(&manager, &context);
+    assert!(marketplaces[0].auto_sync_enabled);
+    assert!(!marketplaces[1].auto_sync_enabled);
+    let request = context
+        .non_curated_cache_refresh_request(
+            &manager,
+            &marketplaces,
+            NonCuratedCacheRefreshMode::IfVersionChanged,
+            PluginGitMode::Automatic,
+        )
+        .expect("the first scope may refresh its selected plugin");
+    assert_eq!(request.roots, vec![first_path]);
+    assert_eq!(
+        request.configured_plugin_keys,
+        vec!["duplicate@scoped-sync-m26"]
+    );
+    assert_eq!(request.configured_plugin_sources.len(), 1);
+    assert_eq!(
+        request.configured_plugin_sources[0].source,
+        MarketplacePluginSource::Local {
+            path: AbsolutePathBuf::try_from(first_root.join("from-first")).unwrap(),
+        }
+    );
+    let mut completion = manager.non_curated_cache_refresh_completion.subscribe();
+    manager.maybe_start_non_curated_plugin_cache_refresh(&context, &marketplaces);
+    tokio::time::timeout(Duration::from_secs(5), completion.changed())
+        .await
+        .expect("automatic refresh should finish")
+        .expect("refresh completion should remain available");
+    assert!(updated_first_version.exists());
+    assert!(!second_version.exists());
+    assert!(second_only.exists());
+}
+
+#[tokio::test]
 async fn non_curated_plugin_cache_refresh_preserves_manual_priority() {
     let codex_home = TempDir::new().unwrap();
     let marketplace_root = codex_home.path().join("marketplace");
@@ -6826,6 +7322,7 @@ async fn non_curated_plugin_cache_refresh_preserves_manual_priority() {
         &codex_home.path().join(CONFIG_TOML_FILE),
         r#"[features]
 plugins = true
+plugin_auto_sync = true
 
 [plugins."sample-plugin@debug"]
 enabled = true
@@ -7432,6 +7929,373 @@ enabled = true
     );
 }
 
+#[tokio::test]
+async fn automatic_installed_metadata_refresh_requires_auto_sync() {
+    let home = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = load_config(home.path(), home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    assert!(config.plugins_enabled);
+    assert!(!config.plugin_auto_sync_enabled);
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let auth = auth_manager.auth_cached().expect("test ChatGPT auth");
+    let manager = Arc::new(test_plugins_manager_with_auth_manager(
+        home.path().to_path_buf(),
+        Some(Product::Codex),
+        auth_manager,
+    ));
+    let (changes, mut received_changes) = mpsc::unbounded_channel();
+    let callback: EffectivePluginsChangedCallback = Arc::new(move |_| {
+        let _ = changes.send(());
+    });
+
+    manager.maybe_start_remote_plugin_caches_refresh(
+        &config,
+        Some(auth.clone()),
+        /*prefetch_recommendations*/ false,
+        Some(Arc::clone(&callback)),
+    );
+    assert!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap()
+            .plugins
+            .is_none()
+    );
+    let retained = vec![remote_installed_plugin("retained")];
+    assert!(manager.write_remote_installed_plugins_cache(retained.clone()));
+    let loaded_generation = manager.loaded_plugins_cache_generation();
+    for _ in 0..2 {
+        manager.maybe_start_remote_plugin_caches_refresh(
+            &config,
+            Some(auth.clone()),
+            /*prefetch_recommendations*/ false,
+            Some(Arc::clone(&callback)),
+        );
+    }
+    assert_eq!(manager.loaded_plugins_cache_generation(), loaded_generation);
+    assert_eq!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap()
+            .plugins,
+        Some(retained),
+    );
+    {
+        let state = manager
+            .remote_installed_plugins_cache_refresh_state
+            .read()
+            .unwrap();
+        assert!(!state.in_flight);
+        assert!(state.requested.is_none());
+    }
+    assert!(matches!(
+        received_changes.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(server.received_requests().await.unwrap().is_empty());
+
+    config.plugin_auto_sync_enabled = true;
+    manager.maybe_start_remote_plugin_caches_refresh(
+        &config,
+        Some(auth),
+        /*prefetch_recommendations*/ false,
+        Some(callback),
+    );
+    tokio::time::timeout(Duration::from_secs(5), received_changes.recv())
+        .await
+        .expect("enabled automatic refresh should notify")
+        .expect("refresh callback should remain available");
+    assert_eq!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap()
+            .plugins,
+        Some(Vec::new()),
+    );
+    server.verify().await;
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn automatic_metadata_refresh_enabled_notifies_after_account_switch_refresh() {
+    let home = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = load_config(home.path(), home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    config.plugin_auto_sync_enabled = true;
+    assert!(config.plugins_enabled);
+    let auth_manager = test_auth_manager(Some(AuthMode::ChatgptAuthTokens));
+    let manager = Arc::new(test_plugins_manager_with_auth_manager(
+        home.path().to_path_buf(),
+        Some(Product::Codex),
+        Arc::clone(&auth_manager),
+    ));
+    assert!(
+        manager.write_remote_installed_plugins_cache(vec![remote_installed_plugin("retained")])
+    );
+    let new_auth = CodexAuth::from_external_chatgpt_tokens(
+        "header.e30.other",
+        "other-account",
+        /*chatgpt_plan_type*/ None,
+    )
+    .expect("second account");
+    set_test_auth(&auth_manager, Some(new_auth.clone())).await;
+    let (changes, mut received_changes) = mpsc::unbounded_channel();
+    let callback: EffectivePluginsChangedCallback = Arc::new(move |_| {
+        let _ = changes.send(());
+    });
+
+    manager.maybe_start_remote_plugin_caches_refresh(
+        &config,
+        Some(new_auth),
+        /*prefetch_recommendations*/ false,
+        Some(callback),
+    );
+    assert!(matches!(
+        received_changes.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
+    assert!(
+        manager
+            .remote_installed_plugins_cache_refresh_state
+            .read()
+            .unwrap()
+            .in_flight
+    );
+    assert!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap()
+            .plugins
+            .is_none()
+    );
+
+    assert_eq!(received_changes.recv().await, Some(()));
+    assert_eq!(received_changes.recv().await, None);
+    assert_eq!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap()
+            .plugins,
+        Some(Vec::new()),
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn explicit_installed_metadata_read_works_when_auto_sync_is_off() {
+    let home = TempDir::new().unwrap();
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = load_config(home.path(), home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    assert!(!config.plugin_auto_sync_enabled);
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let auth = auth_manager.auth_cached().expect("test ChatGPT auth");
+    let manager = test_plugins_manager_with_auth_manager(
+        home.path().to_path_buf(),
+        Some(Product::Codex),
+        auth_manager,
+    );
+    let (changes, mut received_changes) = mpsc::unbounded_channel();
+    let callback: EffectivePluginsChangedCallback = Arc::new(move |_| {
+        let _ = changes.send(());
+    });
+
+    let marketplaces = manager
+        .build_and_cache_remote_installed_plugin_marketplaces(
+            &config,
+            Some(&auth),
+            &[REMOTE_GLOBAL_MARKETPLACE_NAME],
+            Some(callback),
+        )
+        .await
+        .expect("explicit installed metadata read should succeed");
+    assert!(marketplaces.is_empty());
+    assert_eq!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap()
+            .plugins,
+        Some(Vec::new()),
+    );
+    assert!(matches!(received_changes.try_recv(), Ok(())));
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn automatic_metadata_refresh_invalidates_changed_auth_when_auto_sync_is_off() {
+    let server = MockServer::start().await;
+    for next_auth_mode in [
+        Some(AuthMode::ChatgptAuthTokens),
+        Some(AuthMode::ApiKey),
+        None,
+    ] {
+        let home = TempDir::new().unwrap();
+        let mut config = load_config(home.path(), home.path()).await;
+        config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+        assert!(!config.plugin_auto_sync_enabled);
+        let auth_manager = test_auth_manager(/*auth_mode*/ None);
+        set_test_auth_mode(&auth_manager, Some(AuthMode::ChatgptAuthTokens)).await;
+        let old_auth = auth_manager.auth_cached().expect("first account");
+        let manager = Arc::new(test_plugins_manager_with_auth_manager(
+            home.path().to_path_buf(),
+            Some(Product::Codex),
+            Arc::clone(&auth_manager),
+        ));
+        assert!(
+            manager.write_remote_installed_plugins_cache(vec![remote_installed_plugin("retained")])
+        );
+        let old_generation = manager
+            .remote_installed_plugins_cache_generation_if_current(Some(&old_auth))
+            .unwrap();
+        let loaded_generation = manager.loaded_plugins_cache_generation();
+        let cache_key = PluginLoadCacheKey::from_config(
+            &config,
+            home.path(),
+            /*remote_global_catalog_active*/ true,
+            RemoteInstalledPluginsAuthIdentity::from_auth(Some(&old_auth)),
+        );
+        manager.cache_loaded_plugins_if_current(
+            loaded_generation,
+            cache_key.clone(),
+            Vec::new(),
+            crate::skill_snapshots::new_plugin_skill_snapshots(),
+        );
+        assert!(manager.cached_loaded_plugins(&cache_key).is_some());
+        if next_auth_mode == Some(AuthMode::ChatgptAuthTokens) {
+            let next_auth = CodexAuth::from_external_chatgpt_tokens(
+                "header.e30.other",
+                "other-account",
+                /*chatgpt_plan_type*/ None,
+            )
+            .expect("second account");
+            set_test_auth(&auth_manager, Some(next_auth)).await;
+        } else {
+            set_test_auth_mode(&auth_manager, next_auth_mode).await;
+        }
+        let current_auth = auth_manager.auth_cached();
+        let (changes, mut received_changes) = mpsc::unbounded_channel();
+        let callback: EffectivePluginsChangedCallback = Arc::new(move |_| {
+            let _ = changes.send(());
+        });
+
+        manager.maybe_start_remote_plugin_caches_refresh(
+            &config,
+            Some(old_auth.clone()),
+            /*prefetch_recommendations*/ false,
+            Some(Arc::clone(&callback)),
+        );
+        assert!(received_changes.try_recv().is_err());
+        assert!(manager.cached_loaded_plugins(&cache_key).is_some());
+        assert!(
+            manager
+                .remote_installed_plugins_cache
+                .read()
+                .unwrap()
+                .plugins
+                .is_some()
+        );
+        manager.maybe_start_remote_plugin_caches_refresh(
+            &config,
+            current_auth.clone(),
+            /*prefetch_recommendations*/ false,
+            Some(Arc::clone(&callback)),
+        );
+        assert!(matches!(received_changes.try_recv(), Ok(())));
+        assert!(manager.cached_loaded_plugins(&cache_key).is_none());
+        assert!(manager.loaded_plugins_cache_generation() > loaded_generation);
+        assert!(
+            manager
+                .remote_installed_plugins_cache
+                .read()
+                .unwrap()
+                .plugins
+                .is_none()
+        );
+        assert_eq!(
+            manager.write_remote_installed_plugins_cache_snapshot(
+                old_generation,
+                vec![remote_installed_plugin("stale")],
+                Some(&old_auth),
+                RemoteInstalledPluginsCachePublication::Refresh(
+                    InstalledPluginDisplayAssets::Include
+                ),
+            ),
+            None,
+        );
+        for _ in 0..2 {
+            manager.maybe_start_remote_plugin_caches_refresh(
+                &config,
+                current_auth.clone(),
+                /*prefetch_recommendations*/ false,
+                Some(Arc::clone(&callback)),
+            );
+        }
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while manager
+                .remote_installed_plugins_cache_refresh_state
+                .read()
+                .unwrap()
+                .in_flight
+            {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("no-auth cleanup should finish");
+        assert!(matches!(
+            received_changes.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        set_test_auth(&auth_manager, Some(old_auth.clone())).await;
+        assert_eq!(
+            manager.write_remote_installed_plugins_cache_snapshot(
+                old_generation,
+                vec![remote_installed_plugin("stale")],
+                Some(&old_auth),
+                RemoteInstalledPluginsCachePublication::Refresh(
+                    InstalledPluginDisplayAssets::Include
+                ),
+            ),
+            None,
+        );
+    }
+    assert!(server.received_requests().await.unwrap().is_empty());
+}
+
 #[test]
 fn remote_installed_plugins_cache_refresh_coalesces_materializations() {
     let tmp = TempDir::new().unwrap();
@@ -7463,7 +8327,7 @@ fn remote_installed_plugins_cache_refresh_coalesces_materializations() {
         });
         callback
     };
-    let generation = manager
+    let (generation, _) = manager
         .prepare_remote_installed_plugins_cache_generation(/*auth*/ None)
         .expect("prepare remote installed cache generation");
     let request =
@@ -7515,12 +8379,96 @@ fn remote_installed_plugins_cache_refresh_coalesces_materializations() {
 }
 
 #[tokio::test]
+async fn background_remote_installed_bundle_sync_requires_auto_sync() {
+    let codex_home = TempDir::new().unwrap();
+    write_file(
+        &codex_home.path().join(CONFIG_TOML_FILE),
+        "[features]\nplugins = true\nplugin_auto_sync = false\nremote_plugin = true\n",
+    );
+    write_cached_plugin(
+        codex_home.path(),
+        REMOTE_GLOBAL_MARKETPLACE_NAME,
+        "retained",
+    );
+    let cached_skill = codex_home
+        .path()
+        .join("plugins/cache")
+        .join(REMOTE_GLOBAL_MARKETPLACE_NAME)
+        .join("retained/local/skills/SKILL.md");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .and(query_param("includeDownloadUrls", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut config = load_config(codex_home.path(), codex_home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let auth = auth_manager.auth_cached().expect("test ChatGPT auth");
+    let manager = Arc::new(test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        auth_manager,
+    ));
+    let gate = &manager.remote_installed_plugin_bundle_sync_gate;
+
+    assert!(config.plugins_enabled);
+    assert!(!config.plugin_auto_sync_enabled);
+    manager.maybe_start_remote_installed_plugin_bundle_sync(
+        &config,
+        Some(auth.clone()),
+        /*on_effective_plugins_changed*/ None,
+    );
+    assert_eq!(gate.available_permits(), 1);
+    assert!(cached_skill.exists());
+
+    config.plugin_auto_sync_enabled = true;
+    config.plugins_enabled = false;
+    manager.maybe_start_remote_installed_plugin_bundle_sync(
+        &config,
+        Some(auth.clone()),
+        /*on_effective_plugins_changed*/ None,
+    );
+    assert_eq!(gate.available_permits(), 1);
+    config.plugins_enabled = true;
+    manager.maybe_start_remote_installed_plugin_bundle_sync(
+        &config, /*auth*/ None, /*on_effective_plugins_changed*/ None,
+    );
+    assert_eq!(gate.available_permits(), 1);
+    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(cached_skill.exists());
+
+    manager.maybe_start_remote_installed_plugin_bundle_sync(
+        &config,
+        Some(auth),
+        /*on_effective_plugins_changed*/ None,
+    );
+    assert_eq!(gate.available_permits(), 0);
+    let _guard = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.acquire_remote_installed_plugin_sync_guard(),
+    )
+    .await
+    .expect("enabled background sync should finish")
+    .expect("mutation gate should remain available");
+    server.verify().await;
+    assert!(!cached_skill.exists());
+}
+
+#[tokio::test]
 async fn background_remote_installed_bundle_sync_stays_deduped() {
     let codex_home = TempDir::new().unwrap();
     write_file(
         &codex_home.path().join(CONFIG_TOML_FILE),
         r#"[features]
 plugins = true
+plugin_auto_sync = true
 remote_plugin = true
 "#,
     );
@@ -7577,7 +8525,7 @@ async fn reconcile_remote_installed_plugins_reports_cached_state_changes() {
     let codex_home = TempDir::new().unwrap();
     write_file(
         &codex_home.path().join(CONFIG_TOML_FILE),
-        "[features]\nplugins = true\n",
+        "[features]\nplugins = true\nplugin_auto_sync = false\n",
     );
     write_cached_plugin(
         codex_home.path(),
@@ -7597,6 +8545,7 @@ async fn reconcile_remote_installed_plugins_reports_cached_state_changes() {
     );
     let server = MockServer::start().await;
     let mut config = load_config(codex_home.path(), codex_home.path()).await;
+    assert!(!config.plugin_auto_sync_enabled);
     config.chatgpt_base_url = format!("{}/backend-api", server.uri());
     let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
     let auth = auth_manager.auth_cached().expect("test ChatGPT auth");
@@ -7820,7 +8769,7 @@ async fn failed_installed_plugin_pagination_preserves_inventory_and_releases_mut
     let codex_home = TempDir::new().unwrap();
     write_file(
         &codex_home.path().join(CONFIG_TOML_FILE),
-        "[features]\nplugins = true\nremote_plugin = true\n",
+        "[features]\nplugins = true\nplugin_auto_sync = true\nremote_plugin = true\n",
     );
     write_cached_plugin(
         codex_home.path(),

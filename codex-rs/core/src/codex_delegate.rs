@@ -362,6 +362,7 @@ async fn forward_events(
                 match event {
                     Event {
                         id: _,
+                        rollout_origin: _,
                         msg:
                             EventMsg::TokenCount(_)
                             | EventMsg::SessionConfigured(_)

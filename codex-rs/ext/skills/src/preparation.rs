@@ -56,7 +56,13 @@ pub(crate) async fn prepare_catalogs(
                     |roots| !roots.is_empty(),
                 )
             || discovery_v2,
-        catalog: thread_state.prepare_step_catalog(cloud, executor, discovery_v2),
+        // Merge-safety anchor: preparation uses the captured step rules, not a later reload.
+        catalog: thread_state.prepare_step_catalog(
+            cloud,
+            executor,
+            discovery_v2,
+            &config.skill_config_rules,
+        ),
         host_catalog,
         cloud_status,
         config,

@@ -93,9 +93,28 @@ fn skills_extensions() -> Arc<ExtensionRegistry<Config>> {
         max_context_tokens: config.skill_max_context_tokens,
         bundled_skills_enabled: config.bundled_skills_enabled(),
         cloud_skill_enabled: config.cloud_skill_enabled,
+        skill_config_rules: codex_config::skill_config_rules_from_stack(
+            &config.config_layer_stack,
+            codex_config::SkillConfigPathIdentity::Configured,
+        ),
         shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
     });
     Arc::new(extensions.build())
+}
+
+fn install_layout_skill(home: &std::path::Path) {
+    let skill_dir = home.join("skills/layout-fixture");
+    fs::create_dir_all(&skill_dir).expect("create layout skill fixture");
+    fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: layout-fixture\ndescription: Layout skill fixture.\n---\nLayout instructions.\n",
+    )
+    .expect("write layout skill fixture");
+    fs::write(
+        home.join("config.toml"),
+        "[[skills.config]]\nname = 'layout-fixture'\nenabled = true\n",
+    )
+    .expect("write layout skill opt-in");
 }
 
 fn context_snapshot_options() -> ContextSnapshotOptions {
@@ -288,6 +307,7 @@ async fn snapshot_model_visible_layout_turn_overrides() -> Result<()> {
 
     let mut builder = test_codex()
         .with_extensions(skills_extensions())
+        .with_pre_build_hook(install_layout_skill)
         .with_model("gpt-5.5")
         .with_config(|config| {
             config.update_plan_enabled = true;
@@ -401,6 +421,7 @@ async fn snapshot_model_visible_layout_cwd_change_refreshes_agents() -> Result<(
     let mut builder = test_codex()
         .with_config(|config| config.update_plan_enabled = true)
         .with_extensions(skills_extensions())
+        .with_pre_build_hook(install_layout_skill)
         .with_model("gpt-5.5");
     let test = builder.build(&server).await?;
     let cwd_one = test.cwd_path().join("agents_one");
@@ -511,6 +532,7 @@ async fn snapshot_model_visible_layout_resume_with_personality_change() -> Resul
     let server = start_mock_server().await;
     let mut initial_builder = test_codex()
         .with_extensions(skills_extensions())
+        .with_pre_build_hook(install_layout_skill)
         .with_config(|config| {
             config.update_plan_enabled = true;
             config.model = Some("gpt-5.5".to_string());
@@ -619,6 +641,7 @@ async fn snapshot_model_visible_layout_resume_override_matches_rollout_model() -
     let server = start_mock_server().await;
     let mut initial_builder = test_codex()
         .with_extensions(skills_extensions())
+        .with_pre_build_hook(install_layout_skill)
         .with_config(|config| {
             config.update_plan_enabled = true;
             config.model = Some("gpt-5.2".to_string());

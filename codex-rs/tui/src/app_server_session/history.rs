@@ -14,6 +14,7 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadHistoryMode;
+use codex_app_server_protocol::ThreadHistoryWindow;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListParams;
@@ -24,6 +25,7 @@ use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnItemsView;
+use codex_app_server_protocol::TurnsPage;
 use codex_protocol::ThreadId;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::WrapErr;
@@ -105,6 +107,7 @@ pub(crate) fn thread_items_page_params(
     turn_id: Option<&str>,
     cursor: Option<String>,
     limit: u32,
+    history_window: Option<ThreadHistoryWindow>,
 ) -> ThreadItemsListParams {
     ThreadItemsListParams {
         thread_id: thread_id.to_string(),
@@ -112,6 +115,7 @@ pub(crate) fn thread_items_page_params(
         cursor: cursor.map(ThreadItemsListCursor::Opaque),
         limit: Some(limit),
         sort_direction: Some(SortDirection::Desc),
+        history_window,
     }
 }
 
@@ -129,6 +133,8 @@ fn advancing_cursor(
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ThreadHistoryPagination {
     pub(super) history_mode: ThreadHistoryMode,
+    // Merge-safety anchor: every transcript page reuses the resume-resolved window, including a fixed beginning.
+    history_window: Option<ThreadHistoryWindow>,
     next_turn_cursor: Option<String>,
     next_item_cursor: Option<String>,
     seen_turn_cursors: HashSet<String>,
@@ -136,7 +142,59 @@ pub(crate) struct ThreadHistoryPagination {
     loading_older: bool,
 }
 
+#[cfg(test)]
+impl ThreadHistoryPagination {
+    pub(crate) fn for_test(
+        history_window: Option<ThreadHistoryWindow>,
+        next_item_cursor: Option<String>,
+    ) -> Self {
+        Self {
+            history_window,
+            next_item_cursor,
+            ..Self::default()
+        }
+    }
+}
+
+pub(super) struct WindowedHistorySeed {
+    pub(super) window: ThreadHistoryWindow,
+    pub(super) initial_turns_page: Option<TurnsPage>,
+}
+
+fn require_full_turn_items(turns: &[Turn]) -> Result<()> {
+    if turns
+        .iter()
+        .any(|turn| turn.items_view != TurnItemsView::Full)
+    {
+        color_eyre::eyre::bail!("windowed history page omitted full turn items");
+    }
+    Ok(())
+}
+
 impl AppServerSession {
+    pub(crate) fn history_pagination_for_reconnect(
+        &self,
+    ) -> std::collections::HashMap<ThreadId, ThreadHistoryPagination> {
+        let mut pages = self.history_pagination.clone();
+        for page in pages.values_mut() {
+            page.loading_older = false;
+        }
+        pages
+    }
+
+    pub(crate) fn set_history_pagination(
+        &mut self,
+        pages: std::collections::HashMap<ThreadId, ThreadHistoryPagination>,
+    ) {
+        self.history_pagination = pages;
+    }
+
+    pub(crate) fn thread_history_window(&self, thread_id: ThreadId) -> Option<ThreadHistoryWindow> {
+        self.history_pagination
+            .get(&thread_id)
+            .and_then(|page| page.history_window.clone())
+    }
+
     pub(crate) async fn revert_thread(
         &mut self,
         thread_id: ThreadId,
@@ -157,10 +215,12 @@ impl AppServerSession {
         // Older cursors in the retained prefix remain valid. If the entire displayed window
         // disappeared, resume paging at the replacement history's end instead.
         if retained_turns.iter().all(|turn| turn.items.is_empty()) {
+            let history_window = self.thread_history_window(thread_id);
             self.history_pagination.insert(
                 thread_id,
                 ThreadHistoryPagination {
                     history_mode: ThreadHistoryMode::Paginated,
+                    history_window,
                     next_turn_cursor: response.turns_backwards_cursor.clone(),
                     next_item_cursor: response.items_backwards_cursor.clone(),
                     ..ThreadHistoryPagination::default()
@@ -236,11 +296,23 @@ impl AppServerSession {
         cursor: Option<String>,
         limit: u32,
     ) -> Result<ThreadItemsListResponse> {
+        self.thread_items_page_in_window(thread_id, turn_id, cursor, limit, None)
+            .await
+    }
+
+    async fn thread_items_page_in_window(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: Option<&str>,
+        cursor: Option<String>,
+        limit: u32,
+        history_window: Option<ThreadHistoryWindow>,
+    ) -> Result<ThreadItemsListResponse> {
         let request_id = self.next_request_id();
         self.request_handle
             .request_typed(ClientRequest::ThreadItemsList {
                 request_id,
-                params: thread_items_page_params(thread_id, turn_id, cursor, limit),
+                params: thread_items_page_params(thread_id, turn_id, cursor, limit, history_window),
             })
             .await
             .wrap_err("failed to load a bounded thread item page")
@@ -252,6 +324,18 @@ impl AppServerSession {
         cursor: Option<String>,
         limit: u32,
     ) -> Result<ThreadTurnsListResponse> {
+        self.thread_turns_page_in_window(thread_id, cursor, limit, TurnItemsView::NotLoaded, None)
+            .await
+    }
+
+    async fn thread_turns_page_in_window(
+        &mut self,
+        thread_id: ThreadId,
+        cursor: Option<String>,
+        limit: u32,
+        items_view: TurnItemsView,
+        history_window: Option<ThreadHistoryWindow>,
+    ) -> Result<ThreadTurnsListResponse> {
         let request_id = self.next_request_id();
         self.request_handle
             .request_typed(ClientRequest::ThreadTurnsList {
@@ -261,7 +345,8 @@ impl AppServerSession {
                     cursor,
                     limit: Some(limit),
                     sort_direction: Some(SortDirection::Desc),
-                    items_view: Some(TurnItemsView::NotLoaded),
+                    items_view: Some(items_view),
+                    history_window,
                 },
             })
             .await
@@ -296,7 +381,13 @@ impl AppServerSession {
                 // of this page. Empty turns between them may require another bounded request.
                 let limit = missing_turn_ids.len().min(HISTORY_ITEM_PAGE_LIMIT as usize) as u32;
                 let page = self
-                    .thread_turns_page(thread_id, Some(cursor.clone()), limit)
+                    .thread_turns_page_in_window(
+                        thread_id,
+                        Some(cursor.clone()),
+                        limit,
+                        TurnItemsView::NotLoaded,
+                        state.history_window.clone(),
+                    )
                     .await?;
                 state.next_turn_cursor = advancing_cursor(
                     Some(&cursor),
@@ -333,40 +424,151 @@ impl AppServerSession {
         local_settings: Option<&crate::local_settings::LocalSettings>,
         scope: HistoryHydrationScope<'_>,
     ) -> Result<()> {
+        self.hydrate_thread_history(
+            thread,
+            turn_cursor,
+            item_cursor,
+            config,
+            local_settings,
+            scope,
+            None,
+        )
+        .await
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "share the existing hydration and budget owner"
+    )]
+    pub(super) async fn hydrate_thread_history(
+        &mut self,
+        thread: &mut Thread,
+        turn_cursor: Option<String>,
+        item_cursor: Option<String>,
+        config: Option<&Config>,
+        local_settings: Option<&crate::local_settings::LocalSettings>,
+        scope: HistoryHydrationScope<'_>,
+        seed: Option<WindowedHistorySeed>,
+    ) -> Result<()> {
         let thread_id = ThreadId::from_string(&thread.id)
             .wrap_err("invalid thread id in bounded history response")?;
         if thread.history_mode == ThreadHistoryMode::Legacy {
-            if thread.turns.is_empty() {
-                thread.turns = Box::pin(self.thread_read(thread_id, /*include_turns*/ true))
-                    .await?
-                    .turns;
+            if let Some(seed) = seed {
+                if let Some(page) = seed.initial_turns_page {
+                    require_full_turn_items(&page.data)?;
+                    thread.turns = page.data.into_iter().rev().collect();
+                    let mut next_cursor = page.next_cursor;
+                    let mut seen_cursors = HashSet::new();
+                    while let Some(cursor) = next_cursor {
+                        let page = self
+                            .thread_turns_page_in_window(
+                                thread_id,
+                                Some(cursor.clone()),
+                                INITIAL_HISTORY_TURN_LIMIT,
+                                TurnItemsView::Full,
+                                Some(seed.window.clone()),
+                            )
+                            .await?;
+                        require_full_turn_items(&page.data)?;
+                        next_cursor =
+                            advancing_cursor(Some(&cursor), page.next_cursor, &mut seen_cursors);
+                        thread.turns.splice(0..0, page.data.into_iter().rev());
+                    }
+                }
+                self.history_pagination.insert(
+                    thread_id,
+                    ThreadHistoryPagination {
+                        history_mode: ThreadHistoryMode::Legacy,
+                        history_window: Some(seed.window),
+                        ..ThreadHistoryPagination::default()
+                    },
+                );
+            } else {
+                if thread.turns.is_empty() {
+                    thread.turns = Box::pin(self.thread_read(thread_id, /*include_turns*/ true))
+                        .await?
+                        .turns;
+                }
+                if config.is_some() {
+                    self.history_pagination.insert(
+                        thread_id,
+                        ThreadHistoryPagination {
+                            history_mode: ThreadHistoryMode::Legacy,
+                            ..ThreadHistoryPagination::default()
+                        },
+                    );
+                } else {
+                    self.history_pagination.entry(thread_id).or_default();
+                }
             }
-            self.history_pagination.entry(thread_id).or_default();
             return Ok(());
         }
 
-        let page = self
-            .thread_turns_page(thread_id, turn_cursor, INITIAL_HISTORY_TURN_LIMIT)
-            .await?;
+        let (page, history_window) = if let Some(seed) = seed {
+            let page = seed.initial_turns_page.ok_or_else(|| {
+                color_eyre::eyre::eyre!(
+                    "windowed paginated resume omitted its initial history page"
+                )
+            })?;
+            require_full_turn_items(&page.data)?;
+            (page, Some(seed.window))
+        } else {
+            (
+                self.thread_turns_page(thread_id, turn_cursor, INITIAL_HISTORY_TURN_LIMIT)
+                    .await?
+                    .into(),
+                None,
+            )
+        };
+        let windowed = history_window.is_some();
+        let next_item_cursor = if windowed && page.next_cursor.is_none() {
+            None
+        } else {
+            item_cursor
+        };
         thread.turns = page.data.into_iter().rev().collect();
         let mut state = ThreadHistoryPagination {
             history_mode: ThreadHistoryMode::Paginated,
+            history_window,
             next_turn_cursor: page.next_cursor,
-            next_item_cursor: item_cursor,
+            next_item_cursor,
             ..ThreadHistoryPagination::default()
         };
         let (width, height) = crossterm::terminal::size().unwrap_or(/*default*/ (80, 24));
         let width = width.max(/*other*/ 1);
         let budget = HistoryLoadBudget::new(scope, config, local_settings, height);
-        let mut scanned_items = 0;
-        let mut rendered_rows = 0;
+        // A Full seed can contain live items unavailable from item pages. Keep it intact and
+        // account for it before deciding whether the viewport needs any additional requests.
+        let seed_items = thread
+            .turns
+            .iter()
+            .flat_map(|turn| turn.items.iter().map(|item| item.payload.clone()))
+            .collect::<Vec<_>>();
+        let mut scanned_items = seed_items.len();
+        let mut rendered_rows = if let Some((config, local_settings)) = config.zip(local_settings) {
+            rendered_history_rows(
+                thread_id,
+                thread,
+                seed_items,
+                config,
+                local_settings,
+                width,
+                0,
+            )
+        } else {
+            scanned_items
+        };
         while let Some(limit) = budget.next_page_size(rendered_rows, scanned_items) {
+            if windowed && state.next_item_cursor.is_none() {
+                break;
+            }
             let page = self
-                .thread_items_page(
+                .thread_items_page_in_window(
                     thread_id,
                     /*turn_id*/ None,
                     state.next_item_cursor.clone(),
                     limit,
+                    state.history_window.clone(),
                 )
                 .await?;
             if page.data.is_empty() {

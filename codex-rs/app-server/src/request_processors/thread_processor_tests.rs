@@ -729,6 +729,7 @@ mod thread_processor_behavior_tests {
             personality: None,
             exclude_turns: false,
             initial_turns_page: None,
+            history_window: None,
         };
         let config_snapshot = ThreadConfigSnapshot {
             turn_extension_init: Default::default(),
@@ -1267,6 +1268,7 @@ mod thread_processor_behavior_tests {
                     model_context_window: None,
                     collaboration_mode_kind: Default::default(),
                 }),
+                None,
             );
         }
 

@@ -116,7 +116,10 @@ impl PluginMarketplaceContext {
         let mut configured_plugin_sources = Vec::new();
 
         for marketplace in marketplaces {
-            if is_openai_curated_marketplace_name(&marketplace.name) {
+            // Merge-safety anchor: automatic rediscovery must not include unauthorized source roots.
+            if is_openai_curated_marketplace_name(&marketplace.name)
+                || (git_mode == PluginGitMode::Automatic && !marketplace.auto_sync_enabled)
+            {
                 continue;
             }
 

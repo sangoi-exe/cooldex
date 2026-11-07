@@ -318,6 +318,7 @@ async fn same_manager_full_history_captures_birth_identity_and_persisted_catalog
                     },
                 ])
                 .await
+                .is_ok()
         );
     }
     parent.flush_rollout().await?;

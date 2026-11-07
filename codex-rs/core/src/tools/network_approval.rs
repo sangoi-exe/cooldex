@@ -1039,6 +1039,7 @@ impl NetworkApprovalService {
                             session
                                 .send_event_raw(Event {
                                     id: turn_context.sub_id.clone(),
+                                    rollout_origin: None,
                                     msg: EventMsg::Warning(WarningEvent { message }),
                                 })
                                 .await;
@@ -1088,6 +1089,7 @@ impl NetworkApprovalService {
                             session
                                 .send_event_raw(Event {
                                     id: turn_context.sub_id.clone(),
+                                    rollout_origin: None,
                                     msg: EventMsg::Warning(WarningEvent { message }),
                                 })
                                 .await;

@@ -1,5 +1,6 @@
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_rollout::RolloutItem;
@@ -12,6 +13,7 @@ use std::sync::Arc;
 use crate::AddThreadAttachmentOutcome;
 use crate::AddThreadAttachmentParams;
 use crate::AppendThreadItemsParams;
+use crate::AppendThreadItemsResult;
 use crate::ArchiveThreadParams;
 use crate::ArchiveThreadsParams;
 use crate::CreateProjectParams;
@@ -54,6 +56,7 @@ use crate::StoredThreadSection;
 use crate::StoredThreadSectionsPage;
 use crate::ThreadAttachmentOwnerPage;
 use crate::ThreadAttachmentPage;
+use crate::ThreadHistoryCheckpoint;
 use crate::ThreadMetadataPatch;
 use crate::ThreadOccurrenceSearchPage;
 use crate::ThreadPage;
@@ -209,7 +212,12 @@ pub trait ThreadStore: Any + Send + Sync {
     ///
     /// Implementations should apply the shared rollout persistence policy before writing durable
     /// replay history and before updating any implementation-owned projections.
-    fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()>;
+    /// Returns source positions only when the store can acknowledge a canonical writer's bytes.
+    // Merge-safety anchor: canonical append receipts bind every raw input to its actual rollout source without replacing live payloads.
+    fn append_items(
+        &self,
+        params: AppendThreadItemsParams,
+    ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>>;
 
     /// Records metadata derived from rollout items.
     /// Unlike [`Self::update_thread_metadata`], this allows the write to be deferred.
@@ -559,6 +567,20 @@ pub trait ThreadStore: Any + Send + Sync {
         Box::pin(async {
             Err(ThreadStoreError::Unsupported {
                 operation: "thread/searchOccurrences",
+            })
+        })
+    }
+
+    // Merge-safety anchor: checkpoint discovery is bounded by the captured source frontier, not the later live writer position.
+    /// Finds the latest visible paginated compaction checkpoint at the captured source frontier.
+    fn latest_paginated_compacted_checkpoint(
+        &self,
+        _thread_id: ThreadId,
+        _source_frontier: RolloutBytePosition,
+    ) -> ThreadStoreFuture<'_, Option<ThreadHistoryCheckpoint>> {
+        Box::pin(async {
+            Err(ThreadStoreError::Unsupported {
+                operation: "latest_paginated_compacted_checkpoint",
             })
         })
     }

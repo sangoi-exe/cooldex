@@ -2330,11 +2330,22 @@ async fn local_stdio_server_uses_runtime_fallback_cwd_when_config_omits_cwd() ->
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: config.bundled_skills_enabled(),
             cloud_skill_enabled: config.cloud_skill_enabled,
+            skill_config_rules: codex_config::skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                codex_config::SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
         }
     });
     let mut fixture = test_codex()
         .with_extensions(Arc::new(extensions.build()))
+        .with_pre_build_hook(|home| {
+            fs::write(
+                home.join("config.toml"),
+                "[[skills.config]]\nname = 'remote-fixture'\nenabled = true\n",
+            )
+            .expect("write fixture skill opt-in");
+        })
         .with_config(move |config| {
             config.workspace_roots = vec![config.cwd.clone(), additional_root.clone()];
             config

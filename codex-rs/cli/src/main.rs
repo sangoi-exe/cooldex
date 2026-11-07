@@ -53,6 +53,7 @@ static ALLOCATOR: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod app_cmd;
+mod config_cmd;
 mod config_override_args;
 mod daemon_install;
 mod daemon_telemetry;
@@ -190,6 +191,10 @@ enum Subcommand {
 
     /// Update Codex to the latest version.
     Update,
+
+    // Merge-safety anchor: explicit global config updates remain separate from the read-only doctor command.
+    /// Manage the global Codex configuration.
+    Config(config_cmd::ConfigCommand),
 
     /// Diagnose local Codex installation, config, auth, and runtime health.
     Doctor(DoctorCommand),
@@ -1770,6 +1775,16 @@ async fn dispatch_cli(
             )?;
             run_update_command()?;
         }
+        Some(Subcommand::Config(command)) => {
+            config_cmd::run(
+                command,
+                &root_config_overrides,
+                &interactive,
+                root_remote.as_deref(),
+                root_remote_auth_token_env.as_deref(),
+            )
+            .await?;
+        }
         Some(Subcommand::Doctor(doctor_cli)) => {
             reject_remote_mode_for_subcommand(
                 root_remote.as_deref(),
@@ -2229,6 +2244,11 @@ async fn run_debug_prompt_input_command(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: config.bundled_skills_enabled(),
             cloud_skill_enabled: config.cloud_skill_enabled,
+            // Merge-safety anchor: provider opt-in uses configured path identity from the active config stack.
+            skill_config_rules: codex_config::skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                codex_config::SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: config
                 .features
                 .enabled(codex_features::Feature::SkillSearch),
@@ -2435,6 +2455,8 @@ fn unsupported_subcommand_name_for_strict_config(
         | Some(Subcommand::Delete(_))
         | Some(Subcommand::Unarchive(_))
         | Some(Subcommand::Fork(_))
+        // Merge-safety anchor: config update passes strict loading to the native global stack.
+        | Some(Subcommand::Config(_))
         | Some(Subcommand::Doctor(_)) => None,
         Some(Subcommand::AppServer(app_server)) if app_server.subcommand.is_none() => None,
         Some(Subcommand::AppServer(app_server)) => {

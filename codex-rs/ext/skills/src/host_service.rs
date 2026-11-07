@@ -8,6 +8,7 @@ use std::sync::RwLock;
 use std::sync::Weak;
 
 use codex_config::ConfigLayerStack;
+use codex_config::SkillConfigPathIdentity;
 use codex_config::SkillConfigRules;
 use codex_config::bundled_skills_enabled_from_stack;
 use codex_config::skill_config_rules_from_stack;
@@ -186,7 +187,11 @@ impl HostSkillsService {
         let roots = self
             .skill_roots_for_config(input, fs, Some(&self.empty_remote_roots))
             .await;
-        let skill_config_rules = skill_config_rules_from_stack(&input.config_layer_stack);
+        // Merge-safety anchor: host cache keys and discovery use the same host-canonical rule identity.
+        let skill_config_rules = skill_config_rules_from_stack(
+            &input.config_layer_stack,
+            SkillConfigPathIdentity::HostCanonical,
+        );
         let cache_key = config_skills_cache_key(
             &roots,
             &skill_config_rules,
@@ -283,7 +288,10 @@ impl HostSkillsService {
         if !bundled_skills_enabled {
             roots.retain(|root| root.scope != SkillScope::System);
         }
-        let skill_config_rules = skill_config_rules_from_stack(&input.config_layer_stack);
+        let skill_config_rules = skill_config_rules_from_stack(
+            &input.config_layer_stack,
+            SkillConfigPathIdentity::HostCanonical,
+        );
         let snapshot = if use_cwd_cache {
             let cache_key = config_skills_cache_key(
                 &roots,

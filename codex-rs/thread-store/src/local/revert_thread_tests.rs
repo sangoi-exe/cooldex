@@ -386,6 +386,7 @@ async fn create_paginated_thread(store: &LocalThreadStore, thread_id: ThreadId) 
 async fn turn_ids(store: &LocalThreadStore, thread_id: ThreadId) -> Vec<String> {
     store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: false,
             cursor: None,

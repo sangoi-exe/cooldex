@@ -158,7 +158,7 @@ impl App {
             .await
             .map_err(|error| format!("Failed to prepare the new conversation: {error}"))?;
         let destination_cwd = settings.config.cwd.to_path_buf();
-        if let Err(control) = self
+        let mut trust = match self
             .confirm_directory_trust_for_target(
                 tui,
                 destination,
@@ -175,15 +175,30 @@ impl App {
             )
             .await
         {
-            if matches!(control, AppRunControl::Exit(_)) {
-                self.app_event_tx.send(AppEvent::Exit(ExitMode::Immediate));
+            Ok(confirmation) => confirmation.observation,
+            Err(control) => {
+                if matches!(control, AppRunControl::Exit(_)) {
+                    self.app_event_tx.send(AppEvent::Exit(ExitMode::Immediate));
+                }
+                return Ok(());
             }
-            return Ok(());
-        }
-        let (config, local_settings) = self
+        };
+        let (config, local_settings, defaults) = self
             .load_new_session_config_from(destination, &settings, destination_cwd)
             .await
             .map_err(|error| format!("Failed to read new session defaults: {error}"))?;
+        if matches!(
+            &trust,
+            crate::config_update::ProjectTrustObservation::Deferred
+        ) {
+            trust = match defaults.as_ref() {
+                Some(defaults) => defaults
+                    .project_trust_observation()
+                    .map_err(|error| format!("Unable to check folder trust: {error:#}"))?,
+                None => crate::config_update::ProjectTrustObservation::ConfigReadUnsupported,
+            };
+        }
+        let sandbox_choices = self.sandbox_choices_for_new_thread(&config);
         let started = destination
             .start_thread_with_session_start_source(
                 &local_settings,
@@ -191,6 +206,7 @@ impl App {
                 /*session_start_source*/ None,
                 /*remote_cwd_override*/ None,
                 /*selected_profile*/ None,
+                &sandbox_choices,
             )
             .await
             .map_err(|error| format!("Failed to start the new conversation: {error}"))?;
@@ -215,6 +231,7 @@ impl App {
                 started,
                 config,
                 local_settings,
+                trust,
             },
             ThreadAttachPresentation::FreshAfterClear,
             /*initial_user_message*/ None,

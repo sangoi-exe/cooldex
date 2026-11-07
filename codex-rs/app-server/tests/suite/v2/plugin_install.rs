@@ -39,6 +39,8 @@ use codex_app_server_protocol::PluginInstallResponse;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
+use codex_config::loader::user_config_appendix_path;
+use codex_config::set_user_plugin_enabled;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_http_client::HttpClientBuilder;
 use codex_rmcp_client::McpOAuthCallbackMode;
@@ -360,6 +362,12 @@ async fn plugin_install_uses_remote_apps_needing_auth_response() -> Result<()> {
         .mount(&server)
         .await;
 
+    set_user_plugin_enabled(
+        codex_home.path(),
+        "linear@openai-curated-remote".to_string(),
+        true,
+    )
+    .await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[(TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1"))])
@@ -830,6 +838,210 @@ async fn plugin_install_returns_invalid_request_for_missing_marketplace_file() -
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_install_bootstraps_missing_curated_catalog_with_auto_sync_off() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let source = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "[features]\nplugins = true\nplugin_auto_sync = false\n",
+    )?;
+    write_plugin_marketplace(
+        source.path(),
+        "openai-curated",
+        "sample",
+        "./sample",
+        /*install_policy*/ None,
+        /*auth_policy*/ None,
+    )?;
+    write_plugin_source(source.path(), "sample", &[])?;
+    for args in [
+        &["init"][..],
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=Codex Test",
+            "-c",
+            "user.email=codex@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ][..],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(source.path())
+            .args(args)
+            .env("HOME", codex_home.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()?;
+        anyhow::ensure!(
+            output.status.success(),
+            "git fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let git_config = codex_home.path().join("git-rewrite.conf");
+    let source_url = Url::from_directory_path(source.path())
+        .map_err(|_| anyhow::anyhow!("invalid fixture path"))?;
+    std::fs::write(
+        &git_config,
+        format!("[url \"{source_url}\"]\n insteadOf = https://github.com/openai/plugins.git\n"),
+    )?;
+    let marketplace_path = AbsolutePathBuf::try_from(
+        codex_home
+            .path()
+            .join(".tmp/plugins/.agents/plugins/marketplace.json"),
+    )?;
+    assert!(!marketplace_path.as_path().exists());
+    let git_config = git_config.to_str().expect("fixture path should be UTF-8");
+    let home = codex_home
+        .path()
+        .to_str()
+        .expect("fixture path should be UTF-8");
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .with_env_overrides(&[
+            ("HOME", Some(home)),
+            ("GIT_CONFIG_GLOBAL", Some(git_config)),
+            ("GIT_CONFIG_SYSTEM", Some("/dev/null")),
+            ("HTTP_PROXY", Some("http://127.0.0.1:9")),
+            ("HTTPS_PROXY", Some("http://127.0.0.1:9")),
+            ("ALL_PROXY", Some("http://127.0.0.1:9")),
+            ("http_proxy", Some("http://127.0.0.1:9")),
+            ("https_proxy", Some("http://127.0.0.1:9")),
+            ("all_proxy", Some("http://127.0.0.1:9")),
+            ("NO_PROXY", Some("")),
+            ("no_proxy", Some("")),
+            ("OPENAI_API_KEY", None),
+            ("CODEX_API_KEY", None),
+        ])
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+    let request_id = mcp
+        .send_plugin_install_request(PluginInstallParams {
+            marketplace_path: Some(marketplace_path),
+            remote_marketplace_name: None,
+            install_attempt_id: None,
+            plugin_name: "sample".to_string(),
+        })
+        .await?;
+    let response: PluginInstallResponse =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+    assert!(response.apps_needing_auth.is_empty());
+    let sha = std::fs::read_to_string(codex_home.path().join(".tmp/plugins.sha"))?;
+    assert!(
+        codex_home
+            .path()
+            .join(format!(
+                "plugins/cache/openai-curated/sample/{}/.codex-plugin/plugin.json",
+                &sha.trim()[..8]
+            ))
+            .is_file()
+    );
+    let appendix: toml::Value = toml::from_str(&std::fs::read_to_string(
+        user_config_appendix_path(codex_home.path()),
+    )?)?;
+    assert!(
+        appendix["plugins"]["sample@openai-curated"]
+            .as_table()
+            .unwrap()
+            .is_empty()
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_install_curated_policy_denial_tracks_failure_before_sync() -> Result<()> {
+    let analytics_server = start_analytics_events_server().await?;
+    let codex_home = TempDir::new()?;
+    write_analytics_config(codex_home.path(), &analytics_server.uri())?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("chatgpt-token")
+            .account_id("account-123")
+            .chatgpt_user_id("user-123")
+            .chatgpt_account_id("account-123"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    std::fs::write(
+        codex_home.path().join("requirements.toml"),
+        "[marketplaces]\nrestrict_to_allowed_sources = true\n",
+    )?;
+    let root = codex_home.path().join(".tmp/plugins");
+    write_plugin_marketplace(
+        &root,
+        "openai-curated",
+        "sample",
+        "./sample",
+        /*install_policy*/ None,
+        /*auth_policy*/ None,
+    )?;
+    write_plugin_source(&root, "sample", &[])?;
+    std::fs::write(
+        codex_home.path().join(".tmp/plugins.sha"),
+        "0123456789abcdef0123456789abcdef01234567\n",
+    )?;
+    let marketplace_path =
+        AbsolutePathBuf::try_from(root.join(".agents/plugins/marketplace.json"))?;
+    let git_config = codex_home.path().join("git-rewrite.conf");
+    let unavailable = Url::from_directory_path(codex_home.path().join("absent"))
+        .map_err(|_| anyhow::anyhow!("invalid fixture path"))?;
+    std::fs::write(
+        &git_config,
+        format!("[url \"{unavailable}\"]\n insteadOf = https://github.com/openai/plugins.git\n"),
+    )?;
+    let git_config = git_config.to_str().expect("fixture path should be UTF-8");
+    let home = codex_home
+        .path()
+        .to_str()
+        .expect("fixture path should be UTF-8");
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .with_env_overrides(&[
+            ("HOME", Some(home)),
+            ("GIT_CONFIG_GLOBAL", Some(git_config)),
+            ("GIT_CONFIG_SYSTEM", Some("/dev/null")),
+            ("HTTP_PROXY", Some("http://127.0.0.1:9")),
+            ("HTTPS_PROXY", Some("http://127.0.0.1:9")),
+            ("ALL_PROXY", Some("http://127.0.0.1:9")),
+            ("http_proxy", Some("http://127.0.0.1:9")),
+            ("https_proxy", Some("http://127.0.0.1:9")),
+            ("all_proxy", Some("http://127.0.0.1:9")),
+            ("NO_PROXY", Some("127.0.0.1,localhost")),
+            ("no_proxy", Some("127.0.0.1,localhost")),
+            ("OPENAI_API_KEY", None),
+            ("CODEX_API_KEY", None),
+        ])
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+    let request_id = mcp
+        .send_plugin_install_request(PluginInstallParams {
+            marketplace_path: Some(marketplace_path),
+            remote_marketplace_name: None,
+            install_attempt_id: None,
+            plugin_name: "sample".to_string(),
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    assert_eq!(error.error.code, -32600);
+    assert!(error.error.message.contains("not allowed"));
+    assert!(!codex_home.path().join(".tmp/plugins.sync.lock").exists());
+    let payload =
+        wait_for_plugin_analytics_payload(&analytics_server, "codex_plugin_install_failed").await?;
+    let event = &payload["events"][0]["event_params"];
+    assert_eq!(event["plugin_id"], json!(null));
+    assert_eq!(event["error_type"], "invalid_marketplace_file");
+    assert_eq!(event["sub_error_type"], json!(null));
+    Ok(())
+}
+
 #[tokio::test]
 async fn plugin_install_tracks_analytics_when_marketplace_file_cannot_be_read() -> Result<()> {
     let analytics_server = start_analytics_events_server().await?;
@@ -1256,6 +1468,111 @@ async fn plugin_install_preserves_status_when_remote_bundle_error_body_is_too_la
 }
 
 #[tokio::test]
+async fn plugin_install_default_off_stays_installed_without_auth_setup() -> Result<()> {
+    let connectors = vec![AppInfo {
+        id: "alpha".to_string(),
+        name: "Alpha".to_string(),
+        description: None,
+        logo_url: None,
+        logo_url_dark: None,
+        icon_assets: None,
+        icon_dark_assets: None,
+        distribution_channel: None,
+        branding: None,
+        app_metadata: None,
+        labels: None,
+        install_url: None,
+        is_accessible: false,
+        is_enabled: true,
+        plugin_display_names: Vec::new(),
+    }];
+    let (server_url, server_handle, server_control) =
+        start_apps_server(connectors, Vec::new()).await?;
+    let oauth_server = MockServer::start().await;
+    let codex_home = TempDir::new()?;
+    write_connectors_config(codex_home.path(), &server_url)?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("chatgpt-token")
+            .account_id("account-123")
+            .chatgpt_user_id("user-123")
+            .chatgpt_account_id("account-123"),
+        AuthCredentialsStoreMode::File,
+    )?;
+
+    let repo_root = TempDir::new()?;
+    write_plugin_marketplace(
+        repo_root.path(),
+        "debug",
+        "sample-plugin",
+        "./sample-plugin",
+        /*install_policy*/ None,
+        /*auth_policy*/ None,
+    )?;
+    write_plugin_source(repo_root.path(), "sample-plugin", &["alpha"])?;
+    std::fs::write(
+        repo_root
+            .path()
+            .join("sample-plugin/.codex-plugin/plugin.json"),
+        r#"{"name":"sample-plugin","version":"1.2.3"}"#,
+    )?;
+    write_plugin_mcp_config(repo_root.path(), "sample-plugin", &oauth_server.uri())?;
+    let marketplace_path =
+        AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+    let directory_requests_before_install = server_control.directory_request_count();
+    let batch_requests_before_install = server_control.batch_request_count();
+
+    let request_id = mcp
+        .send_plugin_install_request(PluginInstallParams {
+            marketplace_path: Some(marketplace_path),
+            remote_marketplace_name: None,
+            install_attempt_id: None,
+            plugin_name: "sample-plugin".to_string(),
+        })
+        .await?;
+    let response: PluginInstallResponse =
+        timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+    assert_eq!(response.auth_policy, PluginAuthPolicy::OnInstall);
+    assert!(response.apps_needing_auth.is_empty());
+    assert!(
+        codex_home
+            .path()
+            .join("plugins/cache/debug/sample-plugin/1.2.3/.codex-plugin/plugin.json")
+            .is_file()
+    );
+    let appendix: toml::Value = toml::from_str(&std::fs::read_to_string(
+        user_config_appendix_path(codex_home.path()),
+    )?)?;
+    let plugin = appendix["plugins"]["sample-plugin@debug"]
+        .as_table()
+        .expect("installation records plugin membership");
+    assert!(!plugin.contains_key("enabled"));
+    assert!(
+        oauth_server
+            .received_requests()
+            .await
+            .expect("recorded OAuth endpoint requests")
+            .is_empty()
+    );
+    assert_eq!(
+        server_control.directory_request_count(),
+        directory_requests_before_install
+    );
+    assert_eq!(
+        server_control.batch_request_count(),
+        batch_requests_before_install
+    );
+
+    server_handle.abort();
+    let _ = server_handle.await;
+    Ok(())
+}
+
+#[tokio::test]
 async fn plugin_install_returns_apps_needing_auth() -> Result<()> {
     let connectors = vec![
         AppInfo {
@@ -1324,6 +1641,7 @@ async fn plugin_install_returns_apps_needing_auth() -> Result<()> {
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -1418,6 +1736,7 @@ async fn plugin_install_skips_mcp_oauth_for_chatgpt_dual_surface_plugin() -> Res
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -1471,6 +1790,7 @@ url = "https://example.com/allowed-mcp"
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -1528,6 +1848,7 @@ plugins = true
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -1626,6 +1947,7 @@ url = {executor_url}
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -1688,6 +2010,7 @@ async fn plugin_install_starts_mcp_oauth_with_formerly_disallowed_plugin_app() -
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -1806,6 +2129,7 @@ async fn plugin_install_starts_mcp_oauth_through_configured_http_proxy() -> Resu
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
     let proxy_uri = proxy.uri();
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[
@@ -1931,6 +2255,7 @@ async fn plugin_oauth_login_preserves_registered_callbacks_or_uses_legacy_fallba
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -2091,6 +2416,7 @@ connectors = true
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[("OPENAI_API_KEY", Some("test-api-key"))])
@@ -2113,11 +2439,11 @@ connectors = true
     Ok(())
 }
 
-#[test_case("", None, true; "legacy activation")]
+#[test_case("", None, false; "omitted policy is disabled")]
 #[test_case("[plugins._default]\nenabled = false", None, false; "default disabled")]
 #[test_case("[plugins._default]\nenabled = false\n[plugins.\"linear@openai-curated-remote\"]\nenabled = true", None, true; "explicitly enabled overrides default")]
-#[test_case("", Some("[plugins._default]\nenabled = false"), false; "default disabled during install")]
-#[test_case("", Some("[plugins._default]\nenabled = \"invalid\""), false; "invalid policy during install skips auth")]
+#[test_case("[plugins._default]\nenabled = true", Some("[plugins._default]\nenabled = false"), false; "default disabled during install")]
+#[test_case("[plugins._default]\nenabled = true", Some("[plugins._default]\nenabled = \"invalid\""), false; "invalid policy during install skips auth")]
 #[tokio::test]
 async fn plugin_install_remote_auth_setup_respects_activation_policy(
     plugin_config: &str,
@@ -2240,6 +2566,12 @@ async fn plugin_install_skips_remote_mcp_oauth_disabled_by_requirements() -> Res
     mount_empty_remote_installed_plugins(&server).await;
     mount_remote_plugin_install_with_apps_needing_auth(&server, REMOTE_PLUGIN_ID, &["alpha"]).await;
 
+    set_user_plugin_enabled(
+        codex_home.path(),
+        "linear@openai-curated-remote".to_string(),
+        true,
+    )
+    .await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[(TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1"))])
@@ -2284,6 +2616,12 @@ async fn plugin_install_skips_remote_mcp_oauth_disabled_by_plugin_config() -> Re
     mount_empty_remote_installed_plugins(&server).await;
     mount_remote_plugin_install_with_apps_needing_auth(&server, REMOTE_PLUGIN_ID, &["alpha"]).await;
 
+    set_user_plugin_enabled(
+        codex_home.path(),
+        "linear@openai-curated-remote".to_string(),
+        true,
+    )
+    .await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[(TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1"))])
@@ -2352,6 +2690,12 @@ async fn plugin_install_skips_remote_mcp_oauth_for_service_generated_app(
     mount_empty_remote_installed_plugins(&server).await;
     mount_remote_plugin_install_with_apps_needing_auth(&server, REMOTE_PLUGIN_ID, &["alpha"]).await;
 
+    set_user_plugin_enabled(
+        codex_home.path(),
+        "linear@openai-curated-remote".to_string(),
+        true,
+    )
+    .await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .with_env_overrides(&[(TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1"))])
@@ -2443,6 +2787,7 @@ async fn plugin_install_includes_formerly_disallowed_apps_needing_auth() -> Resu
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -2530,6 +2875,7 @@ async fn plugin_install_makes_bundled_mcp_servers_available_to_followup_requests
     let marketplace_path =
         AbsolutePathBuf::try_from(repo_root.path().join(".agents/plugins/marketplace.json"))?;
 
+    set_user_plugin_enabled(codex_home.path(), "sample-plugin@debug".to_string(), true).await?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         // The bundled stdio MCP fixture is a host-local executable.

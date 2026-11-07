@@ -2415,6 +2415,7 @@ async fn guardian_reused_trunk_ignores_stale_prior_turn_completion() -> anyhow::
         .expect("reviewer")
         .send_trunk_event_raw_for_test(Event {
             id: "stale-turn".to_string(),
+            rollout_origin: None,
             msg: EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: "stale-turn".to_string(),

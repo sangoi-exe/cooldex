@@ -911,6 +911,7 @@ impl Session {
             Ok(TurnInputSubmission::NotSubmitted { reason }) => {
                 self.send_event_raw(Event {
                     id: submission_id,
+                    rollout_origin: None,
                     msg: EventMsg::Error(ErrorEvent {
                         misalignment: None,
                         message: format!("failed to submit turn input: {reason:?}"),
@@ -922,6 +923,7 @@ impl Session {
             Err(error) => {
                 self.send_event_raw(Event {
                     id: submission_id,
+                    rollout_origin: None,
                     msg: EventMsg::Error(error.to_error_event(/*message_prefix*/ None)),
                 })
                 .await;

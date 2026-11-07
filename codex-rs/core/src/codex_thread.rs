@@ -55,6 +55,7 @@ use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::Op;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
@@ -157,6 +158,15 @@ impl ThreadConfigSnapshot {
             self.cwd().as_path(),
         )
     }
+}
+
+/// A writer frontier and finite event count observed under the same publication fence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ThreadHistoryCapture {
+    /// The acknowledged decoded-byte frontier, absent when no canonical receipt is available.
+    pub source_frontier: Option<RolloutBytePosition>,
+    /// Receiver length at capture, including any queued raw notifications.
+    pub queued_event_count: usize,
 }
 
 /// Thread settings overrides that app-server validates before starting a turn.
@@ -877,6 +887,7 @@ impl CodexThread {
             Ok(TurnInputSubmission::NotSubmitted { reason }) => {
                 self.session
                     .send_event_raw(Event {
+                        rollout_origin: None,
                         id: submission_id.clone(),
                         msg: EventMsg::Error(ErrorEvent {
                             misalignment: None,
@@ -895,6 +906,7 @@ impl CodexThread {
             Err(error) => {
                 self.session
                     .send_event_raw(Event {
+                        rollout_origin: None,
                         id: submission_id.clone(),
                         msg: EventMsg::Error(error.to_error_event(/*message_prefix*/ None)),
                     })
@@ -1142,6 +1154,24 @@ impl CodexThread {
         self.io.rx_event.len()
     }
 
+    // Merge-safety anchor: capture the writer frontier and native queue together with ordinary event publication, without claiming that raw notifications or writer-only records pair up.
+    /// Captures a finite drain boundary. The caller must remain the sole event reader until it consumes `queued_event_count` events; later events remain queued for the next reader. Raw notification senders bypass this fence, and writer-only records need not have a matching event.
+    pub async fn capture_thread_history(&self) -> ThreadStoreResult<ThreadHistoryCapture> {
+        let _publication = self.session.event_publication.lock().await;
+        let source_frontier = self
+            .session
+            .persist_rollout_items(&[])
+            .await?
+            .map(|receipt| RolloutBytePosition {
+                rollout_id: receipt.rollout_id,
+                byte_offset: receipt.frontier,
+            });
+        Ok(ThreadHistoryCapture {
+            source_frontier,
+            queued_event_count: self.io.rx_event.len(),
+        })
+    }
+
     pub async fn agent_status(&self) -> AgentStatus {
         self.io.agent_status().await
     }
@@ -1344,7 +1374,7 @@ impl CodexThread {
             .map_err(|err| ThreadStoreError::Internal {
                 message: err.to_string(),
             })?;
-        live_thread.append_items(items).await
+        live_thread.append_items(items).await.map(|_| ())
     }
 
     pub fn state_db(&self) -> Option<StateDbHandle> {

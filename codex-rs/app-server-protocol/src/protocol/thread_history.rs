@@ -54,6 +54,7 @@ use codex_protocol::protocol::McpToolCallBeginEvent;
 use codex_protocol::protocol::McpToolCallEndEvent;
 use codex_protocol::protocol::PatchApplyBeginEvent;
 use codex_protocol::protocol::PatchApplyEndEvent;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::TurnAbortedEvent;
@@ -69,6 +70,7 @@ use codex_protocol::protocol::WebSearchEndEvent;
 use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
 use codex_rollout::CompactedItem;
 use codex_rollout::RolloutItem;
+use std::borrow::Borrow;
 use std::collections::HashMap;
 use tracing::warn;
 use uuid::Uuid;
@@ -93,7 +95,7 @@ use codex_protocol::protocol::PatchApplyStatus as CorePatchApplyStatus;
 pub fn build_turns_from_rollout_items(items: &[RolloutItem]) -> Vec<Turn> {
     let mut builder = ThreadHistoryBuilder::new();
     for item in items {
-        builder.handle_rollout_item(item);
+        builder.handle_rollout_item(item, None);
     }
     builder.finish()
 }
@@ -144,6 +146,45 @@ fn history_items_with_times(
 pub struct ThreadHistoryItemChange {
     pub turn_id: String,
     pub item: ThreadItem,
+}
+
+/// Whether a slot's ID came from its source input or was generated during reduction.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ThreadHistoryItemIdSource {
+    SourceProvided,
+    ReducerGenerated,
+}
+
+/// The first-admission facts belonging to one native item slot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ThreadHistoryItemProvenance {
+    pub birth: Option<RolloutBytePosition>,
+    pub id_source: ThreadHistoryItemIdSource,
+}
+
+impl ThreadHistoryItemProvenance {
+    fn source_provided(birth: Option<RolloutBytePosition>) -> Self {
+        Self {
+            birth,
+            id_source: ThreadHistoryItemIdSource::SourceProvided,
+        }
+    }
+
+    fn reducer_generated(birth: Option<RolloutBytePosition>) -> Self {
+        Self {
+            birth,
+            id_source: ThreadHistoryItemIdSource::ReducerGenerated,
+        }
+    }
+}
+
+/// A full native turn snapshot with the provenance of each aligned item slot.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ThreadHistoryTurnSnapshot {
+    pub turn: Turn,
+    pub item_provenance: Vec<ThreadHistoryItemProvenance>,
+    /// Index of the rollout record that opened this turn during full replay.
+    pub rollout_start_index: usize,
 }
 
 /// Turn metadata for history projection and snapshots that do not need items.
@@ -325,8 +366,34 @@ impl ThreadHistoryBuilder {
         self.turns.into_iter().map(Turn::from).collect()
     }
 
+    // Merge-safety anchor: full Legacy replay retains native turn indexes and item births before display filtering.
+    /// Finishes full replay with aligned item provenance and each turn's original start index.
+    pub fn finish_with_births(mut self) -> Vec<ThreadHistoryTurnSnapshot> {
+        self.finish_current_turn();
+        self.turns
+            .into_iter()
+            .map(|turn| ThreadHistoryTurnSnapshot {
+                rollout_start_index: turn.rollout_start_index,
+                item_provenance: turn.items.iter().map(|item| item.provenance).collect(),
+                turn: turn.into(),
+            })
+            .collect()
+    }
+
     pub fn active_turn_snapshot(&self) -> Option<Turn> {
         self.active_turn_snapshot_with_items_view(TurnItemsView::Full)
+    }
+
+    /// Snapshots the active or last finished turn before any item projection.
+    pub fn active_turn_snapshot_with_births(&self) -> Option<ThreadHistoryTurnSnapshot> {
+        self.current_turn
+            .as_ref()
+            .or_else(|| self.turns.last())
+            .map(|turn| ThreadHistoryTurnSnapshot {
+                turn: turn.snapshot(TurnItemsView::Full),
+                item_provenance: turn.items.iter().map(|item| item.provenance).collect(),
+                rollout_start_index: turn.rollout_start_index,
+            })
     }
 
     /// Snapshots the active or last finished turn, copying only the requested items.
@@ -400,12 +467,16 @@ impl ThreadHistoryBuilder {
 
     /// Keeps the latest assistant item in memory for live summaries. Full reconnects
     /// load older text from history. Rollout replay uses the regular reducer.
-    pub fn handle_live_paginated_event(&mut self, event: &EventMsg) {
+    pub fn handle_live_paginated_event(
+        &mut self,
+        event: &EventMsg,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let previous_len = self
             .current_turn
             .as_ref()
             .map_or(0, |turn| turn.items.len());
-        self.handle_event_for_history_mode(event, ThreadHistoryMode::Paginated);
+        self.handle_event_for_history_mode(event, ThreadHistoryMode::Paginated, origin);
         if let EventMsg::ItemCompleted(completed) = event
             && let codex_protocol::items::TurnItem::AgentMessage(item) = &completed.item
             && let Some(turn) = self
@@ -415,13 +486,14 @@ impl ThreadHistoryBuilder {
         {
             if turn.items.len() > previous_len {
                 if let Some(index) = turn.evictable_agent_item.replace(previous_len)
-                    && let ThreadItemPayload::AgentMessage { text, .. } = &mut turn.items[index]
+                    && let ThreadItemPayload::AgentMessage { text, .. } =
+                        &mut turn.items[index].payload
                 {
                     *text = String::new();
                 }
             } else if turn
                 .evictable_agent_item
-                .is_some_and(|index| turn.items[index].id() == item.id)
+                .is_some_and(|index| turn.items[index].payload.id() == item.id)
             {
                 // A read by ID could still find the prior version of a corrected item.
                 turn.evictable_agent_item = None;
@@ -434,13 +506,18 @@ impl ThreadHistoryBuilder {
     ///
     /// This function should handle all EventMsg variants that can be persisted in a rollout file.
     /// See `persisted_rollout_item` in `codex-rs/rollout/src/policy.rs`.
-    pub fn handle_event(&mut self, event: &EventMsg) {
-        self.handle_event_for_history_mode(event, ThreadHistoryMode::Legacy);
+    pub fn handle_event(&mut self, event: &EventMsg, origin: Option<RolloutBytePosition>) {
+        self.handle_event_for_history_mode(event, ThreadHistoryMode::Legacy, origin);
     }
 
     /// Paginated live history uses canonical items when Core's compatibility
     /// events omit their IDs. Legacy rollouts have only the compatibility events.
-    pub fn handle_event_for_history_mode(&mut self, event: &EventMsg, mode: ThreadHistoryMode) {
+    pub fn handle_event_for_history_mode(
+        &mut self,
+        event: &EventMsg,
+        mode: ThreadHistoryMode,
+        origin: Option<RolloutBytePosition>,
+    ) {
         match event {
             EventMsg::UserMessage(_)
             | EventMsg::AgentMessage(_)
@@ -448,55 +525,71 @@ impl ThreadHistoryBuilder {
             | EventMsg::AgentReasoningRawContent(_)
             | EventMsg::ContextCompacted(_)
                 if mode == ThreadHistoryMode::Paginated => {}
-            EventMsg::UserMessage(payload) => self.handle_user_message(payload),
-            EventMsg::AgentMessage(payload) => self.handle_agent_message(payload),
-            EventMsg::AgentReasoning(payload) => self.handle_agent_reasoning(payload),
+            EventMsg::UserMessage(payload) => self.handle_user_message(payload, origin),
+            EventMsg::AgentMessage(payload) => self.handle_agent_message(payload, origin),
+            EventMsg::AgentReasoning(payload) => self.handle_agent_reasoning(payload, origin),
             EventMsg::AgentReasoningRawContent(payload) => {
-                self.handle_agent_reasoning_raw_content(payload)
+                self.handle_agent_reasoning_raw_content(payload, origin)
             }
-            EventMsg::WebSearchBegin(payload) => self.handle_web_search_begin(payload),
-            EventMsg::WebSearchEnd(payload) => self.handle_web_search_end(payload),
-            EventMsg::ExecCommandBegin(payload) => self.handle_exec_command_begin(payload),
-            EventMsg::ExecCommandEnd(payload) => self.handle_exec_command_end(payload),
-            EventMsg::GuardianAssessment(payload) => self.handle_guardian_assessment(payload),
+            EventMsg::WebSearchBegin(payload) => self.handle_web_search_begin(payload, origin),
+            EventMsg::WebSearchEnd(payload) => self.handle_web_search_end(payload, origin),
+            EventMsg::ExecCommandBegin(payload) => self.handle_exec_command_begin(payload, origin),
+            EventMsg::ExecCommandEnd(payload) => self.handle_exec_command_end(payload, origin),
+            EventMsg::GuardianAssessment(payload) => {
+                self.handle_guardian_assessment(payload, origin)
+            }
             EventMsg::ApplyPatchApprovalRequest(payload) => {
-                self.handle_apply_patch_approval_request(payload)
+                self.handle_apply_patch_approval_request(payload, origin)
             }
-            EventMsg::PatchApplyBegin(payload) => self.handle_patch_apply_begin(payload),
-            EventMsg::PatchApplyEnd(payload) => self.handle_patch_apply_end(payload),
+            EventMsg::PatchApplyBegin(payload) => self.handle_patch_apply_begin(payload, origin),
+            EventMsg::PatchApplyEnd(payload) => self.handle_patch_apply_end(payload, origin),
             EventMsg::DynamicToolCallRequest(payload) => {
-                self.handle_dynamic_tool_call_request(payload)
+                self.handle_dynamic_tool_call_request(payload, origin)
             }
             EventMsg::DynamicToolCallResponse(payload) => {
-                self.handle_dynamic_tool_call_response(payload)
+                self.handle_dynamic_tool_call_response(payload, origin)
             }
-            EventMsg::McpToolCallBegin(payload) => self.handle_mcp_tool_call_begin(payload),
-            EventMsg::McpToolCallEnd(payload) => self.handle_mcp_tool_call_end(payload),
-            EventMsg::ViewImageToolCall(payload) => self.handle_view_image_tool_call(payload),
-            EventMsg::ImageGenerationBegin(payload) => self.handle_image_generation_begin(payload),
-            EventMsg::ImageGenerationEnd(payload) => self.handle_image_generation_end(payload),
+            EventMsg::McpToolCallBegin(payload) => self.handle_mcp_tool_call_begin(payload, origin),
+            EventMsg::McpToolCallEnd(payload) => self.handle_mcp_tool_call_end(payload, origin),
+            EventMsg::ViewImageToolCall(payload) => {
+                self.handle_view_image_tool_call(payload, origin)
+            }
+            EventMsg::ImageGenerationBegin(payload) => {
+                self.handle_image_generation_begin(payload, origin)
+            }
+            EventMsg::ImageGenerationEnd(payload) => {
+                self.handle_image_generation_end(payload, origin)
+            }
             EventMsg::CollabAgentSpawnBegin(payload) => {
-                self.handle_collab_agent_spawn_begin(payload)
+                self.handle_collab_agent_spawn_begin(payload, origin)
             }
-            EventMsg::CollabAgentSpawnEnd(payload) => self.handle_collab_agent_spawn_end(payload),
+            EventMsg::CollabAgentSpawnEnd(payload) => {
+                self.handle_collab_agent_spawn_end(payload, origin)
+            }
             EventMsg::CollabAgentInteractionBegin(payload) => {
-                self.handle_collab_agent_interaction_begin(payload)
+                self.handle_collab_agent_interaction_begin(payload, origin)
             }
             EventMsg::CollabAgentInteractionEnd(payload) => {
-                self.handle_collab_agent_interaction_end(payload)
+                self.handle_collab_agent_interaction_end(payload, origin)
             }
-            EventMsg::SubAgentActivity(payload) => self.handle_sub_agent_activity(payload),
-            EventMsg::CollabWaitingBegin(payload) => self.handle_collab_waiting_begin(payload),
-            EventMsg::CollabWaitingEnd(payload) => self.handle_collab_waiting_end(payload),
-            EventMsg::CollabCloseBegin(payload) => self.handle_collab_close_begin(payload),
-            EventMsg::CollabCloseEnd(payload) => self.handle_collab_close_end(payload),
-            EventMsg::CollabResumeBegin(payload) => self.handle_collab_resume_begin(payload),
-            EventMsg::CollabResumeEnd(payload) => self.handle_collab_resume_end(payload),
-            EventMsg::ContextCompacted(payload) => self.handle_context_compacted(payload),
-            EventMsg::EnteredReviewMode(payload) => self.handle_entered_review_mode(payload),
-            EventMsg::ExitedReviewMode(payload) => self.handle_exited_review_mode(payload),
-            EventMsg::ItemStarted(payload) => self.handle_item_started(payload, mode),
-            EventMsg::ItemCompleted(payload) => self.handle_item_completed(payload, mode),
+            EventMsg::SubAgentActivity(payload) => self.handle_sub_agent_activity(payload, origin),
+            EventMsg::CollabWaitingBegin(payload) => {
+                self.handle_collab_waiting_begin(payload, origin)
+            }
+            EventMsg::CollabWaitingEnd(payload) => self.handle_collab_waiting_end(payload, origin),
+            EventMsg::CollabCloseBegin(payload) => self.handle_collab_close_begin(payload, origin),
+            EventMsg::CollabCloseEnd(payload) => self.handle_collab_close_end(payload, origin),
+            EventMsg::CollabResumeBegin(payload) => {
+                self.handle_collab_resume_begin(payload, origin)
+            }
+            EventMsg::CollabResumeEnd(payload) => self.handle_collab_resume_end(payload, origin),
+            EventMsg::ContextCompacted(payload) => self.handle_context_compacted(payload, origin),
+            EventMsg::EnteredReviewMode(payload) => {
+                self.handle_entered_review_mode(payload, origin)
+            }
+            EventMsg::ExitedReviewMode(payload) => self.handle_exited_review_mode(payload, origin),
+            EventMsg::ItemStarted(payload) => self.handle_item_started(payload, mode, origin),
+            EventMsg::ItemCompleted(payload) => self.handle_item_completed(payload, mode, origin),
             EventMsg::HookStarted(_) | EventMsg::HookCompleted(_) => {}
             EventMsg::Error(payload) => self.handle_error(payload),
             EventMsg::TokenCount(_) => {}
@@ -508,13 +601,13 @@ impl ThreadHistoryBuilder {
         }
     }
 
-    pub fn handle_rollout_item(&mut self, item: &RolloutItem) {
+    pub fn handle_rollout_item(&mut self, item: &RolloutItem, origin: Option<RolloutBytePosition>) {
         self.current_rollout_index = self.next_rollout_index;
         self.next_rollout_index += 1;
         match item {
-            RolloutItem::EventMsg(event) => self.handle_event(event),
+            RolloutItem::EventMsg(event) => self.handle_event(event, origin),
             RolloutItem::Compacted(payload) => self.handle_compacted(payload),
-            RolloutItem::ResponseItem(item) => self.handle_response_item(&item.item),
+            RolloutItem::ResponseItem(item) => self.handle_response_item(&item.item, origin),
             // Merge-safety anchor: public-history projection excludes persistence/control
             // records while the local recovery proof remains serializable in rollout data.
             RolloutItem::InterAgentCommunication(_)
@@ -533,8 +626,12 @@ impl ThreadHistoryBuilder {
 
     /// Handles one event and returns the materialized items or turn metadata
     /// changed by that event.
-    pub fn handle_event_with_changes(&mut self, event: &EventMsg) -> ThreadHistoryChangeSet {
-        self.collect_changes(|builder| builder.handle_event(event))
+    pub fn handle_event_with_changes(
+        &mut self,
+        event: &EventMsg,
+        origin: Option<RolloutBytePosition>,
+    ) -> ThreadHistoryChangeSet {
+        self.collect_changes(|builder| builder.handle_event(event, origin))
     }
 
     /// Handles a rollout item and returns the materialized items or turn metadata
@@ -542,8 +639,9 @@ impl ThreadHistoryBuilder {
     pub fn handle_rollout_item_with_changes(
         &mut self,
         item: &RolloutItem,
+        origin: Option<RolloutBytePosition>,
     ) -> ThreadHistoryChangeSet {
-        self.collect_changes(|builder| builder.handle_rollout_item(item))
+        self.collect_changes(|builder| builder.handle_rollout_item(item, origin))
     }
 
     /// Handles rollout items in order and returns a coalesced end-of-batch
@@ -555,7 +653,7 @@ impl ThreadHistoryBuilder {
     ) -> ThreadHistoryChangeSet {
         let mut accumulator = ThreadHistoryChangeAccumulator::default();
         for item in items {
-            accumulator.push(self.handle_rollout_item_with_changes(item));
+            accumulator.push(self.handle_rollout_item_with_changes(item, None));
         }
         accumulator.finish()
     }
@@ -579,7 +677,11 @@ impl ThreadHistoryBuilder {
         changes
     }
 
-    fn handle_response_item(&mut self, item: &codex_protocol::models::ResponseItem) {
+    fn handle_response_item(
+        &mut self,
+        item: &codex_protocol::models::ResponseItem,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let codex_protocol::models::ResponseItem::Message {
             role, content, id, ..
         } = item
@@ -594,18 +696,30 @@ impl ThreadHistoryBuilder {
         let Some(hook_prompt) = parse_hook_prompt_message(id.as_deref(), content) else {
             return;
         };
+        let provenance = if id.is_some() {
+            ThreadHistoryItemProvenance::source_provided(origin)
+        } else {
+            ThreadHistoryItemProvenance::reducer_generated(origin)
+        };
 
-        self.push_item_in_current_turn(ThreadItemPayload::HookPrompt {
-            id: hook_prompt.id,
-            fragments: hook_prompt
-                .fragments
-                .into_iter()
-                .map(crate::protocol::v2::HookPromptFragment::from)
-                .collect(),
-        });
+        self.push_item_in_current_turn(
+            ThreadItemPayload::HookPrompt {
+                id: hook_prompt.id,
+                fragments: hook_prompt
+                    .fragments
+                    .into_iter()
+                    .map(crate::protocol::v2::HookPromptFragment::from)
+                    .collect(),
+            },
+            provenance,
+        );
     }
 
-    fn handle_user_message(&mut self, payload: &UserMessageEvent) {
+    fn handle_user_message(
+        &mut self,
+        payload: &UserMessageEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         // User messages should stay in explicitly opened turns. For backward
         // compatibility with older streams that did not open turns explicitly,
         // close any implicit/inactive turn and start a fresh one for this input.
@@ -617,30 +731,44 @@ impl ThreadHistoryBuilder {
         }
         let id = self.next_item_id();
         let content = self.build_user_inputs(payload);
-        self.push_item_in_current_turn(ThreadItemPayload::UserMessage {
-            id,
-            client_id: payload.client_id.clone(),
-            content,
-        });
+        self.push_item_in_current_turn(
+            ThreadItemPayload::UserMessage {
+                id,
+                client_id: payload.client_id.clone(),
+                content,
+            },
+            ThreadHistoryItemProvenance::reducer_generated(origin),
+        );
     }
 
-    fn handle_agent_message(&mut self, payload: &AgentMessageEvent) {
+    fn handle_agent_message(
+        &mut self,
+        payload: &AgentMessageEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         if payload.message.is_empty() {
             return;
         }
 
         let id = self.next_item_id();
-        self.push_item_in_current_turn(ThreadItemPayload::AgentMessage {
-            id,
-            text: payload.message.clone(),
-            phase: payload.phase.clone(),
-            memory_citation: payload.memory_citation.clone().map(Into::into),
-            delivery: payload.delivery,
-            questions: payload.questions.clone(),
-        });
+        self.push_item_in_current_turn(
+            ThreadItemPayload::AgentMessage {
+                id,
+                text: payload.message.clone(),
+                phase: payload.phase.clone(),
+                memory_citation: payload.memory_citation.clone().map(Into::into),
+                delivery: payload.delivery,
+                questions: payload.questions.clone(),
+            },
+            ThreadHistoryItemProvenance::reducer_generated(origin),
+        );
     }
 
-    fn handle_agent_reasoning(&mut self, payload: &AgentReasoningEvent) {
+    fn handle_agent_reasoning(
+        &mut self,
+        payload: &AgentReasoningEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         if payload.text.is_empty() {
             return;
         }
@@ -649,13 +777,16 @@ impl ThreadHistoryBuilder {
         let existing_item_change = {
             let tracking_changes = self.is_tracking_changes();
             let turn = self.ensure_turn();
-            if let Some(ThreadItemPayload::Reasoning { summary, .. }) = turn.items.last_mut() {
+            if let Some(PendingItem {
+                payload: ThreadItemPayload::Reasoning { summary, .. },
+                ..
+            }) = turn.items.last_mut()
+            {
                 summary.push(payload.text.clone());
                 let changed_item = if tracking_changes {
                     turn.items
                         .last()
-                        .cloned()
-                        .map(|item| (turn.id.clone(), item))
+                        .map(|item| (turn.id.clone(), item.payload.clone()))
                 } else {
                     None
                 };
@@ -673,14 +804,21 @@ impl ThreadHistoryBuilder {
 
         // Otherwise, create a new reasoning item.
         let id = self.next_item_id();
-        self.push_item_in_current_turn(ThreadItemPayload::Reasoning {
-            id,
-            summary: vec![payload.text.clone()],
-            content: Vec::new(),
-        });
+        self.push_item_in_current_turn(
+            ThreadItemPayload::Reasoning {
+                id,
+                summary: vec![payload.text.clone()],
+                content: Vec::new(),
+            },
+            ThreadHistoryItemProvenance::reducer_generated(origin),
+        );
     }
 
-    fn handle_agent_reasoning_raw_content(&mut self, payload: &AgentReasoningRawContentEvent) {
+    fn handle_agent_reasoning_raw_content(
+        &mut self,
+        payload: &AgentReasoningRawContentEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         if payload.text.is_empty() {
             return;
         }
@@ -689,13 +827,16 @@ impl ThreadHistoryBuilder {
         let existing_item_change = {
             let tracking_changes = self.is_tracking_changes();
             let turn = self.ensure_turn();
-            if let Some(ThreadItemPayload::Reasoning { content, .. }) = turn.items.last_mut() {
+            if let Some(PendingItem {
+                payload: ThreadItemPayload::Reasoning { content, .. },
+                ..
+            }) = turn.items.last_mut()
+            {
                 content.push(payload.text.clone());
                 let changed_item = if tracking_changes {
                     turn.items
                         .last()
-                        .cloned()
-                        .map(|item| (turn.id.clone(), item))
+                        .map(|item| (turn.id.clone(), item.payload.clone()))
                 } else {
                     None
                 };
@@ -713,15 +854,23 @@ impl ThreadHistoryBuilder {
 
         // Otherwise, create a new reasoning item.
         let id = self.next_item_id();
-        self.push_item_in_current_turn(ThreadItemPayload::Reasoning {
-            id,
-            summary: Vec::new(),
-            content: vec![payload.text.clone()],
-        });
+        self.push_item_in_current_turn(
+            ThreadItemPayload::Reasoning {
+                id,
+                summary: Vec::new(),
+                content: vec![payload.text.clone()],
+            },
+            ThreadHistoryItemProvenance::reducer_generated(origin),
+        );
     }
 
-    fn handle_item_started(&mut self, payload: &ItemStartedEvent, mode: ThreadHistoryMode) {
-        self.handle_materialized_item_lifecycle(&payload.turn_id, &payload.item);
+    fn handle_item_started(
+        &mut self,
+        payload: &ItemStartedEvent,
+        mode: ThreadHistoryMode,
+        origin: Option<RolloutBytePosition>,
+    ) {
+        self.handle_materialized_item_lifecycle(&payload.turn_id, &payload.item, origin);
         self.record_item_times(
             &payload.turn_id,
             &payload.item,
@@ -731,14 +880,19 @@ impl ThreadHistoryBuilder {
         );
     }
 
-    fn handle_item_completed(&mut self, payload: &ItemCompletedEvent, mode: ThreadHistoryMode) {
+    fn handle_item_completed(
+        &mut self,
+        payload: &ItemCompletedEvent,
+        mode: ThreadHistoryMode,
+        origin: Option<RolloutBytePosition>,
+    ) {
         if mode == ThreadHistoryMode::Paginated && has_idless_legacy_copy(&payload.item) {
             let item = ThreadItemPayload::from(payload.item.clone());
             if !matches!(&item, ThreadItemPayload::AgentMessage { text, .. } if text.is_empty()) {
-                self.upsert_item_in_turn_id(&payload.turn_id, item);
+                self.upsert_source_item_in_turn_id(&payload.turn_id, item, origin);
             }
         } else {
-            self.handle_materialized_item_lifecycle(&payload.turn_id, &payload.item);
+            self.handle_materialized_item_lifecycle(&payload.turn_id, &payload.item, origin);
         }
         self.record_item_times(
             &payload.turn_id,
@@ -775,6 +929,7 @@ impl ThreadHistoryBuilder {
         &mut self,
         turn_id: &str,
         item: &codex_protocol::items::TurnItem,
+        origin: Option<RolloutBytePosition>,
     ) {
         let is_review_mode_item = matches!(
             item,
@@ -806,40 +961,60 @@ impl ThreadHistoryBuilder {
         if should_upsert {
             let item = ThreadItemPayload::from(item.clone());
             if is_review_mode_item {
-                self.upsert_review_mode_item(Some(turn_id), item);
+                self.upsert_review_mode_item(
+                    Some(turn_id),
+                    item,
+                    ThreadHistoryItemProvenance::source_provided(origin),
+                );
             } else {
-                self.upsert_item_in_turn_id(turn_id, item);
+                self.upsert_source_item_in_turn_id(turn_id, item, origin);
             }
         }
     }
 
-    fn handle_web_search_begin(&mut self, payload: &WebSearchBeginEvent) {
+    fn handle_web_search_begin(
+        &mut self,
+        payload: &WebSearchBeginEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = ThreadItemPayload::WebSearch(WebSearchItem {
             id: payload.call_id.clone(),
             query: String::new(),
             action: None,
             results: None,
         });
-        self.upsert_item_in_current_turn(item);
+        self.upsert_source_item_in_current_turn(item, origin);
     }
 
-    fn handle_web_search_end(&mut self, payload: &WebSearchEndEvent) {
+    fn handle_web_search_end(
+        &mut self,
+        payload: &WebSearchEndEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = ThreadItemPayload::WebSearch(WebSearchItem {
             id: payload.call_id.clone(),
             query: payload.query.clone(),
             action: Some(web_search_action_from_core(payload.action.clone())),
             results: payload.results.clone(),
         });
-        self.upsert_item_in_current_turn(item);
+        self.upsert_source_item_in_current_turn(item, origin);
     }
 
-    fn handle_exec_command_begin(&mut self, payload: &ExecCommandBeginEvent) {
+    fn handle_exec_command_begin(
+        &mut self,
+        payload: &ExecCommandBeginEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = build_command_execution_begin_item(payload);
         let times = ItemTimes::legacy_start(payload.started_at_ms);
-        self.upsert_item(Some(&payload.turn_id), item, times);
+        self.upsert_source_item(Some(&payload.turn_id), item, times, origin);
     }
 
-    fn handle_exec_command_end(&mut self, payload: &ExecCommandEndEvent) {
+    fn handle_exec_command_end(
+        &mut self,
+        payload: &ExecCommandEndEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = build_command_execution_end_item(payload);
         // Command completions can arrive out of order. Unified exec may return
         // while a PTY is still running, then emit ExecCommandEnd later from a
@@ -847,10 +1022,14 @@ impl ThreadHistoryBuilder {
         // newer user turn may already have started. Route by event turn_id so
         // replay preserves the original turn association.
         let times = ItemTimes::legacy_completion(payload.completed_at_ms);
-        self.upsert_item(Some(&payload.turn_id), item, times);
+        self.upsert_source_item(Some(&payload.turn_id), item, times, origin);
     }
 
-    fn handle_guardian_assessment(&mut self, payload: &GuardianAssessmentEvent) {
+    fn handle_guardian_assessment(
+        &mut self,
+        payload: &GuardianAssessmentEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let status = match payload.status {
             GuardianAssessmentStatus::InProgress => CommandExecutionStatus::InProgress,
             GuardianAssessmentStatus::Denied | GuardianAssessmentStatus::Aborted => {
@@ -863,49 +1042,64 @@ impl ThreadHistoryBuilder {
         let Some(item) = build_item_from_guardian_event(payload, status) else {
             return;
         };
-        self.upsert_item(
+        self.upsert_source_item(
             (!payload.turn_id.is_empty()).then_some(payload.turn_id.as_str()),
             item,
             ItemTimes {
                 completed_at_ms: payload.completed_at_ms,
                 ..ItemTimes::legacy_start(payload.started_at_ms)
             },
+            origin,
         );
     }
 
-    fn handle_apply_patch_approval_request(&mut self, payload: &ApplyPatchApprovalRequestEvent) {
+    fn handle_apply_patch_approval_request(
+        &mut self,
+        payload: &ApplyPatchApprovalRequestEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         // An approval can be the first event in the history for this file change.
-        self.upsert_item(
+        self.upsert_source_item(
             (!payload.turn_id.is_empty()).then_some(payload.turn_id.as_str()),
             build_file_change_approval_request_item(payload),
             ItemTimes {
                 started_at_ms: Some(payload.started_at_ms),
                 completed_at_ms: None,
             },
+            origin,
         );
     }
 
-    fn handle_patch_apply_begin(&mut self, payload: &PatchApplyBeginEvent) {
+    fn handle_patch_apply_begin(
+        &mut self,
+        payload: &PatchApplyBeginEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = build_file_change_begin_item(payload);
         if payload.turn_id.is_empty() {
-            self.upsert_item_in_current_turn(item);
+            self.upsert_source_item_in_current_turn(item, origin);
         } else {
-            self.upsert_item_in_turn_id(&payload.turn_id, item);
+            self.upsert_source_item_in_turn_id(&payload.turn_id, item, origin);
         }
     }
 
-    fn handle_patch_apply_end(&mut self, payload: &PatchApplyEndEvent) {
+    fn handle_patch_apply_end(
+        &mut self,
+        payload: &PatchApplyEndEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = build_file_change_end_item(payload);
         if payload.turn_id.is_empty() {
-            self.upsert_item_in_current_turn(item);
+            self.upsert_source_item_in_current_turn(item, origin);
         } else {
-            self.upsert_item_in_turn_id(&payload.turn_id, item);
+            self.upsert_source_item_in_turn_id(&payload.turn_id, item, origin);
         }
     }
 
     fn handle_dynamic_tool_call_request(
         &mut self,
         payload: &codex_protocol::dynamic_tools::DynamicToolCallRequest,
+        origin: Option<RolloutBytePosition>,
     ) {
         let item = ThreadItemPayload::DynamicToolCall {
             id: payload.call_id.clone(),
@@ -917,14 +1111,19 @@ impl ThreadHistoryBuilder {
             success: None,
             duration_ms: None,
         };
-        self.upsert_item(
+        self.upsert_source_item(
             (!payload.turn_id.is_empty()).then_some(payload.turn_id.as_str()),
             item,
             ItemTimes::legacy_start(payload.started_at_ms),
+            origin,
         );
     }
 
-    fn handle_dynamic_tool_call_response(&mut self, payload: &DynamicToolCallResponseEvent) {
+    fn handle_dynamic_tool_call_response(
+        &mut self,
+        payload: &DynamicToolCallResponseEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let status = if payload.success {
             DynamicToolCallStatus::Completed
         } else {
@@ -941,14 +1140,19 @@ impl ThreadHistoryBuilder {
             success: Some(payload.success),
             duration_ms,
         };
-        self.upsert_item(
+        self.upsert_source_item(
             (!payload.turn_id.is_empty()).then_some(payload.turn_id.as_str()),
             item,
             ItemTimes::legacy_completion(payload.completed_at_ms),
+            origin,
         );
     }
 
-    fn handle_mcp_tool_call_begin(&mut self, payload: &McpToolCallBeginEvent) {
+    fn handle_mcp_tool_call_begin(
+        &mut self,
+        payload: &McpToolCallBeginEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = ThreadItemPayload::McpToolCall {
             id: payload.call_id.clone(),
             server: payload.invocation.server.clone(),
@@ -978,13 +1182,17 @@ impl ThreadHistoryBuilder {
             duration_ms: None,
         };
         if payload.turn_id.is_empty() {
-            self.upsert_item_in_current_turn(item);
+            self.upsert_source_item_in_current_turn(item, origin);
         } else {
-            self.upsert_item_in_turn_id(&payload.turn_id, item);
+            self.upsert_source_item_in_turn_id(&payload.turn_id, item, origin);
         }
     }
 
-    fn handle_mcp_tool_call_end(&mut self, payload: &McpToolCallEndEvent) {
+    fn handle_mcp_tool_call_end(
+        &mut self,
+        payload: &McpToolCallEndEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let status = if payload.is_success() {
             McpToolCallStatus::Completed
         } else {
@@ -1036,21 +1244,29 @@ impl ThreadHistoryBuilder {
             duration_ms,
         };
         if payload.turn_id.is_empty() {
-            self.upsert_item_in_current_turn(item);
+            self.upsert_source_item_in_current_turn(item, origin);
         } else {
-            self.upsert_item_in_turn_id(&payload.turn_id, item);
+            self.upsert_source_item_in_turn_id(&payload.turn_id, item, origin);
         }
     }
 
-    fn handle_view_image_tool_call(&mut self, payload: &ViewImageToolCallEvent) {
+    fn handle_view_image_tool_call(
+        &mut self,
+        payload: &ViewImageToolCallEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = ThreadItemPayload::ImageView {
             id: payload.call_id.clone(),
             path: payload.path.clone().into(),
         };
-        self.upsert_item_in_current_turn(item);
+        self.upsert_source_item_in_current_turn(item, origin);
     }
 
-    fn handle_image_generation_begin(&mut self, payload: &ImageGenerationBeginEvent) {
+    fn handle_image_generation_begin(
+        &mut self,
+        payload: &ImageGenerationBeginEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = ThreadItemPayload::ImageGeneration(ImageGenerationItem {
             id: payload.call_id.clone(),
             status: String::new(),
@@ -1065,10 +1281,14 @@ impl ThreadHistoryBuilder {
             imagegen_request_id: None,
             generation_id: None,
         });
-        self.upsert_item_in_current_turn(item);
+        self.upsert_source_item_in_current_turn(item, origin);
     }
 
-    fn handle_image_generation_end(&mut self, payload: &ImageGenerationEndEvent) {
+    fn handle_image_generation_end(
+        &mut self,
+        payload: &ImageGenerationEndEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let item = ThreadItemPayload::ImageGeneration(ImageGenerationItem {
             id: payload.call_id.clone(),
             status: payload.status.clone(),
@@ -1081,12 +1301,13 @@ impl ThreadHistoryBuilder {
             imagegen_request_id: None,
             generation_id: payload.generation_id.clone(),
         });
-        self.upsert_item_in_current_turn(item);
+        self.upsert_source_item_in_current_turn(item, origin);
     }
 
     fn handle_collab_agent_spawn_begin(
         &mut self,
         payload: &codex_protocol::protocol::CollabAgentSpawnBeginEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let item = ThreadItemPayload::CollabAgentToolCall {
             id: payload.call_id.clone(),
@@ -1100,12 +1321,13 @@ impl ThreadHistoryBuilder {
             agents_states: HashMap::new(),
         };
         let times = ItemTimes::legacy_start(payload.started_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_collab_agent_spawn_end(
         &mut self,
         payload: &codex_protocol::protocol::CollabAgentSpawnEndEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let has_receiver = payload.new_thread_id.is_some();
         let status = match &payload.status {
@@ -1136,12 +1358,13 @@ impl ThreadHistoryBuilder {
             agents_states,
         };
         let times = ItemTimes::legacy_completion(payload.completed_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_collab_agent_interaction_begin(
         &mut self,
         payload: &codex_protocol::protocol::CollabAgentInteractionBeginEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let item = ThreadItemPayload::CollabAgentToolCall {
             id: payload.call_id.clone(),
@@ -1155,12 +1378,13 @@ impl ThreadHistoryBuilder {
             agents_states: HashMap::new(),
         };
         let times = ItemTimes::legacy_start(payload.started_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_collab_agent_interaction_end(
         &mut self,
         payload: &codex_protocol::protocol::CollabAgentInteractionEndEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let status = match &payload.status {
             AgentStatus::Errored(_) | AgentStatus::NotFound => CollabAgentToolCallStatus::Failed,
@@ -1180,12 +1404,13 @@ impl ThreadHistoryBuilder {
             agents_states: [(receiver_id, received_status)].into_iter().collect(),
         };
         let times = ItemTimes::legacy_completion(payload.completed_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_sub_agent_activity(
         &mut self,
         payload: &codex_protocol::protocol::SubAgentActivityEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let item = ThreadItemPayload::SubAgentActivity {
             model: payload.model.clone(),
@@ -1196,12 +1421,13 @@ impl ThreadHistoryBuilder {
             agent_path: String::from(payload.agent_path.clone()),
         };
         let times = ItemTimes::legacy_completion(payload.occurred_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_collab_waiting_begin(
         &mut self,
         payload: &codex_protocol::protocol::CollabWaitingBeginEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let item = ThreadItemPayload::CollabAgentToolCall {
             id: payload.call_id.clone(),
@@ -1219,12 +1445,13 @@ impl ThreadHistoryBuilder {
             agents_states: HashMap::new(),
         };
         let times = ItemTimes::legacy_start(payload.started_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_collab_waiting_end(
         &mut self,
         payload: &codex_protocol::protocol::CollabWaitingEndEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let status = if payload
             .statuses
@@ -1255,12 +1482,13 @@ impl ThreadHistoryBuilder {
             agents_states,
         };
         let times = ItemTimes::legacy_completion(payload.completed_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_collab_close_begin(
         &mut self,
         payload: &codex_protocol::protocol::CollabCloseBeginEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let item = ThreadItemPayload::CollabAgentToolCall {
             id: payload.call_id.clone(),
@@ -1274,10 +1502,14 @@ impl ThreadHistoryBuilder {
             agents_states: HashMap::new(),
         };
         let times = ItemTimes::legacy_start(payload.started_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
-    fn handle_collab_close_end(&mut self, payload: &codex_protocol::protocol::CollabCloseEndEvent) {
+    fn handle_collab_close_end(
+        &mut self,
+        payload: &codex_protocol::protocol::CollabCloseEndEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let status = match &payload.status {
             AgentStatus::Errored(_) | AgentStatus::NotFound => CollabAgentToolCallStatus::Failed,
             _ => CollabAgentToolCallStatus::Completed,
@@ -1301,12 +1533,13 @@ impl ThreadHistoryBuilder {
             agents_states,
         };
         let times = ItemTimes::legacy_completion(payload.completed_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_collab_resume_begin(
         &mut self,
         payload: &codex_protocol::protocol::CollabResumeBeginEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let item = ThreadItemPayload::CollabAgentToolCall {
             id: payload.call_id.clone(),
@@ -1320,12 +1553,13 @@ impl ThreadHistoryBuilder {
             agents_states: HashMap::new(),
         };
         let times = ItemTimes::legacy_start(payload.started_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
     fn handle_collab_resume_end(
         &mut self,
         payload: &codex_protocol::protocol::CollabResumeEndEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let status = match &payload.status {
             AgentStatus::Errored(_) | AgentStatus::NotFound => CollabAgentToolCallStatus::Failed,
@@ -1350,50 +1584,78 @@ impl ThreadHistoryBuilder {
             agents_states,
         };
         let times = ItemTimes::legacy_completion(payload.completed_at_ms);
-        self.upsert_item(/*turn_id*/ None, item, times);
+        self.upsert_source_item(/*turn_id*/ None, item, times, origin);
     }
 
-    fn handle_context_compacted(&mut self, _payload: &ContextCompactedEvent) {
+    fn handle_context_compacted(
+        &mut self,
+        _payload: &ContextCompactedEvent,
+        origin: Option<RolloutBytePosition>,
+    ) {
         let id = self.next_item_id();
-        self.push_item_in_current_turn(ThreadItemPayload::ContextCompaction { id });
+        self.push_item_in_current_turn(
+            ThreadItemPayload::ContextCompaction { id },
+            ThreadHistoryItemProvenance::reducer_generated(origin),
+        );
     }
 
     fn handle_entered_review_mode(
         &mut self,
         payload: &codex_protocol::protocol::EnteredReviewModeEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let review = payload
             .user_facing_hint
             .clone()
             .unwrap_or_else(|| "Review requested.".to_string());
-        let id = payload
-            .item_id
-            .clone()
-            .unwrap_or_else(|| self.next_item_id());
+        let (id, provenance) = match &payload.item_id {
+            Some(id) => (
+                id.clone(),
+                ThreadHistoryItemProvenance::source_provided(origin),
+            ),
+            None => (
+                self.next_item_id(),
+                ThreadHistoryItemProvenance::reducer_generated(origin),
+            ),
+        };
         self.upsert_review_mode_item(
             payload.turn_id.as_deref(),
             ThreadItemPayload::EnteredReviewMode { id, review },
+            provenance,
         );
     }
 
     fn handle_exited_review_mode(
         &mut self,
         payload: &codex_protocol::protocol::ExitedReviewModeEvent,
+        origin: Option<RolloutBytePosition>,
     ) {
         let review = review_output_text(payload.review_output.as_ref());
-        let id = payload
-            .item_id
-            .clone()
-            .unwrap_or_else(|| self.next_item_id());
+        let (id, provenance) = match &payload.item_id {
+            Some(id) => (
+                id.clone(),
+                ThreadHistoryItemProvenance::source_provided(origin),
+            ),
+            None => (
+                self.next_item_id(),
+                ThreadHistoryItemProvenance::reducer_generated(origin),
+            ),
+        };
         self.upsert_review_mode_item(
             payload.turn_id.as_deref(),
             ThreadItemPayload::ExitedReviewMode { id, review },
+            provenance,
         );
     }
 
-    fn upsert_review_mode_item(&mut self, turn_id: Option<&str>, item: ThreadItemPayload) {
+    fn upsert_review_mode_item(
+        &mut self,
+        turn_id: Option<&str>,
+        item: ThreadItemPayload,
+        provenance: ThreadHistoryItemProvenance,
+    ) {
         let Some(turn_id) = turn_id else {
-            self.upsert_item_in_current_turn(item);
+            self.upsert_item_with_provenance(None, item, ItemTimes::default(), provenance);
             return;
         };
         let current_turn_matches = self
@@ -1406,7 +1668,7 @@ impl ThreadHistoryBuilder {
             self.record_changed_pending_turn(&turn);
             self.current_turn = Some(turn);
         }
-        self.upsert_item_in_turn_id(turn_id, item);
+        self.upsert_item_with_provenance(Some(turn_id), item, ItemTimes::default(), provenance);
     }
 
     fn handle_error(&mut self, payload: &ErrorEvent) {
@@ -1622,12 +1884,16 @@ impl ThreadHistoryBuilder {
         unreachable!("current turn must exist after initialization");
     }
 
-    fn push_item_in_current_turn(&mut self, item: ThreadItemPayload) {
+    fn push_item_in_current_turn(
+        &mut self,
+        item: ThreadItemPayload,
+        provenance: ThreadHistoryItemProvenance,
+    ) {
         let tracking_changes = self.is_tracking_changes();
         let changed_item = {
             let turn = self.ensure_turn();
             let changed_item = tracking_changes.then(|| (turn.id.clone(), item.clone()));
-            turn.item_index.push(&mut turn.items, item);
+            turn.item_index.push(&mut turn.items, item, provenance);
             changed_item
         };
         if let Some((turn_id, item)) = changed_item {
@@ -1642,15 +1908,45 @@ impl ThreadHistoryBuilder {
             .or_else(|| self.turns.iter_mut().find(|turn| turn.id == turn_id))
     }
 
-    fn upsert_item_in_turn_id(&mut self, turn_id: &str, item: ThreadItemPayload) {
-        self.upsert_item(Some(turn_id), item, ItemTimes::default());
+    fn upsert_source_item_in_turn_id(
+        &mut self,
+        turn_id: &str,
+        item: ThreadItemPayload,
+        origin: Option<RolloutBytePosition>,
+    ) {
+        self.upsert_source_item(Some(turn_id), item, ItemTimes::default(), origin);
     }
 
-    fn upsert_item_in_current_turn(&mut self, item: ThreadItemPayload) {
-        self.upsert_item(/*turn_id*/ None, item, ItemTimes::default());
+    fn upsert_source_item_in_current_turn(
+        &mut self,
+        item: ThreadItemPayload,
+        origin: Option<RolloutBytePosition>,
+    ) {
+        self.upsert_source_item(/*turn_id*/ None, item, ItemTimes::default(), origin);
     }
 
-    fn upsert_item(&mut self, turn_id: Option<&str>, item: ThreadItemPayload, times: ItemTimes) {
+    fn upsert_source_item(
+        &mut self,
+        turn_id: Option<&str>,
+        item: ThreadItemPayload,
+        times: ItemTimes,
+        origin: Option<RolloutBytePosition>,
+    ) {
+        self.upsert_item_with_provenance(
+            turn_id,
+            item,
+            times,
+            ThreadHistoryItemProvenance::source_provided(origin),
+        );
+    }
+
+    fn upsert_item_with_provenance(
+        &mut self,
+        turn_id: Option<&str>,
+        item: ThreadItemPayload,
+        times: ItemTimes,
+        provenance: ThreadHistoryItemProvenance,
+    ) {
         let tracking_changes = self.is_tracking_changes();
         let turn = if let Some(turn_id) = turn_id {
             let Some(turn) = self.turn_mut(turn_id) else {
@@ -1665,7 +1961,7 @@ impl ThreadHistoryBuilder {
             self.ensure_turn()
         };
         turn.record_item_times(item.id(), times);
-        let item = turn.item_index.upsert(&mut turn.items, item);
+        let item = turn.item_index.upsert(&mut turn.items, item, provenance);
         if tracking_changes {
             let turn_id = turn.id.clone();
             let item = item.clone();
@@ -1873,6 +2169,19 @@ fn convert_dynamic_tool_content_items(
 
 const TURN_ITEM_INDEX_THRESHOLD: usize = 32;
 
+// Merge-safety anchor: birth and ID source belong to the lifetime of each actual slot, including duplicate IDs, rather than to an item ID or an upsert's latest input.
+#[derive(Clone)]
+struct PendingItem {
+    payload: ThreadItemPayload,
+    provenance: ThreadHistoryItemProvenance,
+}
+
+impl Borrow<ThreadItemPayload> for PendingItem {
+    fn borrow(&self) -> &ThreadItemPayload {
+        &self.payload
+    }
+}
+
 /// Lazily indexes a turn's append-only item list. Replacements keep the same ID
 /// and position; duplicate IDs continue to resolve to their first occurrence.
 /// Keep this index with its turn, including after completion and across rollback.
@@ -1882,39 +2191,52 @@ struct TurnItemIndex {
 }
 
 impl TurnItemIndex {
-    fn push(&mut self, items: &mut Vec<ThreadItemPayload>, item: ThreadItemPayload) {
+    fn push(
+        &mut self,
+        items: &mut Vec<PendingItem>,
+        item: ThreadItemPayload,
+        provenance: ThreadHistoryItemProvenance,
+    ) {
         if let Some(positions) = &mut self.positions {
             positions
                 .entry(item.id().to_string())
                 .or_insert(items.len());
         }
-        items.push(item);
+        items.push(PendingItem {
+            payload: item,
+            provenance,
+        });
     }
 
     fn upsert<'a>(
         &mut self,
-        items: &'a mut Vec<ThreadItemPayload>,
+        items: &'a mut Vec<PendingItem>,
         item: ThreadItemPayload,
+        provenance: ThreadHistoryItemProvenance,
     ) -> &'a ThreadItemPayload {
         if self.positions.is_none() && items.len() >= TURN_ITEM_INDEX_THRESHOLD {
             let mut positions = HashMap::with_capacity(items.len());
             for (index, existing) in items.iter().enumerate() {
-                positions.entry(existing.id().to_string()).or_insert(index);
+                positions
+                    .entry(existing.payload.id().to_string())
+                    .or_insert(index);
             }
             self.positions = Some(positions);
         }
 
         let existing_index = match &self.positions {
             Some(positions) => positions.get(item.id()).copied(),
-            None => items.iter().position(|existing| existing.id() == item.id()),
+            None => items
+                .iter()
+                .position(|existing| existing.payload.id() == item.id()),
         };
         if let Some(index) = existing_index {
-            items[index] = item;
-            &items[index]
+            items[index].payload = item;
+            &items[index].payload
         } else {
             let index = items.len();
-            self.push(items, item);
-            &items[index]
+            self.push(items, item, provenance);
+            &items[index].payload
         }
     }
 }
@@ -1922,7 +2244,7 @@ impl TurnItemIndex {
 struct PendingTurn {
     id: String,
     root_turn_id: Option<String>,
-    items: Vec<ThreadItemPayload>,
+    items: Vec<PendingItem>,
     item_index: TurnItemIndex,
     evictable_agent_item: Option<usize>,
     item_times: HashMap<String, ItemTimes>,
@@ -1968,7 +2290,11 @@ impl PendingTurn {
     }
 
     fn snapshot(&self, items_view: TurnItemsView) -> Turn {
-        let items = items_view.project_items(&self.items);
+        let items = items_view
+            .project_items(&self.items)
+            .into_iter()
+            .map(|item| item.payload)
+            .collect();
         Turn {
             id: self.id.clone(),
             root_turn_id: self.root_turn_id.clone(),
@@ -1988,7 +2314,10 @@ impl From<PendingTurn> for Turn {
         Self {
             id: value.id,
             root_turn_id: value.root_turn_id,
-            items: history_items_with_times(value.items, &value.item_times),
+            items: history_items_with_times(
+                value.items.into_iter().map(|item| item.payload).collect(),
+                &value.item_times,
+            ),
             items_view: TurnItemsView::Full,
             error: value.error,
             status: value.status,
@@ -2008,6 +2337,11 @@ impl From<&PendingTurn> for Turn {
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod birth_tests {
+        use super::*;
+        use pretty_assertions::assert_eq;
+        include!("thread_history_birth_tests.rs");
+    }
     use crate::protocol::v2::AgentMessageDelivery;
     use crate::protocol::v2::AsyncUserInputQuestion;
     use crate::protocol::v2::CommandExecutionSource;
@@ -2075,26 +2409,34 @@ mod tests {
         for count in [2, TURN_ITEM_INDEX_THRESHOLD, TURN_ITEM_INDEX_THRESHOLD * 2] {
             let mut index = TurnItemIndex::default();
             let mut items = Vec::new();
+            let provenance = ThreadHistoryItemProvenance::source_provided(None);
             let original = indexed_sleep_item("duplicate", /*duration_ms*/ 1);
             for _ in 0..count {
-                index.push(&mut items, original.clone());
+                index.push(&mut items, original.clone(), provenance);
             }
             let updated = indexed_sleep_item("duplicate", /*duration_ms*/ 2);
-            index.upsert(&mut items, updated.clone());
+            index.upsert(&mut items, updated.clone(), provenance);
             // Appends after index activation must also keep the first position.
-            index.push(&mut items, original.clone());
-            index.upsert(&mut items, updated.clone());
+            index.push(&mut items, original.clone(), provenance);
+            index.upsert(&mut items, updated.clone(), provenance);
             let appended = indexed_sleep_item("appended", /*duration_ms*/ 3);
             index.push(
                 &mut items,
                 indexed_sleep_item("appended", /*duration_ms*/ 1),
+                provenance,
             );
-            index.upsert(&mut items, appended.clone());
+            index.upsert(&mut items, appended.clone(), provenance);
 
             let mut expected = vec![original; count + 1];
             expected[0] = updated;
             expected.push(appended);
-            assert_eq!(items, expected);
+            assert_eq!(
+                items
+                    .into_iter()
+                    .map(|item| item.payload)
+                    .collect::<Vec<_>>(),
+                expected
+            );
         }
     }
 
@@ -2118,6 +2460,7 @@ mod tests {
                 collaboration_mode_kind: Default::default(),
             }),
             mode,
+            None,
         );
         let mut expected = Vec::new();
         for item in [
@@ -2136,7 +2479,7 @@ mod tests {
                 item: item.clone(),
                 started_at_ms: 10,
             };
-            builder.handle_event_for_history_mode(&EventMsg::ItemStarted(started), mode);
+            builder.handle_event_for_history_mode(&EventMsg::ItemStarted(started), mode, None);
             let completed = ItemCompletedEvent {
                 content_token_count: None,
                 thread_id: ThreadId::default(),
@@ -2147,9 +2490,9 @@ mod tests {
             };
             expected.push(ThreadItem::from(&completed));
             let copies = completed.as_legacy_events(/*show_raw_agent_reasoning*/ true);
-            builder.handle_event_for_history_mode(&EventMsg::ItemCompleted(completed), mode);
+            builder.handle_event_for_history_mode(&EventMsg::ItemCompleted(completed), mode, None);
             for copy in copies {
-                builder.handle_event_for_history_mode(&copy, mode);
+                builder.handle_event_for_history_mode(&copy, mode, None);
             }
         }
         assert_eq!(builder.active_turn_snapshot().unwrap().items, expected);
@@ -2198,7 +2541,7 @@ mod tests {
 
         let mut builder = ThreadHistoryBuilder::new();
         for event in &events {
-            builder.handle_event(event);
+            builder.handle_event(event, None);
         }
         let turns = builder.finish();
         assert_eq!(turns.len(), 2);
@@ -2304,7 +2647,7 @@ mod tests {
 
         let mut builder = ThreadHistoryBuilder::new();
         for event in &events {
-            builder.handle_event(event);
+            builder.handle_event(event, None);
         }
         let turns = builder.finish();
 
@@ -2369,7 +2712,7 @@ mod tests {
 
         let mut builder = ThreadHistoryBuilder::new();
         for event in &events {
-            builder.handle_event(event);
+            builder.handle_event(event, None);
         }
         let turns = builder.finish();
 
@@ -2651,7 +2994,7 @@ mod tests {
         for turn_id in ["retained", "discarded"] {
             builder.ensure_turn().id = turn_id.into();
             for item in &expected {
-                builder.upsert_item_in_current_turn(item.clone());
+                builder.upsert_source_item_in_current_turn(item.clone(), None);
             }
             builder.finish_current_turn();
             // Reuse IDs at different positions in the other turn.
@@ -2659,7 +3002,7 @@ mod tests {
         }
         builder.handle_thread_rollback(&ThreadRolledBackEvent { num_turns: 1 });
         expected[0] = indexed_sleep_item("0", /*duration_ms*/ 2);
-        builder.upsert_item_in_turn_id("retained", expected[0].clone());
+        builder.upsert_source_item_in_turn_id("retained", expected[0].clone(), None);
         assert_eq!(
             builder.finish()[0].item_payloads().collect::<Vec<_>>(),
             expected.iter().collect::<Vec<_>>()
@@ -4366,7 +4709,7 @@ mod tests {
 
         let mut builder = ThreadHistoryBuilder::new();
         for event in &events {
-            builder.handle_event(event);
+            builder.handle_event(event, None);
         }
         let turns = builder.finish();
         assert_eq!(turns.len(), 2);
@@ -4397,26 +4740,29 @@ mod tests {
             ("b", "corrected"),
             ("c", "latest"),
         ] {
-            builder.handle_live_paginated_event(&EventMsg::ItemCompleted(ItemCompletedEvent {
-                content_token_count: None,
-                thread_id: ThreadId::default(),
-                turn_id: turn_id.clone(),
-                item: CoreTurnItem::AgentMessage(codex_protocol::items::AgentMessageItem {
-                    id: id.into(),
-                    content: vec![codex_protocol::items::AgentMessageContent::Text {
-                        text: text.into(),
-                    }],
-                    phase: None,
-                    memory_citation: None,
-                    delivery: None,
-                    questions: None,
+            builder.handle_live_paginated_event(
+                &EventMsg::ItemCompleted(ItemCompletedEvent {
+                    content_token_count: None,
+                    thread_id: ThreadId::default(),
+                    turn_id: turn_id.clone(),
+                    item: CoreTurnItem::AgentMessage(codex_protocol::items::AgentMessageItem {
+                        id: id.into(),
+                        content: vec![codex_protocol::items::AgentMessageContent::Text {
+                            text: text.into(),
+                        }],
+                        phase: None,
+                        memory_citation: None,
+                        delivery: None,
+                        questions: None,
+                    }),
+                    started_at_ms: None,
+                    completed_at_ms: 1,
                 }),
-                started_at_ms: None,
-                completed_at_ms: 1,
-            }));
+                None,
+            );
         }
         let mut texts = builder.current_turn.unwrap().items.into_iter().map(|item| {
-            let ThreadItemPayload::AgentMessage { text, .. } = item else {
+            let ThreadItemPayload::AgentMessage { text, .. } = item.payload else {
                 panic!("expected assistant item")
             };
             text
@@ -4432,32 +4778,44 @@ mod tests {
             builder.active_turn_snapshot_with_items_view(TurnItemsView::Summary),
             None
         );
-        builder.handle_event(&EventMsg::TurnStarted(TurnStartedEvent {
-            turn_attribution: None,
-            turn_id: "turn-1".into(),
-            root_turn_id: None,
-            trace_id: None,
-            started_at: Some(100),
-            model_context_window: None,
-            collaboration_mode_kind: Default::default(),
-        }));
-        builder.handle_event(&EventMsg::UserMessage(UserMessageEvent {
-            message: "first".into(),
-            ..Default::default()
-        }));
+        builder.handle_event(
+            &EventMsg::TurnStarted(TurnStartedEvent {
+                turn_attribution: None,
+                turn_id: "turn-1".into(),
+                root_turn_id: None,
+                trace_id: None,
+                started_at: Some(100),
+                model_context_window: None,
+                collaboration_mode_kind: Default::default(),
+            }),
+            None,
+        );
+        builder.handle_event(
+            &EventMsg::UserMessage(UserMessageEvent {
+                message: "first".into(),
+                ..Default::default()
+            }),
+            None,
+        );
         let first_user = builder.active_turn_snapshot().unwrap().items[0].clone();
-        builder.handle_event(&EventMsg::UserMessage(UserMessageEvent {
-            message: "steering".into(),
-            ..Default::default()
-        }));
+        builder.handle_event(
+            &EventMsg::UserMessage(UserMessageEvent {
+                message: "steering".into(),
+                ..Default::default()
+            }),
+            None,
+        );
         for message in ["draft", "answer"] {
-            builder.handle_event(&EventMsg::AgentMessage(AgentMessageEvent {
-                message: message.into(),
-                phase: None,
-                memory_citation: None,
-                delivery: None,
-                questions: None,
-            }));
+            builder.handle_event(
+                &EventMsg::AgentMessage(AgentMessageEvent {
+                    message: message.into(),
+                    phase: None,
+                    memory_citation: None,
+                    delivery: None,
+                    questions: None,
+                }),
+                None,
+            );
         }
         let final_agent = builder
             .active_turn_snapshot()
@@ -4466,9 +4824,12 @@ mod tests {
             .last()
             .unwrap()
             .clone();
-        builder.handle_event(&EventMsg::AgentReasoning(AgentReasoningEvent {
-            text: "not included in the summary".repeat(1024),
-        }));
+        builder.handle_event(
+            &EventMsg::AgentReasoning(AgentReasoningEvent {
+                text: "not included in the summary".repeat(1024),
+            }),
+            None,
+        );
         let mut expected = builder.active_turn_snapshot().unwrap();
         expected.items = vec![first_user, final_agent];
         expected.items_view = TurnItemsView::Summary;
@@ -4476,16 +4837,19 @@ mod tests {
             builder.active_turn_snapshot_with_items_view(TurnItemsView::Summary),
             Some(expected.clone())
         );
-        builder.handle_event(&EventMsg::TurnComplete(TurnCompleteEvent {
-            root_turn_id: None,
-            turn_id: "turn-1".into(),
-            started_at: Some(100),
-            last_agent_message: None,
-            error: None,
-            completed_at: Some(102),
-            duration_ms: Some(2_000),
-            time_to_first_token_ms: None,
-        }));
+        builder.handle_event(
+            &EventMsg::TurnComplete(TurnCompleteEvent {
+                root_turn_id: None,
+                turn_id: "turn-1".into(),
+                started_at: Some(100),
+                last_agent_message: None,
+                error: None,
+                completed_at: Some(102),
+                duration_ms: Some(2_000),
+                time_to_first_token_ms: None,
+            }),
+            None,
+        );
         expected.status = TurnStatus::Completed;
         expected.completed_at = Some(102);
         expected.duration_ms = Some(2_000);
@@ -4503,19 +4867,25 @@ mod tests {
     fn active_turn_metadata_snapshot_tracks_turn_lifecycle() {
         let mut builder = ThreadHistoryBuilder::new();
         assert_eq!(builder.active_turn_metadata_snapshot(), None);
-        builder.handle_event(&EventMsg::TurnStarted(TurnStartedEvent {
-            turn_attribution: None,
-            turn_id: "turn-1".into(),
-            root_turn_id: Some("root-turn".into()),
-            trace_id: None,
-            started_at: Some(100),
-            model_context_window: None,
-            collaboration_mode_kind: Default::default(),
-        }));
-        builder.handle_event(&EventMsg::UserMessage(UserMessageEvent {
-            message: "hello".into(),
-            ..Default::default()
-        }));
+        builder.handle_event(
+            &EventMsg::TurnStarted(TurnStartedEvent {
+                turn_attribution: None,
+                turn_id: "turn-1".into(),
+                root_turn_id: Some("root-turn".into()),
+                trace_id: None,
+                started_at: Some(100),
+                model_context_window: None,
+                collaboration_mode_kind: Default::default(),
+            }),
+            None,
+        );
+        builder.handle_event(
+            &EventMsg::UserMessage(UserMessageEvent {
+                message: "hello".into(),
+                ..Default::default()
+            }),
+            None,
+        );
         let mut expected = ThreadHistoryTurnMetadata {
             turn_id: "turn-1".into(),
             root_turn_id: Some("root-turn".into()),
@@ -4535,16 +4905,19 @@ mod tests {
             expected.root_turn_id
         );
 
-        builder.handle_event(&EventMsg::TurnComplete(TurnCompleteEvent {
-            root_turn_id: None,
-            turn_id: "turn-1".into(),
-            started_at: Some(100),
-            last_agent_message: None,
-            error: None,
-            completed_at: Some(102),
-            duration_ms: Some(2_000),
-            time_to_first_token_ms: None,
-        }));
+        builder.handle_event(
+            &EventMsg::TurnComplete(TurnCompleteEvent {
+                root_turn_id: None,
+                turn_id: "turn-1".into(),
+                started_at: Some(100),
+                last_agent_message: None,
+                error: None,
+                completed_at: Some(102),
+                duration_ms: Some(2_000),
+                time_to_first_token_ms: None,
+            }),
+            None,
+        );
         expected.status = TurnStatus::Completed;
         expected.completed_at = Some(102);
         expected.duration_ms = Some(2_000);
@@ -4598,7 +4971,7 @@ mod tests {
         ];
 
         for event in &events {
-            builder.handle_event(event);
+            builder.handle_event(event, None);
         }
 
         let snapshot = builder
@@ -4670,7 +5043,7 @@ mod tests {
         ];
 
         for event in &events {
-            builder.handle_event(event);
+            builder.handle_event(event, None);
         }
 
         let snapshot = builder
@@ -5531,24 +5904,29 @@ mod tests {
             completed_at_ms: Some(20),
         };
         let mut builder = ThreadHistoryBuilder::new();
-        builder.handle_event(&EventMsg::TurnStarted(TurnStartedEvent {
-            turn_attribution: None,
-            turn_id: "turn-a".into(),
-            root_turn_id: None,
-            trace_id: None,
-            started_at: None,
-            model_context_window: None,
-            collaboration_mode_kind: Default::default(),
-        }));
-        let changes =
-            builder.handle_event_with_changes(&EventMsg::ItemCompleted(ItemCompletedEvent {
+        builder.handle_event(
+            &EventMsg::TurnStarted(TurnStartedEvent {
+                turn_attribution: None,
+                turn_id: "turn-a".into(),
+                root_turn_id: None,
+                trace_id: None,
+                started_at: None,
+                model_context_window: None,
+                collaboration_mode_kind: Default::default(),
+            }),
+            None,
+        );
+        let changes = builder.handle_event_with_changes(
+            &EventMsg::ItemCompleted(ItemCompletedEvent {
                 content_token_count: None,
                 thread_id: ThreadId::new(),
                 turn_id: "turn-a".into(),
                 item: hook_prompt,
                 started_at_ms: Some(10),
                 completed_at_ms: 20,
-            }));
+            }),
+            None,
+        );
 
         let snapshot = builder.active_turn_snapshot().expect("active turn");
         assert_eq!(snapshot.items, [expected_item]);
@@ -5698,16 +6076,17 @@ mod tests {
     fn changed_rollout_item_reports_new_item_snapshot() {
         let mut builder = ThreadHistoryBuilder::new();
 
-        let changes = builder.handle_rollout_item_with_changes(&RolloutItem::EventMsg(
-            EventMsg::UserMessage(UserMessageEvent {
+        let changes = builder.handle_rollout_item_with_changes(
+            &RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 client_id: Some("client-message-1".into()),
                 message: "hello".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
                 ..Default::default()
-            }),
-        ));
+            })),
+            None,
+        );
         assert_eq!(
             changes,
             ThreadHistoryChangeSet {
@@ -5739,14 +6118,15 @@ mod tests {
     #[test]
     fn changed_rollout_item_reports_updated_existing_item_snapshot() {
         let mut builder = ThreadHistoryBuilder::new();
-        builder.handle_rollout_item_with_changes(&RolloutItem::EventMsg(EventMsg::WebSearchBegin(
-            WebSearchBeginEvent {
+        builder.handle_rollout_item_with_changes(
+            &RolloutItem::EventMsg(EventMsg::WebSearchBegin(WebSearchBeginEvent {
                 call_id: "search-1".into(),
-            },
-        )));
+            })),
+            None,
+        );
 
-        let changes = builder.handle_rollout_item_with_changes(&RolloutItem::EventMsg(
-            EventMsg::WebSearchEnd(WebSearchEndEvent {
+        let changes = builder.handle_rollout_item_with_changes(
+            &RolloutItem::EventMsg(EventMsg::WebSearchEnd(WebSearchEndEvent {
                 call_id: "search-1".into(),
                 query: "codex".into(),
                 action: CoreWebSearchAction::Search {
@@ -5754,8 +6134,9 @@ mod tests {
                     queries: None,
                 },
                 results: None,
-            }),
-        ));
+            })),
+            None,
+        );
         assert_eq!(
             changes,
             ThreadHistoryChangeSet {
@@ -5780,17 +6161,21 @@ mod tests {
     #[test]
     fn changed_rollout_item_reports_streaming_item_mutation() {
         let mut builder = ThreadHistoryBuilder::new();
-        builder.handle_rollout_item_with_changes(&RolloutItem::EventMsg(EventMsg::AgentReasoning(
-            AgentReasoningEvent {
+        builder.handle_rollout_item_with_changes(
+            &RolloutItem::EventMsg(EventMsg::AgentReasoning(AgentReasoningEvent {
                 text: "summary".into(),
-            },
-        )));
+            })),
+            None,
+        );
 
-        let changes = builder.handle_rollout_item_with_changes(&RolloutItem::EventMsg(
-            EventMsg::AgentReasoningRawContent(AgentReasoningRawContentEvent {
-                text: "raw content".into(),
-            }),
-        ));
+        let changes = builder.handle_rollout_item_with_changes(
+            &RolloutItem::EventMsg(EventMsg::AgentReasoningRawContent(
+                AgentReasoningRawContentEvent {
+                    text: "raw content".into(),
+                },
+            )),
+            None,
+        );
         assert_eq!(
             changes,
             ThreadHistoryChangeSet {
@@ -5812,8 +6197,8 @@ mod tests {
     fn changed_rollout_item_reports_turn_completion_metadata() {
         let mut builder = ThreadHistoryBuilder::new();
 
-        let start_changes = builder.handle_rollout_item_with_changes(&RolloutItem::EventMsg(
-            EventMsg::TurnStarted(TurnStartedEvent {
+        let start_changes = builder.handle_rollout_item_with_changes(
+            &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
                 turn_attribution: None,
                 turn_id: "turn-a".into(),
                 root_turn_id: Some("root-turn".into()),
@@ -5821,8 +6206,9 @@ mod tests {
                 started_at: Some(10),
                 model_context_window: None,
                 collaboration_mode_kind: Default::default(),
-            }),
-        ));
+            })),
+            None,
+        );
         assert_eq!(
             start_changes,
             ThreadHistoryChangeSet {
@@ -5840,18 +6226,19 @@ mod tests {
             }
         );
 
-        builder.handle_rollout_item_with_changes(&RolloutItem::EventMsg(EventMsg::UserMessage(
-            UserMessageEvent {
+        builder.handle_rollout_item_with_changes(
+            &RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 client_id: None,
                 message: "hello".into(),
                 images: None,
                 text_elements: Vec::new(),
                 local_images: Vec::new(),
                 ..Default::default()
-            },
-        )));
-        let complete_changes = builder.handle_rollout_item_with_changes(&RolloutItem::EventMsg(
-            EventMsg::TurnComplete(TurnCompleteEvent {
+            })),
+            None,
+        );
+        let complete_changes = builder.handle_rollout_item_with_changes(
+            &RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
                 root_turn_id: None,
                 turn_id: "turn-a".into(),
                 started_at: None,
@@ -5860,8 +6247,9 @@ mod tests {
                 completed_at: Some(20),
                 duration_ms: Some(123),
                 time_to_first_token_ms: None,
-            }),
-        ));
+            })),
+            None,
+        );
 
         assert_eq!(
             complete_changes,

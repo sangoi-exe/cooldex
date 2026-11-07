@@ -143,6 +143,7 @@ pub(super) async fn suspend_turn_and_shutdown(
     session
         .deliver_event_raw(Event {
             id: submission_id,
+            rollout_origin: None,
             msg: EventMsg::ShutdownComplete,
         })
         .await;

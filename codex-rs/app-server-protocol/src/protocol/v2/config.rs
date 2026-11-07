@@ -13,6 +13,7 @@ use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ToolExposureSurface;
+use codex_protocol::config_types::TrustLevel;
 use codex_protocol::config_types::Verbosity;
 use codex_protocol::config_types::WebSearchMode;
 use codex_protocol::config_types::WebSearchToolConfig;
@@ -399,12 +400,52 @@ pub struct ConfigReadParams {
     pub cwd: Option<String>,
 }
 
+/// Project trust discovered for the requested config context.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[ts(tag = "type")]
+#[ts(export_to = "v2/")]
+pub enum ConfigReadProjectTrust {
+    NotEvaluated,
+    #[serde(rename_all = "camelCase")]
+    #[ts(rename_all = "camelCase")]
+    Evaluated {
+        /// The server's working directory used for project discovery.
+        cwd: String,
+        is_projectless: bool,
+        admission: ConfigReadProjectTrustDecision,
+        effective: ConfigReadProjectTrustDecision,
+    },
+}
+
+/// One project-trust decision and the exact server-side key for a trust update.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct ConfigReadProjectTrustDecision {
+    pub trust_level: Option<TrustLevel>,
+    pub source: Option<ConfigReadProjectTrustSource>,
+    pub trust_target: String,
+}
+
+/// Origin of a project-trust decision.
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(tag = "type", rename_all = "camelCase")]
+#[ts(tag = "type")]
+#[ts(export_to = "v2/")]
+pub enum ConfigReadProjectTrustSource {
+    Project { key: String },
+    GlobalDefault,
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS, ExperimentalApi)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct ConfigReadResponse {
     #[experimental(nested)]
     pub config: Config,
+    // Merge-safety anchor: config/read carries the server's project discovery and effective trust.
+    pub project_trust: ConfigReadProjectTrust,
     pub origins: HashMap<String, ConfigLayerMetadata>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub layers: Option<Vec<ConfigLayer>>,

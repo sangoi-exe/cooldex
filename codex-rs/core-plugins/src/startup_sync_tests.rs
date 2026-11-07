@@ -996,26 +996,46 @@ fn sync_openai_plugins_repo_via_git_succeeds_with_local_rewritten_remote() {
     }));
     assert!(!has_plugins_clone_dirs(tmp.path()));
 
-    let unchanged_sync_invocation_count = invocation_log_contents.lines().count();
-    let synced_sha = sync_openai_plugins_repo_via_git(tmp.path(), &git_wrapper)
-        .expect("unchanged git sync should succeed");
+    let sha_path = curated_plugins_sha_path(tmp.path());
+    for stale_contents in [None, Some("stale sha\n")] {
+        if let Some(stale_contents) = stale_contents {
+            std::fs::write(&sha_path, stale_contents).expect("write stale sidecar");
+        } else {
+            std::fs::remove_file(&sha_path).expect("remove sidecar");
+        }
+        let unchanged_sync_invocation_count = std::fs::read_to_string(&invocation_log)
+            .expect("read sync invocations")
+            .lines()
+            .count();
+        let synced_sha = sync_openai_plugins_repo_via_git(tmp.path(), &git_wrapper)
+            .expect("unchanged git sync should restore the sidecar");
 
-    assert_eq!(synced_sha, updated_sha);
-    let invocation_log = std::fs::read_to_string(&invocation_log).expect("read sync invocations");
-    let unchanged_sync_invocations = invocation_log
-        .lines()
-        .skip(unchanged_sync_invocation_count)
-        .collect::<Vec<_>>();
-    assert!(
-        unchanged_sync_invocations
-            .iter()
-            .any(|invocation| invocation.contains(" ls-remote "))
-    );
-    assert!(
-        !unchanged_sync_invocations
-            .iter()
-            .any(|invocation| invocation.contains(" fetch "))
-    );
+        assert_eq!(synced_sha, updated_sha);
+        assert_eq!(
+            read_curated_plugins_sha(tmp.path()).as_deref(),
+            Some(updated_sha.as_str())
+        );
+        let log = std::fs::read_to_string(&invocation_log).expect("read sync invocations");
+        let unchanged_sync_invocations = log
+            .lines()
+            .skip(unchanged_sync_invocation_count)
+            .collect::<Vec<_>>();
+        assert!(
+            unchanged_sync_invocations
+                .iter()
+                .any(|invocation| invocation.contains(" ls-remote "))
+        );
+        assert!(
+            !unchanged_sync_invocations
+                .iter()
+                .any(|invocation| invocation.contains(" fetch "))
+        );
+    }
+    std::fs::remove_file(&sha_path).expect("remove sidecar");
+    std::fs::create_dir(&sha_path).expect("block sidecar write");
+    let err = sync_openai_plugins_repo_via_git(tmp.path(), &git_wrapper)
+        .expect_err("sidecar write failure must be returned");
+    assert!(err.contains("failed to write curated plugins sha file"));
 }
 
 #[tokio::test]

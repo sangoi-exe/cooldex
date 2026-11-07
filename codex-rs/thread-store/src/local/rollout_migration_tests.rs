@@ -323,6 +323,7 @@ async fn indexed_store(home: &Path) -> LocalThreadStore {
 async fn list_active_summary_turns(store: &LocalThreadStore, thread_id: ThreadId) -> TurnPage {
     store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: false,
             cursor: None,
@@ -500,6 +501,7 @@ async fn migration_projects_explicit_and_implicit_legacy_completed_items() {
     assert_eq!(turns.turns[0].turn_id, "explicit");
     let items = store
         .list_items(ListItemsParams {
+            history_window: None,
             item_ids: None,
             thread_id,
             turn_id: None,
@@ -722,6 +724,7 @@ async fn migration_keeps_late_completions_in_their_original_turn() {
 
     let items = store
         .list_items(ListItemsParams {
+            history_window: None,
             item_ids: None,
             thread_id,
             turn_id: None,
@@ -781,6 +784,7 @@ async fn migration_hoists_delayed_session_meta_before_paginated_history() {
     ));
     let turns = store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: false,
             cursor: None,
@@ -1190,6 +1194,7 @@ async fn migration_keeps_late_completions_for_surviving_turns_across_rollback() 
     )));
     let turns = store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: false,
             cursor: None,
@@ -1213,6 +1218,7 @@ async fn migration_keeps_late_completions_for_surviving_turns_across_rollback() 
     );
     let items = store
         .list_items(ListItemsParams {
+            history_window: None,
             item_ids: None,
             thread_id,
             turn_id: None,
@@ -1365,6 +1371,7 @@ async fn migration_rolls_back_pre_compaction_turns_from_sqlite_history() {
 
     let turns = store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: false,
             cursor: None,
@@ -2070,6 +2077,7 @@ async fn migration_applies_cumulative_and_overflowing_rollbacks() {
 
     let turns = store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: false,
             cursor: None,
@@ -2556,6 +2564,7 @@ async fn migration_migrates_archived_rollouts_without_unarchiving_them() {
     ));
     let turns = store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: true,
             cursor: None,

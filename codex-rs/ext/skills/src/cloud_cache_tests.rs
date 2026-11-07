@@ -8,6 +8,8 @@ use crate::provider::SkillProvider;
 use crate::provider::SkillProviderFuture;
 use crate::provider::SkillReadContext;
 use crate::provider::SkillSearchRequest;
+use codex_config::SkillConfigRule;
+use codex_config::SkillConfigRuleSelector;
 use codex_extension_api::CatalogRefreshInput;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionEventSink;
@@ -99,6 +101,7 @@ fn state() -> SkillsThreadState {
             max_context_tokens: None,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: Default::default(),
             shadow_selection_enabled: false,
         },
         /*cloud_skills_available*/ true,
@@ -206,6 +209,73 @@ async fn frozen_cloud_catalog_and_reads_ignore_live_mcp_changes() {
                 .expect("frozen cloud generation should remain available")
         ));
     }
+}
+
+// Merge-safety anchor: rule reloads affect new steps without replacing the source-owned cloud cache.
+#[tokio::test]
+async fn skill_rule_reload_keeps_cloud_cache_and_prior_step_unchanged() {
+    let state = state();
+    let provider = crate::FrozenCloudSkillProvider::from_json(
+        serde_json::json!({"skills": [{
+            "package": "skill://demo/work", "name": "demo", "description": "Frozen skill",
+            "alias_root": "skill://demo",
+            "main_resource": "skill://demo/work/SKILL.md",
+            "resources": {"skill://demo/work/SKILL.md": "Frozen contents"}
+        }]})
+        .to_string()
+        .as_bytes(),
+    )
+    .expect("frozen cloud skill fixture should be valid");
+    let providers = SkillProviders::new().with_cloud_provider(Arc::new(provider));
+    let turn_store = ExtensionData::new("turn");
+    state
+        .refresh_cloud_catalog(&providers, query(None), &turn_store)
+        .await
+        .expect("cloud catalog refresh");
+    let cached = state.available_cloud_catalog().expect("cached catalog");
+    let generation = state
+        .catalog_state
+        .lock()
+        .unwrap()
+        .cloud_generation
+        .clone()
+        .expect("cloud generation");
+    let previous = state.config();
+    let before = state.prepare_step_catalog(
+        Some(cached.clone()),
+        SkillCatalog::default(),
+        /*discovery_v2*/ true,
+        &previous.skill_config_rules,
+    );
+    assert!(before.merged.entries.is_empty());
+
+    let mut enabled = previous.clone();
+    enabled.skill_config_rules.entries.push(SkillConfigRule {
+        selector: SkillConfigRuleSelector::Name("demo".to_string()),
+        enabled: true,
+    });
+    state.set_config(enabled.clone());
+    assert_eq!(state.available_cloud_catalog(), Some(cached.clone()));
+    assert!(Arc::ptr_eq(
+        &generation,
+        state
+            .catalog_state
+            .lock()
+            .unwrap()
+            .cloud_generation
+            .as_ref()
+            .unwrap()
+    ));
+    let after = state.prepare_step_catalog(
+        Some(cached),
+        SkillCatalog::default(),
+        /*discovery_v2*/ true,
+        &enabled.skill_config_rules,
+    );
+    assert_eq!(after.merged.entries.len(), 1);
+    assert!(before.merged.entries.is_empty());
+    state.set_config(previous);
+    assert_eq!(after.merged.entries.len(), 1);
 }
 
 #[tokio::test(start_paused = true)]

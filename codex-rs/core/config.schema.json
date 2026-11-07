@@ -1301,6 +1301,9 @@
             "personality": {
               "type": "boolean"
             },
+            "plugin_auto_sync": {
+              "type": "boolean"
+            },
             "plugin_discovery_prefetch": {
               "type": "boolean"
             },
@@ -4228,7 +4231,7 @@
               "$ref": "#/definitions/PluginsDefaultConfig"
             }
           ],
-          "description": "Defaults for installed plugin activation. Omission preserves source enablement. Explicit plugin enablement settings override this default, but cannot enable an installation disabled by its source."
+          "description": "Defaults for installed plugin activation. Omission leaves plugins disabled. Explicit plugin enablement settings override this default, but cannot enable an installation disabled by its source."
         }
       },
       "type": "object"
@@ -4238,7 +4241,7 @@
       "description": "Default activation settings for installed plugins.",
       "properties": {
         "enabled": {
-          "default": true,
+          "default": false,
           "type": "boolean"
         }
       },
@@ -4280,9 +4283,36 @@
     },
     "ProjectConfig": {
       "additionalProperties": false,
+      "description": "Optional permission settings attached to an individual project path.",
       "properties": {
+        "inherit_global_writable_roots": {
+          "type": "boolean"
+        },
+        "network_access": {
+          "type": "boolean"
+        },
+        "sandbox_mode": {
+          "$ref": "#/definitions/SandboxMode"
+        },
         "trust_level": {
           "$ref": "#/definitions/TrustLevel"
+        }
+      },
+      "type": "object"
+    },
+    "ProjectsConfig": {
+      "additionalProperties": {
+        "$ref": "#/definitions/ProjectConfig"
+      },
+      "description": "Default trust and per-path project settings in the `[projects]` table.",
+      "properties": {
+        "trust_level": {
+          "allOf": [
+            {
+              "$ref": "#/definitions/TrustLevel"
+            }
+          ],
+          "description": "Default trust used when no applicable project has an explicit decision."
         }
       },
       "type": "object"
@@ -5603,6 +5633,11 @@
           ],
           "default": null,
           "description": "Working directory to use when resuming or forking a session. When unset, prompt if the current and session directories differ."
+        },
+        "resume_from_last_compaction": {
+          "default": false,
+          "description": "Prefer the last persisted compaction checkpoint as the start of resumed TUI history. Defaults to `false`, retaining the current resume behavior.",
+          "type": "boolean"
         },
         "right_click_paste": {
           "allOf": [
@@ -8161,6 +8196,9 @@
         "personality": {
           "type": "boolean"
         },
+        "plugin_auto_sync": {
+          "type": "boolean"
+        },
         "plugin_discovery_prefetch": {
           "type": "boolean"
         },
@@ -8781,10 +8819,7 @@
       "type": "array"
     },
     "projects": {
-      "additionalProperties": {
-        "$ref": "#/definitions/ProjectConfig"
-      },
-      "type": "object"
+      "$ref": "#/definitions/ProjectsConfig"
     },
     "realtime": {
       "allOf": [
@@ -8852,7 +8887,7 @@
           "$ref": "#/definitions/SkillsConfig"
         }
       ],
-      "description": "User-level skill config entries keyed by SKILL.md path."
+      "description": "Skill settings, including configuration entries selected by name or SKILL.md path."
     },
     "sqlite_home": {
       "allOf": [

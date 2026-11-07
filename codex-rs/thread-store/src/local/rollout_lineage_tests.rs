@@ -3,12 +3,20 @@ use std::io::Write;
 use std::path::Path;
 
 use codex_protocol::ThreadId;
+use codex_protocol::history_window::ThreadHistoryCheckpoint;
+use codex_protocol::items::ContextCompactionItem;
+use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HistoryPosition;
+use codex_protocol::protocol::ItemCompletedEvent;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::ThreadHistoryMode;
+use codex_protocol::protocol::TurnAbortReason;
+use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnStartedEvent;
+use codex_rollout::CompactedItem;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
 use pretty_assertions::assert_eq;
@@ -23,6 +31,285 @@ use crate::PrepareForkParams;
 use crate::StoredThreadHistory;
 use crate::ThreadStore;
 use crate::ThreadStoreError;
+
+// Merge-safety anchor: paginated resume uses accepted persisted checkpoints, not projected visual compaction items.
+#[tokio::test]
+async fn latest_checkpoint_ignores_visual_items_and_selects_the_last_compacted_record() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let thread_id = ThreadId::new();
+    let path = write_rollout(
+        home.path(),
+        thread_id,
+        /*history_base*/ None,
+        /*next_ordinal*/ 1,
+    );
+
+    assert_eq!(latest_checkpoint(&store, thread_id).await, None);
+    append_rollout_lines(&path, [(1, visual_compaction(thread_id))]);
+    assert_eq!(latest_checkpoint(&store, thread_id).await, None);
+    append_rollout_lines(&path, [(2, compacted("first"))]);
+    assert_eq!(
+        latest_checkpoint(&store, thread_id).await,
+        Some(checkpoint(&path, thread_id, 2))
+    );
+    append_rollout_lines(&path, [(3, compacted("latest"))]);
+    assert_eq!(
+        latest_checkpoint(&store, thread_id).await,
+        Some(checkpoint(&path, thread_id, 3))
+    );
+}
+
+#[tokio::test]
+async fn captured_source_frontier_excludes_a_later_checkpoint() {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let state_db = codex_state::StateRuntime::init(
+        config.sqlite.clone(),
+        config.default_model_provider_id.clone(),
+    )
+    .await
+    .expect("initialize state database");
+    let thread_id = ThreadId::from_u128(101);
+    let path = write_rollout(
+        home.path(),
+        thread_id,
+        /*history_base*/ None,
+        /*next_ordinal*/ 1,
+    );
+    append_rollout_lines(&path, [(1, compacted("at capture"))]);
+    let first = checkpoint(&path, thread_id, 1);
+    let captured = RolloutBytePosition {
+        rollout_id: thread_id,
+        byte_offset: fs::metadata(&path).expect("captured source").len(),
+    };
+    append_rollout_lines(&path, [(2, compacted("after capture"))]);
+    let later = checkpoint(&path, thread_id, 2);
+    let mut metadata = codex_state::ThreadMetadataBuilder::new(
+        thread_id,
+        path.clone(),
+        chrono::Utc::now(),
+        codex_protocol::protocol::SessionSource::Exec,
+    );
+    metadata.history_mode = ThreadHistoryMode::Paginated;
+    state_db
+        .upsert_thread(&metadata.build(config.default_model_provider_id.as_str()))
+        .await
+        .expect("seed paginated thread metadata");
+    let store = LocalThreadStore::new(config, Some(state_db));
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(thread_id, captured)
+            .await
+            .expect("checkpoint at captured frontier"),
+        Some(first)
+    );
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(
+                thread_id,
+                RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: fs::metadata(&path).expect("current source").len(),
+                },
+            )
+            .await
+            .expect("checkpoint at current frontier"),
+        Some(later)
+    );
+}
+
+#[tokio::test]
+async fn latest_checkpoint_respects_ancestor_cutoff_and_source_rollout_identity() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let owner = ThreadId::new();
+    let source_rollout = ThreadId::new();
+    let child = ThreadId::new();
+    let original = write_rollout(
+        home.path(),
+        owner,
+        /*history_base*/ None,
+        /*next_ordinal*/ 1,
+    );
+    append_rollout_lines(
+        &original,
+        [(1, compacted("included")), (3, compacted("excluded"))],
+    );
+    let source = original.with_file_name(format!(
+        "rollout-2026-07-16T00-00-00-{owner}_{source_rollout}.jsonl"
+    ));
+    fs::rename(original, &source).expect("name reverted source rollout");
+    let cutoff = history_position(&source, source_rollout, /*end_ordinal_exclusive*/ 2);
+    let child_path = write_rollout(home.path(), child, Some(cutoff), /*next_ordinal*/ 1);
+    let expected = Some(checkpoint(&source, source_rollout, 1));
+    assert_eq!(latest_checkpoint(&store, child).await, expected);
+    let reads = super::AncestorReads::default();
+    let ordinal_cutoff = HistoryPosition {
+        end_byte_offset: fs::metadata(&source).expect("source metadata").len(),
+        ..cutoff
+    };
+    let byte_cutoff = HistoryPosition {
+        end_ordinal_exclusive: 4,
+        ..cutoff
+    };
+    for end in [ordinal_cutoff, byte_cutoff] {
+        assert_eq!(
+            super::super::thread_history_materialization::latest_paginated_compacted_checkpoint(
+                source_rollout,
+                &source,
+                &reads,
+                /*start_ordinal*/ 1,
+                Some(end),
+                /*source_byte_cap*/ None,
+            )
+            .await
+            .expect("scan bounded source"),
+            expected
+        );
+    }
+
+    let compressed = source.with_extension("jsonl.zst");
+    let input = fs::File::open(&source).expect("open source rollout");
+    let output = fs::File::create(&compressed).expect("create compressed rollout");
+    zstd::stream::copy_encode(input, output, /*level*/ 3).expect("compress source rollout");
+    fs::remove_file(&source).expect("remove plain source rollout");
+    assert_eq!(latest_checkpoint(&store, child).await, expected);
+
+    append_rollout_lines(&child_path, [(3, compacted("child"))]);
+    assert_eq!(
+        latest_checkpoint(&store, child).await,
+        Some(checkpoint(&child_path, child, 3))
+    );
+    assert_eq!(
+        store
+            .resolve_rollout_lineage_for_history_page(child)
+            .await
+            .expect("resolve history-page lineage")
+            .latest_paginated_compacted_checkpoint(RolloutBytePosition {
+                rollout_id: source_rollout,
+                byte_offset: expected.expect("source checkpoint").byte_offset,
+            })
+            .await
+            .expect("scan only through the captured ancestor"),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn latest_checkpoint_hides_attached_parent_and_inherited_abort() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let parent = ThreadId::new();
+    let child = ThreadId::new();
+    let parent_path = write_rollout(
+        home.path(),
+        parent,
+        /*history_base*/ None,
+        /*next_ordinal*/ 1,
+    );
+    append_rollout_lines(&parent_path, [(1, compacted("hidden parent"))]);
+    let cutoff = history_position(&parent_path, parent, /*end_ordinal_exclusive*/ 2);
+    let child_path = write_rollout(home.path(), child, Some(cutoff), /*next_ordinal*/ 1);
+    update_rollout_meta(&child_path, |meta| {
+        meta.attached_thread = true;
+        meta.forked_from_id = Some(parent);
+        meta.forked_from_ordinal_exclusive = Some(cutoff.end_ordinal_exclusive);
+    });
+    append_rollout_lines(&child_path, [(3, parent_abort())]);
+
+    assert_eq!(latest_checkpoint(&store, child).await, None);
+    let existing = store
+        .resolve_rollout_lineage(child, /*initial_path*/ None)
+        .await
+        .expect("resolve complete lineage");
+    assert_eq!(
+        existing
+            .latest_paginated_compacted_checkpoint(RolloutBytePosition {
+                rollout_id: child,
+                byte_offset: fs::metadata(&child_path).expect("child metadata").len(),
+            })
+            .await
+            .expect("scan visible lineage"),
+        None
+    );
+    append_rollout_lines(&child_path, [(4, compacted("visible child"))]);
+    assert_eq!(
+        latest_checkpoint(&store, child).await,
+        Some(checkpoint(&child_path, child, 4))
+    );
+}
+
+#[tokio::test]
+async fn latest_checkpoint_hides_copied_subagent_prefix() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let thread_id = ThreadId::new();
+    let path = write_rollout(
+        home.path(),
+        thread_id,
+        /*history_base*/ None,
+        /*next_ordinal*/ 1,
+    );
+    update_rollout_meta(&path, |meta| meta.subagent_history_start_ordinal = Some(5));
+    append_rollout_lines(&path, [(1, compacted("hidden copied history"))]);
+    assert_eq!(latest_checkpoint(&store, thread_id).await, None);
+
+    append_rollout_lines(&path, [(5, compacted("visible subagent"))]);
+    assert_eq!(
+        latest_checkpoint(&store, thread_id).await,
+        Some(checkpoint(&path, thread_id, 5))
+    );
+}
+
+#[tokio::test]
+async fn latest_checkpoint_uses_projection_line_and_ordinal_admission() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let thread_id = ThreadId::new();
+    let path = write_rollout(
+        home.path(),
+        thread_id,
+        /*history_base*/ None,
+        /*next_ordinal*/ 1,
+    );
+    append_rollout_lines(
+        &path,
+        [
+            (1, compacted("accepted")),
+            (2, turn_started("turn")),
+            (2, compacted("duplicate")),
+            (1, compacted("regressed")),
+        ],
+    );
+    assert_eq!(
+        latest_checkpoint(&store, thread_id).await,
+        Some(checkpoint(&path, thread_id, 1))
+    );
+
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .expect("open rollout");
+    writeln!(file, "{{\"timestamp\":\"2026-07-16T00:00:00.000Z\",\"ordinal\":90,\"type\":\"unknown_future_item\",\"payload\":{{}}}}").expect("append unknown line");
+    writeln!(file, "{}", rollout_line(3, compacted("after unknown"))).expect("append checkpoint");
+    assert_eq!(
+        latest_checkpoint(&store, thread_id).await,
+        Some(checkpoint(&path, thread_id, 3))
+    );
+
+    write!(file, "{}", rollout_line(4, compacted("unfinished")))
+        .expect("append partial checkpoint");
+    assert_eq!(
+        latest_checkpoint(&store, thread_id).await,
+        Some(checkpoint(&path, thread_id, 3))
+    );
+    writeln!(file).expect("finish checkpoint");
+    assert_eq!(
+        latest_checkpoint(&store, thread_id).await,
+        Some(checkpoint(&path, thread_id, 4))
+    );
+}
 
 // Merge-safety anchor: complete-history fixtures preserve frozen ancestry ordinals across archived and compressed rollouts without replaying excluded suffixes.
 #[tokio::test]
@@ -704,6 +991,106 @@ async fn assert_invalid_lineage(store: &LocalThreadStore, thread_id: ThreadId, d
         // Merge-safety anchor: complete history and latest model context reject the same invalid lineage.
         .expect_err("complete history should reject invalid lineage");
     assert!(err.to_string().contains(detail), "{err}");
+}
+
+async fn latest_checkpoint(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+) -> Option<ThreadHistoryCheckpoint> {
+    let lineage = store
+        .resolve_rollout_lineage_for_history_page(thread_id)
+        .await
+        .expect("resolve history-page lineage");
+    let leaf = lineage.segments().last().expect("visible source");
+    lineage
+        .latest_paginated_compacted_checkpoint(RolloutBytePosition {
+            rollout_id: leaf.rollout_id(),
+            byte_offset: fs::metadata(&leaf.rollout_path)
+                .expect("source metadata")
+                .len(),
+        })
+        .await
+        .expect("scan visible checkpoints")
+}
+
+fn checkpoint(path: &Path, rollout_id: ThreadId, ordinal: u64) -> ThreadHistoryCheckpoint {
+    let bytes = fs::read(path).expect("read rollout");
+    let mut end = 0;
+    for line in bytes.split_inclusive(|byte| *byte == b'\n') {
+        end += line.len();
+        if let Ok(line) = codex_rollout::parse_rollout_line_bytes(line)
+            && line.ordinal == Some(ordinal)
+            && matches!(line.item, RolloutItem::Compacted(_))
+        {
+            return ThreadHistoryCheckpoint {
+                rollout_id,
+                byte_offset: end as u64,
+                ordinal: Some(ordinal),
+            };
+        }
+    }
+    panic!("missing checkpoint ordinal {ordinal}")
+}
+
+fn compacted(message: &str) -> RolloutItem {
+    RolloutItem::Compacted(Box::new(CompactedItem {
+        message: message.to_string(),
+        replacement_history: None,
+        guardian_history: None,
+        retained_context: None,
+        mcp_resource_origins: None,
+        window_number: None,
+        first_window_id: None,
+        previous_window_id: None,
+        window_id: None,
+        post_compact_recovery: None,
+        compaction_response_id: None,
+        latest_token_usage_record: None,
+        resume_metadata: None,
+    }))
+}
+
+fn visual_compaction(thread_id: ThreadId) -> RolloutItem {
+    RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+        thread_id,
+        turn_id: "turn".to_string(),
+        item: TurnItem::ContextCompaction(ContextCompactionItem {
+            id: "visual-compaction".to_string(),
+        }),
+        content_token_count: None,
+        started_at_ms: Some(0),
+        completed_at_ms: 1,
+    }))
+}
+
+fn parent_abort() -> RolloutItem {
+    RolloutItem::EventMsg(EventMsg::TurnAborted(TurnAbortedEvent {
+        root_turn_id: None,
+        turn_id: Some("parent".to_string()),
+        reason: TurnAbortReason::Interrupted,
+        error: None,
+        started_at: None,
+        completed_at: None,
+        duration_ms: None,
+    }))
+}
+
+fn update_rollout_meta(path: &Path, update: impl FnOnce(&mut SessionMeta)) {
+    let contents = fs::read_to_string(path).expect("read rollout");
+    let (head, tail) = contents.split_once('\n').expect("session metadata line");
+    let mut line = codex_rollout::parse_rollout_line(head).expect("parse session metadata line");
+    let RolloutItem::SessionMeta(session_meta) = &mut line.item else {
+        panic!("expected session metadata");
+    };
+    update(&mut session_meta.meta);
+    fs::write(
+        path,
+        format!(
+            "{}\n{tail}",
+            serde_json::to_string(&line).expect("serialize session metadata")
+        ),
+    )
+    .expect("update rollout metadata");
 }
 
 fn append_rollout_lines(path: &Path, items: impl IntoIterator<Item = (u64, RolloutItem)>) {

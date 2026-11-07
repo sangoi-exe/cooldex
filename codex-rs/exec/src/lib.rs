@@ -1795,6 +1795,7 @@ async fn maybe_backfill_turn_completed_items(
                         cursor,
                         limit: None,
                         sort_direction: None,
+                        history_window: None,
                     },
                 })
                 .await

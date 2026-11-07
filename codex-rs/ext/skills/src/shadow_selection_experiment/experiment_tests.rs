@@ -83,6 +83,7 @@ async fn turn_input_and_history_advance_while_ranking_is_blocked()
         max_context_tokens: None,
         bundled_skills_enabled: false,
         cloud_skill_enabled: false,
+        skill_config_rules: Default::default(),
         shadow_selection_enabled: true,
     };
     let session_store = ExtensionData::new("session");
@@ -130,6 +131,7 @@ async fn turn_input_and_history_advance_while_ranking_is_blocked()
                     /*cloud*/ None,
                     SkillCatalog::default(),
                     /*discovery_v2*/ false,
+                    &config.skill_config_rules,
                 ),
             host_catalog: Some(host_catalog),
             cloud_status: CatalogStatus::Unavailable,

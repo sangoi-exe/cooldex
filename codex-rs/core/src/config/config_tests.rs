@@ -24,6 +24,7 @@ use codex_config::config_toml::AutoReviewToml;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::ExperimentalRequestUserInput;
 use codex_config::config_toml::ProjectConfig;
+use codex_config::config_toml::ProjectsConfig;
 use codex_config::config_toml::RealtimeConfig;
 use codex_config::config_toml::RealtimeToml;
 use codex_config::config_toml::RealtimeTransport;
@@ -1489,6 +1490,7 @@ fn config_toml_deserializes_model_availability_nux() {
             agents_overview_grouping: Default::default(),
             safety_buffering_last_choice: None,
             safety_buffering_auto_apply: false,
+            resume_from_last_compaction: false,
             resume_cwd: None,
             keymap: TuiKeymap::default(),
             quick_dials: BTreeMap::new(),
@@ -2302,6 +2304,79 @@ sandbox = "elevated"
         .expect("network_proxy should start the managed network proxy");
     assert_eq!(network.proxy_host_and_port(), "127.0.0.1:3128");
     assert!(!network.socks_enabled());
+    Ok(())
+}
+
+#[tokio::test]
+async fn plugins_config_input_uses_effective_auto_sync_feature() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    let mut config = Config::load_from_base_config_with_overrides(
+        ConfigToml::default(),
+        ConfigOverrides::default(),
+        codex_home.abs(),
+    )
+    .await?;
+    assert!(!config.plugins_config_input().plugin_auto_sync_enabled);
+
+    config
+        .features
+        .enable(Feature::PluginAutoSync)
+        .expect("auto-sync feature should be mutable");
+    assert!(config.plugins_config_input().plugin_auto_sync_enabled);
+
+    let configured_features =
+        FeaturesToml::from(BTreeMap::from([("plugin_auto_sync".to_string(), true)]));
+    let mut configured = Config::load_from_base_config_with_overrides(
+        ConfigToml {
+            features: Some(configured_features),
+            ..Default::default()
+        },
+        ConfigOverrides::default(),
+        codex_home.abs(),
+    )
+    .await?;
+    assert!(configured.plugins_config_input().plugin_auto_sync_enabled);
+
+    configured
+        .features
+        .disable(Feature::PluginAutoSync)
+        .expect("auto-sync feature should be mutable");
+    assert!(!configured.plugins_config_input().plugin_auto_sync_enabled);
+    Ok(())
+}
+
+#[tokio::test]
+async fn plugins_config_input_honors_managed_auto_sync_requirement() -> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join(CONFIG_TOML_FILE),
+        "[features]\nplugin_auto_sync = true\n",
+    )?;
+    let mut config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(codex_home.path().to_path_buf())
+        .cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                "[features]\nplugin_auto_sync = false\n",
+            ),
+        )
+        .build()
+        .await?;
+
+    assert_eq!(
+        config
+            .config_layer_stack
+            .effective_config()
+            .get("features")
+            .and_then(|features| features.get("plugin_auto_sync"))
+            .and_then(toml::Value::as_bool),
+        Some(true)
+    );
+    assert!(!config.plugins_config_input().plugin_auto_sync_enabled);
+    config
+        .features
+        .enable(Feature::PluginAutoSync)
+        .expect("managed feature mutation should normalize successfully");
+    assert!(!config.plugins_config_input().plugin_auto_sync_enabled);
     Ok(())
 }
 
@@ -3157,12 +3232,16 @@ async fn missing_persisted_permission_profile_id_uses_configured_default() -> st
             ConfigToml {
                 default_permissions: configured_default,
                 sandbox_mode: configured_sandbox,
-                projects: Some(HashMap::from([(
-                    project_key.clone(),
-                    ProjectConfig {
-                        trust_level: Some(TrustLevel::Trusted),
-                    },
-                )])),
+                projects: Some(ProjectsConfig {
+                    projects: HashMap::from([(
+                        project_key.clone(),
+                        ProjectConfig {
+                            trust_level: Some(TrustLevel::Trusted),
+                            permissions: Default::default(),
+                        },
+                    )]),
+                    ..Default::default()
+                }),
                 ..Default::default()
             },
             ConfigOverrides {
@@ -4037,12 +4116,16 @@ async fn empty_config_defaults_to_builtin_profile_for_trusted_project(
                 "prefer_mxc".to_string(),
                 prefer_mxc,
             )]))),
-            projects: Some(HashMap::from([(
-                project_key,
-                ProjectConfig {
-                    trust_level: Some(TrustLevel::Trusted),
-                },
-            )])),
+            projects: Some(ProjectsConfig {
+                projects: HashMap::from([(
+                    project_key,
+                    ProjectConfig {
+                        trust_level: Some(TrustLevel::Trusted),
+                        permissions: Default::default(),
+                    },
+                )]),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         ConfigOverrides {
@@ -4093,12 +4176,16 @@ async fn empty_config_defaults_to_builtin_profile_for_untrusted_project() -> std
 
     let config = Config::load_from_base_config_with_overrides(
         ConfigToml {
-            projects: Some(HashMap::from([(
-                project_key,
-                ProjectConfig {
-                    trust_level: Some(TrustLevel::Untrusted),
-                },
-            )])),
+            projects: Some(ProjectsConfig {
+                projects: HashMap::from([(
+                    project_key,
+                    ProjectConfig {
+                        trust_level: Some(TrustLevel::Untrusted),
+                        permissions: Default::default(),
+                    },
+                )]),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         ConfigOverrides {
@@ -4155,12 +4242,16 @@ async fn implicit_builtin_workspace_profile_preserves_sandbox_workspace_write_se
 
     let config = Config::load_from_base_config_with_overrides(
         ConfigToml {
-            projects: Some(HashMap::from([(
-                project_key,
-                ProjectConfig {
-                    trust_level: Some(TrustLevel::Trusted),
-                },
-            )])),
+            projects: Some(ProjectsConfig {
+                projects: HashMap::from([(
+                    project_key,
+                    ProjectConfig {
+                        trust_level: Some(TrustLevel::Trusted),
+                        permissions: Default::default(),
+                    },
+                )]),
+                ..Default::default()
+            }),
             sandbox_workspace_write: Some(SandboxWorkspaceWrite {
                 writable_roots: vec![extra_root.clone()],
                 network_access: true,
@@ -4226,12 +4317,16 @@ async fn implicit_builtin_workspace_profile_preserves_add_dir_metadata_carveouts
 
     let config = Config::load_from_base_config_with_overrides(
         ConfigToml {
-            projects: Some(HashMap::from([(
-                project_key,
-                ProjectConfig {
-                    trust_level: Some(TrustLevel::Trusted),
-                },
-            )])),
+            projects: Some(ProjectsConfig {
+                projects: HashMap::from([(
+                    project_key,
+                    ProjectConfig {
+                        trust_level: Some(TrustLevel::Trusted),
+                        permissions: Default::default(),
+                    },
+                )]),
+                ..Default::default()
+            }),
             windows: Some(WindowsToml {
                 sandbox: Some(WindowsSandboxModeToml::Elevated),
                 ..Default::default()
@@ -4918,6 +5013,7 @@ fn tui_config_missing_notifications_field_defaults_to_enabled() {
             agents_overview_grouping: Default::default(),
             safety_buffering_last_choice: None,
             safety_buffering_auto_apply: false,
+            resume_from_last_compaction: false,
             resume_cwd: None,
             keymap: TuiKeymap::default(),
             quick_dials: BTreeMap::new(),
@@ -4952,6 +5048,26 @@ async fn runtime_config_projects_safety_buffering_preferences() -> anyhow::Resul
         .await?;
         assert_eq!(config.tui_safety_buffering_last_choice, choice);
         assert_eq!(config.tui_safety_buffering_auto_apply, automatic);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+// Merge-safety anchor: runtime config preserves the default-off and explicit resume-window settings.
+async fn runtime_config_projects_resume_from_last_compaction() -> anyhow::Result<()> {
+    for (text, expected) in [
+        ("", false),
+        ("[tui]\n", false),
+        ("[tui]\nresume_from_last_compaction = false", false),
+        ("[tui]\nresume_from_last_compaction = true", true),
+    ] {
+        let config = Config::load_from_base_config_with_overrides(
+            toml::from_str(text)?,
+            ConfigOverrides::default(),
+            tempdir()?.abs(),
+        )
+        .await?;
+        assert_eq!(config.tui_resume_from_last_compaction, expected);
     }
     Ok(())
 }
@@ -11141,76 +11257,120 @@ trust_level = "trusted"
     Ok(())
 }
 
+// Merge-safety anchor: trust writes preserve inline project settings and comments.
 #[test]
-fn test_set_project_trusted_converts_inline_to_explicit() -> anyhow::Result<()> {
+fn test_set_project_trusted_preserves_inline_project() -> anyhow::Result<()> {
     let project_dir = Path::new("/some/path");
 
-    // Seed config.toml with an inline project entry under [projects]
-    let raw_path = project_dir.to_string_lossy();
-    let path_str = if raw_path.contains('\\') {
-        format!("'{raw_path}'")
-    } else {
-        format!("\"{raw_path}\"")
-    };
-    // Use a quoted key so backslashes don't require escaping on Windows
+    let project_key = project_trust_key(project_dir);
+    let path_str = toml_edit::Key::new(&project_key).display_repr().to_string();
     let initial = format!(
         r#"[projects]
-{path_str} = {{ trust_level = "untrusted" }}
+# project settings
+{path_str} = {{
+  # selected trust
+  trust_level = "untrusted", # remember this trust
+  sandbox_mode = "workspace-write",
+  network_access = false,
+  writable_roots = ["/one", "/two"], # keep roots
+}} # project note
 "#
     );
     let mut doc = initial.parse::<DocumentMut>()?;
 
-    // Run the function; it should convert to explicit tables and set trusted
     set_project_trust_level_inner(&mut doc, project_dir, TrustLevel::Trusted)?;
 
     let contents = doc.to_string();
-
-    // Assert exact output after conversion to explicit table
-    let expected = format!(
-        r#"[projects]
-
-[projects.{path_str}]
-trust_level = "trusted"
-"#
+    assert_eq!(
+        contents,
+        initial.replace(r#"trust_level = "untrusted""#, r#"trust_level = "trusted""#)
     );
-    assert_eq!(contents, expected);
+    let parsed = contents.parse::<DocumentMut>()?;
+    let project = &parsed["projects"][&project_key];
+    assert_eq!(project["trust_level"].as_str(), Some("trusted"));
+    assert_eq!(project["sandbox_mode"].as_str(), Some("workspace-write"));
+    assert_eq!(project["network_access"].as_bool(), Some(false));
+    assert_eq!(project["writable_roots"].as_array().unwrap().len(), 2);
 
     Ok(())
 }
 
 #[test]
-fn test_set_project_trusted_migrates_top_level_inline_projects_preserving_entries()
--> anyhow::Result<()> {
+fn test_set_project_trusted_preserves_top_level_inline_projects_and_entries() -> anyhow::Result<()>
+{
     let initial = r#"toplevel = "baz"
-projects = { "/Users/mbolin/code/codex4" = { trust_level = "trusted", foo = "bar" } , "/Users/mbolin/code/codex3" = { trust_level = "trusted" } }
+projects = {
+  default_trust_level = "untrusted",
+  "/Users/mbolin/code/codex4" = { trust_level = "trusted", foo = "bar" },
+  "/Users/mbolin/code/codex3" = { trust_level = "trusted" }, # existing project
+} # project policy
 model = "foo""#;
     let mut doc = initial.parse::<DocumentMut>()?;
 
-    // Approve a new directory
     let new_project = Path::new("/Users/mbolin/code/codex2");
     set_project_trust_level_inner(&mut doc, new_project, TrustLevel::Trusted)?;
 
     let contents = doc.to_string();
-
-    // Since we created the [projects] table as part of migration, it is kept implicit.
-    // Expect explicit per-project tables, preserving prior entries and appending the new one.
     let new_project_key = project_trust_key(new_project);
-    let expected = format!(
-        r#"toplevel = "baz"
-model = "foo"
+    let new_key_repr = toml_edit::Key::new(&new_project_key)
+        .display_repr()
+        .to_string();
+    assert!(contents.find("# existing project").unwrap() < contents.find(&new_key_repr).unwrap());
+    assert!(contents.contains("# project policy"));
+    let parsed = contents.parse::<DocumentMut>()?;
+    assert!(parsed["projects"].is_inline_table());
+    let mut expected = toml::from_str::<toml::Value>(initial)?;
+    expected["projects"].as_table_mut().unwrap().insert(
+        new_project_key,
+        toml::Value::Table(r#"trust_level = "trusted""#.parse()?),
+    );
+    assert_eq!(toml::from_str::<toml::Value>(&contents)?, expected);
 
-[projects."/Users/mbolin/code/codex4"]
-trust_level = "trusted"
-foo = "bar"
+    Ok(())
+}
 
-[projects."/Users/mbolin/code/codex3"]
-trust_level = "trusted"
-
-[projects."{new_project_key}"]
-trust_level = "trusted"
+#[test]
+fn test_set_project_trusted_preserves_trailing_inline_comment() -> anyhow::Result<()> {
+    let project_dir = Path::new("/some/path");
+    let project_key = project_trust_key(project_dir);
+    let path_str = toml_edit::Key::new(&project_key).display_repr().to_string();
+    let initial = format!(
+        r#"[projects]
+{path_str} = {{
+  sandbox_mode = "workspace-write", # sandbox setting
+}}
 "#
     );
-    assert_eq!(contents, expected);
+    let mut doc = initial.parse::<DocumentMut>()?;
+
+    set_project_trust_level_inner(&mut doc, project_dir, TrustLevel::Trusted)?;
+
+    let contents = doc.to_string();
+    assert!(contents.find("sandbox_mode").unwrap() < contents.find("# sandbox setting").unwrap());
+    assert!(contents.find("# sandbox setting").unwrap() < contents.find("trust_level").unwrap());
+    let parsed = contents.parse::<DocumentMut>()?;
+    let project = &parsed["projects"][&project_key];
+    assert_eq!(project["sandbox_mode"].as_str(), Some("workspace-write"));
+    assert_eq!(project["trust_level"].as_str(), Some("trusted"));
+
+    Ok(())
+}
+
+#[test]
+fn test_set_project_trusted_rejects_incompatible_shapes_without_data_loss() -> anyhow::Result<()> {
+    let project_dir = Path::new("/some/path");
+    let project_key = project_trust_key(project_dir);
+    let path_str = toml_edit::Key::new(&project_key).display_repr().to_string();
+    for initial in [
+        r#"projects = "not a table""#.to_string(),
+        format!("[projects]\n{path_str} = \"not a table\"\n"),
+        format!("[projects.{path_str}]\ntrust_level = {{ nested = \"keep\" }}\n"),
+    ] {
+        let mut doc = initial.parse::<DocumentMut>()?;
+        let original = doc.to_string();
+        assert!(set_project_trust_level_inner(&mut doc, project_dir, TrustLevel::Trusted).is_err());
+        assert_eq!(doc.to_string(), original);
+    }
 
     Ok(())
 }
@@ -11225,12 +11385,16 @@ async fn active_project_preserves_cwd_alias_and_repo_root_precedence() -> anyhow
     std::os::unix::fs::symlink(&project_root, &alias_root)?;
 
     let mut config = ConfigToml {
-        projects: Some(HashMap::from([(
-            alias_root.to_string_lossy().to_string(),
-            ProjectConfig {
-                trust_level: Some(TrustLevel::Trusted),
-            },
-        )])),
+        projects: Some(ProjectsConfig {
+            projects: HashMap::from([(
+                alias_root.to_string_lossy().to_string(),
+                ProjectConfig {
+                    trust_level: Some(TrustLevel::Trusted),
+                    permissions: Default::default(),
+                },
+            )]),
+            ..Default::default()
+        }),
         ..Default::default()
     };
 
@@ -11241,8 +11405,9 @@ async fn active_project_preserves_cwd_alias_and_repo_root_precedence() -> anyhow
 
     let trusted_root = ProjectConfig {
         trust_level: Some(TrustLevel::Trusted),
+        permissions: Default::default(),
     };
-    config.projects.as_mut().unwrap().insert(
+    config.projects.as_mut().unwrap().projects.insert(
         tmp.path().to_string_lossy().into_owned(),
         trusted_root.clone(),
     );
@@ -11251,14 +11416,33 @@ async fn active_project_preserves_cwd_alias_and_repo_root_precedence() -> anyhow
         Some(trusted_root)
     );
 
-    let empty_cwd = ProjectConfig { trust_level: None };
-    config.projects.as_mut().unwrap().insert(
+    let empty_cwd = ProjectConfig {
+        trust_level: None,
+        permissions: Default::default(),
+    };
+    config.projects.as_mut().unwrap().projects.insert(
         project_root.to_string_lossy().into_owned(),
         empty_cwd.clone(),
     );
     assert_eq!(
         config.get_active_project(&project_root, Some(tmp.path())),
         Some(empty_cwd)
+    );
+
+    config.projects.as_mut().unwrap().trust_level = Some(TrustLevel::Untrusted);
+    assert_eq!(
+        config.get_active_project(&project_root, Some(tmp.path())),
+        Some(ProjectConfig {
+            trust_level: Some(TrustLevel::Trusted),
+            permissions: Default::default(),
+        })
+    );
+    assert_eq!(
+        config.get_active_project(&project_root, None),
+        Some(ProjectConfig {
+            trust_level: Some(TrustLevel::Untrusted),
+            permissions: Default::default(),
+        })
     );
 
     Ok(())
@@ -11355,6 +11539,7 @@ trust_level = "untrusted"
         .expect("TOML deserialization should succeed");
     let active_project = ProjectConfig {
         trust_level: Some(TrustLevel::Untrusted),
+        permissions: Default::default(),
     };
 
     let resolution = derive_legacy_sandbox_policy_for_test(
@@ -11389,16 +11574,21 @@ async fn derive_sandbox_policy_falls_back_to_read_only_for_implicit_defaults() -
     let project_path = project_dir.path().to_path_buf();
     let project_key = project_path.to_string_lossy().to_string();
     let cfg = ConfigToml {
-        projects: Some(HashMap::from([(
-            project_key,
-            ProjectConfig {
-                trust_level: Some(TrustLevel::Trusted),
-            },
-        )])),
+        projects: Some(ProjectsConfig {
+            projects: HashMap::from([(
+                project_key,
+                ProjectConfig {
+                    trust_level: Some(TrustLevel::Trusted),
+                    permissions: Default::default(),
+                },
+            )]),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let active_project = ProjectConfig {
         trust_level: Some(TrustLevel::Trusted),
+        permissions: Default::default(),
     };
     let constrained = Constrained::new(PermissionProfile::read_only(), |candidate| {
         if candidate == &PermissionProfile::read_only() {
@@ -11433,16 +11623,21 @@ async fn derive_sandbox_policy_preserves_windows_downgrade_for_unsupported_fallb
     let project_path = project_dir.path().to_path_buf();
     let project_key = project_path.to_string_lossy().to_string();
     let cfg = ConfigToml {
-        projects: Some(HashMap::from([(
-            project_key,
-            ProjectConfig {
-                trust_level: Some(TrustLevel::Trusted),
-            },
-        )])),
+        projects: Some(ProjectsConfig {
+            projects: HashMap::from([(
+                project_key,
+                ProjectConfig {
+                    trust_level: Some(TrustLevel::Trusted),
+                    permissions: Default::default(),
+                },
+            )]),
+            ..Default::default()
+        }),
         ..Default::default()
     };
     let active_project = ProjectConfig {
         trust_level: Some(TrustLevel::Trusted),
+        permissions: Default::default(),
     };
     let constrained = Constrained::new(PermissionProfile::workspace_write(), |candidate| {
         if matches!(
@@ -11710,12 +11905,16 @@ async fn untrusted_parent_repo_with_incomplete_child_git_keeps_unless_trusted_ap
 
     let config = Config::load_from_base_config_with_overrides(
         ConfigToml {
-            projects: Some(HashMap::from([(
-                repo.path().to_string_lossy().to_string(),
-                ProjectConfig {
-                    trust_level: Some(TrustLevel::Untrusted),
-                },
-            )])),
+            projects: Some(ProjectsConfig {
+                projects: HashMap::from([(
+                    repo.path().to_string_lossy().to_string(),
+                    ProjectConfig {
+                        trust_level: Some(TrustLevel::Untrusted),
+                        permissions: Default::default(),
+                    },
+                )]),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         ConfigOverrides {
@@ -11741,12 +11940,16 @@ async fn test_untrusted_project_gets_unless_trusted_approval_policy() -> anyhow:
 
     let config = Config::load_from_base_config_with_overrides(
         ConfigToml {
-            projects: Some(HashMap::from([(
-                test_path.to_string_lossy().to_string(),
-                ProjectConfig {
-                    trust_level: Some(TrustLevel::Untrusted),
-                },
-            )])),
+            projects: Some(ProjectsConfig {
+                projects: HashMap::from([(
+                    test_path.to_string_lossy().to_string(),
+                    ProjectConfig {
+                        trust_level: Some(TrustLevel::Untrusted),
+                        permissions: Default::default(),
+                    },
+                )]),
+                ..Default::default()
+            }),
             ..Default::default()
         },
         ConfigOverrides {

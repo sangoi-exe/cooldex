@@ -1879,6 +1879,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
                 cursor: None,
                 limit: None,
                 sort_direction: None,
+                history_window: None,
             })
             .await?;
         let items: ThreadItemsListResponse =
@@ -1899,6 +1900,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
                 limit: None,
                 sort_direction: None,
                 items_view: None,
+                history_window: None,
             })
             .await?;
         let turns: ThreadTurnsListResponse =

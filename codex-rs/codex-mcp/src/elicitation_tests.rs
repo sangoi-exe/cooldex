@@ -99,6 +99,7 @@ async fn bounded_sources_preserve_backpressure_across_close() {
     let (tx, events) = async_channel::bounded(1);
     tx.send(Event {
         id: "queued".into(),
+        rollout_origin: None,
         msg: EventMsg::ShutdownComplete,
     })
     .await

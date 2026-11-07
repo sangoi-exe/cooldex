@@ -19,6 +19,7 @@ use codex_protocol::items::AgentMessageContent as CoreAgentMessageContent;
 use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutItem;
 use codex_rollout::state_db::StateDbHandle;
@@ -26,6 +27,7 @@ use codex_utils_path_uri::LegacyAppPathString;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
@@ -46,6 +48,7 @@ pub(crate) struct PendingThreadResumeRequest {
     pub(crate) history_items: Vec<RolloutItem>,
     /// Usage attribution already resolved while cold-loading a paginated child.
     pub(crate) cold_resume_token_usage_turn_id: Option<String>,
+    pub(crate) cold_resume_history: Option<Vec<RolloutItem>>,
     pub(crate) config_snapshot: ThreadConfigSnapshot,
     pub(crate) instruction_sources: Vec<LegacyAppPathString>,
     pub(crate) thread_summary: codex_app_server_protocol::Thread,
@@ -54,6 +57,9 @@ pub(crate) struct PendingThreadResumeRequest {
     pub(crate) include_turns: bool,
     pub(crate) initial_turns_page:
         Option<codex_app_server_protocol::ThreadResumeInitialTurnsPageParams>,
+    pub(crate) history_window: Option<codex_app_server_protocol::ThreadResumeHistoryWindow>,
+    pub(crate) history_source_path: Option<PathBuf>,
+    pub(crate) window_store: Option<Arc<dyn codex_thread_store::ThreadStore>>,
     pub(crate) paginated_turns: Option<Vec<Turn>>,
     pub(crate) paginated_initial_turns_page: Option<codex_app_server_protocol::TurnsPage>,
     pub(crate) paginated_initial_turns_page_with_active_slot:
@@ -202,6 +208,10 @@ impl ThreadState {
         self.watch_registration = WatchRegistration::default();
     }
 
+    pub(crate) fn reset_current_history_for_source_replacement(&mut self) {
+        self.current_turn_history.reset();
+    }
+
     pub(crate) fn set_experimental_raw_events(&mut self, enabled: bool) {
         self.experimental_raw_events = enabled;
     }
@@ -214,6 +224,12 @@ impl ThreadState {
 
     pub(crate) fn active_turn_snapshot(&self) -> Option<Turn> {
         self.current_turn_history.active_turn_snapshot()
+    }
+
+    pub(crate) fn active_turn_snapshot_with_births(
+        &self,
+    ) -> Option<codex_app_server_protocol::ThreadHistoryTurnSnapshot> {
+        self.current_turn_history.active_turn_snapshot_with_births()
     }
 
     /// Returns the same turn ID as `active_turn_snapshot` without cloning its items.
@@ -233,7 +249,13 @@ impl ThreadState {
         self.current_turn_history.active_turn_metadata_snapshot()
     }
 
-    pub(crate) fn track_current_turn_event(&mut self, event_turn_id: &str, event: &EventMsg) {
+    // Merge-safety anchor: live history reduction retains the source position of each input event.
+    pub(crate) fn track_current_turn_event(
+        &mut self,
+        event_turn_id: &str,
+        event: &EventMsg,
+        origin: Option<RolloutBytePosition>,
+    ) {
         if let EventMsg::TurnStarted(payload) = event {
             self.turn_summary.started_at = payload.started_at;
         }
@@ -247,10 +269,14 @@ impl ThreadState {
             self.turn_summary.last_agent_message = Some(ThreadItem::from(payload));
         }
         if self.evict_superseded_agent_text {
-            self.current_turn_history.handle_live_paginated_event(event);
-        } else {
             self.current_turn_history
-                .handle_event_for_history_mode(event, self.history_mode);
+                .handle_live_paginated_event(event, origin);
+        } else {
+            self.current_turn_history.handle_event_for_history_mode(
+                event,
+                self.history_mode,
+                origin,
+            );
         }
         if matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)) {
             self.last_terminal_turn_id = Some(event_turn_id.to_string());
@@ -305,11 +331,93 @@ mod tests {
     use codex_app_server_protocol::ApprovalsReviewer;
     use codex_app_server_protocol::AskForApproval;
     use codex_app_server_protocol::SandboxPolicy;
+    use codex_app_server_protocol::ThreadHistoryItemIdSource;
+    use codex_app_server_protocol::ThreadHistoryItemProvenance;
     use codex_protocol::config_types::CollaborationMode;
     use codex_protocol::config_types::ModeKind;
     use codex_protocol::config_types::Settings;
     use codex_utils_absolute_path::AbsolutePathBuf;
     use pretty_assertions::assert_eq;
+
+    #[test]
+    fn tracked_events_preserve_provenance_in_each_history_mode() {
+        let origin = RolloutBytePosition {
+            rollout_id: ThreadId::default(),
+            byte_offset: 42,
+        };
+        for (mode, evict) in [
+            (ThreadHistoryMode::Legacy, false),
+            (ThreadHistoryMode::Paginated, false),
+            (ThreadHistoryMode::Paginated, true),
+        ] {
+            let mut state = ThreadState {
+                history_mode: mode,
+                evict_superseded_agent_text: evict,
+                ..Default::default()
+            };
+            for (call_id, position) in [("positioned", Some(origin)), ("unpositioned", None)] {
+                state.track_current_turn_event(
+                    "turn",
+                    &EventMsg::WebSearchBegin(codex_protocol::protocol::WebSearchBeginEvent {
+                        call_id: call_id.into(),
+                    }),
+                    position,
+                );
+            }
+            let snapshot = state
+                .current_turn_history
+                .active_turn_snapshot_with_births()
+                .unwrap();
+            assert_eq!(snapshot.turn.items.len(), 2);
+            assert_eq!(
+                snapshot.item_provenance,
+                [
+                    ThreadHistoryItemProvenance {
+                        birth: Some(origin),
+                        id_source: ThreadHistoryItemIdSource::SourceProvided,
+                    },
+                    ThreadHistoryItemProvenance {
+                        birth: None,
+                        id_source: ThreadHistoryItemIdSource::SourceProvided,
+                    },
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn source_replacement_resets_only_current_history() {
+        let (listener_command_tx, _listener_command_rx) = mpsc::unbounded_channel();
+        let mut state = ThreadState {
+            experimental_raw_events: true,
+            listener_generation: 7,
+            last_terminal_turn_id: Some("prior-turn".to_string()),
+            listener_command_tx: Some(listener_command_tx),
+            ..Default::default()
+        };
+        let settings = thread_settings("mock-model");
+        assert!(state.note_thread_settings(settings.clone()));
+        state.track_current_turn_event(
+            "turn",
+            &EventMsg::WebSearchBegin(codex_protocol::protocol::WebSearchBeginEvent {
+                call_id: "search".into(),
+            }),
+            Some(RolloutBytePosition {
+                rollout_id: ThreadId::default(),
+                byte_offset: 42,
+            }),
+        );
+        assert!(state.active_turn_snapshot().is_some());
+
+        state.reset_current_history_for_source_replacement();
+
+        assert!(state.active_turn_snapshot().is_none());
+        assert!(state.listener_command_tx().is_some());
+        assert!(state.experimental_raw_events);
+        assert_eq!(state.listener_generation, 7);
+        assert_eq!(state.last_terminal_turn_id.as_deref(), Some("prior-turn"));
+        assert!(!state.note_thread_settings(settings));
+    }
 
     #[test]
     fn note_thread_settings_reports_only_effective_changes() {

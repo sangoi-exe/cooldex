@@ -975,6 +975,39 @@ class ConfigReadParams(BaseModel):
     include_layers: Annotated[bool | None, Field(alias="includeLayers")] = None
 
 
+class NotEvaluatedConfigReadProjectTrust(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["notEvaluated"], Field(title="NotEvaluatedConfigReadProjectTrustType")]
+
+
+class ProjectConfigReadProjectTrustSource(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    key: str
+    type: Annotated[Literal["project"], Field(title="ProjectConfigReadProjectTrustSourceType")]
+
+
+class GlobalDefaultConfigReadProjectTrustSource(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[
+        Literal["globalDefault"], Field(title="GlobalDefaultConfigReadProjectTrustSourceType")
+    ]
+
+
+class ConfigReadProjectTrustSource(
+    RootModel[ProjectConfigReadProjectTrustSource | GlobalDefaultConfigReadProjectTrustSource]
+):
+    root: Annotated[
+        ProjectConfigReadProjectTrustSource | GlobalDefaultConfigReadProjectTrustSource,
+        Field(description="Origin of a project-trust decision."),
+    ]
+
+
 class CommandConfiguredHookHandler(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -5981,34 +6014,6 @@ class ThreadItemsListCursor(RootModel[str | ThreadItemsListAnchor]):
     ]
 
 
-class ThreadItemsListParams(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    cursor: Annotated[
-        ThreadItemsListCursor | None,
-        Field(
-            description="Opaque continuation cursor or an exclusive item anchor in the requested visible turn. An item anchor requires a non-empty `turnId`; ascending (the default) returns items after it, and descending returns items before it. Continue with the returned string cursor."
-        ),
-    ] = None
-    limit: Annotated[int | None, Field(description="Optional item page size.", ge=0)] = None
-    sort_direction: Annotated[
-        SortDirection | None,
-        Field(
-            alias="sortDirection",
-            description="Optional item pagination direction; defaults to ascending.",
-        ),
-    ] = None
-    thread_id: Annotated[str, Field(alias="threadId")]
-    turn_id: Annotated[
-        str | None,
-        Field(
-            alias="turnId",
-            description="Optional turn id to filter by. When omitted, returns items across the thread.",
-        ),
-    ] = None
-
-
 class ThreadListCwdFilter(RootModel[str | list[str]]):
     root: str | list[str]
 
@@ -6401,42 +6406,13 @@ class ThreadRealtimeTranscriptRole(Enum):
     assistant = "assistant"
 
 
-class ThreadResumeParams(BaseModel):
+class LatestCompactionThreadResumeHistoryWindow(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
     )
-    approval_policy: Annotated[AskForApproval | None, Field(alias="approvalPolicy")] = None
-    approvals_reviewer: Annotated[
-        ApprovalsReviewer | None,
-        Field(
-            alias="approvalsReviewer",
-            description="Override where approval requests are routed for review on this thread and subsequent turns.",
-        ),
-    ] = None
-    base_instructions: Annotated[str | None, Field(alias="baseInstructions")] = None
-    config: dict[str, Any] | None = None
-    cwd: str | None = None
-    developer_instructions: Annotated[str | None, Field(alias="developerInstructions")] = None
-    exclude_turns: Annotated[
-        bool | None,
-        Field(
-            alias="excludeTurns",
-            description="When true, return only thread metadata and live-resume state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after resuming. Full-history hydration is deprecated for paginated threads; use this with `thread/turns/list` and `thread/items/list` instead.",
-        ),
-    ] = None
-    model: Annotated[
-        str | None, Field(description="Configuration overrides for the resumed thread, if any.")
-    ] = None
-    model_provider: Annotated[str | None, Field(alias="modelProvider")] = None
-    personality: Annotated[
-        Personality | None,
-        Field(
-            description="@deprecated `friendly` and `pragmatic` no longer select a style. Changing this does not rewrite the thread's existing instructions."
-        ),
-    ] = None
-    sandbox: SandboxMode | None = None
-    service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
-    thread_id: Annotated[str, Field(alias="threadId")]
+    type: Annotated[
+        Literal["latestCompaction"], Field(title="LatestCompactionThreadResumeHistoryWindowType")
+    ]
 
 
 class ThreadRevertParams(BaseModel):
@@ -6803,6 +6779,11 @@ class ToolExposureSurface(Enum):
     code_mode = "code_mode"
     deferred = "deferred"
     direct = "direct"
+
+
+class TrustLevel(Enum):
+    trusted = "trusted"
+    untrusted = "untrusted"
 
 
 class TurnDiffUpdatedNotification(BaseModel):
@@ -7386,15 +7367,6 @@ class InitializeRequest(BaseModel):
     params: InitializeParams
 
 
-class ThreadResumeRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: RequestId
-    method: Annotated[Literal["thread/resume"], Field(title="Thread/resumeRequestMethod")]
-    params: ThreadResumeParams
-
-
 class ThreadArchiveRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -7617,15 +7589,6 @@ class ThreadReadRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["thread/read"], Field(title="Thread/readRequestMethod")]
     params: ThreadReadParams
-
-
-class ThreadItemsListRequest(BaseModel):
-    model_config = ConfigDict(
-        populate_by_name=True,
-    )
-    id: RequestId
-    method: Annotated[Literal["thread/items/list"], Field(title="Thread/items/listRequestMethod")]
-    params: ThreadItemsListParams
 
 
 class ThreadInjectItemsRequest(BaseModel):
@@ -8497,6 +8460,15 @@ class ConfigLayerMetadata(BaseModel):
     )
     name: ConfigLayerSource
     version: str
+
+
+class ConfigReadProjectTrustDecision(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    source: ConfigReadProjectTrustSource | None = None
+    trust_level: Annotated[TrustLevel | None, Field(alias="trustLevel")] = None
+    trust_target: Annotated[str, Field(alias="trustTarget")]
 
 
 class ConfigValueWriteParams(BaseModel):
@@ -10615,6 +10587,41 @@ class ThreadGoalUpdatedNotification(BaseModel):
     turn_id: Annotated[str | None, Field(alias="turnId")] = None
 
 
+class ThreadHistoryCheckpoint(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    byte_offset: Annotated[
+        int,
+        Field(
+            alias="byteOffset",
+            description="Exclusive record end in decoded JSONL bytes, not physical compressed-file bytes.",
+            ge=0,
+        ),
+    ]
+    ordinal: Annotated[
+        int | None, Field(description="Legacy records do not necessarily have an ordinal.", ge=0)
+    ] = None
+    rollout_id: Annotated[ThreadId, Field(alias="rolloutId")]
+
+
+class ThreadHistoryExcludedItem(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    item_id: Annotated[str, Field(alias="itemId")]
+    rollout_id: Annotated[ThreadId, Field(alias="rolloutId")]
+    turn_id: Annotated[str, Field(alias="turnId")]
+
+
+class ThreadHistoryWindow(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    checkpoint: ThreadHistoryCheckpoint | None = None
+    excluded_items: Annotated[list[ThreadHistoryExcludedItem], Field(alias="excludedItems")]
+
+
 class UserMessageThreadItem(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -10852,6 +10859,41 @@ class WebSearchThreadItem(BaseModel):
     type: Annotated[Literal["webSearch"], Field(title="WebSearchThreadItemType")]
 
 
+class ThreadItemsListParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    cursor: Annotated[
+        ThreadItemsListCursor | None,
+        Field(
+            description="Opaque continuation cursor or an exclusive item anchor in the requested visible turn. An item anchor requires a non-empty `turnId`; ascending (the default) returns items after it, and descending returns items before it. Continue with the returned string cursor."
+        ),
+    ] = None
+    history_window: Annotated[
+        ThreadHistoryWindow | None,
+        Field(
+            alias="historyWindow",
+            description="Fixed display window returned by resume; reuse it with each page.",
+        ),
+    ] = None
+    limit: Annotated[int | None, Field(description="Optional item page size.", ge=0)] = None
+    sort_direction: Annotated[
+        SortDirection | None,
+        Field(
+            alias="sortDirection",
+            description="Optional item pagination direction; defaults to ascending.",
+        ),
+    ] = None
+    thread_id: Annotated[str, Field(alias="threadId")]
+    turn_id: Annotated[
+        str | None,
+        Field(
+            alias="turnId",
+            description="Optional turn id to filter by. When omitted, returns items across the thread.",
+        ),
+    ] = None
+
+
 class ThreadListParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11019,6 +11061,20 @@ class ThreadRealtimeItemStartedNotification(BaseModel):
     thread_id: Annotated[str, Field(alias="threadId")]
 
 
+class ResolvedThreadResumeHistoryWindow(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    type: Annotated[Literal["resolved"], Field(title="ResolvedThreadResumeHistoryWindowType")]
+    window: ThreadHistoryWindow
+
+
+class ThreadResumeHistoryWindow(
+    RootModel[LatestCompactionThreadResumeHistoryWindow | ResolvedThreadResumeHistoryWindow]
+):
+    root: LatestCompactionThreadResumeHistoryWindow | ResolvedThreadResumeHistoryWindow
+
+
 class ThreadResumeInitialTurnsPageParams(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11038,6 +11094,51 @@ class ThreadResumeInitialTurnsPageParams(BaseModel):
             description="Optional turn pagination direction; defaults to descending.",
         ),
     ] = None
+
+
+class ThreadResumeParams(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    approval_policy: Annotated[AskForApproval | None, Field(alias="approvalPolicy")] = None
+    approvals_reviewer: Annotated[
+        ApprovalsReviewer | None,
+        Field(
+            alias="approvalsReviewer",
+            description="Override where approval requests are routed for review on this thread and subsequent turns.",
+        ),
+    ] = None
+    base_instructions: Annotated[str | None, Field(alias="baseInstructions")] = None
+    config: dict[str, Any] | None = None
+    cwd: str | None = None
+    developer_instructions: Annotated[str | None, Field(alias="developerInstructions")] = None
+    exclude_turns: Annotated[
+        bool | None,
+        Field(
+            alias="excludeTurns",
+            description="When true, return only thread metadata and live-resume state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after resuming. Full-history hydration is deprecated for paginated threads; use this with `thread/turns/list` and `thread/items/list` instead.",
+        ),
+    ] = None
+    history_window: Annotated[
+        ThreadResumeHistoryWindow | None,
+        Field(
+            alias="historyWindow",
+            description="Select a fixed display-history window; omitted or null keeps full history.",
+        ),
+    ] = None
+    model: Annotated[
+        str | None, Field(description="Configuration overrides for the resumed thread, if any.")
+    ] = None
+    model_provider: Annotated[str | None, Field(alias="modelProvider")] = None
+    personality: Annotated[
+        Personality | None,
+        Field(
+            description="@deprecated `friendly` and `pragmatic` no longer select a style. Changing this does not rewrite the thread's existing instructions."
+        ),
+    ] = None
+    sandbox: SandboxMode | None = None
+    service_tier: Annotated[str | None, Field(alias="serviceTier")] = None
+    thread_id: Annotated[str, Field(alias="threadId")]
 
 
 class ThreadSection(BaseModel):
@@ -11198,6 +11299,13 @@ class ThreadTurnsListParams(BaseModel):
         str | None,
         Field(
             description="Opaque cursor to pass to the next call to continue after the last turn."
+        ),
+    ] = None
+    history_window: Annotated[
+        ThreadHistoryWindow | None,
+        Field(
+            alias="historyWindow",
+            description="Fixed display window returned by resume; reuse it with each page.",
         ),
     ] = None
     items_view: Annotated[
@@ -11419,6 +11527,15 @@ class ThreadStartRequest(BaseModel):
     params: ThreadStartParams
 
 
+class ThreadResumeRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[Literal["thread/resume"], Field(title="Thread/resumeRequestMethod")]
+    params: ThreadResumeParams
+
+
 class ThreadForkRequest(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11462,6 +11579,15 @@ class ThreadTurnsListRequest(BaseModel):
     id: RequestId
     method: Annotated[Literal["thread/turns/list"], Field(title="Thread/turns/listRequestMethod")]
     params: ThreadTurnsListParams
+
+
+class ThreadItemsListRequest(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    id: RequestId
+    method: Annotated[Literal["thread/items/list"], Field(title="Thread/items/listRequestMethod")]
+    params: ThreadItemsListParams
 
 
 class PluginShareUpdateTargetsRequest(BaseModel):
@@ -11651,6 +11777,28 @@ class ConfigBatchWriteParams(BaseModel):
     ] = None
 
 
+class EvaluatedConfigReadProjectTrust(BaseModel):
+    model_config = ConfigDict(
+        populate_by_name=True,
+    )
+    admission: ConfigReadProjectTrustDecision
+    cwd: Annotated[
+        str, Field(description="The server's working directory used for project discovery.")
+    ]
+    effective: ConfigReadProjectTrustDecision
+    is_projectless: Annotated[bool, Field(alias="isProjectless")]
+    type: Annotated[Literal["evaluated"], Field(title="EvaluatedConfigReadProjectTrustType")]
+
+
+class ConfigReadProjectTrust(
+    RootModel[NotEvaluatedConfigReadProjectTrust | EvaluatedConfigReadProjectTrust]
+):
+    root: Annotated[
+        NotEvaluatedConfigReadProjectTrust | EvaluatedConfigReadProjectTrust,
+        Field(description="Project trust discovered for the requested config context."),
+    ]
+
+
 class ConfigReadResponse(BaseModel):
     model_config = ConfigDict(
         populate_by_name=True,
@@ -11658,6 +11806,7 @@ class ConfigReadResponse(BaseModel):
     config: Config
     layers: list[ConfigLayer] | None = None
     origins: dict[str, ConfigLayerMetadata]
+    project_trust: Annotated[ConfigReadProjectTrust, Field(alias="projectTrust")]
 
 
 class ConfigWriteResponse(BaseModel):
@@ -13254,6 +13403,13 @@ class ThreadResumeResponse(BaseModel):
             description="Saved list of disabled plugin IDs. Does not yet filter plugin capabilities.",
         ),
     ] = []
+    history_window: Annotated[
+        ThreadHistoryWindow | None,
+        Field(
+            alias="historyWindow",
+            description="Resolved display window; a window without a checkpoint fixes the beginning.",
+        ),
+    ] = None
     instruction_sources: Annotated[
         list[LegacyAppPathString] | None,
         Field(

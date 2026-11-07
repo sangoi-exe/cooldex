@@ -5,6 +5,7 @@ use anyhow::ensure;
 use clap::Parser;
 use codex_app_server_protocol::PluginAuthPolicy;
 use codex_app_server_protocol::PluginInstallPolicy;
+use codex_config::types::PluginsConfigToml;
 use codex_core::config::Config;
 use codex_core::config::find_codex_home;
 use codex_core::plugins_manager_for_config;
@@ -185,6 +186,17 @@ pub async fn run_plugin_add(
             .await?
             .installed
     } else {
+        // Merge-safety anchor: an explicit local curated add can bootstrap before catalog lookup without enabling auto-sync.
+        if context.plugins_input.plugins_enabled
+            && let Some(marketplace_path) = context
+                .manager
+                .selected_local_curated_marketplace_path(&selection.marketplace_name)
+        {
+            context
+                .manager
+                .prepare_local_curated_plugin_install(&context.plugins_input, &marketplace_path)
+                .await?;
+        }
         let marketplace = find_marketplace_for_plugin(
             &context.manager,
             context.codex_home.as_path(),
@@ -296,12 +308,9 @@ pub async fn run_plugin_list(
                 path: Some(marketplace.path),
             }
         })
-        .chain(
-            remote_listing
-                .marketplaces
-                .into_iter()
-                .map(PluginListMarketplace::from),
-        )
+        .chain(remote_listing.marketplaces.into_iter().map(|marketplace| {
+            PluginListMarketplace::from_remote(marketplace, &plugins_input.plugins)
+        }))
         .filter(|marketplace| {
             args.marketplace_name
                 .as_ref()
@@ -442,14 +451,16 @@ struct PluginListMarketplace {
     plugins: Vec<PluginListEntry>,
 }
 
-impl From<RemoteMarketplace> for PluginListMarketplace {
-    fn from(marketplace: RemoteMarketplace) -> Self {
+impl PluginListMarketplace {
+    fn from_remote(marketplace: RemoteMarketplace, plugin_policy: &PluginsConfigToml) -> Self {
         Self {
             plugins: marketplace
                 .plugins
                 .into_iter()
                 .map(|plugin| {
                     let version = plugin.local_version.or(plugin.version);
+                    // Merge-safety anchor: remote source denial and local activation both constrain presentation.
+                    let enabled = plugin.enabled && plugin_policy.allows_plugin(&plugin.id);
                     PluginListEntry {
                         plugin_id: plugin.id,
                         name: plugin.name,
@@ -457,7 +468,7 @@ impl From<RemoteMarketplace> for PluginListMarketplace {
                         display_version: version.clone(),
                         version,
                         installed: plugin.installed,
-                        enabled: plugin.enabled,
+                        enabled,
                         source: JsonPluginSource::Remote {
                             id: plugin.remote_plugin_id,
                         },

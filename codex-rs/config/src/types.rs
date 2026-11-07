@@ -1061,6 +1061,12 @@ pub struct Tui {
     #[serde(default)]
     pub safety_buffering_auto_apply: bool,
 
+    // Merge-safety anchor: the resume-history window is an opt-in TUI preference.
+    /// Prefer the last persisted compaction checkpoint as the start of resumed TUI history.
+    /// Defaults to `false`, retaining the current resume behavior.
+    #[serde(default)]
+    pub resume_from_last_compaction: bool,
+
     /// Working directory to use when resuming or forking a session.
     /// When unset, prompt if the current and session directories differ.
     #[serde(default)]
@@ -1145,7 +1151,8 @@ pub use crate::skills_config::SkillsConfig;
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PluginsDefaultConfig {
-    #[serde(default = "default_enabled")]
+    // Merge-safety anchor: an empty plugin default must not enable installed plugins.
+    #[serde(default)]
     pub enabled: bool,
 }
 
@@ -1153,7 +1160,7 @@ pub struct PluginsDefaultConfig {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, Default, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct PluginsConfigToml {
-    /// Defaults for installed plugin activation. Omission preserves source enablement.
+    /// Defaults for installed plugin activation. Omission leaves plugins disabled.
     /// Explicit plugin enablement settings override this default, but cannot enable
     /// an installation disabled by its source.
     #[serde(default, rename = "_default", skip_serializing_if = "Option::is_none")]
@@ -1165,16 +1172,13 @@ pub struct PluginsConfigToml {
 
 impl PluginsConfigToml {
     /// Whether configuration permits a source-enabled plugin to remain active.
-    /// Without `_default`, preserve legacy source and account enablement.
-    /// Otherwise, an explicit enablement setting overrides the configured default.
+    /// An explicit enablement setting overrides the configured default, which is false when omitted.
     pub fn allows_plugin(&self, plugin_id: &str) -> bool {
-        let Some(default) = &self.default else {
-            return true;
-        };
+        // Merge-safety anchor: per-plugin settings override the default without overriding source denial.
         self.plugins
             .get(plugin_id)
             .and_then(|plugin| plugin.enabled)
-            .unwrap_or(default.enabled)
+            .unwrap_or(self.default.as_ref().is_some_and(|default| default.enabled))
     }
 }
 

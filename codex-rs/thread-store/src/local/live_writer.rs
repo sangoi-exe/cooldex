@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -9,12 +10,14 @@ use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::RolloutRecorderParams;
-use codex_rollout::into_persisted_rollout_items;
+use codex_rollout::persisted_rollout_item;
 use tracing::warn;
 
 use super::LocalThreadStore;
 use super::create_thread;
+use crate::AppendThreadItemPosition;
 use crate::AppendThreadItemsParams;
+use crate::AppendThreadItemsResult;
 use crate::CreateThreadParams;
 use crate::ResumeThreadParams;
 use crate::ThreadStoreError;
@@ -178,7 +181,7 @@ pub(super) async fn resume_thread(
 pub(super) async fn append_items(
     store: &LocalThreadStore,
     params: AppendThreadItemsParams,
-) -> ThreadStoreResult<()> {
+) -> ThreadStoreResult<Option<AppendThreadItemsResult>> {
     write_and_project(
         store,
         params.thread_id,
@@ -191,14 +194,18 @@ pub(super) async fn persist_thread(
     store: &LocalThreadStore,
     thread_id: ThreadId,
 ) -> ThreadStoreResult<()> {
-    write_and_project(store, thread_id, RolloutWriteOp::Persist).await
+    write_and_project(store, thread_id, RolloutWriteOp::Persist)
+        .await
+        .map(|_| ())
 }
 
 pub(super) async fn flush_thread(
     store: &LocalThreadStore,
     thread_id: ThreadId,
 ) -> ThreadStoreResult<()> {
-    write_and_project(store, thread_id, RolloutWriteOp::Flush).await
+    write_and_project(store, thread_id, RolloutWriteOp::Flush)
+        .await
+        .map(|_| ())
 }
 
 pub(super) async fn shutdown_thread(
@@ -415,31 +422,74 @@ async fn write_and_project(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     write_op: RolloutWriteOp,
-) -> ThreadStoreResult<()> {
+) -> ThreadStoreResult<Option<AppendThreadItemsResult>> {
     // Every live write should have a recorder: create/resume installs one, while
     // shutdown/discard/delete removes it. Keep the lookup defensive so late writes fail after
     // teardown.
     let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
     let (recorder, rollout_id, history_mode) = live_writer_parts(store, thread_id).await?;
     let sync_rollout_path = matches!(&write_op, RolloutWriteOp::Persist | RolloutWriteOp::Flush);
-    let write_op = match write_op {
+    // Merge-safety anchor: the native acknowledgment orders filtered inputs around the actual persisted spans, including prior queued writes.
+    let (receipt, should_project) = match write_op {
         RolloutWriteOp::AppendItems(items) => {
-            let items = into_persisted_rollout_items(items, history_mode);
-            if items.is_empty() {
-                return Ok(());
+            let mut persisted_items = Vec::with_capacity(items.len());
+            let mut persisted_inputs = Vec::with_capacity(items.len());
+            for item in items {
+                let persisted = match persisted_rollout_item(&item, history_mode) {
+                    Some(Cow::Borrowed(_)) => Some(item),
+                    Some(Cow::Owned(item)) => Some(item),
+                    None => None,
+                };
+                persisted_inputs.push(persisted.is_some());
+                if let Some(item) = persisted {
+                    persisted_items.push(item);
+                }
             }
-            RolloutWriteOp::AppendItems(items)
+            let acknowledged = recorder
+                .record_canonical_items_and_flush(&persisted_items)
+                .await
+                .map_err(thread_store_io_error)?;
+            let mut byte_frontier = acknowledged
+                .records
+                .first()
+                .map_or(acknowledged.frontier, |span| span.byte_start);
+            let mut spans = acknowledged.records.into_iter();
+            let positions = persisted_inputs
+                .into_iter()
+                .map(|persisted| {
+                    if persisted {
+                        let span = spans
+                            .next()
+                            .expect("the recorder acknowledges every requested item");
+                        byte_frontier = span.byte_end;
+                        AppendThreadItemPosition::Persisted(span)
+                    } else {
+                        AppendThreadItemPosition::Filtered { byte_frontier }
+                    }
+                })
+                .collect();
+            (
+                Some(AppendThreadItemsResult {
+                    rollout_id,
+                    positions,
+                    frontier: acknowledged.frontier,
+                }),
+                !persisted_items.is_empty(),
+            )
         }
-        RolloutWriteOp::Persist => RolloutWriteOp::Persist,
-        RolloutWriteOp::Flush => RolloutWriteOp::Flush,
+        RolloutWriteOp::Persist => {
+            recorder.persist().await.map_err(thread_store_io_error)?;
+            (None, true)
+        }
+        RolloutWriteOp::Flush => {
+            recorder.flush().await.map_err(thread_store_io_error)?;
+            (None, true)
+        }
     };
-    if matches!(history_mode, ThreadHistoryMode::Legacy) {
-        durable_write(&recorder, write_op).await?;
-    } else {
+    if !matches!(history_mode, ThreadHistoryMode::Legacy) && should_project {
         let rollout_path = recorder.rollout_path();
         // SQLite is a rebuildable view. The flush barrier must win before projection starts so it
         // can lag JSONL after failure, but can never get ahead of canonical history.
-        durable_write(&recorder, write_op).await?;
         if let Err(err) = super::thread_history_materialization::materialize_to_sqlite(
             store,
             rollout_id,
@@ -453,19 +503,5 @@ async fn write_and_project(
     if sync_rollout_path {
         sync_materialized_rollout_path(store, thread_id, recorder.rollout_path()).await?;
     }
-    Ok(())
-}
-
-async fn durable_write(recorder: &RolloutRecorder, write: RolloutWriteOp) -> ThreadStoreResult<()> {
-    match write {
-        RolloutWriteOp::AppendItems(items) => {
-            recorder
-                .record_canonical_items(items.as_slice())
-                .await
-                .map_err(thread_store_io_error)?;
-            recorder.flush().await.map_err(thread_store_io_error)
-        }
-        RolloutWriteOp::Persist => recorder.persist().await.map_err(thread_store_io_error),
-        RolloutWriteOp::Flush => recorder.flush().await.map_err(thread_store_io_error),
-    }
+    Ok(receipt)
 }

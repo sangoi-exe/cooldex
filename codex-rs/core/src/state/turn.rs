@@ -183,6 +183,7 @@ impl Drop for NetworkApprovalPrompt<'_> {
         // The session channel is unbounded. Enqueue resolution before a same-host waiter can prompt.
         let _ = self.events.try_send(Event {
             id: self.turn_id.to_owned(),
+            rollout_origin: None,
             msg: EventMsg::NetworkApprovalResolved {
                 approval_id: self.approval_id.to_owned(),
             },

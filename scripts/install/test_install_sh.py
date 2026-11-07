@@ -137,6 +137,194 @@ class InstallShTest(unittest.TestCase):
             )
             self.assertTrue(os.access(host_path, os.X_OK))
 
+    # Merge-safety anchor: fresh standalone Cooldex installs use the validated release's config updater without altering existing entries or selecting a failed release.
+    def test_fresh_cooldex_install_initializes_config_with_release_principal(self) -> None:
+        for layout in ("package", "legacy"):
+            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                if layout == "package":
+                    archive, checksum, metadata = create_package_release(root)
+                    options = dict(archive_path=archive, checksum_path=checksum)
+                    codex_home = root / "codex-home"
+                    principal = "bin/codex"
+                else:
+                    archive, metadata = create_legacy_release(root)
+                    options = dict(legacy_archive_path=archive)
+                    codex_home = root / "home/.codex"
+                    principal = "codex"
+
+                result, _ = run_installer_in(
+                    root,
+                    VERSION,
+                    metadata_json=metadata,
+                    force_macos=True,
+                    use_default_codex_home=layout == "legacy",
+                    **options,
+                )
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                release = (
+                    codex_home
+                    / f"packages/standalone/releases/{VERSION}-aarch64-apple-darwin"
+                )
+                self.assertEqual(
+                    (root / "config-update.log").read_text().splitlines(),
+                    [str(release / principal), str(codex_home)],
+                )
+                self.assertEqual(
+                    (codex_home / "config.toml").read_text(), "# config update fixture\n"
+                )
+
+    def test_existing_config_entries_are_not_initialized(self) -> None:
+        for entry_type in ("file", "symlink", "dangling_symlink", "directory"):
+            with (
+                self.subTest(entry_type=entry_type),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                root = Path(temp_dir)
+                archive, checksum, metadata = create_package_release(root)
+                codex_home = root / "codex-home"
+                codex_home.mkdir()
+                config = codex_home / "config.toml"
+                original = b"# existing config\nexample = true\n"
+                target = root / "existing-config.toml"
+                if entry_type == "file":
+                    config.write_bytes(original)
+                elif entry_type == "directory":
+                    config.mkdir()
+                else:
+                    if entry_type == "symlink":
+                        target.write_bytes(original)
+                    config.symlink_to(target)
+
+                result, _ = run_installer_in(
+                    root,
+                    VERSION,
+                    metadata_json=metadata,
+                    archive_path=archive,
+                    checksum_path=checksum,
+                    force_macos=True,
+                    config_update_failure=True,
+                )
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((root / "config-update.log").exists())
+                if entry_type == "file":
+                    self.assertEqual(config.read_bytes(), original)
+                elif entry_type == "directory":
+                    self.assertTrue(config.is_dir())
+                else:
+                    self.assertTrue(config.is_symlink())
+                    self.assertEqual(os.readlink(config), str(target))
+                    if entry_type == "symlink":
+                        self.assertEqual(target.read_bytes(), original)
+                    else:
+                        self.assertFalse(target.exists())
+
+    def test_daemon_and_upstream_installs_skip_config_initialization(self) -> None:
+        for mode in ("daemon", "upstream", "upstream_github_fallback"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temp_dir:
+                root = Path(temp_dir)
+                archive, checksum, metadata = create_package_release(root)
+                result, _ = run_installer_in(
+                    root,
+                    "latest",
+                    metadata_json=metadata,
+                    archive_path=archive,
+                    checksum_path=checksum,
+                    force_macos=True,
+                    daemon_only=mode == "daemon",
+                    use_mirror=mode != "daemon",
+                    releases_mode=(
+                        "channel_failure" if mode == "upstream_github_fallback" else ""
+                    ),
+                    config_update_failure=True,
+                )
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertFalse((root / "config-update.log").exists())
+                self.assertFalse((root / "codex-home/config.toml").exists())
+
+    def test_config_initialization_failure_preserves_selection(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            archive, checksum, metadata = create_package_release(root)
+            codex_home = root / "codex-home"
+            standalone = codex_home / "packages/standalone"
+            previous = standalone / "releases/previous-release"
+            (previous / "bin").mkdir(parents=True)
+            write_executable(
+                previous / "bin/codex", "#!/bin/sh\necho codex-cli 0.1.0\n"
+            )
+            current = standalone / "current"
+            current.symlink_to(previous)
+            history = standalone / "selection-history"
+            history.write_bytes(b"existing selection history\n")
+            auto_update = standalone / "auto-update-version"
+            auto_update.write_bytes(b"existing auto-update selection\n")
+            visible = root / "install-bin/codex"
+            visible.parent.mkdir()
+            visible.symlink_to(previous / "bin/codex")
+            visible_host = root / "install-bin/codex-code-mode-host"
+            visible_host.symlink_to(previous / "bin/codex-code-mode-host")
+            current_inode = os.lstat(current).st_ino
+            visible_inode = os.lstat(visible).st_ino
+            visible_host_inode = os.lstat(visible_host).st_ino
+
+            result, _ = run_installer_in(
+                root,
+                "latest",
+                metadata_json=metadata,
+                archive_path=archive,
+                checksum_path=checksum,
+                force_macos=True,
+                config_update_failure=True,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("fixture config update failed", result.stderr)
+            self.assertIn("current selection was left unchanged", result.stderr)
+            release = standalone / f"releases/{VERSION}-aarch64-apple-darwin"
+            self.assertEqual(
+                (root / "config-update.log").read_text().splitlines(),
+                [str(release / "bin/codex"), str(codex_home)],
+            )
+            self.assertFalse((codex_home / "config.toml").exists())
+            self.assertEqual(os.readlink(current), str(previous))
+            self.assertEqual(os.lstat(current).st_ino, current_inode)
+            self.assertEqual(history.read_bytes(), b"existing selection history\n")
+            self.assertEqual(
+                auto_update.read_bytes(), b"existing auto-update selection\n"
+            )
+            self.assertEqual(os.readlink(visible), str(previous / "bin/codex"))
+            self.assertEqual(os.lstat(visible).st_ino, visible_inode)
+            self.assertEqual(
+                os.readlink(visible_host), str(previous / "bin/codex-code-mode-host")
+            )
+            self.assertEqual(os.lstat(visible_host).st_ino, visible_host_inode)
+
+    def test_config_initialization_waits_for_release_validation(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            archive, checksum, metadata = create_package_release(
+                root, metadata_version=MISMATCH_VERSION
+            )
+            result, _ = run_installer_in(
+                root,
+                MISMATCH_VERSION,
+                metadata_json=metadata,
+                archive_path=archive,
+                checksum_path=checksum,
+                force_macos=True,
+            )
+
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("did not report expected version", result.stderr)
+            self.assertFalse((root / "config-update.log").exists())
+            self.assertFalse((root / "codex-home/config.toml").exists())
+            current = root / "codex-home/packages/standalone/current"
+            self.assertFalse(current.exists() or current.is_symlink())
+
     def test_releases_latest_installs_verified_package_from_mirror(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -1013,6 +1201,8 @@ def run_installer_in(
     fail_ps: bool = False,
     daemon_only: bool = False,
     manual_update: bool = False,
+    use_default_codex_home: bool = False,
+    config_update_failure: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -1170,11 +1360,15 @@ def run_installer_in(
             ),
             "CODEX_TEST_RELEASES_MODE": releases_mode,
             "CODEX_TEST_REQUEST_LOG": str(request_log),
+            "CODEX_TEST_CONFIG_UPDATE_LOG": str(root / "config-update.log"),
+            "CODEX_TEST_CONFIG_UPDATE_FAILURE": "1" if config_update_failure else "0",
             "HOME": str(home),
             "PATH": f"{bin_dir}:/usr/bin:/bin",
             "SHELL": "/bin/sh",
         }
     )
+    if use_default_codex_home:
+        env.pop("CODEX_HOME", None)
     env["CODEX_INSTALL_IF_CURRENT"] = "1" if manual_update else "0"
     if update_guard_from_release is None:
         env.pop("CODEX_INSTALL_IF_LATEST", None)
@@ -1234,7 +1428,7 @@ def create_package_release(
     )
     write_executable(
         package_dir / "bin" / "codex",
-        f"#!/bin/sh\nprintf 'codex-cli {binary_version}\\n'\n",
+        fake_codex(binary_version),
     )
     write_executable(
         package_dir / "bin" / "codex-code-mode-host",
@@ -1278,7 +1472,7 @@ def create_legacy_release(root: Path) -> tuple[Path, str]:
     (vendor_dir / "path").mkdir()
     write_executable(
         vendor_dir / "codex" / "codex",
-        f"#!/bin/sh\nprintf 'codex-cli {VERSION}\\n'\n",
+        fake_codex(VERSION),
     )
     write_executable(vendor_dir / "path" / "rg", "#!/bin/sh\nexit 0\n")
 
@@ -1296,6 +1490,22 @@ def create_legacy_release(root: Path) -> tuple[Path, str]:
         indent=2,
     )
     return archive_path, metadata_json
+
+
+def fake_codex(version: str) -> str:
+    return (
+        "#!/bin/sh\n"
+        'if [ "$#" -eq 2 ] && [ "$1" = "config" ] && [ "$2" = "update" ]; then\n'
+        '  printf "%s\\n%s\\n" "$0" "$CODEX_HOME" >>"$CODEX_TEST_CONFIG_UPDATE_LOG"\n'
+        '  if [ "$CODEX_TEST_CONFIG_UPDATE_FAILURE" = "1" ]; then\n'
+        '    echo "fixture config update failed" >&2\n'
+        "    exit 1\n"
+        "  fi\n"
+        '  printf "# config update fixture\\n" >"$CODEX_HOME/config.toml"\n'
+        "  exit 0\n"
+        "fi\n"
+        f"printf 'codex-cli {version}\\n'\n"
+    )
 
 
 def write_executable(path: Path, contents: str) -> None:

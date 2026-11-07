@@ -328,6 +328,7 @@ async fn new_config(
         tui_agents_overview_grouping: Default::default(),
         tui_safety_buffering_last_choice: None,
         tui_safety_buffering_auto_apply: false,
+        tui_resume_from_last_compaction: false,
         tui_resume_cwd: None,
         tui_vim_mode_default: false,
         tui_question_esc_back: true,
@@ -419,7 +420,10 @@ async fn new_config(
 
         runtime_feature_defaults: Default::default(),
         suppress_unstable_features_warning: false,
-        active_project: ProjectConfig { trust_level: None },
+        active_project: ProjectConfig {
+            trust_level: None,
+            permissions: Default::default(),
+        },
         notices: Notice::default(),
         check_for_update_on_startup: false,
         disable_paste_burst: false,

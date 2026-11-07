@@ -29,6 +29,7 @@ use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::RateLimitWindow;
+use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
@@ -41,6 +42,7 @@ use codex_protocol::realtime::RealtimeItem;
 use codex_protocol::realtime::RealtimeItemContent;
 use codex_protocol::realtime::RealtimeSessionOutcome;
 use codex_protocol::realtime::RealtimeTranscriptRole;
+use codex_rollout::CompactedItem;
 use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
@@ -53,10 +55,14 @@ use tempfile::TempDir;
 use super::super::LocalThreadStore;
 use super::super::LocalThreadStoreConfig;
 use super::super::test_support::test_config;
+use crate::AppendThreadItemPosition;
 use crate::AppendThreadItemsParams;
 use crate::CreateThreadParams;
 use crate::DeleteThreadParams;
 use crate::ForkBoundary;
+use crate::ItemSortKey;
+use crate::ListItemsParams;
+use crate::ListItemsPosition;
 use crate::ListThreadsParams;
 use crate::ListTurnsParams;
 use crate::PersistContext;
@@ -66,9 +72,279 @@ use crate::ResumeThreadParams;
 use crate::SortDirection;
 use crate::StoredTurnItemsView;
 use crate::StoredTurnStatus;
+use crate::ThreadHistoryCheckpoint;
+use crate::ThreadHistoryExcludedItem;
+use crate::ThreadHistoryWindow;
 use crate::ThreadPersistenceMetadata;
 use crate::ThreadSortKey;
 use crate::ThreadStore;
+use crate::ThreadStoreError;
+
+#[tokio::test]
+async fn zero_checkpoint_frontier_does_not_materialize_a_lazy_writer() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let thread_id = ThreadId::from_u128(102);
+    create_paginated_thread(&store, thread_id).await;
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    assert!(!path.exists());
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(
+                thread_id,
+                RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: 0,
+                },
+            )
+            .await
+            .expect("observe empty frontier"),
+        None
+    );
+    assert!(!path.exists());
+    store.shutdown_thread(thread_id).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn fixed_window_filters_before_turn_and_item_paging_and_reselects_summaries() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::from_u128(103);
+    create_paginated_thread(&store, thread_id).await;
+    let user_item = |id: &str| {
+        TurnItem::UserMessage(UserMessageItem {
+            id: id.to_string(),
+            client_id: None,
+            content: Vec::new(),
+        })
+    };
+    let mut visible_agent = agent_message("new-agent", MessagePhase::FinalAnswer);
+    let TurnItem::AgentMessage(message) = &mut visible_agent else {
+        panic!("expected agent fixture");
+    };
+    message.phase = None;
+    let receipt = store
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![
+                turn_started("hidden"),
+                turn_completed("hidden"),
+                turn_started("before"),
+                turn_completed("before"),
+                turn_started("open"),
+                turn_started("cross"),
+                completed_item(thread_id, "cross", user_item("old-user")),
+                completed_item(
+                    thread_id,
+                    "cross",
+                    agent_message("old-agent", MessagePhase::FinalAnswer),
+                ),
+                RolloutItem::Compacted(Box::new(CompactedItem {
+                    message: "checkpoint".to_string(),
+                    replacement_history: None,
+                    guardian_history: None,
+                    retained_context: None,
+                    mcp_resource_origins: None,
+                    window_number: None,
+                    first_window_id: None,
+                    previous_window_id: None,
+                    window_id: None,
+                    post_compact_recovery: None,
+                    compaction_response_id: None,
+                    latest_token_usage_record: None,
+                    resume_metadata: None,
+                })),
+                completed_item(thread_id, "before", user_item("late-user")),
+                completed_item(thread_id, "cross", user_item("excluded-user")),
+                completed_item(thread_id, "cross", user_item("new-user")),
+                completed_item(thread_id, "cross", visible_agent),
+                turn_completed("cross"),
+                turn_started("after"),
+                turn_completed("after"),
+            ],
+        })
+        .await
+        .expect("append window fixture")
+        .expect("canonical receipt");
+    let AppendThreadItemPosition::Persisted(span) = &receipt.positions[8] else {
+        panic!("checkpoint must be persisted");
+    };
+    let window = ThreadHistoryWindow {
+        checkpoint: Some(ThreadHistoryCheckpoint {
+            rollout_id: receipt.rollout_id,
+            byte_offset: span.byte_end,
+            ordinal: span.ordinal,
+        }),
+        excluded_items: vec![ThreadHistoryExcludedItem {
+            rollout_id: receipt.rollout_id,
+            turn_id: "cross".to_string(),
+            item_id: "excluded-user".to_string(),
+        }],
+    };
+    let state_db = store.state_db().await.expect("state db");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    codex_rollout::state_db::reconcile_rollout(
+        Some(state_db.as_ref()),
+        &path,
+        "test-provider",
+        /*builder*/ None,
+        &[],
+        /*archived_only*/ Some(false),
+        /*new_thread_memory_mode*/ None,
+    )
+    .await;
+    let turn_params = |cursor| ListTurnsParams {
+        thread_id,
+        include_archived: false,
+        cursor,
+        history_window: Some(window.clone()),
+        page_size: 1,
+        sort_direction: SortDirection::Asc,
+        items_view: StoredTurnItemsView::Summary,
+    };
+    let first = store
+        .list_turns(turn_params(None))
+        .await
+        .expect("first turn page");
+    assert_eq!(first.turns.len(), 1);
+    assert_eq!(first.turns[0].turn_id, "before");
+    assert!(first.turns[0].items.is_empty());
+    let second = store
+        .list_turns(turn_params(first.next_cursor))
+        .await
+        .expect("second turn page");
+    assert_eq!(second.turns.len(), 1);
+    assert_eq!(second.turns[0].turn_id, "open");
+    assert_eq!(second.turns[0].status, StoredTurnStatus::InProgress);
+    let third = store
+        .list_turns(turn_params(second.next_cursor))
+        .await
+        .expect("third turn page");
+    assert_eq!(third.turns.len(), 1);
+    assert_eq!(third.turns[0].turn_id, "cross");
+    assert_eq!(
+        third.turns[0]
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new-user", "new-agent"]
+    );
+    let fourth = store
+        .list_turns(turn_params(third.next_cursor))
+        .await
+        .expect("fourth turn page");
+    assert_eq!(fourth.turns.len(), 1);
+    assert_eq!(fourth.turns[0].turn_id, "after");
+    assert!(fourth.next_cursor.is_none());
+
+    let item_params = |position| ListItemsParams {
+        item_ids: None,
+        thread_id,
+        turn_id: Some("cross".to_string()),
+        include_archived: false,
+        position,
+        history_window: Some(window.clone()),
+        page_size: 1,
+        sort_direction: SortDirection::Asc,
+        sort_key: ItemSortKey::CreatedAtOrdinal,
+        after_updated_at_ordinal: None,
+    };
+    let first = store
+        .list_items(item_params(None))
+        .await
+        .expect("first item page");
+    assert_eq!(
+        first
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new-user"]
+    );
+    let second = store
+        .list_items(item_params(
+            first.next_cursor.map(ListItemsPosition::Cursor),
+        ))
+        .await
+        .expect("second item page");
+    assert_eq!(
+        second
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new-agent"]
+    );
+    assert!(second.next_cursor.is_none());
+
+    let exact = store
+        .list_items(ListItemsParams {
+            item_ids: Some(vec![
+                "old-user".to_string(),
+                "excluded-user".to_string(),
+                "new-user".to_string(),
+            ]),
+            ..item_params(None)
+        })
+        .await
+        .expect("exact visible IDs");
+    assert_eq!(
+        exact
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new-user"]
+    );
+    let updated = store
+        .list_items(ListItemsParams {
+            page_size: 10,
+            sort_key: ItemSortKey::UpdatedAtOrdinal,
+            after_updated_at_ordinal: Some(0),
+            ..item_params(None)
+        })
+        .await
+        .expect("update-ordered visible items");
+    assert_eq!(
+        updated
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new-user", "new-agent"]
+    );
+    let hidden_anchor = store
+        .list_items(item_params(Some(ListItemsPosition::ItemAnchor {
+            item_id: "excluded-user".to_string(),
+        })))
+        .await;
+    assert!(matches!(
+        hidden_anchor,
+        Err(ThreadStoreError::InvalidRequest { .. })
+    ));
+    let after_anchor = store
+        .list_items(item_params(Some(ListItemsPosition::ItemAnchor {
+            item_id: "new-user".to_string(),
+        })))
+        .await
+        .expect("page after visible anchor");
+    assert_eq!(
+        after_anchor
+            .items
+            .iter()
+            .map(|item| item.item_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["new-agent"]
+    );
+    store.shutdown_thread(thread_id).await.expect("shutdown");
+}
 
 #[tokio::test]
 async fn paginated_history_without_state_db_does_not_initialize_sqlite() {
@@ -254,6 +530,7 @@ async fn split_homes_support_backfill_listing_and_paginated_history() {
 
     let turns = store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: false,
             cursor: None,
@@ -1911,6 +2188,7 @@ WHERE thread_id = ? AND turn_id = ?
 
     let summary = store
         .list_turns(ListTurnsParams {
+            history_window: None,
             thread_id,
             include_archived: false,
             cursor: None,
@@ -2345,6 +2623,124 @@ async fn catch_up_skips_invalid_complete_suffixes_and_projects_later_history() {
     }
 }
 
+// Merge-safety anchor: observing checkpoints must not change projection batches or their checkpoints.
+#[tokio::test]
+async fn accepted_record_observer_preserves_projection_batches() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist session metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    let mut suffix = format!(
+        "{}\n{{\"timestamp\":\"2026-07-16T00:00:00.000Z\",\"ordinal\":90,\"type\":\"unknown_future_item\",\"payload\":{{}}}}\n{}\n{}\n",
+        rollout_line(Some(1), turn_started("first")),
+        rollout_line(Some(1), turn_started("duplicate")),
+        rollout_line(Some(2), turn_started("second")),
+    );
+    for ordinal in 3..=260 {
+        suffix.push_str(&format!(
+            "{}\n",
+            rollout_line(Some(ordinal), turn_started("continuation"))
+        ));
+    }
+    append_suffix(&path, &suffix);
+    let rollout = super::ProjectionRollout {
+        path,
+        reads: Default::default(),
+    };
+    let read = |purpose| super::ProjectionRead {
+        start_offset: 0,
+        expected_ordinal: 0,
+        thread_id,
+        subagent_history_start_ordinal: None,
+        end_byte_offset: None,
+        purpose,
+    };
+    let mut baseline = Vec::new();
+    super::read_projection_batches(
+        &rollout,
+        read(super::ProjectionReadPurpose::Materialization),
+        || false,
+        |_ordinal, _byte_offset, _item| {},
+        |batch, offset| {
+            baseline.push((batch, offset));
+            Ok(())
+        },
+    )
+    .expect("read projection batches");
+
+    let mut observed = Vec::new();
+    let mut ordinals = Vec::new();
+    super::read_projection_batches(
+        &rollout,
+        read(super::ProjectionReadPurpose::CheckpointQuery),
+        || false,
+        |ordinal, _byte_offset, item| {
+            if matches!(item, RolloutItem::EventMsg(_)) {
+                ordinals.push(ordinal);
+            }
+        },
+        |batch, offset| {
+            observed.push((batch, offset));
+            Ok(())
+        },
+    )
+    .expect("read with observer");
+    assert_eq!(ordinals, (1..=260).collect::<Vec<_>>());
+    assert!(baseline.len() > 1);
+    assert_eq!(baseline.len(), observed.len());
+    for ((baseline_batch, baseline_offset), (observed_batch, observed_offset)) in
+        baseline.into_iter().zip(observed)
+    {
+        assert_eq!(baseline_offset, observed_offset);
+        assert_eq!(baseline_batch.len(), observed_batch.len());
+        for (baseline_step, observed_step) in baseline_batch.into_iter().zip(observed_batch) {
+            match (baseline_step, observed_step) {
+                (
+                    super::RolloutProjectionStep::Line(baseline),
+                    super::RolloutProjectionStep::Line(observed),
+                ) => {
+                    assert_eq!(baseline.ordinal, observed.ordinal);
+                    assert_eq!(baseline.start_byte_offset, observed.start_byte_offset);
+                    assert_eq!(baseline.end_byte_offset, observed.end_byte_offset);
+                    assert_eq!(
+                        baseline.fallback_created_at_ms,
+                        observed.fallback_created_at_ms
+                    );
+                    assert_eq!(baseline.changes, observed.changes);
+                    assert_eq!(
+                        serde_json::to_value(baseline.realtime_item).expect("serialize baseline"),
+                        serde_json::to_value(observed.realtime_item).expect("serialize observed"),
+                    );
+                }
+                (
+                    super::RolloutProjectionStep::SkippedOrdinalRange {
+                        start_ordinal: baseline_start,
+                        end_ordinal_exclusive: baseline_end,
+                    },
+                    super::RolloutProjectionStep::SkippedOrdinalRange {
+                        start_ordinal: observed_start,
+                        end_ordinal_exclusive: observed_end,
+                    },
+                ) => {
+                    assert_eq!(
+                        (baseline_start, baseline_end),
+                        (observed_start, observed_end)
+                    );
+                }
+                _ => panic!("projection step kind changed"),
+            }
+        }
+    }
+}
+
 #[tokio::test]
 async fn jsonl_failure_does_not_create_projection_database() {
     let home = TempDir::new().expect("temp dir");
@@ -2532,11 +2928,16 @@ async fn paused_projection_releases_writer_and_retains_progress_when_stopped() {
                 path: rollout_path.clone(),
                 reads: Default::default(),
             },
-            before.0 as u64,
-            before.1 as u64,
-            thread_id,
-            /*subagent_history_start_ordinal*/ None,
+            super::ProjectionRead {
+                start_offset: before.0 as u64,
+                expected_ordinal: before.1 as u64,
+                thread_id,
+                subagent_history_start_ordinal: None,
+                end_byte_offset: None,
+                purpose: super::ProjectionReadPurpose::Materialization,
+            },
             || false,
+            |_ordinal, _byte_offset, _item| {},
             |projections, next_offset| {
                 assert!(
                     sender
@@ -2729,11 +3130,16 @@ async fn blank_and_rejected_rollout_lines_advance_projection() {
                 path: rollout_path.clone(),
                 reads: Default::default(),
             },
-            /*start_offset*/ 0,
-            /*expected_ordinal*/ 0,
-            thread_id,
-            /*subagent_history_start_ordinal*/ None,
+            super::ProjectionRead {
+                start_offset: 0,
+                expected_ordinal: 0,
+                thread_id,
+                subagent_history_start_ordinal: None,
+                end_byte_offset: None,
+                purpose: super::ProjectionReadPurpose::Materialization,
+            },
             || checks.replace(checks.get() + 1) >= 6,
+            |_ordinal, _byte_offset, _item| {},
             |_batch, _next_offset| Ok(()),
         )
         .is_err()

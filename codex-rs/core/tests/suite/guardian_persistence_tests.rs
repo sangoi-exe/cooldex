@@ -14,6 +14,7 @@ use codex_protocol::protocol::ThreadSource;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::AppendThreadItemsParams;
+use codex_thread_store::AppendThreadItemsResult;
 use codex_thread_store::ArchiveThreadParams;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::DeleteThreadParams;
@@ -79,7 +80,7 @@ impl ThreadStore for GatedReviewerStore {
 
     delegate_store_methods! {
         fn resume_thread(params: ResumeThreadParams) -> Arc<Vec<RolloutItem>>;
-        fn append_items(params: AppendThreadItemsParams) -> ();
+        fn append_items(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
         fn discard_thread(thread_id: ThreadId) -> ();
         fn load_history(params: LoadThreadHistoryParams) -> StoredThreadHistory;
         fn read_thread(params: ReadThreadParams) -> StoredThread;

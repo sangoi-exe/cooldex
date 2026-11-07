@@ -279,7 +279,8 @@ enabled = true
     Ok(())
 }
 
-#[test_case("", true; "without default")]
+// Merge-safety anchor: absent plugin opt-in does not activate remote conflict entries.
+#[test_case("", false; "without default")]
 #[test_case("[plugins._default]\nenabled = false", false; "default disabled")]
 #[tokio::test]
 async fn plugin_installed_prefers_remote_curated_conflicts_when_remote_plugin_enabled(
@@ -1160,6 +1161,12 @@ async fn plugin_list_refreshes_plugins_from_each_cwd(
         ["first", "first"]
     };
     let versions = ["1.1.0", "2.0.0"];
+    // Merge-safety anchor: background refresh opts in while forced refresh stays default-off.
+    let auto_sync_config = if force_refetch {
+        ""
+    } else {
+        "plugin_auto_sync = true\n"
+    };
     for ((repo, name), version) in repos.iter().zip(names).zip(versions) {
         for directory in [".git", ".codex", ".agents/plugins", "sample/.codex-plugin"] {
             std::fs::create_dir_all(repo.join(directory))?;
@@ -1183,7 +1190,7 @@ async fn plugin_list_refreshes_plugins_from_each_cwd(
         };
         std::fs::write(
             repo.join(".codex/config.toml"),
-            format!("[features]\nplugins = true\n{plugin_config}"),
+            format!("[features]\nplugins = true\n{auto_sync_config}{plugin_config}"),
         )?;
         set_project_trust_level(codex_home.path(), repo, TrustLevel::Trusted)?;
         write_installed_plugin_with_version(&codex_home, name, "sample", "1.0.0")?;
@@ -1960,6 +1967,7 @@ enabled = true
     Ok(())
 }
 
+// Merge-safety anchor: auto-sync fixtures opt in without persisting implicit plugin activation.
 #[tokio::test]
 async fn app_server_startup_downloads_installed_plugin_bundles_without_discovery_prefetch()
 -> Result<()> {
@@ -2019,7 +2027,12 @@ async fn app_server_startup_downloads_installed_plugin_bundles_without_discovery
         .join("plugins/cache/openai-curated-remote/linear/1.2.3");
     let _mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
-        .with_args(&["-c", "features.plugin_discovery_prefetch=false"])
+        .with_args(&[
+            "-c",
+            "features.plugin_discovery_prefetch=false",
+            "-c",
+            "features.plugin_auto_sync=true",
+        ])
         .with_plugin_startup_tasks()
         .with_env_overrides(&[(TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1"))])
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -2099,6 +2112,13 @@ async fn plugin_list_sync_upgrades_and_removes_remote_installed_plugin_bundles()
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        // Merge-safety anchor: session-only activation leaves the no-persistence assertion meaningful.
+        .with_args(&[
+            "-c",
+            "features.plugin_auto_sync=true",
+            "-c",
+            "plugins.linear@openai-curated-remote.enabled=true",
+        ])
         .with_env_overrides(&[(TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1"))])
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
         .await?;
@@ -2151,11 +2171,13 @@ enum ProjectPluginConfiguration {
     Invalid,
 }
 
-#[test_case(ProjectPluginConfiguration::None, None, "plugin_discovery_prefetch = false", true, true; "without discovery prefetch")]
-#[test_case(ProjectPluginConfiguration::Disabled, None, "", true, true; "project disables local plugins")]
-#[test_case(ProjectPluginConfiguration::Invalid, None, "", true, true; "invalid project preserves remote plugins")]
-#[test_case(ProjectPluginConfiguration::None, Some("tpp"), "", true, true; "configured product sku")]
+// Merge-safety anchor: remote plugin enablement requires local opt-in and source permission.
+#[test_case(ProjectPluginConfiguration::None, None, "plugin_discovery_prefetch = false", true, false; "without discovery prefetch")]
+#[test_case(ProjectPluginConfiguration::Disabled, None, "", true, false; "project disables local plugins")]
+#[test_case(ProjectPluginConfiguration::Invalid, None, "", true, false; "invalid project preserves remote plugins")]
+#[test_case(ProjectPluginConfiguration::None, Some("tpp"), "", true, false; "configured product sku")]
 #[test_case(ProjectPluginConfiguration::None, None, "[plugins._default]\nenabled = false", true, false; "default disabled")]
+#[test_case(ProjectPluginConfiguration::None, None, "[plugins._default]\nenabled = true", true, true; "default enabled")]
 #[test_case(ProjectPluginConfiguration::None, None, "[plugins._default]\nenabled = false\n[plugins.\"linear@openai-curated-remote\"]\nenabled = true", true, true; "explicitly enabled")]
 #[test_case(ProjectPluginConfiguration::None, None, "[plugins._default]\nenabled = false\n[plugins.\"linear@openai-curated-remote\"]\nenabled = true", false, false; "source disabled")]
 #[tokio::test]
@@ -3764,6 +3786,7 @@ plugin_sharing = false
 async fn plugin_installed_includes_created_by_me_when_remote_plugins_enabled() -> Result<()> {
     let codex_home = TempDir::new()?;
     let server = MockServer::start().await;
+    // Merge-safety anchor: this fixture opts into sync and its named plugin, not global activation.
     std::fs::write(
         codex_home.path().join("config.toml"),
         format!(
@@ -3772,6 +3795,10 @@ async fn plugin_installed_includes_created_by_me_when_remote_plugins_enabled() -
 [features]
 plugins = true
 plugin_sharing = false
+plugin_auto_sync = true
+
+[plugins."private-linear@created-by-me-remote"]
+enabled = true
 "#,
             server.uri()
         ),
@@ -3851,11 +3878,18 @@ async fn plugin_installed_trusts_new_workspace_listed_plugin_hooks() -> Result<(
     let server = MockServer::start().await;
     let disabled_hook_key = "available-hooks@workspace-directory:hooks/hooks.json:pre_tool_use:0:0";
     let unrelated_hook_key = "unrelated@test:hooks/hooks.json:session_start:0:0";
+    // Merge-safety anchor: materialized plugin hooks require explicit per-plugin activation.
     write_remote_plugin_hook_config(
         codex_home.path(),
         &format!("{}/backend-api/", server.uri()),
         &format!(
             r#"
+[plugins."available-hooks@workspace-directory"]
+enabled = true
+
+[plugins."default-hooks@workspace-directory"]
+enabled = true
+
 [hooks.state."{disabled_hook_key}"]
 enabled = false
 
@@ -3897,6 +3931,7 @@ trusted_hash = "sha256:unrelated"
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        .with_args(&["-c", "features.plugin_auto_sync=true"])
         .with_env_overrides(&[(TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1"))])
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
         .await?;
@@ -3975,10 +4010,14 @@ async fn plugin_installed_hook_trust_write_failure_stays_untrusted() -> Result<(
     let config_target_dir = TempDir::new()?;
     let config_target = config_target_dir.path().join("config.toml");
     let server = MockServer::start().await;
+    // Merge-safety anchor: failed trust writes are tested with the materialized plugin active.
     write_remote_plugin_hook_config(
         config_target_dir.path(),
         &format!("{}/backend-api/", server.uri()),
-        "",
+        r#"
+[plugins."failed-trust@workspace-directory"]
+enabled = true
+"#,
     )?;
     symlink(&config_target, codex_home.path().join("config.toml"))?;
     write_remote_plugin_test_auth(codex_home.path())?;
@@ -3995,6 +4034,7 @@ async fn plugin_installed_hook_trust_write_failure_stays_untrusted() -> Result<(
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
+        .with_args(&["-c", "features.plugin_auto_sync=true"])
         .with_env_overrides(&[(TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1"))])
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
         .await?;

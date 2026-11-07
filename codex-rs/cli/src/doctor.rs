@@ -37,6 +37,7 @@ use codex_config::ConfigLoadError;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_core::config::Config;
+use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
 use codex_core::config::LoaderOverrides;
 use codex_core::config::find_codex_home;
@@ -645,17 +646,22 @@ async fn load_config(
         ..config_overrides_from_interactive(interactive, arg0_paths)
     };
 
-    let config = crate::cloud_config::config_builder(
+    let builder = crate::cloud_config::config_builder(
         &root_config_overrides,
         LoaderOverrides::default(),
         overrides,
     )
-    .await?
-    .build()
-    .await
-    .context("failed to load Codex config")?;
+    .await?;
+    let config = build_doctor_config(builder)
+        .await
+        .context("failed to load Codex config")?;
     config.config_layer_stack.ensure_config_server_applied()?;
     Ok(config)
+}
+
+// Merge-safety anchor: doctor inspects configuration without creating the operational user appendix.
+async fn build_doctor_config(builder: ConfigBuilder) -> std::io::Result<Config> {
+    builder.observe_user_config(true).build().await
 }
 
 fn config_overrides_from_interactive(
@@ -3186,6 +3192,24 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     use super::*;
+
+    #[tokio::test]
+    async fn doctor_config_build_is_observational() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let main_path = home.path().join("config.toml");
+        let main = "model = 'example'\n[plugins.example]\nenabled = true\n";
+        std::fs::write(&main_path, main)?;
+        let builder = ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .fallback_cwd(Some(home.path().to_path_buf()));
+
+        build_doctor_config(builder).await?;
+
+        assert!(!codex_config::loader::user_config_appendix_path(home.path()).exists());
+        assert_eq!(std::fs::read_to_string(main_path)?, main);
+        Ok(())
+    }
 
     #[derive(Default)]
     struct RecordingProgress {

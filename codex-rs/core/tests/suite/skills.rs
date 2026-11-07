@@ -41,6 +41,7 @@ use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
 use pretty_assertions::assert_eq;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::Mutex;
 use tracing::Level;
@@ -62,6 +63,14 @@ impl SkillInvocationContributor for SkillInvocationRecorder {
                 .push((input.skill_resource.to_owned(), input.kind));
         })
     }
+}
+
+fn enable_test_skill(home: &Path, name: &str) {
+    std::fs::write(
+        home.join("config.toml"),
+        format!("[[skills.config]]\nname = '{name}'\nenabled = true\n"),
+    )
+    .expect("write fixture skill opt-in");
 }
 
 async fn write_repo_skill(
@@ -110,6 +119,7 @@ async fn user_turn_includes_skill_instructions() -> Result<()> {
     extensions.skill_invocation_contributor(recorder.clone());
     let mut builder = test_codex()
         .with_extensions(Arc::new(extensions.build()))
+        .with_pre_build_hook(|home| enable_test_skill(home, "demo"))
         .with_workspace_setup(move |cwd, fs| async move {
             write_repo_skill(cwd, fs, "demo", "demo skill", skill_body).await
         });
@@ -221,9 +231,11 @@ async fn history_injection_skips_skill_discovery_after_initial_context() -> Resu
     let take_logs = || String::from_utf8(std::mem::take(&mut *buffer.lock().unwrap()));
 
     let server = start_mock_server().await;
-    let mut builder = test_codex().with_workspace_setup(|cwd, fs| async move {
-        write_repo_skill(cwd, fs, "demo", "demo skill", SKILL_BODY).await
-    });
+    let mut builder = test_codex()
+        .with_pre_build_hook(|home| enable_test_skill(home, "demo"))
+        .with_workspace_setup(|cwd, fs| async move {
+            write_repo_skill(cwd, fs, "demo", "demo skill", SKILL_BODY).await
+        });
     let test = builder.build_with_auto_env(&server).await?;
     let developer_message = |text: &str| ResponseItem::Message {
         status: None,
@@ -336,10 +348,15 @@ async fn user_turn_selects_symlinked_skill_by_advertised_discovery_path() -> Res
         max_context_tokens: config.skill_max_context_tokens,
         bundled_skills_enabled: false,
         cloud_skill_enabled: false,
+        skill_config_rules: codex_config::skill_config_rules_from_stack(
+            &config.config_layer_stack,
+            codex_config::SkillConfigPathIdentity::Configured,
+        ),
         shadow_selection_enabled: false,
     });
     let mut builder = test_codex()
         .with_extensions(Arc::new(extensions.build()))
+        .with_pre_build_hook(|home| enable_test_skill(home, "linked-demo"))
         .with_workspace_setup(move |cwd, _fs| async move {
             let source_skill_dir = cwd.join("shared-skills/linked-demo");
             let discovery_root = cwd.join(".agents/skills");
@@ -440,9 +457,11 @@ async fn idle_user_turn_includes_skill_instructions_in_the_first_request() -> Re
 
     let server = start_mock_server().await;
     let skill_body = "queued skill body";
-    let mut builder = test_codex().with_workspace_setup(move |cwd, fs| async move {
-        write_repo_skill(cwd, fs, "queued-demo", "queued demo skill", skill_body).await
-    });
+    let mut builder = test_codex()
+        .with_pre_build_hook(|home| enable_test_skill(home, "queued-demo"))
+        .with_workspace_setup(move |cwd, fs| async move {
+            write_repo_skill(cwd, fs, "queued-demo", "queued demo skill", skill_body).await
+        });
     let test = builder.build_with_auto_env(&server).await?;
     let skill_path = test
         .config

@@ -29,6 +29,9 @@ use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::ConfigEdit;
 use codex_app_server_protocol::ConfigLayerSource;
 use codex_app_server_protocol::ConfigReadParams;
+use codex_app_server_protocol::ConfigReadProjectTrust;
+use codex_app_server_protocol::ConfigReadProjectTrustDecision;
+use codex_app_server_protocol::ConfigReadProjectTrustSource;
 use codex_app_server_protocol::ConfigReadResponse;
 use codex_app_server_protocol::ConfigRequirementsReadResponse;
 use codex_app_server_protocol::ConfigValueWriteParams;
@@ -43,6 +46,7 @@ use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SandboxMode;
 use codex_app_server_protocol::ToolsV2;
 use codex_app_server_protocol::WriteStatus;
+use codex_config::loader::project_trust_key;
 use codex_core::config::set_project_trust_level;
 use codex_protocol::config_types::ToolExposureSurface;
 use codex_protocol::config_types::TrustLevel;
@@ -54,6 +58,7 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::collections::BTreeMap;
+use std::path::Path;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
@@ -66,6 +71,204 @@ fn write_config(codex_home: &TempDir, contents: &str) -> Result<()> {
         codex_home.path().join("config.toml"),
         contents,
     )?)
+}
+
+async fn read_project_trust(
+    app_server: &mut TestAppServer,
+    cwd: Option<&Path>,
+) -> Result<ConfigReadProjectTrust> {
+    let request_id = app_server
+        .send_config_read_request(ConfigReadParams {
+            include_layers: false,
+            cwd: cwd.map(|path| path.to_str().expect("test path is UTF-8").to_string()),
+        })
+        .await?;
+    let response: ConfigReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app_server.read_response(request_id)).await??;
+    Ok(response.project_trust)
+}
+
+#[test]
+fn config_read_project_trust_is_required() {
+    let response = json!({"config": {}, "origins": {}});
+    let error = serde_json::from_value::<ConfigReadResponse>(response.clone()).unwrap_err();
+    assert!(error.to_string().contains("projectTrust"));
+    let mut response = response;
+    response["projectTrust"] = json!({"type": "notEvaluated"});
+    assert_eq!(
+        serde_json::from_value::<ConfigReadResponse>(response)
+            .unwrap()
+            .project_trust,
+        ConfigReadProjectTrust::NotEvaluated,
+    );
+}
+
+#[test]
+fn config_read_project_trust_keeps_server_path_strings() -> Result<()> {
+    let response = json!({
+        "type": "evaluated",
+        "cwd": r"C:\work\project\child",
+        "isProjectless": false,
+        "admission": {
+            "trustLevel": null,
+            "source": null,
+            "trustTarget": r"C:\work\project",
+        },
+        "effective": {
+            "trustLevel": "untrusted",
+            "source": {"type": "project", "key": r"C:\work\project\child"},
+            "trustTarget": r"C:\work\project\child",
+        },
+    });
+    let parsed: ConfigReadProjectTrust = serde_json::from_value(response.clone())?;
+    assert_eq!(serde_json::to_value(parsed)?, response);
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_read_exposes_project_trust_admission_and_effective_decisions() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let workspace = TempDir::new()?;
+    let root = workspace.path().join("project");
+    let cwd = root.join("child");
+    let projectless_cwd = workspace.path().join("projectless");
+    std::fs::create_dir_all(root.join(".codex"))?;
+    std::fs::create_dir_all(cwd.join(".codex"))?;
+    std::fs::create_dir_all(&projectless_cwd)?;
+    std::fs::write(root.join(".project-root"), "")?;
+    let root_key = project_trust_key(&root);
+    let cwd_key = project_trust_key(&cwd);
+    let root_toml_key = toml::Value::String(root_key.clone());
+    let cwd_toml_key = toml::Value::String(cwd_key.clone());
+    let cwd_string = cwd.to_str().expect("test path is UTF-8").to_string();
+    let decision = |trust_level, source, trust_target: &str| ConfigReadProjectTrustDecision {
+        trust_level,
+        source,
+        trust_target: trust_target.to_string(),
+    };
+    let project_source = |key: &str| {
+        Some(ConfigReadProjectTrustSource::Project {
+            key: key.to_string(),
+        })
+    };
+    let evaluated = |admission, effective| ConfigReadProjectTrust::Evaluated {
+        cwd: cwd_string.clone(),
+        is_projectless: false,
+        admission,
+        effective,
+    };
+    let markers = "project_root_markers = ['.project-root']\n";
+    write_config(&codex_home, markers)?;
+    let mut app_server = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+
+    assert_eq!(
+        read_project_trust(&mut app_server, None).await?,
+        ConfigReadProjectTrust::NotEvaluated
+    );
+    let projectless_key = project_trust_key(&projectless_cwd);
+    let projectless_decision = decision(None, None, &projectless_key);
+    assert_eq!(
+        read_project_trust(&mut app_server, Some(&projectless_cwd)).await?,
+        ConfigReadProjectTrust::Evaluated {
+            cwd: projectless_cwd
+                .to_str()
+                .expect("test path is UTF-8")
+                .to_string(),
+            is_projectless: true,
+            admission: projectless_decision.clone(),
+            effective: projectless_decision,
+        },
+    );
+    let undecided = decision(None, None, &root_key);
+    assert_eq!(
+        read_project_trust(&mut app_server, Some(&cwd)).await?,
+        evaluated(undecided.clone(), undecided)
+    );
+
+    write_config(
+        &codex_home,
+        &format!("{markers}[projects]\ntrust_level = 'trusted'\n"),
+    )?;
+    let global_trusted = decision(
+        Some(TrustLevel::Trusted),
+        Some(ConfigReadProjectTrustSource::GlobalDefault),
+        &root_key,
+    );
+    assert_eq!(
+        read_project_trust(&mut app_server, Some(&cwd)).await?,
+        evaluated(global_trusted.clone(), global_trusted)
+    );
+
+    write_config(
+        &codex_home,
+        &format!(
+            "{markers}[projects]\ntrust_level = 'trusted'\n[projects.{root_toml_key}]\ntrust_level = 'untrusted'\n"
+        ),
+    )?;
+    let explicit_untrusted = decision(
+        Some(TrustLevel::Untrusted),
+        project_source(&root_key),
+        &root_key,
+    );
+    assert_eq!(
+        read_project_trust(&mut app_server, Some(&cwd)).await?,
+        evaluated(explicit_untrusted.clone(), explicit_untrusted)
+    );
+
+    write_config(
+        &codex_home,
+        &format!(
+            "{markers}[projects]\ntrust_level = 'untrusted'\n[projects.{root_toml_key}]\ntrust_level = 'trusted'\n"
+        ),
+    )?;
+    std::fs::write(
+        root.join(".codex/config.toml"),
+        format!("[projects.{cwd_toml_key}]\ntrust_level = 'untrusted'\n"),
+    )?;
+    let admission = decision(
+        Some(TrustLevel::Trusted),
+        project_source(&root_key),
+        &root_key,
+    );
+    let effective = decision(
+        Some(TrustLevel::Untrusted),
+        project_source(&cwd_key),
+        &cwd_key,
+    );
+    assert_eq!(
+        read_project_trust(&mut app_server, Some(&cwd)).await?,
+        evaluated(admission, effective)
+    );
+
+    write_config(
+        &codex_home,
+        &format!(
+            "{markers}[projects]\ntrust_level = 'trusted'\n[projects.{cwd_toml_key}]\ntrust_level = 'untrusted'\n"
+        ),
+    )?;
+    std::fs::write(
+        root.join(".codex/config.toml"),
+        format!("[projects.{cwd_toml_key}]\ntrust_level = 'trusted'\n"),
+    )?;
+    let admission = decision(
+        Some(TrustLevel::Untrusted),
+        project_source(&cwd_key),
+        &cwd_key,
+    );
+    let effective = decision(
+        Some(TrustLevel::Trusted),
+        project_source(&cwd_key),
+        &cwd_key,
+    );
+    assert_eq!(
+        read_project_trust(&mut app_server, Some(&cwd)).await?,
+        evaluated(admission, effective)
+    );
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -883,6 +1086,7 @@ sandbox_mode = "workspace-write"
         config,
         origins,
         layers,
+        ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
     assert_eq!(config.model.as_deref(), Some("gpt-user"));
@@ -936,6 +1140,7 @@ allowed_domains = ["example.com"]
         config,
         origins,
         layers,
+        ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
     let tools = config.tools.expect("tools present");
@@ -1430,6 +1635,7 @@ enabled = false
         config,
         origins,
         layers,
+        ..
     } = serde_json::from_value(response)?;
 
     assert_eq!(
@@ -1799,6 +2005,7 @@ writable_roots = [{}]
         config,
         origins,
         layers,
+        ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
 
     assert_eq!(config.model.as_deref(), Some("gpt-system"));

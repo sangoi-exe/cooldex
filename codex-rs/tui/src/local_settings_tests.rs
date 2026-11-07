@@ -254,6 +254,62 @@ fast_default_opt_out = true
 }
 
 #[tokio::test]
+// Merge-safety anchor: bootstrap and runtime-config routes preserve the resume-window preference without changing adjacent settings.
+async fn resume_from_last_compaction_survives_both_local_settings_routes() -> anyhow::Result<()> {
+    for (config_text, expected, expected_auto_apply) in [
+        ("", false, false),
+        ("[tui]\nsafety_buffering_auto_apply = true\n", false, true),
+        (
+            "[tui]\nsafety_buffering_auto_apply = true\nresume_from_last_compaction = false\n",
+            false,
+            true,
+        ),
+        (
+            "[tui]\nsafety_buffering_auto_apply = true\nresume_from_last_compaction = true\n",
+            true,
+            true,
+        ),
+    ] {
+        let home = tempfile::tempdir()?;
+        std::fs::write(home.path().join("config.toml"), config_text)?;
+        let home_path = AbsolutePathBuf::from_absolute_path(home.path())?;
+        let loader_overrides = LoaderOverrides {
+            ignore_project_config: true,
+            ..LoaderOverrides::without_managed_config_for_tests()
+        };
+        let config = ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .fallback_cwd(Some(home.path().to_path_buf()))
+            .strict_config(true)
+            .loader_overrides(loader_overrides.clone())
+            .build()
+            .await?;
+        let bootstrap = crate::legacy_core::config::load_config_toml_with_layer_stack(
+            home.path(),
+            Some(&home_path),
+            Vec::new(),
+            codex_config::ConfigLoadOptions {
+                loader_overrides,
+                strict_config: true,
+                ..Default::default()
+            },
+        )
+        .await?;
+        for settings in [
+            LocalSettings::from_bootstrap(&bootstrap, config.codex_home.clone())?,
+            LocalSettings::from(&config),
+        ] {
+            assert_eq!(settings.tui.resume_from_last_compaction, expected);
+            assert_eq!(
+                settings.tui.safety_buffering_auto_apply,
+                expected_auto_apply
+            );
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn copy_on_select_respects_terminal_defaults_and_config_overrides() -> anyhow::Result<()> {
     for (configured, launch_override, expected) in [
         (None, None, CopyOnSelect::Auto),

@@ -363,6 +363,7 @@ pub(crate) enum AppEvent {
     /// Run the existing fork action after selection events have been processed.
     ForkAgentsOverviewThreadReady {
         thread_id: ThreadId,
+        trust: Option<crate::config_update::ProjectTrustObservation>,
     },
     /// Rename a task directly from the shared dashboard.
     RenameAgentsOverviewThread {
@@ -726,7 +727,7 @@ pub(crate) enum AppEvent {
     },
     FinishPromptRevert {
         thread_id: ThreadId,
-        nth_user_message: usize,
+        nth_user_message: Option<usize>,
     },
 
     /// Request to exit the application.

@@ -187,6 +187,7 @@ async fn emit_legacy_events(session: &Session, turn: &TurnContext, legacy_events
         session
             .send_event_raw(Event {
                 id: turn.sub_id.clone(),
+                rollout_origin: None,
                 msg,
             })
             .await;

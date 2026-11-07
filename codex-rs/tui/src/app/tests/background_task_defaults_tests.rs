@@ -726,6 +726,13 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         approvals_reviewer: Some(ApprovalsReviewer::User),
         display_label: "server-only".into(),
     };
+    let sandbox_choices = crate::app_server_session::SandboxLaunchChoices::from_launch(
+        &[("sandbox_mode".into(), "workspace-write".into())],
+        &ConfigOverrides {
+            sandbox_mode: Some(codex_protocol::config_types::SandboxMode::DangerFullAccess),
+            ..Default::default()
+        },
+    );
     let started = server
         .start_thread_with_session_start_source(
             &app.local_settings,
@@ -733,8 +740,17 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
             /*session_start_source*/ None,
             /*remote_cwd_override*/ None,
             Some(&selection),
+            &sandbox_choices,
         )
         .await?;
+    assert_eq!(
+        started
+            .session
+            .active_permission_profile
+            .as_ref()
+            .map(|profile| profile.id.as_str()),
+        Some("server-only")
+    );
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.runtime_permission_profile_override = Some(
@@ -749,7 +765,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
             .config_ref()
             .permissions
             .active_permission_profile(),
-        None
+        Some(ActivePermissionProfile::new(":workspace"))
     );
     let thread_id = app.chat_widget.thread_id().expect("new session");
     let other = server.start_thread(&app.config).await?.session.thread_id;

@@ -43,8 +43,311 @@ use tokio_tungstenite::tungstenite::Error as WebSocketError;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::error::ProtocolError;
 
+#[tokio::test]
+async fn overview_fork_delivers_trust_only_to_the_attached_fork() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let (mut server, _, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let original = server.start_thread(&app.config).await?;
+    let source = original.session.thread_id;
+    let source_cwd = original.session.cwd.to_path_buf();
+    app.enqueue_primary_thread_session(original.session, original.turns)
+        .await?;
+    let item = serde_json::from_str(
+        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"saved history"}]}"#,
+    )?;
+    server.thread_inject_items(source, vec![item]).await?;
+    while events.try_recv().is_ok() {}
+
+    app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::ForkAgentsOverviewThreadReady {
+            thread_id: ThreadId::new(),
+            trust: Some(crate::config_update::ProjectTrustObservation::known(
+                vec!["cancelled fork trust notice".to_string()],
+                source_cwd.clone(),
+            )),
+        },
+    )
+    .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(source));
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+        event,
+        AppEvent::InsertHistoryCell(cell)
+            if lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains("cancelled fork trust notice")
+    )));
+
+    app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::ForkAgentsOverviewThreadReady {
+            thread_id: source,
+            trust: Some(crate::config_update::ProjectTrustObservation::known(
+                vec!["attached fork trust notice".to_string()],
+                source_cwd,
+            )),
+        },
+    )
+    .await?;
+    assert!(
+        app.current_displayed_thread_id()
+            .is_some_and(|thread_id| thread_id != source)
+    );
+    assert_eq!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) =>
+                    Some(lines_to_single_string(&cell.display_lines(/*width*/ 100),)),
+                _ => None,
+            })
+            .filter(|message| message.contains("attached fork trust notice"))
+            .count(),
+        1
+    );
+    server.shutdown().await?;
+    proxy.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn working_directory_and_overview_report_existing_effective_trust_after_attach() -> Result<()>
+{
+    let fixture = tempdir()?;
+    let home = fixture.path().join("home");
+    let source = fixture.path().join("source");
+    let project = fixture.path().join("project");
+    let destination = project.join("child");
+    std::fs::create_dir_all(&home)?;
+    std::fs::create_dir_all(&source)?;
+    std::fs::create_dir_all(project.join(".git"))?;
+    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::create_dir_all(project.join(".codex"))?;
+    std::fs::create_dir_all(destination.join(".codex"))?;
+    let key = toml::Value::String(codex_config::loader::project_trust_key(&destination));
+    std::fs::write(
+        home.join("config.toml"),
+        format!(
+            "[projects]\ntrust_level = 'trusted'\n[projects.{key}]\ntrust_level = 'untrusted'\n"
+        ),
+    )?;
+    std::fs::write(
+        project.join(".codex/config.toml"),
+        format!("[projects.{key}]\ntrust_level = 'trusted'\n"),
+    )?;
+
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    app.config.codex_home = home.clone().abs();
+    app.config.sqlite = SqliteConfig::new_for_testing(home.abs());
+    app.config.cwd = source.clone().abs();
+    let (mut server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let started = server.start_thread(&app.config).await?;
+    let source_id = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    while events.try_recv().is_ok() {}
+    requests.lock().unwrap().clear();
+
+    app.change_working_directory(&mut tui, &mut server, destination.clone().abs())
+        .await;
+    assert!(
+        app.current_displayed_thread_id()
+            .is_some_and(|thread_id| thread_id != source_id)
+    );
+    assert_eq!(app.config.cwd.as_path(), destination);
+    let notices = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                Some(lines_to_single_string(&cell.display_lines(/*width*/ 200)))
+            }
+            _ => None,
+        })
+        .filter(|message| message.contains("Project trust differs"))
+        .collect::<Vec<_>>();
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("admission is untrusted"));
+    assert!(notices[0].contains("effective trust is trusted"));
+    let destination_reads = requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|request| {
+            matches!(
+                &request.id,
+                AppServerRequestId::String(id)
+                    if id.starts_with("tui-project-trust-read-") || id.starts_with("tui-config-read-")
+            ) && request.params.as_ref().is_some_and(|params| {
+                params["cwd"] == destination.display().to_string()
+            })
+        })
+        .count();
+    assert_eq!(destination_reads, 1);
+
+    let target = server.start_thread(&app.config).await?;
+    let target_id = target.session.thread_id;
+    app.agents_overview.blank_sessions.insert(target_id, target);
+    while events.try_recv().is_ok() {}
+    let (_, deferred_for_fork) = app
+        .select_agents_overview_thread(&mut tui, &mut server, target_id)
+        .await?;
+    assert!(deferred_for_fork.is_none());
+    assert_eq!(app.current_displayed_thread_id(), Some(target_id));
+    assert_eq!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) =>
+                    Some(lines_to_single_string(&cell.display_lines(/*width*/ 200),)),
+                _ => None,
+            })
+            .filter(|message| message.contains("Project trust differs"))
+            .count(),
+        1
+    );
+
+    let fork_source = server.start_thread(&app.config).await?;
+    let fork_source_id = fork_source.session.thread_id;
+    let item = serde_json::from_str(
+        r#"{"type":"message","role":"assistant","content":[{"type":"output_text","text":"fork source"}]}"#,
+    )?;
+    server
+        .thread_inject_items(fork_source_id, vec![item])
+        .await?;
+    app.agents_overview
+        .blank_sessions
+        .insert(fork_source_id, fork_source);
+    while events.try_recv().is_ok() {}
+    app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::ForkAgentsOverviewThread {
+            thread_id: fork_source_id,
+        },
+    )
+    .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(fork_source_id));
+    let mut ready = None;
+    for event in std::iter::from_fn(|| events.try_recv().ok()) {
+        match event {
+            AppEvent::InsertHistoryCell(cell) => assert!(
+                !lines_to_single_string(&cell.display_lines(/*width*/ 200))
+                    .contains("Project trust differs")
+            ),
+            event @ AppEvent::ForkAgentsOverviewThreadReady { .. } => ready = Some(event),
+            _ => {}
+        }
+    }
+    app.handle_event(
+        &mut tui,
+        &mut server,
+        ready.expect("overview fork continuation"),
+    )
+    .await?;
+    assert!(
+        app.current_displayed_thread_id()
+            .is_some_and(|thread_id| thread_id != fork_source_id)
+    );
+    assert_eq!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) =>
+                    Some(lines_to_single_string(&cell.display_lines(/*width*/ 200),)),
+                _ => None,
+            })
+            .filter(|message| message.contains("Project trust differs"))
+            .count(),
+        1
+    );
+
+    server.shutdown().await?;
+    proxy.abort();
+    Ok(())
+}
+
 pub(super) type RecordedRequests = Arc<Mutex<Vec<JSONRPCRequest>>>;
 pub(super) type RecordingAppServer = (AppServerSession, RecordedRequests, JoinHandle<Result<()>>);
+
+#[tokio::test]
+async fn remote_new_session_preserves_actual_sandbox_choices_not_restored_defaults() -> Result<()> {
+    use codex_protocol::config_types::SandboxMode;
+
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let (mut server, requests, proxy) = start_recording_remote_app_server(&app.config).await?;
+    app.app_server_target = AppServerTarget::Remote {
+        endpoint: crate::RemoteAppServerEndpoint::WebSocket {
+            websocket_url: "ws://127.0.0.1:1".into(),
+            auth_token: None,
+        },
+    };
+    let initial = server.start_thread(&app.config).await?;
+    app.enqueue_primary_thread_session(initial.session, initial.turns)
+        .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.pause_events();
+    app.runtime_permission_profile_override = Some(
+        RuntimePermissionProfileOverride::from_restored_config(&app.config),
+    );
+    app.start_fresh_session(
+        &mut tui,
+        &mut server,
+        /*session_start_source*/ None,
+        /*initial_user_message*/ None,
+        /*new_thread_name*/ None,
+    )
+    .await;
+    app.runtime_permission_profile_override = None;
+    app.harness_overrides.sandbox_mode = Some(SandboxMode::DangerFullAccess);
+    app.start_fresh_session(
+        &mut tui,
+        &mut server,
+        /*session_start_source*/ None,
+        /*initial_user_message*/ None,
+        /*new_thread_name*/ None,
+    )
+    .await;
+    app.harness_overrides.sandbox_mode = None;
+    let mut selected = app.config.clone();
+    selected
+        .permissions
+        .set_permission_profile(PermissionProfile::read_only())?;
+    app.runtime_permission_profile_override =
+        Some(RuntimePermissionProfileOverride::from_config(&selected));
+    app.start_fresh_session(
+        &mut tui,
+        &mut server,
+        /*session_start_source*/ None,
+        /*initial_user_message*/ None,
+        /*new_thread_name*/ None,
+    )
+    .await;
+    let starts = recorded_params(&requests, "thread/start");
+    assert_eq!(starts.len(), 4);
+    assert_eq!(
+        starts
+            .iter()
+            .map(|params| params["sandbox"].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            serde_json::Value::Null,
+            serde_json::Value::Null,
+            serde_json::json!("danger-full-access"),
+            serde_json::json!("read-only")
+        ]
+    );
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
 
 // Merge-safety anchor: the shared recording-proxy disconnect predicate includes Windows ConnectionAborted when unread settings are pending at shutdown.
 fn is_recording_client_disconnect(error: &WebSocketError) -> bool {
@@ -2642,6 +2945,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
                 cursor: Some(ThreadItemsListCursor::Opaque(cursor.clone())),
                 limit: Some(crate::app_server_session::HISTORY_ITEM_PAGE_LIMIT),
                 sort_direction: Some(SortDirection::Desc),
+                history_window: None,
             },
         })
         .await?;
@@ -4777,7 +5081,8 @@ async fn changing_directory_preserves_project_trust_permissions_history_and_hook
     let approval = app.config.permissions.approval_policy.value();
     assert_eq!(approval, AskForApproval::UnlessTrusted.to_core());
     assert_eq!(rec(req, "thread/fork")[0]["approvalPolicy"], "untrusted");
-    let warning = "Project-local config, hooks, and exec policies are disabled";
+    let warning =
+        "Project configuration from the following folders was not loaded during discovery.";
     assert!(history().iter().any(|line| line.contains(warning)));
     let untrusted_permissions = app.config.permissions.permission_profile().clone();
     app.change_working_directory(&mut tui, &mut server, trusted.clone().abs())

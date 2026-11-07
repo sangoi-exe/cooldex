@@ -1,5 +1,6 @@
 //! Public history requests preserve bounded metadata loading, cursor ownership and retry settings.
 
+use super::disconnect::serve_reconnect_requests;
 use super::session_lifecycle_requests::recorded_params;
 use super::session_lifecycle_requests::start_recording_app_server;
 use super::*;
@@ -26,6 +27,393 @@ use codex_protocol::user_input::UserInput as CoreUserInput;
 use codex_state::SqliteConfig;
 use pretty_assertions::assert_eq;
 use pretty_assertions::assert_ne;
+use serde_json::json;
+use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn windowed_resume_reuses_full_seed_and_keeps_fixed_context_on_pages() -> Result<()> {
+    let (mut app, _, _) = make_test_app_with_channels().await;
+    app.local_settings.transcript_mode = TranscriptMode::Terminal;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
+    let id = ThreadId::new();
+    let cwd = app.config.cwd.clone();
+    let fixed = json!({"checkpoint": null, "excludedItems": []});
+    let later = json!({"checkpoint": {"rolloutId": id, "byteOffset": 123, "ordinal": 3}, "excludedItems": []});
+    let seed = test_turn(
+        "seed",
+        TurnStatus::InProgress,
+        ["seed-old", "seed-new", "live-only"]
+            .into_iter()
+            .map(|id| ThreadItemPayload::UserMessage {
+                id: id.into(),
+                client_id: None,
+                content: vec![UserInput::Text {
+                    text: id.into(),
+                    text_elements: Vec::new(),
+                }],
+            })
+            .collect(),
+    );
+    let older = test_turn("older", TurnStatus::Completed, Vec::new());
+    let older_item = ThreadItem::untimed(ThreadItemPayload::UserMessage {
+        id: "older-item".into(),
+        client_id: None,
+        content: vec![UserInput::Text {
+            text: "older".into(),
+            text_elements: Vec::new(),
+        }],
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut resumes = 0;
+        serve_reconnect_requests(tokio_tungstenite::accept_async(stream).await?, |request| {
+            let params = request.params.unwrap_or_default();
+            let response = match request.method.as_str() {
+                "thread/read" => {
+                    assert_ne!(params["includeTurns"], true);
+                    json!({"result": {"thread": {
+                        "id": id, "sessionId": id, "preview": "", "ephemeral": false,
+                        "historyMode": "paginated", "modelProvider": "test-provider",
+                        "createdAt": 1, "updatedAt": 2, "status": {"type": "idle"},
+                        "cwd": cwd, "cliVersion": "0.0.0", "source": "cli", "turns": []
+                    }}})
+                }
+                "thread/resume" => {
+                    resumes += 1;
+                    let window = match resumes {
+                        1 | 2 => { assert!(params["historyWindow"].is_null()); None }
+                        3 => { assert_eq!(params["historyWindow"], json!({"type": "latestCompaction"})); Some(fixed.clone()) }
+                        4 => { assert_eq!(params["historyWindow"], json!({"type": "resolved", "window": fixed})); Some(fixed.clone()) }
+                        5..=7 => { assert_eq!(params["historyWindow"], json!({"type": "latestCompaction"})); Some(later.clone()) }
+                        _ => panic!("unexpected resume"),
+                    };
+                    let initial = if resumes <= 2 {
+                        assert!(params["initialTurnsPage"].is_null());
+                        None
+                    } else {
+                        assert_eq!(params["initialTurnsPage"], json!({"limit": 5, "sortDirection": "desc", "itemsView": "full"}));
+                        if resumes == 7 {
+                            Some(json!({"data": [], "nextCursor": null, "backwardsCursor": null}))
+                        } else {
+                            Some(json!({"data": [seed], "nextCursor": "turn-next", "backwardsCursor": null}))
+                        }
+                    };
+                    json!({"result": {
+                        "thread": {"id": id, "sessionId": id, "preview": "", "ephemeral": false,
+                            "historyMode": "paginated", "modelProvider": "test-provider", "createdAt": 1,
+                            "updatedAt": 2, "status": {"type": "idle"}, "cwd": cwd,
+                            "cliVersion": "0.0.0", "source": "cli", "turns": []},
+                        "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
+                        "approvalPolicy": "never", "approvalsReviewer": "user",
+                        "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null,
+                        "historyWindow": if resumes == 6 { None } else { window },
+                        "initialTurnsPage": initial, "itemsBackwardsCursor": if resumes <= 2 || resumes == 7 { None } else { Some("item-start") }
+                    }})
+                }
+                "thread/turns/list" if params["historyWindow"].is_null() =>
+                    json!({"result": {"data": [], "nextCursor": null, "backwardsCursor": null}}),
+                "thread/turns/list" => {
+                    assert_eq!(params["historyWindow"], fixed);
+                    assert_eq!(params["cursor"], "turn-next");
+                    json!({"result": {"data": [older], "nextCursor": null, "backwardsCursor": null}})
+                }
+                "thread/items/list" if params["historyWindow"].is_null() =>
+                    json!({"result": {"data": [], "nextCursor": null, "backwardsCursor": null}}),
+                "thread/items/list" => {
+                    assert_eq!(params["historyWindow"], fixed);
+                    assert_eq!(params["cursor"], "item-start");
+                    json!({"result": {"data": [
+                        {"turnId": "seed", "item": seed.items[1], "startedAtMs": null, "completedAtMs": null},
+                        {"turnId": "seed", "item": seed.items[0], "startedAtMs": null, "completedAtMs": null},
+                        {"turnId": "older", "item": older_item, "startedAtMs": null, "completedAtMs": null}
+                    ], "nextCursor": null, "backwardsCursor": null}})
+                }
+                method => panic!("unexpected history request: {method}"),
+            };
+            std::future::ready(Some(response))
+        }).await
+    });
+    let mut session = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        crate::connect_remote_app_server(endpoint).await?,
+        crate::app_server_session::ThreadParamsMode::Remote,
+    );
+    session
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+        )
+        .await?;
+    app.local_settings.tui.resume_from_last_compaction = true;
+    assert!(
+        session
+            .refresh_history_after_prompt_edit(&app.local_settings, app.config.clone(), id)
+            .await?
+            .is_none()
+    );
+    session
+        .reattach_thread(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+        )
+        .await?;
+    assert_eq!(session.thread_history_window(id), None);
+    let mut started = session
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+        )
+        .await?;
+    assert_eq!(
+        started
+            .turns
+            .iter()
+            .flat_map(|turn| turn.items.iter().map(ThreadItem::id))
+            .collect::<Vec<_>>(),
+        vec!["seed-old", "seed-new", "live-only"]
+    );
+    assert!(session.has_older_history(id));
+    app.local_settings.tui.resume_from_last_compaction = false;
+    assert!(
+        session
+            .refresh_history_after_prompt_edit(&app.local_settings, app.config.clone(), id)
+            .await?
+            .is_none()
+    );
+    let (tx, mut events) = tokio::sync::mpsc::unbounded_channel();
+    app.app_event_tx = crate::app_event_sender::AppEventSender::new(tx);
+    assert!(app.request_older_history_page(&mut session, id));
+    let event = tokio::time::timeout(Duration::from_secs(5), events.recv())
+        .await?
+        .expect("older page");
+    let AppEvent::OlderThreadHistoryLoaded { cursor, result, .. } = event else {
+        panic!("expected older page")
+    };
+    let items = session
+        .apply_older_history_page(
+            id,
+            &cursor,
+            result.map_err(color_eyre::eyre::Report::msg)?,
+            &mut started.turns,
+        )
+        .await?;
+    assert_eq!(
+        items.iter().map(ThreadItemPayload::id).collect::<Vec<_>>(),
+        vec!["older-item"]
+    );
+    assert_eq!(
+        started
+            .turns
+            .iter()
+            .flat_map(|turn| turn.items.iter().map(ThreadItem::id))
+            .collect::<Vec<_>>(),
+        vec!["older-item", "seed-old", "seed-new", "live-only"]
+    );
+    app.local_settings.tui.resume_from_last_compaction = false;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1_000);
+    let reattached = session
+        .reattach_thread(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+        )
+        .await?;
+    assert_eq!(
+        reattached
+            .turns
+            .iter()
+            .flat_map(|turn| turn.items.iter().map(ThreadItem::id))
+            .collect::<Vec<_>>(),
+        vec!["older-item", "seed-old", "seed-new", "live-only"]
+    );
+    assert_eq!(
+        serde_json::to_value(session.thread_history_window(id))?,
+        json!({"checkpoint": null, "excludedItems": []})
+    );
+    app.local_settings.tui.resume_from_last_compaction = true;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
+    session
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+        )
+        .await?;
+    let selected = session.thread_history_window(id);
+    assert!(
+        selected
+            .as_ref()
+            .and_then(|window| window.checkpoint)
+            .is_some()
+    );
+    app.local_settings.tui.resume_from_last_compaction = false;
+    assert!(
+        session
+            .refresh_history_after_prompt_edit(&app.local_settings, app.config.clone(), id)
+            .await
+            .is_err()
+    );
+    assert_eq!(session.thread_history_window(id), selected);
+    app.local_settings.tui.resume_from_last_compaction = true;
+    assert!(
+        session
+            .read_thread_for_viewing(&app.config, &app.local_settings, id)
+            .await
+            .is_err()
+    );
+    let empty = session
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+        )
+        .await?;
+    assert!(empty.turns.is_empty());
+    assert!(!session.has_older_history(id));
+    session.shutdown().await?;
+    let methods = server.await??;
+    assert_eq!(
+        methods
+            .iter()
+            .filter(|method| *method == "thread/items/list")
+            .count(),
+        4
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn windowed_legacy_resume_preserves_empty_and_full_history_without_item_pages() -> Result<()>
+{
+    for empty in [true, false] {
+        let (mut app, _, _) = make_test_app_with_channels().await;
+        app.local_settings.tui.resume_from_last_compaction = true;
+        let id = ThreadId::new();
+        let cwd = app.config.cwd.clone();
+        let window = json!({"checkpoint": null, "excludedItems": []});
+        let legacy_item = |id: &str| ThreadItemPayload::UserMessage {
+            id: id.into(),
+            client_id: None,
+            content: vec![UserInput::Text {
+                text: id.into(),
+                text_elements: Vec::new(),
+            }],
+        };
+        let latest = test_turn(
+            "latest",
+            TurnStatus::Completed,
+            vec![legacy_item("latest-item")],
+        );
+        let older = test_turn(
+            "older",
+            TurnStatus::Completed,
+            vec![legacy_item("older-item")],
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let endpoint = crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?;
+        let server = tokio::spawn(async move {
+            let (stream, _) = listener.accept().await?;
+            serve_reconnect_requests(tokio_tungstenite::accept_async(stream).await?, |request| {
+                let params = request.params.unwrap_or_default();
+                let response = match request.method.as_str() {
+                    "thread/read" => {
+                        assert_ne!(params["includeTurns"], true);
+                        json!({"result": {"thread": {
+                            "id": id, "sessionId": id, "preview": "", "ephemeral": false,
+                            "historyMode": "legacy",
+                            "modelProvider": "test-provider", "createdAt": 1, "updatedAt": 2,
+                            "status": {"type": "idle"}, "cwd": cwd, "cliVersion": "0.0.0",
+                            "source": "cli", "turns": []
+                        }}})
+                    }
+                    "thread/resume" => {
+                        assert_eq!(params["historyWindow"], json!({"type": "latestCompaction"}));
+                        assert_ne!(params["excludeTurns"], true);
+                        assert_eq!(params["initialTurnsPage"]["itemsView"], "full");
+                        json!({"result": {
+                            "thread": {"id": id, "sessionId": id, "preview": "", "ephemeral": false,
+                                "historyMode": "legacy", "modelProvider": "test-provider", "createdAt": 1,
+                                "updatedAt": 2, "status": {"type": "idle"}, "cwd": cwd,
+                                "cliVersion": "0.0.0", "source": "cli",
+                                "turns": if empty { vec![] } else { vec![older.clone(), latest.clone()] }},
+                            "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
+                            "approvalPolicy": "never", "approvalsReviewer": "user",
+                            "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null,
+                            "historyWindow": window,
+                            "initialTurnsPage": if empty {
+                                json!({"data": [], "nextCursor": null, "backwardsCursor": null})
+                            } else {
+                                json!({"data": [latest], "nextCursor": "older", "backwardsCursor": null})
+                            }
+                        }})
+                    }
+                    method => panic!("unexpected legacy history request: {method}"),
+                };
+                std::future::ready(Some(response))
+            }).await
+        });
+        let mut session = AppServerSession::new(
+            crate::backend_id::BackendId::new(),
+            crate::connect_remote_app_server(endpoint).await?,
+            crate::app_server_session::ThreadParamsMode::Remote,
+        );
+        let started = session
+            .resume_thread(
+                &app.local_settings,
+                app.config.clone(),
+                id,
+                crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+            )
+            .await?;
+        assert_eq!(
+            started
+                .turns
+                .iter()
+                .map(|turn| turn.id.as_str())
+                .collect::<Vec<_>>(),
+            if empty {
+                vec![]
+            } else {
+                vec!["older", "latest"]
+            }
+        );
+        assert_eq!(
+            started
+                .turns
+                .iter()
+                .flat_map(|turn| turn.items.iter().map(ThreadItem::id))
+                .collect::<Vec<_>>(),
+            if empty {
+                vec![]
+            } else {
+                vec!["older-item", "latest-item"]
+            }
+        );
+        assert!(!session.has_older_history(id));
+        session.shutdown().await?;
+        let methods = server.await??;
+        assert_eq!(
+            methods
+                .iter()
+                .filter(|method| *method == "thread/read")
+                .count(),
+            1
+        );
+        assert!(!methods.iter().any(|method| method == "thread/items/list"));
+    }
+    Ok(())
+}
 
 async fn history_fixture(
     item_counts: &[usize],

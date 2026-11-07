@@ -4917,11 +4917,87 @@
       ],
       "type": "string"
     },
+    "ThreadHistoryCheckpoint": {
+      "description": "The source position immediately after an admitted compaction record.",
+      "properties": {
+        "byteOffset": {
+          "description": "Exclusive record end in decoded JSONL bytes, not physical compressed-file bytes.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ordinal": {
+          "description": "Legacy records do not necessarily have an ordinal.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rolloutId": {
+          "$ref": "#/definitions/ThreadId"
+        }
+      },
+      "required": [
+        "byteOffset",
+        "rolloutId"
+      ],
+      "type": "object"
+    },
+    "ThreadHistoryExcludedItem": {
+      "description": "One active item born before the fixed history cut.",
+      "properties": {
+        "itemId": {
+          "type": "string"
+        },
+        "rolloutId": {
+          "$ref": "#/definitions/ThreadId"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "itemId",
+        "rolloutId",
+        "turnId"
+      ],
+      "type": "object"
+    },
     "ThreadHistoryMode": {
       "enum": [
         "legacy",
         "paginated"
       ],
+      "type": "string"
+    },
+    "ThreadHistoryWindow": {
+      "description": "A fixed history cut and the active item slots excluded at that cut.",
+      "properties": {
+        "checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadHistoryCheckpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "excludedItems": {
+          "items": {
+            "$ref": "#/definitions/ThreadHistoryExcludedItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "excludedItems"
+      ],
+      "type": "object"
+    },
+    "ThreadId": {
       "type": "string"
     },
     "ThreadInjectItemsParams": {
@@ -4989,6 +5065,18 @@
             }
           ],
           "description": "Opaque continuation cursor or an exclusive item anchor in the requested visible turn. An item anchor requires a non-empty `turnId`; ascending (the default) returns items after it, and descending returns items before it. Continue with the returned string cursor."
+        },
+        "historyWindow": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadHistoryWindow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Fixed display window returned by resume; reuse it with each page."
         },
         "limit": {
           "description": "Optional item page size.",
@@ -5406,6 +5494,48 @@
         }
       ]
     },
+    "ThreadResumeHistoryWindow": {
+      "oneOf": [
+        {
+          "description": "Resolve the latest persisted compaction, or the beginning if none exists.",
+          "properties": {
+            "type": {
+              "enum": [
+                "latestCompaction"
+              ],
+              "title": "LatestCompactionThreadResumeHistoryWindowType",
+              "type": "string"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "title": "LatestCompactionThreadResumeHistoryWindow",
+          "type": "object"
+        },
+        {
+          "description": "Reuse an already resolved display-history window.",
+          "properties": {
+            "type": {
+              "enum": [
+                "resolved"
+              ],
+              "title": "ResolvedThreadResumeHistoryWindowType",
+              "type": "string"
+            },
+            "window": {
+              "$ref": "#/definitions/ThreadHistoryWindow"
+            }
+          },
+          "required": [
+            "type",
+            "window"
+          ],
+          "title": "ResolvedThreadResumeHistoryWindow",
+          "type": "object"
+        }
+      ]
+    },
     "ThreadResumeInitialTurnsPageParams": {
       "properties": {
         "itemsView": {
@@ -5494,6 +5624,18 @@
         "excludeTurns": {
           "description": "When true, return only thread metadata and live-resume state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after resuming. Full-history hydration is deprecated for paginated threads; use this with `thread/turns/list` and `thread/items/list` instead.",
           "type": "boolean"
+        },
+        "historyWindow": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadResumeHistoryWindow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Select a fixed display-history window; omitted or null keeps full history."
         },
         "model": {
           "description": "Configuration overrides for the resumed thread, if any.",
@@ -5907,6 +6049,18 @@
             "string",
             "null"
           ]
+        },
+        "historyWindow": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadHistoryWindow"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Fixed display window returned by resume; reuse it with each page."
         },
         "itemsView": {
           "anyOf": [

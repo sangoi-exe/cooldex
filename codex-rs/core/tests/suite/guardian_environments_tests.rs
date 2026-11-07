@@ -475,11 +475,22 @@ async fn guardian_reviews_with_offline_primary_executor() -> Result<()> {
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: codex_config::skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                codex_config::SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: false,
         }
     });
     let test = test_codex()
         .with_extensions(Arc::new(extensions.build()))
+        .with_pre_build_hook(|home| {
+            std::fs::write(
+                home.join("config.toml"),
+                "[[skills.config]]\nname = 'guardian-fixture-skill'\nenabled = true\n",
+            )
+            .expect("write fixture skill opt-in");
+        })
         .with_model_info_override("guardian-offline-skills-parent", |info| {
             info.guardian = None;
             info.auto_review_model_override = Some(info.slug.clone());

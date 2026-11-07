@@ -319,6 +319,10 @@ async fn prepared_resume_cannot_activate_through_another_backend() -> Result<()>
         read_only: false,
         history_notice: None,
         provider_error: None,
+        trust: crate::config_update::ProjectTrustObservation::known(
+            vec!["destination trust notice".to_string()],
+            app.config.cwd.to_path_buf(),
+        ),
     };
     requests.lock().unwrap().clear();
     while events.try_recv().is_ok() {}
@@ -334,6 +338,92 @@ async fn prepared_resume_cannot_activate_through_another_backend() -> Result<()>
         panic!("expected backend mismatch error");
     };
     insta::assert_snapshot!(lines_to_single_string(&cell.display_lines(/*width*/ 100)), @"■ This session belongs to a different backend. Open the session picker again.");
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+        event,
+        AppEvent::InsertHistoryCell(cell)
+            if lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains("destination trust notice")
+    )));
+    server.shutdown().await?;
+    proxy.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn prepared_fresh_and_resume_publish_trust_after_widget_replacement() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let (mut server, _, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let original = server.start_thread(&app.config).await?;
+    app.enqueue_primary_thread_session(original.session, original.turns)
+        .await?;
+    while events.try_recv().is_ok() {}
+
+    let fresh = server.start_thread(&app.config).await?;
+    let fresh_id = fresh.session.thread_id;
+    let prepared = super::super::session_lifecycle::PreparedFreshSession {
+        started: fresh,
+        config: app.config.clone(),
+        local_settings: app.local_settings.clone(),
+        trust: crate::config_update::ProjectTrustObservation::known(
+            vec!["fresh destination trust notice".to_string()],
+            app.config.cwd.to_path_buf(),
+        ),
+    };
+    app.adopt_fresh_session(
+        &mut tui,
+        &mut server,
+        prepared,
+        super::super::session_lifecycle::ThreadAttachPresentation::Fresh,
+        /*initial_user_message*/ None,
+        /*new_thread_name*/ None,
+    )
+    .await;
+    assert_eq!(app.current_displayed_thread_id(), Some(fresh_id));
+    let fresh_notices = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                Some(lines_to_single_string(&cell.display_lines(/*width*/ 100)))
+            }
+            _ => None,
+        })
+        .filter(|message| message.contains("fresh destination trust notice"))
+        .count();
+    assert_eq!(fresh_notices, 1);
+
+    let resumed = server.start_thread(&app.config).await?;
+    let resumed_id = resumed.session.thread_id;
+    let prepared = super::super::resume_preparation::PreparedResume {
+        backend_id: server.backend_id(),
+        config: app.config.clone(),
+        local_settings: app.local_settings.clone(),
+        thread: resumed,
+        read_only: false,
+        history_notice: None,
+        provider_error: None,
+        trust: crate::config_update::ProjectTrustObservation::known(
+            vec!["resumed destination trust notice".to_string()],
+            app.config.cwd.to_path_buf(),
+        ),
+    };
+    app.activate_prepared_session(&mut tui, &mut server, prepared)
+        .await?;
+    assert_eq!(app.current_displayed_thread_id(), Some(resumed_id));
+    let resumed_notices = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                Some(lines_to_single_string(&cell.display_lines(/*width*/ 100)))
+            }
+            _ => None,
+        })
+        .filter(|message| message.contains("resumed destination trust notice"))
+        .count();
+    assert_eq!(resumed_notices, 1);
+
     server.shutdown().await?;
     proxy.abort();
     Ok(())

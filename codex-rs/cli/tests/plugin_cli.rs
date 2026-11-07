@@ -5,6 +5,8 @@ use app_test_support::ChatGptAuthFixture;
 use app_test_support::write_chatgpt_auth;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::MarketplaceConfigUpdate;
+use codex_config::clear_user_plugin;
+use codex_config::loader::user_config_appendix_path;
 use codex_config::record_user_marketplace;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_utils_absolute_path::canonicalize_existing_preserving_symlinks;
@@ -259,30 +261,6 @@ fn setup_custom_marketplace_under_implicit_system_root() -> Result<(TempDir, std
     )?;
 
     Ok((codex_home, custom_root))
-}
-
-fn remove_installed_plugin_config(codex_home: &Path, plugin_key: &str) -> Result<()> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
-    let plugin_header = format!("[plugins.\"{plugin_key}\"]");
-    let config = std::fs::read_to_string(&config_path)?;
-    let mut rewritten = Vec::new();
-    let mut skipping = false;
-
-    for line in config.lines() {
-        if line == plugin_header {
-            skipping = true;
-            continue;
-        }
-        if skipping && line.starts_with('[') {
-            skipping = false;
-        }
-        if !skipping {
-            rewritten.push(line);
-        }
-    }
-
-    std::fs::write(config_path, format!("{}\n", rewritten.join("\n")))?;
-    Ok(())
 }
 
 fn setup_configured_local_marketplace_with_missing_source() -> Result<TempDir> {
@@ -827,7 +805,7 @@ async fn plugin_list_json_prints_installed_plugins() -> Result<()> {
                     "marketplaceName": "debug",
                     "version": "1.2.3",
                     "installed": true,
-                    "enabled": true,
+                    "enabled": false,
                     "source": {
                         "source": "local",
                         "path": plugin_path.display().to_string(),
@@ -878,7 +856,7 @@ async fn plugin_list_shows_installed_version_when_plugin_is_installed() -> Resul
         .success()
         .stdout(contains("sample@debug"))
         .stdout(contains("1.2.3"))
-        .stdout(contains("installed, enabled"));
+        .stdout(contains("installed, disabled"));
 
     Ok(())
 }
@@ -968,7 +946,7 @@ async fn plugin_list_hides_version_for_cached_but_unconfigured_plugin() -> Resul
         .assert()
         .success();
 
-    remove_installed_plugin_config(codex_home.path(), "sample@debug")?;
+    clear_user_plugin(codex_home.path(), "sample@debug".to_string()).await?;
 
     codex_command(codex_home.path())?
         .args(["plugin", "list"])
@@ -984,6 +962,13 @@ async fn plugin_list_hides_version_for_cached_but_unconfigured_plugin() -> Resul
 #[tokio::test]
 async fn plugin_add_and_remove_updates_installed_plugin_config() -> Result<()> {
     let (codex_home, _source) = setup_local_marketplace()?;
+    let main_path = codex_home.path().join(CONFIG_TOML_FILE);
+    let main = format!(
+        "{}\n[plugins.\"sample@debug\"]\nenabled = true\n",
+        std::fs::read_to_string(&main_path)?
+    );
+    std::fs::write(&main_path, &main)?;
+    let appendix_path = user_config_appendix_path(codex_home.path());
 
     codex_command(codex_home.path())?
         .args(["plugin", "add", "sample@debug"])
@@ -991,8 +976,12 @@ async fn plugin_add_and_remove_updates_installed_plugin_config() -> Result<()> {
         .success()
         .stdout(contains("Added plugin `sample` from marketplace `debug`."));
 
-    let config = std::fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE))?;
-    assert!(config.contains("[plugins.\"sample@debug\"]"));
+    let appendix: toml::Value = toml::from_str(&std::fs::read_to_string(&appendix_path)?)?;
+    assert_eq!(
+        appendix["plugins"]["sample@debug"]["enabled"].as_bool(),
+        Some(true)
+    );
+    assert_eq!(std::fs::read_to_string(&main_path)?, main);
 
     codex_command(codex_home.path())?
         .args(["plugin", "remove", "sample", "--marketplace", "debug"])
@@ -1002,8 +991,19 @@ async fn plugin_add_and_remove_updates_installed_plugin_config() -> Result<()> {
             "Removed plugin `sample` from marketplace `debug`.",
         ));
 
-    let config = std::fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE))?;
-    assert!(!config.contains("[plugins.\"sample@debug\"]"));
+    let appendix: toml::Value = toml::from_str(&std::fs::read_to_string(&appendix_path)?)?;
+    assert!(
+        appendix
+            .get("plugins")
+            .and_then(|plugins| plugins.get("sample@debug"))
+            .is_none()
+    );
+    assert_eq!(std::fs::read_to_string(&main_path)?, main);
+    codex_command(codex_home.path())?
+        .args(["plugin", "list"])
+        .assert()
+        .success()
+        .stdout(contains("not installed"));
 
     Ok(())
 }
@@ -1033,6 +1033,95 @@ async fn plugin_add_json_prints_install_outcome() -> Result<()> {
         })
     );
 
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn plugin_add_bootstraps_missing_curated_catalog_with_auto_sync_off() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let source = TempDir::new()?;
+    std::fs::write(
+        codex_home.path().join(CONFIG_TOML_FILE),
+        "[features]\nplugins = true\nplugin_auto_sync = false\n",
+    )?;
+    let manifest = |name: &str| {
+        format!(
+            r#"{{"name":"{name}","plugins":[{{"name":"sample","source":{{"source":"local","path":"./plugins/sample"}}}}]}}"#
+        )
+    };
+    write_marketplace_source_with_manifest(source.path(), &manifest("openai-curated"))?;
+    std::fs::write(
+        source.path().join(".agents/plugins/api_marketplace.json"),
+        manifest("openai-api-curated"),
+    )?;
+    for args in [
+        &["init"][..],
+        &["add", "."][..],
+        &[
+            "-c",
+            "user.name=Codex Test",
+            "-c",
+            "user.email=codex@example.com",
+            "commit",
+            "-qm",
+            "fixture",
+        ][..],
+    ] {
+        let output = std::process::Command::new("git")
+            .current_dir(source.path())
+            .args(args)
+            .env("HOME", codex_home.path())
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_SYSTEM", "/dev/null")
+            .output()?;
+        ensure!(
+            output.status.success(),
+            "git fixture failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let git_config = codex_home.path().join("git-rewrite.conf");
+    let source_url = url::Url::from_directory_path(source.path())
+        .map_err(|_| anyhow::anyhow!("invalid fixture path"))?;
+    std::fs::write(
+        &git_config,
+        format!("[url \"{source_url}\"]\n insteadOf = https://github.com/openai/plugins.git\n"),
+    )?;
+
+    let output = codex_command_in(codex_home.path(), codex_home.path())?
+        .env("GIT_CONFIG_GLOBAL", &git_config)
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("HTTP_PROXY", "http://127.0.0.1:9")
+        .env("HTTPS_PROXY", "http://127.0.0.1:9")
+        .env("ALL_PROXY", "http://127.0.0.1:9")
+        .env("http_proxy", "http://127.0.0.1:9")
+        .env("https_proxy", "http://127.0.0.1:9")
+        .env("all_proxy", "http://127.0.0.1:9")
+        .env("NO_PROXY", "")
+        .env("no_proxy", "")
+        .env_remove("OPENAI_API_KEY")
+        .env_remove("CODEX_API_KEY")
+        .args(["plugin", "add", "sample@openai-api-curated", "--json"])
+        .output()?;
+    ensure!(
+        output.status.success(),
+        "plugin add failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let result: serde_json::Value = serde_json::from_slice(&output.stdout)?;
+    assert_eq!(result["pluginId"], "sample@openai-api-curated");
+    let sha = std::fs::read_to_string(codex_home.path().join(".tmp/plugins.sha"))?;
+    assert_eq!(result["version"], &sha.trim()[..8]);
+    let appendix: toml::Value = toml::from_str(&std::fs::read_to_string(
+        user_config_appendix_path(codex_home.path()),
+    )?)?;
+    assert!(
+        appendix["plugins"]["sample@openai-api-curated"]
+            .as_table()
+            .unwrap()
+            .is_empty()
+    );
     Ok(())
 }
 
@@ -1140,6 +1229,17 @@ async fn plugin_remove_works_after_marketplace_is_removed() -> Result<()> {
         .assert()
         .success();
 
+    let main_path = codex_home.path().join(CONFIG_TOML_FILE);
+    let main = std::fs::read_to_string(&main_path)?;
+    let appendix_path = user_config_appendix_path(codex_home.path());
+    let appendix: toml::Value = toml::from_str(&std::fs::read_to_string(&appendix_path)?)?;
+    assert!(
+        appendix
+            .get("plugins")
+            .and_then(|plugins| plugins.get("sample@debug"))
+            .is_some()
+    );
+
     codex_command(codex_home.path())?
         .args(["plugin", "remove", "sample@debug"])
         .assert()
@@ -1148,8 +1248,14 @@ async fn plugin_remove_works_after_marketplace_is_removed() -> Result<()> {
             "Removed plugin `sample` from marketplace `debug`.",
         ));
 
-    let config = std::fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE))?;
-    assert!(!config.contains("[plugins.\"sample@debug\"]"));
+    let appendix: toml::Value = toml::from_str(&std::fs::read_to_string(&appendix_path)?)?;
+    assert!(
+        appendix
+            .get("plugins")
+            .and_then(|plugins| plugins.get("sample@debug"))
+            .is_none()
+    );
+    assert_eq!(std::fs::read_to_string(&main_path)?, main);
 
     Ok(())
 }
@@ -1325,7 +1431,7 @@ async fn remote_plugin_listing_replaces_local_curated_catalog() -> Result<()> {
         .success(&["plugin", "add", "sample@openai-curated"])
         .await?;
     local_plugin["installed"] = json!(true);
-    local_plugin["enabled"] = json!(true);
+    local_plugin["enabled"] = json!(false);
     local_plugin["version"] = json!("local-curated");
     let mut installed_plugin = fixture.plugin.clone();
     installed_plugin["enabled"] = json!(true);
@@ -1343,7 +1449,7 @@ async fn remote_plugin_listing_replaces_local_curated_catalog() -> Result<()> {
         serde_json::from_str::<Value>(&listed)?,
         json!({"installed": [{
             "pluginId": PLUGIN_KEY, "name": "sample", "marketplaceName": MARKETPLACE,
-            "version": "1.2.3", "installed": true, "enabled": true,
+            "version": "1.2.3", "installed": true, "enabled": false,
             "source": {"source": "remote", "id": REMOTE_ID},
             "installPolicy": "AVAILABLE", "authPolicy": "ON_USE"
         }], "available": []})
@@ -1353,8 +1459,8 @@ async fn remote_plugin_listing_replaces_local_curated_catalog() -> Result<()> {
     Marketplace `openai-curated-remote`
     Remote catalog
 
-    PLUGIN                        STATUS              VERSION  SOURCE
-    sample@openai-curated-remote  installed, enabled  1.2.3    b1234567-89ab-4cde-8f01-234567890abc
+    PLUGIN                        STATUS               VERSION  SOURCE
+    sample@openai-curated-remote  installed, disabled  1.2.3    b1234567-89ab-4cde-8f01-234567890abc
     ");
 
     fixture.server.reset().await;
@@ -1517,7 +1623,6 @@ async fn remote_plugin_add_list_and_remove() -> Result<()> {
     assert!(installed_root.join("skills/sample/SKILL.md").is_file());
     let mut expected = available;
     expected["installed"] = json!(true);
-    expected["enabled"] = json!(true);
     let listed = fixture
         .success(&["plugin", "list", "-m", MARKETPLACE, "--json"])
         .await?;

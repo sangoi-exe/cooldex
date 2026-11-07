@@ -16,8 +16,6 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerNotification;
-use codex_exec_server::LOCAL_FS;
-use codex_git_utils::resolve_root_git_project_for_trust;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
@@ -30,6 +28,7 @@ use ratatui::widgets::Clear;
 use ratatui::widgets::WidgetRef;
 
 use codex_protocol::config_types::ForcedLoginMethod;
+use codex_protocol::config_types::TrustLevel;
 
 use crate::LoginStatus;
 use crate::app_server_session::AppServerSession;
@@ -37,7 +36,7 @@ use crate::clipboard_copy::CopyFormat;
 use crate::clipboard_copy::CopyStatus;
 use crate::config_update::RemoteProjectTrust;
 use crate::config_update::format_config_error;
-use crate::config_update::replace_config_value;
+use crate::config_update::trusted_project_key_edit;
 use crate::config_update::write_trusted_project;
 use crate::empty_state_animation::Presentation;
 use crate::key_hint::KeyBindingListExt;
@@ -117,6 +116,7 @@ pub(crate) struct OnboardingScreenArgs {
 pub(crate) struct OnboardingResult {
     pub directory_trust_persisted: bool,
     pub should_exit: bool,
+    pub project_trust_notices: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -128,7 +128,7 @@ struct TextEntryContext {
 }
 
 impl OnboardingScreen {
-    pub(crate) async fn new(tui: &mut Tui, args: OnboardingScreenArgs) -> Self {
+    pub(crate) async fn new(tui: &mut Tui, args: OnboardingScreenArgs) -> Result<Self> {
         let OnboardingScreenArgs {
             show_trust_screen,
             remote_project_trust,
@@ -141,10 +141,9 @@ impl OnboardingScreen {
             config,
         } = args;
         let local_settings = crate::local_settings::LocalSettings::from(&config);
-        let cwd = config.cwd.to_path_buf();
         let remote_trust_key = remote_project_trust
             .as_ref()
-            .map(|project| project.trust_target.to_string_lossy().into_owned());
+            .map(|project| project.trust_target.clone());
         let auth_config = config.auth_config();
         let mut steps: Vec<Step> = Vec::new();
         steps.push(Step::Welcome(WelcomeWidget::new(
@@ -198,25 +197,20 @@ impl OnboardingScreen {
         }
         let highlighted = TrustDirectorySelection::Trust;
         if show_trust_screen {
-            let (cwd, trust_target) = match remote_project_trust {
-                Some(RemoteProjectTrust {
-                    cwd, trust_target, ..
-                }) => (cwd, trust_target),
-                None => {
-                    let trust_target =
-                        resolve_root_git_project_for_trust(LOCAL_FS.as_ref(), &config.cwd)
-                            .await
-                            .map(Into::into)
-                            .unwrap_or_else(|| cwd.clone());
-                    (cwd, trust_target)
-                }
-            };
+            let RemoteProjectTrust {
+                cwd,
+                trust_target,
+                trust_level,
+            } = remote_project_trust.ok_or_else(|| {
+                color_eyre::eyre::eyre!("trust screen requires a server project-trust decision")
+            })?;
             steps.push(Step::TrustDirectory(TrustDirectoryWidget {
-                restricted: false,
+                restricted: trust_level == Some(TrustLevel::Untrusted),
                 existing_task: false,
                 cancel: super::trust_directory::TrustCancelAction::Quit,
                 cwd,
-                trust_target,
+                trust_target: trust_target.into(),
+                trust_notice: None,
                 show_windows_create_sandbox_hint,
                 should_quit: false,
                 selection: None,
@@ -224,13 +218,13 @@ impl OnboardingScreen {
                 error: None,
             }))
         }
-        Self {
+        Ok(Self {
             request_frame: tui.frame_requester(),
             steps,
             remote_trust_key,
             is_done: false,
             should_exit: false,
-        }
+        })
     }
 
     fn current_steps_mut(&mut self) -> Vec<&mut Step> {
@@ -595,7 +589,7 @@ pub(crate) async fn run_onboarding_app(
     tui: &mut Tui,
 ) -> Result<OnboardingResult> {
     let request_handle = args.app_server_request_handle.clone();
-    let screen = OnboardingScreen::new(tui, args).await;
+    let screen = OnboardingScreen::new(tui, args).await?;
     run_onboarding_screen(screen, request_handle, app_server, tui).await
 }
 
@@ -800,6 +794,7 @@ async fn run_onboarding_screen_inner(
     Ok(OnboardingResult {
         directory_trust_persisted,
         should_exit: onboarding_screen.should_exit(),
+        project_trust_notices: Vec::new(),
     })
 }
 
@@ -844,28 +839,22 @@ async fn persist_selected_trust(
         request_handle,
         onboarding_screen.remote_trust_key.as_deref(),
     ) {
-        (Some(request_handle), Some(project_key)) => {
-            let project_key = project_key.replace('\\', "\\\\").replace('"', "\\\"");
-            request_handle
-                .request_typed::<serde_json::Value>(ClientRequest::ConfigBatchWrite {
-                    request_id: RequestId::String(format!(
-                        "tui-project-trust-write-{}",
-                        Uuid::new_v4()
-                    )),
-                    params: ConfigBatchWriteParams {
-                        edits: vec![replace_config_value(
-                            format!("projects.\"{project_key}\".trust_level"),
-                            serde_json::json!("trusted"),
-                        )],
-                        file_path: None,
-                        expected_version: None,
-                        reload_user_config: true,
-                    },
-                })
-                .await
-                .map(|_| ())
-                .wrap_err("config/batchWrite failed while persisting remote project trust")
-        }
+        (Some(request_handle), Some(project_key)) => request_handle
+            .request_typed::<serde_json::Value>(ClientRequest::ConfigBatchWrite {
+                request_id: RequestId::String(format!(
+                    "tui-project-trust-write-{}",
+                    Uuid::new_v4()
+                )),
+                params: ConfigBatchWriteParams {
+                    edits: vec![trusted_project_key_edit(project_key)],
+                    file_path: None,
+                    expected_version: None,
+                    reload_user_config: true,
+                },
+            })
+            .await
+            .map(|_| ())
+            .wrap_err("config/batchWrite failed while persisting remote project trust"),
         (Some(request_handle), None) => write_trusted_project(request_handle, &trust_target)
             .await
             .map(|_| ()),
@@ -969,6 +958,7 @@ mod tests {
                 cancel: super::super::trust_directory::TrustCancelAction::Quit,
                 cwd: PathBuf::from("/workspace/project"),
                 trust_target: PathBuf::from("/workspace/project"),
+                trust_notice: None,
                 show_windows_create_sandbox_hint: false,
                 should_quit: false,
                 selection: None,
@@ -1036,6 +1026,7 @@ mod tests {
                     cancel: super::super::trust_directory::TrustCancelAction::AgentsOverview,
                     cwd: PathBuf::from("/workspace/project"),
                     trust_target: PathBuf::from("/workspace/project"),
+                    trust_notice: None,
                     show_windows_create_sandbox_hint: false,
                     should_quit: false,
                     selection: None,
@@ -1067,6 +1058,7 @@ mod tests {
                 cancel: super::super::trust_directory::TrustCancelAction::Quit,
                 cwd: PathBuf::from("/workspace/project"),
                 trust_target: PathBuf::from("/workspace/project"),
+                trust_notice: None,
                 show_windows_create_sandbox_hint: false,
                 should_quit: false,
                 selection: Some(TrustDirectorySelection::Trust),

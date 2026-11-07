@@ -1,10 +1,60 @@
-//! Verify plugin-list output error handling at the writer boundary.
+//! Verify plugin-list output handling and remote activation presentation.
 
 use super::ListPluginsArgs;
+use super::PluginListMarketplace;
 use super::write_plugin_list;
+use codex_app_server_protocol::PluginAuthPolicy;
+use codex_app_server_protocol::PluginAvailability;
+use codex_app_server_protocol::PluginInstallPolicy;
+use codex_config::types::PluginsConfigToml;
+use codex_core_plugins::remote::RemoteMarketplace;
+use codex_core_plugins::remote::RemotePluginSummary;
 use pretty_assertions::assert_eq;
 use std::io;
 use std::io::Write;
+
+#[test]
+fn remote_plugin_list_uses_effective_activation() {
+    let marketplace = RemoteMarketplace {
+        name: "remote".to_string(),
+        display_name: "Remote".to_string(),
+        plugins: vec![RemotePluginSummary {
+            id: "sample@remote".to_string(),
+            remote_plugin_id: "remote-id".to_string(),
+            version: Some("1.2.3".to_string()),
+            local_version: None,
+            name: "sample".to_string(),
+            share_context: None,
+            installed: true,
+            installed_at: None,
+            enabled: true,
+            install_policy: PluginInstallPolicy::Available,
+            install_policy_source: None,
+            must_show_installation_interstitial: None,
+            auth_policy: PluginAuthPolicy::OnUse,
+            availability: PluginAvailability::Available,
+            disabled_reason: None,
+            eligible_plan_types: None,
+            interface: None,
+            keywords: Vec::new(),
+        }],
+    };
+    let default_policy = PluginsConfigToml::default();
+    let enabled_policy: PluginsConfigToml =
+        toml::from_str("[\"sample@remote\"]\nenabled = true\n").unwrap();
+
+    let default = PluginListMarketplace::from_remote(marketplace.clone(), &default_policy);
+    assert!(default.plugins[0].installed);
+    assert!(!default.plugins[0].enabled);
+
+    let enabled = PluginListMarketplace::from_remote(marketplace.clone(), &enabled_policy);
+    assert!(enabled.plugins[0].enabled);
+
+    let mut denied = marketplace;
+    denied.plugins[0].enabled = false;
+    let denied = PluginListMarketplace::from_remote(denied, &enabled_policy);
+    assert!(!denied.plugins[0].enabled);
+}
 
 #[derive(Clone, Copy)]
 enum Failure {

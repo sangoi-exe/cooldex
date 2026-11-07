@@ -11,10 +11,16 @@ use toml_edit::Table as TomlTable;
 use toml_edit::value;
 
 use crate::CONFIG_TOML_FILE;
+use crate::loader::UserConfigPathOwner;
+use crate::loader::ensure_user_config_write_targets_distinct;
+use crate::loader::initialize_user_config_appendix;
+use crate::loader::user_config_appendix_path;
+use crate::loader::user_config_path_owner;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PluginConfigEdit {
     SetEnabled { plugin_key: String, enabled: bool },
+    EnsurePresent { plugin_key: String },
     Clear { plugin_key: String },
 }
 
@@ -55,7 +61,34 @@ fn apply_user_plugin_config_edits_blocking(
         return Ok(());
     }
 
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
+    // Merge-safety anchor: plugin defaults remain in the base file while individual plugin edits use the authoritative appendix.
+    let mut owner = None;
+    for edit in &edits {
+        let plugin_key = match edit {
+            PluginConfigEdit::SetEnabled { plugin_key, .. }
+            | PluginConfigEdit::EnsurePresent { plugin_key }
+            | PluginConfigEdit::Clear { plugin_key } => plugin_key,
+        };
+        let edit_owner = user_config_path_owner(&["plugins", plugin_key.as_str()]);
+        if edit_owner == UserConfigPathOwner::Mixed
+            || owner.is_some_and(|owner| owner != edit_owner)
+        {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidInput,
+                "plugin config edits must have a single physical owner",
+            ));
+        }
+        owner = Some(edit_owner);
+    }
+    ensure_user_config_write_targets_distinct(codex_home)?;
+    let config_path = match owner.expect("nonempty edits have an owner") {
+        UserConfigPathOwner::Main => codex_home.join(CONFIG_TOML_FILE),
+        UserConfigPathOwner::Appendix => {
+            initialize_user_config_appendix(codex_home)?;
+            user_config_appendix_path(codex_home)
+        }
+        UserConfigPathOwner::Mixed => unreachable!("mixed ownership was rejected"),
+    };
     let write_paths = resolve_symlink_write_paths(&config_path)?;
     let mut doc = read_or_create_document(write_paths.read_path.as_deref())?;
     let mut mutated = false;
@@ -65,6 +98,9 @@ fn apply_user_plugin_config_edits_blocking(
                 plugin_key,
                 enabled,
             } => set_plugin_enabled(&mut doc, &plugin_key, enabled),
+            PluginConfigEdit::EnsurePresent { plugin_key } => {
+                ensure_plugin_present(&mut doc, &plugin_key)
+            }
             PluginConfigEdit::Clear { plugin_key } => clear_plugin(&mut doc, &plugin_key),
         };
     }
@@ -99,6 +135,32 @@ fn set_plugin_enabled(doc: &mut DocumentMut, plugin_key: &str, enabled: bool) ->
         preserve_decor(existing, &mut replacement);
     }
     plugin["enabled"] = replacement;
+    true
+}
+
+// Merge-safety anchor: installation membership must survive serialization without changing an existing plugin entry.
+fn ensure_plugin_present(doc: &mut DocumentMut, plugin_key: &str) -> bool {
+    if let Some(plugins) = doc
+        .get_mut("plugins")
+        .and_then(TomlItem::as_inline_table_mut)
+    {
+        if plugins.contains_key(plugin_key) {
+            return false;
+        }
+        plugins.insert(
+            plugin_key,
+            toml_edit::Value::InlineTable(toml_edit::InlineTable::new()),
+        );
+        return true;
+    }
+
+    let Some(plugins) = ensure_plugins_table(doc) else {
+        return false;
+    };
+    if plugins.contains_key(plugin_key) {
+        return false;
+    }
+    plugins.insert(plugin_key, TomlItem::Table(TomlTable::new()));
     true
 }
 
@@ -184,6 +246,110 @@ mod tests {
     use tempfile::TempDir;
 
     #[tokio::test]
+    async fn ensure_plugin_present_persists_empty_entry() {
+        let codex_home = TempDir::new().unwrap();
+
+        apply_user_plugin_config_edits(
+            codex_home.path(),
+            vec![PluginConfigEdit::EnsurePresent {
+                plugin_key: "demo@market".to_string(),
+            }],
+        )
+        .await
+        .unwrap();
+
+        let appendix = fs::read_to_string(user_config_appendix_path(codex_home.path())).unwrap();
+        assert!(appendix.contains(r#"[plugins."demo@market"]"#));
+        assert!(
+            read_config(codex_home.path())["plugins"]["demo@market"]
+                .as_table()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(!codex_home.path().join(CONFIG_TOML_FILE).exists());
+    }
+
+    #[tokio::test]
+    async fn ensure_plugin_present_preserves_existing_entry_bytes() {
+        for appendix in [
+            r#"[plugins."demo@market"] # retained header
+enabled = false # retained activation
+remote_plugin_id = "remote" # retained field
+"#,
+            r#"[plugins."demo@market"]
+enabled = true # retained activation
+release_id = "release" # retained field
+"#,
+            r#"plugins = { "demo@market" = { enabled = false, remote_plugin_id = "remote" } } # retained inline
+"#,
+        ] {
+            let codex_home = TempDir::new().unwrap();
+            let appendix_path = user_config_appendix_path(codex_home.path());
+            fs::write(&appendix_path, appendix).unwrap();
+
+            apply_user_plugin_config_edits(
+                codex_home.path(),
+                vec![PluginConfigEdit::EnsurePresent {
+                    plugin_key: "demo@market".to_string(),
+                }],
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(fs::read_to_string(appendix_path).unwrap(), appendix);
+        }
+    }
+
+    #[tokio::test]
+    async fn ensure_plugin_present_preserves_existing_siblings() {
+        for (initial, retained) in [
+            (
+                r#"plugins = { "existing@market" = { enabled = false } } # retained sibling
+"#,
+                r#""existing@market" = { enabled = false }"#,
+            ),
+            (
+                r#"plugins."existing@market".enabled = false # retained sibling
+"#,
+                r#"plugins."existing@market".enabled = false"#,
+            ),
+        ] {
+            let codex_home = TempDir::new().unwrap();
+            let appendix_path = user_config_appendix_path(codex_home.path());
+            fs::write(&appendix_path, initial).unwrap();
+
+            apply_user_plugin_config_edits(
+                codex_home.path(),
+                vec![
+                    PluginConfigEdit::EnsurePresent {
+                        plugin_key: "existing@market".to_string(),
+                    },
+                    PluginConfigEdit::EnsurePresent {
+                        plugin_key: "demo@market".to_string(),
+                    },
+                ],
+            )
+            .await
+            .unwrap();
+
+            let appendix = fs::read_to_string(appendix_path).unwrap();
+            assert!(appendix.contains(retained));
+            assert!(appendix.contains("# retained sibling"));
+            let config = read_config(codex_home.path());
+            assert_eq!(
+                config["plugins"]["existing@market"]["enabled"].as_bool(),
+                Some(false)
+            );
+            assert!(
+                config["plugins"]["demo@market"]
+                    .as_table()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+
+    #[tokio::test]
     async fn set_user_plugin_enabled_writes_plugin_entry() {
         let codex_home = TempDir::new().unwrap();
 
@@ -204,20 +370,18 @@ enabled = true
         )
         .unwrap();
         assert_eq!(config, expected);
+        assert!(!codex_home.path().join(CONFIG_TOML_FILE).exists());
     }
 
     #[tokio::test]
     async fn set_user_plugin_enabled_preserves_existing_plugin_fields() {
         let codex_home = TempDir::new().unwrap();
-        fs::write(
-            codex_home.path().join(CONFIG_TOML_FILE),
-            r#"
+        let main = r#"
 [plugins."demo@market"]
-enabled = false
-source = "/tmp/plugin"
-"#,
-        )
-        .unwrap();
+enabled = false # old activation
+source = "/tmp/plugin" # retained field
+"#;
+        fs::write(codex_home.path().join(CONFIG_TOML_FILE), main).unwrap();
 
         set_user_plugin_enabled(
             codex_home.path(),
@@ -237,32 +401,40 @@ source = "/tmp/plugin"
         )
         .unwrap();
         assert_eq!(config, expected);
+        let appendix = fs::read_to_string(user_config_appendix_path(codex_home.path())).unwrap();
+        assert!(appendix.contains("# old activation"));
+        assert!(appendix.contains("# retained field"));
+        assert_eq!(
+            fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE)).unwrap(),
+            main
+        );
     }
 
     #[tokio::test]
     async fn clear_user_plugin_removes_empty_plugins_table() {
         let codex_home = TempDir::new().unwrap();
-        fs::write(
-            codex_home.path().join(CONFIG_TOML_FILE),
-            r#"
+        let main = r#"
 [plugins."demo@market"]
 enabled = true
-"#,
-        )
-        .unwrap();
+"#;
+        fs::write(codex_home.path().join(CONFIG_TOML_FILE), main).unwrap();
 
         clear_user_plugin(codex_home.path(), "demo@market".to_string())
             .await
             .unwrap();
 
         assert_eq!(
-            fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE)).unwrap(),
+            fs::read_to_string(user_config_appendix_path(codex_home.path())).unwrap(),
             ""
+        );
+        assert_eq!(
+            fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE)).unwrap(),
+            main
         );
     }
 
     #[tokio::test]
-    async fn clear_user_plugin_missing_entry_does_not_create_config() {
+    async fn clear_user_plugin_missing_entry_does_not_create_main_config() {
         let codex_home = TempDir::new().unwrap();
 
         clear_user_plugin(codex_home.path(), "demo@market".to_string())
@@ -270,16 +442,24 @@ enabled = true
             .unwrap();
 
         assert!(!codex_home.path().join(CONFIG_TOML_FILE).exists());
+        assert_eq!(
+            fs::read_to_string(user_config_appendix_path(codex_home.path())).unwrap(),
+            ""
+        );
     }
 
     #[tokio::test]
     #[cfg(unix)]
-    async fn set_user_plugin_enabled_follows_config_symlink() {
+    async fn set_user_plugin_enabled_follows_appendix_symlink() {
         use std::os::unix::fs::symlink;
 
         let codex_home = TempDir::new().unwrap();
-        let target_path = codex_home.path().join("target_config.toml");
-        symlink(&target_path, codex_home.path().join(CONFIG_TOML_FILE)).unwrap();
+        let main = "[plugins.\"old@market\"]\nenabled = false\n";
+        fs::write(codex_home.path().join(CONFIG_TOML_FILE), main).unwrap();
+        let target_path = codex_home.path().join("target_appendix.toml");
+        fs::write(&target_path, "").unwrap();
+        let appendix = user_config_appendix_path(codex_home.path());
+        symlink(&target_path, &appendix).unwrap();
 
         set_user_plugin_enabled(
             codex_home.path(),
@@ -290,7 +470,7 @@ enabled = true
         .unwrap();
 
         let config =
-            toml::from_str::<toml::Value>(&fs::read_to_string(target_path).unwrap()).unwrap();
+            toml::from_str::<toml::Value>(&fs::read_to_string(&target_path).unwrap()).unwrap();
         let expected: toml::Value = toml::from_str(
             r#"
 [plugins."demo@market"]
@@ -299,9 +479,142 @@ enabled = true
         )
         .unwrap();
         assert_eq!(config, expected);
+        assert!(
+            fs::symlink_metadata(appendix)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(codex_home.path().join(CONFIG_TOML_FILE)).unwrap(),
+            main
+        );
+    }
+
+    #[tokio::test]
+    async fn plugin_default_edits_remain_in_main() {
+        let home = TempDir::new().unwrap();
+        let appendix = "[plugins.demo]\nenabled = false\n";
+        fs::write(user_config_appendix_path(home.path()), appendix).unwrap();
+        set_user_plugin_enabled(home.path(), "_default".to_string(), true)
+            .await
+            .unwrap();
+        let main: toml::Value =
+            toml::from_str(&fs::read_to_string(home.path().join(CONFIG_TOML_FILE)).unwrap())
+                .unwrap();
+        assert_eq!(main["plugins"]["_default"]["enabled"].as_bool(), Some(true));
+        assert_eq!(
+            fs::read_to_string(user_config_appendix_path(home.path())).unwrap(),
+            appendix
+        );
+        clear_user_plugin(home.path(), "_default".to_string())
+            .await
+            .unwrap();
+        let main: toml::Value =
+            toml::from_str(&fs::read_to_string(home.path().join(CONFIG_TOML_FILE)).unwrap())
+                .unwrap();
+        assert!(
+            main.get("plugins")
+                .and_then(|plugins| plugins.get("_default"))
+                .is_none()
+        );
+        assert_eq!(
+            fs::read_to_string(user_config_appendix_path(home.path())).unwrap(),
+            appendix
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_default_and_individual_edits_fail_without_side_effects() {
+        for with_appendix in [false, true] {
+            let home = TempDir::new().unwrap();
+            let main_path = home.path().join(CONFIG_TOML_FILE);
+            let appendix_path = user_config_appendix_path(home.path());
+            let main = "[plugins._default]\nenabled = false\n";
+            let appendix = "[plugins.demo]\nenabled = false\n";
+            fs::write(&main_path, main).unwrap();
+            if with_appendix {
+                fs::write(&appendix_path, appendix).unwrap();
+            }
+            let error = apply_user_plugin_config_edits(
+                home.path(),
+                vec![
+                    PluginConfigEdit::SetEnabled {
+                        plugin_key: "demo".to_string(),
+                        enabled: true,
+                    },
+                    PluginConfigEdit::Clear {
+                        plugin_key: "_default".to_string(),
+                    },
+                ],
+            )
+            .await
+            .expect_err("mixed owners must fail");
+            assert_eq!(error.kind(), ErrorKind::InvalidInput);
+            assert_eq!(fs::read_to_string(main_path).unwrap(), main);
+            if with_appendix {
+                assert_eq!(fs::read_to_string(appendix_path).unwrap(), appendix);
+            } else {
+                assert!(!appendix_path.exists());
+            }
+        }
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn plugin_edit_rejects_a_dangling_main_link() {
+        use std::os::unix::fs::symlink;
+
+        let home = TempDir::new().unwrap();
+        let main = home.path().join(CONFIG_TOML_FILE);
+        symlink(home.path().join("missing"), &main).unwrap();
+        let error = set_user_plugin_enabled(home.path(), "demo".to_string(), true)
+            .await
+            .expect_err("dangling main must fail");
+        assert_eq!(error.kind(), ErrorKind::NotFound);
+        assert!(!crate::loader::is_user_config_appendix_error(&error));
+        assert!(
+            fs::symlink_metadata(&main)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!user_config_appendix_path(home.path()).exists());
+    }
+
+    #[tokio::test]
+    #[cfg(unix)]
+    async fn plugin_edits_reject_aliased_main_and_appendix_targets() {
+        use std::os::unix::fs::symlink;
+
+        for appendix_is_link in [true, false] {
+            let home = TempDir::new().unwrap();
+            let main = home.path().join(CONFIG_TOML_FILE);
+            let appendix = user_config_appendix_path(home.path());
+            let contents = "[plugins.demo]\nenabled = false\n";
+            if appendix_is_link {
+                fs::write(&main, contents).unwrap();
+                symlink(&main, &appendix).unwrap();
+            } else {
+                fs::write(&appendix, contents).unwrap();
+                symlink(&appendix, &main).unwrap();
+            }
+            let main_link = fs::read_link(&main).ok();
+            let appendix_link = fs::read_link(&appendix).ok();
+            for key in ["demo", "_default"] {
+                let error = set_user_plugin_enabled(home.path(), key.to_string(), true)
+                    .await
+                    .expect_err("alias must fail");
+                assert_eq!(error.kind(), ErrorKind::InvalidInput);
+                assert_eq!(fs::read_to_string(&main).unwrap(), contents);
+                assert_eq!(fs::read_to_string(&appendix).unwrap(), contents);
+                assert_eq!(fs::read_link(&main).ok(), main_link);
+                assert_eq!(fs::read_link(&appendix).ok(), appendix_link);
+            }
+        }
     }
 
     fn read_config(codex_home: &Path) -> toml::Value {
-        toml::from_str(&fs::read_to_string(codex_home.join(CONFIG_TOML_FILE)).unwrap()).unwrap()
+        toml::from_str(&fs::read_to_string(user_config_appendix_path(codex_home)).unwrap()).unwrap()
     }
 }

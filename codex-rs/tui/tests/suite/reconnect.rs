@@ -125,9 +125,13 @@ async fn automatic_reconnect_restores_draft_and_routes_new_notifications() -> Re
                         let params = request.params.as_ref().unwrap();
                         assert_eq!(params["cwd"], server_cwd.to_string_lossy().as_ref());
                         json!({"config": {"model": "gpt-5.6-terra", "model_provider": "openai",
-                        "tui": {"status_line": ["thread-id"]}, "projects": {
-                        server_cwd.to_string_lossy(): {"trust_level": "trusted"}
-                    }}, "origins": {}, "layers": []})
+                            "tui": {"status_line": ["thread-id"]}, "projects": {
+                            server_cwd.to_string_lossy(): {"trust_level": "trusted"}
+                        }}, "origins": {}, "layers": [], "projectTrust": {
+                            "type": "evaluated", "cwd": server_cwd, "isProjectless": false,
+                            "admission": {"trustLevel": "trusted", "source": {"type": "project", "key": server_cwd}, "trustTarget": server_cwd},
+                            "effective": {"trustLevel": "trusted", "source": {"type": "project", "key": server_cwd}, "trustTarget": server_cwd}
+                        }})
                     }
                     "configRequirements/read" => json!({"requirements": null}),
                     "thread/start" | "thread/resume" => {

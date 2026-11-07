@@ -92,6 +92,7 @@ async fn forward_connection_events(
         if tx_event
             .try_send(Event {
                 id: String::new(),
+                rollout_origin: None,
                 msg,
             })
             .is_err()

@@ -279,7 +279,10 @@ impl GuardianV2Config {
             review_multi_agent_calls: false,
             multi_agent_namespace: None,
             async_classifier_conversation_token_limit,
-            persist_scores: configured.persist_scores.unwrap_or(false),
+            // Merge-safety anchor: keep the runtime fallback aligned with the shared Guardian catalog default.
+            persist_scores: configured
+                .persist_scores
+                .unwrap_or(GuardianV2ConfigToml::DEFAULT_PERSIST_SCORES),
             classifier_instructions: configured.classifier_instructions.unwrap_or_else(|| {
                 ResolvedModelMessages::bundled()
                     .guardian_classifier_instructions()

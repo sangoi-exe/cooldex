@@ -1,4 +1,6 @@
 use crate::agent::LocalAgentControl;
+#[path = "event_position_tests.rs"]
+mod event_position_tests;
 #[path = "notification_tests.rs"]
 mod notification_tests;
 
@@ -145,6 +147,7 @@ pub(crate) fn active_turn_for_tests() -> Option<ActiveTurn> {
 }
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::ProjectConfig;
+use codex_config::config_toml::ProjectsConfig;
 use codex_config::permissions_toml::FilesystemPermissionToml;
 use codex_config::permissions_toml::FilesystemPermissionsToml;
 use codex_config::permissions_toml::NetworkToml;
@@ -208,6 +211,7 @@ use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::protocol::W3cTraceContext;
 use codex_rmcp_client::ElicitationAction;
 use codex_thread_store::AppendThreadItemsParams;
+use codex_thread_store::AppendThreadItemsResult;
 use codex_thread_store::ArchiveThreadParams;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::DeleteThreadParams;
@@ -1038,19 +1042,21 @@ async fn write_project_trust_config(
     tokio::fs::write(
         codex_home.join(codex_config::CONFIG_TOML_FILE),
         toml::to_string(&ConfigToml {
-            projects: Some(
-                trusted_projects
+            projects: Some(ProjectsConfig {
+                projects: trusted_projects
                     .iter()
                     .map(|(project, trust_level)| {
                         (
                             project_trust_key(project),
                             ProjectConfig {
                                 trust_level: Some(*trust_level),
+                                permissions: Default::default(),
                             },
                         )
                     })
                     .collect::<std::collections::HashMap<_, _>>(),
-            ),
+                ..Default::default()
+            }),
             ..Default::default()
         })
         .expect("serialize config"),
@@ -1849,13 +1855,16 @@ async fn reload_user_config_layer_updates_effective_apps_config() {
     let codex_home = session.codex_home().await;
     std::fs::create_dir_all(&codex_home).expect("create codex home");
     let config_toml_path = codex_home.join(CONFIG_TOML_FILE);
+    let appendix_path = codex_config::loader::user_config_appendix_path(codex_home.as_path());
     std::fs::write(
         &config_toml_path,
         "[apps.calendar]\nenabled = false\ndestructive_enabled = false\n",
     )
     .expect("write user config");
+    assert!(!appendix_path.exists());
 
     session.reload_user_config_layer().await;
+    assert!(!appendix_path.exists());
 
     let config = session.get_config().await;
     let apps_toml = config
@@ -1923,9 +1932,10 @@ async fn reload_user_config_layer_updates_base_and_selected_profile_layers() {
     std::fs::create_dir_all(&codex_home).expect("create codex home");
     let base_config_path = codex_home.join(CONFIG_TOML_FILE);
     let profile_config_path = codex_home.join("work.config.toml");
+    let appendix_path = codex_config::loader::user_config_appendix_path(codex_home.as_path());
     std::fs::write(
         &base_config_path,
-        "model = \"base\"\napproval_policy = \"on-request\"\n",
+        "model = \"base\"\napproval_policy = \"on-request\"\n[plugins._default]\nenabled = false\n[plugins.\"stale@market\"]\nenabled = true\n",
     )
     .expect("write base user config");
     std::fs::write(&profile_config_path, "model = \"profile-old\"\n")
@@ -1940,17 +1950,17 @@ async fn reload_user_config_layer_updates_base_and_selected_profile_layers() {
         .build()
         .await
         .expect("load profile config");
+    assert!(config.plugins.allows_plugin("stale@market"));
     {
         let mut state = session.state.lock().await;
         state.session_configuration.original_config_do_not_use = Arc::new(config);
     }
-    std::fs::write(
-        &base_config_path,
-        "model = \"base\"\napproval_policy = \"never\"\n",
-    )
-    .expect("update base user config");
-    std::fs::write(&profile_config_path, "model = \"profile-new\"\n")
-        .expect("update profile user config");
+    let updated_base = "model = \"base\"\napproval_policy = \"never\"\n[plugins._default]\nenabled = false\n[plugins.\"stale@market\"]\nenabled = true\n";
+    let updated_appendix = "[[skills.config]]\nname = 'current-skill'\nenabled = true\n[plugins.\"new@market\"]\nenabled = true\n[plugins.\"shared@market\"]\nenabled = true\n";
+    let updated_profile = "model = \"profile-new\"\n[plugins.\"shared@market\"]\nenabled = false\n[plugins.\"profile@market\"]\nenabled = true\n";
+    std::fs::write(&base_config_path, updated_base).expect("update base user config");
+    std::fs::write(&appendix_path, updated_appendix).expect("update appendix");
+    std::fs::write(&profile_config_path, updated_profile).expect("update profile user config");
 
     session.reload_user_config_layer().await;
 
@@ -1978,6 +1988,120 @@ async fn reload_user_config_layer_updates_base_and_selected_profile_layers() {
             .and_then(toml::Value::as_str),
         Some("never")
     );
+    assert_eq!(
+        effective_user_config["skills"]["config"][0]["name"].as_str(),
+        Some("current-skill")
+    );
+    assert!(!config.plugins.allows_plugin("stale@market"));
+    assert!(config.plugins.allows_plugin("new@market"));
+    assert!(!config.plugins.allows_plugin("shared@market"));
+    assert!(config.plugins.allows_plugin("profile@market"));
+    assert_eq!(
+        std::fs::read_to_string(base_config_path).unwrap(),
+        updated_base
+    );
+    assert_eq!(
+        std::fs::read_to_string(appendix_path).unwrap(),
+        updated_appendix
+    );
+    assert_eq!(
+        std::fs::read_to_string(profile_config_path).unwrap(),
+        updated_profile
+    );
+}
+
+#[tokio::test]
+async fn reload_user_config_layer_keeps_custom_unprofiled_file_distinct_from_base() {
+    let (session, _turn_context) = make_session_and_context().await;
+    let codex_home = session.codex_home().await;
+    std::fs::create_dir_all(&codex_home).expect("create codex home");
+    let base = codex_home.join(CONFIG_TOML_FILE);
+    let appendix = codex_config::loader::user_config_appendix_path(codex_home.as_path());
+    let custom_dir = codex_home.join("custom");
+    std::fs::create_dir_all(&custom_dir).expect("create custom config directory");
+    let custom = custom_dir.join(CONFIG_TOML_FILE);
+    let base_contents =
+        "[plugins._default]\nenabled = false\n[plugins.\"stale@market\"]\nenabled = true\n";
+    std::fs::write(&base, base_contents).expect("write base");
+    std::fs::write(&appendix, "[plugins.\"old-base@market\"]\nenabled = true\n")
+        .expect("write appendix");
+    std::fs::write(&custom, "[plugins.\"old-custom@market\"]\nenabled = true\n")
+        .expect("write custom user file");
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(codex_home.to_path_buf())
+        .loader_overrides(LoaderOverrides {
+            user_config_path: Some(custom.clone()),
+            ..LoaderOverrides::without_managed_config_for_tests()
+        })
+        .build()
+        .await
+        .expect("load custom user config");
+    assert!(config.config_layer_stack.all_layers_low_to_high().any(|layer| {
+        matches!(&layer.name, ConfigLayerSource::User { file, profile: None } if file == &custom)
+    }));
+    {
+        let mut state = session.state.lock().await;
+        state.session_configuration.original_config_do_not_use = Arc::new(config);
+    }
+    let appendix_contents = "[plugins.\"base-new@market\"]\nenabled = true\n";
+    let custom_contents = "[plugins.\"custom-new@market\"]\nenabled = true\n";
+    std::fs::write(&appendix, appendix_contents).expect("update appendix");
+    std::fs::write(&custom, custom_contents).expect("update custom file");
+
+    session.reload_user_config_layer().await;
+
+    let config = session.get_config().await;
+    assert!(config.plugins.allows_plugin("base-new@market"));
+    assert!(config.plugins.allows_plugin("custom-new@market"));
+    assert!(!config.plugins.allows_plugin("old-base@market"));
+    assert!(!config.plugins.allows_plugin("old-custom@market"));
+    assert!(!config.plugins.allows_plugin("stale@market"));
+    assert_eq!(std::fs::read_to_string(base).unwrap(), base_contents);
+    assert_eq!(
+        std::fs::read_to_string(appendix).unwrap(),
+        appendix_contents
+    );
+    assert_eq!(std::fs::read_to_string(custom).unwrap(), custom_contents);
+}
+
+#[tokio::test]
+async fn reload_user_config_layer_keeps_snapshot_when_appendix_is_invalid() {
+    let (session, _turn_context) = make_session_and_context().await;
+    let codex_home = session.codex_home().await;
+    std::fs::create_dir_all(&codex_home).expect("create codex home");
+    let base = codex_home.join(CONFIG_TOML_FILE);
+    let appendix = codex_config::loader::user_config_appendix_path(codex_home.as_path());
+    std::fs::write(
+        &base,
+        "[apps.calendar]\nenabled = false\n[plugins._default]\nenabled = false\n",
+    )
+    .expect("write base");
+    std::fs::write(&appendix, "[plugins.\"retained@market\"]\nenabled = true\n")
+        .expect("write appendix");
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(codex_home.to_path_buf())
+        .build()
+        .await
+        .expect("load valid config");
+    assert!(config.plugins.allows_plugin("retained@market"));
+    {
+        let mut state = session.state.lock().await;
+        state.session_configuration.original_config_do_not_use = Arc::new(config);
+    }
+    let previous = session.get_config().await;
+    let changed_base = "[apps.calendar]\nenabled = true\n[plugins._default]\nenabled = false\n[plugins.\"stale@market\"]\nenabled = true\n";
+    let invalid_appendix = "[plugins.\"retained@market\"]\nenabled = 'invalid'\n";
+    std::fs::write(&base, changed_base).expect("update base");
+    std::fs::write(&appendix, invalid_appendix).expect("invalidate appendix");
+
+    session.reload_user_config_layer().await;
+
+    let current = session.get_config().await;
+    assert!(Arc::ptr_eq(&previous, &current));
+    assert!(current.plugins.allows_plugin("retained@market"));
+    assert!(!current.plugins.allows_plugin("stale@market"));
+    assert_eq!(std::fs::read_to_string(base).unwrap(), changed_base);
+    assert_eq!(std::fs::read_to_string(appendix).unwrap(), invalid_appendix);
 }
 
 #[tokio::test]
@@ -5191,6 +5315,13 @@ fn success_flag_true_with_no_error_and_content_used() {
 }
 
 async fn open_thread_persistence(session: &mut Session) -> PathBuf {
+    open_thread_persistence_with_mode(session, Default::default()).await
+}
+
+async fn open_thread_persistence_with_mode(
+    session: &mut Session,
+    history_mode: codex_protocol::protocol::ThreadHistoryMode,
+) -> PathBuf {
     let config = session.get_config().await;
     let live_thread = LiveThread::create(
         Arc::clone(&session.services.thread_store),
@@ -5211,7 +5342,7 @@ async fn open_thread_persistence(session: &mut Session) -> PathBuf {
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: config.agent_usage_hint_binding.clone(),
-            history_mode: Default::default(),
+            history_mode,
             subagent_history_start_ordinal: None,
             history_base: None,
             initial_window_id: Uuid::now_v7().to_string(),
@@ -6423,6 +6554,7 @@ async fn standalone_settings_invalidate_continuation_before_delivering_acceptanc
     session
         .tx_event
         .send(Event {
+            rollout_origin: None,
             id: "occupied".into(),
             msg: EventMsg::ThreadSettingsApplied(
                 codex_protocol::protocol::ThreadSettingsAppliedEvent {
@@ -7516,6 +7648,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
+        event_publication: Mutex::new(()),
         parent_observer_event_tx: OnceLock::new(),
         agent_status: agent_status_tx,
         state: Mutex::new(state),
@@ -9862,6 +9995,7 @@ where
         agent_runtime: crate::agent::host::AgentRuntimeServices::Controller,
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
+        event_publication: Mutex::new(()),
         parent_observer_event_tx: OnceLock::new(),
         agent_status: agent_status_tx,
         state: Mutex::new(state),
@@ -12194,7 +12328,7 @@ async fn record_context_updates_and_set_reference_context_item_persists_full_rei
         .await;
     let rollout_path = attach_thread_persistence(&mut session).await;
 
-    session
+    let _ = session
         .persist_rollout_items(&[RolloutItem::EventMsg(EventMsg::UserMessage(
             UserMessageEvent {
                 client_id: None,
@@ -12438,7 +12572,7 @@ impl ThreadStore for GatedInMemoryThreadStore {
     delegate_store_methods! {
         fn create_thread(params: CreateThreadParams) -> ();
         fn resume_thread(params: ResumeThreadParams) -> Arc<Vec<RolloutItem>>;
-        fn append_items(params: AppendThreadItemsParams) -> ();
+        fn append_items(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
         fn persist_thread(thread_id: ThreadId, context: PersistContext) -> ();
         fn shutdown_thread(thread_id: ThreadId) -> ();
         fn discard_thread(thread_id: ThreadId) -> ();

@@ -33,6 +33,7 @@ pub(crate) struct TrustDirectoryWidget {
     pub cancel: TrustCancelAction,
     pub cwd: PathBuf,
     pub trust_target: PathBuf,
+    pub trust_notice: Option<String>,
     pub show_windows_create_sandbox_hint: bool,
     pub should_quit: bool,
     pub selection: Option<TrustDirectorySelection>,
@@ -63,9 +64,8 @@ impl WidgetRef for &TrustDirectoryWidget {
                  and history, including project configuration or hooks loaded while it was trusted. \
                  To use restricted settings, start a new task. The folder's trust setting will not change."
             } else if self.restricted {
-                "Config, hooks, and exec policies from untrusted folders stay disabled. \
-                 Trusted project folders can still contribute settings. Skills still load, \
-                 and tools follow your permission settings. Opening will not change saved trust."
+                "This folder is untrusted. Skills require explicit enablement, and tools follow your permission \
+                 settings. Opening will not change saved trust."
             } else {
                 "Trust this folder? Codex can read, edit, and run files here, subject to \
                  your permission settings. Folder settings can run code automatically, \
@@ -75,6 +75,16 @@ impl WidgetRef for &TrustDirectoryWidget {
             .wrap(Wrap { trim: true })
             .inset(Insets::vh(/*v*/ 0, /*h*/ 2)),
         )];
+        if let Some(notice) = &self.trust_notice {
+            children.push((1, RenderableItem::Borrowed(&"")));
+            children.push((
+                0,
+                Paragraph::new(notice.clone())
+                    .yellow()
+                    .wrap(Wrap { trim: true })
+                    .inset(Insets::vh(/*v*/ 0, /*h*/ 2)),
+            ));
+        }
         children.push((1, RenderableItem::Borrowed(&"")));
 
         let options: Vec<(&str, TrustDirectorySelection)> = vec![
@@ -142,23 +152,21 @@ impl WidgetRef for &TrustDirectoryWidget {
         children.push((1, RenderableItem::Borrowed(&"")));
 
         #[allow(clippy::disallowed_methods)]
-        let git_root_warning = (!self.restricted && self.cwd != self.trust_target).then(|| {
-            Paragraph::new(
-                "Note: You’re in a subdirectory of a Git project. Trusting will apply to the repository root:",
-            )
-            .yellow()
-            .wrap(Wrap { trim: true })
-            .inset(Insets::vh(/*v*/ 0, /*h*/ 2))
+        let trust_target_note = (!self.restricted && self.cwd != self.trust_target).then(|| {
+            Paragraph::new("Trust will apply to this directory:")
+                .yellow()
+                .wrap(Wrap { trim: true })
+                .inset(Insets::vh(/*v*/ 0, /*h*/ 2))
         });
         let reserved_height = children
             .iter()
             .filter(|(flex, _)| *flex == 0)
             .map(|(_, child)| child.desired_height(area.width))
             .fold(/*init*/ 1u16, u16::saturating_add)
-            .saturating_add(git_root_warning.desired_height(area.width));
+            .saturating_add(trust_target_note.desired_height(area.width));
         let path_height = area.height.saturating_sub(reserved_height);
-        // If only one path row fits, show the repository root receiving trust.
-        let cwd_height = if git_root_warning.is_some() {
+        // If only one path row fits, show the directory receiving trust.
+        let cwd_height = if trust_target_note.is_some() {
             path_height / 2
         } else {
             path_height
@@ -187,7 +195,7 @@ impl WidgetRef for &TrustDirectoryWidget {
             column.push(/*flex*/ 0, path(&self.cwd, cwd_height));
         }
         column.push(/*flex*/ 1, RenderableItem::Borrowed(&""));
-        if let Some(warning) = git_root_warning {
+        if let Some(warning) = trust_target_note {
             column.push(/*flex*/ 0, warning);
             let root_height = path_height.saturating_sub(cwd_height);
             if root_height > 0 {
@@ -284,6 +292,7 @@ mod tests {
             cancel: TrustCancelAction::Quit,
             cwd: PathBuf::from("/workspace/project"),
             trust_target: PathBuf::from("/workspace/project"),
+            trust_notice: None,
             show_windows_create_sandbox_hint: false,
             should_quit: false,
             selection: None,
@@ -300,6 +309,7 @@ mod tests {
             cancel: TrustCancelAction::Quit,
             cwd: PathBuf::from("."),
             trust_target: PathBuf::from("."),
+            trust_notice: None,
             show_windows_create_sandbox_hint: false,
             should_quit: false,
             selection: None,
@@ -421,6 +431,27 @@ mod tests {
     }
 
     #[test]
+    fn trust_divergence_notice_precedes_the_choice() {
+        let widget = TrustDirectoryWidget {
+            trust_notice: Some(
+                "Project trust: admission is untrusted; effective trust is undecided.".to_string(),
+            ),
+            ..widget(/*error*/ None)
+        };
+        let mut terminal =
+            Terminal::new(VT100Backend::new(/*width*/ 90, /*height*/ 25)).expect("terminal");
+        terminal
+            .draw(|frame| (&widget).render_ref(frame.area(), frame.buffer_mut()))
+            .expect("draw");
+        let rendered = terminal.backend().to_string();
+        assert!(rendered.contains("admission is untrusted; effective trust is undecided"));
+        assert!(
+            rendered.find("admission is untrusted").unwrap()
+                < rendered.find("Trust and continue").unwrap()
+        );
+    }
+
+    #[test]
     fn renders_snapshot_for_trust_error() {
         let widget = widget(Some(
             "Failed to set trust for /workspace/project: config/batchWrite failed in TUI: Invalid configuration: features.fast_mode=true is not supported; allowed set [fast_mode=false]"
@@ -477,7 +508,17 @@ mod tests {
             terminal
                 .draw(|frame| (&widget).render_ref(frame.area(), frame.buffer_mut()))
                 .expect("draw");
-            insta::assert_snapshot!(snapshot, terminal.backend().to_string().replace('\\', "/"));
+            insta::assert_snapshot!(
+                snapshot,
+                terminal
+                    .backend()
+                    .to_string()
+                    .lines()
+                    .map(str::trim_end)
+                    .collect::<Vec<_>>()
+                    .join("\n")
+                    .replace('\\', "/")
+            );
         }
     }
 }

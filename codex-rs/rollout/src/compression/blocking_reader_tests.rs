@@ -1,18 +1,146 @@
-//! Exercises cancellation during reads and between records.
+//! Exercises decoded record spans, prefix bounds, metrics, and scan cancellation.
 
 use std::io;
-use std::io::BufRead;
 use std::io::Read;
 use std::sync::Arc;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
 
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 
+use super::MeasuredRecords;
 use super::ReadMetrics;
 use super::read_rollout_lines;
+use super::read_rollout_records;
 use super::scan_lines;
+
+#[tokio::test]
+async fn raw_record_spans_and_prefixes_match_across_representations() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let contents = "α\r\n界🙂\ntail\r";
+    for compressed in [false, true] {
+        let path = home.path().join(format!("records-{compressed}.jsonl"));
+        if compressed {
+            std::fs::write(
+                super::super::compressed_rollout_path(&path),
+                zstd::stream::encode_all(contents.as_bytes(), 0)?,
+            )?;
+        } else {
+            std::fs::write(&path, contents)?;
+        }
+
+        let records = read_rollout_records(&path, None, |records| {
+            records
+                .map(|record| {
+                    record.map(|record| (record.text, record.byte_start, record.byte_end))
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .await?;
+        assert_eq!(
+            records,
+            vec![
+                ("α".to_string(), 0, 4),
+                ("界🙂".to_string(), 4, 12),
+                ("tail\r".to_string(), 12, 17),
+            ]
+        );
+        let lines =
+            read_rollout_lines(&path, |lines| lines.collect::<io::Result<Vec<_>>>()).await?;
+        assert_eq!(lines, vec!["α", "界🙂", "tail\r"]);
+
+        let prefix = read_rollout_records(&path, Some(12), |records| {
+            records
+                .map(|record| {
+                    record.map(|record| (record.text, record.byte_start, record.byte_end))
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .await?;
+        assert_eq!(prefix, records[..2]);
+        let partial = read_rollout_records(&path, Some(3), |records| {
+            records
+                .map(|record| {
+                    record.map(|record| (record.text, record.byte_start, record.byte_end))
+                })
+                .collect::<io::Result<Vec<_>>>()
+        })
+        .await?;
+        assert_eq!(partial, vec![("α\r".to_string(), 0, 3)]);
+        let empty = read_rollout_records(&path, Some(0), |records| {
+            records
+                .collect::<io::Result<Vec<_>>>()
+                .map(|records| records.len())
+        })
+        .await?;
+        assert_eq!(empty, 0);
+
+        let short = read_rollout_records(&path, Some(contents.len() as u64 + 1), |records| {
+            records.collect::<io::Result<Vec<_>>>().map(|_| ())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(short.kind(), io::ErrorKind::UnexpectedEof);
+        let split = read_rollout_records(&path, Some(1), |records| {
+            records.collect::<io::Result<Vec<_>>>().map(|_| ())
+        })
+        .await
+        .unwrap_err();
+        assert_eq!(split.kind(), io::ErrorKind::InvalidData);
+    }
+    Ok(())
+}
+
+#[test]
+fn bounded_record_exhaustion_is_not_reported_as_physical_eof() -> io::Result<()> {
+    for bounded in [false, true] {
+        let mut metrics = ReadMetrics::default();
+        let (stop, _receiver) = tokio::sync::oneshot::channel();
+        {
+            let reader = Box::new(io::Cursor::new(b"first\n")) as Box<dyn Read + Send>;
+            let mut records = MeasuredRecords {
+                reader: io::BufReader::new(reader),
+                byte_offset: 0,
+                bounded,
+                metrics: &mut metrics,
+                stop,
+                queue_duration: Duration::ZERO,
+            };
+            assert_eq!(records.next().expect("first record")?.text, "first");
+            assert!(records.next().is_none());
+        }
+        assert!(metrics.read_any_line);
+        assert_eq!(metrics.reached_eof, !bounded);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn bounded_records_stop_before_an_incomplete_zstd_frame() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let path = home.path().join("frames.jsonl.zst");
+    let contents = b"first\nsecond\n";
+    let mut frames = zstd::stream::encode_all(contents.as_slice(), 0)?;
+    frames.push(0x28);
+    std::fs::write(&path, frames)?;
+
+    let count = read_rollout_records(&path, Some(contents.len() as u64), |records| {
+        records
+            .collect::<io::Result<Vec<_>>>()
+            .map(|records| records.len())
+    })
+    .await?;
+    assert_eq!(count, 2);
+    let err = read_rollout_records(&path, None, |records| {
+        records.collect::<io::Result<Vec<_>>>().map(|_| ())
+    })
+    .await
+    .unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::UnexpectedEof);
+    Ok(())
+}
 
 struct PausedRead {
     contents: io::Cursor<&'static [u8]>,
@@ -53,7 +181,7 @@ async fn cancellation_during_read_does_not_deliver_the_record() -> anyhow::Resul
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&calls);
     let task = tokio::spawn(scan_lines(
-        io::BufReader::new(reader).lines(),
+        io::BufReader::new(reader),
         ReadMetrics::default(),
         move |lines| {
             for line in lines {

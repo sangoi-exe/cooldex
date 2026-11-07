@@ -55,6 +55,85 @@ Run `just write-config-schema` to overwrite with your changes.\n\n{diff}"
 }
 
 #[test]
+fn project_schema_constrains_global_trust_and_path_entries() {
+    let schema_json = config_schema_json().expect("serialize config schema");
+    let schema: serde_json::Value =
+        serde_json::from_slice(&schema_json).expect("decode schema json");
+    let projects_ref = schema
+        .pointer("/properties/projects/$ref")
+        .and_then(serde_json::Value::as_str)
+        .expect("projects should reference its schema");
+    let projects = schema
+        .pointer(
+            projects_ref
+                .strip_prefix('#')
+                .expect("local projects reference"),
+        )
+        .expect("projects schema should exist");
+    assert_eq!(projects["type"], "object");
+    assert!(
+        !schema
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|required| required.contains(&serde_json::json!("projects")))
+    );
+    assert!(
+        !projects
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .is_some_and(|required| required.contains(&serde_json::json!("trust_level")))
+    );
+
+    let trust_ref = projects
+        .pointer("/properties/trust_level/allOf/0/$ref")
+        .and_then(serde_json::Value::as_str)
+        .expect("global trust should reference its value schema");
+    let trust = schema
+        .pointer(trust_ref.strip_prefix('#').expect("local trust reference"))
+        .expect("trust schema should exist");
+    assert_eq!(trust["enum"], serde_json::json!(["trusted", "untrusted"]));
+
+    let project_ref = projects
+        .pointer("/additionalProperties/$ref")
+        .and_then(serde_json::Value::as_str)
+        .expect("project paths should reference ProjectConfig");
+    assert_eq!(project_ref, "#/definitions/ProjectConfig");
+    let project = schema
+        .pointer(
+            project_ref
+                .strip_prefix('#')
+                .expect("local project reference"),
+        )
+        .expect("ProjectConfig schema should exist");
+    assert_eq!(project["type"], "object");
+    assert_eq!(project["additionalProperties"], false);
+    assert!(
+        project
+            .get("required")
+            .and_then(serde_json::Value::as_array)
+            .is_none_or(Vec::is_empty)
+    );
+    let properties = project["properties"]
+        .as_object()
+        .expect("project properties should be an object");
+    assert_eq!(properties.len(), 4);
+    assert_eq!(properties["trust_level"]["$ref"], trust_ref);
+    assert_eq!(
+        properties["sandbox_mode"]["$ref"],
+        "#/definitions/SandboxMode"
+    );
+    assert_eq!(
+        schema["definitions"]["SandboxMode"]["enum"],
+        serde_json::json!(["read-only", "workspace-write", "danger-full-access"]),
+    );
+    assert_eq!(properties["network_access"]["type"], "boolean");
+    assert_eq!(
+        properties["inherit_global_writable_roots"]["type"],
+        "boolean"
+    );
+}
+
+#[test]
 fn config_schema_hides_unsupported_inline_mcp_bearer_token() {
     let schema_json = config_schema_json().expect("serialize config schema");
     let schema_value: serde_json::Value =

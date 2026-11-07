@@ -22,6 +22,11 @@ use codex_analytics::CompactionTrigger;
 use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
+use codex_config::SkillConfigPathIdentity;
+use codex_config::SkillConfigRule;
+use codex_config::SkillConfigRuleSelector;
+use codex_config::SkillConfigRules;
+use codex_config::skill_config_rules_from_stack;
 use codex_config::types::McpServerConfig;
 use codex_context_fragments::AnsweredQuestion;
 use codex_context_fragments::ContextualUserFragment;
@@ -260,9 +265,25 @@ fn skills_extensions() -> Arc<ExtensionRegistry<Config>> {
         max_context_tokens: config.skill_max_context_tokens,
         bundled_skills_enabled: config.bundled_skills_enabled(),
         cloud_skill_enabled: config.cloud_skill_enabled,
+        skill_config_rules: skill_config_rules_from_stack(
+            &config.config_layer_stack,
+            SkillConfigPathIdentity::Configured,
+        ),
         shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
     });
     Arc::new(extensions.build())
+}
+
+fn enabled_skill_rules(names: &[&str]) -> SkillConfigRules {
+    SkillConfigRules {
+        entries: names
+            .iter()
+            .map(|name| SkillConfigRule {
+                selector: SkillConfigRuleSelector::Name((*name).to_string()),
+                enabled: true,
+            })
+            .collect(),
+    }
 }
 
 fn write_skill(path: &Path, name: &str, description: &str, body: &str) -> Result<PathBuf> {
@@ -285,7 +306,34 @@ struct ScenarioSkills {
 fn write_scenario_capabilities(home: &TempDir) -> Result<ScenarioSkills> {
     fs::write(
         home.path().join("config.toml"),
-        "[features]\nplugins = true\n\n[skills.bundled]\nenabled = false\n\n[plugins.\"calendar@test\"]\nenabled = true\n\n[plugins.\"notes@test\"]\nenabled = true\n",
+        r#"[features]
+plugins = true
+
+[skills.bundled]
+enabled = false
+
+[[skills.config]]
+name = "outline"
+enabled = true
+
+[[skills.config]]
+name = "calendar:agenda"
+enabled = true
+
+[[skills.config]]
+name = "notes:summarize"
+enabled = true
+
+[[skills.config]]
+name = "final-check"
+enabled = true
+
+[plugins."calendar@test"]
+enabled = true
+
+[plugins."notes@test"]
+enabled = true
+"#,
     )?;
     let plugin_cache = home.path().join("plugins/cache/test");
     for (name, description) in [
@@ -374,15 +422,34 @@ fn configure_catalog_plugin_scenario(config: &mut Config) {
     config.workspace_roots = vec![config.cwd.clone()];
     let stack = &config.config_layer_stack;
     let fixture_config = stack.effective_config();
+    let skill_rules = fixture_config
+        .get("skills")
+        .and_then(|skills| skills.get("config"))
+        .cloned();
     // Keep the fixture's plugin and App policy while avoiding discovery of the real
     // $HOME/.agents/skills, which a User layer adds alongside the fixture's skills.
+    let mut layers = vec![ConfigLayerEntry::new(
+        ConfigLayerSource::System {
+            file: config.codex_home.join("config.toml"),
+        },
+        fixture_config,
+    )];
+    // Skill policy is extracted only from user and session layers, not System.
+    if let Some(skill_rules) = skill_rules {
+        layers.push(ConfigLayerEntry::new(
+            ConfigLayerSource::SessionFlags,
+            toml::Value::Table(
+                [(
+                    "skills".to_string(),
+                    toml::Value::Table([("config".to_string(), skill_rules)].into_iter().collect()),
+                )]
+                .into_iter()
+                .collect(),
+            ),
+        ));
+    }
     config.config_layer_stack = ConfigLayerStack::new(
-        vec![ConfigLayerEntry::new(
-            ConfigLayerSource::System {
-                file: config.codex_home.join("config.toml"),
-            },
-            fixture_config,
-        )],
+        layers,
         stack.requirements().clone(),
         stack.requirements_toml().clone(),
     )
@@ -1347,6 +1414,18 @@ plugins = true
 remote_plugin = true
 [skills.bundled]
 enabled = false
+[[skills.config]]
+name = "outline"
+enabled = true
+[[skills.config]]
+name = "calendar:agenda"
+enabled = true
+[[skills.config]]
+name = "notes:summarize"
+enabled = true
+[[skills.config]]
+name = "final-check"
+enabled = true
 [plugins._default]
 enabled = false
 [plugins."calendar@openai-curated-remote"]
@@ -1528,6 +1607,12 @@ async fn astra_omits_disabled_executor_and_plugin_skills_from_model_context(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: false,
+            skill_config_rules: enabled_skill_rules(&[
+                "retired-helper",
+                "active-helper",
+                "next-helper",
+                "disabled:disabled-plugin-helper",
+            ]),
             shadow_selection_enabled: false,
         },
     );
@@ -2019,6 +2104,7 @@ async fn skill_read_recovers_omitted_installation_and_reads_selected_environment
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            skill_config_rules: enabled_skill_rules(&["review", "deploy"]),
             shadow_selection_enabled: false,
         },
     );
@@ -2828,7 +2914,17 @@ async fn astra_refreshes_plugin_tools_and_skills_in_an_existing_thread(
     let server = start_mock_server().await;
     let home = Arc::new(TempDir::new()?);
     let config = format!(
-        "[features]\nplugins = true\nsimplified_selection_hints = {simplified_selection_hints}\n\n[skills.bundled]\nenabled = false\n"
+        r#"[features]
+plugins = true
+simplified_selection_hints = {simplified_selection_hints}
+
+[skills.bundled]
+enabled = false
+
+[[skills.config]]
+name = "notes:summarize"
+enabled = true
+"#
     );
     fs::write(home.path().join("config.toml"), &config)?;
     let lookup = r#"text(ALL_TOOLS.filter(({ name }) => name === "mcp__notes__echo").map(({ name }) => name));"#;

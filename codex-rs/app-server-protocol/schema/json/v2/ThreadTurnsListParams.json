@@ -8,6 +8,82 @@
       ],
       "type": "string"
     },
+    "ThreadHistoryCheckpoint": {
+      "description": "The source position immediately after an admitted compaction record.",
+      "properties": {
+        "byteOffset": {
+          "description": "Exclusive record end in decoded JSONL bytes, not physical compressed-file bytes.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": "integer"
+        },
+        "ordinal": {
+          "description": "Legacy records do not necessarily have an ordinal.",
+          "format": "uint64",
+          "minimum": 0.0,
+          "type": [
+            "integer",
+            "null"
+          ]
+        },
+        "rolloutId": {
+          "$ref": "#/definitions/ThreadId"
+        }
+      },
+      "required": [
+        "byteOffset",
+        "rolloutId"
+      ],
+      "type": "object"
+    },
+    "ThreadHistoryExcludedItem": {
+      "description": "One active item born before the fixed history cut.",
+      "properties": {
+        "itemId": {
+          "type": "string"
+        },
+        "rolloutId": {
+          "$ref": "#/definitions/ThreadId"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "itemId",
+        "rolloutId",
+        "turnId"
+      ],
+      "type": "object"
+    },
+    "ThreadHistoryWindow": {
+      "description": "A fixed history cut and the active item slots excluded at that cut.",
+      "properties": {
+        "checkpoint": {
+          "anyOf": [
+            {
+              "$ref": "#/definitions/ThreadHistoryCheckpoint"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "excludedItems": {
+          "items": {
+            "$ref": "#/definitions/ThreadHistoryExcludedItem"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "excludedItems"
+      ],
+      "type": "object"
+    },
+    "ThreadId": {
+      "type": "string"
+    },
     "TurnItemsView": {
       "oneOf": [
         {
@@ -41,6 +117,18 @@
         "string",
         "null"
       ]
+    },
+    "historyWindow": {
+      "anyOf": [
+        {
+          "$ref": "#/definitions/ThreadHistoryWindow"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "description": "Fixed display window returned by resume; reuse it with each page."
     },
     "itemsView": {
       "anyOf": [

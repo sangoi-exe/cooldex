@@ -2117,6 +2117,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
                 limit: None,
                 sort_direction: None,
                 items_view: None,
+                history_window: None,
             },
         })
         .await?;
@@ -2172,6 +2173,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
                 limit: Some(1),
                 sort_direction: None,
                 items_view: None,
+                history_window: None,
             },
         })
         .await?;
@@ -2201,6 +2203,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
                 limit: None,
                 sort_direction: None,
                 items_view: None,
+                history_window: None,
             },
         })
         .await?;

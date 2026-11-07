@@ -64,7 +64,11 @@ impl App {
     pub(super) async fn load_new_session_config(
         &mut self,
         app_server: &AppServerSession,
-    ) -> Result<(Config, crate::local_settings::LocalSettings)> {
+    ) -> Result<(
+        Config,
+        crate::local_settings::LocalSettings,
+        Option<crate::config_update::EffectiveConfig>,
+    )> {
         let settings = self.backend_settings();
         let cwd = self.chat_widget.config_ref().cwd.to_path_buf();
         self.load_new_session_config_from(app_server, &settings, cwd)
@@ -76,7 +80,11 @@ impl App {
         app_server: &AppServerSession,
         settings: &BackendSettings,
         cwd: PathBuf,
-    ) -> Result<(Config, crate::local_settings::LocalSettings)> {
+    ) -> Result<(
+        Config,
+        crate::local_settings::LocalSettings,
+        Option<crate::config_update::EffectiveConfig>,
+    )> {
         let defaults_cwd = match app_server.thread_params_mode() {
             crate::app_server_session::ThreadParamsMode::Embedded => cwd.as_path(),
             crate::app_server_session::ThreadParamsMode::Remote
@@ -131,6 +139,6 @@ impl App {
             &self.cli_kv_overrides,
             &self.harness_overrides,
         );
-        Ok((config, local_settings))
+        Ok((config, local_settings, defaults))
     }
 }

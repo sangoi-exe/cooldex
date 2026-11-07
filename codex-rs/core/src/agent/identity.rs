@@ -245,7 +245,8 @@ impl AgentIdentitySnapshot {
                 config
                     .config_layer_stack
                     .ignore_user_and_project_exec_policy_rules(),
-            );
+            )
+            .with_project_trust_from(&config.config_layer_stack);
         }
         Ok(())
     }

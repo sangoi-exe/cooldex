@@ -12,6 +12,8 @@ use chrono::DateTime;
 use codex_app_server_protocol::ThreadHistoryChangeSet;
 use codex_app_server_protocol::project_rollout_line;
 use codex_protocol::ThreadId;
+use codex_protocol::history_window::ThreadHistoryCheckpoint;
+use codex_protocol::protocol::HistoryPosition;
 use codex_rollout::RolloutItem;
 use tracing::warn;
 
@@ -33,6 +35,21 @@ const BATCH_STEPS: usize = 256;
 struct ProjectionRollout {
     path: PathBuf,
     reads: AncestorReads,
+}
+
+#[derive(Clone, Copy)]
+enum ProjectionReadPurpose {
+    Materialization,
+    CheckpointQuery,
+}
+
+struct ProjectionRead {
+    start_offset: u64,
+    expected_ordinal: u64,
+    thread_id: ThreadId,
+    subagent_history_start_ordinal: Option<u64>,
+    end_byte_offset: Option<u64>,
+    purpose: ProjectionReadPurpose,
 }
 
 pub(super) async fn materialize_to_sqlite(
@@ -118,31 +135,115 @@ async fn materialize_to_sqlite_with_state_db(
     .await
 }
 
+/// Find the last admitted checkpoint within one visible rollout segment.
+pub(super) async fn latest_paginated_compacted_checkpoint(
+    rollout_id: ThreadId,
+    rollout_path: &Path,
+    reads: &AncestorReads,
+    start_ordinal: u64,
+    end: Option<HistoryPosition>,
+    source_byte_cap: Option<u64>,
+) -> ThreadStoreResult<Option<ThreadHistoryCheckpoint>> {
+    let session_meta = codex_rollout::read_session_meta_line(rollout_path)
+        .await
+        .map_err(|err| {
+            reads.record_failure(rollout_path);
+            ThreadStoreError::Internal {
+                message: format!(
+                    "failed to read rollout metadata {}: {err}",
+                    rollout_path.display()
+                ),
+            }
+        })?
+        .meta;
+    let initial_ordinal = session_meta
+        .history_base
+        .map_or(0, |base| base.end_ordinal_exclusive);
+    let subagent_start = session_meta.subagent_history_start_ordinal;
+    let rollout = ProjectionRollout {
+        path: rollout_path.to_owned(),
+        reads: reads.clone(),
+    };
+    let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut checkpoint = None;
+        read_projection_batches(
+            &rollout,
+            ProjectionRead {
+                start_offset: 0,
+                expected_ordinal: initial_ordinal,
+                thread_id: rollout_id,
+                subagent_history_start_ordinal: subagent_start,
+                end_byte_offset: match (end, source_byte_cap) {
+                    (Some(end), Some(cap)) => Some(end.end_byte_offset.min(cap)),
+                    (Some(end), None) => Some(end.end_byte_offset),
+                    (None, cap) => cap,
+                },
+                purpose: ProjectionReadPurpose::CheckpointQuery,
+            },
+            || stop.is_closed(),
+            |ordinal, byte_offset, item| {
+                if matches!(item, RolloutItem::Compacted(_))
+                    && ordinal >= start_ordinal
+                    && subagent_start.is_none_or(|start| ordinal >= start)
+                    && end.is_none_or(|end| ordinal < end.end_ordinal_exclusive)
+                {
+                    checkpoint = Some(ThreadHistoryCheckpoint {
+                        rollout_id,
+                        byte_offset,
+                        ordinal: Some(ordinal),
+                    });
+                }
+            },
+            |_batch, _next_offset| Ok(()),
+        )?;
+        Ok(checkpoint)
+    })
+    .await
+    .map_err(|err| ThreadStoreError::Internal {
+        message: format!("failed to join paginated checkpoint scan: {err}"),
+    })?;
+    drop(keep_running);
+    result
+}
+
 /// Read and project the complete durable prefix in one blocking task.
 fn read_projection_batches(
     rollout: &ProjectionRollout,
-    start_offset: u64,
-    expected_ordinal: u64,
-    thread_id: ThreadId,
-    subagent_history_start_ordinal: Option<u64>,
+    read: ProjectionRead,
     is_cancelled: impl Fn() -> bool,
+    mut observe: impl FnMut(u64, u64, &RolloutItem),
     mut emit: impl FnMut(Vec<RolloutProjectionStep>, u64) -> ThreadStoreResult<()>,
 ) -> ThreadStoreResult<()> {
+    let ProjectionRead {
+        start_offset,
+        expected_ordinal,
+        thread_id,
+        subagent_history_start_ordinal,
+        end_byte_offset,
+        purpose,
+    } = read;
     let rollout_path = &rollout.path;
     let mut file = match rollout.reads.open(rollout_path, &is_cancelled) {
         Ok(file) => file,
         Err(err)
             if err.kind() == std::io::ErrorKind::NotFound
                 && start_offset == 0
-                && !rollout.reads.tracks(rollout_path) =>
+                && !rollout.reads.tracks(rollout_path)
+                && matches!(purpose, ProjectionReadPurpose::Materialization) =>
         {
             return Ok(());
         }
         Err(err) => return Err(thread_store_io_error(err)),
     };
-    let file_end_offset = match rollout.reads.cutoff(rollout_path) {
-        Some(end) => end.end_byte_offset,
-        None => file.seek(SeekFrom::End(0)).map_err(thread_store_io_error)?,
+    let inherited_end = rollout
+        .reads
+        .cutoff(rollout_path)
+        .map(|end| end.end_byte_offset);
+    let file_end_offset = match (end_byte_offset, inherited_end) {
+        (Some(end), Some(inherited)) => end.min(inherited),
+        (Some(end), None) | (None, Some(end)) => end,
+        (None, None) => file.seek(SeekFrom::End(0)).map_err(thread_store_io_error)?,
     };
     let byte_count = file_end_offset.checked_sub(start_offset).ok_or_else(|| {
         rollout.reads.record_failure(rollout_path);
@@ -205,16 +306,18 @@ fn read_projection_batches(
         let value = match serde_json::from_slice::<serde_json::Value>(&line_bytes) {
             Ok(value) => value,
             Err(err) => {
-                warn!(
-                    thread_id = %thread_id,
-                    rollout_path = %rollout_path.display(),
-                    line_start_byte_offset = line_start_offset,
-                    line_end_byte_offset = line_end_offset,
-                    expected_ordinal = next_ordinal,
-                    error = %err,
-                    "skipping malformed rollout line during projection"
-                );
-                record_projection_anomaly(ProjectionAnomaly::MalformedJson);
+                if matches!(purpose, ProjectionReadPurpose::Materialization) {
+                    warn!(
+                        thread_id = %thread_id,
+                        rollout_path = %rollout_path.display(),
+                        line_start_byte_offset = line_start_offset,
+                        line_end_byte_offset = line_end_offset,
+                        expected_ordinal = next_ordinal,
+                        error = %err,
+                        "skipping malformed rollout line during projection"
+                    );
+                    record_projection_anomaly(ProjectionAnomaly::MalformedJson);
+                }
                 next_offset = line_end_offset;
                 line_start_offset = line_end_offset;
                 continue;
@@ -224,17 +327,19 @@ fn read_projection_batches(
         let line = match codex_rollout::decode_rollout_line(value) {
             Ok(line) => line,
             Err(err) => {
-                warn!(
-                    thread_id = %thread_id,
-                    rollout_path = %rollout_path.display(),
-                    line_start_byte_offset = line_start_offset,
-                    line_end_byte_offset = line_end_offset,
-                    expected_ordinal = next_ordinal,
-                    line_ordinal = ?raw_ordinal,
-                    error = %err,
-                    "skipping unknown rollout line during projection"
-                );
-                record_projection_anomaly(ProjectionAnomaly::UnknownLine);
+                if matches!(purpose, ProjectionReadPurpose::Materialization) {
+                    warn!(
+                        thread_id = %thread_id,
+                        rollout_path = %rollout_path.display(),
+                        line_start_byte_offset = line_start_offset,
+                        line_end_byte_offset = line_end_offset,
+                        expected_ordinal = next_ordinal,
+                        line_ordinal = ?raw_ordinal,
+                        error = %err,
+                        "skipping unknown rollout line during projection"
+                    );
+                    record_projection_anomaly(ProjectionAnomaly::UnknownLine);
+                }
                 // Unknown records only advance the byte checkpoint. A writer that could not
                 // decode this line may have reused its ordinal, so let the next decoded line
                 // resolve reuse versus a gap.
@@ -246,31 +351,35 @@ fn read_projection_batches(
         let ordinal = match line.ordinal {
             Some(ordinal) => ordinal,
             None => {
-                warn!(
-                    thread_id = %thread_id,
-                    rollout_path = %rollout_path.display(),
-                    line_start_byte_offset = line_start_offset,
-                    line_end_byte_offset = line_end_offset,
-                    expected_ordinal = next_ordinal,
-                    "skipping paginated rollout line without an ordinal"
-                );
-                record_projection_anomaly(ProjectionAnomaly::MissingOrdinal);
+                if matches!(purpose, ProjectionReadPurpose::Materialization) {
+                    warn!(
+                        thread_id = %thread_id,
+                        rollout_path = %rollout_path.display(),
+                        line_start_byte_offset = line_start_offset,
+                        line_end_byte_offset = line_end_offset,
+                        expected_ordinal = next_ordinal,
+                        "skipping paginated rollout line without an ordinal"
+                    );
+                    record_projection_anomaly(ProjectionAnomaly::MissingOrdinal);
+                }
                 next_offset = line_end_offset;
                 line_start_offset = line_end_offset;
                 continue;
             }
         };
         if ordinal < next_ordinal {
-            warn!(
-                thread_id = %thread_id,
-                rollout_path = %rollout_path.display(),
-                line_start_byte_offset = line_start_offset,
-                line_end_byte_offset = line_end_offset,
-                expected_ordinal = next_ordinal,
-                line_ordinal = ordinal,
-                "skipping duplicate or regressed rollout ordinal during projection"
-            );
-            record_projection_anomaly(ProjectionAnomaly::DuplicateOrRegressedOrdinal);
+            if matches!(purpose, ProjectionReadPurpose::Materialization) {
+                warn!(
+                    thread_id = %thread_id,
+                    rollout_path = %rollout_path.display(),
+                    line_start_byte_offset = line_start_offset,
+                    line_end_byte_offset = line_end_offset,
+                    expected_ordinal = next_ordinal,
+                    line_ordinal = ordinal,
+                    "skipping duplicate or regressed rollout ordinal during projection"
+                );
+                record_projection_anomaly(ProjectionAnomaly::DuplicateOrRegressedOrdinal);
+            }
             next_offset = line_end_offset;
             line_start_offset = line_end_offset;
             continue;
@@ -292,17 +401,19 @@ fn read_projection_batches(
             match DateTime::parse_from_rfc3339(line.timestamp.as_str()) {
                 Ok(timestamp) => Some(timestamp.timestamp_millis()),
                 Err(err) => {
-                    warn!(
-                        thread_id = %thread_id,
-                        rollout_path = %rollout_path.display(),
-                        line_start_byte_offset = line_start_offset,
-                        line_end_byte_offset = line_end_offset,
-                        expected_ordinal = next_ordinal,
-                        line_ordinal = ordinal,
-                        error = %err,
-                        "skipping rollout line with invalid timestamp during projection"
-                    );
-                    record_projection_anomaly(ProjectionAnomaly::InvalidTimestamp);
+                    if matches!(purpose, ProjectionReadPurpose::Materialization) {
+                        warn!(
+                            thread_id = %thread_id,
+                            rollout_path = %rollout_path.display(),
+                            line_start_byte_offset = line_start_offset,
+                            line_end_byte_offset = line_end_offset,
+                            expected_ordinal = next_ordinal,
+                            line_ordinal = ordinal,
+                            error = %err,
+                            "skipping rollout line with invalid timestamp during projection"
+                        );
+                        record_projection_anomaly(ProjectionAnomaly::InvalidTimestamp);
+                    }
                     let end_ordinal_exclusive =
                         ordinal
                             .checked_add(1)
@@ -323,18 +434,20 @@ fn read_projection_batches(
             None
         };
         if ordinal > next_ordinal {
-            warn!(
-                thread_id = %thread_id,
-                rollout_path = %rollout_path.display(),
-                line_start_byte_offset = line_start_offset,
-                line_end_byte_offset = line_end_offset,
-                expected_ordinal = next_ordinal,
-                line_ordinal = ordinal,
-                skipped_ordinal_start = next_ordinal,
-                skipped_ordinal_end_exclusive = ordinal,
-                "skipping missing rollout ordinal range during projection"
-            );
-            record_projection_anomaly(ProjectionAnomaly::ForwardOrdinalGap);
+            if matches!(purpose, ProjectionReadPurpose::Materialization) {
+                warn!(
+                    thread_id = %thread_id,
+                    rollout_path = %rollout_path.display(),
+                    line_start_byte_offset = line_start_offset,
+                    line_end_byte_offset = line_end_offset,
+                    expected_ordinal = next_ordinal,
+                    line_ordinal = ordinal,
+                    skipped_ordinal_start = next_ordinal,
+                    skipped_ordinal_end_exclusive = ordinal,
+                    "skipping missing rollout ordinal range during projection"
+                );
+                record_projection_anomaly(ProjectionAnomaly::ForwardOrdinalGap);
+            }
             batch.push(RolloutProjectionStep::SkippedOrdinalRange {
                 start_ordinal: next_ordinal,
                 end_ordinal_exclusive: ordinal,
@@ -346,6 +459,8 @@ fn read_projection_batches(
                 .ok_or_else(|| ThreadStoreError::Internal {
                     message: "rollout ordinal exceeds SQLite integer range".to_string(),
                 })?;
+        // Merge-safety anchor: checkpoint observation reports the accepted record end after the same completed-line, ordinal, and timestamp admission as SQLite projection.
+        observe(ordinal, line_end_offset, &line.item);
         batch.push(RolloutProjectionStep::Line(Box::new(
             ProjectedRolloutLine {
                 ordinal,

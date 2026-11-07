@@ -14,6 +14,7 @@ use codex_protocol::protocol::Op;
 use codex_protocol::user_input::UserInput;
 use codex_rollout::RolloutItem;
 use codex_thread_store::AppendThreadItemsParams;
+use codex_thread_store::AppendThreadItemsResult;
 use codex_thread_store::ArchiveThreadParams;
 use codex_thread_store::CreateThreadParams;
 use codex_thread_store::DeleteThreadParams;
@@ -84,7 +85,10 @@ impl ThreadStore for GatedAppendStore {
         fn shutdown_thread(thread_id: ThreadId) -> ();
     }
 
-    fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
+    fn append_items(
+        &self,
+        params: AppendThreadItemsParams,
+    ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>> {
         Box::pin(async move {
             if is_terminal_append(&params) && self.armed.swap(false, Ordering::SeqCst) {
                 let (complete, completed) = oneshot::channel();

@@ -10,6 +10,7 @@ use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::ConfigEdit;
 use codex_app_server_protocol::ConfigReadParams;
+use codex_app_server_protocol::ConfigReadProjectTrust;
 use codex_app_server_protocol::ConfigReadResponse;
 use codex_app_server_protocol::ConfigWriteResponse;
 use codex_app_server_protocol::EnvironmentInfoParams;
@@ -18,19 +19,12 @@ use codex_app_server_protocol::MergeStrategy;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SkillsConfigWriteParams;
 use codex_app_server_protocol::SkillsConfigWriteResponse;
-use codex_config::default_project_root_markers;
-use codex_config::loader::discover_project_root;
-use codex_config::loader::normalized_project_trust_keys;
 use codex_config::loader::project_trust_key;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
-use codex_exec_server::LOCAL_FS;
 use codex_features::FEATURES;
-use codex_git_utils::resolve_root_git_project_for_trust;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::TrustLevel;
-use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
-use codex_utils_path_uri::PathConvention;
 use codex_utils_path_uri::PathUri;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::WrapErr;
@@ -40,17 +34,95 @@ use std::path::Path;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum ProjectTrustHost {
-    Local,
-    Remote,
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RemoteProjectTrust {
     pub trust_level: Option<TrustLevel>,
     pub cwd: PathBuf,
-    pub trust_target: PathBuf,
+    pub trust_target: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProjectTrustCheck {
+    pub consent: Option<RemoteProjectTrust>,
+    pub notice: Option<String>,
+    pub cwd: PathBuf,
+}
+
+/// The trust observation belongs to one pending destination, not the displayed conversation.
+#[derive(Debug, Clone)]
+pub(crate) enum ProjectTrustObservation {
+    Known {
+        observations: Vec<ProjectTrustNotices>,
+    },
+    Deferred,
+    ConfigReadUnsupported,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct ProjectTrustNotices {
+    pub cwd: PathBuf,
+    pub notices: Vec<String>,
+}
+
+impl ProjectTrustObservation {
+    pub(crate) fn known(notices: Vec<String>, cwd: PathBuf) -> Self {
+        Self::Known {
+            observations: vec![ProjectTrustNotices { cwd, notices }],
+        }
+    }
+
+    pub(crate) fn observed(observations: Vec<ProjectTrustNotices>) -> Self {
+        Self::Known { observations }
+    }
+
+    pub(crate) async fn observe(
+        &mut self,
+        request_handle: AppServerRequestHandle,
+        cwd: &Path,
+    ) -> Result<()> {
+        if matches!(&*self, Self::ConfigReadUnsupported) {
+            color_eyre::eyre::bail!(
+                "The server does not support config/read; project trust metadata is unavailable"
+            );
+        }
+        if let Self::Known { observations } = self
+            && observations
+                .iter()
+                .any(|checked| checked.cwd.as_path() == cwd)
+        {
+            return Ok(());
+        }
+        let check = read_remote_project_trust(request_handle, cwd).await?;
+        *self = Self::known(check.notice.into_iter().collect(), check.cwd);
+        Ok(())
+    }
+
+    pub(crate) async fn resolve(
+        self,
+        request_handle: AppServerRequestHandle,
+        cwd: &Path,
+    ) -> Result<Vec<String>> {
+        match self {
+            Self::Known { observations } => {
+                if let Some(observation) = observations
+                    .into_iter()
+                    .rev()
+                    .find(|observation| observation.cwd.as_path() == cwd)
+                {
+                    return Ok(observation.notices);
+                }
+            }
+            Self::Deferred => {}
+            Self::ConfigReadUnsupported => color_eyre::eyre::bail!(
+                "The server does not support config/read; project trust metadata is unavailable"
+            ),
+        }
+        Ok(read_remote_project_trust(request_handle, cwd)
+            .await?
+            .notice
+            .into_iter()
+            .collect())
+    }
 }
 
 pub(crate) fn replace_config_value(key_path: impl Into<String>, value: JsonValue) -> ConfigEdit {
@@ -75,9 +147,11 @@ pub(crate) fn format_config_error(err: &impl Display) -> String {
 }
 
 fn trusted_project_edit(project_path: &Path) -> ConfigEdit {
-    let project_key = project_trust_key(project_path)
-        .replace('\\', "\\\\")
-        .replace('"', "\\\"");
+    trusted_project_key_edit(&project_trust_key(project_path))
+}
+
+pub(crate) fn trusted_project_key_edit(project_key: &str) -> ConfigEdit {
+    let project_key = project_key.replace('\\', "\\\\").replace('"', "\\\"");
     replace_config_value(
         format!("projects.\"{project_key}\".trust_level"),
         serde_json::json!(TrustLevel::Trusted.to_string()),
@@ -198,8 +272,7 @@ pub(crate) async fn read_effective_config(
 pub(crate) async fn read_remote_project_trust(
     request_handle: AppServerRequestHandle,
     cwd: &Path,
-    host: ProjectTrustHost,
-) -> Result<Option<RemoteProjectTrust>> {
+) -> Result<ProjectTrustCheck> {
     let cwd_string = cwd
         .to_str()
         .ok_or_else(|| {
@@ -226,171 +299,155 @@ pub(crate) async fn read_remote_project_trust(
                 .wrap_err("failed to resolve the remote project directory")?
         }
     };
-    let cwd_uri = cwd;
-    let cwd = cwd_uri.inferred_native_path_string();
+    let cwd = cwd.inferred_native_path_string();
     let request_id = RequestId::String(format!("tui-project-trust-read-{}", Uuid::new_v4()));
     let response: JsonValue = request_handle
         .request_typed(ClientRequest::ConfigRead {
             request_id,
             params: ConfigReadParams {
                 include_layers: true,
-                cwd: Some(cwd.clone()),
+                cwd: Some(cwd),
             },
         })
         .await
         .wrap_err("config/read failed while checking remote project trust")?;
-    let project_layers = response
-        .get("layers")
-        .and_then(JsonValue::as_array)
-        .into_iter()
-        .flatten()
-        .filter(|layer| layer["name"]["type"] == "project")
-        .collect::<Vec<_>>();
-    let disabled_project = project_layers.iter().rev().find(|layer| {
-        layer
-            .get("disabledReason")
-            .and_then(JsonValue::as_str)
-            .is_some()
-    });
-    let disabled_reason = disabled_project
-        .and_then(|layer| layer.get("disabledReason"))
-        .and_then(JsonValue::as_str);
-    let projects = response["config"]["projects"].as_object();
-    let windows_path = cwd_uri.infer_path_convention() == Some(PathConvention::Windows);
-    let cwd_key = if windows_path {
-        cwd.to_ascii_lowercase()
-    } else {
-        cwd.clone()
-    };
-    let project_entry = |key: &str| {
-        let projects = projects?;
-        projects
-            .get_key_value(key)
-            .filter(|(_, project)| project["trust_level"].as_str().is_some())
-            .or_else(|| {
-                projects
-                    .iter()
-                    .filter(|(path, project)| {
-                        windows_path
-                            && path.eq_ignore_ascii_case(key)
-                            && project["trust_level"].as_str().is_some()
-                    })
-                    .min_by_key(|(path, _)| *path)
-            })
-    };
-    let mut projectless = false;
-    let local_roots = if host == ProjectTrustHost::Local && project_layers.is_empty() {
-        let cwd = AbsolutePathBuf::from_absolute_path(&cwd)?;
-        let markers = serde_json::from_value::<Option<Vec<String>>>(
-            response["config"]["project_root_markers"].clone(),
-        )?
-        .unwrap_or_else(default_project_root_markers);
-        let project_root = discover_project_root(LOCAL_FS.as_ref(), &cwd, &markers).await?;
-        let git_root = resolve_root_git_project_for_trust(LOCAL_FS.as_ref(), &cwd).await;
-        projectless = project_root.is_none()
-            && discover_project_root(LOCAL_FS.as_ref(), &cwd, &default_project_root_markers())
-                .await?
-                .is_none();
-        Some((
-            normalized_project_trust_keys(project_root.as_ref().unwrap_or(&cwd).as_path()),
-            git_root.map(|root| normalized_project_trust_keys(root.as_path())),
-        ))
-    } else {
-        None
-    };
-    let cwd_keys = if host == ProjectTrustHost::Local {
-        normalized_project_trust_keys(Path::new(&cwd))
-    } else {
-        vec![cwd_key]
-    };
-    let saved_trust_target = |keys: &[String]| {
-        keys.iter()
-            .find_map(|key| project_entry(key).map(|(path, _)| path.as_str()))
-    };
-    let cwd_trust_target = saved_trust_target(&cwd_keys);
-    let trust_target = cwd_trust_target
-        .or_else(|| {
-            disabled_reason
-                .and_then(|reason| reason.split_once(", add "))
-                .and_then(|(_, reason)| reason.rsplit_once(" as a trusted project in "))
-                .map(|(trust_target, _)| trust_target)
-                .or_else(|| {
-                    disabled_project
-                        .and_then(|layer| layer["name"]["dotCodexFolder"].as_str())
-                        .and_then(|path| {
-                            path.strip_suffix("/.codex")
-                                .or_else(|| path.strip_suffix("\\.codex"))
-                        })
-                })
-        })
-        .or_else(|| {
-            let (project_root, git_root) = local_roots.as_ref()?;
-            saved_trust_target(project_root)
-                .or_else(|| git_root.as_deref().and_then(saved_trust_target))
-                .or_else(|| {
-                    git_root
-                        .as_ref()
-                        .and_then(|keys| keys.first())
-                        .map(String::as_str)
-                })
-                .or_else(|| project_root.first().map(String::as_str))
-        })
-        .unwrap_or(&cwd);
-    let trust_level = project_entry(trust_target)
-        .map(|(_, project)| project)
-        .and_then(|project| project.get("trust_level"))
-        .and_then(JsonValue::as_str)
-        .and_then(|level| match level {
-            "trusted" => Some(TrustLevel::Trusted),
-            "untrusted" => Some(TrustLevel::Untrusted),
-            _ => None,
-        });
-    let explicitly_untrusted = cwd_trust_target.is_none()
-        && disabled_reason.is_some_and(|reason| {
-            projects.into_iter().flatten().any(|(path, project)| {
-                project.get("trust_level").and_then(JsonValue::as_str) == Some("untrusted")
-                    && reason
-                        .strip_prefix(path)
-                        .is_some_and(|suffix| suffix.starts_with(" is marked as untrusted"))
-            })
-        });
-    if !explicitly_untrusted
-        && (trust_level == Some(TrustLevel::Trusted)
-            || trust_level.is_none() && projectless
-            || (trust_level.is_none()
-                && disabled_project.is_none()
-                && project_layers
-                    .iter()
-                    .any(|layer| layer.get("disabledReason").is_none())))
-    {
-        return Ok(None);
-    }
+    project_trust_from_response(&response)
+}
 
-    if host == ProjectTrustHost::Remote
-        && trust_level.is_none()
-        && !explicitly_untrusted
-        && project_layers.is_empty()
-        && projects.into_iter().flatten().any(|(path, project)| {
-            project.get("trust_level").and_then(JsonValue::as_str) == Some("untrusted")
-                && LegacyAppPathString::from_string(path.clone())
-                    .to_inferred_path_uri()
-                    .is_some_and(|project_uri| cwd_uri.starts_with(&project_uri))
-        })
-    {
+fn project_trust_from_response(response: &JsonValue) -> Result<ProjectTrustCheck> {
+    let field = response
+        .get("projectTrust")
+        .ok_or_else(|| color_eyre::eyre::eyre!("config/read omitted required projectTrust"))?;
+    let decision: ConfigReadProjectTrust =
+        serde_json::from_value(field.clone()).wrap_err("invalid projectTrust in config/read")?;
+    project_trust_from_decision(
+        &decision,
+        response
+            .get("layers")
+            .and_then(JsonValue::as_array)
+            .map(Vec::as_slice),
+    )
+}
+
+fn project_trust_from_decision(
+    decision: &ConfigReadProjectTrust,
+    layers: Option<&[JsonValue]>,
+) -> Result<ProjectTrustCheck> {
+    let ConfigReadProjectTrust::Evaluated {
+        cwd,
+        is_projectless,
+        admission,
+        effective,
+    } = decision
+    else {
         return Err(color_eyre::eyre::eyre!(
-            "remote project directory is inside an explicitly untrusted project; pass the repository root explicitly with --cd"
+            "config/read did not evaluate project trust for the requested directory"
         ));
-    }
+    };
+    let has_only_enabled_project_layers = project_layers_enabled_without_disabled(layers)?;
+    // Merge-safety anchor: consent uses server-effective trust while reporting admission separately.
+    let notice = (admission.trust_level != effective.trust_level).then(|| {
+        format!(
+            "Project trust differs for {cwd}: admission is {}; effective trust is {}.",
+            project_trust_level_label(admission.trust_level),
+            project_trust_level_label(effective.trust_level),
+        )
+    });
+    let consent = match (effective.trust_level, *is_projectless) {
+        (Some(TrustLevel::Trusted), _) | (None, true) => None,
+        (None, false)
+            if admission.trust_level == Some(TrustLevel::Trusted)
+                || has_only_enabled_project_layers =>
+        {
+            None
+        }
+        (trust_level, _) => Some(RemoteProjectTrust {
+            trust_level,
+            cwd: PathBuf::from(cwd.as_str()),
+            trust_target: effective.trust_target.clone(),
+        }),
+    };
+    Ok(ProjectTrustCheck {
+        consent,
+        notice,
+        cwd: PathBuf::from(cwd.as_str()),
+    })
+}
 
-    Ok(Some(RemoteProjectTrust {
-        trust_level: if explicitly_untrusted {
-            Some(TrustLevel::Untrusted)
-        } else {
-            trust_level
-        },
-        cwd: PathBuf::from(&cwd),
-        trust_target: PathBuf::from(trust_target),
-    }))
+// Layer paths belong to the server's platform, so inspect JSON without native-path decoding.
+fn project_layers_enabled_without_disabled(layers: Option<&[JsonValue]>) -> Result<bool> {
+    let layers = layers
+        .ok_or_else(|| color_eyre::eyre::eyre!("config/read omitted valid requested layers"))?;
+    let mut enabled = false;
+    let mut disabled = false;
+    for layer in layers {
+        let layer = layer
+            .as_object()
+            .ok_or_else(|| color_eyre::eyre::eyre!("invalid config/read layer metadata"))?;
+        let name = layer
+            .get("name")
+            .and_then(JsonValue::as_object)
+            .ok_or_else(|| color_eyre::eyre::eyre!("invalid config/read layer name"))?;
+        let kind = name
+            .get("type")
+            .and_then(JsonValue::as_str)
+            .ok_or_else(|| color_eyre::eyre::eyre!("invalid config/read layer type"))?;
+        if !matches!(
+            kind,
+            "packagedDefaults"
+                | "mdm"
+                | "system"
+                | "enterpriseManaged"
+                | "user"
+                | "project"
+                | "sessionFlags"
+                | "legacyManagedConfigTomlFromFile"
+                | "legacyManagedConfigTomlFromMdm"
+        ) {
+            return Err(color_eyre::eyre::eyre!("invalid config/read layer type"));
+        }
+        if layer.get("version").and_then(JsonValue::as_str).is_none()
+            || !layer.contains_key("config")
+        {
+            return Err(color_eyre::eyre::eyre!(
+                "invalid config/read layer metadata"
+            ));
+        }
+        let is_disabled = match layer.get("disabledReason") {
+            None | Some(JsonValue::Null) => false,
+            Some(JsonValue::String(_)) => true,
+            Some(_) => {
+                return Err(color_eyre::eyre::eyre!(
+                    "invalid config/read layer disabledReason"
+                ));
+            }
+        };
+        if kind == "project" {
+            if name
+                .get("dotCodexFolder")
+                .and_then(JsonValue::as_str)
+                .is_none()
+            {
+                return Err(color_eyre::eyre::eyre!(
+                    "invalid config/read project layer path"
+                ));
+            }
+            if is_disabled {
+                disabled = true;
+            } else {
+                enabled = true;
+            }
+        }
+    }
+    Ok(enabled && !disabled)
+}
+
+fn project_trust_level_label(trust_level: Option<TrustLevel>) -> &'static str {
+    match trust_level {
+        Some(TrustLevel::Trusted) => "trusted",
+        Some(TrustLevel::Untrusted) => "untrusted",
+        None => "undecided",
+    }
 }
 
 pub(crate) async fn write_skill_enabled(
@@ -425,6 +482,19 @@ mod tests;
 pub(crate) struct EffectiveConfig {
     pub config: codex_app_server_protocol::Config,
     pub layers: Option<Vec<JsonValue>>,
+    // Merge-safety anchor: successful config reads retain the mandatory server trust decision.
+    #[serde(rename = "projectTrust")]
+    pub project_trust: ConfigReadProjectTrust,
+}
+
+impl EffectiveConfig {
+    pub(crate) fn project_trust_observation(&self) -> Result<ProjectTrustObservation> {
+        let check = project_trust_from_decision(&self.project_trust, self.layers.as_deref())?;
+        Ok(ProjectTrustObservation::known(
+            check.notice.into_iter().collect(),
+            check.cwd,
+        ))
+    }
 }
 
 /// Read effective server settings, retaining compatibility with servers without config/read.

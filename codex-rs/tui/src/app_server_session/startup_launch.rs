@@ -2,11 +2,14 @@
 //! Explicit profile launches retain their existing resolved-config path until server profile
 //! selection is available for connected launches.
 
+use crate::legacy_core::config::Config;
 use crate::legacy_core::config::ConfigOverrides;
 use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
+use codex_app_server_protocol::SandboxMode;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_config::LoaderOverrides;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval as CoreAskForApproval;
 use std::collections::HashMap;
 
@@ -18,6 +21,70 @@ pub(crate) struct StartupLaunchChoices {
     selected_profile: bool,
     pub(super) approval_policy: StartupApprovalPolicy,
     pub(super) approvals_reviewer: StartupApprovalsReviewer,
+    pub(super) sandbox: SandboxLaunchChoices,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct SandboxLaunchChoices {
+    mode: Option<SandboxMode>,
+    config_overrides: HashMap<String, serde_json::Value>,
+}
+
+impl SandboxLaunchChoices {
+    pub(crate) fn from_launch(
+        cli_overrides: &[(String, toml::Value)],
+        harness_overrides: &ConfigOverrides,
+    ) -> Self {
+        let layer = codex_config::build_cli_overrides_layer(cli_overrides);
+        let config_overrides = layer
+            .get("sandbox_mode")
+            .map(|value| {
+                cli_overrides
+                    .iter()
+                    .filter_map(|(path, _)| {
+                        let mut keys = path.split('.');
+                        if keys.next()? != "sandbox_mode"
+                            || cli_overrides.iter().any(|(parent, _)| {
+                                path.strip_prefix(parent)
+                                    .is_some_and(|suffix| suffix.starts_with('.'))
+                            })
+                        {
+                            return None;
+                        }
+                        let value = keys.try_fold(value, |value, key| value.get(key))?;
+                        Some((path.clone(), serde_json::json!(value)))
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        Self {
+            mode: harness_overrides.sandbox_mode.map(Into::into),
+            config_overrides,
+        }
+    }
+
+    pub(crate) fn with_permission_profile(
+        mut self,
+        profile: &PermissionProfile,
+        config: &Config,
+    ) -> Self {
+        let profile = profile
+            .clone()
+            .materialize_project_roots_with_workspace_roots(&config.workspace_roots);
+        self.mode = super::sandbox_mode_from_permission_profile(&profile, config.cwd.as_path());
+        self
+    }
+
+    pub(super) fn apply_remote(&self, params: &mut ThreadStartParams) {
+        // Merge-safety anchor: remote starts forward actual sandbox choices, not the client's resolved default.
+        params.sandbox = self.mode;
+        if !self.config_overrides.is_empty() {
+            params
+                .config
+                .get_or_insert_default()
+                .extend(self.config_overrides.clone());
+        }
+    }
 }
 
 #[derive(Clone, Default)]
@@ -41,10 +108,12 @@ impl StartupLaunchChoices {
         harness_overrides: &ConfigOverrides,
         loader_overrides: &LoaderOverrides,
     ) -> Self {
+        let sandbox = SandboxLaunchChoices::from_launch(cli_overrides, harness_overrides);
         if loader_overrides.user_config_profile.is_some() {
             return Self {
                 provider: harness_overrides.model_provider.clone(),
                 selected_profile: true,
+                sandbox,
                 ..Self::default()
             };
         }
@@ -103,6 +172,7 @@ impl StartupLaunchChoices {
             }),
             selected_profile: false,
             approval_policy,
+            sandbox,
             approvals_reviewer: StartupApprovalsReviewer::Invocation(
                 harness_overrides
                     .approvals_reviewer
@@ -143,6 +213,37 @@ impl StartupLaunchChoices {
                 .config
                 .get_or_insert_default()
                 .insert("model_reasoning_effort".into(), effort);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sandbox_raw_assignments_preserve_the_native_override_shape() {
+        for (cli, expected) in [
+            (
+                vec![
+                    ("sandbox_mode".into(), "read-only".into()),
+                    ("sandbox_mode".into(), "unrecognized".into()),
+                ],
+                HashMap::from([("sandbox_mode".into(), serde_json::json!("unrecognized"))]),
+            ),
+            (
+                vec![("sandbox_mode.unrecognized".into(), true.into())],
+                HashMap::from([("sandbox_mode.unrecognized".into(), serde_json::json!(true))]),
+            ),
+        ] {
+            let mut params = ThreadStartParams {
+                sandbox: Some(SandboxMode::WorkspaceWrite),
+                ..Default::default()
+            };
+            SandboxLaunchChoices::from_launch(&cli, &ConfigOverrides::default())
+                .apply_remote(&mut params);
+            assert_eq!(params.sandbox, None);
+            assert_eq!(params.config, Some(expected));
         }
     }
 }

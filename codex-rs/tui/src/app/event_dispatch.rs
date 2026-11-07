@@ -39,7 +39,7 @@ impl App {
         event: AppEvent,
     ) -> Result<AppRunControl> {
         let from_agents_overview = matches!(event, AppEvent::ForkAgentsOverviewThreadReady { .. });
-        let event = if let AppEvent::ForkAgentsOverviewThreadReady { thread_id } = event {
+        let (event, fork_trust) = if let AppEvent::ForkAgentsOverviewThreadReady { thread_id, trust } = event {
             if self.current_displayed_thread_id() != Some(thread_id)
                 || (self.thread_unavailable(thread_id)
                     && !self.chat_widget.is_external_writer_view())
@@ -47,9 +47,9 @@ impl App {
                 self.chat_widget.fork_in_progress = false;
                 return Ok(AppRunControl::Continue);
             }
-            AppEvent::ForkCurrentSession { name: None }
+            (AppEvent::ForkCurrentSession { name: None }, Some(trust.unwrap_or(crate::config_update::ProjectTrustObservation::Deferred)))
         } else {
-            event
+            (event, None)
         };
         // Release the shortcut's input guard even when a fork is rejected below.
         if matches!(event, AppEvent::ForkCurrentSession { .. }) {
@@ -674,6 +674,7 @@ impl App {
                         selected_profile.as_ref(),
                     ).await {
                         Ok(mut forked) => {
+                            let trust_cwd = forked.session.cwd.to_path_buf();
                             let retained_input = from_locked_thread
                                 .then(|| self.chat_widget.capture_thread_input_state())
                                 .flatten();
@@ -704,6 +705,9 @@ impl App {
                                 .await
                             {
                                 Ok(()) => {
+                                    if let Some(trust) = fork_trust {
+                                        self.deliver_project_trust_observation(app_server, trust, &trust_cwd).await;
+                                    }
                                     if selected_profile.is_some() {
                                         self.adopt_inherited_server_selection();
                                     }
@@ -881,12 +885,20 @@ impl App {
                     Err(color_eyre::eyre::eyre!("app-server disconnected"))
                 }).await
                     .wrap_err("history was reverted, but refreshing the session timed out; resume this session to reload it")??;
+                // Merge-safety anchor: a removed compaction must re-anchor the display after the committed edit, not during ordinary reattachment.
+                let refreshed = app_server
+                    .refresh_history_after_prompt_edit(&self.local_settings, self.config.clone(), thread_id)
+                    .await
+                    .wrap_err("history was reverted, but refreshing the session failed; resume this session to reload it")?;
+                let (rollout_path, retained_turns, replay_refreshed) = match refreshed {
+                    Some(started) => (started.session.rollout_path, started.turns, true),
+                    None => (reverted.thread.path, retained_turns, false),
+                };
                 // Preserve the widget and unrelated threads; only replace this replay store.
                 self.chat_widget.restore_thread_input_state(
                     /*input_state*/ None,
                     crate::chatwidget::ThreadInputStateRestoreMode { preserve_in_flight_turn: false },
                 );
-                self.chat_widget.restore_user_message_to_composer(prompt);
                 self.chat_widget.set_queue_autosend_suppressed(/*suppressed*/ true);
                 self.abort_thread_event_listener(thread_id);
                 if let Some(mut rx) = self.active_thread_rx.take() {
@@ -896,11 +908,19 @@ impl App {
                         }
                     }
                 }
-                let mut session = self.thread_event_channels.get(&thread_id)
-                    .ok_or_else(|| color_eyre::eyre::eyre!("reverted thread is no longer available"))?
-                    .store.lock().await.session.clone()
-                    .ok_or_else(|| color_eyre::eyre::eyre!("reverted thread has no session"))?;
-                session.rollout_path = reverted.thread.path.clone();
+                let stored_session = match self.thread_event_channels.get(&thread_id) {
+                    Some(channel) => channel.store.lock().await.session.clone()
+                        .ok_or_else(|| color_eyre::eyre::eyre!("reverted thread has no session")),
+                    None => Err(color_eyre::eyre::eyre!("reverted thread is no longer available")),
+                };
+                let mut session = match stored_session {
+                    Ok(session) => session,
+                    Err(error) => {
+                        self.chat_widget.restore_user_message_to_composer(prompt);
+                        return Err(error);
+                    }
+                };
+                session.rollout_path = rollout_path.clone();
                 if self.primary_thread_id == Some(thread_id) {
                     self.primary_session_configured = Some(session.clone());
                 }
@@ -910,23 +930,32 @@ impl App {
                 self.recap.seed_from_turns(&retained_turns, Instant::now());
                 self.retain_realtime_replay_state_before_replace();
                 self.forget_realtime_replay_thread(thread_id);
-                self.chat_widget.reset_after_prompt_revert(reverted.thread.path, &retained_turns);
+                self.chat_widget.reset_after_prompt_revert(
+                    rollout_path,
+                    if replay_refreshed { &[] } else { &retained_turns },
+                );
+                if replay_refreshed {
+                    self.pending_thread_switch_resets += 1;
+                    self.app_event_tx.send(AppEvent::ResetTranscriptForThreadSwitch);
+                    self.chat_widget.replay_thread_turns(retained_turns.clone(), ReplayKind::ThreadSnapshot);
+                }
+                self.chat_widget.restore_user_message_to_composer(prompt);
                 self.ensure_thread_channel(thread_id).store.lock().await
                     .set_session(session, retained_turns);
                 self.activate_thread_channel(thread_id).await;
-                // Apply the trim after any transcript inserts produced by shutdown notifications.
-                // The existing reset barrier keeps terminal input blocked until then.
+                // Finish after shutdown inserts and any fresh replay; the reset barrier keeps input blocked.
                 self.pending_thread_switch_resets += 1;
                 self.app_event_tx.send(AppEvent::FinishPromptRevert {
-                    thread_id, nth_user_message,
+                    thread_id, nth_user_message: (!replay_refreshed).then_some(nth_user_message),
                 });
             }
             AppEvent::FinishPromptRevert { thread_id, nth_user_message } => {
                 self.pending_thread_switch_resets -= 1;
                 if self.chat_widget.thread_id() == Some(thread_id) {
-                    if let Some(index) = crate::app_backtrack::nth_user_position(&self.transcript_cells, nth_user_message) {
+                    if let Some(nth_user_message) = nth_user_message
+                        && let Some(index) = crate::app_backtrack::nth_user_position(&self.transcript_cells, nth_user_message) {
                         self.transcript_cells.truncate(index);
-                self.native_history.retain(&self.transcript_cells);
+                        self.native_history.retain(&self.transcript_cells);
                     }
                     self.transcript_view = Default::default();
                     self.scrollback_has_older_history = app_server.has_older_history(thread_id);
@@ -3128,13 +3157,13 @@ impl App {
                     .select_agents_overview_thread(tui, app_server, thread_id)
                     .await?
                 {
-                    AppRunControl::Continue
+                    (AppRunControl::Continue, _)
                         if self.primary_thread_id.is_none()
                             && self.chat_widget.selected_index_for_present_view(AGENTS_OVERVIEW_VIEW_ID).is_none() => {
                         self.open_agents_overview(app_server);
                     }
-                    AppRunControl::Continue => {}
-                    AppRunControl::Exit(reason) => return Ok(AppRunControl::Exit(reason)),
+                    (AppRunControl::Continue, _) => {}
+                    (AppRunControl::Exit(reason), _) => return Ok(AppRunControl::Exit(reason)),
                 }
             }
             AppEvent::ForkAgentsOverviewThread { thread_id } => {
@@ -3152,17 +3181,23 @@ impl App {
                 // Attachment replay must not submit queued input on the source task.
                 self.chat_widget.fork_in_progress = true;
                 let control = self.select_agents_overview_thread(tui, app_server, thread_id).await;
-                if matches!(&control, Ok(AppRunControl::Continue))
-                    && self.current_displayed_thread_id() == Some(thread_id)
-                {
-                    if let Some(input) = self.chat_widget.capture_thread_input_state() {
-                        self.agents_overview.input_states.insert(thread_id, input);
+                match control {
+                    Ok((AppRunControl::Continue, trust)) if self.current_displayed_thread_id() == Some(thread_id) => {
+                        if let Some(input) = self.chat_widget.capture_thread_input_state() {
+                            self.agents_overview.input_states.insert(thread_id, input);
+                        }
+                        self.app_event_tx.send(AppEvent::ForkAgentsOverviewThreadReady { thread_id, trust });
+                        return Ok(AppRunControl::Continue);
                     }
-                    self.app_event_tx.send(AppEvent::ForkAgentsOverviewThreadReady { thread_id });
-                } else {
-                    self.chat_widget.fork_in_progress = false;
+                    Ok((control, _)) => {
+                        self.chat_widget.fork_in_progress = false;
+                        return Ok(control);
+                    }
+                    Err(error) => {
+                        self.chat_widget.fork_in_progress = false;
+                        return Err(error);
+                    }
                 }
-                return control;
             }
             AppEvent::ForkAgentsOverviewThreadReady { .. } => unreachable!("normalized above"),
             AppEvent::NewAgentsOverviewWorktree { cwd } => {

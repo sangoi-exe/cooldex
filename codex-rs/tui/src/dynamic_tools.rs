@@ -411,6 +411,7 @@ async fn execute_inner(
                         limit: Some(turn_limit),
                         sort_direction: Some(SortDirection::Desc),
                         items_view: Some(TurnItemsView::Full),
+                        history_window: None,
                     },
                 })
                 .await;
@@ -627,6 +628,7 @@ async fn execute_inner(
                             limit: Some(1),
                             sort_direction: Some(SortDirection::Desc),
                             items_view: Some(TurnItemsView::NotLoaded),
+                            history_window: None,
                         },
                     })
                     .await;
@@ -854,6 +856,7 @@ async fn execute_inner(
                                             limit: Some(1),
                                             sort_direction: Some(SortDirection::Desc),
                                             items_view: Some(TurnItemsView::Summary),
+                                            history_window: None,
                                         },
                                     },
                                 ),
@@ -897,6 +900,7 @@ async fn execute_inner(
                                                 cursor: None,
                                                 limit: Some(20),
                                                 sort_direction: Some(SortDirection::Desc),
+                                                history_window: None,
                                             },
                                         }
                                     }),

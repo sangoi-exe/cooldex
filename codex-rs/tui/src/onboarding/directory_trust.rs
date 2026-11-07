@@ -1,6 +1,5 @@
 //! Folder consent for startup and task navigation.
-//! Local daemon resumes recheck folders changed during consent. Remote checks
-//! retain their existing explicit-cwd scope until authoritative roots are available.
+//! Local daemon resumes recheck folders changed during consent.
 
 use super::OnboardingResult;
 use super::OnboardingScreen;
@@ -8,7 +7,8 @@ use super::Step;
 use super::run_onboarding_screen;
 use crate::AppServerTarget;
 use crate::app_server_session::AppServerSession;
-use crate::config_update::ProjectTrustHost;
+use crate::config_update::ProjectTrustCheck;
+use crate::config_update::RemoteProjectTrust;
 use crate::config_update::read_remote_project_trust;
 use crate::legacy_core::config::Config;
 use crate::onboarding::trust_directory::TrustCancelAction;
@@ -41,7 +41,10 @@ pub(crate) async fn check_directory_trust(
     cwd: &Path,
     options: DirectoryTrustOptions<'_>,
     mut startup_draft: Option<&mut StartupDraftPump>,
-) -> Result<OnboardingResult> {
+) -> Result<(
+    OnboardingResult,
+    Vec<crate::config_update::ProjectTrustNotices>,
+)> {
     let DirectoryTrustOptions {
         resumed_thread,
         cancel,
@@ -59,31 +62,28 @@ pub(crate) async fn check_directory_trust(
         .map(Path::to_path_buf)
         .collect();
     let mut checked_cwds = Vec::new();
+    let mut observations = Vec::new();
     while let Some(cwd) = pending_cwds.pop_front() {
         if checked_cwds.contains(&cwd) {
             continue;
         }
         checked_cwds.push(cwd.clone());
         let cwd = cwd.as_path();
-        let host = if !target.uses_remote_workspace() {
-            ProjectTrustHost::Local
-        } else {
-            ProjectTrustHost::Remote
-        };
-        let lookup = read_remote_project_trust(app_server.request_handle(), cwd, host);
-        let project = if let Some(draft) = startup_draft.as_deref_mut() {
+        let lookup = read_remote_project_trust(app_server.request_handle(), cwd);
+        let check = if let Some(draft) = startup_draft.as_deref_mut() {
             draft.run_until(tui, lookup).await??
         } else {
             lookup.await?
         };
-
-        let Some(project) = project else {
+        let checked_cwd = check.cwd.clone();
+        let route = route_project_trust(check, target.uses_remote_workspace(), &mut consent);
+        observations.push(crate::config_update::ProjectTrustNotices {
+            cwd: checked_cwd,
+            notices: std::mem::take(&mut consent.project_trust_notices),
+        });
+        let Some((project, notice)) = route else {
             continue;
         };
-        // Remote connections retain the existing behavior for saved untrusted folders.
-        if target.uses_remote_workspace() && project.trust_level == Some(TrustLevel::Untrusted) {
-            continue;
-        }
         if cancel == Some(TrustCancelAction::CurrentTask)
             && project.trust_level == Some(TrustLevel::Untrusted)
             && !config.active_project.is_untrusted()
@@ -92,8 +92,7 @@ pub(crate) async fn check_directory_trust(
                 "Folder trust changed. Reopen the destination with its restricted settings."
             );
         }
-        let remote_trust_key =
-            connected.then(|| project.trust_target.to_string_lossy().into_owned());
+        let remote_trust_key = Some(project.trust_target.clone());
         if let Some(draft) = startup_draft.as_deref_mut() {
             draft.flush_pending_events(tui).await?;
         }
@@ -104,7 +103,8 @@ pub(crate) async fn check_directory_trust(
                 existing_task: connected && resumed_thread.is_some(),
                 cancel: cancel.unwrap_or(TrustCancelAction::AgentsOverview),
                 cwd: project.cwd,
-                trust_target: project.trust_target,
+                trust_target: project.trust_target.into(),
+                trust_notice: notice,
                 show_windows_create_sandbox_hint: false,
                 should_quit: false,
                 selection: None,
@@ -125,7 +125,7 @@ pub(crate) async fn check_directory_trust(
         tui.terminal.clear()?;
         tui.frame_requester().schedule_frame();
         if result.should_exit {
-            return Ok(result);
+            return Ok((result, observations));
         }
         consent.directory_trust_persisted |= result.directory_trust_persisted;
         if matches!(target, AppServerTarget::LocalDaemon { .. })
@@ -148,5 +148,71 @@ pub(crate) async fn check_directory_trust(
             pending_cwds.push_back(latest.thread.cwd.to_path_buf());
         }
     }
-    Ok(consent)
+    Ok((consent, observations))
+}
+
+fn route_project_trust(
+    check: ProjectTrustCheck,
+    remote: bool,
+    result: &mut OnboardingResult,
+) -> Option<(RemoteProjectTrust, Option<String>)> {
+    let ProjectTrustCheck {
+        consent, notice, ..
+    } = check;
+    if let Some(project) = consent
+        && !(remote && project.trust_level == Some(TrustLevel::Untrusted))
+    {
+        return Some((project, notice));
+    }
+    if let Some(notice) = notice {
+        result.project_trust_notices.push(notice);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    #[test]
+    fn no_dialog_trust_notices_are_returned_for_delivery() {
+        for consent in [
+            None,
+            Some(RemoteProjectTrust {
+                trust_level: Some(TrustLevel::Untrusted),
+                cwd: PathBuf::from("/project"),
+                trust_target: "/project".to_string(),
+            }),
+        ] {
+            let mut result = OnboardingResult::default();
+            let check = ProjectTrustCheck {
+                consent,
+                notice: Some("admission differs".to_string()),
+                cwd: PathBuf::from("/project"),
+            };
+            assert!(route_project_trust(check, /*remote*/ true, &mut result).is_none());
+            assert_eq!(
+                result.project_trust_notices,
+                vec!["admission differs".to_string()]
+            );
+        }
+    }
+
+    #[test]
+    fn local_dialog_receives_notice_without_queueing_it() {
+        let mut result = OnboardingResult::default();
+        let check = ProjectTrustCheck {
+            consent: Some(RemoteProjectTrust {
+                trust_level: Some(TrustLevel::Untrusted),
+                cwd: PathBuf::from("/project"),
+                trust_target: "/project".to_string(),
+            }),
+            notice: Some("admission differs".to_string()),
+            cwd: PathBuf::from("/project"),
+        };
+        let (_, notice) = route_project_trust(check, /*remote*/ false, &mut result).unwrap();
+        assert_eq!(notice.as_deref(), Some("admission differs"));
+        assert!(result.project_trust_notices.is_empty());
+    }
 }

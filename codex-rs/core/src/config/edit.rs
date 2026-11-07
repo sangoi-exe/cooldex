@@ -3,6 +3,11 @@ use crate::path_utils::write_atomically;
 use anyhow::Context;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::is_structured_feature_path;
+use codex_config::loader::UserConfigPathOwner;
+use codex_config::loader::ensure_user_config_write_targets_distinct;
+use codex_config::loader::initialize_user_config_appendix;
+use codex_config::loader::user_config_appendix_path;
+use codex_config::loader::user_config_path_owner;
 use codex_config::types::McpServerConfig;
 use codex_config::types::ResumeCwdMode;
 use codex_config::types::SessionPickerViewMode;
@@ -19,8 +24,11 @@ use std::path::PathBuf;
 use tokio::task;
 use toml_edit::ArrayOfTables;
 use toml_edit::DocumentMut;
+use toml_edit::InlineTable;
 use toml_edit::Item as TomlItem;
 use toml_edit::Table as TomlTable;
+use toml_edit::TableLike;
+use toml_edit::Value as TomlValue;
 use toml_edit::value;
 
 const NOTICE_TABLE_KEY: &str = "notice";
@@ -58,14 +66,13 @@ pub enum ConfigEdit {
     ReplaceMcpServers(BTreeMap<String, McpServerConfig>),
     /// Add a disabled tool suggestion under `[tool_suggest].disabled_tools`.
     AddToolSuggestDisabledTool(ToolSuggestDisabledTool),
-    /// Set or clear a skill config entry under `[[skills.config]]` by path.
+    /// Set a skill config entry under `[[skills.config]]` by path.
     SetSkillConfig { path: PathBuf, enabled: bool },
-    /// Set or clear a skill config entry under `[[skills.config]]` by name.
+    /// Set a skill config entry under `[[skills.config]]` by name.
     SetSkillConfigByName { name: String, enabled: bool },
     /// Enable or disable TUI notifications without replacing custom event filters.
     SetTuiNotificationsEnabled { enabled: bool },
-    /// Set trust_level under `[projects."<path>"]`,
-    /// migrating inline tables to explicit tables.
+    /// Set `trust_level` for a project while preserving other project settings.
     SetProjectTrustLevel { path: PathBuf, level: TrustLevel },
     /// Set the value stored at the exact dotted path.
     SetPath {
@@ -79,7 +86,7 @@ pub enum ConfigEdit {
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum SkillConfigSelector {
     Name(String),
-    Path(PathBuf),
+    Path(String),
 }
 
 /// Produces a config edit that sets `[tui].theme = "<name>"`.
@@ -307,11 +314,12 @@ impl ConfigDocument {
             ConfigEdit::AddToolSuggestDisabledTool(disabled_tool) => {
                 Ok(self.add_tool_suggest_disabled_tool(disabled_tool))
             }
-            ConfigEdit::SetSkillConfig { path, enabled } => {
-                Ok(self.set_skill_config(SkillConfigSelector::Path(path.clone()), *enabled))
-            }
+            ConfigEdit::SetSkillConfig { path, enabled } => self.set_skill_config(
+                SkillConfigSelector::Path(path.to_string_lossy().into_owned()),
+                *enabled,
+            ),
             ConfigEdit::SetSkillConfigByName { name, enabled } => {
-                Ok(self.set_skill_config(SkillConfigSelector::Name(name.clone()), *enabled))
+                self.set_skill_config(SkillConfigSelector::Name(name.clone()), *enabled)
             }
             ConfigEdit::SetTuiNotificationsEnabled { enabled } => {
                 let segments = ["tui", "notifications"];
@@ -367,8 +375,7 @@ impl ConfigDocument {
                 }
             }
             ConfigEdit::SetProjectTrustLevel { path, level } => {
-                // Delegate to the existing, tested logic in config.rs to
-                // ensure tables are explicit and migration is preserved.
+                // Preserve the existing project settings and table representation.
                 crate::config::set_project_trust_level_inner(
                     &mut self.doc,
                     path.as_path(),
@@ -518,115 +525,102 @@ impl ConfigDocument {
         Ok(true)
     }
 
-    fn set_skill_config(&mut self, selector: SkillConfigSelector, enabled: bool) -> bool {
+    // Merge-safety anchor: explicit skill edits retain earlier rules and write the requested selector last in the edited layer without resolving paths against the process cwd.
+    fn set_skill_config(
+        &mut self,
+        selector: SkillConfigSelector,
+        enabled: bool,
+    ) -> anyhow::Result<bool> {
         let selector = match selector {
             SkillConfigSelector::Name(name) => SkillConfigSelector::Name(name.trim().to_string()),
-            SkillConfigSelector::Path(path) => {
-                SkillConfigSelector::Path(PathBuf::from(normalize_skill_config_path(&path)))
-            }
+            SkillConfigSelector::Path(path) => SkillConfigSelector::Path(path),
         };
         if matches!(&selector, SkillConfigSelector::Name(name) if name.is_empty()) {
-            return false;
+            return Ok(false);
         }
-        let mut remove_skills_table = false;
-        let mut mutated = false;
 
-        {
-            let root = self.doc.as_table_mut();
-            let skills_item = match root.get_mut("skills") {
-                Some(item) => item,
-                None => {
-                    if enabled {
-                        return false;
-                    }
-                    root.insert(
-                        "skills",
-                        TomlItem::Table(document_helpers::new_implicit_table()),
-                    );
-                    let Some(item) = root.get_mut("skills") else {
-                        return false;
-                    };
-                    item
-                }
-            };
-
-            if document_helpers::ensure_table_for_write(skills_item).is_none() {
-                if enabled {
-                    return false;
-                }
-                *skills_item = TomlItem::Table(document_helpers::new_implicit_table());
-            }
-            let Some(skills_table) = skills_item.as_table_mut() else {
-                return false;
-            };
-
-            let config_item = match skills_table.get_mut("config") {
-                Some(item) => item,
-                None => {
-                    if enabled {
-                        return false;
-                    }
-                    skills_table.insert("config", TomlItem::ArrayOfTables(ArrayOfTables::new()));
-                    let Some(item) = skills_table.get_mut("config") else {
-                        return false;
-                    };
-                    item
-                }
-            };
-
-            if !matches!(config_item, TomlItem::ArrayOfTables(_)) {
-                if enabled {
-                    return false;
-                }
-                *config_item = TomlItem::ArrayOfTables(ArrayOfTables::new());
-            }
-
-            let TomlItem::ArrayOfTables(overrides) = config_item else {
-                return false;
-            };
-
-            let existing_index = overrides.iter().enumerate().find_map(|(idx, table)| {
-                skill_config_selector_from_table(table)
-                    .filter(|value| value == &selector)
-                    .map(|_| idx)
-            });
-
-            if enabled {
-                if let Some(index) = existing_index {
-                    overrides.remove(index);
-                    mutated = true;
-                    if overrides.is_empty() {
-                        skills_table.remove("config");
-                        if skills_table.is_empty() {
-                            remove_skills_table = true;
-                        }
-                    }
-                }
-            } else if let Some(index) = existing_index {
-                for (idx, table) in overrides.iter_mut().enumerate() {
-                    if idx == index {
-                        write_skill_config_selector(table, &selector);
-                        table["enabled"] = value(false);
-                        mutated = true;
-                        break;
-                    }
-                }
+        let root = self.doc.as_table_mut();
+        if !root.contains_key("skills") {
+            root.insert(
+                "skills",
+                TomlItem::Table(document_helpers::new_implicit_table()),
+            );
+        }
+        let skills_item = root.get_mut("skills").expect("skills was inserted");
+        let inline_skills = matches!(skills_item, TomlItem::Value(TomlValue::InlineTable(_)));
+        let Some(skills_table) = skills_item.as_table_like_mut() else {
+            anyhow::bail!("cannot edit skills configuration: skills is not a table");
+        };
+        if !skills_table.contains_key("config") {
+            let config = if inline_skills {
+                TomlItem::Value(TomlValue::Array(Default::default()))
             } else {
-                let mut entry = TomlTable::new();
-                entry.set_implicit(false);
-                write_skill_config_selector(&mut entry, &selector);
-                entry["enabled"] = value(false);
-                overrides.push(entry);
-                mutated = true;
+                TomlItem::ArrayOfTables(ArrayOfTables::new())
+            };
+            skills_table.insert("config", config);
+        }
+        let config_item = skills_table
+            .get_mut("config")
+            .expect("skill config was inserted");
+
+        match config_item {
+            TomlItem::ArrayOfTables(overrides) => {
+                let last = overrides.iter_mut().last().filter(|table| {
+                    skill_config_selector_from_table(&**table).as_ref() == Some(&selector)
+                });
+                if let Some(entry) = last {
+                    set_skill_config_enabled(entry, enabled)?;
+                } else {
+                    let mut entry = TomlTable::new();
+                    entry.set_implicit(false);
+                    write_skill_config_selector(&mut entry, &selector);
+                    set_skill_config_enabled(&mut entry, enabled)?;
+                    overrides.push(entry);
+                }
             }
+            TomlItem::Value(TomlValue::Array(overrides)) => {
+                if overrides.iter().any(|entry| !entry.is_inline_table()) {
+                    anyhow::bail!("cannot edit skills.config: expected an array of tables");
+                }
+                let last = overrides.iter_mut().last().and_then(|entry| {
+                    let table = entry.as_inline_table_mut().expect("checked inline table");
+                    (skill_config_selector_from_table(table).as_ref() == Some(&selector))
+                        .then_some(table)
+                });
+                if let Some(entry) = last {
+                    set_skill_config_enabled(entry, enabled)?;
+                } else {
+                    let mut entry = InlineTable::new();
+                    write_skill_config_selector(&mut entry, &selector);
+                    set_skill_config_enabled(&mut entry, enabled)?;
+                    if overrides.trailing_comma() && !overrides.is_empty() {
+                        let trailing = overrides
+                            .trailing()
+                            .as_str()
+                            .context("cannot preserve skills.config trailing comments")?
+                            .to_string();
+                        let closing = trailing
+                            .rfind('\n')
+                            .map(|index| {
+                                let start = if index > 0 && trailing.as_bytes()[index - 1] == b'\r'
+                                {
+                                    index - 1
+                                } else {
+                                    index
+                                };
+                                trailing[start..].to_string()
+                            })
+                            .unwrap_or_else(|| trailing.clone());
+                        entry.decor_mut().set_prefix(trailing);
+                        overrides.set_trailing(closing);
+                    }
+                    overrides.push_formatted(TomlValue::InlineTable(entry));
+                }
+            }
+            _ => anyhow::bail!("cannot edit skills.config: expected an array of tables"),
         }
 
-        if remove_skills_table {
-            let root = self.doc.as_table_mut();
-            root.remove("skills");
-        }
-
-        mutated
+        Ok(true)
     }
 
     fn insert(&mut self, segments: &[String], value: TomlItem) -> bool {
@@ -723,19 +717,11 @@ impl ConfigDocument {
     }
 }
 
-fn normalize_skill_config_path(path: &Path) -> String {
-    dunce::canonicalize(path)
-        .unwrap_or_else(|_| path.to_path_buf())
-        .to_string_lossy()
-        .to_string()
-}
-
-fn skill_config_selector_from_table(table: &TomlTable) -> Option<SkillConfigSelector> {
+fn skill_config_selector_from_table(table: &dyn TableLike) -> Option<SkillConfigSelector> {
     let path = table
         .get("path")
         .and_then(|item| item.as_str())
-        .map(Path::new)
-        .map(|path| SkillConfigSelector::Path(PathBuf::from(normalize_skill_config_path(path))));
+        .map(|path| SkillConfigSelector::Path(path.to_string()));
     let name = table
         .get("name")
         .and_then(|item| item.as_str())
@@ -749,22 +735,90 @@ fn skill_config_selector_from_table(table: &TomlTable) -> Option<SkillConfigSele
     }
 }
 
-fn write_skill_config_selector(table: &mut TomlTable, selector: &SkillConfigSelector) {
+fn write_skill_config_selector(table: &mut dyn TableLike, selector: &SkillConfigSelector) {
     match selector {
         SkillConfigSelector::Name(name) => {
             table.remove("path");
-            table["name"] = value(name.clone());
+            table.insert("name", value(name.clone()));
         }
         SkillConfigSelector::Path(path) => {
             table.remove("name");
-            table["path"] = value(path.to_string_lossy().to_string());
+            table.insert("path", value(path.clone()));
         }
     }
 }
 
+fn set_skill_config_enabled(table: &mut dyn TableLike, enabled: bool) -> anyhow::Result<()> {
+    let mut updated = value(enabled);
+    if let Some(existing) = table.get_mut("enabled") {
+        let Some(existing_value) = existing
+            .as_value()
+            .filter(|value| value.as_bool().is_some())
+        else {
+            anyhow::bail!("cannot edit skills.config: enabled is not a boolean");
+        };
+        *updated.as_value_mut().expect("boolean value").decor_mut() =
+            existing_value.decor().clone();
+        *existing = updated;
+    } else {
+        table.insert("enabled", updated);
+    }
+    Ok(())
+}
+
 /// Persist edits using a blocking strategy.
+/// For base appendix edits, do not call while an `AbsolutePathBufGuard` is active on this thread.
 pub fn apply_blocking(codex_home: &Path, edits: &[ConfigEdit]) -> anyhow::Result<()> {
-    let config_path = codex_home.join(CONFIG_TOML_FILE);
+    apply_blocking_to_base_user(codex_home, edits)
+}
+
+// Merge-safety anchor: base user edits use one physical owner; mixed main/appendix batches never mutate either file.
+fn apply_blocking_to_base_user(codex_home: &Path, edits: &[ConfigEdit]) -> anyhow::Result<()> {
+    if edits.is_empty() {
+        return Ok(());
+    }
+
+    let mut owner = None;
+    for edit in edits {
+        let edit_owner = match edit {
+            ConfigEdit::SetSkillConfig { .. } | ConfigEdit::SetSkillConfigByName { .. } => {
+                UserConfigPathOwner::Appendix
+            }
+            ConfigEdit::SetPath { segments, .. } | ConfigEdit::ClearPath { segments } => {
+                user_config_path_owner(segments)
+            }
+            ConfigEdit::SetModel { .. }
+            | ConfigEdit::SetServiceTier { .. }
+            | ConfigEdit::SetNoticeHideFullAccessWarning(_)
+            | ConfigEdit::SetNoticeHideRateLimitModelNudge(_)
+            | ConfigEdit::SetNoticeHideModelMigrationPrompt(_, _)
+            | ConfigEdit::SetNoticeHideExternalConfigMigrationPromptHome(_)
+            | ConfigEdit::SetNoticeExternalConfigMigrationPromptHomeLastPromptedAt(_)
+            | ConfigEdit::SetNoticeHideExternalConfigMigrationPromptProject(_, _)
+            | ConfigEdit::SetNoticeExternalConfigMigrationPromptProjectLastPromptedAt(_, _)
+            | ConfigEdit::RecordModelMigrationSeen { .. }
+            | ConfigEdit::ReplaceMcpServers(_)
+            | ConfigEdit::AddToolSuggestDisabledTool(_)
+            | ConfigEdit::SetTuiNotificationsEnabled { .. }
+            | ConfigEdit::SetProjectTrustLevel { .. } => UserConfigPathOwner::Main,
+        };
+        if edit_owner == UserConfigPathOwner::Mixed
+            || owner.is_some_and(|owner| owner != edit_owner)
+        {
+            anyhow::bail!("base config edits must have a single physical owner");
+        }
+        owner = Some(edit_owner);
+    }
+
+    ensure_user_config_write_targets_distinct(codex_home)?;
+    let config_path = match owner.expect("nonempty edits have an owner") {
+        UserConfigPathOwner::Main => codex_home.join(CONFIG_TOML_FILE),
+        UserConfigPathOwner::Appendix => {
+            initialize_user_config_appendix(codex_home)?;
+            user_config_appendix_path(codex_home)
+        }
+        UserConfigPathOwner::Mixed => unreachable!("mixed ownership was rejected"),
+    };
     apply_blocking_to_resolved_file(&config_path, edits)
 }
 
@@ -821,26 +875,39 @@ fn apply_blocking_to_resolved_file(
 #[derive(Default)]
 pub struct ConfigEditsBuilder {
     config_path: PathBuf,
+    base_user_home: Option<PathBuf>,
     edits: Vec<ConfigEdit>,
 }
 
 impl ConfigEditsBuilder {
     pub fn new(codex_home: &Path) -> Self {
-        Self::for_config_path(&codex_home.join(CONFIG_TOML_FILE))
+        Self {
+            config_path: codex_home.join(CONFIG_TOML_FILE),
+            base_user_home: Some(codex_home.to_path_buf()),
+            edits: Vec::new(),
+        }
     }
 
     pub fn for_config(config: &crate::config::Config) -> Self {
+        let codex_home = config.codex_home.as_path();
+        let base_path = codex_home.join(CONFIG_TOML_FILE);
         let config_path = config
             .config_layer_stack
             .get_user_config_file()
             .map(codex_utils_absolute_path::AbsolutePathBuf::to_path_buf)
-            .unwrap_or_else(|| config.codex_home.join(CONFIG_TOML_FILE).to_path_buf());
-        Self::for_config_path(&config_path)
+            .unwrap_or_else(|| base_path.clone());
+        if config_path == base_path {
+            Self::new(codex_home)
+        } else {
+            Self::for_config_path(&config_path)
+        }
     }
 
+    /// Edit this exact physical file without inferring base user ownership from its name.
     pub fn for_config_path(config_path: &Path) -> Self {
         Self {
             config_path: config_path.to_path_buf(),
+            base_user_home: None,
             edits: Vec::new(),
         }
     }
@@ -1017,17 +1084,19 @@ impl ConfigEditsBuilder {
     }
 
     /// Apply edits on a blocking thread.
+    /// For base appendix edits, do not call while an `AbsolutePathBufGuard` is active on this thread.
     pub fn apply_blocking(self) -> anyhow::Result<()> {
-        apply_blocking_to_resolved_file(&self.config_path, &self.edits)
+        match self.base_user_home {
+            Some(codex_home) => apply_blocking_to_base_user(&codex_home, &self.edits),
+            None => apply_blocking_to_resolved_file(&self.config_path, &self.edits),
+        }
     }
 
     /// Apply edits asynchronously via a blocking offload.
     pub async fn apply(self) -> anyhow::Result<()> {
-        task::spawn_blocking(move || {
-            apply_blocking_to_resolved_file(&self.config_path, &self.edits)
-        })
-        .await
-        .context("config persistence task panicked")?
+        task::spawn_blocking(move || self.apply_blocking())
+            .await
+            .context("config persistence task panicked")?
     }
 }
 

@@ -53,7 +53,10 @@ use codex_config::MatcherGroup as CoreMatcherGroup;
 use codex_config::ResidencyRequirement as CoreResidencyRequirement;
 use codex_config::SandboxModeRequirement as CoreSandboxModeRequirement;
 use codex_core::ThreadManager;
+use codex_features::BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE;
 use codex_features::Feature;
+// Merge-safety anchor: runtime-enableable keys are shared with the global-config catalog without changing app-server policy.
+use codex_features::SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT;
 use codex_features::canonical_feature_for_key;
 use codex_features::feature_for_key;
 use codex_model_provider::create_model_provider;
@@ -62,25 +65,6 @@ use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::WebSearchMode;
 use serde_json::json;
 use std::path::PathBuf;
-
-const BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE: &str =
-    "background_paginated_rollout_migration";
-
-const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &[
-    "api_key_cyber_access_programs",
-    "api_key_model_discovery",
-    "auth_elicitation",
-    BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE,
-    "codex_apps_mcp_2026_07_28",
-    "mcp_2026_07_28",
-    "mcp_connection_sharing",
-    "memories",
-    "mentions_v2",
-    "remote_control",
-    "remote_plugin",
-    "tool_suggest",
-    "windows_sandbox_service",
-];
 
 #[derive(Clone)]
 pub(crate) struct ConfigRequestProcessor {

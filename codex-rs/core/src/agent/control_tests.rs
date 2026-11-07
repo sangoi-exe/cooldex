@@ -1926,7 +1926,7 @@ enabled = false
         } else {
             Vec::new()
         };
-        child_thread
+        let _ = child_thread
             .session
             .persist_rollout_items(&[
                 RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
@@ -3691,7 +3691,7 @@ async fn spawn_agent_fork_from_paginated_parent_uses_model_context_prefix(
             &[spawn_agent_call(&parent_spawn_call_id)],
         )
         .await;
-    parent_thread
+    let _ = parent_thread
         .session
         .persist_rollout_items(&[
             rollout_response_item(ResponseItem::Message {
@@ -4065,7 +4065,13 @@ async fn full_history_fork_captures_parent_catalog_before_removing_parent_metada
     }
     let spawn_call_id = "catalog-fork";
     records.push(rollout_response_item(spawn_agent_call(spawn_call_id)));
-    assert!(parent_thread.session.persist_rollout_items(&records).await);
+    assert!(
+        parent_thread
+            .session
+            .persist_rollout_items(&records)
+            .await
+            .is_ok()
+    );
     parent_thread
         .flush_rollout()
         .await
@@ -4219,7 +4225,7 @@ async fn spawn_agent_fork_sanitizes_inherited_compaction_metadata() {
         thread_token_usage: parent_usage,
     };
     let parent_spawn_call_id = "spawn-call-token-usage".to_string();
-    parent_thread
+    let _ = parent_thread
         .session
         .persist_rollout_items(&[
             RolloutItem::Compacted(Box::new(CompactedItem {
@@ -4523,7 +4529,7 @@ async fn spawn_agent_can_fork_parent_thread_history_with_sanitized_items() {
         .cloned()
         .expect("standalone output should be recorded");
     let parent_reference_context_item = turn_context.to_turn_context_item();
-    parent_thread
+    let _ = parent_thread
         .session
         .persist_rollout_items(&[
             RolloutItem::WorldState(WorldStateItem::full(tool_state.clone())),
@@ -4941,7 +4947,7 @@ async fn spawn_agent_fork_strips_parent_usage_hints_from_compacted_history(
     let mut retained_context = codex_history::RetainedContext::default();
     retained_context.record(&answer_event);
     retained_context.record_sender_user_messages(delivery.metadata.as_ref().unwrap());
-    parent_thread
+    let _ = parent_thread
         .session
         .persist_rollout_items(&[
             RolloutItem::Compacted(Box::new(CompactedItem {
@@ -5192,7 +5198,7 @@ async fn spawn_agent_full_fork_does_not_restore_parent_instructions_after_compac
             Some(turn_context.to_turn_context_item()),
         )
         .await;
-    parent_thread
+    let _ = parent_thread
         .session
         .persist_rollout_items(&[
             rollout_response_item(ResponseItem::Message {
@@ -5482,7 +5488,7 @@ async fn spawn_agent_full_fork_legacy_compaction_rebuilds_child_instructions_onc
         rollout_items.push(rollout_response_item(spawn_agent_call(
             parent_spawn_call_id,
         )));
-        parent_thread
+        let _ = parent_thread
             .session
             .persist_rollout_items(&rollout_items)
             .await;

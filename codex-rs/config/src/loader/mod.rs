@@ -7,6 +7,12 @@ mod managed_requirements;
 mod project_discovery;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod user_config_appendix_loading_tests;
+#[cfg(test)]
+mod user_config_appendix_local_tests;
+// Merge-safety anchor: appendix collections compose into the base User layer, not a second layer.
+mod user_config_appendix;
 
 #[cfg(test)]
 #[path = "projectless_directory_tests.rs"]
@@ -14,20 +20,26 @@ mod projectless_directory_tests;
 #[cfg(windows)]
 mod windows;
 
+pub use crate::diagnostics::is_user_config_appendix_error;
 pub use application::LocalApplicationRequirements;
 pub use application::load_local_application_requirements;
 
 use self::layer_io::LoadedConfigLayers;
+use self::user_config_appendix::load_base_user_config_raw;
 use crate::CONFIG_TOML_FILE;
 use crate::CloudConfigBundleLayers;
 use crate::ConfigLayerSource;
 use crate::ConfigRequirements;
 use crate::ProfileV2Name;
+use crate::ProjectTrustDecision;
+use crate::ProjectTrustDiscovery;
+use crate::ProjectTrustLookup;
+use crate::ProjectTrustSource;
 use crate::RequirementsLayerEntry;
 use crate::config_requirements::RequirementSource;
 use crate::config_requirements::SandboxModeRequirement;
 use crate::config_toml::ConfigToml;
-use crate::config_toml::ProjectConfig;
+use crate::config_toml::ProjectsConfig;
 use crate::diagnostics::ConfigError;
 use crate::diagnostics::config_error_from_toml;
 use crate::diagnostics::first_layer_config_error_from_entries as typed_first_layer_config_error_from_entries;
@@ -50,6 +62,8 @@ use crate::strict_config::unknown_tui_toml_value_path;
 use crate::thread_config::ThreadConfigContext;
 use crate::thread_config::ThreadConfigLoader;
 use codex_file_system::ExecutorFileSystem;
+#[cfg(test)]
+use codex_file_system::GetMetadataOptions;
 use codex_git_utils::resolve_root_git_project_for_trust;
 use codex_network_proxy::is_credential_broker_provider_env_key;
 use codex_protocol::config_types::ApprovalsReviewer;
@@ -73,6 +87,13 @@ pub use local::LocalTomlLayer;
 pub use local::LocalTomlLayerStack;
 pub use local::load_local_config_layers;
 pub use managed_requirements::load_managed_requirements_state;
+pub use user_config_appendix::UserConfigPathOwner;
+pub use user_config_appendix::ensure_user_config_write_targets_distinct;
+pub use user_config_appendix::initialize_user_config_appendix;
+pub use user_config_appendix::read_existing_config;
+pub use user_config_appendix::read_local_base_user_config;
+pub use user_config_appendix::user_config_appendix_path;
+pub use user_config_appendix::user_config_path_owner;
 #[cfg(windows)]
 pub use windows::WindowsSystemConfigNamespaceProbe;
 #[cfg(windows)]
@@ -129,6 +150,7 @@ impl std::error::Error for SelectedProfileConfigFileNotFoundError {}
 pub(super) enum MissingConfigFileBehavior {
     UseEmptyTable,
     RequireSelectedProfile(ProfileV2Name),
+    RequireExisting,
 }
 
 async fn first_layer_config_error_from_entries(layers: &[ConfigLayerEntry]) -> Option<ConfigError> {
@@ -325,14 +347,18 @@ pub async fn load_config_layers_state(
     // contain overrides.
     let active_user_file = overrides.user_config_path(codex_home)?;
     let base_user_file = AbsolutePathBuf::resolve_path_against_base(CONFIG_TOML_FILE, codex_home);
-    let base_user_layer = load_user_config_layer(
-        fs,
-        &base_user_file,
-        /*profile*/ None,
-        ignore_user_config,
-        strict_config,
-    )
-    .await?;
+    // Merge-safety anchor: a present appendix replaces only the two base User collections before validation and path resolution.
+    let base_user =
+        load_base_user_config_raw(fs, &base_user_file, ignore_user_config, strict_config).await?;
+    let base_user_config =
+        resolve_relative_paths_in_config_toml(base_user.toml, base_user.base_dir.as_path())?;
+    let base_user_layer = ConfigLayerEntry::new(
+        ConfigLayerSource::User {
+            file: base_user_file.clone(),
+            profile: None,
+        },
+        base_user_config,
+    );
     if let Some(active_user_profile) = active_user_profile.as_ref()
         && let Some(base_user_config) = base_user_layer.config.as_table()
     {
@@ -369,9 +395,9 @@ pub async fn load_config_layers_state(
             .await?,
         );
     }
-
     let requirements = ConfigRequirements::try_from(config_requirements_toml.clone())?;
     let mut is_projectless = false;
+    let mut project_trust_discovery = None;
     if !ignore_project_config && let Some(cwd) = cwd {
         let mut merged_so_far = TomlValue::Table(toml::map::Map::new());
         for layer in &layers {
@@ -450,6 +476,37 @@ pub async fn load_config_layers_state(
         is_projectless = !project_trust_context.has_project_root_marker
             && project_trust_context.checkout_root.is_none()
             && project_layers.layers.is_empty();
+        let lookup = ProjectTrustLookup::from_native_keys(
+            normalized_project_trust_keys(cwd.as_path())
+                .into_iter()
+                .chain(
+                    project_trust_context
+                        .project_root_lookup_keys
+                        .iter()
+                        .cloned(),
+                )
+                .chain(
+                    project_trust_context
+                        .repo_root_lookup_keys
+                        .iter()
+                        .flatten()
+                        .cloned(),
+                ),
+        );
+        project_trust_discovery = Some(ProjectTrustDiscovery {
+            cwd: cwd.clone(),
+            project_root: project_trust_context.project_root.clone(),
+            repo_root: project_trust_context.repo_root.clone(),
+            admission: project_trust_context.decision_for_dir(&cwd),
+            lookup,
+            legacy_lookup: ProjectTrustLookup::from_native_paths(
+                cwd.as_path(),
+                project_trust_context
+                    .repo_root
+                    .as_ref()
+                    .map(AbsolutePathBuf::as_path),
+            ),
+        });
         layers.extend(project_layers.layers);
         startup_warnings.extend(project_layers.startup_warnings);
     }
@@ -536,6 +593,7 @@ pub async fn load_config_layers_state(
                 ignore_user_and_project_exec_policy_rules,
             );
     config_layer_stack.is_projectless = is_projectless;
+    config_layer_stack.set_project_trust_discovery(project_trust_discovery);
     startup_warnings.extend(ignored_config_warning(
         &config_layer_stack,
         &requirements_layers,
@@ -623,6 +681,21 @@ async fn load_config_toml_for_required_layer(
 struct LoadedTomlFile {
     toml: TomlValue,
     base_dir: AbsolutePathBuf,
+    contents: Option<String>,
+}
+
+fn config_file_error(action: &str, file: &AbsolutePathBuf, err: io::Error) -> io::Error {
+    io::Error::new(
+        err.kind(),
+        format!("Failed to {action} config file {}: {err}", file.display()),
+    )
+}
+
+fn parse_config_toml_source(path: &Path, contents: &str) -> io::Result<TomlValue> {
+    toml::from_str(contents).map_err(|err: toml::de::Error| {
+        let error = config_error_from_toml(path, contents, err.clone());
+        io_error_from_config_error(io::ErrorKind::InvalidData, error, Some(err))
+    })
 }
 
 async fn load_config_toml_for_required_layer_raw(
@@ -642,16 +715,12 @@ async fn load_config_toml_for_required_layer_raw(
     })?;
     let base_dir = AbsolutePathBuf::from_absolute_path(config_parent)?;
     let toml_file_uri = PathUri::from_abs_path(toml_file);
-    let toml_value = match fs
+    let (toml_value, contents) = match fs
         .read_file_text(&toml_file_uri, Default::default(), /*sandbox*/ None)
         .await
     {
         Ok(contents) => {
-            let config: TomlValue = toml::from_str(&contents).map_err(|err| {
-                let config_error =
-                    config_error_from_toml(toml_file.as_path(), &contents, err.clone());
-                io_error_from_config_error(io::ErrorKind::InvalidData, config_error, Some(err))
-            })?;
+            let config = parse_config_toml_source(toml_file.as_path(), &contents)?;
             if strict_config {
                 validate_config_toml_strictly(
                     toml_file.as_path(),
@@ -660,13 +729,16 @@ async fn load_config_toml_for_required_layer_raw(
                     config_parent,
                 )?;
             }
-            Ok(config)
+            Ok((config, Some(contents)))
         }
         Err(e) => {
             if e.kind() == io::ErrorKind::NotFound {
                 match missing_file_behavior {
                     MissingConfigFileBehavior::UseEmptyTable => {
-                        Ok(TomlValue::Table(toml::map::Map::new()))
+                        Ok((TomlValue::Table(toml::map::Map::new()), None))
+                    }
+                    MissingConfigFileBehavior::RequireExisting => {
+                        Err(config_file_error("read", toml_file, e))
                     }
                     MissingConfigFileBehavior::RequireSelectedProfile(profile) => {
                         // Merge-safety anchor: an explicit Profile V2 selection
@@ -695,6 +767,7 @@ async fn load_config_toml_for_required_layer_raw(
     Ok(LoadedTomlFile {
         toml: toml_value,
         base_dir,
+        contents,
     })
 }
 
@@ -1121,6 +1194,7 @@ struct ProjectTrustContext {
     repo_root_key: Option<String>,
     repo_root_lookup_keys: Option<Vec<String>>,
     projects_trust: std::collections::HashMap<String, TrustLevel>,
+    default_trust: Option<TrustLevel>,
     user_config_file: AbsolutePathBuf,
     credential_broker: CredentialBrokerProjectState,
     credential_broker_provider_env_keys: Vec<String>,
@@ -1128,18 +1202,7 @@ struct ProjectTrustContext {
 
 #[derive(Deserialize)]
 struct ProjectTrustConfigToml {
-    projects: Option<std::collections::HashMap<String, ProjectConfig>>,
-}
-
-struct ProjectTrustDecision {
-    trust_level: Option<TrustLevel>,
-    trust_key: String,
-}
-
-impl ProjectTrustDecision {
-    fn is_trusted(&self) -> bool {
-        matches!(self.trust_level, Some(TrustLevel::Trusted))
-    }
+    projects: Option<ProjectsConfig>,
 }
 
 impl ProjectTrustContext {
@@ -1150,7 +1213,10 @@ impl ProjectTrustContext {
             {
                 return ProjectTrustDecision {
                     trust_level: Some(trust_level),
-                    trust_key,
+                    source: Some(ProjectTrustSource::Project {
+                        key: trust_key.clone(),
+                    }),
+                    trust_target: trust_key,
                 };
             }
         }
@@ -1161,7 +1227,10 @@ impl ProjectTrustContext {
             {
                 return ProjectTrustDecision {
                     trust_level: Some(trust_level),
-                    trust_key,
+                    source: Some(ProjectTrustSource::Project {
+                        key: trust_key.clone(),
+                    }),
+                    trust_target: trust_key,
                 };
             }
         }
@@ -1173,15 +1242,22 @@ impl ProjectTrustContext {
                 {
                     return ProjectTrustDecision {
                         trust_level: Some(trust_level),
-                        trust_key,
+                        source: Some(ProjectTrustSource::Project {
+                            key: trust_key.clone(),
+                        }),
+                        trust_target: trust_key,
                     };
                 }
             }
         }
 
+        // Merge-safety anchor: project admission uses the pre-project global default only after explicit path decisions.
         ProjectTrustDecision {
-            trust_level: None,
-            trust_key: self
+            trust_level: self.default_trust,
+            source: self
+                .default_trust
+                .map(|_| ProjectTrustSource::GlobalDefault),
+            trust_target: self
                 .repo_root_key
                 .clone()
                 .unwrap_or_else(|| self.project_root_key.clone()),
@@ -1193,17 +1269,15 @@ impl ProjectTrustContext {
             return None;
         }
 
-        let gated_features = "project-local config, hooks, and exec policies";
-        let trust_key = decision.trust_key.as_str();
+        let trust_key = decision.trust_target.as_str();
         let user_config_file = self.user_config_file.as_path().display();
-        // Trust may come from managed config. Keep the explicit-untrusted prefix
-        // stable because the remote TUI uses it to recognize existing decisions.
+        // Merge-safety anchor: this reason describes discovery-time admission, not effective trust.
         match decision.trust_level {
             Some(TrustLevel::Untrusted) => Some(format!(
-                "{trust_key} is marked as untrusted in the effective configuration. To load {gated_features}, update its trust setting. If that setting is managed by your organization, contact your administrator."
+                "{trust_key} was untrusted when project configuration was discovered. To load project configuration, update its trust setting. If that setting is managed by your organization, contact your administrator."
             )),
             _ => Some(format!(
-                "To load {gated_features}, add {trust_key} as a trusted project in {user_config_file}."
+                "To load project configuration, add {trust_key} as a trusted project in {user_config_file}."
             )),
         }
     }
@@ -1404,6 +1478,14 @@ fn sanitize_project_config(
             ignored_keys.push((*key).to_string());
         }
     }
+    // Merge-safety anchor: a project cannot supply the global trust default used to admit project layers.
+    if table
+        .get_mut("projects")
+        .and_then(TomlValue::as_table_mut)
+        .is_some_and(|projects| projects.remove("trust_level").is_some())
+    {
+        ignored_keys.push("projects.trust_level".to_string());
+    }
     if let Some(features) = table.get_mut("features").and_then(TomlValue::as_table_mut) {
         if credential_broker == CredentialBrokerProjectState::Enabled
             && features.remove("shell_snapshot").is_some()
@@ -1531,6 +1613,7 @@ async fn project_trust_context(
     let has_project_root_marker = discovered_root.is_some();
     let project_root = discovered_root.unwrap_or_else(|| cwd.clone());
     let projects = project_trust_config.projects.unwrap_or_default();
+    let default_trust = projects.trust_level;
 
     let project_root_lookup_keys = normalized_project_trust_keys(project_root.as_path());
     let project_root_key = project_root_lookup_keys
@@ -1547,6 +1630,7 @@ async fn project_trust_context(
         .and_then(|keys| keys.first().cloned());
 
     let projects_trust = projects
+        .projects
         .into_iter()
         .filter_map(|(key, project)| project.trust_level.map(|trust_level| (key, trust_level)))
         .collect();
@@ -1602,6 +1686,7 @@ async fn project_trust_context(
         repo_root_key,
         repo_root_lookup_keys,
         projects_trust,
+        default_trust,
         user_config_file: user_config_file.clone(),
         credential_broker,
         credential_broker_provider_env_keys,

@@ -41,6 +41,8 @@ async fn yielded_skill_read_keeps_originating_turn_metadata() -> Result<()> {
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: false,
             cloud_skill_enabled: true,
+            // Merge-safety anchor: the yielded read retains its fixture's explicit skill opt-in.
+            skill_config_rules: enabled_skill_rules(["demo:yielded"]),
             shadow_selection_enabled: false,
         },
     );

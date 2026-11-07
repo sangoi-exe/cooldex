@@ -208,6 +208,67 @@ async fn skills_for_config_reuses_cache_for_same_effective_config() {
     assert_eq!(outcome2.skills, outcome1.skills);
 }
 
+// Merge-safety anchor: alias and canonical path rules share host discovery and cache identity.
+#[cfg(unix)]
+#[tokio::test]
+async fn host_skill_path_alias_preserves_canonical_cache_identity() {
+    use std::os::unix::fs::symlink;
+
+    let codex_home = tempfile::tempdir().expect("tempdir");
+    let cwd = tempfile::tempdir().expect("tempdir");
+    write_user_skill(&codex_home, "demo", "demo-skill", "demo skill");
+    let skill_dir = codex_home.path().join("skills/demo");
+    let alias_dir = codex_home.path().join("skill-alias");
+    symlink(&skill_dir, &alias_dir).expect("create skill alias");
+    let canonical_skill = skill_dir
+        .join("SKILL.md")
+        .canonicalize()
+        .expect("skill path");
+    let alias_stack = config_stack(
+        &codex_home,
+        &path_toggle_config(&alias_dir.join("SKILL.md"), /*enabled*/ true),
+    );
+    let canonical_stack = config_stack(
+        &codex_home,
+        &path_toggle_config(&canonical_skill, /*enabled*/ true),
+    );
+    let skills_service = HostSkillsService::new(
+        codex_home.path().abs(),
+        /*bundled_skills_enabled*/ false,
+    );
+    let input = |stack| HostSkillsLoadInput::new(cwd.path().abs(), Vec::new(), stack);
+
+    let alias = skills_service
+        .snapshot_for_config(&input(alias_stack), Some(Arc::clone(&LOCAL_FS)))
+        .await;
+    let skill = alias
+        .outcome()
+        .skills
+        .iter()
+        .find(|skill| skill.name == "demo-skill")
+        .expect("demo skill should be discovered");
+    assert!(alias.outcome().is_skill_enabled(skill));
+    assert_eq!(
+        skill.path_to_skills_md,
+        PathUri::from_abs_path(&canonical_skill.abs())
+    );
+
+    let canonical_input = input(canonical_stack);
+    let canonical = skills_service
+        .snapshot_for_config(&canonical_input, Some(Arc::clone(&LOCAL_FS)))
+        .await;
+    assert!(std::ptr::eq(alias.outcome(), canonical.outcome()));
+    let by_cwd = skills_service
+        .for_request()
+        .snapshot_for_cwd(
+            &canonical_input,
+            /*force_reload*/ false,
+            Some(Arc::clone(&LOCAL_FS)),
+        )
+        .await;
+    assert!(std::ptr::eq(alias.outcome(), by_cwd.outcome()));
+}
+
 #[tokio::test]
 async fn skills_for_config_bounds_plugin_generations_and_preserves_live_snapshots() {
     let codex_home = tempfile::tempdir().expect("tempdir");
@@ -427,7 +488,10 @@ async fn skills_list_snapshots_share_host_roots_only_within_one_request() {
     let codex_home = tempfile::tempdir().expect("tempdir");
     let first_cwd = tempfile::tempdir().expect("tempdir");
     let second_cwd = tempfile::tempdir().expect("tempdir");
-    let config_layer_stack = config_stack(&codex_home, "");
+    let config_layer_stack = config_stack(
+        &codex_home,
+        &name_toggle_config("first-skill", /*enabled*/ true),
+    );
     let disabled_config_layer_stack = config_stack(
         &codex_home,
         &name_toggle_config("first-skill", /*enabled*/ false),

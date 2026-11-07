@@ -5,6 +5,7 @@ use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::Weak;
 
+use codex_config::config_toml::AutoReviewToml;
 use codex_core::CodexThread;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionFuture;
@@ -30,11 +31,15 @@ impl TurnLifecycleContributor for ConversationHistoryTools {
         Box::pin(async move {
             let tools = match self.parent.upgrade() {
                 Some(parent) => {
+                    // Merge-safety anchor: Guardian and the global catalog share the history-tool fallback.
                     let max_output_tokens = parent
                         .config()
                         .await
                         .guardian_conversation_history_max_output_tokens
-                        .map_or(/*default*/ 4_000, NonZeroUsize::get);
+                        .map_or(
+                            AutoReviewToml::DEFAULT_CONVERSATION_HISTORY_MAX_OUTPUT_TOKENS,
+                            NonZeroUsize::get,
+                        );
                     codex_core::guardian_review::conversation_history_tools(
                         &parent,
                         max_output_tokens,

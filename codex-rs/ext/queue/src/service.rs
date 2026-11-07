@@ -485,6 +485,7 @@ impl QueuedItemService {
     fn emit_changed(&self, thread_id: ThreadId) {
         self.event_sink.emit(Event {
             id: Uuid::now_v7().to_string(),
+            rollout_origin: None,
             msg: EventMsg::ThreadQueueChanged(ThreadQueueChangedEvent { thread_id }),
         });
     }

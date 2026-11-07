@@ -3,6 +3,7 @@ use super::apply_credential_broker_requirements;
 use super::credential_broker_trusted_config;
 use super::discover_project_layers;
 use super::layer_io;
+use super::load_base_user_config_raw;
 use super::load_config_toml_for_required_layer_raw;
 use super::load_requirements_toml;
 use super::load_root_checkout_project_config;
@@ -128,11 +129,8 @@ pub(super) async fn load_local_config_layers_with_overrides(
     )
     .await?;
     let user_file = codex_home.join(CONFIG_TOML_FILE);
-    let user = load_config_toml_for_required_layer_raw(
-        fs,
-        &user_file,
-        /*strict_config*/ false,
-        MissingConfigFileBehavior::UseEmptyTable,
+    let user = load_base_user_config_raw(
+        fs, &user_file, /*ignore_user_config*/ false, /*strict_config*/ false,
     )
     .await?;
 

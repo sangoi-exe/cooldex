@@ -469,7 +469,8 @@ fn is_reserved_marketplace_name(marketplace_name: &str) -> bool {
     ) || RemotePluginScope::from_marketplace_name(marketplace_name).is_some()
 }
 
-fn managed_marketplace_name(
+// Merge-safety anchor: preparation and manifest policy share the managed marketplace identity rules.
+pub(crate) fn managed_marketplace_name(
     codex_home: &Path,
     marketplace_path: &AbsolutePathBuf,
     root: &AbsolutePathBuf,

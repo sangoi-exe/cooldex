@@ -478,6 +478,7 @@ fn custom_event_sink_survives_registry_build() {
 fn warning_event(id: &str, message: &str) -> Event {
     Event {
         id: id.to_string(),
+        rollout_origin: None,
         msg: EventMsg::Warning(WarningEvent {
             message: message.to_string(),
         }),

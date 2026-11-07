@@ -12,6 +12,9 @@ use codex_config::ConfigLayerEntry;
 use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
 use codex_config::ConfigRequirementsToml;
+use codex_config::SkillConfigRule;
+use codex_config::SkillConfigRuleSelector;
+use codex_config::SkillConfigRules;
 use codex_exec_server::CapabilityRootDiscovery;
 use codex_exec_server::DiscoverV2CapabilitiesResponse;
 use codex_exec_server::EnvironmentManager;
@@ -702,7 +705,7 @@ async fn executor_cloud_and_host_share_catalog_world_state_flow() -> TestResult 
     let thread_store = ExtensionData::new("thread");
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
-            config: &default_config(),
+            config: &config_with_enabled_skills(["executor-skill", "shared-skill"]),
             session_source: &SessionSource::Cli,
             persistent_thread_state_available: true,
             environments: &[],
@@ -815,7 +818,7 @@ async fn nonempty_executor_empty_host_records_catalog_metrics() -> TestResult {
     let metrics = Arc::new(RecordingMetrics::default());
     let session_store = ExtensionData::new("session");
     let thread_store = ExtensionData::new("thread");
-    let config = default_config();
+    let config = config_with_enabled_skills(["lint-fix"]);
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &config,
@@ -1284,7 +1287,7 @@ async fn selected_executor_catalog_caches_root_selections_per_turn_and_reuses_di
         },
     }];
     let session_source = SessionSource::Cli;
-    let config = default_config();
+    let config = config_with_enabled_skills(["lint-fix"]);
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &config,
@@ -1707,7 +1710,7 @@ async fn overlapping_executor_catalogs_render_their_own_roots() -> TestResult {
     let thread_store = Arc::new(ExtensionData::new("thread"));
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
-            config: &default_config(),
+            config: &config_with_enabled_skills(["skill-a", "skill-b"]),
             session_source: &SessionSource::Cli,
             persistent_thread_state_available: true,
             environments: &[],
@@ -1827,7 +1830,11 @@ async fn default_context_truncates_catalog_descriptions() -> TestResult {
     let session_store = ExtensionData::new("session");
     let thread_store = ExtensionData::new("thread");
     let session_source = SessionSource::Cli;
-    let config = default_config();
+    let config = config_with_enabled_skills(
+        (0..5)
+            .map(|index| format!("executor-long-description-{index}"))
+            .chain(std::iter::once("cloud-long-description".to_string())),
+    );
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &config,
@@ -1883,6 +1890,16 @@ async fn catalog_rebalances_only_to_avoid_omissions_and_retains_the_allocation()
     ] {
         for context_window in [None, Some(100_000)] {
             let description = "x".repeat(1_025);
+            let cloud_rule_count = if rebalance {
+                cloud_count.max(15)
+            } else {
+                cloud_count
+            };
+            let config = config_with_enabled_skills(
+                (0..executor_count)
+                    .map(|index| format!("executor-skill-{index:02}"))
+                    .chain((0..cloud_rule_count).map(|index| format!("cloud-skill-{index:02}"))),
+            );
             let executor_entries: Vec<_> = (0..executor_count)
                 .map(|index| {
                     let package_id = format!("executor/executor-skill-{index:02}");
@@ -1983,7 +2000,7 @@ async fn catalog_rebalances_only_to_avoid_omissions_and_retains_the_allocation()
                     thread_store = ExtensionData::new("thread");
                     registry.thread_lifecycle_contributors()[0]
                         .on_thread_start(ThreadStartInput {
-                            config: &default_config(),
+                            config: &config,
                             session_source: &SessionSource::Cli,
                             persistent_thread_state_available: true,
                             environments: &[],
@@ -2177,7 +2194,11 @@ async fn extreme_budget_pressure_removes_descriptions_before_omitting_entries() 
     let session_store = ExtensionData::new("session");
     let thread_store = ExtensionData::new("thread");
     let session_source = SessionSource::Cli;
-    let config = default_config();
+    let config = config_with_enabled_skills(
+        (0..40)
+            .map(|index| format!("executor-skill-{index:03}"))
+            .chain((0..160).map(|index| format!("cloud-skill-{index:03}"))),
+    );
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &config,
@@ -2290,7 +2311,7 @@ async fn skills_list_only_returns_model_visible_bounded_metadata() -> TestResult
     let session_store = ExtensionData::new("session");
     let thread_store = ExtensionData::new("thread");
     let session_source = SessionSource::Cli;
-    let config = default_config();
+    let config = config_with_enabled_skills([opaque_suffix.as_str(), "p0", "p1", "p2", "hidden"]);
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &config,
@@ -2679,7 +2700,9 @@ async fn v2_root_aliases_and_read_cache_use_the_captured_environment() -> TestRe
     let thread_store = ExtensionData::new("thread");
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
-            config: &default_config(),
+            config: &config_with_enabled_skills([
+                "demo", "build", "check", "deploy", "review", "test",
+            ]),
             session_source: &SessionSource::Cli,
             persistent_thread_state_available: true,
             environments: &[],
@@ -2892,7 +2915,7 @@ async fn root_qualified_locator_selects_only_the_matching_executor_skill() -> Te
         })
         .collect::<Vec<_>>();
     let session_source = SessionSource::Cli;
-    let config = default_config();
+    let config = config_with_enabled_skills(["lint-fix"]);
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
             config: &config,
@@ -3017,7 +3040,7 @@ async fn model_context_window_scales_executor_and_cloud_catalogs() -> TestResult
     let registry = builder.build();
     let session_store = ExtensionData::new("session");
     let thread_store = ExtensionData::new("thread");
-    let mut config = default_config();
+    let mut config = config_with_enabled_skills((0..200).map(|index| format!("skill-{index:02}")));
     config.bundled_skills_enabled = false;
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
@@ -3253,10 +3276,18 @@ async fn host_catalog_compacts_shared_paths_under_budget_pressure() -> TestResul
     }
     let root = AbsolutePathBuf::try_from(std::fs::canonicalize(root)?)?;
     let rendered_root = root.to_string_lossy().replace('\\', "/");
+    let mut config_toml = "[skills.bundled]\nenabled = false\n".to_string();
+    for index in 0..12 {
+        config_toml.push_str(&format!(
+            "\n[[skills.config]]\nname = \"skill-{index:02}\"\nenabled = true\n"
+        ));
+    }
+    #[cfg(unix)]
+    config_toml.push_str("\n[[skills.config]]\nname = \"linked-skill\"\nenabled = true\n");
     let config_layer_stack = ConfigLayerStack::new(
         vec![ConfigLayerEntry::new(
             ConfigLayerSource::SessionFlags,
-            toml::from_str("[skills.bundled]\nenabled = false\n")?,
+            toml::from_str(&config_toml)?,
         )],
         Default::default(),
         ConfigRequirementsToml::default(),
@@ -3618,8 +3649,10 @@ struct TestConfig {
     bundled_skills_enabled: bool,
     cloud_skill_enabled: bool,
     shadow_selection_enabled: bool,
+    skill_config_rules: SkillConfigRules,
 }
 
+// Merge-safety anchor: fixture defaults contain no skill rules; individual tests opt in their skills.
 fn default_config() -> TestConfig {
     TestConfig {
         include_instructions: true,
@@ -3628,6 +3661,22 @@ fn default_config() -> TestConfig {
         bundled_skills_enabled: true,
         cloud_skill_enabled: true,
         shadow_selection_enabled: false,
+        skill_config_rules: SkillConfigRules::default(),
+    }
+}
+
+fn config_with_enabled_skills(names: impl IntoIterator<Item = impl AsRef<str>>) -> TestConfig {
+    TestConfig {
+        skill_config_rules: SkillConfigRules {
+            entries: names
+                .into_iter()
+                .map(|name| SkillConfigRule {
+                    selector: SkillConfigRuleSelector::Name(name.as_ref().to_string()),
+                    enabled: true,
+                })
+                .collect(),
+        },
+        ..default_config()
     }
 }
 
@@ -3640,6 +3689,7 @@ fn skills_extension_config(config: &TestConfig) -> SkillsExtensionConfig {
         bundled_skills_enabled: config.bundled_skills_enabled,
         cloud_skill_enabled: config.cloud_skill_enabled,
         shadow_selection_enabled: config.shadow_selection_enabled,
+        skill_config_rules: config.skill_config_rules.clone(),
     }
 }
 
@@ -3719,7 +3769,7 @@ async fn shared_catalog_keeps_captured_executor_and_separates_bindings_in_one_tu
     let turn_store = ExtensionData::new("same-turn");
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
-            config: &default_config(),
+            config: &config_with_enabled_skills(["demo"]),
             session_source: &SessionSource::Cli,
             persistent_thread_state_available: true,
             environments: &[],

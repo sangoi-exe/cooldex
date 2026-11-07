@@ -277,6 +277,7 @@ pub struct ConfigLayerStack {
     /// `Some(vec![])` means it checked and found nothing to report.
     startup_warnings: Option<Vec<String>>,
     pub(crate) is_projectless: bool,
+    project_trust: Option<crate::ProjectTrustDiscovery>,
 }
 
 impl PartialEq for ConfigLayerStack {
@@ -292,6 +293,7 @@ impl PartialEq for ConfigLayerStack {
             ignore_user_and_project_exec_policy_rules,
             startup_warnings,
             is_projectless,
+            project_trust,
         } = self;
         applied_config_server == &other.applied_config_server
             && model_provider_requirements == &other.model_provider_requirements
@@ -302,6 +304,7 @@ impl PartialEq for ConfigLayerStack {
                 == other.ignore_user_and_project_exec_policy_rules
             && startup_warnings == &other.startup_warnings
             && is_projectless == &other.is_projectless
+            && project_trust == &other.project_trust
     }
 }
 
@@ -327,6 +330,7 @@ impl ConfigLayerStack {
             ignore_user_and_project_exec_policy_rules: false,
             startup_warnings: None,
             is_projectless: false,
+            project_trust: None,
         };
         stack.validate_project_mitm_profiles()?;
         Ok(stack)
@@ -440,6 +444,24 @@ impl ConfigLayerStack {
         self.is_projectless
     }
 
+    pub(crate) fn set_project_trust_discovery(
+        &mut self,
+        discovery: Option<crate::ProjectTrustDiscovery>,
+    ) {
+        self.project_trust = discovery;
+    }
+
+    /// Preserve the discovery provenance associated with the source's project layers.
+    pub fn with_project_trust_from(mut self, source: &Self) -> Self {
+        self.project_trust = source.project_trust.clone();
+        self
+    }
+
+    /// Returns the discovery used to admit the project layers, if evaluated.
+    pub fn project_trust_discovery(&self) -> Option<&crate::ProjectTrustDiscovery> {
+        self.project_trust.as_ref()
+    }
+
     /// Returns the active raw user config layer, if any.
     ///
     /// This does not merge other config layers or apply any requirements. When
@@ -550,6 +572,7 @@ impl ConfigLayerStack {
                 .ignore_user_and_project_exec_policy_rules,
             startup_warnings: self.startup_warnings.clone(),
             is_projectless: self.is_projectless,
+            project_trust: self.project_trust.clone(),
         })
     }
 
@@ -627,6 +650,7 @@ impl ConfigLayerStack {
                 .ignore_user_and_project_exec_policy_rules,
             startup_warnings: self.startup_warnings.clone(),
             is_projectless: self.is_projectless,
+            project_trust: self.project_trust.clone(),
         }
     }
 

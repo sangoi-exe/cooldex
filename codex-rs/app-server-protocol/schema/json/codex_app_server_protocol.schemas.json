@@ -10251,6 +10251,133 @@
         "title": "ConfigReadParams",
         "type": "object"
       },
+      "ConfigReadProjectTrust": {
+        "description": "Project trust discovered for the requested config context.",
+        "oneOf": [
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "notEvaluated"
+                ],
+                "title": "NotEvaluatedConfigReadProjectTrustType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "NotEvaluatedConfigReadProjectTrust",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "admission": {
+                "$ref": "#/definitions/v2/ConfigReadProjectTrustDecision"
+              },
+              "cwd": {
+                "description": "The server's working directory used for project discovery.",
+                "type": "string"
+              },
+              "effective": {
+                "$ref": "#/definitions/v2/ConfigReadProjectTrustDecision"
+              },
+              "isProjectless": {
+                "type": "boolean"
+              },
+              "type": {
+                "enum": [
+                  "evaluated"
+                ],
+                "title": "EvaluatedConfigReadProjectTrustType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "admission",
+              "cwd",
+              "effective",
+              "isProjectless",
+              "type"
+            ],
+            "title": "EvaluatedConfigReadProjectTrust",
+            "type": "object"
+          }
+        ]
+      },
+      "ConfigReadProjectTrustDecision": {
+        "description": "One project-trust decision and the exact server-side key for a trust update.",
+        "properties": {
+          "source": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ConfigReadProjectTrustSource"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trustLevel": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TrustLevel"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "trustTarget": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "trustTarget"
+        ],
+        "type": "object"
+      },
+      "ConfigReadProjectTrustSource": {
+        "description": "Origin of a project-trust decision.",
+        "oneOf": [
+          {
+            "properties": {
+              "key": {
+                "type": "string"
+              },
+              "type": {
+                "enum": [
+                  "project"
+                ],
+                "title": "ProjectConfigReadProjectTrustSourceType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "key",
+              "type"
+            ],
+            "title": "ProjectConfigReadProjectTrustSource",
+            "type": "object"
+          },
+          {
+            "properties": {
+              "type": {
+                "enum": [
+                  "globalDefault"
+                ],
+                "title": "GlobalDefaultConfigReadProjectTrustSourceType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "GlobalDefaultConfigReadProjectTrustSource",
+            "type": "object"
+          }
+        ]
+      },
       "ConfigReadResponse": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -10271,11 +10398,15 @@
               "$ref": "#/definitions/v2/ConfigLayerMetadata"
             },
             "type": "object"
+          },
+          "projectTrust": {
+            "$ref": "#/definitions/v2/ConfigReadProjectTrust"
           }
         },
         "required": [
           "config",
-          "origins"
+          "origins",
+          "projectTrust"
         ],
         "title": "ConfigReadResponse",
         "type": "object"
@@ -23225,12 +23356,85 @@
         "title": "ThreadGoalUpdatedNotification",
         "type": "object"
       },
+      "ThreadHistoryCheckpoint": {
+        "description": "The source position immediately after an admitted compaction record.",
+        "properties": {
+          "byteOffset": {
+            "description": "Exclusive record end in decoded JSONL bytes, not physical compressed-file bytes.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": "integer"
+          },
+          "ordinal": {
+            "description": "Legacy records do not necessarily have an ordinal.",
+            "format": "uint64",
+            "minimum": 0.0,
+            "type": [
+              "integer",
+              "null"
+            ]
+          },
+          "rolloutId": {
+            "$ref": "#/definitions/v2/ThreadId"
+          }
+        },
+        "required": [
+          "byteOffset",
+          "rolloutId"
+        ],
+        "type": "object"
+      },
+      "ThreadHistoryExcludedItem": {
+        "description": "One active item born before the fixed history cut.",
+        "properties": {
+          "itemId": {
+            "type": "string"
+          },
+          "rolloutId": {
+            "$ref": "#/definitions/v2/ThreadId"
+          },
+          "turnId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "itemId",
+          "rolloutId",
+          "turnId"
+        ],
+        "type": "object"
+      },
       "ThreadHistoryMode": {
         "enum": [
           "legacy",
           "paginated"
         ],
         "type": "string"
+      },
+      "ThreadHistoryWindow": {
+        "description": "A fixed history cut and the active item slots excluded at that cut.",
+        "properties": {
+          "checkpoint": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadHistoryCheckpoint"
+              },
+              {
+                "type": "null"
+              }
+            ]
+          },
+          "excludedItems": {
+            "items": {
+              "$ref": "#/definitions/v2/ThreadHistoryExcludedItem"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "excludedItems"
+        ],
+        "type": "object"
       },
       "ThreadId": {
         "type": "string"
@@ -24275,6 +24479,18 @@
               }
             ],
             "description": "Opaque continuation cursor or an exclusive item anchor in the requested visible turn. An item anchor requires a non-empty `turnId`; ascending (the default) returns items after it, and descending returns items before it. Continue with the returned string cursor."
+          },
+          "historyWindow": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadHistoryWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Fixed display window returned by resume; reuse it with each page."
           },
           "limit": {
             "description": "Optional item page size.",
@@ -25362,6 +25578,48 @@
         ],
         "type": "string"
       },
+      "ThreadResumeHistoryWindow": {
+        "oneOf": [
+          {
+            "description": "Resolve the latest persisted compaction, or the beginning if none exists.",
+            "properties": {
+              "type": {
+                "enum": [
+                  "latestCompaction"
+                ],
+                "title": "LatestCompactionThreadResumeHistoryWindowType",
+                "type": "string"
+              }
+            },
+            "required": [
+              "type"
+            ],
+            "title": "LatestCompactionThreadResumeHistoryWindow",
+            "type": "object"
+          },
+          {
+            "description": "Reuse an already resolved display-history window.",
+            "properties": {
+              "type": {
+                "enum": [
+                  "resolved"
+                ],
+                "title": "ResolvedThreadResumeHistoryWindowType",
+                "type": "string"
+              },
+              "window": {
+                "$ref": "#/definitions/v2/ThreadHistoryWindow"
+              }
+            },
+            "required": [
+              "type",
+              "window"
+            ],
+            "title": "ResolvedThreadResumeHistoryWindow",
+            "type": "object"
+          }
+        ]
+      },
       "ThreadResumeInitialTurnsPageParams": {
         "properties": {
           "itemsView": {
@@ -25452,6 +25710,18 @@
             "description": "When true, return only thread metadata and live-resume state without populating `thread.turns`. This is useful when the client plans to call `thread/turns/list` immediately after resuming. Full-history hydration is deprecated for paginated threads; use this with `thread/turns/list` and `thread/items/list` instead.",
             "type": "boolean"
           },
+          "historyWindow": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadResumeHistoryWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Select a fixed display-history window; omitted or null keeps full history."
+          },
           "model": {
             "description": "Configuration overrides for the resumed thread, if any.",
             "type": [
@@ -25537,6 +25807,18 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "historyWindow": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadHistoryWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Resolved display window; a window without a checkpoint fixes the beginning."
           },
           "instructionSources": {
             "default": [],
@@ -26665,6 +26947,18 @@
               "null"
             ]
           },
+          "historyWindow": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/ThreadHistoryWindow"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "default": null,
+            "description": "Fixed display window returned by resume; reuse it with each page."
+          },
           "itemsView": {
             "anyOf": [
               {
@@ -27067,6 +27361,14 @@
           }
         },
         "type": "object"
+      },
+      "TrustLevel": {
+        "description": "Represents the trust level for a project directory. This determines the approval policy and sandbox mode applied.",
+        "enum": [
+          "trusted",
+          "untrusted"
+        ],
+        "type": "string"
       },
       "Turn": {
         "properties": {

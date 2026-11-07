@@ -23,6 +23,7 @@ pub(super) struct ManagedWorktreeAttach {
     cwd: AbsolutePathBuf,
     name_error: Option<String>,
     selected_profile: Option<PermissionProfileSelection>,
+    trust: crate::config_update::ProjectTrustObservation,
 }
 
 /// A /cd request awaiting a fresh event-loop iteration.
@@ -260,7 +261,7 @@ impl App {
                 }
             },
         };
-        if config.active_project.trust_level.is_none() {
+        let mut trust = if config.active_project.trust_level.is_none() {
             if let Some(message) = check_background_terminals(
                 app_server,
                 &self.app_server_target,
@@ -270,7 +271,7 @@ impl App {
             {
                 return self.working_directory_error(message);
             }
-            if self
+            match self
                 .confirm_directory_trust(
                     tui,
                     app_server,
@@ -283,11 +284,13 @@ impl App {
                     /*startup_draft*/ None,
                 )
                 .await
-                .is_err()
             {
-                return;
+                Ok(confirmation) => confirmation.observation,
+                Err(_) => return,
             }
-        }
+        } else {
+            crate::config_update::ProjectTrustObservation::Deferred
+        };
         if let Some((_, checkout, crate::app_event::ManagedWorktreeMode::Fork, _)) =
             managed_worktree.as_ref()
             && with_terminal_visualization_instructions(
@@ -321,6 +324,19 @@ impl App {
             .await
             {
                 Ok(Some(defaults)) => {
+                    if matches!(
+                        &trust,
+                        crate::config_update::ProjectTrustObservation::Deferred
+                    ) {
+                        trust = match defaults.project_trust_observation() {
+                            Ok(observation) => observation,
+                            Err(error) => {
+                                return self.working_directory_error(format!(
+                                    "Unable to check folder trust: {error:#}"
+                                ));
+                            }
+                        };
+                    }
                     crate::projectless::apply_defaults(
                         &mut config,
                         &self.harness_overrides,
@@ -329,12 +345,30 @@ impl App {
                         &defaults,
                     );
                 }
-                Ok(None) => {}
+                Ok(None) => {
+                    if matches!(
+                        &trust,
+                        crate::config_update::ProjectTrustObservation::Deferred
+                    ) {
+                        trust =
+                            crate::config_update::ProjectTrustObservation::ConfigReadUnsupported;
+                    }
+                }
                 Err(error) => {
                     return self
                         .working_directory_error(format!("Cannot read defaults: {error:#}"));
                 }
             }
+        }
+        if matches!(
+            &trust,
+            crate::config_update::ProjectTrustObservation::Deferred
+        ) && let Err(error) = trust
+            .observe(app_server.request_handle(), cwd.as_path())
+            .await
+        {
+            return self
+                .working_directory_error(format!("Unable to check folder trust: {error:#}"));
         }
         let scope = if config.active_project.is_untrusted() {
             RuntimePolicyOverrideScope::ExplicitOnly
@@ -386,7 +420,9 @@ impl App {
             })
             .map(RuntimeApprovalPolicyOverride::policy);
         if approval.is_some_and(|p| actual != p.to_core())
-            || profile.is_some_and(|profile| !profile.matches_config(&config))
+            || profile
+                .as_ref()
+                .is_some_and(|profile| !profile.matches_config(&config))
         {
             return;
         }
@@ -463,6 +499,12 @@ impl App {
                 )
                 .await
         } else {
+            let sandbox_choices = match profile.as_ref() {
+                Some(profile) => self
+                    .sandbox_choices_for_new_thread(&config)
+                    .with_permission_profile(&profile.permission_profile, &config),
+                None => self.sandbox_choices_for_new_thread(&config),
+            };
             app_server
                 .start_thread_with_session_start_source(
                     &local_settings,
@@ -470,6 +512,7 @@ impl App {
                     /*session_start_source*/ None,
                     /*remote_cwd_override*/ None,
                     selected_profile.as_ref(),
+                    &sandbox_choices,
                 )
                 .await
         };
@@ -559,6 +602,7 @@ impl App {
             cwd,
             name_error,
             selected_profile,
+            trust,
         };
         if managed_worktree.is_some() {
             // Let the large synchronous ChatWidget constructor run on a fresh event-loop stack.
@@ -584,7 +628,9 @@ impl App {
             cwd,
             name_error,
             selected_profile,
+            trust,
         } = attach;
+        let trust_cwd = started.session.cwd.to_path_buf();
         self.local_settings = local_settings;
         self.refresh_server_version_overview_notice(CODEX_CLI_VERSION);
         self.config = *config;
@@ -600,6 +646,9 @@ impl App {
         if let Err(error) = attach_widget(self, tui, started, lineage, message).await {
             return self.working_directory_error(format!("Could not restore session: {error}"));
         }
+        // Merge-safety anchor: a destination notice is published only after its widget replaces the source.
+        self.deliver_project_trust_observation(app_server, trust, &trust_cwd)
+            .await;
         if selected_profile.is_some() {
             self.adopt_inherited_server_selection();
         }

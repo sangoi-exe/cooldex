@@ -1,3 +1,4 @@
+use codex_config::SkillConfigRules;
 use std::num::NonZeroUsize;
 
 /// Host-supplied configuration used by the skills extension.
@@ -15,6 +16,9 @@ pub struct SkillsExtensionConfig {
     pub bundled_skills_enabled: bool,
     /// Whether cloud skills are discovered and exposed to the model.
     pub cloud_skill_enabled: bool,
+    // Merge-safety anchor: each step captures ordered opt-in rules independently of source discovery caches.
+    /// Ordered opt-in rules for logical skills from non-host sources.
+    pub skill_config_rules: SkillConfigRules,
     /// Whether cheap skill selectors run in shadow mode without changing prompt contents.
     pub shadow_selection_enabled: bool,
 }

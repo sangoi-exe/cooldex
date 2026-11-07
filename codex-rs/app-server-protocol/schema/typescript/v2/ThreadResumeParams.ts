@@ -6,6 +6,7 @@ import type { JsonValue } from "../serde_json/JsonValue";
 import type { ApprovalsReviewer } from "./ApprovalsReviewer";
 import type { AskForApproval } from "./AskForApproval";
 import type { SandboxMode } from "./SandboxMode";
+import type { ThreadResumeHistoryWindow } from "./ThreadResumeHistoryWindow";
 
 /**
  * There are three ways to resume a thread:
@@ -41,4 +42,7 @@ personality?: Personality | null, /**
  * is deprecated for paginated threads; use this with `thread/turns/list`
  * and `thread/items/list` instead.
  */
-excludeTurns?: boolean};
+excludeTurns?: boolean, /**
+ * Select a fixed display-history window; omitted or null keeps full history.
+ */
+historyWindow?: ThreadResumeHistoryWindow | null};

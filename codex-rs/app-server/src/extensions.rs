@@ -135,6 +135,11 @@ pub(crate) fn thread_extensions(
             max_context_tokens: config.skill_max_context_tokens,
             bundled_skills_enabled: config.bundled_skills_enabled(),
             cloud_skill_enabled: config.cloud_skill_enabled,
+            // Merge-safety anchor: provider opt-in uses configured path identity from the active config stack.
+            skill_config_rules: codex_config::skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                codex_config::SkillConfigPathIdentity::Configured,
+            ),
             shadow_selection_enabled: config
                 .features
                 .enabled(codex_features::Feature::SkillSearch),
@@ -609,6 +614,7 @@ mod tests {
     fn thread_goal_updated_event(thread_id: ThreadId, turn_id: &str) -> Event {
         Event {
             id: turn_id.to_string(),
+            rollout_origin: None,
             msg: EventMsg::ThreadGoalUpdated(ThreadGoalUpdatedEvent {
                 thread_id,
                 turn_id: Some(turn_id.to_string()),

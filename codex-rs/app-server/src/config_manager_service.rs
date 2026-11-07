@@ -6,6 +6,9 @@ use codex_app_server_protocol::Config as ApiConfig;
 use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::ConfigEdit as ApiConfigEdit;
 use codex_app_server_protocol::ConfigReadParams;
+use codex_app_server_protocol::ConfigReadProjectTrust;
+use codex_app_server_protocol::ConfigReadProjectTrustDecision;
+use codex_app_server_protocol::ConfigReadProjectTrustSource;
 use codex_app_server_protocol::ConfigReadResponse;
 use codex_app_server_protocol::ConfigValueWriteParams;
 use codex_app_server_protocol::ConfigWriteErrorCode;
@@ -32,9 +35,6 @@ use codex_core::config::edit::ConfigEdit;
 use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::validate_feature_requirements_for_config_toml;
 use codex_core::path_utils;
-use codex_core::path_utils::SymlinkWritePaths;
-use codex_core::path_utils::resolve_symlink_write_paths;
-use codex_core::path_utils::write_atomically;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::protocol::AskForApproval;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -43,7 +43,6 @@ use std::borrow::Cow;
 use std::path::Path;
 use std::path::PathBuf;
 use thiserror::Error;
-use tokio::task;
 use toml::Value as TomlValue;
 use toml_edit::Item as TomlItem;
 
@@ -55,8 +54,12 @@ mod model_providers;
 mod provider_setup;
 #[path = "config_manager_service_provider_write.rs"]
 mod provider_write;
+#[path = "config_manager_service_write_target.rs"]
+mod write_target;
 
 use credential_edits::CredentialProviderEdits;
+use credential_edits::config_edit_at_path;
+use write_target::WriteTarget;
 
 #[derive(Debug, Error)]
 pub(crate) enum ConfigManagerError {
@@ -159,6 +162,29 @@ impl ConfigManager {
             .apply_exact_to_config(&mut effective_config_toml);
         effective_config_toml.allow_login_shell.get_or_insert(true);
 
+        // Merge-safety anchor: report admission and effective trust from this exact loaded stack.
+        let project_trust = match layers.project_trust_discovery() {
+            Some(discovery) => ConfigReadProjectTrust::Evaluated {
+                cwd: discovery
+                    .cwd
+                    .as_path()
+                    .to_str()
+                    .ok_or_else(|| {
+                        ConfigManagerError::io(
+                            "project trust cwd is not valid UTF-8",
+                            std::io::Error::new(std::io::ErrorKind::InvalidData, "non-UTF-8 cwd"),
+                        )
+                    })?
+                    .to_string(),
+                is_projectless: layers.is_projectless(),
+                admission: project_trust_decision_to_api(&discovery.admission),
+                effective: project_trust_decision_to_api(
+                    &discovery.effective_decision(&effective_config_toml),
+                ),
+            },
+            None => ConfigReadProjectTrust::NotEvaluated,
+        };
+
         let json_value = serde_json::to_value(&effective_config_toml)
             .map_err(|err| ConfigManagerError::json("failed to serialize configuration", err))?;
         let mut config: ApiConfig = serde_json::from_value(json_value)
@@ -182,6 +208,7 @@ impl ConfigManager {
 
         let mut response = ConfigReadResponse {
             config,
+            project_trust,
             origins: origins
                 .into_iter()
                 .map(|(path, metadata)| (path, config_layer_metadata_to_api(metadata)))
@@ -316,18 +343,8 @@ impl ConfigManager {
         let allowed_path = self
             .user_config_path()
             .map_err(|err| ConfigManagerError::io("failed to resolve user config path", err))?;
-        let provided_path = match file_path {
-            Some(path) => AbsolutePathBuf::from_absolute_path(PathBuf::from(path))
-                .map_err(|err| ConfigManagerError::io("failed to resolve user config path", err))?,
-            None => allowed_path.clone(),
-        };
-
-        if !paths_match(&allowed_path, &provided_path) {
-            return Err(ConfigManagerError::write(
-                ConfigWriteErrorCode::ConfigLayerReadonly,
-                "Only writes to the user config are allowed",
-            ));
-        }
+        // Merge-safety anchor: base RPC writes select one physical owner from the logical edit paths.
+        let mut write_target = WriteTarget::new(self.codex_home(), &allowed_path, file_path)?;
 
         let layers = self
             .load_thread_agnostic_config()
@@ -335,7 +352,13 @@ impl ConfigManager {
             .map_err(|err| ConfigManagerError::io("failed to load configuration", err))?;
         let user_layer = match layers.get_active_user_layer() {
             Some(layer) => Cow::Borrowed(layer),
-            None => Cow::Owned(create_empty_user_layer(&allowed_path).await?),
+            None => Cow::Owned(ConfigLayerEntry::new(
+                ConfigLayerSource::User {
+                    file: allowed_path.clone(),
+                    profile: None,
+                },
+                TomlValue::Table(Default::default()),
+            )),
         };
 
         if let Some(expected) = expected_version.as_deref()
@@ -400,6 +423,7 @@ impl ConfigManager {
             } else {
                 parse_value(value)?
             };
+            let projection = write_target.classify(&segments, parsed_value.as_ref(), &strategy)?;
             if matches!(strategy, MergeStrategy::Upsert)
                 && let Some(value) = parsed_value.as_ref()
                 && matches!(segments.as_slice(), [policy, ..] if policy == "shell_environment_policy")
@@ -429,7 +453,19 @@ impl ConfigManager {
                 parsed_value.as_ref(),
                 strategy,
             )? {
-                config_edits.push(edit);
+                if let Some(paths) = projection {
+                    if paths.is_empty() {
+                        // An empty upsert can only create the main-owned namespace, not an appendix collection.
+                        write_target.claim_empty_container()?;
+                        config_edits.push(edit);
+                    } else {
+                        for path in paths {
+                            config_edits.push(config_edit_at_path(&user_config, path)?);
+                        }
+                    }
+                } else {
+                    config_edits.push(edit);
+                }
             }
 
             if structured_feature_toggle {
@@ -438,13 +474,15 @@ impl ConfigManager {
             parsed_segments.push(segments);
         }
         config_edits.extend(credential_provider_edits.remapping_edits(&user_config)?);
+        let write_target = write_target.finish()?;
 
         // hooks/list returns an opaque declaration/content approval value. Split it
         // on persistence so older clients still recognize the declaration approval.
-        if let Some(states) = user_config
-            .get_mut("hooks")
-            .and_then(|hooks| hooks.get_mut("state"))
-            .and_then(TomlValue::as_table_mut)
+        if !write_target.is_appendix()
+            && let Some(states) = user_config
+                .get_mut("hooks")
+                .and_then(|hooks| hooks.get_mut("state"))
+                .and_then(TomlValue::as_table_mut)
         {
             for (key, state) in states {
                 let Some(state) = state.as_table_mut() else {
@@ -497,7 +535,7 @@ impl ConfigManager {
             )
         })?;
         let updated_layers = layers
-            .with_user_config(&provided_path, user_config.clone())
+            .with_user_config(&allowed_path, user_config.clone())
             .map_err(|err| {
                 ConfigManagerError::write(
                     ConfigWriteErrorCode::ConfigValidationError,
@@ -520,15 +558,27 @@ impl ConfigManager {
                 )
             })?;
 
-        if !config_edits.is_empty() {
-            ConfigEditsBuilder::for_config_path(provided_path.as_path())
+        let has_config_edits = !config_edits.is_empty();
+        let fallback_version = user_layer.version.clone();
+        if has_config_edits {
+            write_target.prepare(self.codex_home()).await?;
+            ConfigEditsBuilder::for_config_path(write_target.path().as_path())
                 .with_edits(config_edits)
                 .apply()
                 .await
                 .map_err(|err| ConfigManagerError::anyhow("failed to persist config.toml", err))?;
         }
 
-        let overridden = first_overridden_edit(&updated_layers, &effective, &parsed_segments);
+        // Merge-safety anchor: physical appendix writes report the reloaded logical User layer, not a prospective appendix layer.
+        let observed_layers = if has_config_edits {
+            self.load_thread_agnostic_config().await.map_err(|err| {
+                ConfigManagerError::io("failed to reload configuration after write", err)
+            })?
+        } else {
+            layers
+        };
+        let effective = observed_layers.effective_config();
+        let overridden = first_overridden_edit(&observed_layers, &effective, &parsed_segments);
         let status = overridden
             .as_ref()
             .map(|_| WriteStatus::OkOverridden)
@@ -536,17 +586,17 @@ impl ConfigManager {
 
         Ok(ConfigWriteResponse {
             status,
-            version: updated_layers
-                .get_active_user_layer()
-                .ok_or_else(|| {
-                    ConfigManagerError::write(
+            version: match observed_layers.get_active_user_layer() {
+                Some(layer) => layer.version.clone(),
+                None if !has_config_edits => fallback_version,
+                None => {
+                    return Err(ConfigManagerError::write(
                         ConfigWriteErrorCode::UserLayerNotFound,
                         "user layer not found in updated layers",
-                    )
-                })?
-                .version
-                .clone(),
-            file_path: provided_path,
+                    ));
+                }
+            },
+            file_path: write_target.into_path(),
             overridden_metadata: overridden,
         })
     }
@@ -559,49 +609,23 @@ impl ConfigManager {
     }
 }
 
-async fn create_empty_user_layer(
-    config_toml: &AbsolutePathBuf,
-) -> Result<ConfigLayerEntry, ConfigManagerError> {
-    let SymlinkWritePaths {
-        read_path,
-        write_path,
-    } = resolve_symlink_write_paths(config_toml.as_path())
-        .map_err(|err| ConfigManagerError::io("failed to resolve user config path", err))?;
-    let toml_value = match read_path {
-        Some(path) => match tokio::fs::read_to_string(&path).await {
-            Ok(contents) => toml::from_str(&contents).map_err(|e| {
-                ConfigManagerError::toml("failed to parse existing user config.toml", e)
-            })?,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                write_empty_user_config(write_path.clone()).await?;
-                TomlValue::Table(toml::map::Map::new())
-            }
-            Err(err) => {
-                return Err(ConfigManagerError::io(
-                    "failed to read user config.toml",
-                    err,
-                ));
-            }
-        },
-        None => {
-            write_empty_user_config(write_path).await?;
-            TomlValue::Table(toml::map::Map::new())
+fn project_trust_decision_to_api(
+    decision: &codex_config::ProjectTrustDecision,
+) -> ConfigReadProjectTrustDecision {
+    let source = match &decision.source {
+        Some(codex_config::ProjectTrustSource::Project { key }) => {
+            Some(ConfigReadProjectTrustSource::Project { key: key.clone() })
         }
+        Some(codex_config::ProjectTrustSource::GlobalDefault) => {
+            Some(ConfigReadProjectTrustSource::GlobalDefault)
+        }
+        None => None,
     };
-    Ok(ConfigLayerEntry::new(
-        ConfigLayerSource::User {
-            file: config_toml.clone(),
-            profile: None,
-        },
-        toml_value,
-    ))
-}
-
-async fn write_empty_user_config(write_path: PathBuf) -> Result<(), ConfigManagerError> {
-    task::spawn_blocking(move || write_atomically(&write_path, ""))
-        .await
-        .map_err(|err| ConfigManagerError::anyhow("config persistence task panicked", err.into()))?
-        .map_err(|err| ConfigManagerError::io("failed to create empty user config.toml", err))
+    ConfigReadProjectTrustDecision {
+        trust_level: decision.trust_level,
+        source,
+        trust_target: decision.trust_target.clone(),
+    }
 }
 
 fn parse_value(value: JsonValue) -> Result<Option<TomlValue>, ConfigManagerError> {
@@ -1061,3 +1085,7 @@ fn find_effective_layer(
 #[cfg(test)]
 #[path = "config_manager_service_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "config_manager_service_appendix_tests.rs"]
+mod appendix_tests;

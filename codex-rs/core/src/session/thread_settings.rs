@@ -183,6 +183,7 @@ pub(super) async fn emit_applied(
     session
         .send_event_raw_without_materializing_rollout(Event {
             id: submission_id,
+            rollout_origin: None,
             msg,
         })
         .await;

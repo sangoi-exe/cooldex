@@ -188,7 +188,7 @@ async fn v2_steps_refresh_metadata_and_preserve_separate_environments() -> TestR
     let thread_store = ExtensionData::new("thread");
     registry.thread_lifecycle_contributors()[0]
         .on_thread_start(ThreadStartInput {
-            config: &default_config(),
+            config: &config_with_enabled_skills(["local-name:work", "dashboard"]),
             session_source: &SessionSource::Cli,
             persistent_thread_state_available: true,
             environments: &[],

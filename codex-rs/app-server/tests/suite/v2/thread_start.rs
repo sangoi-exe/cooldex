@@ -1979,6 +1979,49 @@ model_reasoning_effort = "high"
     Ok(())
 }
 
+#[tokio::test]
+async fn thread_start_respects_global_trust_without_persisting_a_project_override() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    for explicitly_untrusted in [false, true] {
+        let codex_home = TempDir::new()?;
+        create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
+        let workspace = TempDir::new()?;
+        let project_config_dir = workspace.path().join(".codex");
+        std::fs::create_dir_all(&project_config_dir)?;
+        std::fs::write(
+            project_config_dir.join("config.toml"),
+            "model_reasoning_effort = \"high\"\n",
+        )?;
+        let config_path = codex_home.path().join("config.toml");
+        let mut config_toml =
+            std::fs::read_to_string(&config_path)?.parse::<toml_edit::DocumentMut>()?;
+        config_toml["projects"]["trust_level"] = toml_edit::value("trusted");
+        if explicitly_untrusted {
+            let key = project_trust_key(workspace.path());
+            config_toml["projects"][key.as_str()]["trust_level"] = toml_edit::value("untrusted");
+        }
+        std::fs::write(&config_path, config_toml.to_string())?;
+        let config_before = std::fs::read_to_string(&config_path)?;
+        let mut mcp = TestAppServer::builder()
+            .with_codex_home(codex_home.path())
+            .build_initialized()
+            .await?;
+        let response = mcp
+            .start_thread(ThreadStartParams {
+                cwd: Some(workspace.path().display().to_string()),
+                sandbox: Some(SandboxMode::WorkspaceWrite),
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(
+            response.reasoning_effort,
+            (!explicitly_untrusted).then_some(ReasoningEffort::High),
+        );
+        assert_eq!(std::fs::read_to_string(&config_path)?, config_before);
+    }
+    Ok(())
+}
+
 fn create_config_toml_without_approval_policy(
     codex_home: &Path,
     server_uri: &str,

@@ -8,7 +8,14 @@ async fn skill_sources_spend_the_same_remaining_budget() -> TestResult {
     let mut previous = serde_json::Map::new();
     let enabled = TestConfig {
         catalog_deltas_enabled: true,
-        ..default_config()
+        ..config_with_enabled_skills([
+            "executor-architecture-review",
+            "cloud-architecture-review",
+            "executor-release-notes",
+            "cloud-release-notes",
+            "executor-notes",
+            "cloud-notes",
+        ])
     };
     render_catalogs(&[], &enabled, &mut previous).await?;
 
@@ -46,7 +53,7 @@ async fn skill_sources_spend_the_same_remaining_budget() -> TestResult {
     assert_eq!(render_catalogs(&[], &disabled, &mut previous).await?, "");
     let omitted = TestConfig {
         omit_descriptions: true,
-        ..enabled
+        ..enabled.clone()
     };
     previous.clear();
     let emitted =

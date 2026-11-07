@@ -20,6 +20,8 @@ pub use marketplace_context::PluginMarketplaceScope;
 
 use super::LoadedPlugin;
 use super::PluginLoadOutcome;
+use crate::OPENAI_API_CURATED_MARKETPLACE_NAME;
+use crate::OPENAI_CURATED_MARKETPLACE_NAME;
 use crate::PluginGitMode;
 use crate::app_mcp_routing::apply_app_mcp_routing_policy;
 use crate::app_mcp_routing::plugin_supports_apps;
@@ -58,12 +60,15 @@ use crate::marketplace::MarketplacePluginPolicy;
 use crate::marketplace::MarketplacePluginSource;
 use crate::marketplace::ResolvedMarketplacePlugin;
 use crate::marketplace::find_installable_marketplace_plugin;
+use crate::marketplace::find_marketplace_manifest_path;
 use crate::marketplace::find_marketplace_plugin;
 use crate::marketplace::home_dir;
 use crate::marketplace::list_marketplaces_with_cache;
+use crate::marketplace::marketplace_root_dir;
 use crate::marketplace::plugin_interface_with_marketplace_category;
 use crate::marketplace_policy::MarketplacePolicy;
 use crate::marketplace_policy::configured_plugins_from_stack;
+use crate::marketplace_policy::managed_marketplace_name;
 use crate::marketplace_upgrade::ConfigLayerReload;
 use crate::marketplace_upgrade::ConfiguredMarketplaceUpgradeError;
 use crate::marketplace_upgrade::ConfiguredMarketplaceUpgradeOutcome;
@@ -98,9 +103,11 @@ use crate::tool_suggest_metadata::ToolSuggestMetadataCache;
 use codex_analytics::AnalyticsEventsClient;
 use codex_analytics::PluginInstallSource;
 use codex_config::ConfigLayerStack;
+use codex_config::PluginConfigEdit;
+use codex_config::SkillConfigPathIdentity;
 use codex_config::SkillConfigRules;
+use codex_config::apply_user_plugin_config_edits;
 use codex_config::clear_user_plugin;
-use codex_config::set_user_plugin_enabled;
 use codex_config::skill_config_rules_from_stack;
 use codex_config::types::PluginConfig;
 use codex_config::types::PluginsConfigToml;
@@ -170,6 +177,8 @@ pub struct PluginsConfigInput {
     pub plugins: PluginsConfigToml,
     pub model_provider_id: String,
     pub plugins_enabled: bool,
+    // Merge-safety anchor: carry the effective auto-sync permission separately from plugin activation.
+    pub plugin_auto_sync_enabled: bool,
     pub remote_plugin_enabled: bool,
     pub chatgpt_base_url: String,
     pub product_sku: Option<String>,
@@ -185,6 +194,7 @@ impl PluginsConfigInput {
         plugins: PluginsConfigToml,
         model_provider_id: String,
         plugins_enabled: bool,
+        plugin_auto_sync_enabled: bool,
         remote_plugin_enabled: bool,
         chatgpt_base_url: String,
         http_client_factory: HttpClientFactory,
@@ -195,6 +205,7 @@ impl PluginsConfigInput {
             plugins,
             model_provider_id,
             plugins_enabled,
+            plugin_auto_sync_enabled,
             remote_plugin_enabled,
             chatgpt_base_url,
             http_client_factory,
@@ -511,6 +522,8 @@ pub enum PluginDetailsUnavailableReason {
 pub struct ConfiguredMarketplace {
     pub name: String,
     pub path: AbsolutePathBuf,
+    // Merge-safety anchor: automatic refresh follows the scope that selected this source.
+    pub(crate) auto_sync_enabled: bool,
     pub interface: Option<MarketplaceInterface>,
     pub plugins: Vec<ConfiguredMarketplacePlugin>,
 }
@@ -675,7 +688,11 @@ impl PluginLoadCacheKey {
         Self {
             configured_plugins,
             plugin_policy,
-            skill_config_rules: skill_config_rules_from_stack(&config.config_layer_stack),
+            // Merge-safety anchor: local plugin cache identity uses host-canonical skill rules.
+            skill_config_rules: skill_config_rules_from_stack(
+                &config.config_layer_stack,
+                SkillConfigPathIdentity::HostCanonical,
+            ),
             remote_global_catalog_active,
             // Local curated loads are auth-independent; only remote snapshots vary by account.
             auth_identity: remote_global_catalog_active.then_some(auth_identity),
@@ -770,23 +787,105 @@ impl PluginsManager {
         config.remote_plugin_enabled && self.auth_mode().is_some_and(AuthMode::uses_codex_backend)
     }
 
+    fn should_start_curated_repo_sync_for_config(&self, config: &PluginsConfigInput) -> bool {
+        // Merge-safety anchor: curated source sync remains opt-in alongside account and source restrictions.
+        config.plugins_enabled
+            && config.plugin_auto_sync_enabled
+            && !self.remote_global_catalog_active(config)
+            && MarketplacePolicy::from_requirements(config.config_layer_stack.requirements())
+                .validate_git_source(OPENAI_PLUGINS_GIT_URL, /*ref_name*/ None)
+                .is_ok()
+    }
+
     /// Starts the local curated marketplace sync when the remote catalog is unavailable.
     pub fn maybe_start_curated_repo_sync_for_config(
         self: &Arc<Self>,
         config: &PluginsConfigInput,
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
     ) {
-        if config.plugins_enabled
-            && !self.remote_global_catalog_active(config)
-            && MarketplacePolicy::from_requirements(config.config_layer_stack.requirements())
-                .validate_git_source(OPENAI_PLUGINS_GIT_URL, /*ref_name*/ None)
-                .is_ok()
-        {
+        if self.should_start_curated_repo_sync_for_config(config) {
             self.start_curated_repo_sync(
                 config.http_client_factory.clone(),
                 on_effective_plugins_changed,
             );
         }
+    }
+
+    /// Returns the auth-selected local curated manifest path for a marketplace name.
+    pub fn selected_local_curated_marketplace_path(
+        &self,
+        marketplace_name: &str,
+    ) -> Option<AbsolutePathBuf> {
+        match target_curated_marketplace(self.auth_mode()) {
+            TargetCuratedMarketplace::OpenAi | TargetCuratedMarketplace::OpenAiWithRemote
+                if marketplace_name == OPENAI_CURATED_MARKETPLACE_NAME =>
+            {
+                let root = curated_plugins_repo_path(&self.codex_home);
+                find_marketplace_manifest_path(&root).or_else(|| {
+                    AbsolutePathBuf::try_from(root.join(".agents/plugins/marketplace.json")).ok()
+                })
+            }
+            TargetCuratedMarketplace::OpenAiApi
+                if marketplace_name == OPENAI_API_CURATED_MARKETPLACE_NAME =>
+            {
+                AbsolutePathBuf::try_from(curated_plugins_api_marketplace_path(&self.codex_home))
+                    .ok()
+            }
+            _ => None,
+        }
+    }
+
+    /// Prepares a managed curated source for an explicit local plugin installation.
+    pub async fn prepare_local_curated_plugin_install(
+        &self,
+        config: &PluginsConfigInput,
+        marketplace_path: &AbsolutePathBuf,
+    ) -> Result<(), PluginInstallError> {
+        let Ok(root) = marketplace_root_dir(marketplace_path) else {
+            return Ok(());
+        };
+        let Some(name) = managed_marketplace_name(&self.codex_home, marketplace_path, &root) else {
+            return Ok(());
+        };
+        if !is_openai_curated_marketplace_name(name) {
+            return Ok(());
+        }
+
+        // Merge-safety anchor: deliberate curated bootstrap obeys source policy but not the automatic-sync switch.
+        if let Err(message) =
+            MarketplacePolicy::from_requirements(config.config_layer_stack.requirements())
+                .validate_git_source(OPENAI_PLUGINS_GIT_URL, /*ref_name*/ None)
+        {
+            let err = MarketplaceError::InvalidMarketplaceFile {
+                path: marketplace_path.to_path_buf(),
+                message,
+            };
+            self.track_plugin_install_resolution_failed(&err);
+            return Err(err.into());
+        }
+        if marketplace_path.as_path().is_file()
+            && read_curated_plugins_sha(&self.codex_home).is_some()
+        {
+            return Ok(());
+        }
+
+        let codex_home = self.codex_home.clone();
+        let http_client_factory = config.http_client_factory.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            sync_openai_plugins_repo(&codex_home, http_client_factory)
+        })
+        .await;
+        self.clear_caches_after_marketplace_source_refresh(
+            /*installed_plugin_cache_refreshed*/ false,
+            /*on_effective_plugins_changed*/ None,
+        );
+        result
+            .map_err(PluginInstallError::join)?
+            .map_err(|err| MarketplaceError::Io {
+                context: "failed to sync curated plugins for installation",
+                source: std::io::Error::other(err),
+            })?;
+        Ok(())
     }
 
     pub fn set_analytics_events_client(&self, analytics_events_client: AnalyticsEventsClient) {
@@ -1364,7 +1463,7 @@ impl PluginsManager {
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
         display_assets: InstalledPluginDisplayAssets,
     ) -> Result<Vec<crate::remote::RemoteMarketplace>, RemotePluginCatalogError> {
-        let generation = self
+        let (generation, _) = self
             .prepare_remote_installed_plugins_cache_generation(auth)
             .ok_or(RemotePluginCatalogError::AuthRequired)?;
         let plugins = crate::remote::fetch_remote_installed_plugins_with_display_assets(
@@ -1410,7 +1509,7 @@ impl PluginsManager {
     fn prepare_remote_installed_plugins_cache_generation(
         &self,
         auth: Option<&CodexAuth>,
-    ) -> Option<u64> {
+    ) -> Option<(u64, bool)> {
         let auth_identity = RemoteInstalledPluginsAuthIdentity::from_auth(auth);
         if !self.remote_installed_plugins_auth_is_current(&auth_identity) {
             return None;
@@ -1433,11 +1532,11 @@ impl PluginsManager {
         if cache_changed {
             self.clear_loaded_plugins_cache();
         }
-        Some(generation)
+        Some((generation, cache_changed))
     }
 
     fn begin_remote_installed_plugins_reconcile(&self, auth: Option<&CodexAuth>) -> Option<u64> {
-        let generation = self.prepare_remote_installed_plugins_cache_generation(auth)?;
+        let (generation, _) = self.prepare_remote_installed_plugins_cache_generation(auth)?;
         let auth_identity = RemoteInstalledPluginsAuthIdentity::from_auth(auth);
         let mut cache = match self.remote_installed_plugins_cache.write() {
             Ok(cache) => cache,
@@ -1548,7 +1647,7 @@ impl PluginsManager {
     #[cfg(test)]
     fn write_remote_installed_plugins_cache(&self, plugins: Vec<RemoteInstalledPlugin>) -> bool {
         let auth = self.auth_manager.auth_cached();
-        let generation = self
+        let (generation, _) = self
             .prepare_remote_installed_plugins_cache_generation(auth.as_ref())
             .expect("test cache identity should remain current");
         self.write_remote_installed_plugins_cache_snapshot(
@@ -1604,13 +1703,26 @@ impl PluginsManager {
         prefetch_recommendations: bool,
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
     ) {
-        self.maybe_start_remote_installed_plugins_cache_refresh_with_notify(
-            config,
-            auth.clone(),
-            RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
-            on_effective_plugins_changed,
-            EffectivePluginsChange::default(),
-        );
+        // Merge-safety anchor: opt in to automatic installed metadata fetches, but retain auth cleanup and manual refreshes.
+        if !config.plugin_auto_sync_enabled
+            && config.plugins_enabled
+            && let Some((_, true)) =
+                self.prepare_remote_installed_plugins_cache_generation(auth.as_ref())
+            && let Some(callback) = on_effective_plugins_changed.as_ref()
+        {
+            callback(EffectivePluginsChange::default());
+        }
+        if config.plugin_auto_sync_enabled
+            || !auth.as_ref().is_some_and(CodexAuth::uses_codex_backend)
+        {
+            self.maybe_start_remote_installed_plugins_cache_refresh_with_notify(
+                config,
+                auth.clone(),
+                RemoteInstalledPluginsCacheRefreshNotify::IfCacheChanged,
+                on_effective_plugins_changed,
+                EffectivePluginsChange::default(),
+            );
+        }
 
         if !prefetch_recommendations {
             return;
@@ -1651,7 +1763,7 @@ impl PluginsManager {
             return;
         }
 
-        let Some(generation) =
+        let Some((generation, _)) =
             self.prepare_remote_installed_plugins_cache_generation(auth.as_ref())
         else {
             return;
@@ -1674,7 +1786,8 @@ impl PluginsManager {
         auth: Option<CodexAuth>,
         on_effective_plugins_changed: Option<EffectivePluginsChangedCallback>,
     ) {
-        if !config.plugins_enabled {
+        // Merge-safety anchor: automatic bundle sync requires opt-in without disabling manual reconciliation.
+        if !config.plugins_enabled || !config.plugin_auto_sync_enabled {
             return;
         }
 
@@ -2372,10 +2485,12 @@ impl PluginsManager {
         .await
         .map_err(PluginInstallError::join)??;
 
-        set_user_plugin_enabled(
+        // Merge-safety anchor: installing adds membership without overriding the configured activation policy.
+        apply_user_plugin_config_edits(
             &self.codex_home,
-            result.plugin_id.as_key(),
-            /*enabled*/ true,
+            vec![PluginConfigEdit::EnsurePresent {
+                plugin_key: result.plugin_id.as_key(),
+            }],
         )
         .await
         .map_err(anyhow::Error::from)?;
@@ -2565,6 +2680,7 @@ impl PluginsManager {
                 (!plugins.is_empty()).then_some(ConfiguredMarketplace {
                     name: marketplace.name,
                     path: marketplace.path,
+                    auto_sync_enabled: config.plugin_auto_sync_enabled,
                     interface: marketplace.interface,
                     plugins,
                 })
@@ -2791,7 +2907,10 @@ impl PluginsManager {
             plugin_id: plugin_id.as_key(),
             remote_plugin_id: self.remote_plugin_id_for(&plugin_id),
         };
-        let skill_config_rules = skill_config_rules_from_stack(&config.config_layer_stack);
+        let skill_config_rules = skill_config_rules_from_stack(
+            &config.config_layer_stack,
+            SkillConfigPathIdentity::HostCanonical,
+        );
         let resolved_skills = load_plugin_skill_inventory(
             &source_path,
             &plugin_identity,
@@ -2902,7 +3021,8 @@ impl PluginsManager {
                 config,
                 on_effective_plugins_changed.clone(),
             );
-            let should_spawn_marketplace_auto_upgrade = {
+            // Merge-safety anchor: source auto-upgrades require opt-in independently of auth cleanup.
+            let should_spawn_marketplace_auto_upgrade = config.plugin_auto_sync_enabled && {
                 let mut state = match self.configured_marketplace_upgrade_state.write() {
                     Ok(state) => state,
                     Err(err) => err.into_inner(),
@@ -3407,7 +3527,14 @@ impl PluginsManager {
                 match sync_openai_plugins_repo(codex_home.as_path(), http_client_factory) {
                     Ok(curated_plugin_version) => {
                         let configured_curated_plugin_ids =
-                            configured_curated_plugin_ids_from_codex_home(codex_home.as_path());
+                            match configured_curated_plugin_ids_from_codex_home(codex_home.as_path()) {
+                                Ok(ids) => ids,
+                                Err(err) => {
+                                    CURATED_REPO_SYNC_STARTED.store(false, Ordering::SeqCst);
+                                    warn!("failed to read user config while refreshing curated plugin cache: {err}");
+                                    return;
+                                }
+                            };
                         match refresh_curated_plugin_cache(
                             codex_home.as_path(),
                             &curated_plugin_version,

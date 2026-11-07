@@ -1734,10 +1734,28 @@ async fn new_context_tool_skips_auto_compact_fallback() -> Result<()> {
         max_context_tokens: config.skill_max_context_tokens,
         bundled_skills_enabled: config.bundled_skills_enabled(),
         cloud_skill_enabled: config.cloud_skill_enabled,
+        skill_config_rules: codex_config::skill_config_rules_from_stack(
+            &config.config_layer_stack,
+            codex_config::SkillConfigPathIdentity::Configured,
+        ),
         shadow_selection_enabled: config.features.enabled(Feature::SkillSearch),
     });
     let test = test_codex()
         .with_extensions(Arc::new(extensions.build()))
+        .with_pre_build_hook(|home| {
+            let skill_dir = home.join("skills/token-budget-fixture");
+            std::fs::create_dir_all(&skill_dir).expect("create token budget skill fixture");
+            std::fs::write(
+                skill_dir.join("SKILL.md"),
+                "---\nname: token-budget-fixture\ndescription: Token budget skill fixture.\n---\nFixture instructions.\n",
+            )
+            .expect("write token budget skill fixture");
+            std::fs::write(
+                home.join("config.toml"),
+                "[[skills.config]]\nname = 'token-budget-fixture'\nenabled = true\n",
+            )
+            .expect("write token budget skill opt-in");
+        })
         .with_config(|config| {
             config.update_plan_enabled = true;
             config.model_context_window = Some(10_000);

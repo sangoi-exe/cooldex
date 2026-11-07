@@ -2776,6 +2776,7 @@ impl ThreadManagerState {
             Event {
                 id,
                 msg: EventMsg::SessionConfigured(session_configured),
+                rollout_origin: _,
             } if id == INITIAL_SUBMIT_ID => session_configured,
             _ => {
                 return Err(CodexErr::SessionConfiguredNotFirstEvent);
@@ -2917,7 +2918,7 @@ fn snapshot_turn_state(history: &InitialHistory) -> SnapshotTurnState {
     let rollout_items = history.get_rollout_items();
     let mut builder = ThreadHistoryBuilder::new();
     for item in rollout_items {
-        builder.handle_rollout_item(item);
+        builder.handle_rollout_item(item, None);
     }
     let active_turn_id = builder.active_turn_id_if_explicit();
     if builder.has_active_turn() && active_turn_id.is_some() {

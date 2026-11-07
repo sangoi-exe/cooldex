@@ -195,6 +195,7 @@ async fn reselection_discards_buffered_connection_events() {
     };
     let connected = Event {
         id: String::new(),
+        rollout_origin: None,
         msg: EventMsg::EnvironmentConnected(remote.clone()),
     };
 
@@ -206,6 +207,7 @@ async fn reselection_discards_buffered_connection_events() {
     old_tx
         .try_send(Event {
             id: String::new(),
+            rollout_origin: None,
             msg: EventMsg::EnvironmentDisconnected(remote.clone()),
         })
         .unwrap();

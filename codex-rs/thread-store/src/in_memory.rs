@@ -25,6 +25,7 @@ use codex_rollout::into_persisted_rollout_items;
 use codex_utils_absolute_path::AbsolutePathBuf;
 
 use crate::AppendThreadItemsParams;
+use crate::AppendThreadItemsResult;
 use crate::ArchiveThreadParams;
 use crate::CreateThreadParams;
 use crate::DeleteThreadParams;
@@ -113,8 +114,26 @@ mod tests {
         let store = InMemoryThreadStore::default();
         let thread_id = ThreadId::default();
 
+        let checkpoint_err = store
+            .latest_paginated_compacted_checkpoint(
+                thread_id,
+                codex_protocol::protocol::RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: 1,
+                },
+            )
+            .await
+            .expect_err("default checkpoint scan should be unsupported");
+        assert!(matches!(
+            checkpoint_err,
+            ThreadStoreError::Unsupported {
+                operation: "latest_paginated_compacted_checkpoint"
+            }
+        ));
+
         let turns_err = store
             .list_turns(ListTurnsParams {
+                history_window: None,
                 thread_id,
                 include_archived: true,
                 cursor: None,
@@ -133,6 +152,7 @@ mod tests {
 
         let items_err = store
             .list_items(ListItemsParams {
+                history_window: None,
                 item_ids: None,
                 thread_id,
                 turn_id: None,
@@ -1129,8 +1149,14 @@ impl ThreadStore for InMemoryThreadStore {
         Box::pin(InMemoryThreadStore::resume_thread(self, params))
     }
 
-    fn append_items(&self, params: AppendThreadItemsParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(InMemoryThreadStore::append_items(self, params))
+    fn append_items(
+        &self,
+        params: AppendThreadItemsParams,
+    ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>> {
+        Box::pin(async move {
+            InMemoryThreadStore::append_items(self, params).await?;
+            Ok(None)
+        })
     }
 
     fn persist_thread(

@@ -2744,6 +2744,7 @@ mod tests {
                 limit: None,
                 sort_direction: None,
                 items_view: None,
+                history_window: None,
             },
         };
         assert_eq!(thread_turns_list.serialization_scope(), None);
@@ -2756,6 +2757,7 @@ mod tests {
                 cursor: None,
                 limit: None,
                 sort_direction: None,
+                history_window: None,
             },
         };
         assert_eq!(thread_items_list.serialization_scope(), None);

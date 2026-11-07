@@ -732,7 +732,7 @@ pub(crate) fn build_legacy_api_turns_from_rollout_items(items: &[RolloutItem]) -
         if let Some(item) =
             persisted_rollout_item(item, codex_protocol::protocol::ThreadHistoryMode::Legacy)
         {
-            builder.handle_rollout_item(item.as_ref());
+            builder.handle_rollout_item(item.as_ref(), None);
         }
     }
     builder.finish()

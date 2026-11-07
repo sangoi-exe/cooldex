@@ -5,6 +5,8 @@ use codex_protocol::ThreadId;
 use super::super::LocalThreadStore;
 use super::super::thread_history::RolloutProjectionStep;
 use super::super::thread_history::apply_projection;
+use super::ProjectionRead;
+use super::ProjectionReadPurpose;
 use super::ProjectionRollout;
 use super::read_projection_batches;
 use crate::ThreadStoreError;
@@ -39,11 +41,17 @@ pub(super) async fn read_and_apply(
         let _entered = span.enter();
         let read = read_projection_batches(
             &rollout,
-            start_offset,
-            expected_ordinal,
-            thread_id,
-            subagent_history_start_ordinal,
+            ProjectionRead {
+                start_offset,
+                expected_ordinal,
+                thread_id,
+                subagent_history_start_ordinal,
+                end_byte_offset: None,
+                // Merge-safety anchor: SQLite materialization retains anomaly telemetry while read-only checkpoint scans do not emit it.
+                purpose: ProjectionReadPurpose::Materialization,
+            },
             || stop.is_closed(),
+            |_ordinal, _byte_offset, _item| {},
             |projections, next_offset| {
                 sender
                     .blocking_send(ProjectionMessage::Batch {

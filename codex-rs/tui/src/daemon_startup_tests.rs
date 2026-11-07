@@ -317,7 +317,13 @@ async fn daemon_feature_compatibility_respects_required_and_optional_attachment(
                             json!({"id": request.id, "result": {"userAgent": "daemon-test"}})
                         }
                         "config/read" => {
-                            json!({"id": request.id, "result": {"config": {}, "layers": [{
+                            let cwd = request.params.as_ref().unwrap()["cwd"].as_str().unwrap();
+                            let decision =
+                                json!({"trustLevel": null, "source": null, "trustTarget": cwd});
+                            json!({"id": request.id, "result": {"config": {}, "projectTrust": {
+                                "type": "evaluated", "cwd": cwd, "isProjectless": false,
+                                "admission": decision, "effective": decision
+                            }, "layers": [{
                                 "name": {"type": "legacyManagedConfigTomlFromFile"}, "config":
                                 if scenario == "legacy managed" {
                                     json!({"features": {"api_key_model_discovery": true}})

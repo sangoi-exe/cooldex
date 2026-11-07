@@ -10,6 +10,11 @@ use crate::startup_hooks_review::load_startup_hooks_review_entry;
 use crate::startup_hooks_review::maybe_run_startup_hooks_review;
 use codex_config::types::ResumeCwdMode;
 
+pub(super) struct DirectoryTrustConfirmation {
+    pub(super) local_settings: Option<crate::local_settings::LocalSettings>,
+    pub(super) observation: crate::config_update::ProjectTrustObservation,
+}
+
 /// Marks "Current directory" unavailable for remote sessions without a local cwd override.
 pub(super) fn resume_current_directory_availability(
     app_server_target: &AppServerTarget,
@@ -32,7 +37,14 @@ impl App {
         app_server: &mut AppServerSession,
         target_session: &SessionTarget,
         source: super::resume_preparation::ResumeSource<'_>,
-    ) -> std::result::Result<(Config, crate::local_settings::LocalSettings), AppRunControl> {
+    ) -> std::result::Result<
+        (
+            Config,
+            crate::local_settings::LocalSettings,
+            crate::config_update::ProjectTrustObservation,
+        ),
+        AppRunControl,
+    > {
         if let Err(error) = target_session.ensure_backend(app_server.backend_id()) {
             self.add_session_picker_error(error.to_string());
             return Err(AppRunControl::Continue);
@@ -190,7 +202,7 @@ impl App {
             None
         };
         let trust_cwd = resume_config.0.cwd.to_path_buf();
-        if let Some(local_settings) = self
+        let mut trust = self
             .confirm_directory_trust_for_target(
                 tui,
                 app_server,
@@ -204,11 +216,25 @@ impl App {
                 },
                 /*startup_draft*/ None,
             )
-            .await?
-        {
+            .await?;
+        if let Some(local_settings) = trust.local_settings {
             resume_config.1 = local_settings;
         }
-        Ok(resume_config)
+        if matches!(
+            &trust.observation,
+            crate::config_update::ProjectTrustObservation::Deferred
+        ) && let Some(cwd) = target_session.cwd.as_deref()
+        {
+            trust
+                .observation
+                .observe(app_server.request_handle(), cwd)
+                .await
+                .map_err(|error| {
+                    self.add_session_picker_error(format!("Unable to check folder trust: {error}"));
+                    AppRunControl::Continue
+                })?;
+        }
+        Ok((resume_config.0, resume_config.1, trust.observation))
     }
 
     pub(super) async fn confirm_directory_trust(
@@ -219,7 +245,7 @@ impl App {
         cwd: &Path,
         options: crate::onboarding::DirectoryTrustOptions<'_>,
         startup_draft: Option<&mut StartupDraftPump>,
-    ) -> std::result::Result<Option<crate::local_settings::LocalSettings>, AppRunControl> {
+    ) -> std::result::Result<DirectoryTrustConfirmation, AppRunControl> {
         let target = self.app_server_target.clone();
         let local_settings = self.local_settings.clone();
         self.confirm_directory_trust_for_target(
@@ -249,18 +275,21 @@ impl App {
         cwd: &Path,
         options: crate::onboarding::DirectoryTrustOptions<'_>,
         mut startup_draft: Option<&mut StartupDraftPump>,
-    ) -> std::result::Result<Option<crate::local_settings::LocalSettings>, AppRunControl> {
+    ) -> std::result::Result<DirectoryTrustConfirmation, AppRunControl> {
         // Keep the existing explicit remote --cd gate, including retries after cancellation.
         // Other remote destinations await authoritative trust-root metadata.
         let cwd = if target.uses_remote_workspace() {
             let Some(cwd) = app_server.remote_cwd_override() else {
-                return Ok(None);
+                return Ok(DirectoryTrustConfirmation {
+                    local_settings: None,
+                    observation: crate::config_update::ProjectTrustObservation::Deferred,
+                });
             };
             cwd
         } else {
             cwd
         };
-        let result = check_directory_trust(
+        let (result, observations) = check_directory_trust(
             tui,
             app_server,
             config,
@@ -287,6 +316,8 @@ impl App {
             }
             return Err(AppRunControl::Continue);
         }
+        // Merge-safety anchor: no-dialog notices travel with the destination; dialogs already show their own notice.
+        let observation = crate::config_update::ProjectTrustObservation::observed(observations);
         if !app_server.uses_remote_workspace()
             && (result.directory_trust_persisted
                 || options.cancel == Some(crate::onboarding::TrustCancelAction::CurrentTask))
@@ -357,8 +388,14 @@ impl App {
                     }
                 }
             }
-            return Ok(Some(local_settings.reloaded(config)));
+            return Ok(DirectoryTrustConfirmation {
+                local_settings: Some(local_settings.reloaded(config)),
+                observation,
+            });
         }
-        Ok(None)
+        Ok(DirectoryTrustConfirmation {
+            local_settings: None,
+            observation,
+        })
     }
 }

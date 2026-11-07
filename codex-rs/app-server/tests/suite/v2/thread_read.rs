@@ -341,6 +341,7 @@ async fn thread_read_preserves_file_id_and_root_from_completed_turn(
             limit: Some(1),
             sort_direction: Some(SortDirection::Asc),
             items_view: None,
+            history_window: None,
         })
         .await?;
     let page: ThreadTurnsListResponse =
@@ -446,6 +447,7 @@ async fn paginated_stored_thread_routes_projected_turns() -> Result<()> {
             limit: None,
             sort_direction: None,
             items_view: None,
+            history_window: None,
         })
         .await?;
     let turns_list_resp: JSONRPCResponse = timeout(
@@ -498,6 +500,7 @@ async fn thread_turns_list_can_page_backward_and_forward() -> Result<()> {
             limit: Some(2),
             sort_direction: Some(SortDirection::Desc),
             items_view: None,
+            history_window: None,
         })
         .await?;
     let ThreadTurnsListResponse {
@@ -521,6 +524,7 @@ async fn thread_turns_list_can_page_backward_and_forward() -> Result<()> {
             limit: Some(10),
             sort_direction: Some(SortDirection::Desc),
             items_view: None,
+            history_window: None,
         })
         .await?;
     let ThreadTurnsListResponse { data, .. } =
@@ -536,6 +540,7 @@ async fn thread_turns_list_can_page_backward_and_forward() -> Result<()> {
             limit: Some(10),
             sort_direction: Some(SortDirection::Asc),
             items_view: None,
+            history_window: None,
         })
         .await?;
     let ThreadTurnsListResponse { data, .. } =
@@ -974,6 +979,7 @@ async fn thread_turns_list_reads_store_history_without_rollout_path() -> Result<
                 limit: Some(10),
                 sort_direction: Some(SortDirection::Asc),
                 items_view: None,
+                history_window: None,
             },
         })
         .await?
@@ -1371,6 +1377,7 @@ async fn thread_resume_initial_turns_page_matches_requested_turns_list_page() ->
             limit: Some(2),
             sort_direction: Some(SortDirection::Asc),
             items_view: Some(TurnItemsView::NotLoaded),
+            history_window: None,
         })
         .await?;
     let turns_list_resp: JSONRPCResponse = timeout(
@@ -1440,6 +1447,7 @@ async fn thread_turns_list_rejects_cursor_when_anchor_turn_is_rolled_back() -> R
             limit: Some(2),
             sort_direction: Some(SortDirection::Desc),
             items_view: None,
+            history_window: None,
         })
         .await?;
     let ThreadTurnsListResponse {
@@ -1460,6 +1468,7 @@ async fn thread_turns_list_rejects_cursor_when_anchor_turn_is_rolled_back() -> R
             limit: Some(10),
             sort_direction: Some(SortDirection::Asc),
             items_view: None,
+            history_window: None,
         })
         .await?;
     let read_err: JSONRPCError = timeout(
@@ -1810,6 +1819,7 @@ async fn thread_turns_list_rejects_unmaterialized_loaded_thread() -> Result<()> 
             limit: None,
             sort_direction: None,
             items_view: None,
+            history_window: None,
         })
         .await?;
     let read_err: JSONRPCError = timeout(
@@ -2303,6 +2313,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
         cursor: None,
         limit: Some(1),
         sort_direction: None,
+        history_window: None,
     };
     for direction in [None, Some(SortDirection::Desc)] {
         let request = mcp
@@ -2482,6 +2493,7 @@ async fn thread_items_read_validates_ids_before_history_access() -> Result<()> {
             cursor: None,
             limit: None,
             sort_direction: None,
+            history_window: None,
         })
         .await?;
     let read_err: JSONRPCError = timeout(
@@ -2671,6 +2683,7 @@ async fn read_single_turn_items_view(
             limit: Some(10),
             sort_direction: Some(SortDirection::Asc),
             items_view,
+            history_window: None,
         })
         .await?;
     let read_resp: JSONRPCResponse = timeout(
@@ -2699,6 +2712,7 @@ async fn read_turns_page(
             limit,
             sort_direction: Some(sort_direction),
             items_view,
+            history_window: None,
         })
         .await?;
     let response: JSONRPCResponse = timeout(
@@ -2724,6 +2738,7 @@ async fn read_items_page(
             cursor: cursor.map(ThreadItemsListCursor::Opaque),
             limit,
             sort_direction: Some(sort_direction),
+            history_window: None,
         })
         .await?;
     let response: JSONRPCResponse = timeout(

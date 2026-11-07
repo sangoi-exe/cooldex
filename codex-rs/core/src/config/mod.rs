@@ -21,6 +21,7 @@ use codex_config::McpEnterpriseManagedAuthConfig;
 use codex_config::McpServerRequirement;
 use codex_config::PluginRequirementsToml;
 use codex_config::ProfileV2Name;
+use codex_config::ProjectTrustLookup;
 use codex_config::ResidencyRequirement;
 use codex_config::SandboxModeRequirement;
 use codex_config::Sourced;
@@ -34,6 +35,7 @@ use codex_config::config_toml::RealtimeAudioConfig;
 use codex_config::config_toml::RealtimeConfig;
 use codex_config::config_toml::ThreadStoreToml;
 use codex_config::config_toml::validate_model_providers;
+use codex_config::loader::initialize_user_config_appendix;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::project_trust_key;
 use codex_config::permissions_toml::PermissionProfileToml;
@@ -175,6 +177,8 @@ use toml_edit::DocumentMut;
 
 mod auth_keyring;
 pub mod edit;
+// Merge-safety anchor: the global-config catalog enumerates current schema-backed options without changing configuration loading.
+pub mod global_config;
 mod managed_features;
 mod metrics;
 mod network_config;
@@ -184,6 +188,7 @@ mod permission_path;
 mod permission_profile_catalog;
 mod permission_profile_selection;
 mod permissions;
+mod project_permissions;
 mod requirements;
 mod resolved_permission_profile;
 mod runtime_refresh;
@@ -225,6 +230,11 @@ pub use permissions::compile_permission_profile;
 pub(crate) use permissions::is_builtin_permission_profile_name;
 pub use permissions::network_proxy_config_from_profile_network;
 pub use permissions::resolve_permission_profile;
+use project_permissions::apply_project_network;
+use project_permissions::effective_project_overrides;
+use project_permissions::implicit_builtin_for_project_mode;
+use project_permissions::omit_inherited_global_roots;
+use project_permissions::validate_named_profile_overrides;
 pub(crate) use resolved_permission_profile::PermissionProfileState;
 pub use token_budget_startup::TokenBudgetStartupConfig;
 pub use windows_sandbox_config::PreparedWindowsSandboxConfig;
@@ -276,6 +286,17 @@ pub(crate) const HARD_MIN_MULTI_AGENT_V2_TIMEOUT_MS: i64 = 0;
 pub(crate) const HARD_MAX_MULTI_AGENT_V2_TIMEOUT_MS: i64 =
     DEFAULT_MULTI_AGENT_V2_MAX_WAIT_TIMEOUT_MS;
 pub(crate) const DEFAULT_AGENT_MAX_DEPTH: i32 = 1;
+// Merge-safety anchor: config loading and the global catalog share these fallback defaults.
+const DEFAULT_AGENTS_ENABLED: bool = true;
+const DEFAULT_AGENT_INTERRUPT_MESSAGE_ENABLED: bool = true;
+const DEFAULT_THREAD_UNLOAD_DELAY_SECS: u64 = 60;
+const DEFAULT_INCLUDE_PERMISSIONS_INSTRUCTIONS: bool = true;
+const DEFAULT_INCLUDE_APPS_INSTRUCTIONS: bool = true;
+const DEFAULT_INCLUDE_COLLABORATION_MODE_INSTRUCTIONS: bool = true;
+const DEFAULT_INCLUDE_ENVIRONMENT_CONTEXT: bool = true;
+const DEFAULT_INCLUDE_GLOBAL_AGENTS_MD: bool = true;
+const DEFAULT_INCLUDE_ENVIRONMENT_CONTEXT_TIME: bool = true;
+const DEFAULT_SUPPRESS_UNSTABLE_FEATURES_WARNING: bool = false;
 const LOCAL_DEV_BUILD_VERSION: &str = "0.0.0";
 
 pub const CONFIG_TOML_FILE: &str = "config.toml";
@@ -917,6 +938,9 @@ pub struct Config {
     // Merge-safety anchor: carry client-owned safety-buffering preferences through local config reloads.
     pub tui_safety_buffering_last_choice: Option<codex_config::types::SafetyBufferingChoice>,
     pub tui_safety_buffering_auto_apply: bool,
+
+    // Merge-safety anchor: carry the default-off TUI resume-window preference through runtime config.
+    pub tui_resume_from_last_compaction: bool,
 
     /// Working directory to use when resuming or forking a session.
     /// When unset, prompt if the current and session directories differ.
@@ -1567,6 +1591,7 @@ pub struct ConfigBuilder {
     thread_config_loader: Option<Arc<dyn ThreadConfigLoader>>,
     fallback_cwd: Option<PathBuf>,
     without_project_context: bool,
+    observe_user_config: bool,
 }
 
 impl ConfigBuilder {
@@ -1619,6 +1644,12 @@ impl ConfigBuilder {
         self
     }
 
+    /// Loads user configuration without creating its operational appendix.
+    pub fn observe_user_config(mut self, observe_user_config: bool) -> Self {
+        self.observe_user_config = observe_user_config;
+        self
+    }
+
     pub async fn build(self) -> std::io::Result<Config> {
         // Keep the large config-loading future off small runtime thread stacks.
         // Avoid an additional async frame for ordinary config loads.
@@ -1648,6 +1679,7 @@ impl ConfigBuilder {
             thread_config_loader,
             fallback_cwd,
             without_project_context,
+            observe_user_config,
         } = self;
         let codex_home = match codex_home {
             Some(codex_home) => AbsolutePathBuf::from_absolute_path(codex_home)?,
@@ -1656,6 +1688,10 @@ impl ConfigBuilder {
         let cli_overrides = cli_overrides.unwrap_or_default();
         let mut harness_overrides = harness_overrides.unwrap_or_default();
         let loader_overrides = loader_overrides.unwrap_or_default();
+        // Merge-safety anchor: operational loads publish the authoritative appendix before the ordinary layer read; observations and ignored user config remain read-only.
+        if !observe_user_config && !loader_overrides.ignore_user_config {
+            initialize_user_config_appendix(codex_home.as_path())?;
+        }
         let cwd_override = harness_overrides.cwd.as_deref().or(fallback_cwd.as_deref());
         let cwd = match cwd_override {
             Some(path) => AbsolutePathBuf::relative_to_current_dir(path)?,
@@ -1892,6 +1928,8 @@ impl Config {
             self.plugins.clone(),
             self.model_provider_id.clone(),
             self.features.enabled(Feature::Plugins),
+            // Merge-safety anchor: auto-sync follows effective feature state, including managed and runtime overrides.
+            self.features.enabled(Feature::PluginAutoSync),
             self.features.enabled(Feature::RemotePlugin),
             self.chatgpt_base_url.clone(),
             self.http_client_factory(),
@@ -2134,7 +2172,8 @@ impl Config {
         .with_applied_config_server(refreshed_layers.applied_config_server().cloned())
         .with_user_and_project_exec_policy_rules_ignored(
             refreshed_layers.ignore_user_and_project_exec_policy_rules(),
-        ))
+        )
+        .with_project_trust_from(refreshed_layers))
     }
 
     /// This is the preferred way to create an instance of [Config].
@@ -2514,72 +2553,87 @@ fn ensure_no_inline_bearer_tokens(value: &TomlValue) -> std::io::Result<()> {
     Ok(())
 }
 
+// Merge-safety anchor: changing project trust must preserve existing settings and TOML comments.
 pub(crate) fn set_project_trust_level_inner(
     doc: &mut DocumentMut,
     project_path: &Path,
     trust_level: TrustLevel,
 ) -> anyhow::Result<()> {
-    // Ensure we render a human-friendly structure:
-    //
-    // [projects]
-    // [projects."/path/to/project"]
-    // trust_level = "trusted" or "untrusted"
-    //
-    // rather than inline tables like:
-    //
-    // [projects]
-    // "/path/to/project" = { trust_level = "trusted" }
     let project_key = project_trust_key(project_path);
+    let root = doc.as_table_mut();
+    if !root.contains_key("projects") {
+        let mut projects = toml_edit::Table::new();
+        projects.set_implicit(true);
+        root.insert("projects", toml_edit::Item::Table(projects));
+    }
+    let projects = root.get_mut("projects").expect("projects exists");
+    let projects_table = projects
+        .as_table_like()
+        .ok_or_else(|| anyhow::anyhow!("projects must be a table"))?;
+    if !projects_table.contains_key(&project_key) {
+        let project = if projects.as_inline_table().is_some() {
+            toml_edit::value(toml_edit::InlineTable::new())
+        } else {
+            toml_edit::table()
+        };
+        insert_project_table_entry(projects, &project_key, project)?;
+    }
+    let project = projects
+        .as_table_like_mut()
+        .and_then(|projects| projects.get_mut(&project_key))
+        .expect("project exists");
+    let project_table = project
+        .as_table_like_mut()
+        .ok_or_else(|| anyhow::anyhow!("project {project_key} must be a table"))?;
+    let mut trust = toml_edit::value(trust_level.to_string());
+    if let Some(existing) = project_table.get_mut("trust_level") {
+        let existing_value = existing
+            .as_value()
+            .filter(|value| value.is_str())
+            .ok_or_else(|| anyhow::anyhow!("project {project_key} trust_level must be a string"))?;
+        trust
+            .as_value_mut()
+            .expect("trust is a value")
+            .decor_mut()
+            .clone_from(existing_value.decor());
+        *existing = trust;
+    } else {
+        insert_project_table_entry(project, "trust_level", trust)?;
+    }
+    Ok(())
+}
 
-    // Ensure top-level `projects` exists as a non-inline, explicit table. If it
-    // exists but was previously represented as a non-table (e.g., inline),
-    // replace it with an explicit table.
-    {
-        let root = doc.as_table_mut();
-        // If `projects` exists but isn't a standard table (e.g., it's an inline table),
-        // convert it to an explicit table while preserving existing entries.
-        let existing_projects = root.get("projects").cloned();
-        if existing_projects.as_ref().is_none_or(|i| !i.is_table()) {
-            let mut projects_tbl = toml_edit::Table::new();
-            projects_tbl.set_implicit(true);
-
-            // If there was an existing inline table, migrate its entries to explicit tables.
-            if let Some(inline_tbl) = existing_projects.as_ref().and_then(|i| i.as_inline_table()) {
-                for (k, v) in inline_tbl.iter() {
-                    if let Some(inner_tbl) = v.as_inline_table() {
-                        let new_tbl = inner_tbl.clone().into_table();
-                        projects_tbl.insert(k, toml_edit::Item::Table(new_tbl));
-                    }
-                }
-            }
-
-            root.insert("projects", toml_edit::Item::Table(projects_tbl));
+fn insert_project_table_entry(
+    parent: &mut toml_edit::Item,
+    name: &str,
+    item: toml_edit::Item,
+) -> anyhow::Result<()> {
+    if let Some(inline) = parent.as_inline_table_mut() {
+        let trailing = inline.trailing().clone();
+        let has_comment = !trailing
+            .as_str()
+            .ok_or_else(|| anyhow::anyhow!("inline table trailing decoration is unavailable"))?
+            .trim()
+            .is_empty();
+        let value = item
+            .into_value()
+            .map_err(|_| anyhow::anyhow!("inline table entry must be a value"))?;
+        inline.insert(name, value);
+        if has_comment {
+            // A trailing comment belongs before the newly appended entry.
+            inline
+                .key_mut(name)
+                .expect("inserted inline table key")
+                .leaf_decor_mut()
+                .set_prefix(trailing);
+            inline.set_trailing("\n");
         }
+    } else {
+        parent
+            .as_table_mut()
+            .ok_or_else(|| anyhow::anyhow!("project settings must be a table"))?
+            .insert(name, item);
     }
-    let Some(projects_tbl) = doc["projects"].as_table_mut() else {
-        return Err(anyhow::anyhow!(
-            "projects table missing after initialization"
-        ));
-    };
-
-    // Ensure the per-project entry is its own explicit table. If it exists but
-    // is not a table (e.g., an inline table), replace it with an explicit table.
-    let needs_proj_table = !projects_tbl.contains_key(project_key.as_str())
-        || projects_tbl
-            .get(project_key.as_str())
-            .and_then(|i| i.as_table())
-            .is_none();
-    if needs_proj_table {
-        projects_tbl.insert(project_key.as_str(), toml_edit::table());
-    }
-    let Some(proj_tbl) = projects_tbl
-        .get_mut(project_key.as_str())
-        .and_then(|i| i.as_table_mut())
-    else {
-        return Err(anyhow::anyhow!("project table missing for {project_key}"));
-    };
-    proj_tbl.set_implicit(false);
-    proj_tbl["trust_level"] = toml_edit::value(trust_level.to_string());
     Ok(())
 }
 
@@ -3867,13 +3921,43 @@ impl Config {
             .into_iter()
             .map(|path| AbsolutePathBuf::resolve_path_against_base(path, resolved_cwd.as_path()))
             .collect();
-        let repo_root = resolve_root_git_project_for_trust(fs, &resolved_cwd).await;
-        let active_project = cfg
-            .get_active_project(
-                resolved_cwd.as_path(),
-                repo_root.as_ref().map(AbsolutePathBuf::as_path),
-            )
-            .unwrap_or(ProjectConfig { trust_level: None });
+        // Merge-safety anchor: use the loader's project identity and accepted layers for effective trust.
+        let (mut active_project, project_permission_matches) =
+            if let Some(discovery) = config_layer_stack
+                .project_trust_discovery()
+                .filter(|discovery| discovery.cwd == resolved_cwd)
+            {
+                (
+                    ProjectConfig {
+                        trust_level: discovery.effective_decision(&cfg).trust_level,
+                        permissions: Default::default(),
+                    },
+                    cfg.projects
+                        .as_ref()
+                        .map(|projects| discovery.permission_overrides(projects))
+                        .unwrap_or_default(),
+                )
+            } else {
+                let repo_root = resolve_root_git_project_for_trust(fs, &resolved_cwd).await;
+                let repo_root = repo_root.as_ref().map(AbsolutePathBuf::as_path);
+                let lookup = ProjectTrustLookup::from_native_paths(resolved_cwd.as_path(), repo_root);
+                (
+                    cfg.get_active_project(resolved_cwd.as_path(), repo_root)
+                        .unwrap_or(ProjectConfig {
+                            trust_level: None,
+                            permissions: Default::default(),
+                        }),
+                    cfg.projects
+                        .as_ref()
+                        .map(|projects| projects.permission_overrides_for_lookup(&lookup))
+                        .unwrap_or_default(),
+                )
+            };
+        active_project.permissions = project_permission_matches.values();
+        if active_project.permissions.inherit_global_writable_roots == Some(false) {
+            // Merge-safety anchor: remove only the winning global legacy-root input before either runtime-root or filesystem-profile construction.
+            omit_inherited_global_roots(&mut cfg, &config_layer_stack)?;
+        }
         let permission_config_syntax = resolve_permission_config_syntax(
             &config_layer_stack,
             &cfg,
@@ -3990,6 +4074,25 @@ impl Config {
             .persisted_profile_id_was_provided
             && permission_config_syntax.is_none()
             && effective_permission_selection.selected_profile_id.is_none();
+        let has_harness_permission_profile = permission_profile.is_some();
+        let requested_profile_id = default_permissions_override
+            .as_deref()
+            .or(persisted_permission_profile_id.filter(|_| {
+                effective_permission_selection.persisted_profile_id_was_provided
+            }))
+            .or(cfg.default_permissions.as_deref());
+        let explicit_named_profile_selected = profiles_are_active
+            && requested_profile_id.is_some()
+            && requested_profile_id == effective_permission_selection.selected_profile_id;
+        let requirement_only_profile_selected = effective_permission_selection
+            .requirements_force_profile_selection
+            && !explicit_named_profile_selected;
+        let project_overrides = effective_project_overrides(
+            &project_permission_matches,
+            &config_layer_stack,
+            sandbox_mode,
+            has_harness_permission_profile || requirement_only_profile_selected,
+        )?;
         let should_seed_legacy_workspace_roots = effective_permission_selection
             .selected_profile_id
             .is_none()
@@ -4060,8 +4163,13 @@ impl Config {
                 Vec::new(),
             )
         } else if profiles_are_active {
+            let implicit_project_profile = project_overrides
+                .sandbox_mode
+                .filter(|_| using_implicit_builtin_profile)
+                .map(|mode| implicit_builtin_for_project_mode(mode, legacy_windows_sandbox_level));
             let default_permissions = effective_permission_selection
                 .selected_profile_id
+                .or(implicit_project_profile)
                 .unwrap_or_else(|| {
                     default_builtin_permission_profile_name(
                         &active_project,
@@ -4130,7 +4238,7 @@ impl Config {
             // paths that still speak `SandboxPolicy`.
             let mut permission_profile = cfg
                 .derive_permission_profile(
-                    sandbox_mode,
+                    sandbox_mode.or(project_overrides.sandbox_mode),
                     legacy_windows_sandbox_level,
                     Some(&active_project),
                     Some(&constrained_permission_profile),
@@ -4159,6 +4267,7 @@ impl Config {
                 Vec::new(),
             )
         };
+        let mut restored_saved_permission_profile = false;
         if let Some(saved) = persisted_permission_profile {
             let (mut saved_file_system, saved_network) = saved.to_runtime_permissions();
             saved_file_system.preserve_deny_read_restrictions_from(&file_system_sandbox_policy);
@@ -4175,6 +4284,30 @@ impl Config {
                 file_system_sandbox_policy = saved_file_system;
                 active_permission_profile = None;
                 profile_workspace_roots.clear();
+                restored_saved_permission_profile = true;
+            }
+        }
+        if !restored_saved_permission_profile
+            && !has_harness_permission_profile
+            && (project_overrides.sandbox_mode.is_some()
+                || project_overrides.network_access.is_some())
+            && permission_profile_catalog::permission_profile_satisfies_requirements(
+                &config_layer_stack,
+                &permission_profile,
+            )
+        {
+            if profiles_are_active && !using_implicit_builtin_profile {
+                validate_named_profile_overrides(
+                    &permission_profile,
+                    resolved_cwd.as_path(),
+                    project_overrides.sandbox_mode,
+                    project_overrides.network_access,
+                )?;
+            } else if let Some(network_access) = project_overrides.network_access {
+                let changed = apply_project_network(&mut permission_profile, network_access)?;
+                if changed && using_implicit_builtin_profile {
+                    active_permission_profile = None;
+                }
             }
         }
         let prepared_network = PreparedNetworkConfig::from_inputs(NetworkConfigInputs {
@@ -4357,7 +4490,7 @@ impl Config {
             .agents
             .as_ref()
             .and_then(|agents| agents.enabled)
-            .unwrap_or(true);
+            .unwrap_or(DEFAULT_AGENTS_ENABLED);
         let agent_max_threads = cfg
             .agents
             .as_ref()
@@ -4385,13 +4518,15 @@ impl Config {
             .agents
             .as_ref()
             .and_then(|agents| agents.interrupt_message)
-            .unwrap_or(true);
+            .unwrap_or(DEFAULT_AGENT_INTERRUPT_MESSAGE_ENABLED);
         let background_terminal_max_timeout = cfg
             .background_terminal_max_timeout
             .unwrap_or(DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS)
             .max(MIN_EMPTY_YIELD_TIME_MS);
-        let thread_unload_delay =
-            Duration::from_secs(cfg.thread_unload_delay_secs.unwrap_or(/*default*/ 60));
+        let thread_unload_delay = Duration::from_secs(
+            cfg.thread_unload_delay_secs
+                .unwrap_or(DEFAULT_THREAD_UNLOAD_DELAY_SECS),
+        );
         if std::time::Instant::now()
             .checked_add(thread_unload_delay)
             .is_none()
@@ -4508,10 +4643,15 @@ impl Config {
         let developer_instructions = developer_instructions
             .or(file_developer_instructions)
             .or(cfg.developer_instructions);
-        let include_permissions_instructions = cfg.include_permissions_instructions.unwrap_or(true);
-        let include_apps_instructions = cfg.include_apps_instructions.unwrap_or(true);
-        let include_collaboration_mode_instructions =
-            cfg.include_collaboration_mode_instructions.unwrap_or(true);
+        let include_permissions_instructions = cfg
+            .include_permissions_instructions
+            .unwrap_or(DEFAULT_INCLUDE_PERMISSIONS_INSTRUCTIONS);
+        let include_apps_instructions = cfg
+            .include_apps_instructions
+            .unwrap_or(DEFAULT_INCLUDE_APPS_INSTRUCTIONS);
+        let include_collaboration_mode_instructions = cfg
+            .include_collaboration_mode_instructions
+            .unwrap_or(DEFAULT_INCLUDE_COLLABORATION_MODE_INSTRUCTIONS);
         let include_skill_instructions = cfg
             .skills
             .as_ref()
@@ -4521,9 +4661,15 @@ impl Config {
             .skills
             .as_ref()
             .and_then(|skills| skills.max_context_tokens);
-        let include_environment_context = cfg.include_environment_context.unwrap_or(true);
-        let include_global_agents_md = cfg.include_global_agents_md.unwrap_or(true);
-        let include_environment_context_time = cfg.include_environment_context_time.unwrap_or(true);
+        let include_environment_context = cfg
+            .include_environment_context
+            .unwrap_or(DEFAULT_INCLUDE_ENVIRONMENT_CONTEXT);
+        let include_global_agents_md = cfg
+            .include_global_agents_md
+            .unwrap_or(DEFAULT_INCLUDE_GLOBAL_AGENTS_MD);
+        let include_environment_context_time = cfg
+            .include_environment_context_time
+            .unwrap_or(DEFAULT_INCLUDE_ENVIRONMENT_CONTEXT_TIME);
         let guardian_policy_config =
             guardian_policy_config_from_requirements(config_layer_stack.requirements_toml())
                 .or_else(|| {
@@ -5029,7 +5175,7 @@ impl Config {
             runtime_feature_defaults: BTreeMap::new(),
             suppress_unstable_features_warning: cfg
                 .suppress_unstable_features_warning
-                .unwrap_or(false),
+                .unwrap_or(DEFAULT_SUPPRESS_UNSTABLE_FEATURES_WARNING),
             active_project,
             notices,
             check_for_update_on_startup,
@@ -5128,6 +5274,7 @@ impl Config {
             tui_agents_overview_grouping: cfg.tui.as_ref().map(|t| t.agents_overview_grouping).unwrap_or_default(),
             tui_safety_buffering_last_choice: cfg.tui.as_ref().and_then(|t| t.safety_buffering_last_choice),
             tui_safety_buffering_auto_apply: cfg.tui.as_ref().is_some_and(|t| t.safety_buffering_auto_apply),
+            tui_resume_from_last_compaction: cfg.tui.as_ref().is_some_and(|t| t.resume_from_last_compaction),
             tui_resume_cwd: cfg.tui.as_ref().and_then(|t| t.resume_cwd),
             terminal_resize_reflow,
             tui_keymap: cfg

@@ -15,6 +15,7 @@ impl Session {
     ) -> anyhow::Result<()> {
         let event = |payload| Event {
             id: submission_id.to_string(),
+            rollout_origin: None,
             msg: EventMsg::RealtimeConversationRealtime(RealtimeConversationRealtimeEvent {
                 payload,
             }),

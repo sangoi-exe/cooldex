@@ -90,6 +90,7 @@ async fn curated_git_requirements_control_plugin_skills() -> Result<()> {
                 .plugins,
             "openai".to_string(),
             /*plugins_enabled*/ true,
+            /*plugin_auto_sync_enabled*/ false,
             /*remote_plugin_enabled*/ false,
             "https://chatgpt.com/backend-api/".to_string(),
             HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),

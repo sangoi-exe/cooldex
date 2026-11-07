@@ -7,13 +7,11 @@ expression: terminal.backend()
   /workspace/project/long-nested-folde
   r                                   
 
-  Config, hooks, and exec policies
-  from untrusted folders stay
-  disabled. Trusted project folders
-  can still contribute settings.
-  Skills still load, and tools follow
-  your permission settings. Opening
-  will not change saved trust.
+  This folder is untrusted. Skills
+  require explicit enablement, and
+  tools follow your permission
+  settings. Opening will not change
+  saved trust.
 
 › 1. Open restricted                    
   2. Back to Agent Command Center
