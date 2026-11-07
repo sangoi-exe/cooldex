@@ -30,6 +30,26 @@ fn trusted_project_edit_targets_project_trust_level() {
 }
 
 #[test]
+fn empty_project_trust_observations_are_deferred_but_checked_empty_notices_are_known() {
+    assert!(matches!(
+        ProjectTrustObservation::observed(Vec::new()),
+        ProjectTrustObservation::Deferred
+    ));
+
+    let cwd = PathBuf::from("/project");
+    let observation = ProjectTrustObservation::observed(vec![ProjectTrustNotices {
+        cwd: cwd.clone(),
+        notices: Vec::new(),
+    }]);
+    let ProjectTrustObservation::Known { observations } = observation else {
+        panic!("a checked destination must remain known even without a notice");
+    };
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].cwd, cwd);
+    assert!(observations[0].notices.is_empty());
+}
+
+#[test]
 fn effective_config_requires_and_reuses_server_project_trust() -> Result<()> {
     let missing = serde_json::from_value::<EffectiveConfig>(serde_json::json!({
         "config": {}, "layers": []

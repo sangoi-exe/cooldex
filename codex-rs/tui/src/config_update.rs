@@ -72,7 +72,11 @@ impl ProjectTrustObservation {
     }
 
     pub(crate) fn observed(observations: Vec<ProjectTrustNotices>) -> Self {
-        Self::Known { observations }
+        if observations.is_empty() {
+            Self::Deferred
+        } else {
+            Self::Known { observations }
+        }
     }
 
     pub(crate) async fn observe(

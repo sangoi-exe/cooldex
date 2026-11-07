@@ -30,6 +30,7 @@ fn schema_candidates_cover_fixed_global_paths_without_instance_entries() -> anyh
         &["tool_suggest", "discoverables"],
         &["tool_suggest", "disabled_tools"],
         &["responses_api_metadata"],
+        &["experimental_thread_store", "id"],
         &["shell_environment_policy", "set"],
         &["shell_environment_policy", "filters"],
         &["otel", "span_attributes"],
@@ -133,6 +134,8 @@ fn complete_catalog_renders_current_defaults_without_instance_entries() -> anyho
     assert_eq!(features.get("plugin_auto_sync"), Some(&false));
     assert_eq!(features.get("local_thread_store_compression"), Some(&false));
     assert!(!features.contains_key("auth_elicitation"));
+    assert!(!features.contains_key(codex_features::Feature::InstantInterrupt.key()));
+    assert!(rendered.contains("# instant_interrupt = true"));
     let omitted = codex_features::Features::from_sources(
         Default::default(),
         Default::default(),
@@ -147,6 +150,24 @@ fn complete_catalog_renders_current_defaults_without_instance_entries() -> anyho
         Default::default(),
     );
     assert_eq!(configured, omitted);
+    assert!(
+        codex_features::unstable_features_warning_event(
+            table.get("features").and_then(toml::Value::as_table),
+            false,
+            &configured,
+            "config.toml",
+        )
+        .is_none()
+    );
+    let store = table["experimental_thread_store"]
+        .as_table()
+        .expect("thread store defaults");
+    assert_eq!(
+        store.get("type").and_then(toml::Value::as_str),
+        Some("local")
+    );
+    assert!(!store.contains_key("id"));
+    assert!(rendered.contains("# id = \"example-store\""));
     assert!(!table.contains_key("mcp_servers"));
     assert!(!table.contains_key("model_providers"));
     assert!(!table.contains_key("profiles"));

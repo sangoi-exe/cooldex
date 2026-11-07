@@ -124,6 +124,10 @@ pub(crate) async fn check_directory_trust(
         .await?;
         tui.terminal.clear()?;
         tui.frame_requester().schedule_frame();
+        if result.directory_trust_persisted {
+            // Merge-safety anchor: a trust write invalidates every earlier observation in this confirmation loop.
+            observations.clear();
+        }
         if result.should_exit {
             return Ok((result, observations));
         }

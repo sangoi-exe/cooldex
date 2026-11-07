@@ -384,8 +384,7 @@ impl App {
         }
     }
 
-    /// Materializes a live thread into local replay state when the picker knows about it but the
-    /// TUI has not cached a local event channel yet.
+    /// Attaches a discovered thread or reattaches its cached replay state for picker selection.
     ///
     /// Resume-time backfill intentionally avoids creating empty placeholder channels, because those
     /// placeholders make stale `/subagents` entries open blank transcripts. When a user later
@@ -403,15 +402,33 @@ impl App {
             return Ok(true);
         }
 
-        let (session, turns, live_attached) = match app_server
-            .resume_thread(
-                &self.local_settings,
-                self.config.clone(),
-                thread_id,
-                crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
-            )
-            .await
-        {
+        // Merge-safety anchor: cached replay channels reuse their stored window or unwindowed intent, not the current preference.
+        let cached = self.thread_event_channels.contains_key(&thread_id);
+        let selected_windowed = if cached {
+            app_server.thread_history_window(thread_id).is_some()
+        } else {
+            self.local_settings.tui.resume_from_last_compaction
+        };
+        let resumed = if cached {
+            app_server
+                .reattach_thread(
+                    &self.local_settings,
+                    self.config.clone(),
+                    thread_id,
+                    crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+                )
+                .await
+        } else {
+            app_server
+                .resume_thread(
+                    &self.local_settings,
+                    self.config.clone(),
+                    thread_id,
+                    crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+                )
+                .await
+        };
+        let (session, turns, live_attached) = match resumed {
             Ok(started) => {
                 if let Some(entry) = self.agent_navigation.get(&thread_id).cloned() {
                     self.upsert_agent_picker_thread(
@@ -429,7 +446,7 @@ impl App {
             }
             Err(resume_err) => {
                 // Merge-safety anchor: a selected window must not widen to full history after a failed resume.
-                if self.local_settings.tui.resume_from_last_compaction {
+                if selected_windowed {
                     return Err(resume_err);
                 }
                 tracing::warn!(

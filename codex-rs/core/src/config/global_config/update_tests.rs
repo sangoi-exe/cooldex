@@ -111,6 +111,91 @@ fn effective_features(value: &toml::Value) -> anyhow::Result<Features> {
 }
 
 #[test]
+fn update_preserves_unstable_default_warning_semantics() -> anyhow::Result<()> {
+    let before = merge_sources(&[], &source("")?)?;
+    let output = update("", &[])?;
+    let after = merge_sources(&[], &source(&output)?)?;
+    let before_features = effective_features(&before)?;
+    let after_features = effective_features(&after)?;
+    assert_eq!(before_features, after_features);
+    for (value, features) in [(&before, &before_features), (&after, &after_features)] {
+        assert!(
+            codex_features::unstable_features_warning_event(
+                value.get("features").and_then(toml::Value::as_table),
+                false,
+                features,
+                "config.toml",
+            )
+            .is_none()
+        );
+    }
+    assert!(output.contains("# instant_interrupt = true"));
+    assert!(
+        !after["features"]
+            .as_table()
+            .expect("feature defaults")
+            .contains_key("instant_interrupt")
+    );
+
+    let input = "[features]\ninstant_interrupt = true # explicit opt-in\n";
+    let before = merge_sources(&[], &source(input)?)?;
+    let output = update(input, &[])?;
+    let after = merge_sources(&[], &source(&output)?)?;
+    let before_features = effective_features(&before)?;
+    let after_features = effective_features(&after)?;
+    assert_eq!(before_features, after_features);
+    assert_eq!(after["features"]["instant_interrupt"].as_bool(), Some(true));
+    assert!(output.contains("# explicit opt-in"));
+    for (value, features) in [(&before, &before_features), (&after, &after_features)] {
+        let event = codex_features::unstable_features_warning_event(
+            value.get("features").and_then(toml::Value::as_table),
+            false,
+            features,
+            "config.toml",
+        )
+        .context("explicit instant_interrupt should emit a warning")?;
+        assert!(matches!(
+            event.msg,
+            codex_protocol::protocol::EventMsg::Warning(warning)
+                if warning.message.contains("instant_interrupt")
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn update_preserves_in_memory_store_in_inline_and_section_tables() -> anyhow::Result<()> {
+    for (input, comments) in [
+        (
+            "experimental_thread_store = { type = \"in_memory\", id = \"session-42\" } # inline store\n",
+            &["# inline store"][..],
+        ),
+        (
+            "[experimental_thread_store]\ntype = \"in_memory\" # selected store\nid = \"session-42\" # selected id\n",
+            &["# selected store", "# selected id"][..],
+        ),
+    ] {
+        let before: ConfigToml = toml::from_str(input)?;
+        let output = update(input, &[])?;
+        let after: ConfigToml = toml::from_str(&output)?;
+        assert_eq!(
+            before.experimental_thread_store,
+            Some(codex_config::config_toml::ThreadStoreToml::InMemory {
+                id: "session-42".into(),
+            })
+        );
+        assert_eq!(
+            after.experimental_thread_store,
+            before.experimental_thread_store
+        );
+        for &comment in comments {
+            assert!(output.contains(comment), "lost {comment}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn packaged_defaults_materialize_without_overriding_configured_owners() -> anyhow::Result<()> {
     let packaged = source(include_str!("../../../../config/defaults.toml"))?;
     let base = base_user_file()?;

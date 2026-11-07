@@ -590,10 +590,8 @@ pub struct ConfigToml {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ThreadStoreToml {
     Local {},
-    #[schemars(skip)]
-    InMemory {
-        id: String,
-    },
+    // Merge-safety anchor: the supported in-memory runtime variant remains visible in the config schema.
+    InMemory { id: String },
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]

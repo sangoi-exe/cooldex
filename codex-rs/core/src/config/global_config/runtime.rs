@@ -192,6 +192,10 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
             "/path/to/instructions.md",
             "Omission leaves this file override unset; other instruction sources retain their precedence.",
         )?,
+        ["experimental_thread_store", "id"] => commented(
+            "example-store",
+            "An ID is required only when the in-memory thread store is selected; omission leaves the local default unchanged.",
+        )?,
         ["experimental_thread_store", "type"] => active(default_thread_store_type()?)?,
         ["experimental_use_unified_exec_tool"] => {
             excluded("The canonical features.unified_exec setting replaces this legacy toggle.")
@@ -599,6 +603,13 @@ mod tests {
             policy(&policies, &["project_root_markers"]),
             &active(codex_config::default_project_root_markers())?
         );
+        assert!(matches!(
+            policy(&policies, &["experimental_thread_store", "id"]),
+            Policy::Commented {
+                example: toml::Value::String(value),
+                ..
+            } if value == "example-store"
+        ));
         let shell_defaults: ShellEnvironmentPolicy = ShellEnvironmentPolicyToml::default().into();
         assert_eq!(
             policy(

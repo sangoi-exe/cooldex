@@ -566,6 +566,16 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
     let primary = ThreadId::new();
     let displayed = ThreadId::new();
     let cwd = app.config.cwd.to_path_buf();
+    let window = codex_app_server_protocol::ThreadHistoryWindow {
+        checkpoint: Some(codex_protocol::history_window::ThreadHistoryCheckpoint {
+            rollout_id: primary,
+            byte_offset: 123,
+            ordinal: Some(7),
+        }),
+        excluded_items: Vec::new(),
+    };
+    let server_window = serde_json::to_value(&window)?;
+    app.local_settings.tui.resume_from_last_compaction = true;
     app.config
         .permissions
         .set_permission_profile(PermissionProfile::Disabled)?;
@@ -618,13 +628,22 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
             std::future::ready(Some(match request.method.as_str() {
                 "thread/resume" => {
                     let pending = id == Some(primary.to_string().as_str());
+                    let params = request.params.as_ref().unwrap();
+                    if pending {
+                        assert_eq!(params["historyWindow"], json!({"type": "resolved", "window": server_window}));
+                        assert_eq!(params["initialTurnsPage"]["itemsView"], "full");
+                    } else {
+                        assert!(params["historyWindow"].is_null());
+                    }
                     json!({"result": {"thread": thread(if pending { primary } else { displayed }),
                         "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
                         "approvalPolicy": if pending { "on-request" } else { "never" },
                         "approvalsReviewer": "user",
                         "sandbox": {"type": if pending { "readOnly" } else { "dangerFullAccess" }},
                         "activePermissionProfile": if pending { Some(json!({"id": "server-only"})) } else { None },
-                        "reasoningEffort": null}})
+                        "reasoningEffort": null,
+                        "historyWindow": if pending { Some(server_window.clone()) } else { None },
+                        "initialTurnsPage": if pending { Some(json!({"data": [], "nextCursor": null, "backwardsCursor": null})) } else { None }}})
                 }
                 "thread/read" => json!({"result": {"thread": thread(primary)}}),
                 "turn/start" => {
@@ -643,6 +662,11 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
         .await
     });
     let mut session = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    session.set_history_pagination(HashMap::from([(
+        primary,
+        crate::app_server_session::ThreadHistoryPagination::for_test(Some(window.clone()), None),
+    )]));
+    app.local_settings.tui.resume_from_last_compaction = false;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.begin_reconnect();
     let connected = reconnect(
@@ -669,6 +693,7 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
 
     app.select_agent_thread(&mut tui, &mut session, primary)
         .await?;
+    assert_eq!(session.thread_history_window(primary), Some(window));
     assert!(!app.thread_unavailable(primary));
     assert!(!app.pending_server_profiles.contains_key(&primary));
     assert_eq!(

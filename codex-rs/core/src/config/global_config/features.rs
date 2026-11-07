@@ -164,6 +164,12 @@ fn scalar(option: &FixedOption, name: &str) -> anyhow::Result<Policy> {
             "The default depends on the target platform.",
         ));
     }
+    if spec.default_enabled && matches!(spec.stage, Stage::UnderDevelopment) {
+        return Ok(commented(
+            toml::Value::Boolean(spec.default_enabled),
+            "Omission preserves the enabled default without an under-development feature warning.",
+        ));
+    }
     Ok(active(spec.default_enabled))
 }
 
@@ -538,6 +544,10 @@ mod tests {
             FeatureConfigSource::default(),
             FeatureOverrides::default(),
         );
+        assert!(
+            codex_features::unstable_features_warning_event(None, false, &defaults, "config.toml")
+                .is_none()
+        );
         for option in super::super::fixed_options()?.iter().filter(|option| {
             option.path.len() == 2 && option.path.first().is_some_and(|part| part == "features")
         }) {
@@ -560,7 +570,27 @@ mod tests {
                 FeatureOverrides::default(),
             );
             assert_eq!(result, defaults, "{}", option.path.join("."));
+            let effective =
+                toml::Table::from_iter([(option.path[1].clone(), toml::Value::Boolean(value))]);
+            assert!(
+                codex_features::unstable_features_warning_event(
+                    Some(&effective),
+                    false,
+                    &result,
+                    "config.toml",
+                )
+                .is_none(),
+                "{} produces an unstable feature warning",
+                option.path.join(".")
+            );
         }
+        assert!(matches!(
+            policy(&["features", Feature::InstantInterrupt.key()]),
+            Policy::Commented {
+                example: toml::Value::Boolean(true),
+                ..
+            }
+        ));
         Ok(())
     }
 

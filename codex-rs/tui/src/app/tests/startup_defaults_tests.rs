@@ -937,8 +937,22 @@ async fn remote_startup_observes_the_response_cwd_and_delivers_the_notice() -> R
     let destination = project.join("child");
     std::fs::create_dir_all(&home)?;
     std::fs::create_dir_all(&client_cwd)?;
-    std::fs::create_dir_all(project.join(".git"))?;
-    std::fs::write(project.join(".git/HEAD"), "ref: refs/heads/main\n")?;
+    std::fs::create_dir_all(&project)?;
+    let git_config = home.join("empty-gitconfig");
+    std::fs::write(&git_config, "")?;
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&project)
+        .env("GIT_CONFIG_GLOBAL", &git_config)
+        .env("GIT_CONFIG_SYSTEM", &git_config)
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?;
+    assert!(
+        init.status.success(),
+        "{}",
+        String::from_utf8_lossy(&init.stderr)
+    );
     std::fs::create_dir_all(project.join(".codex"))?;
     std::fs::create_dir_all(destination.join(".codex"))?;
     let key = toml::Value::String(codex_config::loader::project_trust_key(&destination));
@@ -968,6 +982,27 @@ async fn remote_startup_observes_the_response_cwd_and_delivers_the_notice() -> R
         LoaderOverrides::without_managed_config_for_tests(),
     )
     .await?;
+    requests.lock().unwrap().clear();
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let (consent, observations) = crate::onboarding::onboarding_screen::check_directory_trust(
+        &mut tui,
+        &server,
+        &server_config,
+        &remote_target(),
+        &destination,
+        crate::onboarding::DirectoryTrustOptions::default(),
+        /*startup_draft*/ None,
+    )
+    .await?;
+    assert!(!consent.should_exit);
+    assert!(!consent.directory_trust_persisted);
+    assert_eq!(observations.len(), 1);
+    assert_eq!(observations[0].cwd, destination);
+    assert_eq!(observations[0].notices.len(), 1);
+    assert!(observations[0].notices[0].contains("admission is untrusted"));
+    assert!(observations[0].notices[0].contains("effective trust is trusted"));
+    assert!(recorded_params(&requests, "config/batchWrite").is_empty());
+
     server = server.with_remote_cwd_override(Some(destination.clone()));
     let started = server.start_thread(&server_config).await?;
     server = server.with_remote_cwd_override(None);

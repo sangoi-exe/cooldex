@@ -415,6 +415,198 @@ async fn windowed_legacy_resume_preserves_empty_and_full_history_without_item_pa
     Ok(())
 }
 
+#[tokio::test]
+async fn picker_attachment_keeps_cached_intent_and_uses_preference_for_discovery() -> Result<()> {
+    let (mut app, _, _) = make_test_app_with_channels().await;
+    let primary = ThreadId::new();
+    let fixed = ThreadId::new();
+    let external = ThreadId::new();
+    let discovered = ThreadId::new();
+    let cwd = app.config.cwd.to_path_buf();
+    let window = codex_app_server_protocol::ThreadHistoryWindow::default();
+    let cached_turn = test_turn(
+        "cached",
+        TurnStatus::Completed,
+        vec![ThreadItemPayload::UserMessage {
+            id: "cached-item".into(),
+            client_id: None,
+            content: vec![UserInput::Text {
+                text: "cached history".into(),
+                text_elements: Vec::new(),
+            }],
+        }],
+    );
+    let fallback_turn = test_turn(
+        "fallback",
+        TurnStatus::Completed,
+        vec![ThreadItemPayload::UserMessage {
+            id: "fallback-item".into(),
+            client_id: None,
+            content: vec![UserInput::Text {
+                text: "full history".into(),
+                text_elements: Vec::new(),
+            }],
+        }],
+    );
+    let primary_session = test_thread_session(primary, cwd.clone());
+    app.primary_thread_id = Some(primary);
+    app.primary_session_configured = Some(primary_session.clone());
+    app.active_thread_id = Some(primary);
+    app.chat_widget
+        .handle_thread_session(primary_session.clone());
+    app.ensure_thread_channel(primary)
+        .store
+        .lock()
+        .await
+        .set_session(primary_session, Vec::new());
+    let fixed_channel = app.ensure_thread_channel(fixed);
+    fixed_channel.mark_replay_only();
+    let fixed_store = Arc::clone(&fixed_channel.store);
+    fixed_store.lock().await.set_session(
+        test_thread_session(fixed, cwd.clone()),
+        vec![cached_turn.clone()],
+    );
+    app.upsert_agent_picker_thread(
+        fixed, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
+    );
+    let external_channel = app.ensure_thread_channel(external);
+    external_channel.mark_external_writer();
+    external_channel
+        .store
+        .lock()
+        .await
+        .set_session(test_thread_session(external, cwd.clone()), Vec::new());
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?;
+    app.app_server_target = AppServerTarget::Remote {
+        endpoint: endpoint.clone(),
+    };
+    let (request_tx, mut requests) = tokio::sync::mpsc::unbounded_channel();
+    let server_window = serde_json::to_value(&window)?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        serve_reconnect_requests(tokio_tungstenite::accept_async(stream).await?, |request| {
+            let params = request.params.unwrap_or_default();
+            request_tx.send((request.method.clone(), params.clone())).expect("request observer");
+            let id = params["threadId"].as_str().unwrap_or_default();
+            let is_fixed = id == fixed.to_string();
+            let is_external = id == external.to_string();
+            let is_discovered = id == discovered.to_string();
+            let thread = |id: ThreadId, turns: Vec<Turn>| json!({
+                "id": id, "sessionId": id, "preview": "task", "ephemeral": false,
+                "historyMode": "legacy", "modelProvider": "test-provider", "createdAt": 1,
+                "updatedAt": 2, "status": {"type": "idle"}, "cwd": cwd,
+                "cliVersion": "0.0.0", "source": "cli", "turns": turns
+            });
+            let response = match request.method.as_str() {
+                "thread/read" => {
+                    assert!(is_fixed || is_external || is_discovered);
+                    let include_turns = params["includeTurns"].as_bool().unwrap_or(false);
+                    assert!(!include_turns || is_external);
+                    let id = if is_fixed { fixed } else if is_external { external } else { discovered };
+                    let turns = if include_turns { vec![fallback_turn.clone()] } else { Vec::new() };
+                    json!({"result": {"thread": thread(id, turns), "readState": if is_external {
+                        Some(json!({"firstUnread": {"type": "threadStart"}, "revision": "external-revision"}))
+                    } else { None }}})
+                }
+                "thread/resume" if is_fixed => {
+                    assert_eq!(params["historyWindow"], json!({"type": "resolved", "window": server_window}));
+                    json!({"error": {"code": -32603, "message": "resume failed"}})
+                }
+                "thread/resume" if is_external => {
+                    assert!(params["historyWindow"].is_null());
+                    json!({"error": {"code": -32603, "message": "external writer"}})
+                }
+                "thread/resume" if is_discovered => {
+                    assert_eq!(params["historyWindow"], json!({"type": "latestCompaction"}));
+                    assert_eq!(params["initialTurnsPage"]["itemsView"], "full");
+                    json!({"result": {
+                        "thread": thread(discovered, vec![fallback_turn.clone()]),
+                        "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
+                        "approvalPolicy": "never", "approvalsReviewer": "user",
+                        "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null,
+                        "historyWindow": server_window,
+                        "initialTurnsPage": {"data": [fallback_turn], "nextCursor": null, "backwardsCursor": null}
+                    }})
+                }
+                "thread/goal/get" => json!({"result": {"goal": null}}),
+                method => panic!("unexpected picker attachment request: {method}"),
+            };
+            std::future::ready(Some(response))
+        }).await
+    });
+    let mut session = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        crate::connect_remote_app_server(endpoint).await?,
+        crate::app_server_session::ThreadParamsMode::Remote,
+    );
+    session.set_history_pagination(HashMap::from([
+        (
+            fixed,
+            crate::app_server_session::ThreadHistoryPagination::for_test(
+                Some(window.clone()),
+                None,
+            ),
+        ),
+        (
+            external,
+            crate::app_server_session::ThreadHistoryPagination::for_test(None, None),
+        ),
+        // Metadata can exist before a channel; it must not turn discovery into reattachment.
+        (
+            discovered,
+            crate::app_server_session::ThreadHistoryPagination::for_test(None, None),
+        ),
+    ]));
+    app.local_settings.tui.resume_from_last_compaction = false;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    Box::pin(app.select_agent_thread(&mut tui, &mut session, fixed)).await?;
+    assert_eq!(app.chat_widget.thread_id(), Some(fixed));
+    assert!(Arc::ptr_eq(
+        &fixed_store,
+        &app.thread_event_channels[&fixed].store
+    ));
+    assert_eq!(
+        app.thread_event_channels[&fixed].attachment(),
+        ThreadEventAttachment::ReplayOnly
+    );
+    assert_eq!(fixed_store.lock().await.turns, vec![cached_turn]);
+    assert_eq!(session.thread_history_window(fixed), Some(window.clone()));
+
+    app.local_settings.tui.resume_from_last_compaction = true;
+    assert!(!Box::pin(app.attach_live_thread_for_selection(&mut session, external)).await?);
+    assert_eq!(
+        app.thread_event_channels[&external].attachment(),
+        ThreadEventAttachment::ExternalWriter
+    );
+    assert_eq!(session.thread_history_window(external), None);
+    assert_eq!(
+        session.frozen_receipt,
+        Some((external, "external-revision".into()))
+    );
+    assert!(!app.thread_event_channels.contains_key(&discovered));
+    assert!(Box::pin(app.attach_live_thread_for_selection(&mut session, discovered)).await?);
+    assert_eq!(session.thread_history_window(discovered), Some(window));
+    session.shutdown().await?;
+    server.await??;
+
+    let recorded = std::iter::from_fn(|| requests.try_recv().ok()).collect::<Vec<_>>();
+    let reads = |id: ThreadId| {
+        recorded
+            .iter()
+            .filter(|(method, params)| {
+                method == "thread/read" && params["threadId"] == id.to_string()
+            })
+            .map(|(_, params)| params["includeTurns"].as_bool().unwrap_or(false))
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(reads(fixed), vec![false, false]);
+    assert_eq!(reads(external), vec![false, false, true]);
+    assert_eq!(reads(discovered), vec![false]);
+    Ok(())
+}
+
 async fn history_fixture(
     item_counts: &[usize],
 ) -> Result<(Box<App>, tempfile::TempDir, SessionTarget)> {

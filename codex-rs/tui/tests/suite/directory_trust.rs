@@ -17,6 +17,72 @@ use std::time::Duration;
 use tokio::net::UnixListener;
 use tokio_tungstenite::tungstenite::Message;
 
+#[test]
+fn successful_trust_choice_reports_newly_admitted_project_decision() -> Result<()> {
+    let workspace = tempfile::tempdir()?;
+    let repo_root = workspace.path().canonicalize()?;
+    let init = std::process::Command::new("git")
+        .args(["init", "--quiet"])
+        .current_dir(&repo_root)
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()?;
+    anyhow::ensure!(
+        init.status.success(),
+        "git init failed: {}",
+        String::from_utf8_lossy(&init.stderr)
+    );
+    let project_key = codex_config::loader::project_trust_key(&repo_root);
+    let toml_key = toml::Value::String(project_key.clone());
+    std::fs::create_dir(repo_root.join(".codex"))?;
+    std::fs::write(
+        repo_root.join(".codex/config.toml"),
+        format!("[projects.{toml_key}]\ntrust_level = 'untrusted'\n"),
+    )?;
+
+    let codex_home = tempfile::tempdir()?;
+    write_test_config(codex_home.path(), &repo_root)?;
+    let config_path = codex_home.path().join("config.toml");
+    let catalog = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../models-manager/models.json")
+        .canonicalize()?;
+    let catalog = toml::Value::String(catalog.to_string_lossy().into_owned());
+    std::fs::write(
+        &config_path,
+        format!(
+            "model = 'gpt-6-sol'\nmodel_provider = 'test'\nmodel_catalog_json = {catalog}\n\
+             check_for_update_on_startup = false\nsuppress_unstable_features_warning = true\n\
+             analytics.enabled = false\n[model_providers.test]\nname = 'Local test'\n\
+             base_url = 'http://127.0.0.1:9/v1'\nwire_api = 'responses'\n\
+             requires_openai_auth = false\nsupports_websockets = false\n"
+        ),
+    )?;
+
+    let mut terminal =
+        PtyCodex::start(&repo_root, codex_home, &["--no-daemon", "--no-alt-screen"])?;
+    terminal.wait_for_screen("Trust and continue")?;
+    std::thread::sleep(Duration::from_millis(/*millis*/ 200));
+    terminal.write_input(b"\r")?;
+    terminal.wait_for_screen("Project trust differs")?;
+    let rendered = terminal
+        .screen_contents()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(rendered.contains("admission is trusted"));
+    assert!(rendered.contains("effective trust is untrusted"));
+    terminal.ensure_running()?;
+
+    let saved: toml::Value = toml::from_str(&std::fs::read_to_string(config_path)?)?;
+    assert_eq!(
+        saved["projects"][project_key.as_str()]["trust_level"].as_str(),
+        Some("trusted")
+    );
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn connected_trust_cancellation_and_acceptance_control_task_creation() -> Result<()> {
     for trust_level in [None, Some("untrusted")] {
