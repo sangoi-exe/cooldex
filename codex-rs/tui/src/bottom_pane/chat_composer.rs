@@ -743,6 +743,8 @@ impl ChatComposer {
         )
     }
 
+    // Merge-safety anchor: the default-config constructor is test-only; production uses explicit configuration.
+    #[cfg(test)]
     pub fn new(
         has_input_focus: bool,
         app_event_tx: AppEventSender,
