@@ -39,13 +39,15 @@ async fn task_queries_validate_request_groups_and_response_ownership() {
     use wiremock::Mock;
     use wiremock::MockServer;
     use wiremock::ResponseTemplate;
+    use wiremock::matchers::header;
     use wiremock::matchers::method;
     use wiremock::matchers::path;
     let server = MockServer::start().await;
     let client = Client::new(
         server.uri(),
         HttpClientFactory::new(OutboundProxyPolicy::ReqwestDefault),
-    );
+    )
+    .with_bearer_token("request-token".to_string());
     let query = TaskUsageThread {
         thread_id: "root".into(),
         created_at: None,
@@ -64,6 +66,8 @@ async fn task_queries_validate_request_groups_and_response_ownership() {
         }).collect::<Vec<_>>()});
         Mock::given(method("POST"))
             .and(path("/api/codex/usage/thread_usage/query_v2"))
+            // Merge-safety anchor: shared POST coverage exercises bearer authentication and the JSON body together.
+            .and(header("authorization", "Bearer request-token"))
             .respond_with(move |request: &wiremock::Request| {
                 assert_eq!(
                     request.body_json::<serde_json::Value>().unwrap(),
