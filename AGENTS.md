@@ -318,6 +318,7 @@ handler owners; canonical statuses stay full. -->
 - `/home/lucas/work/codex/codex-rs/app-server-daemon/` — lane state, subordinate managed package, lifecycle, and pinning owner.
 - `/home/lucas/work/codex/codex-rs/app-server-transport/` — lane socket, startup-lock, and recovery-path owner.
 - `/home/lucas/work/codex/codex-rs/exec-server-cli/` — shared executor command and configuration owner for the main CLI and standalone executor.
+- `codex-rs/cli/src/main.rs` and `codex-rs/Cargo.toml` — CLI dispatch and workspace membership; omit the Cloud Tasks command family and dedicated crates while retaining separate top-level `exec` and `apply`.
 - `/home/lucas/work/codex/codex-rs/app-server/`, `/home/lucas/work/codex/codex-rs/cli/`, and `/home/lucas/work/codex/codex-rs/tui/` — direct app-server, CLI, and TUI lane followers.
 - `/home/lucas/work/codex/scripts/cargo-validate-windows.ps1` — native-Windows manifest executor; Windows cache cleanup remains a current-user manual operation.
 - `/home/lucas/work/codex/scripts/install/install.sh` — release installer owner.
