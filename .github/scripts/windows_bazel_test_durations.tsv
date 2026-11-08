@@ -32,7 +32,6 @@
 //codex-rs/chatgpt:chatgpt-unit-tests	27
 //codex-rs/cli:cli-app_server-test-windows-cross	3
 //codex-rs/cli:cli-app_server_daemon-test-windows-cross	1
-//codex-rs/cli:cli-cloud_auth-test-windows-cross	47
 //codex-rs/cli:cli-cloud_config-test-windows-cross	3
 //codex-rs/cli:cli-daemon_startup-test-windows-cross	4
 //codex-rs/cli:cli-daemon_telemetry-test-windows-cross	1
