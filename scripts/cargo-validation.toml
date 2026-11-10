@@ -403,12 +403,6 @@ surfaces = ["cli"]
 flags = ["runtime"]
 
 [[path_rules]]
-patterns = ["codex-rs/core-api/**"]
-packages = ["codex-core-api"]
-surfaces = ["cli"]
-flags = ["runtime"]
-
-[[path_rules]]
 patterns = ["codex-rs/tui/**"]
 packages = ["codex-tui"]
 surfaces = ["cli", "tui"]
@@ -500,12 +494,6 @@ surfaces = ["cli"]
 flags = ["runtime"]
 
 [[path_rules]]
-patterns = ["codex-rs/cloud-client/**"]
-packages = ["codex-cloud-client"]
-surfaces = ["cli"]
-flags = ["runtime"]
-
-[[path_rules]]
 patterns = ["codex-rs/cloud-config/**"]
 packages = ["codex-cloud-config"]
 surfaces = ["cli"]
@@ -536,12 +524,6 @@ patterns = ["codex-rs/config-schema/**"]
 packages = ["codex-config-schema"]
 surfaces = ["config_schema"]
 generators = ["write-config-schema"]
-
-[[path_rules]]
-patterns = ["codex-rs/thread-manager-sample/**"]
-packages = ["codex-thread-manager-sample"]
-surfaces = ["cli"]
-flags = ["runtime"]
 
 [[path_rules]]
 patterns = ["codex-rs/test-binary-support/**"]
@@ -599,7 +581,6 @@ patterns = [
   "codex-rs/exec-server/**",
   "codex-rs/exec-server-protocol/**",
   "codex-rs/execpolicy/**",
-  "codex-rs/ext/agent/**",
   "codex-rs/ext/agent-message-board/**",
   "codex-rs/ext/computer-use/**",
   "codex-rs/ext/connectors/**",

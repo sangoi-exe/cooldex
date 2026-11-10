@@ -1785,8 +1785,10 @@ async fn multi_agent_v2_spawn_rejects_legacy_fork_context() {
     );
 }
 
+// Merge-safety anchor: positive numeric turn counts remain invalid V2 input.
 #[test_case::test_case("banana"; "invalid string")]
 #[test_case::test_case("0"; "zero turns")]
+#[test_case::test_case("1"; "positive turns")]
 #[tokio::test]
 async fn multi_agent_v2_spawn_rejects_invalid_fork_turns_string(fork_turns: &str) {
     let (mut session, mut turn) = make_session_and_context().await;

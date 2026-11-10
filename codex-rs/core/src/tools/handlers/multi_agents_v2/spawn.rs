@@ -13,7 +13,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_tools::ToolSpec;
-use std::num::NonZeroUsize;
 
 #[derive(Default)]
 pub(crate) struct Handler {
@@ -226,11 +225,11 @@ impl SpawnAgentArgs {
             .filter(|fork_turns| !fork_turns.is_empty())
             .unwrap_or("all");
 
+        // Merge-safety anchor: V2 rejects retired numeric turn counts instead of treating them as full history.
         if fork_turns.eq_ignore_ascii_case("none") {
             return Ok(None);
         }
-        // Accept legacy turn counts without limiting the inherited history.
-        if fork_turns.eq_ignore_ascii_case("all") || fork_turns.parse::<NonZeroUsize>().is_ok() {
+        if fork_turns.eq_ignore_ascii_case("all") {
             return Ok(Some(SpawnAgentForkMode::FullHistory));
         }
 

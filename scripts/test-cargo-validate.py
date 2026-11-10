@@ -60,12 +60,10 @@ class CargoValidateTests(unittest.TestCase):
             "codex-bwrap": "bwrap",
             "codex-chatgpt": "chatgpt",
             "codex-cli": "cli",
-            "codex-cloud-client": "cloud-client",
             "codex-cloud-config": "cloud-config",
             "codex-config": "config",
             "codex-config-schema": "config-schema",
             "codex-core": "core",
-            "codex-core-api": "core-api",
             "codex-core-plugin-common": "core-plugin-common",
             "codex-diagnostics": "diagnostics",
             "codex-direct-tool-timing": "direct-tool-timing",
@@ -120,7 +118,6 @@ class CargoValidateTests(unittest.TestCase):
             "codex-test-binary-support": "test-binary-support",
             "codex-terminal-detection": "terminal-detection",
             "codex-tcp-tunnel": "tcp-tunnel",
-            "codex-thread-manager-sample": "thread-manager-sample",
             "codex-tools": "tools",
             "codex-tui": "tui",
             "codex-unmapped-fixture": "unmapped-fixture",
@@ -157,19 +154,16 @@ class CargoValidateTests(unittest.TestCase):
             manifest_path = self.repo_root / "codex-rs" / package_root / "Cargo.toml"
             manifest_path.parent.mkdir(parents=True, exist_ok=True)
             manifest_path.write_text(f'[package]\nname = "{package_name}"\n')
-            has_runnable_targets = package_name != "codex-core-api"
             packages.append(
                 {
                     "name": package_name,
                     "manifest_path": str(manifest_path),
                     "targets": [
                         {
-                            "test": has_runnable_targets,
-                            "doctest": has_runnable_targets
-                            and package_name
+                            "test": True,
+                            "doctest": package_name
                             not in {
                                 "codex-ansi-escape",
-                                "codex-cloud-client",
                                 "codex-diagnostics",
                                 "codex-direct-tool-timing",
                                 "codex-file-search",
@@ -186,7 +180,12 @@ class CargoValidateTests(unittest.TestCase):
                     ],
                 }
             )
-            if package_name in {"codex-file-search", "codex-responses-api-proxy"}:
+            if package_name == "codex-chatgpt":
+                packages[-1]["targets"] = [
+                    {"kind": ["lib"], "test": True, "doctest": False},
+                    {"kind": ["test"], "name": "all", "test": True, "doctest": False},
+                ]
+            elif package_name in {"codex-file-search", "codex-responses-api-proxy"}:
                 packages[-1]["targets"][0]["kind"] = ["lib"]
                 packages[-1]["targets"].append(
                     {"kind": ["bin"], "test": True, "doctest": False}
@@ -202,7 +201,11 @@ class CargoValidateTests(unittest.TestCase):
                     {"kind": ["bin"], "test": False, "doctest": False},
                     {"kind": ["test"], "test": True, "doctest": False},
                 ]
-            elif package_name in {"codex-guardian-v3", "codex-utils-redacted-string"}:
+            elif package_name in {
+                "codex-guardian-v3",
+                "codex-test-binary-support",
+                "codex-utils-redacted-string",
+            }:
                 packages[-1]["targets"] = [
                     {"kind": ["lib"], "test": False, "doctest": False},
                 ]
@@ -304,6 +307,13 @@ class CargoValidateTests(unittest.TestCase):
         (self.repo_root / "codex-rs" / "cloud-config" / "src" / "lib.rs").write_text(
             "pub fn cloud_config() {}\n"
         )
+        (self.repo_root / "codex-rs" / "chatgpt" / "src").mkdir(parents=True)
+        (self.repo_root / "codex-rs" / "chatgpt" / "src" / "lib.rs").write_text(
+            "pub fn chatgpt() {}\n"
+        )
+        (self.repo_root / "codex-rs" / "chatgpt" / "README.md").write_text(
+            "# ChatGPT\n"
+        )
         (self.repo_root / "codex-rs" / "tools" / "src").mkdir(parents=True)
         (self.repo_root / "codex-rs" / "tools" / "src" / "tool_config.rs").write_text(
             "pub fn tool_config() {}\n"
@@ -320,12 +330,6 @@ class CargoValidateTests(unittest.TestCase):
         (self.repo_root / "codex-rs" / "file-system" / "src" / "lib.rs").write_text(
             "pub fn file_system() {}\n"
         )
-        (self.repo_root / "codex-rs" / "thread-manager-sample" / "src").mkdir(
-            parents=True
-        )
-        (
-            self.repo_root / "codex-rs" / "thread-manager-sample" / "src" / "main.rs"
-        ).write_text("fn main() {}\n")
         (self.repo_root / "codex-rs" / "test-binary-support" / "lib.rs").write_text(
             "pub fn configure() {}\n"
         )
@@ -2356,14 +2360,6 @@ class CargoValidateTests(unittest.TestCase):
         self.assertIn(["just", "clippy-strict", "-p", "codex-file-system"], commands)
         self.assertIn(["just", "strict-codex-bin"], commands)
 
-    def test_thread_manager_sample_path_has_explicit_cli_rule(self) -> None:
-        plan = self.plan_json(
-            "--file", "codex-rs/thread-manager-sample/src/main.rs", "--mode", "standard"
-        )
-        self.assertEqual([], plan["warnings"])
-        self.assertIn("codex-thread-manager-sample", plan["selected_packages"])
-        self.assertIn("cli", plan["selected_surfaces"])
-
     def test_test_binary_support_path_has_explicit_cli_rule(self) -> None:
         plan = self.plan_json(
             "--file", "codex-rs/test-binary-support/lib.rs", "--mode", "strict"
@@ -2418,13 +2414,24 @@ class CargoValidateTests(unittest.TestCase):
                 )
                 self.assertIn(["just", "strict-codex-bin"], commands)
 
-    def test_core_api_path_has_explicit_cli_rule(self) -> None:
+    def test_package_without_runnable_targets_skips_wsl_test_commands(self) -> None:
+        config_path = self.repo_root / "mapped-test-binary-support.toml"
+        config_path.write_text(
+            PRODUCTION_CONFIG.read_text(encoding="utf-8")
+            + '\n[[path_rules]]\npatterns = ["codex-rs/test-binary-support/**"]\n'
+            + 'flags = ["runtime"]\nwsl_runtime_packages = ["codex-test-binary-support"]\n'
+        )
         plan = self.plan_json(
-            "--file", "codex-rs/core-api/src/lib.rs", "--mode", "standard"
+            "--file",
+            "codex-rs/test-binary-support/lib.rs",
+            "--mode",
+            "standard",
+            "--config",
+            str(config_path),
         )
         commands = self.command_lines(plan)
         self.assertEqual([], plan["warnings"])
-        self.assertIn("codex-core-api", plan["selected_packages"])
+        self.assertIn("codex-test-binary-support", plan["selected_packages"])
         self.assertIn("cli", plan["selected_surfaces"])
         self.assertIn(
             [
@@ -2432,42 +2439,57 @@ class CargoValidateTests(unittest.TestCase):
                 "cargo",
                 "check",
                 "-p",
-                "codex-core-api",
+                "codex-test-binary-support",
             ],
             commands,
         )
-        self.assertNotIn(
+        test_commands = [
             [
                 "./scripts/cargo-guard.sh",
                 "cargo",
                 "check",
                 "-p",
-                "codex-core-api",
+                "codex-test-binary-support",
                 "--tests",
             ],
-            commands,
-        )
-        self.assertNotIn(
             [
                 "./scripts/cargo-guard.sh",
                 "cargo",
                 "test",
                 "-p",
-                "codex-core-api",
+                "codex-test-binary-support",
                 "--no-run",
             ],
-            commands,
-        )
-        self.assertNotIn(
             [
                 "./scripts/cargo-guard.sh",
                 "cargo",
                 "test",
                 "-p",
-                "codex-core-api",
+                "codex-test-binary-support",
+                "--no-fail-fast",
             ],
-            commands,
+        ]
+        for command in test_commands:
+            self.assertNotIn(command, commands)
+
+        metadata = json.loads(self.metadata_path.read_text())
+        package = next(
+            package
+            for package in metadata["packages"]
+            if package["name"] == "codex-test-binary-support"
         )
+        package["targets"][0]["test"] = True
+        self.metadata_path.write_text(json.dumps(metadata))
+        runnable_plan = self.plan_json(
+            "--file",
+            "codex-rs/test-binary-support/lib.rs",
+            "--mode",
+            "standard",
+            "--config",
+            str(config_path),
+        )
+        for command in test_commands:
+            self.assertIn(command, self.command_lines(runnable_plan))
 
     def test_metadata_requires_target_capabilities(self) -> None:
         metadata_path = self.repo_root / "missing-target-capabilities.json"
@@ -2476,9 +2498,12 @@ class CargoValidateTests(unittest.TestCase):
                 {
                     "packages": [
                         {
-                            "name": "codex-core-api",
+                            "name": "codex-test-binary-support",
                             "manifest_path": str(
-                                self.repo_root / "codex-rs" / "core-api" / "Cargo.toml"
+                                self.repo_root
+                                / "codex-rs"
+                                / "test-binary-support"
+                                / "Cargo.toml"
                             ),
                         }
                     ]
@@ -2489,7 +2514,7 @@ class CargoValidateTests(unittest.TestCase):
         process = self.run_planner(
             "plan",
             "--file",
-            "codex-rs/core-api/src/lib.rs",
+            "codex-rs/test-binary-support/lib.rs",
             "--mode",
             "standard",
             "--no-receipt",
@@ -2504,7 +2529,7 @@ class CargoValidateTests(unittest.TestCase):
 
         self.assertEqual(2, process.returncode)
         self.assertIn(
-            "cargo metadata package 'codex-core-api' targets must be a non-empty list",
+            "cargo metadata package 'codex-test-binary-support' targets must be a non-empty list",
             process.stderr,
         )
 
@@ -2665,17 +2690,17 @@ class CargoValidateTests(unittest.TestCase):
                             self.assertNotIn("test", command)
                             self.assertNotIn("--tests", command)
 
-    def test_cloud_client_paths_select_explicit_portable_runtime(self) -> None:
+    def test_chatgpt_paths_select_explicit_portable_runtime(self) -> None:
         for file_path in (
-            "codex-rs/cloud-client/README.md",
-            "codex-rs/cloud-client/Cargo.toml",
-            "codex-rs/cloud-client/src/lib.rs",
+            "codex-rs/chatgpt/README.md",
+            "codex-rs/chatgpt/Cargo.toml",
+            "codex-rs/chatgpt/src/lib.rs",
         ):
             for mode in ("standard", "strict"):
                 with self.subTest(file_path=file_path, mode=mode):
                     plan = self.plan_json("--file", file_path, "--mode", mode)
                     self.assertEqual([], plan["warnings"])
-                    self.assertEqual(["codex-cloud-client"], plan["selected_packages"])
+                    self.assertEqual(["codex-chatgpt"], plan["selected_packages"])
                     self.assertEqual(["cli"], plan["selected_surfaces"])
                     commands = self.command_lines(plan)
                     self.assertIn(
@@ -2684,7 +2709,7 @@ class CargoValidateTests(unittest.TestCase):
                             "cargo",
                             "check",
                             "-p",
-                            "codex-cloud-client",
+                            "codex-chatgpt",
                         ],
                         commands,
                     )
@@ -2694,13 +2719,13 @@ class CargoValidateTests(unittest.TestCase):
                         if command["kind"] == "windows-nextest-packages"
                     )
                     self.assertEqual(
-                        ["-p", "codex-cloud-client"], windows_command["argv"][-2:]
+                        ["-p", "codex-chatgpt"], windows_command["argv"][-2:]
                     )
                     windows_argv = windows_command["argv"]
                     workspace_argv = self.windows_workspace_aggregate_argv()
                     workspace_filter = workspace_argv[workspace_argv.index("-E") + 1]
                     self.assertEqual(
-                        f"(package(codex-cloud-client)) & ({workspace_filter})",
+                        f"(package(codex-chatgpt)) & ({workspace_filter})",
                         windows_argv[windows_argv.index("-E") + 1],
                     )
                     for command in commands:
@@ -2709,9 +2734,9 @@ class CargoValidateTests(unittest.TestCase):
                             self.assertNotIn("--tests", command)
 
         full_plan = self.plan_json(
-            "--file", "codex-rs/cloud-client/src/lib.rs", "--mode", "full"
+            "--file", "codex-rs/chatgpt/src/lib.rs", "--mode", "full"
         )
-        self.assertEqual(["codex-cloud-client"], full_plan["selected_packages"])
+        self.assertEqual(["codex-chatgpt"], full_plan["selected_packages"])
         self.assertEqual(
             1,
             self.command_lines(full_plan).count(
