@@ -11,7 +11,9 @@ from typing import Self
 
 import pytest
 import zstandard
-from app_server_harness import MockResponsesServer
+
+# Merge-safety anchor: the native package smoke's Responses mock remains local to this suite.
+from mock_responses import MockResponsesServer
 
 
 @dataclass(frozen=True)
@@ -160,7 +162,7 @@ def package(
     )
     if target == "x86_64-apple-darwin" and platform.machine() == "arm64":
         # Freshly extracted Intel binaries need cold Rosetta translation before
-        # the command and SDK startup deadlines begin. Keep startup bounded and
+        # the command and app-server startup deadlines begin. Keep startup bounded and
         # fail setup if either packaged entrypoint cannot run.
         for executable in (package.cli, package.app_server):
             subprocess.run(
@@ -180,8 +182,6 @@ def responses_server(package: SmokePackage) -> Iterator[MockResponsesServer]:
     config_path = Path(package.environment["CODEX_HOME"]) / "config.toml"
     original_config = config_path.read_text()
     with MockResponsesServer() as server:
-        # Direct CLI commands and SDK-launched servers must share a provider;
-        # CodexConfig only controls how the SDK launches its server process.
         config_path.write_text(
             f"""model = "package-smoke"
 model_provider = "package_smoke"

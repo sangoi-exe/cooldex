@@ -2,8 +2,8 @@
 name = "codex-package-smoke-tests"
 version = "0.0.0"
 requires-python = ">=3.12"
+# Merge-safety anchor: native package smoke does not require an SDK runtime.
 dependencies = [
-  "pydantic>=2.12,<3",
   "pytest>=8.0",
   "zstandard>=0.23",
 ]

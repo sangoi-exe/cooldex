@@ -24,20 +24,21 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 import tomllib
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from typing import Any
 
 import pytest
-from app_server_harness import (
+
+from fixtures import SmokePackage
+from mock_responses import (
     MockResponsesServer,
     ev_completed,
     ev_response_created,
     sse,
 )
-from openai_codex import ApprovalMode, Codex, CodexConfig, Sandbox
-
-from fixtures import SmokePackage
 
 
 @pytest.mark.parametrize(
@@ -325,34 +326,32 @@ def test_packaged_executor_matches_subcommand_startup(
         assert outputs[0] == outputs[1], arguments
 
 
+# Merge-safety anchor: exercise both native package entrypoints directly over stdio.
 @pytest.mark.parametrize("entrypoint", ["codex", "codex-app-server"])
-def test_app_server_runs_code_mode_through_python_sdk(
+def test_app_server_runs_packaged_code_mode(
     package: SmokePackage,
     responses_server: MockResponsesServer,
     entrypoint: str,
 ) -> None:
-    """Both packages run their own ripgrep through sandboxed SDK code mode."""
+    """Both packages run their own ripgrep through sandboxed code mode."""
     windows = "windows" in package.target
     sandbox_config = ("--config", 'windows.sandbox="unelevated"') if windows else ()
     if entrypoint == "codex":
         executable = package.cli
         package_root = package.cli_root
         package_path_dir = package.cli_path_dir
-        config = CodexConfig(
-            codex_bin=str(executable),
-            config_overrides=sandbox_config[1:],
-            cwd=str(package.directory),
-            env=package.environment,
-        )
+        app_server_command = [
+            str(executable),
+            *sandbox_config,
+            "app-server",
+            "--listen",
+            "stdio://",
+        ]
     else:
         executable = package.app_server
         package_root = package.app_server_root
         package_path_dir = package.app_server_path_dir
-        config = CodexConfig(
-            launch_args_override=(str(executable), *sandbox_config),
-            cwd=str(package.directory),
-            env=package.environment,
-        )
+        app_server_command = [str(executable), *sandbox_config, "--listen", "stdio://"]
     if windows:
         # TODO(anp): Assert resolved rg paths once Windows sandbox PATH finds them.
         ripgrep = str(package_path_dir / "rg.exe").replace("'", "''")
@@ -384,13 +383,147 @@ def test_app_server_runs_code_mode_through_python_sdk(
         )
     )
     responses_server.enqueue_assistant_message("Done", response_id="code-mode-done")
-    with Codex(config=config) as client:
-        turn = client.thread_start(
-            ephemeral=True,
-            approval_mode=ApprovalMode.deny_all,
-            sandbox=Sandbox.workspace_write,
-        ).run("run package smoke")
-        assert turn.final_response == "Done", turn
+    with (
+        ThreadPoolExecutor(max_workers=1) as reader,
+        subprocess.Popen(
+            app_server_command,
+            cwd=package.directory,
+            env=package.environment,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+        ) as process,
+    ):
+        assert process.stdin is not None and process.stdout is not None
+        notifications: list[dict[str, Any]] = []
+
+        def send(message: dict[str, Any]) -> None:
+            assert process.stdin is not None
+            process.stdin.write(json.dumps(message) + "\n")
+            process.stdin.flush()
+
+        def read_message(deadline: float) -> dict[str, Any]:
+            assert process.stdout is not None
+            try:
+                line = reader.submit(process.stdout.readline).result(
+                    timeout=max(0, deadline - time.monotonic())
+                )
+            except TimeoutError as error:
+                raise AssertionError(
+                    f"app-server timed out; notifications: {notifications!r}"
+                ) from error
+            assert line, (
+                f"app-server closed stdout (exit {process.poll()}): {notifications!r}"
+            )
+            message = json.loads(line)
+            assert isinstance(message, dict), message
+            return message
+
+        def read_response(request_id: int) -> dict[str, Any]:
+            deadline = time.monotonic() + 45
+            while True:
+                message = read_message(deadline)
+                if "id" in message:
+                    assert message["id"] == request_id and "result" in message, message
+                    assert "method" not in message, message
+                    return message["result"]
+                assert isinstance(message.get("method"), str), message
+                notifications.append(message)
+
+        try:
+            send(
+                {
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {
+                        "clientInfo": {"name": "package-smoke", "version": "1"},
+                        "capabilities": {"experimentalApi": True},
+                    },
+                }
+            )
+            assert read_response(1)["userAgent"]
+            send({"method": "initialized"})
+            send(
+                {
+                    "id": 2,
+                    "method": "thread/start",
+                    "params": {
+                        "ephemeral": True,
+                        "approvalPolicy": "never",
+                        "sandbox": "workspace-write",
+                    },
+                }
+            )
+            thread = read_response(2)
+            assert thread["approvalPolicy"] == "never", thread
+            assert thread["sandbox"]["type"] == "workspaceWrite", thread
+            thread_id = thread["thread"]["id"]
+            send(
+                {
+                    "id": 3,
+                    "method": "turn/start",
+                    "params": {
+                        "threadId": thread_id,
+                        "input": [{"type": "text", "text": "run package smoke"}],
+                    },
+                }
+            )
+            turn_id = read_response(3)["turn"]["id"]
+            deadline = time.monotonic() + 45
+            while True:
+                completed = next(
+                    (
+                        notification["params"]
+                        for notification in notifications
+                        if notification["method"] == "turn/completed"
+                        and notification["params"]["threadId"] == thread_id
+                        and notification["params"]["turn"]["id"] == turn_id
+                    ),
+                    None,
+                )
+                if completed is not None:
+                    break
+                message = read_message(deadline)
+                assert "id" not in message and isinstance(message.get("method"), str), (
+                    message
+                )
+                notifications.append(message)
+            assert completed["turn"]["status"] == "completed", completed
+            messages = [
+                params["item"]
+                for notification in notifications
+                if notification["method"] == "item/completed"
+                and (params := notification["params"])["threadId"] == thread_id
+                and params["turnId"] == turn_id
+                and params["item"]["type"] == "agentMessage"
+            ]
+            final_response = next(
+                (
+                    item["text"]
+                    for item in reversed(messages)
+                    if item.get("phase") == "final_answer"
+                ),
+                None,
+            )
+            if final_response is None:
+                final_response = next(
+                    (
+                        item["text"]
+                        for item in reversed(messages)
+                        if item.get("phase") is None
+                    ),
+                    None,
+                )
+            assert final_response == "Done", messages
+        finally:
+            if process.poll() is None:
+                process.terminate()
+                try:
+                    process.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.wait(timeout=2)
     # The mock also records analytics POSTs, which have no Responses input list.
     output = next(
         item
