@@ -3119,15 +3119,17 @@ async fn slash_resume_opens_picker_while_mcp_startup_is_running() {
 }
 
 #[tokio::test]
-async fn slash_import_opens_claude_code_import_picker() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+async fn slash_import_is_unrecognized() {
+    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
-    chat.dispatch_command(SlashCommand::Import);
+    submit_composer_text(&mut chat, "/import");
 
-    assert_matches!(
-        rx.try_recv(),
-        Ok(AppEvent::OpenExternalAgentConfigMigration)
+    assert!(
+        drain_insert_history(&mut rx).iter().any(|lines| {
+            lines_to_single_string(lines).contains("Unrecognized command '/import'")
+        })
     );
+    assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
 }
 
 #[tokio::test]

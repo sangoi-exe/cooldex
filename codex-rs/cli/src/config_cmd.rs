@@ -76,8 +76,6 @@ fn reject_options(
         || interactive.prompt.is_some()
         || !interactive.images.is_empty()
         || interactive.model.is_some()
-        || interactive.oss
-        || interactive.oss_provider.is_some()
         || interactive.sandbox_mode.is_some()
         || interactive.auto_review
         || interactive.dangerously_bypass_approvals_and_sandbox

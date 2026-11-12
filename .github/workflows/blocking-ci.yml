@@ -30,6 +30,12 @@ jobs:
     uses: ./.github/workflows/codespell.yml
     secrets: inherit
 
+  # Merge-safety anchor: conformance remains advisory inside its reusable workflow after SDK retirement.
+  mcp-conformance:
+    name: MCP conformance
+    uses: ./.github/workflows/mcp-conformance.yml
+    secrets: inherit
+
   repo-checks:
     name: repo-checks
     uses: ./.github/workflows/repo-checks.yml
@@ -38,11 +44,6 @@ jobs:
   rust-ci:
     name: rust-ci
     uses: ./.github/workflows/rust-ci.yml
-    secrets: inherit
-
-  sdk:
-    name: sdk
-    uses: ./.github/workflows/sdk.yml
     secrets: inherit
 
   required:
@@ -56,9 +57,9 @@ jobs:
       - blob-size-policy
       - cargo-deny
       - codespell
+      - mcp-conformance
       - repo-checks
       - rust-ci
-      - sdk
     runs-on: ubuntu-24.04
     steps:
       # Keep the helper on the same combined revision as the child workflows so

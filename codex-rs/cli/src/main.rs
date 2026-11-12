@@ -1148,9 +1148,7 @@ async fn dispatch_cli(
                     anyhow::bail!("`codex agents` does not accept an initial prompt or images");
                 }
                 if root_remote.is_some()
-                    && (interactive.oss
-                        || interactive.oss_provider.is_some()
-                        || !interactive.add_dir.is_empty()
+                    && (!interactive.add_dir.is_empty()
                         || interactive
                             .config_overrides
                             .parse_overrides()
@@ -1163,7 +1161,7 @@ async fn dispatch_cli(
                             }))
                 {
                     anyhow::bail!(
-                        "`codex agents` cannot apply local provider or additional-directory overrides to a remote server"
+                        "`codex agents` cannot apply additional-directory overrides to a remote server"
                     );
                 }
                 interactive.agents_overview = true;
@@ -2178,7 +2176,6 @@ async fn run_debug_prompt_input_command(
         cwd: shared.cwd,
         codex_self_exe: arg0_paths.codex_self_exe,
         codex_linux_sandbox_exe: arg0_paths.codex_linux_sandbox_exe,
-        show_raw_agent_reasoning: shared.oss.then_some(true),
         ephemeral: Some(true),
         bypass_hook_trust: shared.bypass_hook_trust.then_some(true),
         additional_writable_roots: shared.add_dir,
@@ -3283,6 +3280,62 @@ enabled = true
     }
 
     #[test]
+    fn retired_local_provider_flags_are_rejected() {
+        for flag in ["--oss", "--local-provider=example"] {
+            for args in [
+                vec!["codex", flag],
+                vec!["codex", "resume", flag],
+                vec!["codex", "fork", flag],
+                vec!["codex", "exec", flag],
+                vec!["codex", "exec", "resume", "--last", flag],
+                vec!["codex", "exec", "fork", "session", flag],
+                vec!["codex", "agents", flag],
+                vec!["codex", "config", "update", flag],
+                vec!["codex", "doctor", flag],
+                vec![
+                    "codex",
+                    "queue",
+                    "--thread",
+                    "session",
+                    "--message",
+                    "hi",
+                    flag,
+                ],
+                vec![
+                    "codex",
+                    flag,
+                    "queue",
+                    "--thread",
+                    "session",
+                    "--message",
+                    "hi",
+                ],
+            ] {
+                let error = config_override_args::try_parse_from(&args)
+                    .expect_err("retired provider flag should be rejected");
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{args:?}"
+                );
+            }
+            for args in [
+                vec!["codex-exec", flag],
+                vec!["codex-exec", "resume", "--last", flag],
+                vec!["codex-exec", "fork", "session", flag],
+            ] {
+                let error = ExecCli::try_parse_from(&args)
+                    .expect_err("retired provider flag should be rejected");
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{args:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn worktree_flag_supports_interactive_exec_and_explicit_fork_positions() {
         let arguments = [
             vec!["codex", "--worktree"],
@@ -4286,7 +4339,6 @@ enabled = true
                 "codex",
                 "resume",
                 "sid",
-                "--oss",
                 "--search",
                 "--sandbox",
                 "workspace-write",
@@ -4306,7 +4358,6 @@ enabled = true
         );
 
         assert_eq!(interactive.model.as_deref(), Some("gpt-5.1-test"));
-        assert!(interactive.oss);
         assert_eq!(interactive.config_profile_v2.as_deref(), Some("my-config"));
         assert_matches!(
             interactive.sandbox_mode,

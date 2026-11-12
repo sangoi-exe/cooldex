@@ -68,6 +68,7 @@ pub struct InstallContext {
     pub package_layout: Option<CodexPackageLayout>,
 }
 
+// Merge-safety anchor: install identity comes from the executable and native package layout, not npm-family wrapper environment variables.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum InstallMethod {
     Standalone {
@@ -82,14 +83,6 @@ pub enum InstallMethod {
         /// The platform of the standalone release, either `Unix` or `Windows`.
         platform: StandalonePlatform,
     },
-    /// A Codex binary launched through the npm-managed `codex.js` shim.
-    Npm,
-    /// A Codex binary launched through the bun-managed `codex.js` shim.
-    Bun,
-    /// A Codex binary launched through the pnpm-managed `codex.js` shim.
-    Pnpm,
-    /// A Codex binary launched through the Vite+-managed `codex.js` shim.
-    VitePlus,
     /// A Codex binary that appears to come from a Homebrew install prefix.
     Brew,
     /// Any other execution environment.
@@ -100,30 +93,18 @@ pub enum InstallMethod {
 }
 
 impl InstallContext {
-    pub fn from_exe(
-        is_macos: bool,
-        current_exe: Option<&Path>,
-        method_override: Option<InstallMethod>,
-    ) -> Self {
+    pub fn from_exe(is_macos: bool, current_exe: Option<&Path>) -> Self {
         let codex_home = codex_utils_home_dir::find_codex_home().ok();
-        Self::from_exe_with_codex_home(
-            is_macos,
-            current_exe,
-            method_override,
-            codex_home.as_deref(),
-        )
+        Self::from_exe_with_codex_home(is_macos, current_exe, codex_home.as_deref())
     }
 
     fn from_exe_with_codex_home(
         is_macos: bool,
         current_exe: Option<&Path>,
-        method_override: Option<InstallMethod>,
         codex_home: Option<&Path>,
     ) -> Self {
         let package_layout = current_exe.and_then(CodexPackageLayout::from_exe);
-        let method = if let Some(method) = method_override {
-            method
-        } else if let Some(exe_path) = current_exe {
+        let method = if let Some(exe_path) = current_exe {
             install_method_from_exe(exe_path, codex_home, package_layout.as_ref(), is_macos)
         } else {
             InstallMethod::Other
@@ -138,22 +119,7 @@ impl InstallContext {
     pub fn current() -> &'static Self {
         INSTALL_CONTEXT.get_or_init(|| {
             let current_exe = std::env::current_exe().ok();
-            let method_override = if std::env::var_os("CODEX_MANAGED_BY_VITE_PLUS").is_some() {
-                Some(InstallMethod::VitePlus)
-            } else if std::env::var_os("CODEX_MANAGED_BY_PNPM").is_some() {
-                Some(InstallMethod::Pnpm)
-            } else if std::env::var_os("CODEX_MANAGED_BY_NPM").is_some() {
-                Some(InstallMethod::Npm)
-            } else if std::env::var_os("CODEX_MANAGED_BY_BUN").is_some() {
-                Some(InstallMethod::Bun)
-            } else {
-                None
-            };
-            Self::from_exe(
-                cfg!(target_os = "macos"),
-                current_exe.as_deref(),
-                method_override,
-            )
+            Self::from_exe(cfg!(target_os = "macos"), current_exe.as_deref())
         })
     }
 

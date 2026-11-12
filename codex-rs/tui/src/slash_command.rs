@@ -25,8 +25,8 @@ pub enum SlashCommand {
     #[strum(to_string = "approve")]
     AutoReview,
     Memories,
+    // Merge-safety anchor: /import stays retired while ordinary skills and plugin commands remain available.
     Skills,
-    Import,
     Hooks,
     Review,
     Rename,
@@ -115,7 +115,6 @@ impl SlashCommand {
             SlashCommand::Diff => "show git diff (including untracked files)",
             SlashCommand::Mention => "mention a file",
             SlashCommand::Skills => "use skills to improve how Codex performs specific tasks",
-            SlashCommand::Import => "import setup, this project, and recent chats from Claude Code",
             SlashCommand::Hooks => "view and manage lifecycle hooks",
             SlashCommand::Daemon => "Manage the local background server",
             SlashCommand::Warnings => "view retained warnings and diagnostic details",
@@ -262,7 +261,6 @@ impl SlashCommand {
             | SlashCommand::ElevateSandbox
             | SlashCommand::Experimental
             | SlashCommand::Memories
-            | SlashCommand::Import
             | SlashCommand::Review
             | SlashCommand::Plan
             | SlashCommand::Cd
@@ -353,6 +351,16 @@ mod tests {
     fn pet_alias_parses_to_pets_command() {
         assert_eq!(SlashCommand::Pets.command(), "pets");
         assert_eq!(SlashCommand::from_str("pet"), Ok(SlashCommand::Pets));
+    }
+
+    #[test]
+    fn import_is_not_a_builtin_command() {
+        assert!(SlashCommand::from_str("import").is_err());
+        assert!(
+            !super::built_in_slash_commands()
+                .iter()
+                .any(|(name, _)| *name == "import")
+        );
     }
 
     #[test]

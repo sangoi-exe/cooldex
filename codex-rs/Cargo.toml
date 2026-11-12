@@ -78,12 +78,11 @@ members = [
     "ext/queue",
     "ext/skills",
     "ext/web-search",
-    "external-agent-migration",
     "keyring-store",
     "file-search",
     "file-watcher",
     "linux-sandbox",
-    "lmstudio",
+    # Merge-safety anchor: retired local-provider crates stay out of the workspace; custom providers remain supported.
     "login",
     "codex-mcp",
     "memories/read",
@@ -95,7 +94,6 @@ members = [
     "mxc-sandbox",
     "models-manager",
     "network-proxy",
-    "ollama",
     "process-hardening",
     "realtime-webrtc",
     "voice-host",
@@ -145,7 +143,7 @@ members = [
     "utils/sandbox-summary",
     "utils/sleep-inhibitor",
     "utils/approval-presets",
-    "utils/oss",
+    # Merge-safety anchor: the retired local-provider bootstrap utility is not a workspace member.
     "utils/output-truncation",
     "utils/path-utils",
     "utils/plugins",
@@ -245,7 +243,6 @@ codex-guardian-v2 = { path = "ext/guardian-v2" }
 codex-guardian-v3 = { path = "ext/guardian-v3" }
 codex-history-notes-extension = { path = "ext/history-notes" }
 codex-image-generation-extension = { path = "ext/image-generation" }
-codex-external-agent-migration = { path = "external-agent-migration" }
 codex-experimental-api-macros = { path = "codex-experimental-api-macros" }
 codex-features = { path = "features" }
 codex-feedback = { path = "feedback" }
@@ -258,7 +255,7 @@ codex-hooks = { path = "hooks" }
 codex-history = { path = "history" }
 codex-keyring-store = { path = "keyring-store" }
 codex-linux-sandbox = { path = "linux-sandbox" }
-codex-lmstudio = { path = "lmstudio" }
+# Merge-safety anchor: local-provider product crates are not workspace dependencies.
 codex-login = { path = "login" }
 codex-mermaid = { path = "mermaid" }
 codex-message-history = { path = "message-history" }
@@ -272,7 +269,6 @@ codex-model-provider-info = { path = "model-provider-info" }
 codex-models-manager = { path = "models-manager" }
 codex-mxc-sandbox = { path = "mxc-sandbox" }
 codex-network-proxy = { path = "network-proxy" }
-codex-ollama = { path = "ollama" }
 codex-otel = { path = "otel" }
 codex-otel-trace-websocket = { path = "otel-trace-websocket" }
 codex-plugin = { path = "plugin" }
@@ -316,7 +312,7 @@ codex-utils-head-tail-buffer = { path = "utils/head-tail-buffer" }
 codex-utils-home-dir = { path = "utils/home-dir" }
 codex-utils-image = { path = "utils/image" }
 codex-utils-json-to-toml = { path = "utils/json-to-toml" }
-codex-utils-oss = { path = "utils/oss" }
+# Merge-safety anchor: the retired local-provider bootstrap utility is not a workspace dependency.
 codex-utils-output-truncation = { path = "utils/output-truncation" }
 codex-utils-path = { path = "utils/path-utils" }
 codex-utils-path-uri = { path = "utils/path-uri" }

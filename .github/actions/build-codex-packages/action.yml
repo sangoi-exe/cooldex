@@ -169,12 +169,12 @@ runs:
           --archive-output "${archive_dir}/codex-app-server-package-${target}.tar.gz" \
           --archive-output "${archive_dir}/codex-app-server-package-${target}.tar.zst"
 
+    # Merge-safety anchor: both packaged entrypoints are smoke-tested without the retired Python SDK.
     - name: Smoke-test assembled packages
       shell: bash
       working-directory: codex-rs
       env:
         TARGET: ${{ inputs.target }}
-        PYTHONPATH: ${{ github.workspace }}/sdk/python/src${{ runner.os == 'Windows' && ';' || ':' }}${{ github.workspace }}/sdk/python/tests
         PACKAGE_SOURCE_ROOT: ${{ steps.package_setup.outputs.source_root }}
       run: |
         set -euo pipefail

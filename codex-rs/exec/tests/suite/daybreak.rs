@@ -71,34 +71,6 @@ async fn exec_resolves_daybreak_for_api_keys_and_allows_an_off_override() -> any
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn exec_rejects_daybreak_for_non_openai_provider() -> anyhow::Result<()> {
-    let test = test_codex_exec();
-    let server = responses::start_mock_server().await;
-    std::fs::write(
-        test.home_path().join("config.toml"),
-        "daybreak = true\nfeatures.cli_daybreak = true\n",
-    )?;
-    let response = responses::mount_sse_once(&server, responses::sse_completed("response")).await;
-
-    test.cmd_with_server(&server)
-        .env_remove("CODEX_ACCESS_TOKEN")
-        .args([
-            "--oss",
-            "--local-provider",
-            "ollama",
-            "--skip-git-repo-check",
-            "hello",
-        ])
-        .assert()
-        .failure()
-        .stderr(predicate::str::contains(
-            "Daybreak requires the OpenAI model provider",
-        ));
-    assert!(response.requests().is_empty());
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn exec_custom_provider_daybreak_uses_capability() -> anyhow::Result<()> {
     let (test, server) = configured_daybreak_exec().await?;
     std::fs::remove_file(test.home_path().join("auth.json"))?;

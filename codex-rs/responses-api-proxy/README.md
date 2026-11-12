@@ -75,21 +75,13 @@ In this mode, stdin supplies GitHub's `ACTIONS_ID_TOKEN_REQUEST_TOKEN`, **not**
 the minted GitHub OIDC JWT or an OpenAI API key. The proxy needs that request
 credential to request fresh subject tokens during long runs.
 
-For the npm-installed proxy, use Node.js 24 or newer for the example below.
-It sets `NODE_OPTIONS=--disable-sigusr1` to protect the launcher's credential
-input from Node's debugger. Some older Node versions accepted by the npm package
-do not support this option and will exit before starting the proxy. To run
-without Node.js, replace `codex-responses-api-proxy` in the example with the
-path to the native binary; keep the same pipe and environment handling.
-
 Supply the audience, provider ID, and service account ID as GitHub Actions
 variables (they are not secrets). Start the proxy as a privileged user, as in
 the API-key example:
 
 ```bash
 printenv ACTIONS_ID_TOKEN_REQUEST_TOKEN | (
-  exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN -u NODE_OPTIONS \
-    NODE_OPTIONS=--disable-sigusr1 \
+  exec env -u ACTIONS_ID_TOKEN_REQUEST_TOKEN \
     codex-responses-api-proxy \
     --github-oidc \
     --oidc-audience "$OPENAI_WIF_AUDIENCE" \

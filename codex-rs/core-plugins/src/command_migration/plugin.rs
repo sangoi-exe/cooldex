@@ -1,8 +1,4 @@
-use super::CommandDescriptionMode;
-use super::CommandMigrationProfile;
-use super::CommandSkillSizeLimit;
 use super::CommandSource;
-use super::RewriteProfile;
 use super::import_command_sources;
 use super::supported_command_sources;
 use super::unique_command_sources;
@@ -16,12 +12,7 @@ use std::path::Path;
 const PLUGIN_COMMANDS_DIR: &str = "commands";
 const MAX_MIGRATED_COMMAND_SKILL_BYTES: usize = 4_000;
 
-const PLUGIN_REWRITE_PROFILE: RewriteProfile = RewriteProfile::new("AGENTS.md", &[]);
-const PLUGIN_MIGRATION_PROFILE: CommandMigrationProfile = CommandMigrationProfile::new(
-    PLUGIN_REWRITE_PROFILE,
-    CommandDescriptionMode::RequireFrontmatter,
-);
-
+// Merge-safety anchor: plugin command conversion stays available without the retired external-agent importer.
 pub(crate) fn migrate_plugin_commands(plugin_root: &Path) -> io::Result<()> {
     let absolute_plugin_root = AbsolutePathBuf::from_absolute_path(plugin_root)?;
     let target_skills = migrated_command_skills_root(&absolute_plugin_root);
@@ -33,8 +24,7 @@ pub(crate) fn migrate_plugin_commands(plugin_root: &Path) -> io::Result<()> {
     import_command_sources(
         plugin_command_sources(plugin_root)?,
         &target_skills,
-        PLUGIN_MIGRATION_PROFILE,
-        CommandSkillSizeLimit::MaxBytes(MAX_MIGRATED_COMMAND_SKILL_BYTES),
+        MAX_MIGRATED_COMMAND_SKILL_BYTES,
     )?;
     Ok(())
 }
@@ -44,10 +34,7 @@ fn plugin_command_sources(plugin_root: &Path) -> io::Result<Vec<CommandSource>> 
         .unwrap_or_else(|| vec![plugin_root.join(PLUGIN_COMMANDS_DIR)]);
     let mut sources = Vec::new();
     for command_path in command_paths {
-        sources.extend(supported_command_sources(
-            &command_path,
-            CommandDescriptionMode::RequireFrontmatter,
-        )?);
+        sources.extend(supported_command_sources(&command_path)?);
     }
     Ok(unique_command_sources(sources))
 }

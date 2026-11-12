@@ -30,7 +30,6 @@ fn bundle_executable_preserves_package_layout_and_install_method() -> std::io::R
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ true,
         /*current_exe*/ Some(&executable),
-        /*method_override*/ None,
         /*codex_home*/ Some(home.path()),
     );
     assert_eq!(
@@ -67,7 +66,6 @@ fn local_package_lanes_are_recognized_and_expose_package_resources() -> std::io:
             let context = InstallContext::from_exe_with_codex_home(
                 /*is_macos*/ false,
                 /*current_exe*/ Some(&executable),
-                /*method_override*/ None,
                 /*codex_home*/ Some(home.path()),
             );
 
@@ -114,7 +112,6 @@ fn standalone_and_generic_packages_do_not_bind_to_a_local_lane() -> std::io::Res
         let context = InstallContext::from_exe_with_codex_home(
             /*is_macos*/ false,
             /*current_exe*/ Some(&executable),
-            /*method_override*/ None,
             /*codex_home*/ Some(home.path()),
         );
 
@@ -147,7 +144,6 @@ fn local_package_lane_follows_a_canonical_selector_symlink() -> std::io::Result<
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ false,
         /*current_exe*/ Some(&selected_executable),
-        /*method_override*/ None,
         /*codex_home*/ Some(home.path()),
     );
 
@@ -186,7 +182,6 @@ fn selected_cdx_dev_source_and_managed_releases_bind_the_same_lane_and_resources
         let context = InstallContext::from_exe_with_codex_home(
             /*is_macos*/ false,
             /*current_exe*/ Some(&selector.join("bin/codex")),
-            /*method_override*/ None,
             /*codex_home*/ Some(home.path()),
         );
 

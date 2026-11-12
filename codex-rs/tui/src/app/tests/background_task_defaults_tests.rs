@@ -202,6 +202,13 @@ async fn review_regression_agents_overview_creation_is_fresh_but_returning_is_no
 
 #[tokio::test]
 async fn command_center_new_reads_server_defaults_for_actual_destination() -> Result<()> {
+    const TEST_PROVIDER: &str = r#"
+[model_providers.test-provider]
+name = "Test provider"
+base_url = "http://127.0.0.1:9/v1"
+wire_api = "responses"
+requires_openai_auth = false
+"#;
     let mut tui = make_test_tui()?;
     tui.pause_events();
     for (mode, explicit_cwd, launch_override, expected_cwd, expected_model) in [
@@ -229,14 +236,14 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
         std::fs::write(
             client_home.path().join("config.toml"),
             format!(
-                "model = \"{}\"\nmodel_reasoning_effort = \"low\"\n{}",
+                "model = \"{}\"\nmodel_reasoning_effort = \"low\"\n{}{TEST_PROVIDER}",
                 if mode == "remote-null-fast" {
                     "gpt-5.2"
                 } else {
                     "client-model"
                 },
                 if mode == "local-default-provider" {
-                    "model_provider = \"ollama\"\n"
+                    "model_provider = \"test-provider\"\n"
                 } else {
                     ""
                 }
@@ -245,14 +252,14 @@ async fn command_center_new_reads_server_defaults_for_actual_destination() -> Re
         std::fs::write(
             server_home.path().join("config.toml"),
             format!(
-                "{}model_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n{}",
+                "{}model_reasoning_effort = \"high\"\nservice_tier = \"fast\"\n{}{TEST_PROVIDER}",
                 if mode == "remote-null-fast" {
                     ""
                 } else {
                     "model = \"server-model\"\n"
                 },
                 if mode == "local" || mode == "local-cli-provider" || mode == "local-cli-model" {
-                    "model_provider = \"ollama\"\n"
+                    "model_provider = \"test-provider\"\n"
                 } else {
                     ""
                 }

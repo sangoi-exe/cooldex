@@ -95,13 +95,9 @@ fn install_helper(root: &Path) -> Result<CodexPackageLayout> {
     let helper = helper_dir.join(source.file_name().context("helper binary file name")?);
     codex_utils_cargo_bin::copy_executable(&source, &helper)?;
     install_startup_libraries(helper_dir.parent().context("helper runtime directory")?)?;
-    InstallContext::from_exe(
-        /*is_macos*/ cfg!(target_os = "macos"),
-        Some(&app),
-        /*method_override*/ None,
-    )
-    .package_layout
-    .context("package layout")
+    InstallContext::from_exe(/*is_macos*/ cfg!(target_os = "macos"), Some(&app))
+        .package_layout
+        .context("package layout")
 }
 
 #[tokio::test]
@@ -164,13 +160,9 @@ async fn installed_client_accepts_non_utf8_package_path() -> Result<()> {
     let source = cargo_bin("codex-voice-host")?;
     codex_utils_cargo_bin::copy_executable(&source, &helper_dir.join(source.file_name().unwrap()))?;
     install_startup_libraries(helper_dir.parent().unwrap())?;
-    let package = InstallContext::from_exe(
-        /*is_macos*/ cfg!(target_os = "macos"),
-        Some(&app),
-        /*method_override*/ None,
-    )
-    .package_layout
-    .context("package layout")?;
+    let package = InstallContext::from_exe(/*is_macos*/ cfg!(target_os = "macos"), Some(&app))
+        .package_layout
+        .context("package layout")?;
     VoiceHost::connect(&package, &build_commit().await?)
         .await?
         .close()

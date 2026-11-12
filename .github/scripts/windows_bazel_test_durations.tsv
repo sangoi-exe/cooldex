@@ -148,7 +148,6 @@
 //codex-rs/ext/skills:skills-skills_extension-test-windows-cross	7
 //codex-rs/ext/skills:skills-unit-tests	8
 //codex-rs/ext/web-search:web-search-unit-tests	1
-//codex-rs/external-agent-migration:external-agent-migration-unit-tests	4
 //codex-rs/features:features-unit-tests	47
 //codex-rs/feedback:feedback-unit-tests	77
 //codex-rs/file-system:file-system-unit-tests	48
@@ -158,7 +157,6 @@
 //codex-rs/history:history-unit-tests	59
 //codex-rs/hooks:hooks-unit-tests	16
 //codex-rs/hooks:write_hooks_schema_fixtures-bin-unit-tests	48
-//codex-rs/lmstudio:lmstudio-unit-tests	1
 //codex-rs/login:login-all-test-windows-cross	5
 //codex-rs/login:login-unit-tests	320
 //codex-rs/memories/read:read-unit-tests	62
@@ -171,7 +169,6 @@
 //codex-rs/network-proxy:codex-network-proxy-bin-unit-tests	48
 //codex-rs/network-proxy:network-proxy-unit-tests	85
 //codex-rs/network-proxy:network-proxy-windows_stable_ingress-test-windows-cross	37
-//codex-rs/ollama:ollama-unit-tests	1
 //codex-rs/otel:otel-tests-test-windows-cross	17
 //codex-rs/otel:otel-unit-tests	48
 //codex-rs/plugin:plugin-unit-tests	74
@@ -226,7 +223,6 @@
 //codex-rs/utils/audio:audio-unit-tests	76
 //codex-rs/utils/cli:cli-unit-tests	64
 //codex-rs/utils/git-discovery:git-discovery-unit-tests	59
-//codex-rs/utils/oss:oss-unit-tests	1
 //codex-rs/utils/output-truncation:output-truncation-unit-tests	60
 //codex-rs/utils/plugins:plugins-unit-tests	36
 //codex-rs/utils/sandbox-summary:sandbox-summary-unit-tests	66

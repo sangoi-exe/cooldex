@@ -683,13 +683,8 @@ fn config_overrides_from_interactive(
         approval_policy,
         sandbox_mode,
         cwd: interactive.cwd.clone(),
-        model_provider: interactive
-            .oss
-            .then(|| interactive.oss_provider.clone())
-            .flatten(),
         codex_self_exe: arg0_paths.codex_self_exe.clone(),
         codex_linux_sandbox_exe: arg0_paths.codex_linux_sandbox_exe.clone(),
-        show_raw_agent_reasoning: interactive.oss.then_some(true),
         additional_writable_roots: interactive.add_dir.clone(),
         ..Default::default()
     }
@@ -917,48 +912,18 @@ fn generated_at() -> String {
     }
 }
 
+// Merge-safety anchor: installation diagnostics use native executable identity and do not inspect npm-family wrapper provenance.
 fn installation_check(show_details: bool) -> DoctorCheck {
     let mut details = Vec::new();
     let current_exe = env::current_exe().ok();
     push_path_detail(&mut details, "current executable", current_exe.as_deref());
-    let inherited_managed_env = inherited_managed_env_for_cargo_binary(current_exe.as_deref());
-    let install_context = doctor_install_context(current_exe.as_deref());
+    let install_context = InstallContext::current();
     details.push(format!(
         "install context: {}",
-        describe_install_context(&install_context)
+        describe_install_context(install_context)
     ));
-    if inherited_managed_env {
-        details.push(
-            "ignored inherited package-manager launch env for cargo-built binary".to_string(),
-        );
-    }
-    details.push(format!(
-        "managed by npm: {}",
-        doctor_managed_by_npm(current_exe.as_deref())
-    ));
-    details.push(format!(
-        "managed by bun: {}",
-        env::var_os("CODEX_MANAGED_BY_BUN").is_some()
-    ));
-    details.push(format!(
-        "managed by Vite+: {}",
-        env::var_os("CODEX_MANAGED_BY_VITE_PLUS").is_some()
-    ));
-    details.push(format!(
-        "managed by pnpm: {}",
-        env::var_os("CODEX_MANAGED_BY_PNPM").is_some()
-    ));
-    push_env_path_detail(
-        &mut details,
-        "managed package root",
-        "CODEX_MANAGED_PACKAGE_ROOT",
-    );
 
     let path_entries = codex_path_entries();
-    let mut status = CheckStatus::Ok;
-    let mut summary = "installation looks consistent".to_string();
-    let mut remediation = None;
-
     if path_entries.len() > 1 {
         details.push(format!("PATH codex entries: {}", path_entries.len()));
     }
@@ -971,61 +936,13 @@ fn installation_check(show_details: bool) -> DoctorCheck {
         );
     }
 
-    if doctor_managed_by_npm(current_exe.as_deref()) {
-        details
-            .push("npm update target: not inspected (PATH helpers are not executed)".to_string());
-        if env::var_os("CODEX_MANAGED_PACKAGE_ROOT").is_none() {
-            status = status.max(CheckStatus::Warning);
-            summary = "npm-managed launch is missing package-root provenance".to_string();
-            remediation = Some(
-                "Reinstall or update Codex so the JS shim provides CODEX_MANAGED_PACKAGE_ROOT."
-                    .to_string(),
-            );
-        }
-    }
-
-    let mut check = DoctorCheck::new("installation", "install", status, summary).details(details);
-    if let Some(remediation) = remediation {
-        check = check.remediation(remediation);
-    }
-    check
-}
-
-fn doctor_install_context(current_exe: Option<&Path>) -> InstallContext {
-    if inherited_managed_env_for_cargo_binary(current_exe) {
-        InstallContext {
-            method: InstallMethod::Other,
-            package_layout: None,
-        }
-    } else {
-        InstallContext::current().clone()
-    }
-}
-
-fn doctor_managed_by_npm(current_exe: Option<&Path>) -> bool {
-    env::var_os("CODEX_MANAGED_BY_NPM").is_some()
-        && !inherited_managed_env_for_cargo_binary(current_exe)
-}
-
-fn inherited_managed_env_for_cargo_binary(current_exe: Option<&Path>) -> bool {
-    if env::var_os("CODEX_MANAGED_BY_NPM").is_none()
-        && env::var_os("CODEX_MANAGED_BY_BUN").is_none()
-        && env::var_os("CODEX_MANAGED_BY_VITE_PLUS").is_none()
-        && env::var_os("CODEX_MANAGED_BY_PNPM").is_none()
-    {
-        return false;
-    }
-
-    let Some(current_exe) = current_exe else {
-        return false;
-    };
-    let components = current_exe
-        .components()
-        .map(|component| component.as_os_str().to_string_lossy())
-        .collect::<Vec<_>>();
-    components
-        .windows(2)
-        .any(|window| window[0] == "target" && matches!(window[1].as_ref(), "debug" | "release"))
+    DoctorCheck::new(
+        "installation",
+        "install",
+        CheckStatus::Ok,
+        "installation looks consistent",
+    )
+    .details(details)
 }
 
 fn describe_install_context(context: &InstallContext) -> String {
@@ -1057,18 +974,6 @@ fn describe_install_context(context: &InstallContext) -> String {
                     )
                 }
             }
-        }
-        InstallMethod::Npm => {
-            describe_method_with_package_layout("npm", context.package_layout.as_ref())
-        }
-        InstallMethod::Bun => {
-            describe_method_with_package_layout("bun", context.package_layout.as_ref())
-        }
-        InstallMethod::VitePlus => {
-            describe_method_with_package_layout("vite+", context.package_layout.as_ref())
-        }
-        InstallMethod::Pnpm => {
-            describe_method_with_package_layout("pnpm", context.package_layout.as_ref())
         }
         InstallMethod::Brew => {
             describe_method_with_package_layout("brew", context.package_layout.as_ref())
@@ -3138,13 +3043,6 @@ fn push_path_detail(details: &mut Vec<String>, label: &str, path: Option<&Path>)
     }
 }
 
-fn push_env_path_detail(details: &mut Vec<String>, label: &str, name: &str) {
-    match env::var_os(name) {
-        Some(path) => details.push(format!("{label}: {}", PathBuf::from(path).display())),
-        None => details.push(format!("{label}: not set")),
-    }
-}
-
 fn env_var_present(name: &str) -> bool {
     env::var_os(name).is_some_and(|value| !value.is_empty())
 }
@@ -3197,15 +3095,22 @@ mod tests {
     async fn doctor_config_build_is_observational() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
         let main_path = home.path().join("config.toml");
-        let main = "model = 'example'\n[plugins.example]\nenabled = true\n";
+        let main = "model = 'example'\nshow_raw_agent_reasoning = true\nmodel_provider = 'proxy'\n[model_providers.proxy]\nname = 'Test proxy'\nbase_url = 'http://localhost/v1'\nwire_api = 'responses'\n[plugins.example]\nenabled = true\n";
         std::fs::write(&main_path, main)?;
+        let overrides = config_overrides_from_interactive(
+            &TuiCli::parse_from(["codex"]),
+            &Arg0DispatchPaths::default(),
+        );
         let builder = ConfigBuilder::default()
             .codex_home(home.path().to_path_buf())
+            .harness_overrides(overrides)
             .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
             .fallback_cwd(Some(home.path().to_path_buf()));
 
-        build_doctor_config(builder).await?;
+        let config = build_doctor_config(builder).await?;
 
+        assert_eq!(config.model_provider_id, "proxy");
+        assert!(config.show_raw_agent_reasoning);
         assert!(!codex_config::loader::user_config_appendix_path(home.path()).exists());
         assert_eq!(std::fs::read_to_string(main_path)?, main);
         Ok(())
@@ -3490,11 +3395,8 @@ mod tests {
     fn config_overrides_from_interactive_preserves_global_options() {
         let interactive = TuiCli::parse_from([
             "codex",
-            "--oss",
-            "--local-provider",
-            "ollama",
             "--model",
-            "llama3.2",
+            "test-model",
             "--cd",
             "/tmp",
             "--sandbox",
@@ -3512,12 +3414,12 @@ mod tests {
 
         let overrides = config_overrides_from_interactive(&interactive, &arg0_paths);
 
-        assert_eq!(overrides.model.as_deref(), Some("llama3.2"));
-        assert_eq!(overrides.model_provider.as_deref(), Some("ollama"));
+        assert_eq!(overrides.model.as_deref(), Some("test-model"));
+        assert_eq!(overrides.model_provider, None);
         assert_eq!(overrides.cwd.as_deref(), Some(Path::new("/tmp")));
         assert_eq!(overrides.approval_policy, Some(AskForApproval::Never));
         assert_eq!(overrides.sandbox_mode, Some(SandboxMode::DangerFullAccess));
-        assert_eq!(overrides.show_raw_agent_reasoning, Some(true));
+        assert_eq!(overrides.show_raw_agent_reasoning, None);
         assert_eq!(
             overrides.additional_writable_roots,
             vec![PathBuf::from("/var/tmp")]

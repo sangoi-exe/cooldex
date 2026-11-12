@@ -16,60 +16,6 @@ const MAX_SKILL_NAME_LEN: usize = 64;
 
 pub(crate) use plugin::migrate_plugin_commands;
 
-/// Describes source-specific terms that should be rewritten in migrated command skills.
-#[derive(Clone, Copy)]
-pub struct RewriteProfile {
-    doc_file_name: &'static str,
-    term_variants: &'static [&'static str],
-    case_sensitive_term_variants: &'static [&'static str],
-}
-
-impl RewriteProfile {
-    pub const fn new(doc_file_name: &'static str, term_variants: &'static [&'static str]) -> Self {
-        Self {
-            doc_file_name,
-            term_variants,
-            case_sensitive_term_variants: &[],
-        }
-    }
-
-    pub const fn with_case_sensitive_term_variants(
-        mut self,
-        term_variants: &'static [&'static str],
-    ) -> Self {
-        self.case_sensitive_term_variants = term_variants;
-        self
-    }
-}
-
-/// Controls how migrated commands obtain the description required by a Codex skill.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum CommandDescriptionMode {
-    /// Skip source commands that do not declare a non-empty frontmatter description.
-    RequireFrontmatter,
-    /// Derive a stable description from the source command name when frontmatter is absent.
-    UseSourceNameFallback,
-}
-
-/// Describes source-specific command migration behavior.
-#[derive(Clone, Copy)]
-pub struct CommandMigrationProfile {
-    rewrite_profile: RewriteProfile,
-    description_mode: CommandDescriptionMode,
-}
-
-impl CommandMigrationProfile {
-    pub const fn new(
-        rewrite_profile: RewriteProfile,
-        description_mode: CommandDescriptionMode,
-    ) -> Self {
-        Self {
-            rewrite_profile,
-            description_mode,
-        }
-    }
-}
-
 #[derive(Debug)]
 struct ParsedCommand {
     description: Option<String>,
@@ -83,62 +29,11 @@ struct CommandSource {
     source_name: String,
 }
 
-#[derive(Clone, Copy)]
-enum CommandSkillSizeLimit {
-    Unbounded,
-    MaxBytes(usize),
-}
-
-pub fn count_missing_commands_with_profile(
-    source_commands: &Path,
-    target_skills: &Path,
-    profile: CommandMigrationProfile,
-) -> io::Result<usize> {
-    Ok(missing_command_names_with_profile(source_commands, target_skills, profile)?.len())
-}
-
-pub fn missing_command_names_with_profile(
-    source_commands: &Path,
-    target_skills: &Path,
-    profile: CommandMigrationProfile,
-) -> io::Result<Vec<String>> {
-    Ok(
-        unique_supported_command_sources(source_commands, profile.description_mode)?
-            .into_iter()
-            .filter(|source| !target_skills.join(&source.name).exists())
-            .map(|source| source.name)
-            .collect(),
-    )
-}
-
-pub fn import_commands_with_profile(
-    source_commands: &Path,
-    target_skills: &Path,
-    profile: CommandMigrationProfile,
-) -> io::Result<Vec<String>> {
-    if !source_commands.is_dir() {
-        return Ok(Vec::new());
-    }
-    fs::create_dir_all(target_skills)?;
-    import_command_sources(
-        unique_supported_command_sources(source_commands, profile.description_mode)?,
-        target_skills,
-        profile,
-        CommandSkillSizeLimit::Unbounded,
-    )
-}
-
 fn import_command_sources(
     command_sources: Vec<CommandSource>,
     target_skills: &Path,
-    profile: CommandMigrationProfile,
-    size_limit: CommandSkillSizeLimit,
-) -> io::Result<Vec<String>> {
-    if command_sources.is_empty() {
-        return Ok(Vec::new());
-    }
-
-    let mut imported = Vec::new();
+    max_bytes: usize,
+) -> io::Result<()> {
     for CommandSource {
         source_file,
         name,
@@ -150,55 +45,27 @@ fn import_command_sources(
         if target_dir.exists() {
             continue;
         }
-        let Some(description) =
-            command_skill_description(&document, &source_name, profile.description_mode)
-        else {
+        let Some(description) = command_skill_description(&document) else {
             continue;
         };
-        let rendered = render_command_skill(
-            &document.body,
-            &name,
-            &description,
-            &source_name,
-            profile.rewrite_profile,
-        );
-        if let CommandSkillSizeLimit::MaxBytes(max_bytes) = size_limit
-            && rendered.len() > max_bytes
-        {
+        let rendered = render_command_skill(&document.body, &name, description, &source_name);
+        if rendered.len() > max_bytes {
             continue;
         }
         fs::create_dir_all(&target_dir)?;
         fs::write(target_dir.join("SKILL.md"), rendered)?;
-        imported.push(name);
     }
 
-    Ok(imported)
+    Ok(())
 }
 
-fn unique_supported_command_sources(
-    source_commands: &Path,
-    description_mode: CommandDescriptionMode,
-) -> io::Result<Vec<CommandSource>> {
-    Ok(unique_command_sources(supported_command_sources(
-        source_commands,
-        description_mode,
-    )?))
-}
-
-fn supported_command_sources(
-    source_commands: &Path,
-    description_mode: CommandDescriptionMode,
-) -> io::Result<Vec<CommandSource>> {
+fn supported_command_sources(source_commands: &Path) -> io::Result<Vec<CommandSource>> {
     let mut sources = Vec::new();
     for source_file in command_source_files(source_commands)? {
         let document = parse_command(&source_file)?;
         let source_name = command_source_name(source_commands, &source_file);
-        let Some(name) = command_skill_name_if_supported(
-            &source_name,
-            &source_file,
-            &document,
-            description_mode,
-        ) else {
+        let Some(name) = command_skill_name_if_supported(&source_name, &source_file, &document)
+        else {
             continue;
         };
         sources.push(CommandSource {
@@ -344,12 +211,11 @@ fn command_skill_name_if_supported(
     source_name: &str,
     source_file: &Path,
     document: &ParsedCommand,
-    description_mode: CommandDescriptionMode,
 ) -> Option<String> {
     if source_file.file_stem().and_then(|stem| stem.to_str()) == Some("README") {
         return None;
     }
-    command_skill_description(document, source_name, description_mode)?;
+    command_skill_description(document)?;
     let name = command_skill_name(source_name);
     if name.chars().count() > MAX_SKILL_NAME_LEN
         || has_unsupported_command_template_features(&document.body)
@@ -359,22 +225,11 @@ fn command_skill_name_if_supported(
     Some(name)
 }
 
-fn command_skill_description(
-    document: &ParsedCommand,
-    source_name: &str,
-    description_mode: CommandDescriptionMode,
-) -> Option<String> {
+fn command_skill_description(document: &ParsedCommand) -> Option<&str> {
     document
         .description
         .as_deref()
         .filter(|value| !value.trim().is_empty())
-        .map(ToOwned::to_owned)
-        .or_else(|| match description_mode {
-            CommandDescriptionMode::RequireFrontmatter => None,
-            CommandDescriptionMode::UseSourceNameFallback => {
-                Some(format!("Migrated source command `{source_name}`"))
-            }
-        })
 }
 
 fn command_source_name(source_commands: &Path, source_file: &Path) -> String {
@@ -395,14 +250,8 @@ fn command_source_name(source_commands: &Path, source_file: &Path) -> String {
         .join("-")
 }
 
-fn render_command_skill(
-    body: &str,
-    name: &str,
-    description: &str,
-    source_name: &str,
-    rewrite_profile: RewriteProfile,
-) -> String {
-    let body = rewrite_terms(body.trim(), rewrite_profile);
+fn render_command_skill(body: &str, name: &str, description: &str, source_name: &str) -> String {
+    let body = rewrite_terms(body.trim());
     let template_body = if body.is_empty() {
         "No command template body was found.".to_string()
     } else {
@@ -411,7 +260,7 @@ fn render_command_skill(
     format!(
         "---\nname: {}\ndescription: {}\n---\n\n# {name}\n\nUse this skill when the user asks to run the migrated source command `{source_name}`.\n\n## Command Template\n\n{template_body}\n",
         yaml_string(name),
-        yaml_string(&rewrite_terms(description, rewrite_profile)),
+        yaml_string(&rewrite_terms(description)),
     )
 }
 

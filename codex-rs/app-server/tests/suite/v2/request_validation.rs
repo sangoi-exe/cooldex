@@ -27,6 +27,43 @@ const REMOTE_IMAGE_URL_ERROR: &str =
     "remote image URLs are not supported; use an inline data URL instead";
 
 #[tokio::test]
+async fn external_agent_import_requests_are_unknown() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+
+    for (method, params) in [
+        ("externalAgentConfig/detect", Some(json!({}))),
+        (
+            "externalAgentConfig/import",
+            Some(json!({ "migrationItems": [] })),
+        ),
+        (
+            "externalAgentConfig/import/recordHistory",
+            Some(json!({ "providerId": "test", "itemTypeResults": [] })),
+        ),
+        ("externalAgentConfig/import/readHistories", None),
+    ] {
+        let request_id = mcp.send_raw_request(method, params).await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+        )
+        .await??;
+        assert_eq!(error.error.code, -32600, "unexpected error for {method}");
+        assert!(
+            error.error.message.contains("unknown variant") && error.error.message.contains(method),
+            "unexpected error for {method}: {:?}",
+            error.error
+        );
+    }
+
+    Ok(())
+}
+
+#[tokio::test]
 async fn legacy_permission_profile_requests_fail_closed() -> Result<()> {
     let codex_home = TempDir::new()?;
     let mut mcp = TestAppServer::builder()

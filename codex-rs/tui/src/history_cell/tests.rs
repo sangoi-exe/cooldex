@@ -1396,12 +1396,17 @@ fn standalone_windows_update_available_history_cell_snapshot() {
 }
 
 #[test]
-fn pnpm_update_available_history_cell_snapshot() {
-    let cell =
-        UpdateAvailableHistoryCell::new("9.9.9".to_string(), Some(UpdateAction::PnpmGlobalLatest));
-    let rendered = render_lines(&cell.display_lines(/*width*/ 110)).join("\n");
+fn unknown_install_update_notice_has_no_command() {
+    let cell = UpdateAvailableHistoryCell::new("9.9.9".to_string(), None);
+    let displayed = render_lines(&cell.display_lines(/*width*/ 110)).join("\n");
+    let raw = render_lines(&cell.raw_lines()).join("\n");
 
-    insta::assert_snapshot!(rendered);
+    for notice in [displayed, raw] {
+        assert!(notice.contains("Update available!"));
+        assert!(notice.contains("https://github.com/openai/codex"));
+        assert!(notice.contains("installation options."));
+        assert!(!notice.contains("Run "));
+    }
 }
 
 #[test]

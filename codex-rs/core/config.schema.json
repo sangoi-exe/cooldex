@@ -1115,12 +1115,6 @@
             "experimental_windows_sandbox": {
               "type": "boolean"
             },
-            "external_agent_memory_import": {
-              "type": "boolean"
-            },
-            "external_migration": {
-              "type": "boolean"
-            },
             "fast_mode": {
               "type": "boolean"
             },
@@ -1620,9 +1614,6 @@
         },
         "model_verbosity": {
           "$ref": "#/definitions/Verbosity"
-        },
-        "oss_provider": {
-          "type": "string"
         },
         "personality": {
           "allOf": [
@@ -8028,12 +8019,6 @@
         "experimental_windows_sandbox": {
           "type": "boolean"
         },
-        "external_agent_memory_import": {
-          "type": "boolean"
-        },
-        "external_migration": {
-          "type": "boolean"
-        },
         "fast_mode": {
           "type": "boolean"
         },
@@ -8755,10 +8740,6 @@
         }
       ],
       "description": "Orchestrator-owned feature settings."
-    },
-    "oss_provider": {
-      "description": "Preferred OSS provider for local models, e.g. \"lmstudio\" or \"ollama\".",
-      "type": "string"
     },
     "otel": {
       "allOf": [

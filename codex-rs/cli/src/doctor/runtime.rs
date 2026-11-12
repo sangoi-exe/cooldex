@@ -13,7 +13,6 @@ use codex_install_context::InstallMethod;
 use super::CheckStatus;
 use super::DoctorCheck;
 use super::describe_install_context;
-use super::doctor_install_context;
 use super::push_path_detail;
 
 /// Builds the process provenance row for the current Codex executable.
@@ -22,17 +21,17 @@ use super::push_path_detail;
 /// install state is reported by the installation and update checks instead.
 pub(super) fn runtime_check() -> DoctorCheck {
     let current_exe = env::current_exe().ok();
-    let install_context = doctor_install_context(current_exe.as_deref());
+    let install_context = InstallContext::current();
     let os = env::consts::OS;
     let arch = env::consts::ARCH;
     let platform = format!("{os}-{arch}");
-    let install_method = install_method_name(&install_context);
+    let install_method = install_method_name(install_context);
     let mut details = vec![
         format!("version: {}", env!("CARGO_PKG_VERSION")),
         format!("platform: {platform}"),
         format!(
             "install method: {}",
-            describe_install_context(&install_context)
+            describe_install_context(install_context)
         ),
         format!("commit: {}", build_commit()),
     ];
@@ -54,10 +53,9 @@ pub(super) fn runtime_check() -> DoctorCheck {
 /// means features that depend on file search may degrade even when the CLI
 /// launches.
 pub(super) fn search_check() -> DoctorCheck {
-    let current_exe = env::current_exe().ok();
-    let install_context = doctor_install_context(current_exe.as_deref());
+    let install_context = InstallContext::current();
     let rg_command = install_context.rg_command();
-    let provider = search_provider(&install_context);
+    let provider = search_provider(install_context);
     let mut details = vec![
         format!("search command: {}", rg_command.display()),
         format!("search provider: {provider}"),
@@ -107,10 +105,6 @@ pub(super) fn search_check() -> DoctorCheck {
 fn install_method_name(context: &InstallContext) -> &'static str {
     match &context.method {
         InstallMethod::Standalone { .. } => "standalone",
-        InstallMethod::Npm => "npm",
-        InstallMethod::Bun => "bun",
-        InstallMethod::VitePlus => "vite+",
-        InstallMethod::Pnpm => "pnpm",
         InstallMethod::Brew => "brew",
         InstallMethod::Other => "local build",
     }

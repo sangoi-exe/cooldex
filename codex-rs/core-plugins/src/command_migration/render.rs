@@ -1,23 +1,5 @@
-use super::RewriteProfile;
-
-pub(super) fn rewrite_terms(content: &str, profile: RewriteProfile) -> String {
-    let mut rewritten =
-        replace_case_insensitive_with_boundaries(content, profile.doc_file_name, "AGENTS.md");
-    for from in profile.term_variants {
-        rewritten = replace_case_insensitive_with_boundaries(&rewritten, from, "Codex");
-    }
-    for from in profile.case_sensitive_term_variants {
-        rewritten = replace_with_boundaries(&rewritten, from, "Codex");
-    }
-    rewritten
-}
-
-fn replace_with_boundaries(input: &str, needle: &str, replacement: &str) -> String {
-    if needle.is_empty() {
-        return input.to_string();
-    }
-
-    replace_with_boundaries_impl(input, needle, replacement, input)
+pub(super) fn rewrite_terms(content: &str) -> String {
+    replace_case_insensitive_with_boundaries(content, "AGENTS.md", "AGENTS.md")
 }
 
 fn replace_case_insensitive_with_boundaries(

@@ -155,11 +155,11 @@ function Invoke-WebRequestWithFallback {
     }
 }
 
+# Merge-safety anchor: standalone installs require the native package and checksum assets, not npm platform archives.
 function Resolve-ReleaseAssetSelection {
     param(
         [object]$ResolvedRelease,
-        [string]$Target,
-        [string]$NpmTag
+        [string]$Target
     )
 
     $version = $ResolvedRelease.Version
@@ -179,32 +179,14 @@ function Resolve-ReleaseAssetSelection {
 
     $packageMetadata = Find-ReleaseAssetMetadata -AssetName $packageAsset -ReleaseMetadata $releaseMetadata -Url $packageUrl -FallbackUrl $packageFallbackUrl
     $checksumMetadata = Find-ReleaseAssetMetadata -AssetName $checksumAsset -ReleaseMetadata $releaseMetadata -Url $checksumUrl -FallbackUrl $checksumFallbackUrl
-    if ($null -ne $packageMetadata -and $null -ne $checksumMetadata) {
-        return [PSCustomObject]@{
-            PackageAsset = $packageAsset
-            PackageMetadata = $packageMetadata
-            ChecksumMetadata = $checksumMetadata
-            InstallLayout = "Package"
-        }
-    }
-
-    $packageAsset = "codex-npm-$NpmTag-$version.tgz"
-    $packageUrl = $null
-    $packageFallbackUrl = $null
-    if ($ResolvedRelease.Source -eq "ReleasesOpenAICom") {
-        $packageUrl = "$ReleasesBaseUri/releases/$version/$packageAsset"
-        $packageFallbackUrl = "https://github.com/openai/codex/releases/download/rust-v$version/$packageAsset"
-    }
-    $packageMetadata = Find-ReleaseAssetMetadata -AssetName $packageAsset -ReleaseMetadata $releaseMetadata -Url $packageUrl -FallbackUrl $packageFallbackUrl
-    if ($null -eq $packageMetadata) {
-        throw "Could not find Codex package or platform npm release assets for Codex $version."
+    if ($null -eq $packageMetadata -or $null -eq $checksumMetadata) {
+        throw "Could not find Codex package and checksum release assets for Codex $version."
     }
 
     return [PSCustomObject]@{
         PackageAsset = $packageAsset
         PackageMetadata = $packageMetadata
-        ChecksumMetadata = $null
-        InstallLayout = "LegacyPlatformNpm"
+        ChecksumMetadata = $checksumMetadata
     }
 }
 
@@ -392,7 +374,7 @@ function Resolve-ReleaseFromReleases {
             Metadata = $releaseMetadata
             Source = "ReleasesOpenAICom"
         }
-        $null = Resolve-ReleaseAssetSelection -ResolvedRelease $resolvedRelease -Target $target -NpmTag $npmTag
+        $null = Resolve-ReleaseAssetSelection -ResolvedRelease $resolvedRelease -Target $target
     } catch {
         return $null
     }
@@ -791,58 +773,19 @@ function Test-PackageContentsAreComplete {
     return $true
 }
 
-function Test-LegacyPlatformNpmContentsAreComplete {
-    param(
-        [string]$PackageDir
-    )
-
-    if (-not (Test-Path -LiteralPath $PackageDir -PathType Container)) {
-        return $false
-    }
-
-    $expectedFiles = @(
-        "codex.exe",
-        "codex-resources\codex-command-runner.exe",
-        "codex-resources\codex-windows-sandbox-setup.exe",
-        "codex-resources\rg.exe"
-    )
-    foreach ($name in $expectedFiles) {
-        if (-not (Test-Path -LiteralPath (Join-Path $PackageDir $name) -PathType Leaf)) {
-            return $false
-        }
-    }
-
-    return $true
-}
-
 function Test-ReleaseIsComplete {
     param(
         [string]$ReleaseDir,
         [string]$ExpectedVersion,
-        [string]$ExpectedTarget,
-        [string]$Layout
+        [string]$ExpectedTarget
     )
 
-    switch ($Layout) {
-        "Package" {
-            if (-not (Test-PackageContentsAreComplete -PackageDir $ReleaseDir)) {
-                return $false
-            }
-            $codexPath = Join-Path $ReleaseDir "bin\codex.exe"
-        }
-        "LegacyPlatformNpm" {
-            if (-not (Test-LegacyPlatformNpmContentsAreComplete -PackageDir $ReleaseDir)) {
-                return $false
-            }
-            $codexPath = Join-Path $ReleaseDir "codex.exe"
-        }
-        default {
-            throw "Unknown Codex installer layout: $Layout"
-        }
+    if (-not (Test-PackageContentsAreComplete -PackageDir $ReleaseDir)) {
+        return $false
     }
 
     return (Split-Path -Leaf $ReleaseDir) -eq "$ExpectedVersion-$ExpectedTarget" -and
-        (Get-VersionFromBinary -CodexPath $codexPath) -ceq $ExpectedVersion
+        (Get-VersionFromBinary -CodexPath (Join-Path $ReleaseDir "bin\codex.exe")) -ceq $ExpectedVersion
 }
 
 function Get-ExistingCodexCommand {
@@ -899,6 +842,7 @@ function Get-ConflictingInstall {
     }
 }
 
+# Merge-safety anchor: npm and Bun conflicts require manual resolution, not installer-driven removal.
 function Maybe-HandleConflictingInstall {
     param(
         [object]$Conflict
@@ -908,25 +852,7 @@ function Maybe-HandleConflictingInstall {
         return
     }
 
-    $manager = $Conflict.Manager
-
-    $uninstallArgs = if ($manager -eq "bun") {
-        @("remove", "-g", "@openai/codex")
-    } else {
-        @("uninstall", "-g", "@openai/codex")
-    }
-    $uninstallCommand = if ($manager -eq "bun") { "bun" } else { "npm" }
-
-    if (Prompt-YesNo "Uninstall the existing $manager-managed Codex now?") {
-        Write-Step "Running: $uninstallCommand $($uninstallArgs -join ' ')"
-        try {
-            & $uninstallCommand @uninstallArgs
-        } catch {
-            Write-WarningStep "Failed to uninstall the existing $manager-managed Codex. Continuing with the standalone install."
-        }
-    } else {
-        Write-WarningStep "Leaving the existing $manager-managed Codex installed. PATH order will determine which codex runs."
-    }
+    Write-WarningStep "Leaving the existing $($Conflict.Manager)-managed Codex installed. PATH order will determine which codex runs; resolve the conflicting installation manually."
 }
 
 function Test-VisibleCodexCommand {
@@ -954,17 +880,14 @@ if (-not [Environment]::Is64BitOperatingSystem) {
 $architecture = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture
 $target = $null
 $platformLabel = $null
-$npmTag = $null
 switch ($architecture) {
     "Arm64" {
         $target = "aarch64-pc-windows-msvc"
         $platformLabel = "Windows (ARM64)"
-        $npmTag = "win32-arm64"
     }
     "X64" {
         $target = "x86_64-pc-windows-msvc"
         $platformLabel = "Windows (x64)"
-        $npmTag = "win32-x64"
     }
     default {
         Write-Error "Unsupported architecture: $architecture"
@@ -1017,11 +940,10 @@ $conflictingInstall = if ($daemonOnly) { $null } else { Get-ConflictingInstall -
 $oldStandaloneBackup = $null
 
 $checksumAsset = "codex-package_SHA256SUMS"
-$assetSelection = Resolve-ReleaseAssetSelection -ResolvedRelease $resolvedRelease -Target $target -NpmTag $npmTag
+$assetSelection = Resolve-ReleaseAssetSelection -ResolvedRelease $resolvedRelease -Target $target
 $packageAsset = $assetSelection.PackageAsset
 $packageMetadata = $assetSelection.PackageMetadata
 $checksumMetadata = $assetSelection.ChecksumMetadata
-$installLayout = $assetSelection.InstallLayout
 $tempDir = Join-Path ([System.IO.Path]::GetTempPath()) ("codex-install-" + [System.Guid]::NewGuid().ToString("N"))
 New-Item -ItemType Directory -Force -Path $tempDir | Out-Null
 $guardRejected = $false
@@ -1084,7 +1006,7 @@ try {
         }
         Remove-StaleInstallArtifacts -ReleasesDir $releasesDir
 
-        if (-not (Test-ReleaseIsComplete -ReleaseDir $releaseDir -ExpectedVersion $resolvedVersion -ExpectedTarget $target -Layout $installLayout)) {
+        if (-not (Test-ReleaseIsComplete -ReleaseDir $releaseDir -ExpectedVersion $resolvedVersion -ExpectedTarget $target)) {
             if (Test-Path -LiteralPath $releaseDir) {
                 if ($daemonOnly) { throw "Refusing to overwrite existing daemon release $releaseDir." }
                 Write-WarningStep "Found incomplete existing release at $releaseDir. Reinstalling."
@@ -1095,12 +1017,8 @@ try {
             $stagingDir = Join-Path $releasesDir ".staging.$releaseName.$PID"
 
             Write-Step "Downloading Codex CLI"
-            if ($installLayout -eq "Package") {
-                Invoke-WebRequestWithFallback -Metadata $checksumMetadata -OutFile $checksumPath -ExpectedDigest $checksumMetadata.Sha256 -AssetName $checksumAsset -ReleaseVersion $resolvedVersion -RequiredManifestAsset $packageAsset
-                $expectedPackageDigest = Get-PackageArchiveDigest -ManifestPath $checksumPath -AssetName $packageAsset
-            } else {
-                $expectedPackageDigest = $packageMetadata.Sha256
-            }
+            Invoke-WebRequestWithFallback -Metadata $checksumMetadata -OutFile $checksumPath -ExpectedDigest $checksumMetadata.Sha256 -AssetName $checksumAsset -ReleaseVersion $resolvedVersion -RequiredManifestAsset $packageAsset
+            $expectedPackageDigest = Get-PackageArchiveDigest -ManifestPath $checksumPath -AssetName $packageAsset
             Invoke-WebRequestWithFallback -Metadata $packageMetadata -OutFile $archivePath -ExpectedDigest $expectedPackageDigest -AssetName $packageAsset -ReleaseVersion $resolvedVersion
 
             New-Item -ItemType Directory -Force -Path $releasesDir | Out-Null
@@ -1108,33 +1026,9 @@ try {
                 Remove-Item -LiteralPath $stagingDir -Recurse -Force
             }
             New-Item -ItemType Directory -Force -Path $stagingDir | Out-Null
-            if ($installLayout -eq "Package") {
-                tar -xzf $archivePath -C $stagingDir
-                if (-not (Test-PackageContentsAreComplete -PackageDir $stagingDir)) {
-                    throw "Downloaded Codex package archive did not contain the expected package layout."
-                }
-            } else {
-                $extractDir = Join-Path $tempDir "extract"
-                New-Item -ItemType Directory -Force -Path $extractDir | Out-Null
-                tar -xzf $archivePath -C $extractDir
-
-                $vendorRoot = Join-Path $extractDir "package/vendor/$target"
-                $resourcesDir = Join-Path $stagingDir "codex-resources"
-                New-Item -ItemType Directory -Force -Path $resourcesDir | Out-Null
-                $copyMap = @{
-                    "codex/codex.exe" = "codex.exe"
-                    "codex/codex-command-runner.exe" = "codex-resources\codex-command-runner.exe"
-                    "codex/codex-windows-sandbox-setup.exe" = "codex-resources\codex-windows-sandbox-setup.exe"
-                    "path/rg.exe" = "codex-resources\rg.exe"
-                }
-
-                foreach ($relativeSource in $copyMap.Keys) {
-                    Copy-Item -LiteralPath (Join-Path $vendorRoot $relativeSource) -Destination (Join-Path $stagingDir $copyMap[$relativeSource])
-                }
-
-                if (-not (Test-LegacyPlatformNpmContentsAreComplete -PackageDir $stagingDir)) {
-                    throw "Downloaded Codex npm archive did not contain the expected legacy platform package layout."
-                }
+            tar -xzf $archivePath -C $stagingDir
+            if (-not (Test-PackageContentsAreComplete -PackageDir $stagingDir)) {
+                throw "Downloaded Codex package archive did not contain the expected package layout."
             }
 
             if (Test-Path -LiteralPath $releaseDir) {
@@ -1143,7 +1037,7 @@ try {
             Move-Item -LiteralPath $stagingDir -Destination $releaseDir
         }
 
-        if (-not (Test-ReleaseIsComplete -ReleaseDir $releaseDir -ExpectedVersion $resolvedVersion -ExpectedTarget $target -Layout $installLayout)) {
+        if (-not (Test-ReleaseIsComplete -ReleaseDir $releaseDir -ExpectedVersion $resolvedVersion -ExpectedTarget $target)) {
             throw "Installed Codex command did not report expected version $resolvedVersion."
         }
 
@@ -1152,7 +1046,7 @@ try {
             throw "A dedicated daemon is already selected; retry the update."
         }
         if ($daemonOnly -and -not $deferSelection) {
-            $installedCodex = Join-Path $releaseDir $(if ($installLayout -eq "Package") { "bin\codex.exe" } else { "codex.exe" })
+            $installedCodex = Join-Path $releaseDir "bin\codex.exe"
             & $installedCodex app-server daemon pid-update-loop --check-package-ownership | Out-Null
             if ($LASTEXITCODE -ne 0) {
                 throw "The production release does not support daemon-owned packages; the current selection was left unchanged."
@@ -1190,11 +1084,7 @@ try {
 
         if ($daemonOnly) { return }
         $visibleParent = Split-Path -Parent $visibleBinDir
-        $currentBinDir = if ($installLayout -eq "Package") {
-            Join-Path $currentDir "bin"
-        } else {
-            $currentDir
-        }
+        $currentBinDir = Join-Path $currentDir "bin"
         New-Item -ItemType Directory -Force -Path $visibleParent | Out-Null
         $oldStandaloneBackup = Move-OldStandaloneBinIfApproved -VisibleBinDir $visibleBinDir -DefaultVisibleBinDir $defaultVisibleBinDir
         try {

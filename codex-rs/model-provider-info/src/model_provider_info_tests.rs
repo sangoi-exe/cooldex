@@ -70,14 +70,14 @@ fn test_api_provider_applies_current_managed_residency() {
 }
 
 #[test]
-fn test_deserialize_ollama_model_provider_toml() {
-    let azure_provider_toml = r#"
-name = "Ollama"
-base_url = "http://localhost:11434/v1"
+fn test_deserialize_custom_model_provider_toml() {
+    let custom_provider_toml = r#"
+name = "Custom"
+base_url = "http://localhost:8123/v1"
         "#;
     let expected_provider = ModelProviderInfo {
-        name: "Ollama".into(),
-        base_url: Some("http://localhost:11434/v1".into()),
+        name: "Custom".into(),
+        base_url: Some("http://localhost:8123/v1".into()),
         model_catalog_url: None,
         env_key: None,
         env_key_instructions: None,
@@ -103,7 +103,7 @@ base_url = "http://localhost:11434/v1"
         include_internal_metadata: false,
     };
 
-    let provider: ModelProviderInfo = toml::from_str(azure_provider_toml).unwrap();
+    let provider: ModelProviderInfo = toml::from_str(custom_provider_toml).unwrap();
     assert_eq!(expected_provider, provider);
 }
 
@@ -465,6 +465,22 @@ fn test_amazon_bedrock_providers_add_mantle_client_agent_header() {
             "provider: {}",
             provider.name
         );
+    }
+}
+
+#[test]
+fn built_in_catalog_excludes_retired_local_provider_ids() {
+    let providers = built_in_model_providers(/*openai_base_url*/ None);
+    for id in ["ollama", "lmstudio", "ollama-chat"] {
+        assert!(!providers.contains_key(id));
+    }
+    for id in [
+        OPENAI_PROVIDER_ID,
+        AMAZON_BEDROCK_PROVIDER_ID,
+        AMAZON_BEDROCK_RUNTIME_PROVIDER_ID,
+        GCP_PROVIDER_ID,
+    ] {
+        assert!(providers.contains_key(id));
     }
 }
 

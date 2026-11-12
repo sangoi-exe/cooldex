@@ -16,7 +16,6 @@ use codex_config::types::MemoryVersion;
 use codex_config::types::SandboxWorkspaceWrite;
 use codex_config::types::ShellEnvironmentPolicyToml;
 use codex_config::types::UriBasedFileOpener;
-use codex_model_provider_info::OLLAMA_OSS_PROVIDER_ID;
 use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
@@ -96,7 +95,6 @@ const ROOTS: &[&str] = &[
     "notice",
     "notify",
     "orchestrator",
-    "oss_provider",
     "personality",
     "plan_mode_reasoning_effort",
     "post_compact_recovery_instructions",
@@ -295,10 +293,6 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
         ["orchestrator", "skills", "enabled"] => excluded(
             "This legacy orchestrator skills setting is ignored; cloud.skills replaces it.",
         ),
-        ["oss_provider"] => commented(
-            OLLAMA_OSS_PROVIDER_ID,
-            "Omission leaves the local provider unselected until the client chooses one.",
-        )?,
         ["personality"] => commented(
             Personality::None,
             "Omission leaves personality unset; none still removes the personality section from model instructions.",

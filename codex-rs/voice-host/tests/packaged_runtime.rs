@@ -60,7 +60,6 @@ async fn relocated_runtime_initializes_closes_and_rejects_duplicate_initializati
     let package = InstallContext::from_exe(
         /*is_macos*/ cfg!(target_os = "macos"),
         Some(&moved.join("bin").join(app_name)),
-        /*method_override*/ None,
     )
     .package_layout
     .context("package layout")?;

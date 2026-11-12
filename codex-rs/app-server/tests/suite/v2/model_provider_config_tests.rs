@@ -99,6 +99,16 @@ async fn create_and_patch_gateway_providers_without_changing_the_default() -> Re
         persisted["model_providers"]["team-gateway"],
         json!({"name":"Latest", "wire_api":"responses"})
     );
+    for name in ["ollama", "lmstudio", "ollama-chat"] {
+        let request = server
+            .send_request(
+                "modelProvider/config/write",
+                Some(json!({"settings": {"type":"customGateway", "name":name, "baseUrl":"http://localhost:8123/v1"}})),
+            )
+            .await?;
+        let saved: Value = server.read_response(request).await?;
+        assert_eq!(saved["provider"]["id"], name);
+    }
     Ok(())
 }
 
@@ -157,7 +167,7 @@ async fn custom_provider_edits_preserve_other_fields_and_respect_policy() -> Res
             "configValidationError",
         ),
         ("basic", json!({"envKey": null}), "configValidationError"),
-        ("ollama", json!({}), "configValidationError"),
+        ("ollama", json!({}), "configPathNotFound"),
         ("gcp", json!({}), "configValidationError"),
     ] {
         patch["type"] = json!("customGateway");
@@ -186,7 +196,14 @@ async fn custom_provider_writes_reject_builtin_auth_names_and_preserve_existing_
 {
     let home = TempDir::new()?;
     let config_path = home.path().join("config.toml");
-    let ids = [r"team\gpu", "corp.gateway", r#"team"gpu"#];
+    let ids = [
+        r"team\gpu",
+        "corp.gateway",
+        r#"team"gpu"#,
+        "ollama",
+        "lmstudio",
+        "ollama-chat",
+    ];
     let mut providers = json!({});
     for id in ids {
         providers[id] = json!({"name":"Amazon Bedrock", "base_url":"https://old.example.test"});

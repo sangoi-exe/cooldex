@@ -4174,7 +4174,17 @@ async fn managed_worktree_transitions_bind_owner_and_preserve_only_fork_history(
     let project_pool = dunce::canonicalize(root.path())?.join("project-pool");
     fs::create_dir_all(&home)?;
     fs::create_dir_all(source.join(".codex"))?;
-    fs::write(home.join("config.toml"), "[features]\nworktrees = true\n")?;
+    fs::write(
+        home.join("config.toml"),
+        r#"[features]
+worktrees = true
+[model_providers.test-provider]
+name = "Test provider"
+base_url = "http://127.0.0.1:9/v1"
+wire_api = "responses"
+requires_openai_auth = false
+"#,
+    )?;
     crate::legacy_core::config::set_project_trust_level(
         &home,
         &source,
@@ -4256,7 +4266,7 @@ model_reasoning_effort = "low"
     let contents = fs::read_to_string(&host_config)?;
     fs::write(
         host_config,
-        format!("model_provider = \"ollama\"\n{contents}"),
+        format!("model_provider = \"test-provider\"\n{contents}"),
     )?;
     let original = app.chat_widget.thread_id().expect("original thread");
     server.thread_inject_items(original, vec![serde_json::from_value(serde_json::json!({
@@ -4495,9 +4505,13 @@ terminal_visualization_instructions = true
                 params[0]["modelProvider"].as_str(),
                 params[0]["config"]["model_reasoning_effort"].as_str(),
             ],
-            [Some("gpt-5.2"), fork.then_some("ollama"), Some("high")]
+            [
+                Some("gpt-5.2"),
+                fork.then_some("test-provider"),
+                Some("high")
+            ]
         );
-        assert_eq!(app.config.model_provider_id, "ollama");
+        assert_eq!(app.config.model_provider_id, "test-provider");
         // Injection flushes and materializes a new thread's otherwise lazy rollout.
         server.thread_inject_items(replacement, vec![serde_json::from_value(serde_json::json!({
             "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": format!("replacement persistence probe {mode:?}")}]

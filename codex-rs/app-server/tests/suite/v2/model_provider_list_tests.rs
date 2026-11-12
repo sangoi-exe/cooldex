@@ -20,7 +20,7 @@ const CLEARED_AUTH_ENV: &[(&str, Option<&str>)] = &[
 async fn list_without_provider_definitions_only_returns_openai() -> Result<()> {
     for (config, default_id, base_url) in [
         ("", "openai", None),
-        ("model_provider = 'ollama'", "ollama", None),
+        ("model_provider = 'missing'", "missing", None),
         (
             "openai_base_url = 'https://proxy.example.test/v1'",
             "openai",
@@ -51,6 +51,42 @@ async fn list_without_provider_definitions_only_returns_openai() -> Result<()> {
                 "defaultProviderId":default_id, "canChangeDefault":true,
             })
         );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn list_explicitly_configured_former_local_provider_ids() -> Result<()> {
+    let home = TempDir::new()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        r#"
+[model_providers.ollama]
+name = "Custom Ollama"
+base_url = "http://localhost:8123/v1"
+[model_providers.lmstudio]
+name = "Custom LM Studio"
+base_url = "http://localhost:8124/v1"
+[model_providers.ollama-chat]
+name = "Custom Ollama Chat"
+base_url = "http://localhost:8125/v1"
+"#,
+    )?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .with_env_overrides(CLEARED_AUTH_ENV)
+        .build_initialized()
+        .await?;
+    let request = server
+        .send_request("modelProvider/list", Some(json!({})))
+        .await?;
+    let list: serde_json::Value = server.read_response(request).await?;
+    let data = list["data"].as_array().unwrap();
+    for id in ["ollama", "lmstudio", "ollama-chat"] {
+        let provider = data.iter().find(|provider| provider["id"] == id).unwrap();
+        assert_eq!(provider["canEdit"], true);
+        assert_eq!(provider["settings"]["type"], "customGateway");
+        assert_eq!(provider["settings"]["auth"]["mode"], "none");
     }
     Ok(())
 }

@@ -1,4 +1,4 @@
-"""Generate API artifacts with the existing Rust and Python exporters."""
+"""Generate API artifacts with the existing Rust exporter."""
 
 load("@bazel_lib//lib:copy_file.bzl", "COPY_FILE_TOOLCHAINS", "copy_file_action")
 
@@ -28,6 +28,7 @@ def _schema_bundle_impl(ctx):
         OutputGroupInfo(stable = depset([outputs[0]]), experimental = depset([outputs[1]])),
     ]
 
+# Merge-safety anchor: preserve native stable and experimental schema bundles without Python SDK exports.
 schema_bundle = rule(
     implementation = _schema_bundle_impl,
     attrs = {
@@ -78,38 +79,4 @@ schema_sources = rule(
         "schema": attr.label(providers = [OutputGroupInfo]),
     },
     toolchains = COPY_FILE_TOOLCHAINS,
-)
-
-def _python_sdk_exports_impl(ctx):
-    output = ctx.actions.declare_directory(ctx.label.name)
-    manifest = ctx.actions.declare_file(ctx.label.name + ".json")
-    prefix = ctx.label.package + "/"
-    files = []
-    for source in ctx.files.srcs:
-        if not source.short_path.startswith(prefix):
-            fail("Python SDK generator inputs must belong to " + ctx.label.package)
-        files.append([source.path, source.short_path[len(prefix):]])
-    ctx.actions.write(manifest, json.encode(files))
-    ctx.actions.run(
-        executable = ctx.executable._generator,
-        arguments = [manifest.path, ctx.file.schema.path + "/json", output.path],
-        inputs = ctx.files.srcs + [ctx.file.schema, manifest],
-        tools = [ctx.attr._generator[DefaultInfo].files_to_run],
-        outputs = [output],
-        env = {"PYTHONDONTWRITEBYTECODE": "1", "PYTHONUTF8": "1"},
-        mnemonic = "PythonSdkExports",
-    )
-    return [DefaultInfo(files = depset([output]))]
-
-python_sdk_exports = rule(
-    implementation = _python_sdk_exports_impl,
-    attrs = {
-        "srcs": attr.label_list(allow_files = True),
-        "schema": attr.label(mandatory = True, allow_single_file = True),
-        "_generator": attr.label(
-            default = "//bazel/schema/tools:python-codegen",
-            executable = True,
-            cfg = "exec",
-        ),
-    },
 )

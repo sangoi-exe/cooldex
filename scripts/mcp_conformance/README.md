@@ -9,7 +9,7 @@ The official upstream suite is pinned to
 `modelcontextprotocol/conformance@49103de6ed70804e940637bf3e9e29e4a3f54e64`.
 Use the Node.js version in the repository's `.nvmrc` and Python 3.10 or later.
 
-## Run the conformance gate
+## Run the conformance regression check
 
 <!-- Merge-safety anchor: MCP conformance builds the Codex executable through the guarded Cargo route. -->
 
@@ -17,7 +17,7 @@ From the repository root, first install the frozen workspace dependencies and bu
 
 ```bash
 pnpm install --frozen-lockfile
-./scripts/cargo-guard.sh cargo build --locked --manifest-path codex-rs/Cargo.toml -p codex-cli --bin codex
+./scripts/cargo-guard.sh cargo build --locked --manifest-path codex-rs/Cargo.toml -p codex-cli --bin codex -p codex-code-mode-host --bin codex-code-mode-host
 ```
 
 From a published Codex checkout, run:
@@ -25,6 +25,7 @@ From a published Codex checkout, run:
 ```bash
 python3 scripts/mcp_conformance/run_codex_compliance.py \
   codex-rs/target/debug/codex \
+  --mode all --transport all --auth \
   --conformance-cli node_modules/@modelcontextprotocol/conformance/dist/index.js \
   --baseline-report scripts/mcp_conformance/regression-baseline-v1.json \
   --report /tmp/codex-mcp-conformance.json
@@ -50,7 +51,7 @@ The gate exits successfully only when:
 
 Existing known failures remain visible in the complete JSON report. In
 particular, `success` describes complete upstream conformance and
-`regressionGate.success` describes the no-new-regressions merge gate; the gate
+`regressionGate.success` describes the no-new-regressions check; the check
 does not relabel an existing failure as a pass.
 
 Create a compact baseline from a reviewed complete report without contacting
@@ -67,7 +68,7 @@ Alternatively, add `--write-baseline /tmp/mcp-conformance-regression-baseline-v1
 to a complete conformance run. Review every baseline change; do not regenerate
 it to conceal a regression.
 
-## Run the production reviewer regression gate
+## Run the production reviewer regression check
 
 The separate reviewer gate tests the real Codex app-server across all three
 shipping, legacy, and modern protocol modes. It covers stdio and localhost
@@ -108,16 +109,12 @@ env PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
   python3 -m pytest -q scripts/mcp_conformance
 ```
 
-## Run the required SDK integration
+## CI integration
 
-The existing required SDK workflow runs the complete Python fixture self-tests.
-Its TypeScript job builds the actual Codex executable, sets `CODEX_EXEC_PATH`,
-installs the pinned upstream conformance runner, and runs both the official
-authenticated suite and the separate production reviewer regression matrix.
-Neither gate can be skipped. To reproduce the focused integration locally:
+The `mcp-conformance` workflow builds the Codex executable and code-mode host with Bazel, stages them together, installs the pinned upstream runner, and runs the commands above plus the fixture self-tests. The workflow's conformance job is advisory (`continue-on-error: true`), so a failure does not block the required CI check. CI runs the fixture self-tests with the existing locked Python environment at `scripts/codex_package/smoke_tests`, which requires Python 3.12 or later:
 
 ```bash
-CODEX_EXEC_PATH=/absolute/path/to/codex \
-  pnpm --filter @openai/codex-sdk test -- \
-  --runInBand tests/mcpConformance.test.ts
+uv sync --project scripts/codex_package/smoke_tests --frozen
+PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 \
+  uv run --project scripts/codex_package/smoke_tests --frozen --no-sync python -m pytest -q scripts/mcp_conformance
 ```

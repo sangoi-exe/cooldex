@@ -314,11 +314,13 @@ handler owners; canonical statuses stay full. -->
 - `/home/lucas/work/codex/codex-rs/utils/cache/src/lib.rs` and `/home/lucas/work/codex/codex-rs/utils/cache/Cargo.toml` — synchronous cache locking and outside-lock shared initialization without Tokio scheduler handoff; preserve the creator-thread lifetime seam during upstream merges.
 - `/home/lucas/work/codex/justfile` / `build-local-codex-package-inputs` — complete local source-input owner for the CLI, Code Mode host, exec server, bwrap, and Computer Use MCP; prepares the exact GNU V8 archive/binding pair through `scripts/codex_package/v8.py` before guarded Cargo.
 - `/home/lucas/work/codex/scripts/build_codex_package.py` and `/home/lucas/work/codex/scripts/codex_package/` — one-complete-package assembly and layout-validation owners.
+- `/home/lucas/work/codex/scripts/mcp_conformance/` and `/home/lucas/work/codex/.github/workflows/mcp-conformance.yml` — retained native-executable MCP conformance and reviewer checks and their advisory CI integration.
 - `/home/lucas/work/codex/codex-rs/install-context/` — typed local-lane recognition and package-resource lookup owner.
 - `/home/lucas/work/codex/codex-rs/app-server-daemon/` — lane state, subordinate managed package, lifecycle, and pinning owner.
 - `/home/lucas/work/codex/codex-rs/app-server-transport/` — lane socket, startup-lock, and recovery-path owner.
 - `/home/lucas/work/codex/codex-rs/exec-server-cli/` — shared executor command and configuration owner for the main CLI and standalone executor.
-- `codex-rs/cli/src/main.rs` and `codex-rs/Cargo.toml` — CLI dispatch and workspace membership; omit the Cloud Tasks command family and dedicated crates while retaining separate top-level `exec` and `apply`.
+- `codex-rs/cli/src/main.rs` and `codex-rs/Cargo.toml` — native CLI dispatch and workspace membership; omit the Cloud Tasks command family and dedicated crates while retaining separate top-level `exec` and `apply`.
+- The Python SDK and its runtime wheel, the TypeScript SDK, npm CLI/proxy distributions, the external-agent importer, and built-in Ollama/LM Studio integrations and bootstrap products are retired. Retain general configured providers, plugins, sessions, stored data, native package/release/install owners, and voice source under its unsupported boundary.
 - `codex-rs/backend-client/` and `codex-rs/codex-backend-openapi-models/src/models/` — shared HTTP/auth, configuration, quotas, analytics and task usage, plus curated backend models; omit the Cloud Tasks API and its model branch.
 - `/home/lucas/work/codex/codex-rs/app-server/`, `/home/lucas/work/codex/codex-rs/cli/`, and `/home/lucas/work/codex/codex-rs/tui/` — direct app-server, CLI, and TUI lane followers.
 - `/home/lucas/work/codex/scripts/cargo-validate-windows.ps1` — native-Windows manifest executor; Windows cache cleanup remains a current-user manual operation.

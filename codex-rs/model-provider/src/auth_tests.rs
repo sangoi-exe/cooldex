@@ -6,8 +6,6 @@ use codex_login::AuthKeyringBackendKind;
 use codex_login::auth::AgentIdentityAuthRecord;
 use codex_login::auth::BedrockApiKeyAuth;
 use codex_login::auth::login_with_chatgpt_auth_tokens;
-use codex_model_provider_info::WireApi;
-use codex_model_provider_info::create_oss_provider_with_base_url;
 use codex_protocol::account::PlanType;
 use codex_protocol::config_types::ModelProviderAuthInfo;
 use codex_protocol::error::CodexErrorDetails;
@@ -29,6 +27,15 @@ use super::*;
 
 static NEXT_CODEX_HOME_ID: AtomicUsize = AtomicUsize::new(0);
 const TEST_CHATGPT_ID_TOKEN: &str = "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJlbWFpbCI6InVzZXJAZXhhbXBsZS5jb20iLCJlbWFpbF92ZXJpZmllZCI6dHJ1ZSwiaHR0cHM6Ly9hcGkub3BlbmFpLmNvbS9hdXRoIjp7ImNoYXRncHRfdXNlcl9pZCI6InVzZXItMTIzNDUiLCJ1c2VyX2lkIjoidXNlci0xMjM0NSIsImNoYXRncHRfcGxhbl90eXBlIjoicHJvIiwiY2hhdGdwdF9hY2NvdW50X2lkIjoiYWNjb3VudC0xMjMifX0.c2ln";
+
+fn custom_provider() -> ModelProviderInfo {
+    ModelProviderInfo {
+        name: "Custom".into(),
+        base_url: Some("http://localhost:8123/v1".into()),
+        requires_openai_auth: false,
+        ..Default::default()
+    }
+}
 
 async fn agent_identity_auth(chatgpt_account_is_fedramp: bool) -> AgentIdentityAuth {
     let key_material = generate_agent_key_material().expect("generate key material");
@@ -129,8 +136,7 @@ async fn mount_transient_agent_registration(
 
 #[test]
 fn unauthenticated_auth_provider_adds_no_headers() {
-    let provider =
-        create_oss_provider_with_base_url("http://localhost:11434/v1", WireApi::Responses);
+    let provider = custom_provider();
     let auth = resolve_provider_auth(/*auth*/ None, &provider).expect("auth should resolve");
 
     assert!(auth.to_auth_headers().unwrap().is_empty());
@@ -138,8 +144,7 @@ fn unauthenticated_auth_provider_adds_no_headers() {
 
 #[test]
 fn custom_provider_does_not_inherit_ambient_auth_headers() {
-    let provider =
-        create_oss_provider_with_base_url("http://localhost:11434/v1", WireApi::Responses);
+    let provider = custom_provider();
     let mut ambient_headers = HeaderMap::new();
     ambient_headers.insert(
         AUTHORIZATION,
@@ -161,8 +166,7 @@ fn custom_provider_does_not_inherit_ambient_auth_headers() {
 
 #[test]
 fn custom_provider_does_not_inherit_ambient_bedrock_auth() {
-    let provider =
-        create_oss_provider_with_base_url("http://localhost:11434/v1", WireApi::Responses);
+    let provider = custom_provider();
     let ambient_auth = CodexAuth::BedrockApiKey(BedrockApiKeyAuth {
         api_key: "bedrock-api-key-test".to_string(),
         region: "us-east-1".to_string(),
@@ -175,8 +179,7 @@ fn custom_provider_does_not_inherit_ambient_bedrock_auth() {
 
 #[test]
 fn custom_provider_uses_explicit_bearer_instead_of_ambient_auth() {
-    let mut provider =
-        create_oss_provider_with_base_url("http://localhost:11434/v1", WireApi::Responses);
+    let mut provider = custom_provider();
     provider.experimental_bearer_token = Some("provider-token".into());
     let ambient_auth = CodexAuth::BedrockApiKey(BedrockApiKeyAuth {
         api_key: "bedrock-api-key-test".to_string(),
@@ -232,8 +235,7 @@ fn api_key_fedramp_routing_follows_the_selected_provider_credential() {
 
 #[test]
 fn custom_provider_uses_command_resolved_auth() {
-    let mut provider =
-        create_oss_provider_with_base_url("http://localhost:11434/v1", WireApi::Responses);
+    let mut provider = custom_provider();
     provider.auth = Some(ModelProviderAuthInfo {
         command: "print-token".to_string(),
         args: Vec::new(),

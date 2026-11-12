@@ -44,6 +44,7 @@ use codex_history::UserInputOrigin;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_model_provider::create_model_provider;
+use codex_model_provider_info::ModelProviderInfo;
 use codex_model_provider_info::built_in_model_providers;
 use codex_models_manager::manager::ModelCatalogSettings;
 use codex_models_manager::manager::StaticModelsManager;
@@ -191,7 +192,7 @@ async fn install_role_with_model_override(turn: &mut TurnContext) -> String {
     tokio::fs::write(
         &role_config_path,
         r#"model = "gpt-5-role-override"
-model_provider = "ollama"
+model_provider = "custom-role-provider"
 model_reasoning_effort = "minimal"
 "#,
     )
@@ -615,10 +616,17 @@ async fn spawn_agent_uses_explorer_role_and_preserves_approval_policy() {
     let manager = thread_manager();
     set_agent_control(&mut session, manager.agent_control());
     let mut config = (*turn.config).clone();
-    let provider_info =
-        built_in_model_providers(/* openai_base_url */ /*openai_base_url*/ None)["ollama"].clone();
-    config.model_provider_id = "ollama".to_string();
+    let provider_info = ModelProviderInfo {
+        name: "Custom".to_string(),
+        base_url: Some("http://localhost:8123/v1".to_string()),
+        requires_openai_auth: false,
+        ..Default::default()
+    };
+    config.model_provider_id = "custom".to_string();
     config.model_provider = provider_info.clone();
+    config
+        .model_providers
+        .insert("custom".to_string(), provider_info.clone());
     config
         .permissions
         .approval_policy
@@ -657,7 +665,7 @@ async fn spawn_agent_uses_explorer_role_and_preserves_approval_policy() {
         .config_snapshot()
         .await;
     assert_eq!(snapshot.approval_policy, AskForApproval::OnRequest);
-    assert_eq!(snapshot.model_provider_id, "ollama");
+    assert_eq!(snapshot.model_provider_id, "custom");
 }
 
 #[tokio::test]

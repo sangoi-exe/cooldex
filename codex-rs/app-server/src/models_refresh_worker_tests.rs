@@ -142,23 +142,28 @@ async fn refreshes_immediately_periodically_and_stops_when_dropped() {
     let work_endpoint = TestModelsEndpoint::new();
     work_endpoint.release_second_fetch.notify_one();
     Arc::get_mut(&mut endpoint).unwrap().originator_endpoint = Some(work_endpoint.clone());
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "[model_providers.custom]\nname = 'Custom'\nbase_url = 'http://localhost:8123/v1'\n",
+    )
+    .unwrap();
     let requirements_path = codex_home.path().join("requirements.toml");
-    std::fs::write(&requirements_path, "model_provider = 'ollama'").unwrap();
+    std::fs::write(&requirements_path, "model_provider = 'custom'").unwrap();
     let config_manager = crate::config_manager::ConfigManager::new_for_tests(
         codex_home.path().to_path_buf(),
-        vec![("model_provider".to_string(), "ollama".into())],
+        vec![("model_provider".to_string(), "custom".into())],
         LoaderOverrides::with_managed_config_path_for_tests(
             codex_home.path().join("managed_config.toml"),
         ),
         CloudConfigBundleLoader::default(),
     );
-    // The TUI forwards its typed --oss selection through the raw CLI overrides too.
+    // An embedded caller forwards its typed selection through the raw CLI overrides too.
     let config = Arc::new(
         ConfigBuilder::default()
             .codex_home(codex_home.path().to_path_buf())
             .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
             .harness_overrides(ConfigOverrides {
-                model_provider: Some("ollama".to_string()),
+                model_provider: Some("custom".to_string()),
                 ..Default::default()
             })
             .build()
@@ -196,11 +201,11 @@ async fn refreshes_immediately_periodically_and_stops_when_dropped() {
     assert_eq!(endpoint.fetch_count.load(Ordering::SeqCst), 2);
     assert_eq!(work_endpoint.fetch_count.load(Ordering::SeqCst), 2);
 
-    // Reloading after login preserves an embedded caller's typed --oss override.
+    // Reloading after login preserves an embedded caller's typed provider override.
     catalog.invalidate().await;
     assert_eq!(
         catalog.current().await.unwrap().0.model_provider_id,
-        "ollama"
+        "custom"
     );
 
     assert!(Arc::ptr_eq(
@@ -220,7 +225,7 @@ async fn refreshes_immediately_periodically_and_stops_when_dropped() {
     catalog.invalidate().await;
     assert_eq!(
         catalog.current().await.unwrap().0.model_provider_id,
-        "ollama"
+        "custom"
     );
     assert_eq!(endpoint.fetch_count.load(Ordering::SeqCst), 2);
 }
@@ -319,6 +324,10 @@ async fn background_refresh_blocks_invalid_requirements_then_recovers() -> anyho
 #[tokio::test]
 async fn catalog_reload_recovers_after_cloud_failure() -> anyhow::Result<()> {
     let home = tempdir()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[model_providers.custom]\nname = 'Custom'\nbase_url = 'http://localhost:8123/v1'\n",
+    )?;
     let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let loader_failed = Arc::clone(&failed);
     let loader = CloudConfigBundleLoader::from_getter(move || {
@@ -332,7 +341,7 @@ async fn catalog_reload_recovers_after_cloud_failure() -> anyhow::Result<()> {
                 ))
             } else {
                 Ok(Some(
-                    CloudConfigBundleFixture::enterprise_requirement("model_provider = 'ollama'")
+                    CloudConfigBundleFixture::enterprise_requirement("model_provider = 'custom'")
                         .into_bundle(),
                 ))
             }
@@ -363,7 +372,7 @@ async fn catalog_reload_recovers_after_cloud_failure() -> anyhow::Result<()> {
     failed.store(false, Ordering::SeqCst);
     // Exercise the same online request used by the periodic background worker.
     catalog.list_models(RefreshStrategy::Online).await?;
-    assert_eq!(catalog.current().await?.0.model_provider_id, "ollama");
+    assert_eq!(catalog.current().await?.0.model_provider_id, "custom");
     assert!(
         !catalog
             .list_models(RefreshStrategy::Offline)

@@ -582,58 +582,7 @@ jobs:
           python -c 'import sys; from pathlib import Path; sys.path.insert(0, sys.argv[3]); from package_runtime import runtime_files; runtime_files(Path(sys.argv[1]), sys.argv[2], public_release=True)' $voice $target (Join-Path $env:GITHUB_WORKSPACE 'third_party/voice')
           if ($LASTEXITCODE -ne 0) { throw 'Packaged runtime receipt verification failed' }
 
-      - name: Set up Python release tools
-        if: ${{ matrix.build-system == 'cargo' }}
-        uses: ./.github/actions/setup-python-release-tools
-        with:
-          group: runtime
-
-      - name: Build Python runtime wheel
-        if: ${{ matrix.build-system == 'cargo' }}
-        shell: bash
-        run: |
-          set -euo pipefail
-
-          case "${{ matrix.target }}" in
-            aarch64-pc-windows-msvc)
-              platform_tag="win_arm64"
-              ;;
-            x86_64-pc-windows-msvc)
-              platform_tag="win_amd64"
-              ;;
-            *)
-              echo "No Python runtime wheel platform tag for ${{ matrix.target }}"
-              exit 1
-              ;;
-          esac
-
-          # The wheel's Windows support floor predates the native voice
-          # runtime's verified device/VC++ prerequisites. Keep it voice-free.
-          wheel_package="${RUNNER_TEMP}/codex-package-${{ matrix.target }}"
-          python - "$wheel_package" <<'PY'
-          import sys
-          from pathlib import Path
-          assert not (Path(sys.argv[1]) / "codex-resources" / "voice").exists()
-          PY
-          stage_dir="${RUNNER_TEMP}/openai-codex-cli-bin-${{ matrix.target }}"
-          wheel_dir="${GITHUB_WORKSPACE}/python-runtime-dist/${{ matrix.target }}"
-          python "${GITHUB_WORKSPACE}/sdk/python/scripts/update_sdk_artifacts.py" \
-            stage-runtime \
-            "$stage_dir" \
-            "$wheel_package" \
-            --codex-version "${GITHUB_REF_NAME}" \
-            --platform-tag "$platform_tag"
-          uv build --offline --no-build-isolation --no-create-gitignore \
-            --python "${RUNNER_TEMP}/python-runtime-build-venv" --wheel --out-dir "$wheel_dir" "$stage_dir"
-
-      - name: Upload Python runtime wheel
-        if: ${{ matrix.build-system == 'cargo' }}
-        uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
-        with:
-          name: python-runtime-wheel-${{ matrix.target }}
-          path: python-runtime-dist/${{ matrix.target }}/*.whl
-          if-no-files-found: error
-
+      # Merge-safety anchor: preserve native Windows package outputs without restoring the retired Python runtime wheel.
       - name: Compress artifacts
         shell: bash
         run: |

@@ -43,8 +43,6 @@ use codex_model_provider::SharedModelProvider;
 use codex_model_provider::create_model_provider;
 use codex_model_provider_info::CHATGPT_CODEX_BASE_URL;
 use codex_model_provider_info::ModelProviderInfo;
-use codex_model_provider_info::WireApi;
-use codex_model_provider_info::create_oss_provider_with_base_url;
 use codex_models_manager::manager::SharedModelsManager;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
@@ -116,6 +114,15 @@ use wiremock::matchers::path;
 
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
 
+fn custom_model_provider() -> ModelProviderInfo {
+    ModelProviderInfo {
+        name: "Custom".into(),
+        base_url: Some("https://example.com/v1".into()),
+        requires_openai_auth: false,
+        ..Default::default()
+    }
+}
+
 fn test_model_client(session_source: SessionSource) -> ModelClient {
     test_model_client_with_thread_id(ThreadId::new(), session_source)
 }
@@ -124,7 +131,7 @@ fn test_model_client_with_thread_id(
     thread_id: ThreadId,
     session_source: SessionSource,
 ) -> ModelClient {
-    let provider = create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses);
+    let provider = custom_model_provider();
     ModelClient::new(
         codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
         AgentIdentityAuthPolicy::JwtOnly,
@@ -1272,8 +1279,7 @@ fn prompt_max_output_tokens_is_propagated_and_participates_in_websocket_reuse() 
 // ownership while normal turn sessions keep the existing shared behavior.
 #[test]
 fn maintenance_session_keeps_websocket_and_turn_state_isolated() {
-    let mut provider =
-        create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses);
+    let mut provider = custom_model_provider();
     provider.supports_websockets = true;
     let client = ModelClient::new(
         codex_model_provider::create_model_provider(provider, /*auth_manager*/ None),
@@ -2291,10 +2297,7 @@ fn model_client_with_counting_attestation(
             ModelProviderInfo::create_openai_provider(Some(CHATGPT_CODEX_BASE_URL.to_string())),
         )
     } else {
-        (
-            None,
-            create_oss_provider_with_base_url("https://example.com/v1", WireApi::Responses),
-        )
+        (None, custom_model_provider())
     };
     let model_client = ModelClient::new(
         codex_model_provider::create_model_provider(provider, auth_manager),

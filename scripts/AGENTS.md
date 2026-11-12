@@ -13,8 +13,9 @@
 - `scripts/cargo-validate-windows.ps1` and `scripts/test-cargo-validate-windows.py` - native-Windows manifest executor and its deterministic PowerShell/fake-tool coverage.
 - `scripts/cooldex/rust-blast-radius-guard.py` - Rust reachability/impact-map helper for unresolved impact questions.
 - `scripts/cooldex/test-rust-blast-radius-guard-items.py` - Python regression coverage for blast-radius item resolution and report-summary behavior.
-- `scripts/codex_package/` - Python package/release layout helpers and tests.
+- `scripts/codex_package/` - native package/release layout helpers and package smoke tests.
 - `scripts/install/install.sh` and `scripts/install/test_install_sh.py` - standalone GitHub Release resolution, checksum-verified installation, and regression coverage.
+- `scripts/mcp_conformance/` and `.github/workflows/mcp-conformance.yml` - native-executable MCP conformance and reviewer checks, fixture tests, and advisory CI integration.
 - `scripts/run_bazel_with_buildbuddy.py`, `scripts/run-bazel-query.sh`, `scripts/list-bazel-*.sh` - Bazel execution/query helpers.
 - `scripts/macos-signing/` and release/archive scripts - remaining platform packaging and signing helpers.
 

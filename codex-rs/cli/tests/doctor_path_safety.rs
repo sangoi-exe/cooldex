@@ -37,8 +37,6 @@ impl Fixture {
         let root = TempDir::new()?;
         let home = root.path().join("home");
         std::fs::create_dir(&home)?;
-        // Cargo-built paths deliberately ignore npm provenance. Launch outside
-        // target/ so this fixture also exercises the packaged-install checks.
         let program = root
             .path()
             .join(format!("codex{}", std::env::consts::EXE_SUFFIX));
@@ -123,11 +121,6 @@ wire_api = "responses"
             .env("HOME", self.root.path())
             .env("PATH", &self.path)
             .env("CODEX_TEST_HELPER_MARKER", &self.marker)
-            .env("CODEX_MANAGED_BY_NPM", "1")
-            .env(
-                "CODEX_MANAGED_PACKAGE_ROOT",
-                self.workspace.join("node_modules/@openai/codex"),
-            )
             .env(
                 "CODEX_APP_SERVER_MANAGED_CONFIG_PATH",
                 self.home.join("managed_config.toml"),
@@ -167,13 +160,26 @@ fn startup_and_doctor_do_not_execute_path_helpers() -> Result<()> {
         command
             .args(args)
             .env("TMUX", "test-tmux")
-            .env("TERM_PROGRAM", "tmux");
+            .env("TERM_PROGRAM", "tmux")
+            .env("CODEX_MANAGED_BY_NPM", "1")
+            .env("CODEX_MANAGED_BY_BUN", "1")
+            .env("CODEX_MANAGED_BY_PNPM", "1")
+            .env("CODEX_MANAGED_BY_VITE_PLUS", "1")
+            .env_remove("CODEX_MANAGED_PACKAGE_ROOT");
         let output = command.output()?;
         let report: Value = serde_json::from_slice(&output.stdout)?;
-        assert_eq!(
-            report["checks"]["installation"]["details"]["managed by npm"],
-            "true"
-        );
+        assert_eq!(report["checks"]["installation"]["status"], "ok");
+        let details = &report["checks"]["installation"]["details"];
+        assert_eq!(details["install context"], "other");
+        for key in [
+            "managed by npm",
+            "managed by bun",
+            "managed by pnpm",
+            "managed by Vite+",
+            "managed package root",
+        ] {
+            assert!(details.get(key).is_none(), "unexpected detail: {key}");
+        }
         assert_eq!(report["checks"]["runtime.search"]["status"], "ok");
         assert_eq!(
             report["checks"]["runtime.search"]["details"]["search command path"],
@@ -630,8 +636,6 @@ async fn feedback_with_logs_does_not_execute_path_helpers() -> Result<()> {
     let path = fixture.path.to_string_lossy();
     let marker = fixture.marker.to_string_lossy();
     let home = fixture.root.path().to_string_lossy();
-    let package_root = fixture.workspace.join("node_modules/@openai/codex");
-    let package_root = package_root.to_string_lossy();
     let mut app_server = TestAppServer::builder()
         .with_program(&fixture.program)
         .with_codex_home(&fixture.home)
@@ -643,8 +647,6 @@ async fn feedback_with_logs_does_not_execute_path_helpers() -> Result<()> {
             ("PATH", Some(path.as_ref())),
             ("HOME", Some(home.as_ref())),
             ("CODEX_TEST_HELPER_MARKER", Some(marker.as_ref())),
-            ("CODEX_MANAGED_BY_NPM", Some("1")),
-            ("CODEX_MANAGED_PACKAGE_ROOT", Some(package_root.as_ref())),
             ("ZELLIJ", Some("0")),
             ("ZELLIJ_VERSION", None),
             ("TMUX", None),

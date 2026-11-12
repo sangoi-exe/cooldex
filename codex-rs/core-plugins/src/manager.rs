@@ -597,7 +597,6 @@ pub struct PluginsManager {
     restriction_product: Option<Product>,
     auth_manager: Arc<AuthManager>,
     analytics_events_client: RwLock<Option<AnalyticsEventsClient>>,
-    plugin_install_source: PluginInstallSource,
 }
 
 #[derive(Clone)]
@@ -770,13 +769,7 @@ impl PluginsManager {
             restriction_product,
             auth_manager,
             analytics_events_client: RwLock::new(None),
-            plugin_install_source: PluginInstallSource::Manual,
         }
-    }
-
-    pub fn with_plugin_install_source(mut self, source: PluginInstallSource) -> Self {
-        self.plugin_install_source = source;
-        self
     }
 
     pub fn auth_mode(&self) -> Option<AuthMode> {
@@ -2428,7 +2421,7 @@ impl PluginsManager {
         if let Some(analytics_events_client) = analytics_events_client {
             analytics_events_client.track_plugin_install_failed(
                 plugin,
-                self.plugin_install_source,
+                PluginInstallSource::Manual,
                 error_type.to_string(),
                 sub_error_type,
             );

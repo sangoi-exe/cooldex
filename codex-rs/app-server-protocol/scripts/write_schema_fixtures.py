@@ -38,7 +38,7 @@ def main() -> None:
     if args.prettier:
         env["CODEX_APP_SERVER_SCHEMA_PRETTIER"] = str(args.prettier)
 
-    # Merge-safety anchor: generation invokes the current ignored-test owner through the guard.
+    # Merge-safety anchor: JSON, TypeScript, and precomputed exports use the guarded native generator, not an SDK tail.
     subprocess.run(
         [
             str(workspace_root.parent / "scripts" / "cargo-guard.sh"),
@@ -56,31 +56,6 @@ def main() -> None:
         env=env,
         check=True,
     )
-
-    # Scratch exports and experimental-only bundles do not update checked-in SDK code.
-    if (
-        not args.experimental
-        and schema_root.resolve() == repository_schema_root.resolve()
-    ):
-        sdk_root = workspace_root.parent / "sdk" / "python"
-        subprocess.run(
-            [
-                "uv",
-                "run",
-                "--project",
-                str(sdk_root),
-                "--frozen",
-                "--only-group",
-                "test",
-                "python",
-                str(sdk_root / "scripts" / "update_sdk_artifacts.py"),
-                "generate-types",
-                "--schema-dir",
-                str(schema_root / "json"),
-            ],
-            cwd=workspace_root,
-            check=True,
-        )
 
 
 if __name__ == "__main__":

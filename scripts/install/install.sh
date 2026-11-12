@@ -485,36 +485,28 @@ release_asset_digest() {
   printf '%s\n' "$digest"
 }
 
+# Merge-safety anchor: standalone installs require the native package and checksum assets, not npm platform archives.
 select_release_assets() {
   package_asset="codex-package-$vendor_target.tar.gz"
   checksum_asset="codex-package_SHA256SUMS"
   download_fallback_url=""
   checksum_fallback_url=""
 
-  if release_asset_exists "$package_asset" &&
-    release_asset_exists "$checksum_asset"; then
-    install_layout="package"
-    asset="$package_asset"
-  elif release_asset_exists "codex-npm-$npm_tag-$resolved_version.tgz"; then
-    install_layout="legacy-platform-npm"
-    asset="codex-npm-$npm_tag-$resolved_version.tgz"
-  else
-    echo "Could not find Codex package or platform npm release assets for Codex $resolved_version." >&2
+  if ! release_asset_exists "$package_asset" ||
+    ! release_asset_exists "$checksum_asset"; then
+    echo "Could not find Codex package and checksum release assets for Codex $resolved_version." >&2
     return 1
   fi
+  asset="$package_asset"
 
   if [ "$release_source" = "releases.openai.com" ]; then
     download_url="$(releases_url_for_asset "$asset" "$resolved_version")"
     download_fallback_url="$(release_url_for_asset "$asset" "$resolved_version")"
-    if [ "$install_layout" = "package" ]; then
-      checksum_url="$(releases_url_for_asset "$checksum_asset" "$resolved_version")"
-      checksum_fallback_url="$(release_url_for_asset "$checksum_asset" "$resolved_version")"
-    fi
+    checksum_url="$(releases_url_for_asset "$checksum_asset" "$resolved_version")"
+    checksum_fallback_url="$(release_url_for_asset "$checksum_asset" "$resolved_version")"
   else
     download_url="$(release_url_for_asset "$asset" "$resolved_version")"
-    if [ "$install_layout" = "package" ]; then
-      checksum_url="$(release_url_for_asset "$checksum_asset" "$resolved_version")"
-    fi
+    checksum_url="$(release_url_for_asset "$checksum_asset" "$resolved_version")"
   fi
 }
 
@@ -755,7 +747,8 @@ release_install_lock() {
   if [ "$lock_kind" = "mkdir" ]; then
     rm -rf "$LOCK_DIR" 2>/dev/null || true
   elif [ "$lock_kind" = "flock" ] || [ "$lock_kind" = "lockf" ]; then
-    exec 9>&- 2>/dev/null || true
+    # Merge-safety anchor: releasing the lock must not redirect the installer's later diagnostics.
+    exec 9>&- || true
   fi
   lock_kind=""
 }
@@ -1094,22 +1087,18 @@ detect_conflicting_install() {
   warn "Multiple managed Codex installs can be ambiguous because PATH order decides which one runs."
 }
 
+# Merge-safety anchor: npm and Bun conflicts require manual resolution, not installer-driven removal.
 handle_conflicting_install() {
   if [ -z "$conflict_manager" ]; then
     return
   fi
 
-  case "$conflict_manager" in
-    brew)
-      uninstall_cmd="brew uninstall --cask codex"
-      ;;
-    bun)
-      uninstall_cmd="bun remove -g @openai/codex"
-      ;;
-    *)
-      uninstall_cmd="npm uninstall -g @openai/codex"
-      ;;
-  esac
+  if [ "$conflict_manager" != "brew" ]; then
+    warn "Leaving the existing $conflict_manager-managed Codex installed. PATH order will determine which codex runs; resolve the conflicting installation manually."
+    return
+  fi
+
+  uninstall_cmd="brew uninstall --cask codex"
 
   if prompt_yes_no "Uninstall the existing $conflict_manager-managed Codex now?"; then
     step "Running: $uninstall_cmd"
@@ -1148,73 +1137,33 @@ install_package_release() {
   mv "$stage_release" "$release_dir"
 }
 
-install_legacy_platform_npm_release() {
-  release_dir="$1"
-  archive_path="$2"
-  target="$3"
-  stage_release="$RELEASES_DIR/.staging.$(basename "$release_dir").$$"
-  extract_dir="$tmp_dir/extract"
-  vendor_root="$extract_dir/package/vendor/$target"
-
-  mkdir -p "$RELEASES_DIR"
-  rm -rf "$stage_release" "$extract_dir"
-  mkdir -p "$stage_release/codex-resources" "$extract_dir"
-  tar -xzf "$archive_path" -C "$extract_dir"
-
-  cp "$vendor_root/codex/codex" "$stage_release/codex"
-  cp "$vendor_root/path/rg" "$stage_release/codex-resources/rg"
-  chmod 0755 "$stage_release/codex" "$stage_release/codex-resources/rg"
-  if [ -f "$vendor_root/codex-resources/bwrap" ]; then
-    cp "$vendor_root/codex-resources/bwrap" "$stage_release/codex-resources/bwrap"
-    chmod 0755 "$stage_release/codex-resources/bwrap"
-  fi
-
-  if [ -e "$release_dir" ] || [ -L "$release_dir" ]; then
-    rm -rf "$release_dir"
-  fi
-  mv "$stage_release" "$release_dir"
-}
-
 release_dir_is_complete() {
   release_dir="$1"
   expected_version="$2"
   expected_target="$3"
-  layout="$4"
 
   [ -d "$release_dir" ] &&
     [ "$(basename "$release_dir")" = "$expected_version-$expected_target" ] ||
     return 1
 
-  case "$layout" in
-    package)
-      [ -f "$release_dir/codex-package.json" ] &&
-        [ -x "$release_dir/bin/codex" ] &&
-        [ -x "$release_dir/bin/codex-code-mode-host" ] &&
-        [ -x "$release_dir/codex" ] &&
-        [ -x "$release_dir/codex-path/rg" ] ||
-        return 1
-      # Older canonical packages do not advertise or contain the executor.
-      if grep -Eq '"execServer"[[:space:]]*:' "$release_dir/codex-package.json"; then
-        [ -x "$release_dir/bin/codex-exec-server" ] || return 1
-      fi
-      ;;
-    legacy-platform-npm)
-      [ -x "$release_dir/codex" ] &&
-        [ -x "$release_dir/codex-resources/rg" ] ||
-        return 1
-      ;;
-    *)
-      return 1
-      ;;
-  esac
+  [ -f "$release_dir/codex-package.json" ] &&
+    [ -x "$release_dir/bin/codex" ] &&
+    [ -x "$release_dir/bin/codex-code-mode-host" ] &&
+    [ -x "$release_dir/codex" ] &&
+    [ -x "$release_dir/codex-path/rg" ] ||
+    return 1
+  # Older canonical packages do not advertise or contain the executor.
+  if grep -Eq '"execServer"[[:space:]]*:' "$release_dir/codex-package.json"; then
+    [ -x "$release_dir/bin/codex-exec-server" ] || return 1
+  fi
 
-  case "$layout:$expected_target" in
-    package:*linux* | legacy-platform-npm:*linux*)
+  case "$expected_target" in
+    *linux*)
       [ -x "$release_dir/codex-resources/bwrap" ] || return 1
       ;;
   esac
 
-  installed_version="$(version_from_binary "$release_dir/bin/codex" || version_from_binary "$release_dir/codex" || true)"
+  installed_version="$(version_from_binary "$release_dir/bin/codex" || true)"
   [ "$installed_version" = "$expected_version" ]
 }
 
@@ -1225,23 +1174,11 @@ update_current_link() {
   replace_path_with_symlink "$CURRENT_LINK" "$release_dir" "$tmp_link"
 }
 
-release_codex_relative_path() {
-  release_dir="$1"
-
-  if [ -x "$release_dir/bin/codex" ]; then
-    printf 'bin/codex\n'
-  else
-    printf 'codex\n'
-  fi
-}
-
 update_visible_command() {
   release_dir="$1"
   mkdir -p "$BIN_DIR"
   tmp_link="$BIN_DIR/.codex.$$"
-  codex_relative_path="$(release_codex_relative_path "$release_dir")"
-
-  replace_path_with_symlink "$BIN_PATH" "$CURRENT_LINK/$codex_relative_path" "$tmp_link"
+  replace_path_with_symlink "$BIN_PATH" "$CURRENT_LINK/bin/codex" "$tmp_link"
 
   if [ "$os" = "darwin" ] && [ -x "$release_dir/bin/codex-code-mode-host" ]; then
     replace_path_with_symlink \
@@ -1256,7 +1193,7 @@ update_visible_command() {
 
 verify_visible_command() {
   "$BIN_PATH" --version >/dev/null
-  if [ "$os" = "darwin" ] && [ "$install_layout" = "package" ]; then
+  if [ "$os" = "darwin" ]; then
     [ -x "$CODE_MODE_HOST_BIN_PATH" ]
   fi
 }
@@ -1300,21 +1237,17 @@ fi
 
 if [ "$os" = "darwin" ]; then
   if [ "$arch" = "aarch64" ]; then
-    npm_tag="darwin-arm64"
     vendor_target="aarch64-apple-darwin"
     platform_label="macOS (Apple Silicon)"
   else
-    npm_tag="darwin-x64"
     vendor_target="x86_64-apple-darwin"
     platform_label="macOS (Intel)"
   fi
 else
   if [ "$arch" = "aarch64" ]; then
-    npm_tag="linux-arm64"
     vendor_target="aarch64-unknown-linux-musl"
     platform_label="Linux (ARM64)"
   else
-    npm_tag="linux-x64"
     vendor_target="x86_64-unknown-linux-musl"
     platform_label="Linux (x64)"
   fi
@@ -1409,7 +1342,7 @@ if [ "${CODEX_INSTALL_IF_LATEST:-}" = "1" ] || [ "${CODEX_INSTALL_IF_CURRENT:-}"
 fi
 cleanup_stale_install_artifacts
 
-if ! release_dir_is_complete "$release_dir" "$resolved_version" "$vendor_target" "$install_layout"; then
+if ! release_dir_is_complete "$release_dir" "$resolved_version" "$vendor_target"; then
   if [ -e "$release_dir" ] || [ -L "$release_dir" ]; then
     if [ "$DAEMON_ONLY" = "1" ]; then
       echo "Refusing to overwrite existing daemon release $release_dir." >&2
@@ -1422,30 +1355,19 @@ if ! release_dir_is_complete "$release_dir" "$resolved_version" "$vendor_target"
   checksum_path="$tmp_dir/$checksum_asset"
 
   step "Downloading Codex CLI"
-  if [ "$install_layout" = "package" ]; then
-    checksum_digest="$(release_asset_digest "$checksum_asset")"
-    download_file_with_fallback "$checksum_url" "$checksum_fallback_url" "$checksum_path" "$checksum_digest" "$checksum_asset" "$asset"
-    expected_digest="$(package_archive_digest "$asset" "$checksum_path")"
-  else
-    expected_digest="$(release_asset_digest "$asset")"
-  fi
+  checksum_digest="$(release_asset_digest "$checksum_asset")"
+  download_file_with_fallback "$checksum_url" "$checksum_fallback_url" "$checksum_path" "$checksum_digest" "$checksum_asset" "$asset"
+  expected_digest="$(package_archive_digest "$asset" "$checksum_path")"
   download_file_with_fallback "$download_url" "$download_fallback_url" "$archive_path" "$expected_digest" "$asset"
 
   step "Installing standalone package to $release_dir"
-  if [ "$install_layout" = "package" ]; then
-    install_package_release "$release_dir" "$archive_path"
-  else
-    install_legacy_platform_npm_release "$release_dir" "$archive_path" "$vendor_target"
-  fi
+  install_package_release "$release_dir" "$archive_path"
 fi
-if ! release_dir_is_complete "$release_dir" "$resolved_version" "$vendor_target" "$install_layout"; then
+if ! release_dir_is_complete "$release_dir" "$resolved_version" "$vendor_target"; then
   echo "Installed Codex command did not report expected version $resolved_version." >&2
   exit 1
 fi
-installed_codex="$release_dir/codex"
-if [ "$install_layout" = "package" ]; then
-  installed_codex="$release_dir/bin/codex"
-fi
+installed_codex="$release_dir/bin/codex"
 if [ "$DAEMON_ONLY" = "1" ] && [ "${CODEX_INSTALL_DEFER_SELECTION:-0}" != "1" ]; then
   if ! "$installed_codex" app-server daemon pid-update-loop --check-package-ownership >/dev/null 2>&1; then
     echo "The production release does not support daemon-owned packages; the current selection was left unchanged." >&2

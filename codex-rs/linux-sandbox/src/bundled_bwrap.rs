@@ -44,11 +44,7 @@ pub fn find_bundled_bwrap_for_exe(
     env: impl Fn(&str) -> Option<OsString>,
 ) -> Option<AbsolutePathBuf> {
     let exe = std::fs::canonicalize(exe).ok()?;
-    let context = InstallContext::from_exe(
-        /*is_macos*/ false,
-        Some(&exe),
-        /*method_override*/ None,
-    );
+    let context = InstallContext::from_exe(/*is_macos*/ false, Some(&exe));
     find_program(&context, &exe, command_cwd, env)
 }
 
@@ -126,11 +122,9 @@ fn legacy_candidates_for_exe(exe: &Path, bazel_candidate: Option<PathBuf>) -> Ve
         return Vec::new();
     };
 
+    // Merge-safety anchor: native package resources use the install context; legacy discovery excludes the npm vendor-parent layout.
     let mut candidates = Vec::new();
     candidates.push(exe_dir.join("codex-resources").join("bwrap"));
-    if let Some(package_target_dir) = exe_dir.parent() {
-        candidates.push(package_target_dir.join("codex-resources").join("bwrap"));
-    }
     candidates.push(exe_dir.join("bwrap"));
     if let Some(path) = bazel_candidate {
         candidates.push(path);

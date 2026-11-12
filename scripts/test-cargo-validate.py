@@ -6466,10 +6466,10 @@ class CargoValidateTests(unittest.TestCase):
     def test_unmapped_durable_paths_fail_loudly_for_plan_and_verify(self) -> None:
         for file_path in (
             ".github/workflows/unmapped.yml",
+            ".github/actions/unmapped/action.yml",
             "scripts/test-unmapped-env.sh",
+            "scripts/codex_package/unmapped.py",
             "scripts/install/unmapped.sh",
-            "sdk/python/unmapped.py",
-            "sdk/typescript/src/unmapped.ts",
             "codex-rs/.cargo/unmapped.toml",
             "tools/argument-comment-lint/unmapped.py",
         ):
@@ -6523,14 +6523,11 @@ class CargoValidateTests(unittest.TestCase):
             "scripts/AGENTS.md",
             ".github/workflows/rust-release-prepare.yml",
             "scripts/check-module-bazel-lock.sh",
-            "sdk/python/scripts/update_sdk_artifacts.py",
-            "sdk/python/src/openai_codex/generated/notification_registry.py",
-            "sdk/python/src/openai_codex/generated/v2_all.py",
-            "sdk/python/tests/test_artifact_workflow_and_binaries.py",
+            "codex-rs/app-server-protocol/scripts/write_schema_fixtures.py",
         )
         file_args = [argument for path in paths for argument in ("--file", path)]
 
-        for path in (paths[0], paths[1], paths[2], paths[-1]):
+        for path in paths[:3]:
             with self.subTest(path=path):
                 classification_only_plan = self.plan_json(
                     "--file", path, "--mode", "standard"
@@ -6538,12 +6535,13 @@ class CargoValidateTests(unittest.TestCase):
                 self.assertEqual([path], classification_only_plan["changed_files"])
                 self.assertEqual([], self.command_lines(classification_only_plan))
 
-        schema_paths = paths[4:7]
-        schema_file_args = [
-            argument for path in schema_paths for argument in ("--file", path)
-        ]
-        prep_plan = self.action_json("prep-plan", *schema_file_args, "--mode", "full")
-        self.assertEqual(list(schema_paths), prep_plan["changed_files"])
+        schema_path = paths[4]
+        prep_plan = self.action_json(
+            "prep-plan", "--file", schema_path, "--mode", "full"
+        )
+        self.assertEqual([schema_path], prep_plan["changed_files"])
+        self.assertEqual(["codex-app-server-protocol"], prep_plan["selected_packages"])
+        self.assertEqual(["app_server_protocol"], prep_plan["selected_surfaces"])
         self.assertEqual(
             [["just", "write-app-server-schema"]], self.command_lines(prep_plan)
         )
@@ -6605,8 +6603,6 @@ class CargoValidateTests(unittest.TestCase):
             "bazel/rules/runtime_package.bzl",
             "bazel/rules/schema_bundle.bzl",
             "bazel/schema/BUILD.bazel",
-            "bazel/schema/tools/BUILD.bazel",
-            "bazel/schema/tools/python_codegen.py",
             "bazel/tools/BUILD.bazel",
             "bazel/tools/dsymutil",
             "codex-rs/BUILD.bazel",
@@ -6625,7 +6621,6 @@ class CargoValidateTests(unittest.TestCase):
             "patches/v8_bazel_rules.patch",
             "patches/v8_module_deps.patch",
             "patches/v8_source_portability.patch",
-            "sdk/python/BUILD.bazel",
             "third_party/v8/BUILD.bazel",
             "third_party/v8/abseil.BUILD.bazel",
             "third_party/v8/abseil_repository.bzl",
@@ -6727,6 +6722,9 @@ class CargoValidateTests(unittest.TestCase):
         for file_path in (
             ".codespellignore",
             ".gitattributes",
+            ".gitignore",
+            ".prettierignore",
+            ".github/ISSUE_TEMPLATE/3-cli.yml",
             ".github/actions/build-bazel-package-binaries/action.yml",
             ".github/actions/build-bazel-release/action.yml",
             ".github/actions/build-cargo-package-binaries/action.yml",
@@ -6737,11 +6735,9 @@ class CargoValidateTests(unittest.TestCase):
             ".github/actions/run-argument-comment-lint/action.yml",
             ".github/actions/setup-bazel-ci/action.yml",
             ".github/actions/setup-ci/action.yml",
-            ".github/actions/setup-python-release-tools/action.yml",
-            ".github/actions/setup-python-release-tools/pyproject.toml",
-            ".github/actions/setup-python-release-tools/uv.lock",
             ".github/actions/setup-rusty-v8/action.yml",
             ".github/actions/windows-code-sign/action.yml",
+            ".github/blob-size-allowlist.txt",
             ".github/scripts/build-codex-package-archive.sh",
             ".github/scripts/check_github_canary.py",
             ".github/scripts/compute-bazel-windows-path.ps1",
@@ -6752,7 +6748,6 @@ class CargoValidateTests(unittest.TestCase):
             ".github/scripts/macos-signing/sign_macos_cli_package.py",
             ".github/scripts/macos-signing/sign_macos_code.sh",
             ".github/scripts/macos-signing/test_sign_macos_cli_package.py",
-            ".github/scripts/npm_alpha_tag.py",
             ".github/scripts/publish_r2_release.py",
             ".github/scripts/releases.py",
             ".github/scripts/resolve_exec_server_releases.py",
@@ -6773,11 +6768,7 @@ class CargoValidateTests(unittest.TestCase):
             ".github/workflows/blocking-ci.yml",
             ".github/workflows/cargo-deny.yml",
             ".github/workflows/issue-labeler.yml",
-            ".github/workflows/python-runtime-build.yml",
-            ".github/workflows/python-runtime-release.yml",
-            ".github/workflows/python-sdk-build.yml",
-            ".github/workflows/python-sdk-cli-release.yml",
-            ".github/workflows/python-sdk-release.yml",
+            ".github/workflows/mcp-conformance.yml",
             ".github/workflows/r2-release.yml",
             ".github/workflows/repo-checks.yml",
             ".github/workflows/rust-ci-full.yml",
@@ -6788,31 +6779,29 @@ class CargoValidateTests(unittest.TestCase):
             ".github/workflows/rust-release-provisioned-macos.yml",
             ".github/workflows/rust-release-windows.yml",
             ".github/workflows/rusty-v8-release.yml",
-            ".github/workflows/sdk.yml",
             ".github/workflows/v8-canary.yml",
             ".nvmrc",
-            "codex-cli/bin/codex.js",
-            "codex-cli/scripts/README.md",
-            "codex-cli/scripts/build_npm_package.py",
-            "codex-cli/tests/exit-status.test.mjs",
-            "codex-cli/tests/test_build_npm_package.py",
             "codex-rs/.cargo/audit.toml",
             "codex-rs/deny.toml",
             "codex-rs/docs/bazel.md",
             "codex-rs/docs/protocol_v1.md",
             "codex-rs/responses-api-proxy/README.md",
-            "codex-rs/responses-api-proxy/npm/bin/codex-responses-api-proxy.js",
             "codex-rs/rust-toolchain.toml",
             "codex-rs/scripts/setup-windows.ps1",
             "package.json",
             "pnpm-lock.yaml",
+            "pnpm-workspace.yaml",
+            "ruff.toml",
             "scripts/codex_package/README.md",
             "scripts/codex_package/cargo.py",
             "scripts/codex_package/cli.py",
             "scripts/codex_package/dotslash.py",
             "scripts/codex_package/layout.py",
             "scripts/codex_package/smoke_tests/fixtures.py",
+            "scripts/codex_package/smoke_tests/mock_responses.py",
+            "scripts/codex_package/smoke_tests/pyproject.toml",
             "scripts/codex_package/smoke_tests/test_codex_package.py",
+            "scripts/codex_package/smoke_tests/uv.lock",
             "scripts/codex_package/symbols.py",
             "scripts/codex_package/targets.py",
             "scripts/codex_package/test_cargo.py",
@@ -6822,19 +6811,6 @@ class CargoValidateTests(unittest.TestCase):
             "scripts/install/test_install_sh.py",
             "scripts/mcp_conformance/README.md",
             "scripts/test-remote-env.sh",
-            "sdk/python/docs/api-reference.md",
-            "sdk/python/pyproject.toml",
-            "sdk/python/tests/requirements-uv.txt",
-            "sdk/python/tests/test_app_server_inputs.py",
-            "sdk/python/tests/test_app_server_turn_controls.py",
-            "sdk/python/tests/test_client_rpc_methods.py",
-            "sdk/python/tests/test_contract_generation.py",
-            "sdk/python/uv.lock",
-            "sdk/typescript/src/exec.ts",
-            "sdk/typescript/src/index.ts",
-            "sdk/typescript/src/thread.ts",
-            "sdk/typescript/src/turnOptions.ts",
-            "sdk/typescript/tests/run.test.ts",
             "tools/argument-comment-lint/Cargo.lock",
             "tools/argument-comment-lint/Cargo.toml",
             "tools/argument-comment-lint/README.md",
@@ -6844,6 +6820,7 @@ class CargoValidateTests(unittest.TestCase):
             "tools/argument-comment-lint/ui/uncommented_literal.stderr",
             "tools/argument-comment-lint/wrapper_common.py",
             "CHANGELOG.md",
+            "README.md",
             "third_party/v8/README.md",
             "third_party/v8/native_windows_link_probe.c",
         ):

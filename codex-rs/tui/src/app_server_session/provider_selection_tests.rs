@@ -131,8 +131,9 @@ async fn selected_profile_provider_is_explicit() -> Result<()> {
 }
 
 #[tokio::test]
-async fn required_provider_overrides_oss_history_selection() -> Result<()> {
+async fn required_provider_overrides_explicit_history_selection() -> Result<()> {
     let home = tempfile::tempdir()?;
+    write_provider_config(home.path())?;
     std::fs::write(
         home.path().join("requirements.toml"),
         "model_provider = 'openai'",
@@ -145,13 +146,13 @@ async fn required_provider_overrides_oss_history_selection() -> Result<()> {
             ),
         )
         .harness_overrides(ConfigOverrides {
-            model_provider: Some("ollama".into()),
+            model_provider: Some("client-provider".into()),
             ..Default::default()
         })
         .build()
         .await?;
     let mut server = crate::start_embedded_app_server_for_picker(&config).await?;
-    server.model_provider_override = Some("ollama".into());
+    server.model_provider_override = Some("client-provider".into());
     assert_eq!(config.model_provider_id, "openai");
     assert_eq!(
         server.history_model_provider(&config).await?,

@@ -102,14 +102,76 @@ class InstallShTest(unittest.TestCase):
         self.assertIn(f"Resolved version: {VERSION}", result.stdout)
 
     def test_json_like_strings_and_nested_fields_do_not_define_assets(self) -> None:
-        result, requests = run_installer(
-            VERSION, metadata_json=legacy_release_metadata_with_decoys()
-        )
+        for missing in ("package", "checksum"):
+            with self.subTest(missing=missing):
+                result, requests = run_installer(
+                    VERSION, metadata_json=release_metadata_with_decoys(missing=missing)
+                )
 
-        self.assertNotEqual(result.returncode, 0)
-        self.assertEqual(len(requests), 2)
-        self.assertIn("/codex-npm-", requests[1])
-        self.assertNotIn("codex-package_SHA256SUMS", requests[1])
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(
+                    requests,
+                    [
+                        "https://api.github.com/repos/sangoi-exe/cooldex/releases/tags/"
+                        f"rust-v{VERSION}"
+                    ],
+                )
+                self.assertIn(
+                    "Could not find Codex package and checksum", result.stderr
+                )
+
+    # Merge-safety anchor: an npm asset cannot substitute for either required native release asset.
+    def test_npm_asset_cannot_replace_native_package_or_checksum(self) -> None:
+        for present_native_asset in (None, "package", "checksum"):
+            with (
+                self.subTest(present_native_asset=present_native_asset),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                root = Path(temp_dir)
+                assets = [
+                    {
+                        "name": f"codex-npm-darwin-arm64-{VERSION}.tgz",
+                        "digest": f"sha256:{'a' * 64}",
+                    }
+                ]
+                if present_native_asset == "package":
+                    assets.append(
+                        {
+                            "name": "codex-package-aarch64-apple-darwin.tar.gz",
+                            "digest": f"sha256:{'b' * 64}",
+                        }
+                    )
+                elif present_native_asset == "checksum":
+                    assets.append(
+                        {
+                            "name": "codex-package_SHA256SUMS",
+                            "digest": f"sha256:{'b' * 64}",
+                        }
+                    )
+
+                result, requests = run_installer_in(
+                    root,
+                    VERSION,
+                    metadata_json=json.dumps(
+                        {"tag_name": f"rust-v{VERSION}", "assets": assets}
+                    ),
+                    force_macos=True,
+                )
+
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(
+                    "Could not find Codex package and checksum", result.stderr
+                )
+                self.assertEqual(
+                    requests,
+                    [
+                        "https://api.github.com/repos/sangoi-exe/cooldex/releases/tags/"
+                        f"rust-v{VERSION}"
+                    ],
+                )
+                self.assertFalse(
+                    (root / "codex-home/packages/standalone/current").exists()
+                )
 
     def test_macos_install_exposes_code_mode_host_beside_codex(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -137,29 +199,102 @@ class InstallShTest(unittest.TestCase):
             )
             self.assertTrue(os.access(host_path, os.X_OK))
 
-    # Merge-safety anchor: fresh standalone Cooldex installs use the validated release's config updater without altering existing entries or selecting a failed release.
-    def test_fresh_cooldex_install_initializes_config_with_release_principal(self) -> None:
-        for layout in ("package", "legacy"):
-            with self.subTest(layout=layout), tempfile.TemporaryDirectory() as temp_dir:
-                root = Path(temp_dir)
-                if layout == "package":
-                    archive, checksum, metadata = create_package_release(root)
-                    options = dict(archive_path=archive, checksum_path=checksum)
-                    codex_home = root / "codex-home"
-                    principal = "bin/codex"
-                else:
-                    archive, metadata = create_legacy_release(root)
-                    options = dict(legacy_archive_path=archive)
-                    codex_home = root / "home/.codex"
-                    principal = "codex"
+    def test_npm_and_bun_conflicts_leave_existing_install_for_manual_resolution(
+        self,
+    ) -> None:
+        for manager in ("npm", "bun"):
+            with (
+                self.subTest(manager=manager),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                root = Path(temp_dir) / (".bun" if manager == "bun" else "npm")
+                root.mkdir()
+                archive, checksum, metadata = create_package_release(root)
+                existing = root / "bin/codex"
+                existing.parent.mkdir()
+                original = "#!/usr/bin/env node\n// existing install\n"
+                write_executable(existing, original)
 
                 result, _ = run_installer_in(
                     root,
                     VERSION,
                     metadata_json=metadata,
+                    archive_path=archive,
+                    checksum_path=checksum,
                     force_macos=True,
-                    use_default_codex_home=layout == "legacy",
-                    **options,
+                    include_install_bin_in_path=True,
+                )
+
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn(
+                    f"Detected existing {manager}-managed Codex", result.stdout
+                )
+                self.assertIn(
+                    "resolve the conflicting installation manually", result.stderr
+                )
+                self.assertEqual(existing.read_text(), original)
+                self.assertIn(
+                    str(root / "install-bin"), (root / "home/.profile").read_text()
+                )
+
+    def test_conflict_handler_only_prompts_to_uninstall_homebrew(self) -> None:
+        function = (
+            INSTALL_SCRIPT.read_text()
+            .split("handle_conflicting_install() {", 1)[1]
+            .split("\n}\n", 1)[0]
+        )
+        function = "handle_conflicting_install() {" + function + "\n}\n"
+        for manager in ("npm", "bun", "brew"):
+            with self.subTest(manager=manager):
+                script = (
+                    "set -eu\n"
+                    "warn() { printf 'WARNING: %s\\n' \"$*\" >&2; }\n"
+                    "step() { printf '%s\\n' \"$*\"; }\n"
+                    "prompt_yes_no() { printf 'prompted\\n'; return 0; }\n"
+                    "sh() { printf 'uninstall: %s\\n' \"$*\"; }\n"
+                    f"conflict_manager={manager}\n"
+                    + function
+                    + "handle_conflicting_install\n"
+                )
+                result = subprocess.run(
+                    ["/bin/sh"], input=script, text=True, capture_output=True
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                if manager == "brew":
+                    self.assertIn("prompted", result.stdout)
+                    self.assertIn(
+                        "uninstall: -c brew uninstall --cask codex", result.stdout
+                    )
+                else:
+                    self.assertNotIn("prompted", result.stdout)
+                    self.assertNotIn("uninstall:", result.stdout)
+                    self.assertIn(
+                        "resolve the conflicting installation manually", result.stderr
+                    )
+
+    # Merge-safety anchor: fresh standalone Cooldex installs use the validated release's config updater without altering existing entries or selecting a failed release.
+    def test_fresh_cooldex_install_initializes_config_with_release_principal(
+        self,
+    ) -> None:
+        for use_default_codex_home in (False, True):
+            with (
+                self.subTest(use_default_codex_home=use_default_codex_home),
+                tempfile.TemporaryDirectory() as temp_dir,
+            ):
+                root = Path(temp_dir)
+                archive, checksum, metadata = create_package_release(root)
+                codex_home = root / (
+                    "home/.codex" if use_default_codex_home else "codex-home"
+                )
+
+                result, _ = run_installer_in(
+                    root,
+                    VERSION,
+                    metadata_json=metadata,
+                    archive_path=archive,
+                    checksum_path=checksum,
+                    force_macos=True,
+                    use_default_codex_home=use_default_codex_home,
                 )
 
                 self.assertEqual(result.returncode, 0, result.stderr)
@@ -169,10 +304,11 @@ class InstallShTest(unittest.TestCase):
                 )
                 self.assertEqual(
                     (root / "config-update.log").read_text().splitlines(),
-                    [str(release / principal), str(codex_home)],
+                    [str(release / "bin/codex"), str(codex_home)],
                 )
                 self.assertEqual(
-                    (codex_home / "config.toml").read_text(), "# config update fixture\n"
+                    (codex_home / "config.toml").read_text(),
+                    "# config update fixture\n",
                 )
 
     def test_existing_config_entries_are_not_initialized(self) -> None:
@@ -1115,16 +1251,17 @@ class InstallShTest(unittest.TestCase):
             )
             self.assertNotIn("installed successfully", result.stdout)
 
-    def test_releases_exact_legacy_fallback_reuses_offline_install(self) -> None:
+    def test_releases_exact_native_fallback_reuses_offline_install(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
-            archive_path, metadata_json = create_legacy_release(root)
+            archive_path, checksum_path, metadata_json = create_package_release(root)
 
             first_result, first_requests = run_installer_in(
                 root,
                 VERSION,
                 metadata_json=metadata_json,
-                legacy_archive_path=archive_path,
+                archive_path=archive_path,
+                checksum_path=checksum_path,
                 force_macos=True,
                 use_mirror=True,
                 releases_mode="channel_failure",
@@ -1138,7 +1275,9 @@ class InstallShTest(unittest.TestCase):
                     "https://api.github.com/repos/openai/codex/releases/tags/"
                     f"rust-v{VERSION}",
                     "https://github.com/openai/codex/releases/download/"
-                    f"rust-v{VERSION}/codex-npm-darwin-arm64-{VERSION}.tgz",
+                    f"rust-v{VERSION}/codex-package_SHA256SUMS",
+                    "https://github.com/openai/codex/releases/download/"
+                    f"rust-v{VERSION}/codex-package-aarch64-apple-darwin.tar.gz",
                 ],
             )
 
@@ -1192,7 +1331,6 @@ def run_installer_in(
     archive_path: Path | None = None,
     checksum_path: Path | None = None,
     releases_checksum_path: Path | None = None,
-    legacy_archive_path: Path | None = None,
     force_macos: bool = False,
     use_mirror: bool | None = None,
     releases_mode: str = "",
@@ -1203,6 +1341,7 @@ def run_installer_in(
     manual_update: bool = False,
     use_default_codex_home: bool = False,
     config_update_failure: bool = False,
+    include_install_bin_in_path: bool = False,
 ) -> tuple[subprocess.CompletedProcess[str], list[str]]:
     bin_dir = root / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -1289,14 +1428,6 @@ def run_installer_in(
                   exit 22
                 fi
                 ;;
-              https://github.com/sangoi-exe/cooldex/releases/download/*/codex-npm-*.tgz|\
-              https://github.com/openai/codex/releases/download/*/codex-npm-*.tgz)
-                if [ -n "$CODEX_TEST_LEGACY_ARCHIVE_PATH" ]; then
-                  cp "$CODEX_TEST_LEGACY_ARCHIVE_PATH" "$output"
-                else
-                  exit 22
-                fi
-                ;;
               *)
                 exit 22
                 ;;
@@ -1346,7 +1477,6 @@ def run_installer_in(
             "CODEX_TEST_RELEASES_CHECKSUM_PATH": str(
                 releases_checksum_path or checksum_path or ""
             ),
-            "CODEX_TEST_LEGACY_ARCHIVE_PATH": str(legacy_archive_path or ""),
             "CODEX_TEST_METADATA_FAILURE": "1" if metadata_failure else "0",
             "CODEX_TEST_METADATA_JSON": (
                 metadata_json if metadata_json is not None else release_metadata()
@@ -1363,7 +1493,11 @@ def run_installer_in(
             "CODEX_TEST_CONFIG_UPDATE_LOG": str(root / "config-update.log"),
             "CODEX_TEST_CONFIG_UPDATE_FAILURE": "1" if config_update_failure else "0",
             "HOME": str(home),
-            "PATH": f"{bin_dir}:/usr/bin:/bin",
+            "PATH": (
+                f"{bin_dir}:{root / 'install-bin'}:/usr/bin:/bin"
+                if include_install_bin_in_path
+                else f"{bin_dir}:/usr/bin:/bin"
+            ),
             "SHELL": "/bin/sh",
         }
     )
@@ -1465,33 +1599,6 @@ def create_package_release(
     return archive_path, checksum_path, metadata_json
 
 
-def create_legacy_release(root: Path) -> tuple[Path, str]:
-    package_dir = root / "legacy-package"
-    vendor_dir = package_dir / "package" / "vendor" / "aarch64-apple-darwin"
-    (vendor_dir / "codex").mkdir(parents=True)
-    (vendor_dir / "path").mkdir()
-    write_executable(
-        vendor_dir / "codex" / "codex",
-        fake_codex(VERSION),
-    )
-    write_executable(vendor_dir / "path" / "rg", "#!/bin/sh\nexit 0\n")
-
-    asset = f"codex-npm-darwin-arm64-{VERSION}.tgz"
-    archive_path = root / asset
-    with tarfile.open(archive_path, "w:gz") as archive:
-        archive.add(package_dir / "package", arcname="package")
-
-    archive_digest = hashlib.sha256(archive_path.read_bytes()).hexdigest()
-    metadata_json = json.dumps(
-        {
-            "assets": [{"name": asset, "digest": f"sha256:{archive_digest}"}],
-            "tag_name": f"rust-v{VERSION}",
-        },
-        indent=2,
-    )
-    return archive_path, metadata_json
-
-
 def fake_codex(version: str) -> str:
     return (
         "#!/bin/sh\n"
@@ -1548,19 +1655,34 @@ def asset_metadata(name: str, digest: str, *, reorder: bool) -> dict[str, str]:
     return {"name": name, "digest": digest}
 
 
-def legacy_release_metadata_with_decoys() -> str:
+def release_metadata_with_decoys(*, missing: str) -> str:
     fake_digest = f"sha256:{'0' * 64}"
     assets = [
         {
             "metadata": {
-                "name": "codex-package-x86_64-unknown-linux-musl.tar.gz",
+                "name": (
+                    f"codex-package-{target}.tar.gz"
+                    if missing == "package"
+                    else "codex-package_SHA256SUMS"
+                ),
                 "digest": fake_digest,
             },
             "digest": f"sha256:{'c' * 64}",
-            "name": f"codex-npm-{target}-{VERSION}.tgz",
+            "name": (
+                f"unrelated-{target}"
+                if missing == "package"
+                else f"codex-package-{target}.tar.gz"
+            ),
         }
-        for target in ("darwin-arm64", "darwin-x64", "linux-arm64", "linux-x64")
+        for target in (
+            "aarch64-apple-darwin",
+            "x86_64-apple-darwin",
+            "aarch64-unknown-linux-musl",
+            "x86_64-unknown-linux-musl",
+        )
     ]
+    if missing == "package":
+        assets.append({"name": "codex-package_SHA256SUMS", "digest": fake_digest})
     return json.dumps(
         {
             "body": (

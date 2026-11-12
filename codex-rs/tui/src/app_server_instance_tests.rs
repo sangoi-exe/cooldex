@@ -611,10 +611,21 @@ async fn instance_child_propagates_psp_feature_override_to_child_argv() -> Resul
 
 #[tokio::test]
 #[serial(app_server_instance)]
-async fn instance_child_replays_parent_cwd_profile_and_resolved_oss_provider_before_startup()
+async fn instance_child_replays_parent_cwd_profile_and_provider_override_before_startup()
 -> Result<()> {
     let home = TempDir::new()?;
     write_instance_config(home.path())?;
+    std::fs::write(
+        home.path().join("work.config.toml"),
+        r#"[tui]
+app_server_mode = "instance_child"
+[model_providers.test-provider]
+name = "Test provider"
+base_url = "http://127.0.0.1:9/v1"
+wire_api = "responses"
+requires_openai_auth = false
+"#,
+    )?;
     let cwd = home.path().join("project");
     std::fs::create_dir(&cwd)?;
     let capture_path = home.path().join("instance-child-argv.txt");
@@ -624,7 +635,7 @@ async fn instance_child_replays_parent_cwd_profile_and_resolved_oss_provider_bef
     launch.cwd = absolute(&cwd)?;
     launch
         .raw_config_overrides
-        .push("model_provider=\"ollama\"".to_string());
+        .push("model_provider=\"test-provider\"".to_string());
     launch.profile = Some("work".parse()?);
 
     let started = AppServerInstance::start(launch).await?;
@@ -638,8 +649,8 @@ async fn instance_child_replays_parent_cwd_profile_and_resolved_oss_provider_bef
         .expect("instance child subcommand");
     let provider_override_index = args
         .windows(2)
-        .position(|window| window == ["-c", "model_provider=\"ollama\""])
-        .expect("resolved OSS provider should be forwarded to the child");
+        .position(|window| window == ["-c", "model_provider=\"test-provider\""])
+        .expect("provider override should be forwarded to the child");
     let profile_index = args
         .windows(2)
         .position(|window| window == ["-p", "work"])

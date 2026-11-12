@@ -70,7 +70,7 @@ pub struct ConfigProfile {
     // Injects known feature keys into the schema and forbids unknown keys.
     #[schemars(schema_with = "crate::schema::features_schema")]
     pub features: Option<FeaturesToml>,
-    pub oss_provider: Option<String>,
+    // Merge-safety anchor: profiles do not restore the retired local-provider preference.
 }
 
 /// TUI settings supported inside a named profile.

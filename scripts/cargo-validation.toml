@@ -597,7 +597,6 @@ patterns = [
   "codex-rs/ext/queue/**",
   "codex-rs/ext/skills/**",
   "codex-rs/ext/web-search/**",
-  "codex-rs/external-agent-migration/**",
   "codex-rs/external-agent-sessions/**",
   "codex-rs/feedback/**",
   "codex-rs/file-watcher/**",
@@ -680,7 +679,7 @@ flags = ["runtime"]
 # Merge-safety anchor: WSL runtime and test preparation are explicit for
 # Linux/Unix package owners in every mode; voice source remains explicitly
 # classified even though the defaults policy excludes its validation.
-# Diagnostics/proxy Rust owners are scoped so documentation/npm inputs remain classification-only.
+# Diagnostics/proxy Rust owners are scoped so documentation inputs remain classification-only.
 [[path_rules]]
 patterns = [
   "codex-rs/diagnostics/Cargo.toml",
@@ -756,8 +755,6 @@ patterns = [
   "bazel/rules/runtime_package.bzl",
   "bazel/rules/schema_bundle.bzl",
   "bazel/schema/BUILD.bazel",
-  "bazel/schema/tools/BUILD.bazel",
-  "bazel/schema/tools/python_codegen.py",
   "bazel/tools/BUILD.bazel",
   "bazel/tools/dsymutil",
   "codex-rs/BUILD.bazel",
@@ -778,7 +775,6 @@ patterns = [
   "patches/v8_bazel_rules.patch",
   "patches/v8_module_deps.patch",
   "patches/v8_source_portability.patch",
-  "sdk/python/BUILD.bazel",
   "third_party/v8/BUILD.bazel",
   "third_party/v8/abseil.BUILD.bazel",
   "third_party/v8/abseil_repository.bzl",
@@ -836,6 +832,7 @@ patterns = ["AGENTS.md", "scripts/AGENTS.md"]
 [[path_rules]]
 patterns = [
   ".codespellignore",
+  ".github/ISSUE_TEMPLATE/3-cli.yml",
   ".github/actions/build-bazel-package-binaries/action.yml",
   ".github/actions/build-bazel-release/action.yml",
   ".github/actions/build-cargo-package-binaries/action.yml",
@@ -846,11 +843,9 @@ patterns = [
   ".github/actions/run-argument-comment-lint/action.yml",
   ".github/actions/setup-bazel-ci/action.yml",
   ".github/actions/setup-ci/action.yml",
-  ".github/actions/setup-python-release-tools/action.yml",
-  ".github/actions/setup-python-release-tools/pyproject.toml",
-  ".github/actions/setup-python-release-tools/uv.lock",
   ".github/actions/setup-rusty-v8/action.yml",
   ".github/actions/windows-code-sign/action.yml",
+  ".github/blob-size-allowlist.txt",
   ".github/scripts/build-codex-package-archive.sh",
   ".github/scripts/check_github_canary.py",
   ".github/scripts/compute-bazel-windows-path.ps1",
@@ -861,7 +856,6 @@ patterns = [
   ".github/scripts/macos-signing/sign_macos_cli_package.py",
   ".github/scripts/macos-signing/sign_macos_code.sh",
   ".github/scripts/macos-signing/test_sign_macos_cli_package.py",
-  ".github/scripts/npm_alpha_tag.py",
   ".github/scripts/publish_r2_release.py",
   ".github/scripts/releases.py",
   ".github/scripts/resolve_exec_server_releases.py",
@@ -882,11 +876,7 @@ patterns = [
   ".github/workflows/blocking-ci.yml",
   ".github/workflows/cargo-deny.yml",
   ".github/workflows/issue-labeler.yml",
-  ".github/workflows/python-runtime-build.yml",
-  ".github/workflows/python-runtime-release.yml",
-  ".github/workflows/python-sdk-build.yml",
-  ".github/workflows/python-sdk-cli-release.yml",
-  ".github/workflows/python-sdk-release.yml",
+  ".github/workflows/mcp-conformance.yml",
   ".github/workflows/r2-release.yml",
   ".github/workflows/repo-checks.yml",
   ".github/workflows/rust-ci-full.yml",
@@ -898,7 +888,6 @@ patterns = [
   ".github/workflows/rust-release-provisioned-macos.yml",
   ".github/workflows/rust-release-windows.yml",
   ".github/workflows/rusty-v8-release.yml",
-  ".github/workflows/sdk.yml",
   ".github/workflows/v8-canary.yml",
 ]
 
@@ -912,15 +901,6 @@ patterns = ["codex-rs/rust-toolchain.toml"]
 # Native Windows bootstrap is accounted for without running setup or installing tools.
 [[path_rules]]
 patterns = ["codex-rs/scripts/setup-windows.ps1"]
-
-[[path_rules]]
-patterns = [
-  "sdk/typescript/src/exec.ts",
-  "sdk/typescript/src/index.ts",
-  "sdk/typescript/src/thread.ts",
-  "sdk/typescript/src/turnOptions.ts",
-  "sdk/typescript/tests/run.test.ts",
-]
 
 [[path_rules]]
 patterns = [
@@ -938,14 +918,15 @@ patterns = [
 [[path_rules]]
 patterns = [
   ".gitattributes",
+  ".gitignore",
+  ".prettierignore",
   "CHANGELOG.md",
-  "codex-cli/scripts/README.md",
+  "README.md",
   "codex-rs/docs/bazel.md",
   "codex-rs/docs/protocol_v1.md",
   "codex-rs/responses-api-proxy/README.md",
   "scripts/codex_package/README.md",
   "scripts/mcp_conformance/README.md",
-  "sdk/python/docs/api-reference.md",
   "third_party/v8/README.md",
 ]
 
@@ -953,19 +934,19 @@ patterns = [
 [[path_rules]]
 patterns = [
   ".nvmrc",
-  "codex-cli/bin/codex.js",
-  "codex-cli/scripts/build_npm_package.py",
-  "codex-cli/tests/exit-status.test.mjs",
-  "codex-cli/tests/test_build_npm_package.py",
-  "codex-rs/responses-api-proxy/npm/bin/codex-responses-api-proxy.js",
   "package.json",
   "pnpm-lock.yaml",
+  "pnpm-workspace.yaml",
+  "ruff.toml",
   "scripts/codex_package/cargo.py",
   "scripts/codex_package/cli.py",
   "scripts/codex_package/dotslash.py",
   "scripts/codex_package/layout.py",
   "scripts/codex_package/smoke_tests/fixtures.py",
+  "scripts/codex_package/smoke_tests/mock_responses.py",
+  "scripts/codex_package/smoke_tests/pyproject.toml",
   "scripts/codex_package/smoke_tests/test_codex_package.py",
+  "scripts/codex_package/smoke_tests/uv.lock",
   "scripts/codex_package/symbols.py",
   "scripts/codex_package/targets.py",
   "scripts/codex_package/test_cargo.py",
@@ -994,23 +975,6 @@ patterns = ["scripts/test-remote-env.sh"]
 [[path_rules]]
 patterns = ["scripts/check-module-bazel-lock.sh"]
 commands = ["bazel-lock-check"]
-
-[[path_rules]]
-patterns = ["sdk/python/scripts/update_sdk_artifacts.py", "sdk/python/src/openai_codex/generated/notification_registry.py", "sdk/python/src/openai_codex/generated/v2_all.py"]
-generators = ["write-app-server-schema"]
-
-# SDK dependency and test inputs are classified without claiming that the Rust planner runs Python SDK tests.
-[[path_rules]]
-patterns = [
-  "sdk/python/pyproject.toml",
-  "sdk/python/tests/requirements-uv.txt",
-  "sdk/python/tests/test_app_server_inputs.py",
-  "sdk/python/tests/test_app_server_turn_controls.py",
-  "sdk/python/tests/test_artifact_workflow_and_binaries.py",
-  "sdk/python/tests/test_client_rpc_methods.py",
-  "sdk/python/tests/test_contract_generation.py",
-  "sdk/python/uv.lock",
-]
 
 [[path_rules]]
 patterns = ["scripts/format.py"]

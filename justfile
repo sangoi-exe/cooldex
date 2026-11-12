@@ -54,7 +54,7 @@ app-server-test-client *args:
     CARGO_GUARD_RESOURCE_PROFILE="${CARGO_GUARD_RESOURCE_PROFILE:-build}" bash ../scripts/cargo-guard.sh cargo build --target-dir ./target -p codex-cli --bin codex
     CARGO_GUARD_RESOURCE_PROFILE="${CARGO_GUARD_RESOURCE_PROFILE:-build}" bash ../scripts/cargo-guard.sh cargo run -p codex-app-server-test-client -- --codex-bin ./target/debug/codex {args}
 
-# Format the justfile, Rust, Bazel/Starlark, Python SDK code, and Python scripts.
+# Format the justfile, Rust, Bazel/Starlark, and Python scripts.
 fmt:
     @{{ python }} ../scripts/format.py
 
@@ -279,7 +279,7 @@ build-for-release:
 write-config-schema:
     CARGO_GUARD_RESOURCE_PROFILE="${CARGO_GUARD_RESOURCE_PROFILE:-build}" bash ../scripts/cargo-guard.sh cargo run -p codex-config-schema --bin codex-write-config-schema
 
-# Regenerate app-server protocol schemas and the Python SDK derived from them.
+# Regenerate app-server protocol schemas.
 write-app-server-schema *args:
     CARGO_GUARD_RESOURCE_PROFILE="${CARGO_GUARD_RESOURCE_PROFILE:-build}" {{ python }} app-server-protocol/scripts/write_schema_fixtures.py {args}
 

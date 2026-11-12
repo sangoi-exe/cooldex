@@ -77,7 +77,6 @@ impl App {
             codex_install_context::InstallContext::from_exe(
                 cfg!(target_os = "macos"),
                 Some(path.as_path()),
-                /*method_override*/ None,
             )
             .package_layout
             .is_some()

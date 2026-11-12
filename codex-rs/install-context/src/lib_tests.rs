@@ -25,7 +25,6 @@ fn code_mode_host_program_prefers_package_resource_over_legacy_binary() -> std::
     let context = InstallContext::from_exe(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
     );
 
     assert_eq!(
@@ -51,7 +50,6 @@ fn code_mode_host_program_uses_package_resource_without_legacy_binary() -> std::
     let context = InstallContext::from_exe(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
     );
 
     assert_eq!(
@@ -78,7 +76,6 @@ fn code_mode_host_program_ignores_resource_directory_and_uses_legacy_binary() ->
     let context = InstallContext::from_exe(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
     );
 
     assert_eq!(
@@ -112,7 +109,6 @@ fn detects_standalone_install_from_release_layout() -> std::io::Result<()> {
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
         /*codex_home*/ Some(codex_home.path()),
     );
     assert_eq!(
@@ -158,7 +154,6 @@ fn standalone_rg_falls_back_when_resources_are_missing() -> std::io::Result<()> 
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
         /*codex_home*/ Some(codex_home.path()),
     );
     assert_eq!(context.rg_command(), default_rg_command());
@@ -208,7 +203,6 @@ fn detects_package_layout_independently_from_install_method() -> std::io::Result
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
         /*codex_home*/ None,
     );
     assert_eq!(
@@ -267,7 +261,6 @@ fn code_mode_host_program_accepts_symlinks_to_files() -> std::io::Result<()> {
     let context = InstallContext::from_exe(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
     );
 
     assert_eq!(
@@ -305,7 +298,6 @@ fn standalone_package_layout_keeps_standalone_install_method() -> std::io::Resul
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
         /*codex_home*/ Some(codex_home.path()),
     );
     assert_eq!(
@@ -338,35 +330,6 @@ fn standalone_package_layout_keeps_standalone_install_method() -> std::io::Resul
 }
 
 #[test]
-fn npm_managed_package_keeps_package_layout() -> std::io::Result<()> {
-    let package_dir = tempfile::tempdir()?;
-    let bin_dir = package_dir.path().join(BIN_DIRNAME);
-    let path_dir = package_dir.path().join(PATH_DIRNAME);
-    fs::create_dir_all(&bin_dir)?;
-    fs::create_dir_all(&path_dir)?;
-    fs::write(package_dir.path().join(PACKAGE_METADATA_FILENAME), "{}")?;
-    let exe_path = bin_dir.join(if cfg!(windows) { "codex.exe" } else { "codex" });
-    fs::write(&exe_path, "")?;
-    fs::write(path_dir.join(default_rg_command()), "")?;
-    let canonical_path_dir = AbsolutePathBuf::from_absolute_path(path_dir.canonicalize()?)?;
-
-    let context = InstallContext::from_exe(
-        /*is_macos*/ false,
-        /*current_exe*/ Some(&exe_path),
-        /*method_override*/ Some(InstallMethod::Npm),
-    );
-    assert_eq!(context.method, InstallMethod::Npm);
-    assert!(context.package_layout.is_some());
-    assert_eq!(
-        context.rg_command(),
-        canonical_path_dir
-            .join(default_rg_command())
-            .into_path_buf()
-    );
-    Ok(())
-}
-
-#[test]
 fn standalone_package_rg_falls_back_when_codex_path_is_missing() -> std::io::Result<()> {
     let package_dir = tempfile::tempdir()?;
     let bin_dir = package_dir.path().join(BIN_DIRNAME);
@@ -378,7 +341,6 @@ fn standalone_package_rg_falls_back_when_codex_path_is_missing() -> std::io::Res
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
         /*codex_home*/ None,
     );
     assert_eq!(context.rg_command(), default_rg_command());
@@ -404,7 +366,6 @@ fn bundled_file_lookups_ignore_directories() -> std::io::Result<()> {
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ false,
         /*current_exe*/ Some(&exe_path),
-        /*method_override*/ None,
         /*codex_home*/ None,
     );
     assert_eq!(
@@ -443,66 +404,10 @@ fn code_mode_host_program_falls_back_to_its_name_when_executable_is_unknown() {
 }
 
 #[test]
-fn package_manager_method_overrides_take_precedence() {
-    let vite_plus_context = InstallContext::from_exe(
-        /*is_macos*/ false,
-        /*current_exe*/ Some(Path::new("/tmp/codex")),
-        /*method_override*/ Some(InstallMethod::VitePlus),
-    );
-    assert_eq!(
-        vite_plus_context,
-        InstallContext {
-            method: InstallMethod::VitePlus,
-            package_layout: None,
-        }
-    );
-
-    let pnpm_context = InstallContext::from_exe(
-        /*is_macos*/ false,
-        /*current_exe*/ Some(Path::new("/tmp/codex")),
-        /*method_override*/ Some(InstallMethod::Pnpm),
-    );
-    assert_eq!(
-        pnpm_context,
-        InstallContext {
-            method: InstallMethod::Pnpm,
-            package_layout: None,
-        }
-    );
-
-    let npm_context = InstallContext::from_exe(
-        /*is_macos*/ false,
-        /*current_exe*/ Some(Path::new("/tmp/codex")),
-        /*method_override*/ Some(InstallMethod::Npm),
-    );
-    assert_eq!(
-        npm_context,
-        InstallContext {
-            method: InstallMethod::Npm,
-            package_layout: None,
-        }
-    );
-
-    let bun_context = InstallContext::from_exe(
-        /*is_macos*/ false,
-        /*current_exe*/ Some(Path::new("/tmp/codex")),
-        /*method_override*/ Some(InstallMethod::Bun),
-    );
-    assert_eq!(
-        bun_context,
-        InstallContext {
-            method: InstallMethod::Bun,
-            package_layout: None,
-        }
-    );
-}
-
-#[test]
 fn brew_is_detected_on_macos_prefixes() {
     let context = InstallContext::from_exe_with_codex_home(
         /*is_macos*/ true,
         /*current_exe*/ Some(Path::new("/opt/homebrew/bin/codex")),
-        /*method_override*/ None,
         /*codex_home*/ None,
     );
     assert_eq!(
