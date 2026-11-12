@@ -122,6 +122,7 @@ def python_scripts_formatter_group(*, check: bool) -> FormatterGroup:
 
 
 def formatter_groups(*, check: bool) -> tuple[FormatterGroup, ...]:
+    # Merge-safety anchor: Keep Python SDK formatting retired while retaining native and scripts formatting.
     return (
         just_formatter_group(check=check),
         rust_formatter_group(check=check),
