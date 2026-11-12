@@ -73,6 +73,36 @@ Disabling inherited global writable roots does not remove the working directory,
 
 When project-layer admission and effective trust differ, the TUI distinguishes them and uses the server's authoritative trust decision. An untrusted decision is not silently upgraded to trusted.
 
+<!-- Merge-safety anchor: fresh V2 child instructions select role content without replacing the inherited global default or full-history identity. -->
+### V2 child instruction files
+
+With MultiAgentV2 enabled, `subagent_instructions_file` supplies base instructions for a fresh child. You can set a global child default in `$CODEX_HOME/config.toml` and register a role with its own configuration file:
+
+```toml
+[features.multi_agent_v2]
+enabled = true
+subagent_instructions_file = "instructions/default-child.md"
+
+[agents.documentation_example]
+description = "Example role with its own child instructions."
+config_file = "agents/documentation-example.toml"
+```
+
+The separate role file, `$CODEX_HOME/agents/documentation-example.toml` in this example, can override the child default for fresh V2 children selecting that role:
+
+```toml
+[features.multi_agent_v2]
+subagent_instructions_file = "instructions/example-role-child.md"
+```
+
+The registered `config_file` is resolved relative to the `config.toml` that declares it. Both instruction-file paths above are resolved relative to the effective `CODEX_HOME`, not the role file's directory; absolute paths are also accepted. Each instruction file must be a nonempty UTF-8 file of at most 32 KiB and 10,000 estimated tokens. V2 must already be enabled in the parent configuration; a role file cannot enable it.
+
+For `spawn_agent` with `agent_type = "documentation_example"` and `fork_turns = "none"`, the role-selected instruction file's contents are the fresh child's base. Without a role-specific setting, a fresh child uses the global snapshot if configured, otherwise its selected model's default. Omitting `agent_type` on a fresh spawn still resolves the configured `default` role. The role override does not change the parent, siblings, or the global default inherited by fresh descendants; a descendant can select a role with its own override independently.
+
+The global instruction file is snapshotted when configuration is loaded; the role's instruction file is read when a fresh child selects that role. The born child's selected base and provenance remain fixed on follow-up turns and parent-owned unloaded-child reload, even if the file is rewritten or removed. A newly created child selecting that role reads the then-current role instruction file; an invalid configured role instruction file makes the role unavailable instead of falling back to the global default.
+
+With `fork_turns = "all"`, or with `fork_turns` omitted, a full-history V2 fork retains the invoking parent's captured identity instead of selecting a fresh child base; it cannot specify `agent_type`. These instruction-file settings do not change V1 behavior.
+
 ### Resume history and rollout compression
 
 The TUI retains its current resume view by default. Set the following preference to start a resumed transcript at the latest persisted compaction checkpoint:

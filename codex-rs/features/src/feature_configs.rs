@@ -397,7 +397,7 @@ pub struct MultiAgentV2ConfigToml {
     pub preserve_fork_prefix: Option<bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub multi_agent_mode_hint_text: Option<String>,
-    /// Base instructions loaded once for partial- and no-history V2 child sessions.
+    /// Base instructions for fresh V2 children. The global setting is snapshotted at config load as the child default; a role setting is snapshotted at spawn for that role's own child. The selected child base survives turns and reloads, while fresh descendants use the global default unless their own role overrides it. Relative paths resolve against CODEX_HOME.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subagent_instructions_file: Option<PathBuf>,
     #[serde(skip_serializing_if = "Option::is_none")]

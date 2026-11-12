@@ -3387,7 +3387,7 @@
           "type": "string"
         },
         "subagent_instructions_file": {
-          "description": "Base instructions loaded once for partial- and no-history V2 child sessions.",
+          "description": "Base instructions for fresh V2 children. The global setting is snapshotted at config load as the child default; a role setting is snapshotted at spawn for that role's own child. The selected child base survives turns and reloads, while fresh descendants use the global default unless their own role overrides it. Relative paths resolve against CODEX_HOME.",
           "type": "string"
         },
         "subagent_usage_hint_text": {

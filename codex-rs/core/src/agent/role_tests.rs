@@ -34,6 +34,24 @@ async fn test_config_with_cli_overrides(
     (home, config)
 }
 
+async fn test_config_with_global_subagent_instructions() -> (TempDir, Config) {
+    let home = TempDir::new().expect("create temp dir");
+    fs::write(home.path().join("global.md"), "Global child instructions")
+        .expect("write global instructions");
+    fs::write(
+        home.path().join("config.toml"),
+        "[features.multi_agent_v2]\nenabled = true\nsubagent_instructions_file = \"global.md\"\n",
+    )
+    .expect("write global config");
+    let config = ConfigBuilder::without_managed_config_for_tests()
+        .codex_home(home.path().to_path_buf())
+        .fallback_cwd(Some(home.path().to_path_buf()))
+        .build()
+        .await
+        .expect("load parent config");
+    (home, config)
+}
+
 async fn write_role_config(home: &TempDir, name: &str, contents: &str) -> PathBuf {
     let role_path = home.path().join(name);
     tokio::fs::write(&role_path, contents)
@@ -781,6 +799,113 @@ async fn apply_role_preserves_live_subagent_instruction_snapshot_without_rereadi
 }
 
 #[tokio::test]
+async fn apply_role_snapshots_instructions_relative_to_codex_home_without_projection() {
+    let (home, mut config) = test_config_with_global_subagent_instructions().await;
+    fs::create_dir(home.path().join("roles")).expect("create roles dir");
+    fs::write(home.path().join("role.md"), "Role child instructions")
+        .expect("write role instructions");
+    fs::write(home.path().join("roles/role.md"), "Wrong directory")
+        .expect("write role-directory decoy");
+    let role_path = write_role_config(
+        &home,
+        "roles/custom.toml",
+        "developer_instructions = \"Role developer instructions\"\n[features.multi_agent_v2]\nsubagent_instructions_file = \"role.md\"",
+    )
+    .await;
+    config.agent_roles.insert(
+        "custom".to_string(),
+        AgentRoleConfig {
+            config_file: Some(role_path),
+            ..Default::default()
+        },
+    );
+
+    let role_instructions = apply_role_to_config(&mut config, Some("custom"))
+        .await
+        .expect("role should apply");
+
+    assert_eq!(
+        role_instructions.as_deref(),
+        Some("Role child instructions")
+    );
+    assert_eq!(
+        config.multi_agent_v2.subagent_instructions.as_deref(),
+        Some("Global child instructions")
+    );
+    let role_layer = config
+        .config_layer_stack
+        .all_layers_low_to_high()
+        .rfind(|layer| layer.name == ConfigLayerSource::SessionFlags)
+        .expect("role should have a projected layer");
+    assert_eq!(role_layer.config.get("features"), None);
+    let projected = role_layer.config.to_string();
+    assert!(!projected.contains("role.md"));
+    assert!(!projected.contains("Role child instructions"));
+    assert_eq!(
+        config.developer_instructions.as_deref(),
+        Some("Role developer instructions")
+    );
+}
+
+#[tokio::test]
+async fn apply_file_only_role_returns_snapshot_without_changing_config() {
+    let (home, mut config) = test_config_with_global_subagent_instructions().await;
+    fs::write(home.path().join("role.md"), "Role child instructions")
+        .expect("write role instructions");
+    let role_path = write_role_config(
+        &home,
+        "file-only.toml",
+        "[features.multi_agent_v2]\nsubagent_instructions_file = \"role.md\"",
+    )
+    .await;
+    config.agent_roles.insert(
+        "custom".to_string(),
+        AgentRoleConfig {
+            config_file: Some(role_path),
+            ..Default::default()
+        },
+    );
+    let before = config.clone();
+
+    let role_instructions = apply_role_to_config(&mut config, Some("custom"))
+        .await
+        .expect("file-only role should apply");
+
+    assert_eq!(
+        role_instructions.as_deref(),
+        Some("Role child instructions")
+    );
+    assert_eq!(config, before);
+}
+
+#[tokio::test]
+async fn apply_role_rejects_invalid_instruction_file_despite_valid_global_snapshot() {
+    let (home, mut config) = test_config_with_global_subagent_instructions().await;
+    fs::write(home.path().join("empty.md"), "  \n").expect("write invalid role instructions");
+    let role_path = write_role_config(
+        &home,
+        "invalid-instructions.toml",
+        "developer_instructions = \"Must not be applied\"\n[features.multi_agent_v2]\nsubagent_instructions_file = \"empty.md\"",
+    )
+    .await;
+    config.agent_roles.insert(
+        "custom".to_string(),
+        AgentRoleConfig {
+            config_file: Some(role_path),
+            ..Default::default()
+        },
+    );
+    let before = config.clone();
+
+    let err = apply_role_to_config(&mut config, Some("custom"))
+        .await
+        .expect_err("invalid role instructions must not fall back to global");
+
+    assert_eq!(err, AGENT_TYPE_UNAVAILABLE_ERROR);
+    assert_eq!(config, before);
+}
+
+#[tokio::test]
 async fn apply_role_rejects_disabling_v2_with_live_subagent_instruction_snapshot() {
     let (home, mut config) = test_config_with_cli_overrides(Vec::new()).await;
     config
@@ -811,13 +936,17 @@ async fn apply_role_rejects_disabling_v2_with_live_subagent_instruction_snapshot
 }
 
 #[tokio::test]
-async fn apply_role_rejects_multi_agent_v2_subagent_instructions_file_override() {
+async fn apply_role_cannot_enable_v2_for_its_instruction_file() {
     let (home, mut config) = test_config_with_cli_overrides(Vec::new()).await;
+    config
+        .features
+        .disable(Feature::MultiAgentV2)
+        .expect("test config should allow feature update");
     let child_instructions_path = home.path().join("child.md");
     fs::write(&child_instructions_path, "Child instructions").expect("write child instructions");
     let role_path = write_role_config(
         &home,
-        "invalid-subagent-instructions-role.toml",
+        "enable-v2-role.toml",
         &format!(
             "[features.multi_agent_v2]\nenabled = true\nsubagent_instructions_file = {child_instructions_path:?}"
         ),
@@ -834,9 +963,59 @@ async fn apply_role_rejects_multi_agent_v2_subagent_instructions_file_override()
 
     let err = apply_role_to_config(&mut config, Some("custom"))
         .await
-        .expect_err("role must not set a live child instruction file");
+        .expect_err("role must not enable V2 for its child instruction file");
 
     assert_eq!(err, AGENT_TYPE_UNAVAILABLE_ERROR);
+    assert!(!config.features.enabled(Feature::MultiAgentV2));
+
+    let role_path = write_role_config(
+        &home,
+        "enable-v2-without-instructions.toml",
+        "[features.multi_agent_v2]\nenabled = true",
+    )
+    .await;
+    config
+        .agent_roles
+        .get_mut("custom")
+        .expect("custom role")
+        .config_file = Some(role_path);
+    let snapshot = apply_role_to_config(&mut config, Some("custom"))
+        .await
+        .expect("an enable-only role should not grant V2");
+    assert_eq!(snapshot, None);
+    assert!(!config.features.enabled(Feature::MultiAgentV2));
+}
+
+#[tokio::test]
+async fn apply_role_rejects_disabling_v2_with_its_own_instruction_snapshot() {
+    let (home, mut config) = test_config_with_cli_overrides(Vec::new()).await;
+    config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .expect("test config should allow feature update");
+    fs::write(home.path().join("role.md"), "Role child instructions")
+        .expect("write role instructions");
+    let role_path = write_role_config(
+        &home,
+        "disabled-v2-role.toml",
+        "[features.multi_agent_v2]\nenabled = false\nsubagent_instructions_file = \"role.md\"",
+    )
+    .await;
+    config.agent_roles.insert(
+        "custom".to_string(),
+        AgentRoleConfig {
+            config_file: Some(role_path),
+            ..Default::default()
+        },
+    );
+    let before = config.clone();
+
+    let err = apply_role_to_config(&mut config, Some("custom"))
+        .await
+        .expect_err("role must not disable V2 while its instruction snapshot is active");
+
+    assert_eq!(err, AGENT_TYPE_UNAVAILABLE_ERROR);
+    assert_eq!(config, before);
 }
 
 #[cfg_attr(windows, ignore)]

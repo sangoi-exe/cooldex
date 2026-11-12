@@ -6,6 +6,7 @@
 use crate::config::AgentRoleConfig;
 use crate::config::Config;
 use crate::config::deserialize_config_toml_with_base;
+use crate::config::load_multi_agent_v2_subagent_instructions;
 use anyhow::anyhow;
 use codex_agent_roles::parse_agent_role_file_contents;
 use codex_config::ConfigLayerEntry;
@@ -13,6 +14,7 @@ use codex_config::ConfigLayerSource;
 use codex_config::ConfigLayerStack;
 use codex_config::SkillsConfig;
 use codex_config::loader::resolve_relative_paths_in_config_toml;
+use codex_exec_server::LOCAL_FS;
 use codex_exec_server::read_sensitive_file_to_string;
 use codex_features::Feature;
 use codex_features::feature_for_key;
@@ -27,6 +29,7 @@ use serde::Serialize;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
 use std::path::Path;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use toml::Value as TomlValue;
 
@@ -58,7 +61,7 @@ struct AgentRoleOverrides {
 pub(crate) async fn apply_role_to_config(
     config: &mut Config,
     role_name: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<Arc<str>>, String> {
     let role_name = role_name.unwrap_or(DEFAULT_ROLE_NAME);
 
     let role = resolve_role_config(config, role_name)
@@ -77,15 +80,23 @@ async fn apply_role_to_config_inner(
     config: &mut Config,
     role_name: &str,
     role: &AgentRoleConfig,
-) -> anyhow::Result<()> {
+) -> anyhow::Result<Option<Arc<str>>> {
     let is_built_in = !config.agent_roles.contains_key(role_name);
     let Some(config_file) = role.config_file.as_ref() else {
-        return Ok(());
+        return Ok(None);
     };
     let raw_role_layer_toml =
         load_role_layer_toml(config, config_file, is_built_in, role_name).await?;
     let role_config =
         deserialize_config_toml_with_base(raw_role_layer_toml.clone(), &config.codex_home)?;
+    // Merge-safety anchor: a role snapshot is local to the fresh child; the inherited global snapshot stays unchanged for its descendants.
+    let role_subagent_instructions = load_multi_agent_v2_subagent_instructions(
+        LOCAL_FS.as_ref(),
+        &role_config,
+        &config.features,
+        &config.codex_home,
+    )
+    .await?;
     let role_disables_multi_agent_v2 = raw_role_layer_toml
         .get("features")
         .and_then(|features| features.get("multi_agent_v2"))
@@ -141,20 +152,12 @@ async fn apply_role_to_config_inner(
         }
     }
 
-    // Merge-safety anchor: a role overlay cannot set the instruction-snapshot file or disable V2
-    // while a live snapshot exists.
+    // Merge-safety anchor: a role cannot disable V2 while an inherited or role-local instruction snapshot exists.
     let role_layer_toml = TomlValue::try_from(&overrides)?;
-    if raw_role_layer_toml
-        .get("features")
-        .and_then(|features| features.get("multi_agent_v2"))
-        .and_then(|multi_agent_v2| multi_agent_v2.get("subagent_instructions_file"))
-        .is_some()
+    if (config.multi_agent_v2.subagent_instructions.is_some()
+        || role_subagent_instructions.is_some())
+        && role_disables_multi_agent_v2
     {
-        return Err(anyhow!(
-            "agent role configs cannot set features.multi_agent_v2.subagent_instructions_file"
-        ));
-    }
-    if config.multi_agent_v2.subagent_instructions.is_some() && role_disables_multi_agent_v2 {
         return Err(anyhow!(
             "agent role config cannot disable MultiAgentV2 while a subagent instruction snapshot is active"
         ));
@@ -163,7 +166,7 @@ async fn apply_role_to_config_inner(
         .as_table()
         .is_some_and(toml::map::Map::is_empty)
     {
-        return Ok(());
+        return Ok(role_subagent_instructions);
     }
     // Merge-safety anchor: model/compaction role overrides apply to cloned config, and a live
     // instruction snapshot re-enables V2 after feature overrides.
@@ -173,7 +176,7 @@ async fn apply_role_to_config_inner(
         &overrides,
         config.multi_agent_v2.subagent_instructions.is_some(),
     )?;
-    Ok(())
+    Ok(role_subagent_instructions)
 }
 
 async fn load_role_layer_toml(

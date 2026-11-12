@@ -111,6 +111,9 @@ use tokio::sync::Mutex;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
+const V2_ROLE_INSTRUCTIONS: &str = "Role-specific instructions for this child.";
+const V2_GLOBAL_CHILD_INSTRUCTIONS: &str = "Global instructions for fresh descendants.";
+
 fn set_agent_control(
     session: &mut crate::session::session::Session,
     control: crate::agent::LocalAgentControl,
@@ -1465,6 +1468,25 @@ async fn multi_agent_v2_full_history_fork_inherits_effective_parent_service_tier
 async fn multi_agent_v2_spawn_without_history_allows_agent_type_override() {
     let (mut session, mut turn) = make_session_and_context().await;
     let role_name = install_role_with_model_override(&mut turn).await;
+    let role_path = turn.config.agent_roles[&role_name]
+        .config_file
+        .clone()
+        .expect("role config path");
+    let mut role_contents = tokio::fs::read_to_string(&role_path)
+        .await
+        .expect("read role config");
+    role_contents.push_str(
+        "\n[features.multi_agent_v2]\nsubagent_instructions_file = \"role-instructions.md\"\n",
+    );
+    tokio::fs::write(&role_path, role_contents)
+        .await
+        .expect("write role instruction override");
+    tokio::fs::write(
+        turn.config.codex_home.join("role-instructions.md"),
+        V2_ROLE_INSTRUCTIONS,
+    )
+    .await
+    .expect("write role instructions");
     let manager = thread_manager();
     let root = manager
         .start_thread(StartThreadOptions::new((*turn.config).clone()))
@@ -1477,6 +1499,7 @@ async fn multi_agent_v2_spawn_without_history_allows_agent_type_override() {
         .features
         .enable(Feature::MultiAgentV2)
         .expect("test config should allow feature update");
+    config.multi_agent_v2.subagent_instructions = Some(Arc::from(V2_GLOBAL_CHILD_INSTRUCTIONS));
     let mut turn = turn;
     turn.config = Arc::new(config);
     turn.multi_agent_version = codex_protocol::protocol::MultiAgentVersion::V2;
@@ -1506,16 +1529,32 @@ async fn multi_agent_v2_spawn_without_history_allows_agent_type_override() {
         .map(|(thread_id, _)| thread_id)
         .find(|thread_id| *thread_id != root.thread_id)
         .expect("spawned agent should receive an op");
-    let snapshot = manager
+    let child = manager
         .get_thread(agent_id)
         .await
-        .expect("spawned agent thread should exist")
-        .config_snapshot()
-        .await;
+        .expect("spawned agent thread should exist");
+    let snapshot = child.config_snapshot().await;
 
     assert_eq!(snapshot.model, "gpt-5-role-override");
     assert_eq!(snapshot.model_provider_id, parent_provider_id);
     assert_eq!(snapshot.reasoning_effort, Some(ReasoningEffort::Minimal));
+    assert_eq!(
+        child.session.get_base_instructions().await,
+        BaseInstructions {
+            text: V2_ROLE_INSTRUCTIONS.to_string(),
+            provenance: Some(BaseInstructionsProvenance::Custom),
+        }
+    );
+    assert_eq!(
+        child
+            .session
+            .get_config()
+            .await
+            .multi_agent_v2
+            .subagent_instructions
+            .as_deref(),
+        Some(V2_GLOBAL_CHILD_INSTRUCTIONS)
+    );
 }
 
 #[tokio::test]
@@ -2607,15 +2646,42 @@ async fn multi_agent_v2_followup_task_completion_notifies_parent_on_every_turn()
 }
 
 // Merge-safety anchor: public V2 follow-ups retain legitimate committed settings and immutable birth binding rather than rejecting loaded agents against their birth snapshots.
+#[test_case::test_case(false; "full history")]
+#[test_case::test_case(true; "fresh role")]
 #[tokio::test]
-async fn multi_agent_v2_followup_task_preserves_loaded_agent_committed_service_tier() {
+async fn multi_agent_v2_followup_task_preserves_loaded_agent_committed_service_tier(
+    uses_role_instruction_snapshot: bool,
+) {
     let (mut session, mut turn) = make_session_and_context().await;
+    let role_fixture = if uses_role_instruction_snapshot {
+        let role_name = install_role_with_model_override(&mut turn).await;
+        let role_path = turn.config.agent_roles[&role_name]
+            .config_file
+            .clone()
+            .expect("role config path");
+        let role_instructions_path = turn.config.codex_home.join("role-instructions.md");
+        tokio::fs::write(
+            &role_path,
+            "[features.multi_agent_v2]\nsubagent_instructions_file = \"role-instructions.md\"\n",
+        )
+        .await
+        .expect("write role instruction override");
+        tokio::fs::write(&role_instructions_path, V2_ROLE_INSTRUCTIONS)
+            .await
+            .expect("write role instructions");
+        Some((role_name, role_path, role_instructions_path))
+    } else {
+        None
+    };
     let manager = thread_manager();
     let mut config = turn.config.as_ref().clone();
     config
         .features
         .enable(Feature::MultiAgentV2)
         .expect("test config should allow multi-agent v2");
+    if uses_role_instruction_snapshot {
+        config.multi_agent_v2.subagent_instructions = Some(Arc::from(V2_GLOBAL_CHILD_INSTRUCTIONS));
+    }
     set_turn_config(&mut turn, config.clone());
     let root = manager
         .start_thread(StartThreadOptions::new(config))
@@ -2626,15 +2692,20 @@ async fn multi_agent_v2_followup_task_preserves_loaded_agent_committed_service_t
     let session = Arc::new(session);
     let turn = Arc::new(turn);
 
+    let mut spawn_args = json!({
+        "message": "boot worker",
+        "task_name": "worker"
+    });
+    if let Some((role_name, _, _)) = &role_fixture {
+        spawn_args["agent_type"] = json!(role_name);
+        spawn_args["fork_turns"] = json!("none");
+    }
     SpawnAgentHandlerV2::default()
         .handle(invocation(
             Arc::clone(&session),
             Arc::clone(&turn),
             "spawn_agent",
-            function_payload(json!({
-                "message": "boot worker",
-                "task_name": "worker"
-            })),
+            function_payload(spawn_args),
         ))
         .await
         .expect("spawn worker");
@@ -2649,6 +2720,16 @@ async fn multi_agent_v2_followup_task_preserves_loaded_agent_committed_service_t
         .await
         .expect("worker should remain globally loaded");
     let birth_identity = worker.session.agent_identity_snapshot().await;
+    let birth_instructions = worker.session.get_base_instructions().await;
+    if uses_role_instruction_snapshot {
+        assert_eq!(
+            birth_instructions,
+            BaseInstructions {
+                text: V2_ROLE_INSTRUCTIONS.to_string(),
+                provenance: Some(BaseInstructionsProvenance::Custom),
+            }
+        );
+    }
     let birth_binding = worker
         .session
         .get_config()
@@ -2677,6 +2758,14 @@ async fn multi_agent_v2_followup_task_preserves_loaded_agent_committed_service_t
     let committed_identity = worker.session.agent_identity_snapshot().await;
     assert_ne!(committed_identity, birth_identity);
 
+    if let Some((_, role_path, role_instructions_path)) = role_fixture {
+        tokio::fs::write(&role_instructions_path, "Changed after child birth.")
+            .await
+            .expect("rewrite role instructions after birth");
+        tokio::fs::remove_file(&role_path)
+            .await
+            .expect("remove role config after birth");
+    }
     FollowupTaskHandlerV2
         .handle(invocation(
             Arc::clone(&session),
@@ -2698,6 +2787,22 @@ async fn multi_agent_v2_followup_task_preserves_loaded_agent_committed_service_t
         worker.session.agent_identity_snapshot().await,
         committed_identity,
     );
+    assert_eq!(
+        worker.session.get_base_instructions().await,
+        birth_instructions
+    );
+    if uses_role_instruction_snapshot {
+        assert_eq!(
+            worker
+                .session
+                .get_config()
+                .await
+                .multi_agent_v2
+                .subagent_instructions
+                .as_deref(),
+            Some(V2_GLOBAL_CHILD_INSTRUCTIONS)
+        );
+    }
     assert_eq!(
         worker.session.get_config().await.agent_usage_hint_binding,
         birth_binding,

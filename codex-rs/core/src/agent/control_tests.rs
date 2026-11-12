@@ -1607,6 +1607,8 @@ enum FullHistoryUsageHintSource {
 const COMPACTED_COLD_DEVELOPER_INSTRUCTIONS: &str =
     "compacted cold developer instructions survive reload";
 const COMPACTED_COLD_BASE_INSTRUCTIONS: &str = "Before.\n\n## Planning\nYou have access to an `update_plan` tool which tracks steps.\n\n### Examples\nKeep steps current.\n\n## Work\nImplement.\n\n## `update_plan`\nUpdate the checklist.\n\n# Next\n## Planning\nDiscuss architecture and inspect update_plan before editing.\n";
+const RELOAD_ROLE_INSTRUCTIONS: &str = "role-specific instructions survive child reload";
+const RELOAD_GLOBAL_INSTRUCTIONS: &str = "global instructions remain the descendant default";
 
 async fn spawn_v2_reload_test_child(
     control: &LocalAgentControl,
@@ -1671,6 +1673,8 @@ async fn check_v2_agent_reload(
     );
     let uses_compacted_cold_identity =
         matches!(expectation, V2ReloadExpectation::CompactedColdIdentity);
+    let uses_role_instruction_snapshot = matches!(route, V2ReloadRoute::NestedParent)
+        && matches!(expectation, V2ReloadExpectation::FullIdentity);
     let _ = config.features.enable(Feature::MultiAgentV2);
     let _ = config.features.enable(Feature::Sqlite);
     if uses_compacted_cold_identity {
@@ -1706,6 +1710,15 @@ async fn check_v2_agent_reload(
         }
     }
     let role_path = config.codex_home.join("worker.toml");
+    let role_instructions_path = config.codex_home.join("worker-instructions.md");
+    let role_instructions_config = if uses_role_instruction_snapshot {
+        std::fs::write(&role_instructions_path, RELOAD_ROLE_INSTRUCTIONS)
+            .expect("write worker role instructions");
+        config.multi_agent_v2.subagent_instructions = Some(Arc::from(RELOAD_GLOBAL_INSTRUCTIONS));
+        "\n[features.multi_agent_v2]\nsubagent_instructions_file = \"worker-instructions.md\"\n"
+    } else {
+        ""
+    };
     let role_model_limits = if !captures_explicitly_absent_numeric_birth_fields {
         "model_context_window = 196000\nmodel_auto_compact_token_limit = 160000\nmodel_auto_compact_token_limit_scope = \"body_after_prefix\"\n"
     } else {
@@ -1731,6 +1744,7 @@ enabled = false
 [[skills.config]]
 name = "restricted-skill"
 enabled = false
+{role_instructions_config}
 "#,
         ),
     )
@@ -1843,9 +1857,18 @@ enabled = false
         child_config.multi_agent_v2.subagent_usage_hint_text =
             Some("full-history child reload subagent guidance".to_string());
     }
-    apply_role_to_config(&mut child_config, Some("worker"))
+    let role_instructions = apply_role_to_config(&mut child_config, Some("worker"))
         .await
         .expect("worker role should apply to the child birth configuration");
+    if uses_role_instruction_snapshot {
+        // This residency fixture starts from born config; the native spawn request is tested separately.
+        child_config.base_instructions = Some(
+            role_instructions
+                .expect("worker role should return its instructions")
+                .to_string(),
+        );
+        child_config.base_instructions_provenance = Some(BaseInstructionsProvenance::Custom);
+    }
     // The role file deliberately carries a different model so reload can prove it does not
     // consult mutable role state; the fixture's effective child model remains explicit.
     child_config.model = Some("gpt-5.6-luna".to_string());
@@ -1871,6 +1894,23 @@ enabled = false
         .expect("child thread should exist");
     let initial_child_turn = child_thread.session.new_default_turn().await;
     assert_eq!(initial_child_turn.config.agent_role_daybreak, Some(false));
+    if uses_role_instruction_snapshot {
+        assert_eq!(
+            child_thread.session.get_base_instructions().await,
+            BaseInstructions {
+                text: RELOAD_ROLE_INSTRUCTIONS.to_string(),
+                provenance: Some(BaseInstructionsProvenance::Custom),
+            }
+        );
+        assert_eq!(
+            initial_child_turn
+                .config
+                .multi_agent_v2
+                .subagent_instructions
+                .as_deref(),
+            Some(RELOAD_GLOBAL_INSTRUCTIONS)
+        );
+    }
     assert_eq!(
         initial_child_turn.config.agent_usage_hint_binding,
         expected_usage_hint_binding
@@ -2539,6 +2579,10 @@ enabled = false
         Ok(_) => panic!("expected thread to be removed"),
     }
     std::fs::remove_file(&role_path).expect("remove worker role before residency reload");
+    if uses_role_instruction_snapshot {
+        std::fs::remove_file(&role_instructions_path)
+            .expect("remove worker instructions before residency reload");
+    }
 
     let mut reload_config = harness.config.clone();
     reload_config.model = Some("identity-drift-model".to_string());
@@ -2669,6 +2713,23 @@ enabled = false
         );
     }
     let reloaded_turn = reloaded_child.session.new_default_turn().await;
+    if uses_role_instruction_snapshot {
+        assert_eq!(
+            reloaded_child.session.get_base_instructions().await,
+            BaseInstructions {
+                text: RELOAD_ROLE_INSTRUCTIONS.to_string(),
+                provenance: Some(BaseInstructionsProvenance::Custom),
+            }
+        );
+        assert_eq!(
+            reloaded_turn
+                .config
+                .multi_agent_v2
+                .subagent_instructions
+                .as_deref(),
+            Some(RELOAD_GLOBAL_INSTRUCTIONS)
+        );
+    }
     assert_eq!(
         reloaded_turn.config.agent_usage_hint_binding,
         expected_usage_hint_binding

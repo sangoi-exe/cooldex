@@ -123,6 +123,7 @@ const V2_REQUESTED_MODEL: &str = "gpt-5.6-sol";
 const V2_REQUESTED_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::Low;
 const CATALOG_MARKED_USAGE_HINT_MODEL: &str = "gpt-6-astra";
 const CONFIGURED_CHILD_INSTRUCTIONS: &str = "Use the configured V2 child snapshot.";
+const ROLE_CHILD_INSTRUCTIONS: &str = "Use the role-specific V2 child snapshot.";
 const ROLE_MODEL: &str = "gpt-5.5";
 const ROLE_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 const SUBAGENT_START_CONTEXT: &str = "subagent start context reaches child";
@@ -2234,10 +2235,9 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
     Ok(())
 }
 
-// Merge-safety anchor: upstream numeric fork values mean full history, so inherited instructions remain parent-owned; only fresh children resolve the configured snapshot.
+// Merge-safety anchor: full-history children retain their parent's instructions; only fresh children resolve the configured snapshot.
 #[test_case("none", false, CONFIGURED_CHILD_INSTRUCTIONS; "no history")]
-#[test_case("1", true, "parent config base instructions"; "legacy one turn inherits full history")]
-#[test_case("3", true, "parent config base instructions"; "legacy three turns inherit full history")]
+#[test_case("all", true, "parent config base instructions"; "full history")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn spawned_v2_child_uses_instruction_snapshot_for_selected_history(
     fork_turns: &str,
@@ -2277,6 +2277,94 @@ async fn spawned_v2_child_uses_instruction_snapshot_for_selected_history(
     assert_eq!(
         child_request.body_contains_text(TURN_1_PROMPT),
         expects_parent_turn
+    );
+
+    Ok(())
+}
+
+#[test_case(Some("custom"), "custom"; "explicit role")]
+#[test_case(None, "default"; "configured default role")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn spawned_v2_fresh_child_request_uses_role_instruction_snapshot(
+    agent_type: Option<&str>,
+    configured_role: &'static str,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut spawn_args = json!({
+        "message": CHILD_PROMPT,
+        "task_name": "worker",
+        "fork_turns": "none",
+    });
+    if let Some(agent_type) = agent_type {
+        spawn_args["agent_type"] = json!(agent_type);
+    }
+    let server = start_mock_server().await;
+    let (test, spawned_id, child_request_log) = setup_turn_one_with_custom_spawned_child(
+        &server,
+        MULTI_AGENT_V2_NAMESPACE,
+        spawn_args,
+        /*child_response_delay*/ None,
+        /*wait_for_parent_notification*/ false,
+        INHERITED_REASONING_EFFORT,
+        |builder| {
+            builder.with_config(move |config| {
+                config
+                    .features
+                    .enable(Feature::MultiAgentV2)
+                    .expect("test config should allow feature update");
+                config.base_instructions = Some("parent config base instructions".to_string());
+                config.multi_agent_v2.subagent_instructions =
+                    Some(Arc::from(CONFIGURED_CHILD_INSTRUCTIONS));
+                let role_dir = config.codex_home.join("roles");
+                fs::create_dir_all(&role_dir).expect("create role directory");
+                let role_path = role_dir.join("custom.toml");
+                fs::write(
+                    &role_path,
+                    "[features.multi_agent_v2]\nsubagent_instructions_file = \"role-instructions.md\"\n",
+                )
+                .expect("write role config");
+                fs::write(
+                    config.codex_home.join("role-instructions.md"),
+                    ROLE_CHILD_INSTRUCTIONS,
+                )
+                .expect("write role instructions relative to codex home");
+                config.agent_roles.insert(
+                    configured_role.to_string(),
+                    AgentRoleConfig {
+                        description: Some("Role with child instructions".to_string()),
+                        config_file: Some(role_path.to_path_buf()),
+                        nickname_candidates: None,
+                    },
+                );
+            })
+        },
+    )
+    .await?;
+
+    let child_request = wait_for_child_request(&child_request_log).await?;
+    assert_eq!(child_request.instructions_text(), ROLE_CHILD_INSTRUCTIONS);
+    assert!(!child_request.body_contains_text(TURN_1_PROMPT));
+    let child = test
+        .thread_manager
+        .get_thread(ThreadId::from_string(&spawned_id)?)
+        .await?;
+    let child_config = child.config().await;
+    assert_eq!(
+        child_config.multi_agent_v2.subagent_instructions.as_deref(),
+        Some(CONFIGURED_CHILD_INSTRUCTIONS)
+    );
+    let parent_config = test.codex.config().await;
+    assert_eq!(
+        parent_config.base_instructions.as_deref(),
+        Some("parent config base instructions")
+    );
+    assert_eq!(
+        parent_config
+            .multi_agent_v2
+            .subagent_instructions
+            .as_deref(),
+        Some(CONFIGURED_CHILD_INSTRUCTIONS)
     );
 
     Ok(())

@@ -20,6 +20,7 @@ use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::MultiAgentVersion;
+use std::sync::Arc;
 
 pub(crate) const MAX_SPAWN_AGENT_MODEL_OVERRIDES: usize = 5;
 
@@ -96,15 +97,22 @@ pub(crate) async fn prepare_agent_spawn_config_with_service_tier(
             options.reasoning_effort,
         )
         .await?;
-        if !options.full_history_fork {
+        let role_subagent_instructions = if !options.full_history_fork {
             // Merge-safety anchor: a fresh recipient inherits the incoming program, not the sender role policy.
             config.agent_role_daybreak = None;
-            apply_spawn_agent_role(session, &mut config, options.role_name).await?;
-        }
+            apply_spawn_agent_role(session, &mut config, options.role_name).await?
+        } else {
+            None
+        };
         apply_requested_spawn_agent_service_tier(session, &mut config, requested_service_tier)
             .await?;
         if options.version == SpawnConfigVersion::V2 {
-            apply_spawn_agent_base_instructions(session, &mut config).await?;
+            apply_spawn_agent_base_instructions(
+                session,
+                &mut config,
+                role_subagent_instructions.as_deref(),
+            )
+            .await?;
         }
     }
     apply_spawn_agent_runtime_overrides(&mut config, turn)?;
@@ -341,12 +349,15 @@ async fn apply_requested_spawn_agent_service_tier(
     Ok(())
 }
 
-// Merge-safety anchor: fresh V2 children resolve their selected model's instructions, or an explicit child override, rather than inheriting the parent's instructions.
+// Merge-safety anchor: fresh V2 children select role, global child, then model instructions without changing the inherited global snapshot.
 async fn apply_spawn_agent_base_instructions(
     session: &Session,
     config: &mut Config,
+    role_subagent_instructions: Option<&str>,
 ) -> Result<(), String> {
-    if let Some(instructions) = config.multi_agent_v2.subagent_instructions.as_ref() {
+    if let Some(instructions) =
+        role_subagent_instructions.or(config.multi_agent_v2.subagent_instructions.as_deref())
+    {
         config.base_instructions = Some(instructions.to_string());
         config.base_instructions_provenance = Some(BaseInstructionsProvenance::Custom);
         return Ok(());
@@ -373,17 +384,17 @@ async fn apply_spawn_agent_role(
     session: &Session,
     config: &mut Config,
     role_name: Option<&str>,
-) -> Result<(), String> {
+) -> Result<Option<Arc<str>>, String> {
     let previous_model = config.model.clone();
     let previous_reasoning_effort = config.model_reasoning_effort.clone();
-    apply_role_to_config(config, role_name).await?;
+    let role_subagent_instructions = apply_role_to_config(config, role_name).await?;
     if config.model == previous_model && config.model_reasoning_effort == previous_reasoning_effort
     {
-        return Ok(());
+        return Ok(role_subagent_instructions);
     }
 
     let Some(reasoning_effort) = config.model_reasoning_effort.clone() else {
-        return Ok(());
+        return Ok(role_subagent_instructions);
     };
     let model = config.model.clone().ok_or_else(|| {
         "spawn_agent could not resolve the child model for reasoning effort validation".to_string()
@@ -394,14 +405,15 @@ async fn apply_spawn_agent_role(
         .get_model_info(&model, &config.to_models_manager_config())
         .await;
     if model_info.origin == ModelOrigin::Synthetic {
-        return Ok(());
+        return Ok(role_subagent_instructions);
     }
 
     validate_spawn_agent_reasoning_effort(
         &model,
         &model_info.supported_reasoning_levels,
         &reasoning_effort,
-    )
+    )?;
+    Ok(role_subagent_instructions)
 }
 
 fn find_spawn_agent_model_name(

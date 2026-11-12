@@ -3072,13 +3072,12 @@ fn resolve_multi_agent_v2_config(config_toml: &ConfigToml) -> MultiAgentV2Config
     }
 }
 
-// Merge-safety anchor: V2 child instructions are bounded and snapshotted at root
-// config load, so role overlays cannot reread or replace their live content.
+// Merge-safety anchor: global and role-local V2 instructions use the same bounded loader, but each is snapshotted independently.
 const SUBAGENT_INSTRUCTIONS_MAX_BYTES: usize = 32 * 1024;
 const SUBAGENT_INSTRUCTIONS_SENTINEL_BYTES: usize = SUBAGENT_INSTRUCTIONS_MAX_BYTES + 1;
 const SUBAGENT_INSTRUCTIONS_MAX_TOKENS: usize = 10_000;
 
-async fn load_multi_agent_v2_subagent_instructions(
+pub(crate) async fn load_multi_agent_v2_subagent_instructions(
     fs: &dyn ExecutorFileSystem,
     config_toml: &ConfigToml,
     features: &ManagedFeatures,

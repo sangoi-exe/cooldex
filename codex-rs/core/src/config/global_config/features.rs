@@ -357,7 +357,7 @@ fn multi_agent_policy(field: &str) -> anyhow::Result<Policy> {
         ),
         "subagent_instructions_file" => commented(
             toml::Value::String("/path/to/instructions.md".into()),
-            "Omission does not load a subagent instructions file.",
+            "Omission sets no global child-instruction default.",
         ),
         _ => bail!("unclassified multi-agent V2 field: {field}"),
     })
