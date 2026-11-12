@@ -6,6 +6,7 @@ use clap::Args;
 use codex_protocol::config_types::ProfileV2Name;
 use std::path::PathBuf;
 
+// Merge-safety anchor: Keep --oss and --local-provider absent from shared flags; configured providers remain supported through configuration.
 #[derive(Args, Clone, Debug, Default)]
 pub struct SharedCliOptions {
     /// Optional image(s) to attach to the initial prompt.

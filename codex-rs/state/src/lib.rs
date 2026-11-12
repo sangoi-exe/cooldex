@@ -9,6 +9,7 @@ const _: () = assert!(
     "bundled SQLite must include the WAL-reset corruption fix",
 );
 
+// Merge-safety anchor: Keep external-agent importer state APIs retired while preserving historical SQL migrations 0038 and 0044 for existing data.
 mod audit;
 mod delegated_preview;
 mod extract;
