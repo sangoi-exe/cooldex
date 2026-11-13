@@ -441,8 +441,20 @@ async fn wait_for_child_request(
 ) -> Result<ResponsesRequest> {
     let deadline = Instant::now() + Duration::from_secs(2);
     loop {
+        // The mock records requests before its custom matcher, and full-history children can retain the spawn call.
         if let Some(request) = mock.requests().into_iter().find(|request| {
-            request.body_contains_text(CHILD_PROMPT) && !request.body_contains_text(SPAWN_CALL_ID)
+            if !request.body_contains_text(CHILD_PROMPT) {
+                return false;
+            }
+            let body = request.body_json();
+            let metadata = body["client_metadata"]["x-codex-turn-metadata"]
+                .as_str()
+                .expect("canonical turn metadata");
+            let metadata: Value = serde_json::from_str(metadata).expect("parse turn metadata");
+            metadata["agent_name"]
+                .as_str()
+                .expect("canonical agent name")
+                == "/root/worker"
         }) {
             return Ok(request);
         }
