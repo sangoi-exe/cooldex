@@ -2235,15 +2235,9 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
     Ok(())
 }
 
-// Merge-safety anchor: full-history children retain their parent's instructions; only fresh children resolve the configured snapshot.
-#[test_case("none", false, CONFIGURED_CHILD_INSTRUCTIONS; "no history")]
-#[test_case("all", true, "parent config base instructions"; "full history")]
+// Merge-safety anchor: fresh V2 children without a role override use the global instruction snapshot, not their parent's base.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spawned_v2_child_uses_instruction_snapshot_for_selected_history(
-    fork_turns: &str,
-    expects_parent_turn: bool,
-    expected_instructions: &str,
-) -> Result<()> {
+async fn spawned_v2_fresh_child_request_uses_global_instruction_snapshot() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -2253,7 +2247,7 @@ async fn spawned_v2_child_uses_instruction_snapshot_for_selected_history(
         json!({
             "message": CHILD_PROMPT,
             "task_name": "worker",
-            "fork_turns": fork_turns,
+            "fork_turns": "none",
         }),
         /*child_response_delay*/ None,
         /*wait_for_parent_notification*/ false,
@@ -2273,11 +2267,11 @@ async fn spawned_v2_child_uses_instruction_snapshot_for_selected_history(
     .await?;
 
     let child_request = wait_for_child_request(&child_request_log).await?;
-    assert_eq!(child_request.instructions_text(), expected_instructions);
     assert_eq!(
-        child_request.body_contains_text(TURN_1_PROMPT),
-        expects_parent_turn
+        child_request.instructions_text(),
+        CONFIGURED_CHILD_INSTRUCTIONS
     );
+    assert!(!child_request.body_contains_text(TURN_1_PROMPT));
 
     Ok(())
 }
