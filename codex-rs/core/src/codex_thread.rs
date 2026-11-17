@@ -1000,6 +1000,11 @@ impl CodexThread {
         self.session.interrupted_turn().await
     }
 
+    /// Returns a snapshot of whether core owns a turn slot, including before `TurnStarted` is published; it does not prevent later admission.
+    pub async fn has_active_turn(&self) -> bool {
+        self.session.active_turn.lock().await.is_some()
+    }
+
     /// Returns the trusted root when the expected turn is currently active.
     pub async fn active_turn_root(&self, expected_turn_id: &str) -> Option<String> {
         let active = self.session.active_turn.lock().await;
