@@ -84,7 +84,7 @@ impl<'a> ResumePermit<'a> {
     }
 
     pub(super) async fn running_source_can_share(
-        &self,
+        &mut self,
         store: &dyn ThreadStore,
         source: &StoredThread,
     ) -> Result<bool, JSONRPCErrorError> {
@@ -196,7 +196,7 @@ mod tests {
             .acquire_resume(/*shared*/ true)
             .await
             .map_err(|error| anyhow::anyhow!(error.message))?;
-        let permit = ResumePermit {
+        let mut permit = ResumePermit {
             list,
             thread_id: Some(thread_id),
             verified_cold_source: None,

@@ -732,8 +732,10 @@ async fn start_listener(
             }
         };
         // Close registration and settle this listener generation even if it was superseded.
-        let pending_interrupts =
-            retire_listener_interrupts(&mut thread_state.lock().await, listener_generation);
+        let pending_interrupts = {
+            let mut state = thread_state.lock().await;
+            retire_listener_interrupts(&mut state, listener_generation)
+        };
         for request_id in pending_interrupts {
             outgoing_for_task
                 .send_error(
