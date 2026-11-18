@@ -3580,6 +3580,60 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
     assert_eq!(actual_models, expected_models);
 }
 
+#[test_case::test_case("invalid", false, 1, 0; "invalid_request")]
+#[test_case::test_case("server_is_overloaded", false, 1, 1; "overload_local_backoff")]
+#[test_case::test_case("server_is_overloaded", true, 1, 1; "overload_advice")]
+#[test_case::test_case("server_is_overloaded", true, 0, 0; "advice_respects_zero_cap")]
+#[test_case::test_case("policy_capacity_unavailable", false, 1, 0; "capacity_without_advice")]
+#[test_case::test_case("policy_capacity_unavailable", true, 1, 1; "capacity_with_advice")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn manual_local_compaction_uses_typed_retry_policy(
+    code: &str,
+    advised: bool,
+    retry_limit: u64,
+    retries: usize,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let mut failure = if code == "invalid" {
+        invalid_request_response("invalid compact input")
+    } else {
+        wiremock::ResponseTemplate::new(503).set_body_json(json!({ "error": { "code": code } }))
+    };
+    if advised {
+        failure = failure.insert_header("Retry-After", "0");
+    }
+    let requests = mount_response_sequence(&server, vec![failure; retries + 1]).await;
+    let mut provider = local_compaction_provider(&server);
+    provider.request_max_retries = Some(0);
+    provider.stream_max_retries = Some(retry_limit);
+    let test = test_codex()
+        .with_config(move |config| config.model_provider = provider)
+        .build_with_auto_env(&server)
+        .await?;
+
+    test.codex.submit(Op::Compact).await?;
+    let mut reconnects = Vec::new();
+    let mut errors = Vec::new();
+    loop {
+        match wait_for_event(&test.codex, |_| true).await {
+            EventMsg::StreamError(error) => reconnects.push(error.message),
+            EventMsg::Error(error) => errors.push(error.codex_error_info),
+            EventMsg::TurnComplete(_) => break,
+            _ => {}
+        }
+    }
+    let error = match code {
+        "invalid" => CodexErrorInfo::Other,
+        "server_is_overloaded" => CodexErrorInfo::ServerOverloaded,
+        _ => CodexErrorInfo::PolicyCapacityUnavailable,
+    };
+    assert_eq!(errors, vec![Some(error)]);
+    assert_eq!(reconnects.len(), retries);
+    assert_eq!(requests.requests().len(), retries + 1);
+    Ok(())
+}
+
 /// Manual compaction keeps the configured retry limit even when the server supplies advice.
 #[test_case::test_case(0; "no_retries")]
 #[test_case::test_case(2; "two_retries")]
