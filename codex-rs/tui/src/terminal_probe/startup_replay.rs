@@ -1,8 +1,8 @@
-//! Preserve startup terminal input while filtering completed terminal-color replies.
+//! Preserve startup terminal input while filtering completed color and scroll-mode replies.
 
 const MAX_REPLAYED_OSC_BYTES: usize = 1024;
 
-/// Preserve input and bracketed paste while omitting completed terminal-color replies.
+/// Preserve input and bracketed paste while omitting completed terminal replies.
 ///
 /// Keep bounded incomplete OSC prefixes so unread continuations stay parser-framed.
 pub(super) fn startup_replay_input(input: &[u8]) -> Vec<u8> {
@@ -13,6 +13,14 @@ pub(super) fn startup_replay_input(input: &[u8]) -> Vec<u8> {
     let mut cursor = 0;
     let mut inside_paste = false;
     while cursor < input.len() {
+        // Merge-safety anchor: replay retains the fork's paste framing and color filtering while discarding probe replies interleaved with input.
+        if input
+            .get(cursor..cursor + 11)
+            .is_some_and(|report| super::alternate_scroll_report(report).is_some())
+        {
+            cursor += 11;
+            continue;
+        }
         if inside_paste {
             if input[cursor..].starts_with(PASTE_END) {
                 replay.extend_from_slice(PASTE_END);
@@ -59,6 +67,16 @@ pub(super) fn startup_replay_input(input: &[u8]) -> Vec<u8> {
         cursor += 1;
     }
     replay
+}
+
+#[cfg(test)]
+#[test]
+fn startup_replay_omits_scroll_reports_and_preserves_surrounding_input() {
+    let input = b"prefix\x1b[?1007;1$y\x1b[200~hello\x1b[?1007;2$y world\x1b[201~suffix\x1b[?1007;";
+    assert_eq!(
+        startup_replay_input(input),
+        b"prefix\x1b[200~hello world\x1b[201~suffix\x1b[?1007;"
+    );
 }
 
 #[cfg(test)]

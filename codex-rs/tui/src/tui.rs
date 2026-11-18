@@ -262,7 +262,7 @@ pub fn set_modes() -> Result<()> {
     // Some terminals (notably legacy Windows consoles) do not support
     // keyboard enhancement flags. Attempt to enable them, but continue
     // gracefully if unsupported.
-    keyboard_modes::enable_keyboard_enhancement(&mut stdout());
+    ALTERNATE_SCREEN.enable_main_keyboard(&mut stdout());
 
     #[cfg(not(windows))]
     let _ = execute!(stdout(), EnableFocusChange);
@@ -538,6 +538,7 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
                     "terminal startup probes failed: {err}"
                 );
                 crate::terminal_probe::StartupProbe {
+                    alternate_scroll_enabled: None,
                     cursor_position: None,
                     default_colors: None,
                     keyboard_enhancement_supported: None,
@@ -546,6 +547,12 @@ pub(crate) fn init() -> Result<InitializedTerminal> {
             }
         }
     };
+
+    #[cfg(unix)]
+    ALTERNATE_SCREEN.initial_scroll_enabled.store(
+        startup_probe.alternate_scroll_enabled.unwrap_or(false),
+        Ordering::Relaxed,
+    );
 
     #[cfg(unix)]
     crate::terminal_palette::set_default_colors_from_startup_probe(startup_probe.default_colors);
@@ -1033,6 +1040,11 @@ impl Tui {
 
         if let Err(err) = terminal_stderr::resume() {
             tracing::warn!("failed to suppress terminal stderr after external program: {err}");
+        }
+        // Merge-safety anchor: editor handoff keeps the fork's screen and input lifecycle while clearing crossterm's stale termios cache before reclaiming raw mode.
+        #[cfg(unix)]
+        if let Err(err) = disable_raw_mode() {
+            tracing::warn!("failed to reset raw mode after external program: {err}");
         }
         if let Err(err) = set_modes() {
             tracing::warn!("failed to re-enable terminal modes after external program: {err}");

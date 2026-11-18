@@ -13,6 +13,7 @@ struct KeyboardScreens {
     main: Vec<u8>,
     alternate: Vec<u8>,
     alternate_active: bool,
+    alternate_scroll: bool,
 }
 
 #[test]
@@ -67,6 +68,8 @@ impl KeyboardScreens {
             match sequence {
                 "[?1049h" => self.alternate_active = true,
                 "[?1049l" => self.alternate_active = false,
+                "[?1007h" => self.alternate_scroll = true,
+                "[?1007l" => self.alternate_scroll = false,
                 _ => {
                     let stack = if self.alternate_active {
                         &mut self.alternate
@@ -96,6 +99,68 @@ impl KeyboardScreens {
 }
 
 #[test]
+fn alternate_scroll_is_restored_across_handoff_and_exit() {
+    for initial_scroll in [false, true] {
+        let screen = AlternateScreen::default();
+        screen
+            .initial_scroll_enabled
+            .store(initial_scroll, Ordering::Relaxed);
+        let mut output = Vec::new();
+        let mut terminal = KeyboardScreens {
+            alternate_scroll: initial_scroll,
+            ..Default::default()
+        };
+        enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ true).unwrap();
+        terminal.process(&std::mem::take(&mut output));
+        assert!(!terminal.alternate_scroll);
+
+        screen
+            .configure_input(&mut output, /*capture_mouse*/ false)
+            .unwrap();
+        screen.release_input(&mut output).unwrap();
+        terminal.process(&std::mem::take(&mut output));
+        assert_eq!(terminal.alternate_scroll, initial_scroll);
+
+        screen.leave(&mut output).unwrap();
+        enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ true).unwrap();
+        screen
+            .restore(&mut output, KeyboardRestore::PopStack)
+            .unwrap();
+        terminal.process(&output);
+        assert_eq!(terminal.alternate_scroll, initial_scroll);
+    }
+}
+
+#[test]
+fn failed_scroll_restoration_is_retried_after_screen_exit() {
+    for initial_scroll in [false, true] {
+        let screen = AlternateScreen::default();
+        screen
+            .initial_scroll_enabled
+            .store(initial_scroll, Ordering::Relaxed);
+        let mut output = Vec::new();
+        enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ initial_scroll).unwrap();
+        let sequence: &[u8] = if initial_scroll {
+            b"\x1b[?1007h"
+        } else {
+            b"\x1b[?1007l"
+        };
+        let mut writer = FailOnce {
+            output,
+            sequence,
+            failed: false,
+        };
+        assert!(screen.leave(&mut writer).is_err());
+        assert!(!screen.is_active());
+        let offset = writer.output.len();
+        screen
+            .restore(&mut writer, KeyboardRestore::PopStack)
+            .unwrap();
+        assert!(writer.output[offset..].starts_with(sequence));
+    }
+}
+
+#[test]
 fn editor_handoff_balances_keyboard_stacks_if_editor_leaves_the_screen() {
     if keyboard_modes::keyboard_enhancement_disabled() {
         return;
@@ -109,7 +174,7 @@ fn editor_handoff_balances_keyboard_stacks_if_editor_leaves_the_screen() {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .unwrap();
-        keyboard_modes::enable_keyboard_enhancement(&mut output);
+        screen.enable_main_keyboard(&mut output);
         screen.enter(&mut output, /*capture_mouse*/ true).unwrap();
         screen.leave(&mut output).unwrap();
         screen
@@ -124,7 +189,7 @@ fn editor_handoff_balances_keyboard_stacks_if_editor_leaves_the_screen() {
             execute!(output, LeaveAlternateScreen).unwrap();
         }
         screen.leave(&mut output).unwrap();
-        keyboard_modes::enable_keyboard_enhancement(&mut output);
+        screen.enable_main_keyboard(&mut output);
         screen.enter(&mut output, /*capture_mouse*/ true).unwrap();
         screen
             .restore(&mut output, KeyboardRestore::PopStack)
@@ -187,7 +252,7 @@ fn emergency_restore_cleans_up_alternate_screen_overlays() {
                 PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
             )
             .unwrap();
-            keyboard_modes::enable_keyboard_enhancement(&mut output);
+            screen.enable_main_keyboard(&mut output);
             // Exercise repeated overlays before the final exit, including the inline path
             // where normal overlay closing already returned to the main screen.
             screen.enter(&mut output, /*capture_mouse*/ false).unwrap();
@@ -228,7 +293,7 @@ fn cleanup_write_failure_does_not_pop_the_wrong_screen() {
             PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
         )
         .unwrap();
-        keyboard_modes::enable_keyboard_enhancement(&mut output);
+        screen.enable_main_keyboard(&mut output);
         terminal.process(&std::mem::take(&mut output));
         let main_stack = terminal.main.clone();
         let mut writer = std::io::LineWriter::new(FailOnce {
@@ -262,7 +327,86 @@ fn cleanup_write_failure_does_not_pop_the_wrong_screen() {
                 (stays_in_alternate, expected_main, &[][..]),
             ),
         );
+        if sequence == b"\x1b[?1007l" {
+            let offset = writer.get_ref().output.len();
+            screen
+                .restore(&mut writer, KeyboardRestore::PopStack)
+                .unwrap();
+            assert!(writer.get_ref().output[offset..].starts_with(b"\x1b[?1007l"));
+            terminal.process(&writer.get_ref().output[offset..]);
+            assert_eq!(terminal.state(), (false, &[1][..], &[][..]));
+        }
+        if stays_in_alternate {
+            let offset = writer.get_ref().output.len();
+            screen
+                .restore(&mut writer, KeyboardRestore::PopStack)
+                .unwrap();
+            terminal.process(&writer.get_ref().output[offset..]);
+            assert_eq!(terminal.state(), (false, &[1][..], &[][..]));
+        }
     }
+}
+
+#[test]
+fn scroll_retry_does_not_repeat_exit_keyboard_cleanup() {
+    if keyboard_modes::keyboard_enhancement_disabled() {
+        return;
+    }
+    let screen = AlternateScreen::default();
+    let mut output = Vec::new();
+    for _ in 0..3 {
+        execute!(
+            output,
+            PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+        )
+        .unwrap();
+    }
+    screen.enable_main_keyboard(&mut output);
+    screen.enter(&mut output, /*capture_mouse*/ false).unwrap();
+    let mut writer = FailOnce {
+        output,
+        sequence: b"\x1b[?1007l",
+        failed: false,
+    };
+    assert!(
+        screen
+            .restore(&mut writer, KeyboardRestore::ResetAfterExit)
+            .is_err()
+    );
+    let mut terminal = KeyboardScreens::default();
+    terminal.process(&writer.output);
+    let main_after_first_restore = terminal.main.clone();
+    assert!(!main_after_first_restore.is_empty());
+    let offset = writer.output.len();
+    screen
+        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
+        .unwrap();
+    terminal.process(&writer.output[offset..]);
+    assert_eq!(
+        terminal.state(),
+        (false, main_after_first_restore.as_slice(), &[][..])
+    );
+}
+
+#[test]
+fn failed_main_keyboard_cleanup_is_not_retried() {
+    let screen = AlternateScreen::default();
+    let mut output = Vec::new();
+    screen.enable_main_keyboard(&mut output);
+    let mut writer = FailOnce {
+        output,
+        sequence: b"\x1b[<1u",
+        failed: false,
+    };
+    screen
+        .restore(&mut writer, KeyboardRestore::PopStack)
+        .unwrap();
+    assert!(writer.failed);
+    let offset = writer.output.len();
+    screen
+        .restore(&mut writer, KeyboardRestore::PopStack)
+        .unwrap();
+    assert!(writer.output[offset..].is_empty());
 }
 
 #[test]
@@ -276,7 +420,7 @@ fn owned_overlay_promotion_and_handoff_balance_both_keyboard_stacks() {
     let mut terminal = vt100::Parser::new(
         /*rows*/ 24, /*cols*/ 80, /*scrollback_len*/ 0,
     );
-    keyboard_modes::enable_keyboard_enhancement(&mut output);
+    screen.enable_main_keyboard(&mut output);
     enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ false).unwrap();
     keyboard.process(&output);
     terminal.process(&std::mem::take(&mut output));
