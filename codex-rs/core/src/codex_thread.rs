@@ -1005,6 +1005,15 @@ impl CodexThread {
         self.session.active_turn.lock().await.is_some()
     }
 
+    /// Returns the installed or normally finishing task's turn ID. A reserved slot has no
+    /// task and cannot yet emit a terminal event; an aborted task releases its slot before cleanup.
+    // Merge-safety anchor: normal finishing retains its installed task through terminal delivery;
+    // the task context remains the identity owner instead of a second slot-owner field.
+    pub async fn installed_turn_id(&self) -> Option<String> {
+        let active = self.session.active_turn.lock().await;
+        Some(active.as_ref()?.task.as_ref()?.turn_context.sub_id.clone())
+    }
+
     /// Returns the trusted root when the expected turn is currently active.
     pub async fn active_turn_root(&self, expected_turn_id: &str) -> Option<String> {
         let active = self.session.active_turn.lock().await;

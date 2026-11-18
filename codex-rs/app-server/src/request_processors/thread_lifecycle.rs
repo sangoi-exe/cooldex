@@ -1,8 +1,10 @@
 use super::thread_processor::THREAD_ITEMS_MAX_LIMIT;
 use super::thread_processor::thread_turns_page_size;
 use super::*;
+use crate::bespoke_event_handling::complete_command_execution_item;
 use crate::extensions::send_thread_warning;
 use crate::thread_state::ListenerStateCandidate;
+use codex_app_server_protocol::CommandExecutionStatus;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadQueueChangedNotification;
 use codex_core::ThreadEvictionOutcome;
@@ -545,7 +547,7 @@ async fn start_listener(
                             if let ControlFlow::Break(shutdown) = handle_live_thread_event(
                                 conversation_id, &conversation, config.as_ref(), &thread_manager,
                                 &thread_state_manager, &thread_state, &thread_watch_manager,
-                                &outgoing_for_task, turn_cost_worker.as_ref(), event,
+                                &outgoing_for_task, turn_cost_worker.as_ref(), listener_generation, event,
                             ).await {
                                 break 'listener shutdown;
                             }
@@ -578,7 +580,7 @@ async fn start_listener(
                     if let ControlFlow::Break(shutdown) = handle_live_thread_event(
                         conversation_id, &conversation, config.as_ref(), &thread_manager,
                         &thread_state_manager, &thread_state, &thread_watch_manager,
-                        &outgoing_for_task, turn_cost_worker.as_ref(), event,
+                        &outgoing_for_task, turn_cost_worker.as_ref(), listener_generation, event,
                     ).await {
                         break 'listener shutdown;
                     }
@@ -729,6 +731,17 @@ async fn start_listener(
                 }
             }
         };
+        // Close registration and settle this listener generation even if it was superseded.
+        let pending_interrupts =
+            retire_listener_interrupts(&mut thread_state.lock().await, listener_generation);
+        for request_id in pending_interrupts {
+            outgoing_for_task
+                .send_error(
+                    request_id,
+                    internal_error("thread shut down before turn interruption completed"),
+                )
+                .await;
+        }
         // The thread owns its event sender, so waiting for channel closure retains
         // the runtime. Keep only the notification relay after ShutdownComplete.
         drop(conversation);
@@ -830,6 +843,20 @@ async fn start_listener(
     ListenerStartOutcome::Started { attached }
 }
 
+fn retire_listener_interrupts(
+    state: &mut ThreadState,
+    generation: u64,
+) -> Vec<ConnectionRequestId> {
+    if state.listener_generation == generation {
+        state.listener_shutdown = true;
+    }
+    state
+        .pending_interrupts
+        .extract_if(.., |(owner, _, _)| *owner == generation)
+        .map(|(_, _, request_id)| request_id)
+        .collect()
+}
+
 pub(super) async fn wait_for_thread_shutdown(thread: &Arc<CodexThread>) -> ThreadShutdownResult {
     match tokio::time::timeout(Duration::from_secs(10), thread.shutdown_and_wait()).await {
         Ok(Ok(())) => ThreadShutdownResult::Complete,
@@ -849,6 +876,7 @@ async fn handle_live_thread_event(
     thread_watch_manager: &ThreadWatchManager,
     outgoing: &Arc<OutgoingMessageSender>,
     turn_cost_worker: Option<&crate::turn_cost_worker::TurnCostWorkerHandle>,
+    listener_generation: u64,
     event: Event,
 ) -> ControlFlow<bool> {
     if let Some(worker) = turn_cost_worker {
@@ -859,12 +887,21 @@ async fn handle_live_thread_event(
     // Merge-safety anchor: both ordinary delivery and the finite resume drain reduce each event with its transient source position before notifications.
     let (raw_events_enabled, terminal_summary) = {
         let mut state = thread_state.lock().await;
+        if state.listener_generation != listener_generation {
+            return ControlFlow::Break(false);
+        }
         state.track_current_turn_event(&event.id, &event.msg, event.rollout_origin);
         let terminal = matches!(
             event.msg,
             EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_)
         )
-        .then(|| state.turn_summary.clone());
+        .then(|| {
+            state
+                .turn_summaries
+                .get(&event.id)
+                .cloned()
+                .unwrap_or_default()
+        });
         (state.experimental_raw_events, terminal)
     };
     if matches!(
@@ -900,6 +937,7 @@ async fn handle_live_thread_event(
         thread_outgoing,
         thread_state.clone(),
         thread_watch_manager.clone(),
+        listener_generation,
     )
     .await;
     if is_shutdown_complete {
@@ -1055,6 +1093,31 @@ pub(super) async fn handle_thread_listener_command(
         }
         ThreadListenerCommand::EmitThreadGoalSnapshot { state_db } => {
             send_thread_goal_snapshot_notification(outgoing, conversation_id, &state_db).await;
+        }
+        ThreadListenerCommand::CompleteLateCommandApproval {
+            turn_id,
+            item_id,
+            completion_item,
+        } => {
+            let subscribers = thread_state_manager
+                .subscribed_connection_ids(conversation_id)
+                .await;
+            let outgoing = ThreadScopedOutgoingMessageSender::new(
+                Arc::clone(outgoing),
+                subscribers,
+                conversation_id,
+            );
+            complete_command_execution_item(
+                &conversation_id,
+                turn_id,
+                item_id,
+                *completion_item,
+                CommandExecutionStatus::Declined,
+                None,
+                &outgoing,
+                thread_state,
+            )
+            .await;
         }
         ThreadListenerCommand::ResolveServerRequest {
             request_id,

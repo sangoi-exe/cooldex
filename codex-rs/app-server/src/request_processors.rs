@@ -517,7 +517,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::sync::Mutex;
-use tokio::sync::Semaphore;
 use tokio::sync::SemaphorePermit;
 use tokio::sync::broadcast;
 use tokio::sync::oneshot;
@@ -531,6 +530,8 @@ use tracing::error;
 use tracing::info;
 use tracing::warn;
 use uuid::Uuid;
+
+use self::thread_list_state::ThreadListState;
 
 #[cfg(test)]
 use codex_app_server_protocol::ServerRequest;
@@ -568,6 +569,7 @@ mod thread_attachments;
 mod thread_enrichment;
 mod thread_fork_goal;
 mod thread_input;
+pub(crate) mod thread_list_state;
 mod thread_memory;
 mod thread_processor;
 mod thread_queue_processor;
