@@ -292,6 +292,12 @@ async fn plugin_installed_prefers_remote_curated_conflicts_when_remote_plugin_en
     write_openai_curated_marketplace(codex_home.path(), &["linear", "calendar"])?;
     write_installed_plugin(&codex_home, "openai-curated", "linear")?;
     write_installed_plugin(&codex_home, "openai-curated", "calendar")?;
+    write_installed_plugin_with_version(&codex_home, "openai-curated-remote", "linear", "1.2.2")?;
+    codex_core_plugins::store::PluginStore::new(codex_home.path().to_path_buf())
+        .write_remote_plugin_id(
+            &codex_plugin::PluginId::new("linear".into(), "openai-curated-remote".into())?,
+            "plugins~Plugin_00000000000000000000000000000000",
+        )?;
     std::fs::write(
         codex_home.path().join("config.toml"),
         format!(
@@ -379,6 +385,8 @@ enabled = true
             .map(|plugin| {
                 (
                     plugin.id.clone(),
+                    plugin.version.clone(),
+                    plugin.local_version.clone(),
                     plugin.enabled,
                     plugin.install_policy_source,
                     plugin.must_show_installation_interstitial,
@@ -388,12 +396,16 @@ enabled = true
         vec![
             (
                 "linear@openai-curated-remote".to_string(),
+                Some("1.2.3".to_string()),
+                Some("1.2.2".to_string()),
                 expected_remote_enabled,
                 Some(PluginInstallPolicySource::WorkspaceSetting),
                 Some(false),
             ),
             (
                 "remote-only@openai-curated-remote".to_string(),
+                Some("1.2.3".to_string()),
+                None,
                 expected_remote_enabled,
                 Some(PluginInstallPolicySource::WorkspaceSetting),
                 Some(false),
@@ -2164,6 +2176,71 @@ async fn plugin_list_sync_upgrades_and_removes_remote_installed_plugin_bundles()
     Ok(())
 }
 
+#[tokio::test]
+async fn plugin_installed_sync_replaces_same_version_with_conflicting_identity() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let server = MockServer::start().await;
+    write_remote_plugin_catalog_config(
+        codex_home.path(),
+        &format!("{}/backend-api/", server.uri()),
+    )?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("chatgpt-token")
+            .account_id("account-123")
+            .chatgpt_user_id("user-123")
+            .chatgpt_account_id("account-123"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    write_installed_plugin_with_version(&codex_home, "openai-curated-remote", "linear", "1.2.3")?;
+    let store = codex_core_plugins::store::PluginStore::new(codex_home.path().to_path_buf());
+    let plugin_id = codex_plugin::PluginId::new("linear".into(), "openai-curated-remote".into())?;
+    store.write_remote_plugin_id(&plugin_id, "plugins~Plugin_original")?;
+
+    let bundle_url = mount_remote_plugin_bundle(
+        &server,
+        "linear",
+        remote_plugin_bundle_tar_gz_bytes("linear", /*hooks_json*/ None)?,
+    )
+    .await;
+    mount_remote_installed_plugins(
+        &server,
+        "GLOBAL",
+        &remote_installed_plugin_body(&bundle_url, "1.2.3", /*enabled*/ true),
+    )
+    .await;
+    mount_remote_installed_plugins(&server, "WORKSPACE", empty_remote_installed_plugins_body())
+        .await;
+    mount_empty_user_installed_plugins(&server).await;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .with_args(&["-c", "features.plugin_auto_sync=true"])
+        .with_env_overrides(&[
+            (TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1")),
+            ("NO_PROXY", Some("127.0.0.1,localhost,::1")),
+            ("no_proxy", Some("127.0.0.1,localhost,::1")),
+        ])
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+
+    trigger_plugin_installed_sync(&mut mcp).await?;
+    let installed_root = store.plugin_root(&plugin_id, "1.2.3");
+    wait_for_path_exists(&installed_root.as_path().join("skills/plan-work/SKILL.md")).await?;
+    timeout(DEFAULT_TIMEOUT, async {
+        loop {
+            if store.remote_plugin_id(&plugin_id).ok().flatten().as_deref()
+                == Some("plugins~Plugin_00000000000000000000000000000000")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    Ok(())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ProjectPluginConfiguration {
     None,
@@ -2205,7 +2282,12 @@ async fn plugin_list_includes_remote_marketplaces_when_remote_plugin_enabled(
             .chatgpt_account_id("account-123"),
         AuthCredentialsStoreMode::File,
     )?;
-    write_installed_plugin_with_version(&codex_home, "openai-curated-remote", "linear", "1.2.3")?;
+    write_installed_plugin_with_version(&codex_home, "openai-curated-remote", "linear", "1.2.2")?;
+    codex_core_plugins::store::PluginStore::new(codex_home.path().to_path_buf())
+        .write_remote_plugin_id(
+            &codex_plugin::PluginId::new("linear".into(), "openai-curated-remote".into())?,
+            "plugins~Plugin_00000000000000000000000000000000",
+        )?;
 
     let repo = TempDir::new()?;
     let cwds = if project_configuration != ProjectPluginConfiguration::None {
@@ -2420,7 +2502,7 @@ async fn plugin_list_includes_remote_marketplaces_when_remote_plugin_enabled(
     );
     assert_eq!(
         remote_marketplace.plugins[0].local_version.as_deref(),
-        Some("1.2.3")
+        Some("1.2.2")
     );
     assert_eq!(remote_marketplace.plugins[0].installed, true);
     assert_eq!(

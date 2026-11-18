@@ -232,21 +232,37 @@ pub(crate) async fn sync_remote_installed_plugin_bundles_once_with_snapshot(
             .as_deref()
             .map(str::trim)
             .filter(|version| !version.is_empty());
+        // Merge-safety anchor: a same-version directory is reusable only with a discoverable manifest and a valid or backfillable remote identity.
         if let Some(release_version) = release_version
             && store.active_plugin_version(&plugin_id).as_deref() == Some(release_version)
+            && codex_utils_plugins::find_plugin_manifest_path(
+                store.plugin_root(&plugin_id, release_version).as_path(),
+            )
+            .is_some()
         {
-            if let Err(err) = store.write_remote_plugin_id(&plugin_id, &plugin.id) {
-                warn!(
-                    remote_plugin_id = %plugin.id,
-                    plugin = %plugin.name,
-                    marketplace = %marketplace_name,
-                    error = %err,
-                    "failed to persist identity for cached remote installed plugin"
-                );
-                failed_remote_plugin_ids.insert(plugin.id);
+            match store.remote_plugin_id(&plugin_id) {
+                Ok(Some(id)) if id == plugin.id => {
+                    installed_plugins.push(cached_plugin);
+                    continue;
+                }
+                // Preserve migration of older caches that predate remote install receipts.
+                Ok(None) => {
+                    if let Err(err) = store.write_remote_plugin_id(&plugin_id, &plugin.id) {
+                        warn!(
+                            remote_plugin_id = %plugin.id,
+                            plugin = %plugin.name,
+                            marketplace = %marketplace_name,
+                            error = %err,
+                            "failed to persist identity for cached remote installed plugin"
+                        );
+                        failed_remote_plugin_ids.insert(plugin.id);
+                    }
+                    installed_plugins.push(cached_plugin);
+                    continue;
+                }
+                // A conflicting or unreadable receipt cannot establish ownership.
+                Ok(Some(_)) | Err(_) => {}
             }
-            installed_plugins.push(cached_plugin);
-            continue;
         }
 
         let bundle = match crate::remote_bundle::validate_remote_plugin_bundle(
@@ -500,6 +516,12 @@ fn is_remote_plugin_cache_mutation_in_flight(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::http_client_selector::HttpClientSelector;
+    use codex_http_client::HttpClient;
+    use codex_http_client::HttpClientBuilder;
+    use codex_http_client::OutboundProxyPolicy;
+    use codex_http_client::RequestBuilder;
+    use http::Method;
     use pretty_assertions::assert_eq;
     use serde_json::json;
     use wiremock::Mock;
@@ -509,6 +531,25 @@ mod tests {
     use wiremock::matchers::path;
     use wiremock::matchers::query_param;
     use wiremock::matchers::query_param_is_missing;
+
+    #[derive(Debug)]
+    struct RecordingLoopbackClient {
+        client: HttpClient,
+        urls: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl HttpClientSelector for RecordingLoopbackClient {
+        fn request(&self, method: Method, url: &str) -> RequestBuilder {
+            let parsed = url::Url::parse(url).expect("valid fixture URL");
+            assert!(matches!(parsed.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback()));
+            self.urls.lock().unwrap().push(url.to_string());
+            self.client.request(method, url)
+        }
+
+        fn outbound_proxy_policy(&self) -> OutboundProxyPolicy {
+            OutboundProxyPolicy::ReqwestDefault
+        }
+    }
 
     #[tokio::test]
     async fn sync_same_version_backfills_metadata_and_missing_version_requires_materialization() {
@@ -621,6 +662,150 @@ mod tests {
                 .join("missing-version")
                 .exists()
         );
+    }
+
+    #[tokio::test]
+    async fn sync_same_version_requires_manifest_and_identity_and_preserves_receipts_on_failure() {
+        let server = MockServer::start().await;
+        let codex_home = tempfile::tempdir().expect("create codex home");
+        let store = PluginStore::new(codex_home.path().to_path_buf());
+        let cases = [
+            ("backfill", true, None),
+            ("conflict", true, Some("plugins~Plugin_original")),
+            ("corrupt", true, None),
+            ("matching", true, Some("plugins~Plugin_matching")),
+            (
+                "missing_manifest",
+                false,
+                Some("plugins~Plugin_missing_manifest"),
+            ),
+            ("missing_receipt_and_manifest", false, None),
+        ];
+        let mut cases_on_disk = Vec::new();
+        let mut plugins = Vec::new();
+        // The loopback HTTP server cannot complete a TLS handshake; the HTTPS bundle download fails without using an external service or changing the download policy.
+        let bundle_url = format!(
+            "{}/bundle.tar.gz",
+            server.uri().replacen("http://", "https://", 1)
+        );
+        for (name, has_manifest, receipt_id) in cases {
+            let plugin_id =
+                PluginId::new(name.to_string(), REMOTE_GLOBAL_MARKETPLACE_NAME.to_string())
+                    .expect("valid plugin id");
+            let root = store.plugin_root(&plugin_id, "1.2.3");
+            std::fs::create_dir_all(root.as_path()).expect("create cached version directory");
+            if has_manifest {
+                let manifest = root.join(".codex-plugin/plugin.json");
+                std::fs::create_dir_all(manifest.as_path().parent().expect("manifest parent"))
+                    .expect("create manifest directory");
+                std::fs::write(manifest.as_path(), format!(r#"{{"name":"{name}"}}"#))
+                    .expect("write cached manifest");
+            }
+            let receipt = store
+                .plugin_base_root(&plugin_id)
+                .join(".codex-remote-plugin-install.json");
+            if let Some(receipt_id) = receipt_id {
+                store
+                    .write_remote_plugin_id(&plugin_id, receipt_id)
+                    .expect("write identity receipt");
+            } else if name == "corrupt" {
+                std::fs::write(receipt.as_path(), b"invalid receipt")
+                    .expect("write unreadable receipt");
+            }
+            cases_on_disk.push((
+                name,
+                plugin_id,
+                root.clone(),
+                receipt.clone(),
+                std::fs::read(receipt.as_path()).ok(),
+            ));
+            plugins.push(json!({
+                "id": format!("plugins~Plugin_{name}"),
+                "name": name,
+                "scope": "GLOBAL",
+                "installation_policy": "AVAILABLE",
+                "authentication_policy": "ON_USE",
+                "status": "ENABLED",
+                "release": {
+                    "version": "1.2.3",
+                    "display_name": name,
+                    "description": "Cached plugin",
+                    "interface": {},
+                    "bundle_download_url": bundle_url,
+                },
+                "enabled": true,
+            }));
+        }
+        Mock::given(method("GET"))
+            .and(path("/backend-api/ps/plugins/installed"))
+            .and(query_param_is_missing("scope"))
+            .and(query_param("limit", "200"))
+            .and(query_param("includeDownloadUrls", "true"))
+            .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+                "plugins": plugins,
+                "pagination": {"next_page_token": null},
+            })))
+            .expect(1)
+            .mount(&server)
+            .await;
+        let selected_urls = Arc::new(Mutex::new(Vec::new()));
+        let config = RemotePluginServiceConfig {
+            chatgpt_base_url: format!("{}/backend-api", server.uri()),
+            product_sku: crate::remote::CODEX_PRODUCT_SKU.to_string(),
+            http_clients: Arc::new(RecordingLoopbackClient {
+                client: HttpClientBuilder::new()
+                    .build_direct()
+                    .expect("build direct test client"),
+                urls: Arc::clone(&selected_urls),
+            }),
+        };
+        let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
+
+        let outcome = sync_remote_installed_plugin_bundles_once(
+            codex_home.path().to_path_buf(),
+            &config,
+            Some(&auth),
+        )
+        .await
+        .expect("sync remote catalog");
+        let expected_failures = [
+            "conflict",
+            "corrupt",
+            "missing_manifest",
+            "missing_receipt_and_manifest",
+        ]
+        .map(|name| format!("plugins~Plugin_{name}"))
+        .to_vec();
+        assert_eq!(outcome.failed_remote_plugin_ids, expected_failures);
+        assert_eq!(
+            outcome.failed_materialization_remote_plugin_ids,
+            expected_failures
+        );
+        assert_eq!(
+            crate::test_support::recorded_http_client_urls(&selected_urls)
+                .iter()
+                .filter(|url| *url == &bundle_url)
+                .count(),
+            4
+        );
+        assert!(outcome.materialized_remote_plugins.is_empty());
+        assert!(outcome.changed_plugins.is_empty());
+        for (name, plugin_id, root, receipt, original) in cases_on_disk {
+            assert_eq!(
+                codex_utils_plugins::find_plugin_manifest_path(root.as_path()).is_some(),
+                !matches!(name, "missing_manifest" | "missing_receipt_and_manifest")
+            );
+            if name == "backfill" {
+                assert_eq!(
+                    store
+                        .remote_plugin_id(&plugin_id)
+                        .expect("read backfilled identity"),
+                    Some("plugins~Plugin_backfill".to_string())
+                );
+                continue;
+            }
+            assert_eq!(std::fs::read(receipt.as_path()).ok(), original);
+        }
     }
 
     #[tokio::test]

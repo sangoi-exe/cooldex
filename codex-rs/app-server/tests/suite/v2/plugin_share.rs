@@ -12,6 +12,8 @@ use codex_app_server_protocol::PluginInstallPolicy;
 use codex_app_server_protocol::PluginInterface;
 use codex_app_server_protocol::PluginListParams;
 use codex_app_server_protocol::PluginListResponse;
+use codex_app_server_protocol::PluginReadParams;
+use codex_app_server_protocol::PluginReadResponse;
 use codex_app_server_protocol::PluginShareCheckoutResponse;
 use codex_app_server_protocol::PluginShareContext;
 use codex_app_server_protocol::PluginShareDeleteResponse;
@@ -167,7 +169,7 @@ async fn plugin_share_save_uploads_local_plugin() -> Result<()> {
                     id: "demo-plugin@workspace-shared-with-me".to_string(),
                     remote_plugin_id: Some("plugins_123".to_string()),
                     version: Some("0.1.0".to_string()),
-                    local_version: Some("0.1.0".to_string()),
+                    local_version: None,
                     name: "demo-plugin".to_string(),
                     share_context: Some(expected_share_context("plugins_123")),
                     source: PluginSource::Remote,
@@ -588,7 +590,7 @@ async fn plugin_share_list_returns_created_workspace_plugins() -> Result<()> {
                     id: "demo-plugin@workspace-shared-with-me".to_string(),
                     remote_plugin_id: Some("plugins_123".to_string()),
                     version: Some("0.1.0".to_string()),
-                    local_version: Some("0.1.0".to_string()),
+                    local_version: None,
                     name: "demo-plugin".to_string(),
                     share_context: Some(expected_share_context("plugins_123")),
                     source: PluginSource::Remote,
@@ -609,6 +611,106 @@ async fn plugin_share_list_returns_created_workspace_plugins() -> Result<()> {
             }],
         }
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn remote_detail_and_share_list_report_only_matching_materialized_versions() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let server = MockServer::start().await;
+    write_remote_plugin_config(codex_home.path(), &format!("{}/backend-api", server.uri()))?;
+    write_chatgpt_auth(
+        codex_home.path(),
+        ChatGptAuthFixture::new("chatgpt-token")
+            .account_id("account-123")
+            .chatgpt_user_id("user-123")
+            .chatgpt_account_id("account-123"),
+        AuthCredentialsStoreMode::File,
+    )?;
+    let store = codex_core_plugins::store::PluginStore::new(codex_home.path().to_path_buf());
+    let plugin_id =
+        codex_plugin::PluginId::new("demo-plugin".into(), "workspace-shared-with-me".into())?;
+    let manifest = store
+        .plugin_root(&plugin_id, "0.0.9")
+        .join(".codex-plugin/plugin.json");
+    write_file(
+        manifest.as_path(),
+        r#"{"name":"demo-plugin","version":"0.0.9"}"#,
+    )?;
+    let receipt = store
+        .plugin_base_root(&plugin_id)
+        .join(".codex-remote-plugin-install.json");
+    store.write_remote_plugin_id(&plugin_id, "plugins_123")?;
+
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/plugins_123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(remote_plugin_json("plugins_123")))
+        .expect(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/workspace/created"))
+        .and(query_param("limit", "200"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "plugins": [remote_plugin_json("plugins_123")],
+            "pagination": empty_pagination_json(),
+        })))
+        .expect(4)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .and(query_param("scope", "WORKSPACE"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "plugins": [installed_remote_plugin_json("plugins_123")],
+            "pagination": empty_pagination_json(),
+        })))
+        .expect(8)
+        .mount(&server)
+        .await;
+
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .with_env_overrides(&[
+            ("NO_PROXY", Some("127.0.0.1,localhost,::1")),
+            ("no_proxy", Some("127.0.0.1,localhost,::1")),
+        ])
+        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .await?;
+    for state in ["matching", "conflicting", "unreadable", "missing-manifest"] {
+        match state {
+            "matching" => {}
+            "conflicting" => store.write_remote_plugin_id(&plugin_id, "plugins_other")?,
+            "unreadable" => std::fs::write(receipt.as_path(), b"invalid receipt")?,
+            "missing-manifest" => {
+                store.write_remote_plugin_id(&plugin_id, "plugins_123")?;
+                std::fs::remove_file(manifest.as_path())?;
+            }
+            _ => unreachable!(),
+        }
+        let expected = (state == "matching").then_some("0.0.9");
+        let request_id = mcp
+            .send_plugin_read_request(PluginReadParams {
+                marketplace_path: None,
+                remote_marketplace_name: Some("workspace-shared-with-me".to_string()),
+                plugin_name: "plugins_123".to_string(),
+            })
+            .await?;
+        let detail: PluginReadResponse =
+            timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+        assert_eq!(detail.plugin.summary.version.as_deref(), Some("0.1.0"));
+        assert_eq!(detail.plugin.summary.local_version.as_deref(), expected);
+
+        let request_id = mcp
+            .send_raw_request("plugin/share/list", Some(json!({})))
+            .await?;
+        let shares: PluginShareListResponse =
+            timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
+        assert_eq!(shares.data.len(), 1);
+        assert_eq!(shares.data[0].plugin.version.as_deref(), Some("0.1.0"));
+        assert_eq!(shares.data[0].plugin.local_version.as_deref(), expected);
+    }
     Ok(())
 }
 
@@ -1251,7 +1353,7 @@ async fn plugin_share_delete_removes_created_workspace_plugin() -> Result<()> {
                     id: "demo-plugin@workspace-shared-with-me".to_string(),
                     remote_plugin_id: Some("plugins_123".to_string()),
                     version: Some("0.1.0".to_string()),
-                    local_version: Some("0.1.0".to_string()),
+                    local_version: None,
                     name: "demo-plugin".to_string(),
                     share_context: Some(expected_share_context("plugins_123")),
                     source: PluginSource::Remote,
