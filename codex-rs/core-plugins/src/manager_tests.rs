@@ -5,6 +5,7 @@ use crate::OPENAI_CURATED_MARKETPLACE_NAME;
 use crate::PluginLoadOutcome;
 use crate::ToolSuggestDiscoverablePlugin;
 use crate::ToolSuggestPluginDiscoveryInput;
+use crate::http_client_selector::HttpClientSelector;
 use crate::installed_marketplaces::marketplace_install_root;
 use crate::loader::load_plugin_skill_inventory;
 use crate::loader::load_plugins_from_layer_stack;
@@ -50,6 +51,10 @@ use codex_config::SkillConfigRules;
 use codex_config::compose_requirements;
 use codex_config::loader::user_config_appendix_path;
 use codex_config::types::McpServerTransportConfig;
+use codex_http_client::HttpClient;
+use codex_http_client::HttpClientBuilder;
+use codex_http_client::OutboundProxyPolicy;
+use codex_http_client::RequestBuilder;
 use codex_login::CodexAuth;
 use codex_login::test_support::auth_manager_with_agent_identity;
 use codex_model_provider::AMAZON_BEDROCK_PROVIDER_ID;
@@ -61,6 +66,7 @@ use codex_protocol::protocol::Product;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::test_support::PathBufExt;
 use codex_utils_plugins::SkillDiscoveryMode;
+use http::Method;
 use pretty_assertions::assert_eq;
 use std::fs;
 use std::path::Path;
@@ -76,6 +82,31 @@ use wiremock::matchers::path;
 use wiremock::matchers::query_param;
 
 const MAX_CAPABILITY_SUMMARY_DESCRIPTION_LEN: usize = 1024;
+
+#[derive(Debug)]
+struct LoopbackOnlyHttpClient(HttpClient);
+
+impl HttpClientSelector for LoopbackOnlyHttpClient {
+    fn request(&self, method: Method, url: &str) -> RequestBuilder {
+        let parsed = url::Url::parse(url).expect("valid fixture URL");
+        assert!(matches!(parsed.host(), Some(url::Host::Ipv4(ip)) if ip.is_loopback()));
+        self.0.request(method, url)
+    }
+
+    fn outbound_proxy_policy(&self) -> OutboundProxyPolicy {
+        OutboundProxyPolicy::ReqwestDefault
+    }
+}
+
+fn use_loopback_http_client(config: &PluginsConfigInput) {
+    let client = HttpClientBuilder::new()
+        .build_direct()
+        .expect("build direct fixture client");
+    config
+        .remote_http_clients
+        .set(Arc::new(LoopbackOnlyHttpClient(client)))
+        .expect("fixture client not initialized");
+}
 
 #[cfg(unix)]
 #[path = "manual_curated_install_tests.rs"]
@@ -1105,6 +1136,18 @@ fn write_cached_plugin(codex_home: &Path, marketplace_name: &str, plugin_name: &
     );
 }
 
+fn write_cached_remote_plugin(codex_home: &Path, marketplace_name: &str, plugin_name: &str) {
+    write_cached_plugin(codex_home, marketplace_name, plugin_name);
+    write_remote_fixture_identity(codex_home, marketplace_name, plugin_name);
+}
+
+fn write_remote_fixture_identity(codex_home: &Path, marketplace_name: &str, plugin_name: &str) {
+    let plugin_id = PluginId::new(plugin_name.to_string(), marketplace_name.to_string()).unwrap();
+    PluginStore::new(codex_home.to_path_buf())
+        .write_remote_plugin_id(&plugin_id, &format!("plugins~Plugin_{plugin_name}"))
+        .expect("persist remote plugin identity");
+}
+
 async fn loaded_plugin_names(manager: &PluginsManager, config: &PluginsConfigInput) -> Vec<String> {
     manager
         .plugins_for_config(config)
@@ -1397,7 +1440,7 @@ async fn remote_installed_plugin_preserves_configured_mcp_server_policy() {
     let plugin_root = codex_home
         .path()
         .join("plugins/cache/openai-curated-remote/linear/local");
-    write_cached_plugin(codex_home.path(), "openai-curated-remote", "linear");
+    write_cached_remote_plugin(codex_home.path(), "openai-curated-remote", "linear");
     write_file(
         &plugin_root.join(".mcp.json"),
         r#"{
@@ -1754,8 +1797,8 @@ enabled = true
     write_cached_plugin(codex_home.path(), "openai-curated", "linear");
     write_cached_plugin(codex_home.path(), "openai-curated", "calendar");
     write_cached_plugin(codex_home.path(), "openai-api-curated", "linear");
-    write_cached_plugin(codex_home.path(), "openai-curated-remote", "linear");
-    write_cached_plugin(codex_home.path(), "openai-curated-remote", "remote-only");
+    write_cached_remote_plugin(codex_home.path(), "openai-curated-remote", "linear");
+    write_cached_remote_plugin(codex_home.path(), "openai-curated-remote", "remote-only");
 
     let config = load_config(codex_home.path(), codex_home.path()).await;
     let manager = test_plugins_manager_with_options(
@@ -1792,7 +1835,7 @@ enabled = true
 "#,
     );
     write_cached_plugin(codex_home.path(), "openai-api-curated", "linear");
-    write_cached_plugin(codex_home.path(), "openai-curated-remote", "linear");
+    write_cached_remote_plugin(codex_home.path(), "openai-curated-remote", "linear");
 
     let config = load_config(codex_home.path(), codex_home.path()).await;
     let manager = test_plugins_manager_with_options(
@@ -1829,8 +1872,8 @@ enabled = true
     write_cached_plugin(codex_home.path(), "openai-curated", "linear");
     write_cached_plugin(codex_home.path(), "openai-api-curated", "linear");
     write_cached_plugin(codex_home.path(), "openai-curated", "calendar");
-    write_cached_plugin(codex_home.path(), "openai-curated-remote", "linear");
-    write_cached_plugin(codex_home.path(), "openai-curated-remote", "remote-only");
+    write_cached_remote_plugin(codex_home.path(), "openai-curated-remote", "linear");
+    write_cached_remote_plugin(codex_home.path(), "openai-curated-remote", "remote-only");
 
     let config = load_config(codex_home.path(), codex_home.path()).await;
     let manager = test_plugins_manager_with_options(
@@ -1869,7 +1912,7 @@ enabled = true
     );
     write_cached_plugin(codex_home.path(), "openai-curated", "linear");
     write_cached_plugin(codex_home.path(), "openai-api-curated", "linear");
-    write_cached_plugin(codex_home.path(), "openai-curated-remote", "remote-only");
+    write_cached_remote_plugin(codex_home.path(), "openai-curated-remote", "remote-only");
 
     let mut config = load_config(codex_home.path(), codex_home.path()).await;
     let auth_manager = test_auth_manager(/*auth_mode*/ None);
@@ -3337,6 +3380,7 @@ async fn plugin_defaults_resolve_remote_enablement_and_separate_cache_entries() 
         .join("plugins/cache/openai-curated-remote");
     for name in ["sample", "other"] {
         write_plugin(&cache_root, &format!("{name}/local"), name);
+        write_remote_fixture_identity(codex_home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, name);
         write_file(
             &cache_root.join(format!("{name}/local/.app.json")),
             &format!(r#"{{"apps":{{"{name}":{{"id":"connector_{name}"}}}}}}"#),
@@ -3443,17 +3487,112 @@ async fn plugin_defaults_resolve_remote_enablement_and_separate_cache_entries() 
     }
 }
 
+#[test]
+fn remote_runtime_config_and_snapshot_identity_require_matching_materialization() {
+    for state in [
+        "matching",
+        "missing",
+        "conflicting",
+        "unreadable",
+        "missing_manifest",
+    ] {
+        let codex_home = TempDir::new().unwrap();
+        write_cached_plugin(codex_home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, "sample");
+        let store = PluginStore::new(codex_home.path().to_path_buf());
+        let plugin_id = PluginId::parse("sample@openai-curated-remote").unwrap();
+        let installation = store.active_plugin_installation(&plugin_id).unwrap();
+        let receipt = store
+            .plugin_base_root(&plugin_id)
+            .join(".codex-remote-plugin-install.json");
+        match state {
+            "matching" | "missing_manifest" => store
+                .write_remote_plugin_id(&plugin_id, "plugins~Plugin_sample")
+                .unwrap(),
+            "conflicting" => store
+                .write_remote_plugin_id(&plugin_id, "plugins~Plugin_other")
+                .unwrap(),
+            "unreadable" => fs::write(receipt.as_path(), b"invalid receipt").unwrap(),
+            "missing" => {}
+            _ => unreachable!(),
+        }
+        if state == "missing_manifest" {
+            fs::remove_file(
+                installation
+                    .root
+                    .join(".codex-plugin/plugin.json")
+                    .as_path(),
+            )
+            .unwrap();
+        }
+        let mut remote = remote_installed_plugin("sample");
+        remote.version = Some("2.0.0".to_string());
+        let configs = crate::loader::remote_installed_plugins_to_config(&[remote.clone()], &store);
+        let resolver = RemotePluginIdResolver::new(&[remote.clone()]);
+        let expected_id = (state == "matching").then_some("plugins~Plugin_sample");
+        assert_eq!(
+            configs.contains_key(&plugin_id.as_key()),
+            state == "matching",
+            "{state}"
+        );
+        assert_eq!(
+            resolver
+                .remote_plugin_id_for_installation(&installation)
+                .as_deref(),
+            expected_id,
+            "{state}"
+        );
+        let expected_persisted_id = match state {
+            "matching" | "missing_manifest" => Some("plugins~Plugin_sample"),
+            "conflicting" => Some("plugins~Plugin_other"),
+            _ => None,
+        };
+        assert_eq!(
+            RemotePluginIdResolver::default()
+                .remote_plugin_id_for_installation(&installation)
+                .as_deref(),
+            expected_persisted_id,
+            "{state}"
+        );
+
+        remote.enabled = false;
+        let denied = crate::loader::remote_installed_plugins_to_config(&[remote], &store);
+        assert_eq!(
+            denied
+                .get(&plugin_id.as_key())
+                .and_then(|plugin| plugin.enabled),
+            Some(false),
+            "{state}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn skill_roots_resolve_remote_plugin_identity_from_authoritative_source() {
     let mut duplicate_plugin = remote_installed_plugin("sample");
     duplicate_plugin.id = "plugins~Plugin_duplicate".to_string();
 
-    for (installed_plugins, expected_remote_plugin_id) in [
-        (None, Some("plugins~Plugin_persisted")),
-        (Some(Vec::new()), None),
+    for (installed_plugins, persisted_id, expected_inventory_id, expected_runtime_id) in [
+        (
+            None,
+            "plugins~Plugin_persisted",
+            Some("plugins~Plugin_persisted"),
+            Some("plugins~Plugin_persisted"),
+        ),
+        (Some(Vec::new()), "plugins~Plugin_persisted", None, None),
+        (
+            Some(vec![
+                remote_installed_plugin("sample"),
+                duplicate_plugin.clone(),
+            ]),
+            "plugins~Plugin_sample",
+            Some("plugins~Plugin_sample"),
+            Some("plugins~Plugin_sample"),
+        ),
         (
             Some(vec![remote_installed_plugin("sample"), duplicate_plugin]),
+            "plugins~Plugin_persisted",
             Some("plugins~Plugin_sample"),
+            None,
         ),
     ] {
         let codex_home = TempDir::new().unwrap();
@@ -3486,7 +3625,7 @@ enabled = true
         let plugin_id =
             PluginId::parse("sample@openai-curated-remote").expect("remote plugin id should parse");
         PluginStore::new(codex_home.path().to_path_buf())
-            .write_remote_plugin_id(&plugin_id, "plugins~Plugin_persisted")
+            .write_remote_plugin_id(&plugin_id, persisted_id)
             .expect("persist remote plugin id");
         let config = load_config(codex_home.path(), codex_home.path()).await;
         let manager = test_plugins_manager_with_options(
@@ -3504,7 +3643,7 @@ enabled = true
                 .telemetry_metadata_for_plugin_id(&plugin_id)
                 .remote_plugin_id
                 .as_deref(),
-            expected_remote_plugin_id
+            expected_inventory_id
         );
         assert_eq!(
             plugin_outcome
@@ -3519,7 +3658,7 @@ enabled = true
                 .collect::<Vec<_>>(),
             vec![(
                 "sample@openai-curated-remote".to_string(),
-                expected_remote_plugin_id.map(str::to_string),
+                expected_runtime_id.map(str::to_string),
             )],
         );
     }
@@ -3657,7 +3796,7 @@ fn loaded_plugins_cache_invalidation_rejects_stale_load_completion() {
 #[tokio::test]
 async fn plugins_for_config_discards_in_flight_load_after_account_change() {
     let codex_home = TempDir::new().unwrap();
-    write_cached_plugin(
+    write_cached_remote_plugin(
         codex_home.path(),
         REMOTE_GLOBAL_MARKETPLACE_NAME,
         "remote-only",
@@ -8552,6 +8691,325 @@ remote_plugin = true
         .acquire_remote_installed_plugin_sync_guard()
         .await
         .expect("background bundle sync should finish");
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn failed_same_version_replacement_keeps_inventory_separate_from_runtime_identity() {
+    let codex_home = TempDir::new().unwrap();
+    let config_path = codex_home.path().join(CONFIG_TOML_FILE);
+    write_file(
+        &config_path,
+        "[features]\nplugins = true\nremote_plugin = true\n[plugins._default]\nenabled = true\n",
+    );
+    let plugin_id = PluginId::parse("linear@openai-curated-remote").unwrap();
+    let store = PluginStore::new(codex_home.path().to_path_buf());
+    let root = store.plugin_root(&plugin_id, "1.2.3");
+    write_plugin_with_version(
+        store.plugin_base_root(&plugin_id).as_path(),
+        "1.2.3",
+        "linear",
+        Some("1.2.3"),
+    );
+    write_file(
+        &root.join(".mcp.json"),
+        r#"{"mcpServers":{"linear":{"command":"unused"}}}"#,
+    );
+    write_file(
+        &root.join("hooks/hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hook"}]}]}}"#,
+    );
+    store
+        .write_remote_plugin_id(&plugin_id, "plugins~Plugin_original")
+        .unwrap();
+    let receipt = store
+        .plugin_base_root(&plugin_id)
+        .join(".codex-remote-plugin-install.json");
+    let original_receipt = fs::read(receipt.as_path()).unwrap();
+    let original_package = [
+        ".codex-plugin/plugin.json",
+        ".mcp.json",
+        "hooks/hooks.json",
+        "skills/SKILL.md",
+    ]
+    .map(|relative_path| {
+        let path = root.join(relative_path);
+        let contents = fs::read(path.as_path()).unwrap();
+        (path, contents)
+    });
+    let server = MockServer::start().await;
+    let download_listener = tokio::net::TcpListener::bind(("127.0.0.1", 0))
+        .await
+        .unwrap();
+    let bundle_url = format!(
+        "https://{}/bundle.tar.gz",
+        download_listener.local_addr().unwrap()
+    );
+    let download_attempt = tokio::spawn(async move {
+        let (stream, _) = download_listener.accept().await.unwrap();
+        drop(stream);
+    });
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .and(query_param("includeDownloadUrls", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [{
+                "id": "plugins~Plugin_replacement", "name": "linear", "scope": "GLOBAL",
+                "installation_policy": "AVAILABLE", "authentication_policy": "ON_USE", "status": "ENABLED",
+                "release": {"version": "1.2.3", "display_name": "Linear", "description": "Test plugin", "interface": {}, "bundle_download_url": bundle_url},
+                "enabled": true,
+            }],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = load_config(codex_home.path(), codex_home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    use_loopback_http_client(&config);
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let auth = auth_manager.auth_cached().unwrap();
+    let manager = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        auth_manager,
+    );
+    let mut original = remote_installed_linear_plugin();
+    original.id = "plugins~Plugin_original".to_string();
+    original.version = Some("1.2.3".to_string());
+    assert!(manager.write_remote_installed_plugins_cache(vec![original]));
+    assert_eq!(
+        manager
+            .plugins_for_config(&config)
+            .await
+            .effective_plugin_skill_roots()[0]
+            .plugin_identity
+            .remote_plugin_id
+            .as_deref(),
+        Some("plugins~Plugin_original")
+    );
+    assert_eq!(
+        manager
+            .plugin_hooks_for_layer_stack(&config.config_layer_stack, &config)
+            .await
+            .hook_sources
+            .len(),
+        1
+    );
+
+    let outcome = manager
+        .reconcile_remote_installed_plugins(&config, Some(&auth))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), download_attempt)
+        .await
+        .expect("replacement download should contact the loopback listener")
+        .expect("loopback listener should complete");
+    assert_eq!(
+        outcome.failed_remote_plugin_ids,
+        vec!["plugins~Plugin_replacement".to_string()]
+    );
+    assert_eq!(
+        outcome.failed_materialization_remote_plugin_ids,
+        vec!["plugins~Plugin_replacement".to_string()]
+    );
+    assert!(outcome.changed_plugins.is_empty());
+    assert!(outcome.materialized_remote_plugins.is_empty());
+    assert_eq!(fs::read(receipt.as_path()).unwrap(), original_receipt);
+    for (path, contents) in original_package {
+        assert_eq!(fs::read(path.as_path()).unwrap(), contents);
+    }
+    let inventory = manager
+        .remote_installed_plugins_cache
+        .read()
+        .unwrap()
+        .plugins
+        .clone()
+        .unwrap();
+    assert_eq!(inventory.len(), 1);
+    assert_eq!(inventory[0].id, "plugins~Plugin_replacement");
+    let loaded = manager.plugins_for_config(&config).await;
+    assert!(loaded.effective_plugin_skill_roots().is_empty());
+    assert!(loaded.effective_mcp_servers().is_empty());
+    assert!(
+        manager
+            .plugin_hooks_for_layer_stack(&config.config_layer_stack, &config)
+            .await
+            .hook_sources
+            .is_empty()
+    );
+
+    write_file(
+        &config_path,
+        "[features]\nplugins = true\nremote_plugin = true\n[plugins.\"linear@openai-curated-remote\"]\nenabled = true\n",
+    );
+    let local_config = load_config(codex_home.path(), codex_home.path()).await;
+    let loaded_local = manager.plugins_for_config(&local_config).await;
+    let roots = loaded_local.effective_plugin_skill_roots();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(roots[0].plugin_identity.remote_plugin_id, None);
+    assert!(loaded_local.effective_mcp_servers().contains_key("linear"));
+    assert_eq!(
+        manager
+            .plugin_hooks_for_layer_stack(&local_config.config_layer_stack, &local_config)
+            .await
+            .hook_sources
+            .len(),
+        1
+    );
+
+    let mut disabled = inventory[0].clone();
+    disabled.enabled = false;
+    assert!(manager.write_remote_installed_plugins_cache(vec![disabled]));
+    let denied = manager.plugins_for_config(&local_config).await;
+    assert!(denied.effective_plugin_skill_roots().is_empty());
+    assert!(denied.effective_mcp_servers().is_empty());
+    assert!(
+        manager
+            .plugin_hooks_for_layer_stack(&local_config.config_layer_stack, &local_config)
+            .await
+            .hook_sources
+            .is_empty()
+    );
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn receipt_backfill_invalidates_cached_runtime_and_notifies_without_materialization() {
+    let codex_home = TempDir::new().unwrap();
+    write_file(
+        &codex_home.path().join(CONFIG_TOML_FILE),
+        "[features]\nplugins = true\nremote_plugin = true\nplugin_auto_sync = true\n[plugins._default]\nenabled = true\n",
+    );
+    write_cached_plugin(codex_home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, "linear");
+    let plugin_id = PluginId::parse("linear@openai-curated-remote").unwrap();
+    let store = PluginStore::new(codex_home.path().to_path_buf());
+    let root = store.plugin_root(&plugin_id, "local");
+    write_file(
+        &root.join("hooks/hooks.json"),
+        r#"{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"echo hook"}]}]}}"#,
+    );
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [{
+                "id": "plugins~Plugin_linear", "name": "linear", "scope": "GLOBAL",
+                "installation_policy": "AVAILABLE", "authentication_policy": "ON_USE", "status": "ENABLED",
+                "release": {"version": "local", "display_name": "Linear", "description": "Test plugin", "interface": {}},
+                "enabled": true,
+            }],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(3)
+        .mount(&server)
+        .await;
+    let mut config = load_config(codex_home.path(), codex_home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    use_loopback_http_client(&config);
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let auth = auth_manager.auth_cached().unwrap();
+    let manager = Arc::new(test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        auth_manager,
+    ));
+    let inventory = crate::remote::fetch_remote_installed_plugins(
+        &remote_plugin_service_config(&config),
+        Some(&auth),
+    )
+    .await
+    .unwrap();
+    assert!(manager.write_remote_installed_plugins_cache(inventory.clone()));
+    assert!(
+        manager
+            .plugins_for_config(&config)
+            .await
+            .effective_plugin_skill_roots()
+            .is_empty()
+    );
+    assert!(manager.plugin_skill_snapshots_for_config(&config).is_some());
+    assert!(
+        manager
+            .plugin_hooks_for_layer_stack(&config.config_layer_stack, &config)
+            .await
+            .hook_sources
+            .is_empty()
+    );
+    let loaded_generation = manager.loaded_plugins_cache_generation();
+    assert_eq!(store.remote_plugin_id(&plugin_id).unwrap(), None);
+    let (changes, mut received_changes) = mpsc::unbounded_channel();
+    let callback: EffectivePluginsChangedCallback = Arc::new(move |change| {
+        let _ = changes.send(change);
+    });
+
+    manager.maybe_start_remote_installed_plugin_bundle_sync(
+        &config,
+        Some(auth.clone()),
+        Some(Arc::clone(&callback)),
+    );
+    let change = tokio::time::timeout(Duration::from_secs(5), received_changes.recv())
+        .await
+        .expect("identity backfill should notify")
+        .expect("callback should send a change");
+    assert_eq!(change, EffectivePluginsChange::default());
+    assert!(manager.loaded_plugins_cache_generation() > loaded_generation);
+    assert_eq!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap()
+            .plugins,
+        Some(inventory)
+    );
+    assert_eq!(
+        store.remote_plugin_id(&plugin_id).unwrap().as_deref(),
+        Some("plugins~Plugin_linear")
+    );
+    let loaded = manager.plugins_for_config(&config).await;
+    let roots = loaded.effective_plugin_skill_roots();
+    assert_eq!(roots.len(), 1);
+    assert_eq!(
+        roots[0].plugin_identity.remote_plugin_id.as_deref(),
+        Some("plugins~Plugin_linear")
+    );
+    assert_eq!(
+        manager
+            .plugin_hooks_for_layer_stack(&config.config_layer_stack, &config)
+            .await
+            .hook_sources
+            .len(),
+        1
+    );
+    let completed = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.acquire_remote_installed_plugin_sync_guard(),
+    )
+    .await
+    .expect("backfill sync should finish")
+    .unwrap();
+    drop(completed);
+    let generation_after_backfill = manager.loaded_plugins_cache_generation();
+    manager.maybe_start_remote_installed_plugin_bundle_sync(
+        &config,
+        Some(auth),
+        Some(Arc::clone(&callback)),
+    );
+    let _guard = tokio::time::timeout(
+        Duration::from_secs(5),
+        manager.acquire_remote_installed_plugin_sync_guard(),
+    )
+    .await
+    .expect("unchanged sync should finish")
+    .unwrap();
+    assert_eq!(
+        manager.loaded_plugins_cache_generation(),
+        generation_after_backfill
+    );
+    assert!(matches!(
+        received_changes.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    ));
     server.verify().await;
 }
 

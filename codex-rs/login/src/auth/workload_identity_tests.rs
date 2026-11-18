@@ -175,6 +175,18 @@ fn session_config(directory: &Path, server: &MockServer) -> WorkloadIdentitySess
     }
 }
 
+pub(in crate::auth) fn adapter_with_isolated_registry(
+    directory: &Path,
+    server: &MockServer,
+) -> WorkloadIdentityExternalAuth {
+    let registry = WorkloadIdentitySessionRegistry::default();
+    WorkloadIdentityExternalAuth::from_config_with_registry(
+        session_config(directory, server),
+        &registry,
+    )
+    .expect("workload identity adapter")
+}
+
 fn jwt(label: &str, user_id: &str) -> String {
     let encode = |value: &serde_json::Value| {
         base64::engine::general_purpose::URL_SAFE_NO_PAD
@@ -193,7 +205,11 @@ fn jwt(label: &str, user_id: &str) -> String {
     format!("{header}.{payload}.sig")
 }
 
-fn success_response(label: &str, account_user_id: &str, user_id: &str) -> ResponseTemplate {
+pub(in crate::auth) fn success_response(
+    label: &str,
+    account_user_id: &str,
+    user_id: &str,
+) -> ResponseTemplate {
     ResponseTemplate::new(200).set_body_json(serde_json::json!({
         "access_token": jwt(label, user_id),
         "token_type": "Bearer",

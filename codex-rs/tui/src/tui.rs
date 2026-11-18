@@ -262,7 +262,10 @@ pub fn set_modes() -> Result<()> {
     // Some terminals (notably legacy Windows consoles) do not support
     // keyboard enhancement flags. Attempt to enable them, but continue
     // gracefully if unsupported.
-    ALTERNATE_SCREEN.enable_main_keyboard(&mut stdout());
+    ALTERNATE_SCREEN.enable_main_keyboard(
+        &mut stdout(),
+        keyboard_modes::keyboard_enhancement_disabled(),
+    );
 
     #[cfg(not(windows))]
     let _ = execute!(stdout(), EnableFocusChange);

@@ -102,7 +102,7 @@ host_pattern = '^github[.]com$'
 #[tokio::test]
 async fn blocking_curated_git_does_not_block_remote_installed_plugins() {
     let home = TempDir::new().unwrap();
-    write_cached_plugin(home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, "linear");
+    write_cached_remote_plugin(home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, "linear");
     let manager = test_plugins_manager_with_options(
         home.path().to_path_buf(),
         Some(Product::Codex),

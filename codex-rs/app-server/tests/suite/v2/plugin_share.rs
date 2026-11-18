@@ -644,6 +644,8 @@ async fn remote_detail_and_share_list_report_only_matching_materialized_versions
 
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/plugins_123"))
+        .and(header("authorization", "Bearer chatgpt-token"))
+        .and(header("chatgpt-account-id", "account-123"))
         .respond_with(ResponseTemplate::new(200).set_body_json(remote_plugin_json("plugins_123")))
         .expect(4)
         .mount(&server)
@@ -651,6 +653,8 @@ async fn remote_detail_and_share_list_report_only_matching_materialized_versions
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/workspace/created"))
         .and(query_param("limit", "200"))
+        .and(header("authorization", "Bearer chatgpt-token"))
+        .and(header("chatgpt-account-id", "account-123"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "plugins": [remote_plugin_json("plugins_123")],
             "pagination": empty_pagination_json(),
@@ -661,6 +665,8 @@ async fn remote_detail_and_share_list_report_only_matching_materialized_versions
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/installed"))
         .and(query_param("scope", "WORKSPACE"))
+        .and(header("authorization", "Bearer chatgpt-token"))
+        .and(header("chatgpt-account-id", "account-123"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "plugins": [installed_remote_plugin_json("plugins_123")],
             "pagination": empty_pagination_json(),
@@ -673,6 +679,12 @@ async fn remote_detail_and_share_list_report_only_matching_materialized_versions
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .with_env_overrides(&[
+            ("CODEX_ACCESS_TOKEN", None),
+            ("CODEX_API_KEY", None),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_FEDERATION_RULE_ID", None),
+            ("OPENAI_IDENTITY_TOKEN_FILE", None),
+            ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
             ("NO_PROXY", Some("127.0.0.1,localhost,::1")),
             ("no_proxy", Some("127.0.0.1,localhost,::1")),
         ])

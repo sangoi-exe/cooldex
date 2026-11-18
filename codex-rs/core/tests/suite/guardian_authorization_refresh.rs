@@ -9,7 +9,6 @@ use codex_history::RolloutItem;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::GuardianAssessmentStatus;
 use codex_protocol::protocol::Op;
@@ -282,20 +281,30 @@ async fn guardian_refreshes_subagent_authorization(change: Change) -> Result<()>
         }
     }
     let mut statuses = Vec::new();
+    let mut warnings = Vec::new();
     let mut worker_finished = false;
     while !worker_finished || statuses.len() < 2 {
         let event =
             tokio::time::timeout(Duration::from_secs(/*secs*/ 10), worker.next_event()).await??;
         match event.msg {
             EventMsg::GuardianAssessment(assessment) => statuses.push(assessment.status),
-            EventMsg::Error(error) => assert_ne!(
-                error.codex_error_info,
-                Some(CodexErrorInfo::TooManyDenials),
-                "invalidated assessments must not count toward the denial limit"
-            ),
+            EventMsg::GuardianWarning(warning) => warnings.push(warning.message),
             EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_) => worker_finished = true,
             _ => {}
         }
+    }
+    assert!(
+        warnings
+            .iter()
+            .all(|warning| !warning.contains("rejected too many approval requests for this turn")),
+        "invalidated assessments must not count toward the denial limit: {warnings:?}"
+    );
+    if matches!(change, Change::RepeatedDenial) {
+        assert!(
+            warnings.iter().any(|warning| warning
+                .contains("authorization changed before approval could be applied")),
+            "repeated stale denials must report authorization exhaustion: {warnings:?}"
+        );
     }
     assert_eq!(
         statuses,

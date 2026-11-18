@@ -11,6 +11,7 @@ pub(super) fn group_completed_turn_items(
     items: Vec<(String, ThreadItemPayload)>,
     turns: &[Turn],
 ) -> Vec<(Vec<(String, ThreadItemPayload)>, Option<&Turn>)> {
+    // Merge-safety anchor: paginated groups receive completion metadata only at the turn's last item and only for successful turns.
     let boundaries: HashMap<_, _> = turns
         .iter()
         .filter_map(|turn| {

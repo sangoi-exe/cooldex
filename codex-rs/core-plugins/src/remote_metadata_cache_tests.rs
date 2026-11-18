@@ -10,6 +10,7 @@ async fn display_refresh_preserves_loaded_skills_and_tool_suggestions() {
         .path()
         .join("plugins/cache/openai-curated-remote");
     write_plugin(&marketplace_root, "sample/local", "sample");
+    write_remote_fixture_identity(codex_home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, "sample");
     let plugin_root = marketplace_root.join("sample/local");
     write_file(
         &codex_home.path().join(CONFIG_TOML_FILE),

@@ -2908,12 +2908,32 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
             crate::app_server_session::ResumeModelSettings::RestoreFromThread,
         )
         .await?;
-    let initial_cells = crate::thread_transcript::thread_items_to_transcript_cells(
+    let initial_cells = crate::thread_transcript::thread_items_with_turns_to_transcript_cells(
         Some(thread_id),
         &app.config.cwd,
-        started.turns.iter().flat_map(Turn::item_payloads).cloned(),
+        started.turns.iter().flat_map(|turn| {
+            turn.item_payloads()
+                .map(|item| (turn.id.clone(), item.clone()))
+        }),
         crate::thread_transcript::RawReasoningVisibility::Hidden,
         Some(&app.config),
+    );
+    assert_eq!(
+        initial_cells
+            .iter()
+            .filter_map(|cell| cell.as_any().downcast_ref::<UserHistoryCell>())
+            .map(|cell| cell.source.clone())
+            .collect::<Vec<_>>(),
+        vec![
+            Some((
+                "cross-page-review-turn".into(),
+                "hidden-review-prompt".into()
+            )),
+            Some((
+                "cross-page-review-turn".into(),
+                "newer-visible-prompt".into()
+            )),
+        ]
     );
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;

@@ -784,10 +784,9 @@ impl PluginsManager {
     ) -> Option<String> {
         let plugin_id = PluginId::parse(plugin_key).ok()?;
         let installation = self.store.active_plugin_installation(&plugin_id)?;
-        if installation.persisted_remote_plugin_id().ok()?.as_deref() != Some(remote_plugin_id) {
+        if !installation.matches_remote_plugin(remote_plugin_id) {
             return None;
         }
-        codex_utils_plugins::find_plugin_manifest_path(installation.root.as_path())?;
         installation
             .root
             .as_path()
@@ -1965,18 +1964,24 @@ impl PluginsManager {
         outcome
             .changed_plugins
             .sort_unstable_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
-        let Some(effective_plugins_changed) = self.write_remote_installed_plugins_cache_snapshot(
-            generation,
-            result.installed_plugins,
-            auth,
-            RemoteInstalledPluginsCachePublication::Reconcile,
-        ) else {
+        let Some(mut effective_plugins_changed) = self
+            .write_remote_installed_plugins_cache_snapshot(
+                generation,
+                result.installed_plugins,
+                auth,
+                RemoteInstalledPluginsCachePublication::Reconcile,
+            )
+        else {
             return Err(RemoteInstalledPluginBundleSyncError::Superseded);
         };
         reconciliation.committed = true;
-        if !effective_plugins_changed && !outcome.changed_plugins.is_empty() {
+        // Merge-safety anchor: receipt backfill changes runtime eligibility even when inventory and package root stay unchanged.
+        if !effective_plugins_changed
+            && (result.identity_backfilled || !outcome.changed_plugins.is_empty())
+        {
             self.clear_loaded_plugins_cache();
         }
+        effective_plugins_changed |= result.identity_backfilled;
         Ok((outcome, effective_plugins_changed))
     }
 

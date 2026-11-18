@@ -390,10 +390,11 @@ pub fn remote_installed_plugins_to_config(
                         return None;
                     }
                 };
-            // TODO(remote plugins): download or update missing local bundles during remote
-            // installed reconciliation. Until then, only publish remote installed state for
-            // bundles already present in the local plugin cache.
-            store.active_plugin_root(&plugin_id)?;
+            let installation = store.active_plugin_installation(&plugin_id)?;
+            // Merge-safety anchor: remote inventory enables only its verified local package; source-disabled rows still deny same-key local activation.
+            if plugin.enabled && !installation.matches_remote_plugin(&plugin.id) {
+                return None;
+            }
             Some((
                 plugin_id.as_key(),
                 PluginConfig {

@@ -379,6 +379,7 @@ test "$$" != "$proc_pid"
 printf 'legacy proc fallback\n'
 "#;
 
+    // Merge-safety anchor: WSL's masked /proc still requires the read-only write restriction when a proc mount is denied.
     let wsl_masked_probe = r#"
 set -eu
 printf 'command started\n'

@@ -1220,6 +1220,7 @@ mod tests {
         assert!(!has_backtrack_target(&cells));
 
         cells.push(Arc::new(UserHistoryCell {
+            source: None,
             presentation: Default::default(),
             message: "hello".to_string(),
             text_elements: Vec::new(),

@@ -133,17 +133,53 @@ pub(crate) fn thread_items_to_transcript_cells(
     raw_reasoning_visibility: RawReasoningVisibility,
     config: Option<&Config>,
 ) -> TranscriptCells {
+    project_thread_items(
+        thread_id,
+        cwd,
+        items.into_iter().map(|item| (None, item)),
+        raw_reasoning_visibility,
+        config,
+    )
+}
+
+/// Merge-safety anchor: retain item ownership when projecting pages that may group adjacent tool activity.
+pub(crate) fn thread_items_with_turns_to_transcript_cells(
+    thread_id: Option<ThreadId>,
+    cwd: &AbsolutePathBuf,
+    items: impl IntoIterator<Item = (String, ThreadItemPayload)>,
+    raw_reasoning_visibility: RawReasoningVisibility,
+    config: Option<&Config>,
+) -> TranscriptCells {
+    project_thread_items(
+        thread_id,
+        cwd,
+        items
+            .into_iter()
+            .map(|(turn_id, item)| (Some(turn_id), item)),
+        raw_reasoning_visibility,
+        config,
+    )
+}
+
+fn project_thread_items(
+    thread_id: Option<ThreadId>,
+    cwd: &AbsolutePathBuf,
+    items: impl IntoIterator<Item = (Option<String>, ThreadItemPayload)>,
+    raw_reasoning_visibility: RawReasoningVisibility,
+    config: Option<&Config>,
+) -> TranscriptCells {
     let inline_visualization_context = config.and_then(|config| {
         thread_id.and_then(|thread_id| InlineVisualizationContext::from_config(config, thread_id))
     });
     let mut cells: TranscriptCells = Vec::new();
     let mut pending = None;
-    for item in items {
+    for (turn_id, item) in items {
         if matches!(item, ThreadItemPayload::Reasoning { .. })
             && let Some(group) = &mut pending
         {
             for cell in item_to_cells(
                 item,
+                turn_id.as_deref(),
                 cwd,
                 raw_reasoning_visibility,
                 inline_visualization_context.clone(),
@@ -208,6 +244,7 @@ pub(crate) fn thread_items_to_transcript_cells(
             item => {
                 let projected = item_to_cells(
                     item,
+                    turn_id.as_deref(),
                     cwd,
                     raw_reasoning_visibility,
                     inline_visualization_context.clone(),
@@ -226,6 +263,7 @@ pub(crate) fn thread_items_to_transcript_cells(
 /// Project one item without changing the active widget or its turn lifecycle.
 fn item_to_cells(
     item: ThreadItemPayload,
+    turn_id: Option<&str>,
     cwd: &AbsolutePathBuf,
     raw_reasoning_visibility: RawReasoningVisibility,
     inline_visualization_context: Option<InlineVisualizationContext>,
@@ -272,7 +310,10 @@ fn item_to_cells(
                 item.local_image_paths(),
                 item.image_urls(),
             );
-            cells.push(Arc::new(cell.with_async_replies(replies, cwd.as_path())));
+            cells.push(Arc::new(
+                cell.with_source(turn_id.map(|turn_id| (turn_id, item.id.as_str())))
+                    .with_async_replies(replies, cwd.as_path()),
+            ));
         }
         ThreadItemPayload::AgentMessage {
             text, questions, ..

@@ -20,6 +20,8 @@ pub(crate) struct UserHistoryCell {
     pub local_image_paths: Vec<PathBuf>,
     pub remote_image_urls: Vec<String>,
     pub(crate) presentation: UserMessagePresentation,
+    /// Merge-safety anchor: review visibility uses transient turn/item identity, not content matching.
+    pub(crate) source: Option<(String, String)>,
 }
 
 #[derive(Debug, Default)]
@@ -181,6 +183,11 @@ fn user_message_element_style(style: Style, accent: Color) -> Style {
 }
 
 impl UserHistoryCell {
+    pub(crate) fn with_source(mut self, source: Option<(&str, &str)>) -> Self {
+        self.source = source.map(|(turn_id, item_id)| (turn_id.to_string(), item_id.to_string()));
+        self
+    }
+
     pub(crate) fn with_async_replies(
         mut self,
         replies: Vec<AsyncQuestionReply>,
@@ -814,6 +821,7 @@ pub(crate) fn new_user_prompt(
         local_image_paths,
         remote_image_urls,
         presentation: UserMessagePresentation::Plain,
+        source: None,
     }
 }
 

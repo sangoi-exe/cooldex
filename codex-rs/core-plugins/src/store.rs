@@ -54,6 +54,12 @@ pub(crate) struct ActivePluginInstallation {
 }
 
 impl ActivePluginInstallation {
+    // Merge-safety anchor: runtime identity requires both the receipt and a discoverable manifest, not a matching cache key alone.
+    pub(crate) fn matches_remote_plugin(&self, remote_plugin_id: &str) -> bool {
+        self.persisted_remote_plugin_id().ok().flatten().as_deref() == Some(remote_plugin_id)
+            && find_plugin_manifest_path(self.root.as_path()).is_some()
+    }
+
     pub(crate) fn persisted_remote_plugin_id(&self) -> Result<Option<String>, PluginStoreError> {
         let contents = match fs::read_to_string(self.remote_plugin_install_metadata_path.as_path())
         {

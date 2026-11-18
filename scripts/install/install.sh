@@ -620,7 +620,36 @@ add_to_path() {
   path_line="export PATH=\"$path_prefix\$PATH\""
 
   if [ -f "$profile" ] && grep -F "$begin_marker" "$profile" >/dev/null 2>&1; then
-    if grep -F "$path_line" "$profile" >/dev/null 2>&1; then
+    if CODEX_PATH_LINE="$path_line" LC_ALL=C awk -v begin="$begin_marker" -v end="$end_marker" '
+      BEGIN {
+        expected_count = split(ENVIRON["CODEX_PATH_LINE"], expected, "\n")
+      }
+      position == 0 {
+        if ($0 == begin) {
+          position = 1
+        }
+        next
+      }
+      position <= expected_count {
+        if (("x" $0) != ("x" expected[position])) {
+          exit 1
+        }
+        position++
+        next
+      }
+      {
+        if ($0 != end) {
+          exit 1
+        }
+        found = 1
+        position = 0
+      }
+      END {
+        if (!found || position != 0) {
+          exit 1
+        }
+      }
+    ' "$profile" >/dev/null 2>&1; then
       path_action="configured"
       return
     fi

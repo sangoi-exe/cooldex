@@ -18,6 +18,7 @@ use tokio::time::timeout;
 use wiremock::Mock;
 use wiremock::MockServer;
 use wiremock::ResponseTemplate;
+use wiremock::matchers::header;
 use wiremock::matchers::method;
 use wiremock::matchers::path;
 use wiremock::matchers::query_param;
@@ -548,6 +549,7 @@ async fn plugin_search_returns_local_matches_for_api_key_auth() -> Result<()> {
     Ok(())
 }
 
+// Merge-safety anchor: merged search versions require matching remote packages, not local source manifests.
 #[tokio::test]
 async fn plugin_search_deduplicates_shared_remote_identities_while_ignoring_local_curated_plugins()
 -> Result<()> {
@@ -594,6 +596,11 @@ async fn plugin_search_deduplicates_shared_remote_identities_while_ignoring_loca
         ],
     )?;
     let shared_plugin_path = repo_root.path().join("plugins/local-planner");
+    let shared_manifest_path = shared_plugin_path.join(".codex-plugin/plugin.json");
+    let mut shared_manifest: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&shared_manifest_path)?)?;
+    shared_manifest["version"] = json!("9.9.9");
+    std::fs::write(&shared_manifest_path, serde_json::to_vec(&shared_manifest)?)?;
     std::fs::create_dir_all(codex_home.path().join(".tmp"))?;
     std::fs::write(
         codex_home
@@ -633,7 +640,30 @@ enabled = true
 
     Mock::given(method("GET"))
         .and(path("/backend-api/ps/plugins/search"))
+        .and(query_param("q", "local-planner"))
+        .and(header("authorization", "Bearer chatgpt-token"))
+        .and(header("chatgpt-account-id", "account-123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "plugins": [],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let mut shared_remote_plugin = remote_plugin_json(
+        "remote-shared",
+        "remote-calendar",
+        "WORKSPACE",
+        Some("LISTED"),
+    );
+    shared_remote_plugin["release"]["version"] = json!("2.0.0");
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/search"))
         .and(query_param("q", "calendar"))
+        .and(query_param_is_missing("pageToken"))
+        .and(header("authorization", "Bearer chatgpt-token"))
+        .and(header("chatgpt-account-id", "account-123"))
         .respond_with(ResponseTemplate::new(200).set_body_json(json!({
             "plugins": [
                 remote_plugin_json(
@@ -642,13 +672,21 @@ enabled = true
                     "GLOBAL",
                     /*discoverability*/ None,
                 ),
-                remote_plugin_json(
-                    "remote-shared",
-                    "remote-calendar",
-                    "WORKSPACE",
-                    Some("LISTED"),
-                ),
+                shared_remote_plugin.clone(),
             ],
+            "pagination": {"next_page_token": "next-page"},
+        })))
+        .expect(2)
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/search"))
+        .and(query_param("q", "calendar"))
+        .and(query_param("pageToken", "next-page"))
+        .and(header("authorization", "Bearer chatgpt-token"))
+        .and(header("chatgpt-account-id", "account-123"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "plugins": [shared_remote_plugin],
             "pagination": {"next_page_token": null},
         })))
         .expect(1)
@@ -658,53 +696,132 @@ enabled = true
     let mut app_server = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
+        .with_env_overrides(&[
+            ("CODEX_ACCESS_TOKEN", None),
+            ("CODEX_API_KEY", None),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_FEDERATION_RULE_ID", None),
+            ("OPENAI_IDENTITY_TOKEN_FILE", None),
+            ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+            ("NO_PROXY", Some("127.0.0.1,localhost,::1")),
+            ("no_proxy", Some("127.0.0.1,localhost,::1")),
+        ])
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
         .await?;
     let request_id = app_server
         .send_plugin_search_request(PluginSearchParams {
-            search_term: "calendar".to_string(),
+            search_term: "local-planner".to_string(),
             scope: None,
             cwds: Some(vec![AbsolutePathBuf::try_from(repo_root.path())?]),
             cursor: None,
             limit: None,
         })
         .await?;
-    let raw_response: serde_json::Value =
+    let local_response: PluginSearchResponse =
         timeout(DEFAULT_TIMEOUT, app_server.read_response(request_id)).await??;
     assert_eq!(
-        raw_response["data"]
-            .as_array()
-            .expect("plugin/search should return a data array")
-            .iter()
-            .map(|result| result["plugin"]
-                .get("enabled")
-                .and_then(serde_json::Value::as_bool))
-            .collect::<Vec<_>>(),
-        vec![Some(false), Some(false), Some(false)]
-    );
-    let response: PluginSearchResponse = serde_json::from_value(raw_response)?;
-
-    assert_eq!(
-        response
+        local_response
             .data
             .iter()
             .map(|result| (
                 result.plugin.id.as_str(),
-                result.plugin.installed,
-                result.plugin.enabled,
-                result.marketplace_path.as_ref(),
+                result.plugin.local_version.as_deref()
             ))
             .collect::<Vec<_>>(),
-        vec![
-            ("calendar@openai-curated-remote", false, false, None),
-            (
-                "calendar-local-only@personal-tools",
-                true,
-                false,
-                Some(&personal_marketplace_path),
-            ),
-            ("remote-calendar@workspace-directory", true, false, None),
-        ]
+        vec![("local-planner@personal-tools", Some("9.9.9"))]
+    );
+
+    for expected_local_version in [None, Some("1.2.3")] {
+        if expected_local_version.is_some() {
+            write_installed_plugin(codex_home.path(), "workspace-directory", "remote-calendar")?;
+            let store =
+                codex_core_plugins::store::PluginStore::new(codex_home.path().to_path_buf());
+            let plugin_id = codex_plugin::PluginId::new(
+                "remote-calendar".into(),
+                "workspace-directory".into(),
+            )?;
+            store.write_remote_plugin_id(&plugin_id, "remote-shared")?;
+        }
+
+        let request_id = app_server
+            .send_plugin_search_request(PluginSearchParams {
+                search_term: "calendar".to_string(),
+                scope: None,
+                cwds: Some(vec![AbsolutePathBuf::try_from(repo_root.path())?]),
+                cursor: None,
+                limit: None,
+            })
+            .await?;
+        let raw_response: serde_json::Value =
+            timeout(DEFAULT_TIMEOUT, app_server.read_response(request_id)).await??;
+        assert_eq!(
+            raw_response["data"]
+                .as_array()
+                .expect("plugin/search should return a data array")
+                .iter()
+                .map(|result| result["plugin"]
+                    .get("enabled")
+                    .and_then(serde_json::Value::as_bool))
+                .collect::<Vec<_>>(),
+            vec![Some(false), Some(false), Some(false)]
+        );
+        let response: PluginSearchResponse = serde_json::from_value(raw_response)?;
+
+        assert_eq!(response.next_cursor.as_deref(), Some("next-page"));
+        assert_eq!(
+            response
+                .data
+                .iter()
+                .map(|result| (
+                    result.plugin.id.as_str(),
+                    result.plugin.installed,
+                    result.plugin.enabled,
+                    result.marketplace_path.as_ref(),
+                ))
+                .collect::<Vec<_>>(),
+            vec![
+                ("calendar@openai-curated-remote", false, false, None),
+                (
+                    "calendar-local-only@personal-tools",
+                    true,
+                    false,
+                    Some(&personal_marketplace_path),
+                ),
+                ("remote-calendar@workspace-directory", true, false, None),
+            ]
+        );
+        let remote = response
+            .data
+            .iter()
+            .find(|result| result.plugin.id == "remote-calendar@workspace-directory")
+            .expect("merged remote plugin should be present");
+        assert_eq!(remote.plugin.version.as_deref(), Some("2.0.0"));
+        assert_eq!(
+            remote.plugin.local_version.as_deref(),
+            expected_local_version
+        );
+    }
+
+    let request_id = app_server
+        .send_plugin_search_request(PluginSearchParams {
+            search_term: "calendar".to_string(),
+            scope: None,
+            cwds: Some(vec![AbsolutePathBuf::try_from(repo_root.path())?]),
+            cursor: Some("next-page".to_string()),
+            limit: None,
+        })
+        .await?;
+    let later_page: PluginSearchResponse =
+        timeout(DEFAULT_TIMEOUT, app_server.read_response(request_id)).await??;
+    assert_eq!(later_page.next_cursor, None);
+    assert_eq!(later_page.data.len(), 1);
+    assert_eq!(
+        (
+            later_page.data[0].plugin.id.as_str(),
+            later_page.data[0].plugin.installed,
+            later_page.data[0].plugin.local_version.as_deref(),
+        ),
+        ("remote-calendar@workspace-directory", false, None)
     );
     Ok(())
 }

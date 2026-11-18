@@ -9,6 +9,7 @@ use codex_config::apply_default_gcp_auth;
 use codex_config::loader::load_config_layers_state;
 use codex_config::loader::load_managed_requirements_state;
 use codex_core::config::Config;
+use codex_core::config::ConfigBuildError;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
 use codex_exec_server::LOCAL_FS;
@@ -260,14 +261,30 @@ impl ConfigManager {
         &self,
         fallback_cwd: Option<PathBuf>,
     ) -> std::io::Result<Config> {
-        let Some(fallback_cwd) = fallback_cwd else {
-            return self.load_non_project_config().await;
-        };
-        self.load_with_cli_overrides(
+        self.load_latest_config_with_validation(fallback_cwd, |_, _, _| Ok::<_, std::io::Error>(()))
+            .await
+            .map(|(config, ())| config)
+            .map_err(ConfigBuildError::into_io_error)
+    }
+
+    pub(super) async fn load_latest_config_with_validation<T, E>(
+        &self,
+        fallback_cwd: Option<PathBuf>,
+        validate: impl FnOnce(
+            &codex_config::config_toml::ConfigToml,
+            &ConfigOverrides,
+            &ConfigLayerStack,
+        ) -> Result<T, E>,
+    ) -> Result<(Config, T), ConfigBuildError<E>> {
+        let without_project_context = fallback_cwd.is_none();
+        let fallback_cwd = fallback_cwd.or_else(|| Some(self.codex_home.clone()));
+        self.load_with_classified_validation(
             &self.current_cli_overrides(),
             /*request_overrides*/ None,
             ConfigOverrides::default(),
-            Some(fallback_cwd),
+            fallback_cwd,
+            without_project_context,
+            validate,
         )
         .await
     }
@@ -275,28 +292,7 @@ impl ConfigManager {
     /// Loads system, user, and runtime settings without discovering a project
     /// from the app-server process's working directory.
     pub(crate) async fn load_non_project_config(&self) -> std::io::Result<Config> {
-        let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
-        let policy_load = self.refresh_application_network_policy().await?;
-        let mut config = ConfigBuilder::default()
-            .codex_home(self.codex_home.clone())
-            .cli_overrides(self.current_cli_overrides())
-            .loader_overrides(self.loader_overrides.clone())
-            .strict_config(self.strict_config)
-            .observe_user_config(self.observe_user_config)
-            .fallback_cwd(Some(self.codex_home.clone()))
-            .cloud_config_bundle(policy_load.cloud_config.clone())
-            .thread_config_loader(Arc::clone(&self.thread_config_loader))
-            .without_project_context()
-            .build()
-            .await?;
-        self.check_application_policy_load(&policy_load)?;
-        self.apply_network_policy(&mut config);
-        self.apply_runtime_feature_enablement(&mut config);
-        self.apply_arg0_paths(&mut config);
-        config.config_layer_stack = config
-            .config_layer_stack
-            .with_mcp_ema_cancellation(mcp_ema_cancellation);
-        Ok(config)
+        self.load_latest_config(None).await
     }
 
     pub(crate) async fn load_latest_config_with_session_layers(
@@ -693,7 +689,7 @@ impl ConfigManager {
         &self,
         cli_overrides: &[(String, TomlValue)],
         request_overrides: Option<HashMap<String, serde_json::Value>>,
-        mut typesafe_overrides: ConfigOverrides,
+        typesafe_overrides: ConfigOverrides,
         fallback_cwd: Option<PathBuf>,
         validate: impl FnOnce(
             &codex_config::config_toml::ConfigToml,
@@ -701,16 +697,50 @@ impl ConfigManager {
             &ConfigLayerStack,
         ) -> std::io::Result<()>,
     ) -> std::io::Result<Config> {
+        self.load_with_classified_validation(
+            cli_overrides,
+            request_overrides,
+            typesafe_overrides,
+            fallback_cwd,
+            /*without_project_context*/ false,
+            validate,
+        )
+        .await
+        .map(|(config, ())| config)
+        .map_err(ConfigBuildError::into_io_error)
+    }
+
+    async fn load_with_classified_validation<T, E>(
+        &self,
+        cli_overrides: &[(String, TomlValue)],
+        request_overrides: Option<HashMap<String, serde_json::Value>>,
+        mut typesafe_overrides: ConfigOverrides,
+        fallback_cwd: Option<PathBuf>,
+        without_project_context: bool,
+        validate: impl FnOnce(
+            &codex_config::config_toml::ConfigToml,
+            &ConfigOverrides,
+            &ConfigLayerStack,
+        ) -> Result<T, E>,
+    ) -> Result<(Config, T), ConfigBuildError<E>> {
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
-        let policy_load = self.refresh_application_network_policy().await?;
+        let policy_load = self
+            .refresh_application_network_policy()
+            .await
+            .map_err(ConfigBuildError::Preparation)?;
         let mut request_overrides = request_overrides.unwrap_or_default();
         if let Some(value) = request_overrides.remove("bypass_hook_trust") {
-            typesafe_overrides.bypass_hook_trust = Some(value.as_bool().ok_or_else(|| {
-                std::io::Error::new(
-                    std::io::ErrorKind::InvalidData,
-                    "`bypass_hook_trust` override must be a boolean",
-                )
-            })?);
+            typesafe_overrides.bypass_hook_trust = Some(
+                value
+                    .as_bool()
+                    .ok_or_else(|| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "`bypass_hook_trust` override must be a boolean",
+                        )
+                    })
+                    .map_err(ConfigBuildError::Preparation)?,
+            );
         }
         let merged_cli_overrides = cli_overrides
             .iter()
@@ -721,7 +751,7 @@ impl ConfigManager {
                     .map(|(key, value)| (key, json_to_toml(value))),
             )
             .collect::<Vec<_>>();
-        let result = codex_core::config::ConfigBuilder::default()
+        let mut builder = ConfigBuilder::default()
             .codex_home(self.codex_home.clone())
             .cli_overrides(merged_cli_overrides)
             .loader_overrides(self.loader_overrides.clone())
@@ -730,18 +760,20 @@ impl ConfigManager {
             .harness_overrides(typesafe_overrides)
             .fallback_cwd(fallback_cwd)
             .cloud_config_bundle(policy_load.cloud_config.clone())
-            .thread_config_loader(Arc::clone(&self.thread_config_loader))
-            .build_with_validation(validate)
-            .await;
-        let mut config = result?;
-        self.check_application_policy_load(&policy_load)?;
+            .thread_config_loader(Arc::clone(&self.thread_config_loader));
+        if without_project_context {
+            builder = builder.without_project_context();
+        }
+        let (mut config, validation) = builder.build_with_classified_validation(validate).await?;
+        self.check_application_policy_load(&policy_load)
+            .map_err(ConfigBuildError::Materialization)?;
         self.apply_network_policy(&mut config);
         self.apply_runtime_feature_enablement(&mut config);
         self.apply_arg0_paths(&mut config);
         config.config_layer_stack = config
             .config_layer_stack
             .with_mcp_ema_cancellation(mcp_ema_cancellation);
-        Ok(config)
+        Ok((config, validation))
     }
 
     pub(crate) async fn load_config_layers_for_cwd(

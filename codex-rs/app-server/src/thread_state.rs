@@ -161,6 +161,16 @@ impl ThreadState {
             .is_some_and(|existing| Arc::ptr_eq(&existing, conversation))
     }
 
+    // Merge-safety anchor: targeted interrupts require a live listener for the same runtime.
+    pub(crate) fn listener_accepts_interrupts(&self, conversation: &Arc<CodexThread>) -> bool {
+        !self.listener_shutdown
+            && self.listener_matches(conversation)
+            && self
+                .listener_command_tx
+                .as_ref()
+                .is_some_and(|sender| !sender.is_closed())
+    }
+
     /// A shut-down runtime can still have terminal events buffered for its listener.
     pub(crate) fn pending_shutdown_drain(&self) -> Option<watch::Receiver<bool>> {
         let drain = self.shutdown_drain.as_ref()?;
@@ -770,6 +780,25 @@ impl ThreadStateManager {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&thread_id);
+    }
+
+    // Merge-safety anchor: a retiring listener may remove only its own command channel.
+    pub(crate) fn unregister_listener_command_tx_if_matches(
+        &self,
+        thread_id: ThreadId,
+        expected: &mpsc::WeakUnboundedSender<ThreadListenerCommand>,
+    ) {
+        let mut commands = self
+            .listener_commands
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(expected) = expected.upgrade()
+            && commands
+                .get(&thread_id)
+                .is_some_and(|registered| registered.same_channel(&expected))
+        {
+            commands.remove(&thread_id);
+        }
     }
 
     pub(crate) async fn remove_thread_state(&self, thread_id: ThreadId) {

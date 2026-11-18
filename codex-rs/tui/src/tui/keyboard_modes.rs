@@ -210,9 +210,12 @@ fn read_windows_vscode_detection_with_timeout(
 mod windows_term_program_tests;
 
 /// Restore keyboard reporting and return the mouse policy from the same fresh tmux probe.
-pub(super) fn enable_keyboard_enhancement(writer: &mut impl Write) -> super::tmux::MouseCapture {
+pub(super) fn enable_keyboard_enhancement(
+    writer: &mut impl Write,
+    disabled: bool,
+) -> super::tmux::MouseCapture {
     let tmux_options = super::tmux::options();
-    if keyboard_enhancement_disabled() {
+    if disabled {
         set_reports_key_releases(/*reports*/ false);
         return tmux_options.mouse_capture;
     }

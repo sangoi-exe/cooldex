@@ -53,6 +53,7 @@ use codex_config::MatcherGroup as CoreMatcherGroup;
 use codex_config::ResidencyRequirement as CoreResidencyRequirement;
 use codex_config::SandboxModeRequirement as CoreSandboxModeRequirement;
 use codex_core::ThreadManager;
+use codex_core::config::ConfigBuildError;
 use codex_features::BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE;
 use codex_features::Feature;
 // Merge-safety anchor: runtime-enableable keys are shared with the global-config catalog without changing app-server policy.
@@ -97,18 +98,27 @@ impl ConfigRequestProcessor {
         params: ConfigReadParams,
     ) -> Result<ConfigReadResponse, JSONRPCErrorError> {
         let cwd = params.cwd.as_ref().map(PathBuf::from);
-        let config = match self.load_latest_config(cwd).await {
-            Ok(config) => config,
-            Err(err) => {
-                // Preserve layer read and decoding error precedence over full-config validation.
-                self.config_manager.read(params).await.map_err(map_error)?;
-                return Err(err);
-            }
-        };
         // Merge-safety anchor: features, layers, and project trust use the same live config snapshot.
-        let mut response =
-            ConfigManager::config_read_response(&config.config_layer_stack, params.include_layers)
-                .map_err(map_error)?;
+        let (config, mut response) = self
+            .config_manager
+            .load_latest_config_with_validation(cwd, |config_toml, _, layers| {
+                ConfigManager::config_read_response(config_toml, layers, params.include_layers)
+            })
+            .await
+            .map_err(|err| match err {
+                ConfigBuildError::Layers(err) => {
+                    internal_error(format!("failed to read configuration layers: {err}"))
+                }
+                ConfigBuildError::Decode(err) => {
+                    internal_error(format!("invalid configuration: {err}"))
+                }
+                ConfigBuildError::Validation(err) => map_error(err),
+                ConfigBuildError::Preparation(err) | ConfigBuildError::Materialization(err) => {
+                    internal_error(format!(
+                        "failed to resolve feature override precedence: {err}"
+                    ))
+                }
+            })?;
         for feature_key in SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT {
             let Some(feature) = feature_for_key(feature_key) else {
                 continue;
@@ -983,6 +993,8 @@ mod tests {
     use codex_config::NewThreadModelDefaultsToml;
     use codex_config::SessionThreadConfig;
     use codex_config::ThreadConfigContext;
+    use codex_config::ThreadConfigLoadError;
+    use codex_config::ThreadConfigLoadErrorCode;
     use codex_config::ThreadConfigLoader;
     use codex_config::ThreadConfigLoaderFuture;
     use codex_config::ThreadConfigSource;
@@ -998,20 +1010,37 @@ mod tests {
     use pretty_assertions::assert_eq;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicBool;
     use std::sync::atomic::AtomicUsize;
     use std::sync::atomic::Ordering;
 
-    struct AlternatingThreadConfigLoader(AtomicUsize);
+    struct AlternatingThreadConfigLoader {
+        calls: AtomicUsize,
+        fail: AtomicBool,
+    }
 
     impl ThreadConfigLoader for AlternatingThreadConfigLoader {
         fn load(
             &self,
             _context: ThreadConfigContext,
         ) -> ThreadConfigLoaderFuture<'_, Vec<ThreadConfigSource>> {
-            let enabled = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+            let first = self.calls.fetch_add(1, Ordering::SeqCst) == 0;
+            let fail = self.fail.load(Ordering::SeqCst);
             Box::pin(async move {
+                if fail {
+                    let message = if first {
+                        "first layer acquisition failure"
+                    } else {
+                        "later layer acquisition failure"
+                    };
+                    return Err(ThreadConfigLoadError::new(
+                        ThreadConfigLoadErrorCode::RequestFailed,
+                        None,
+                        message,
+                    ));
+                }
                 Ok(vec![ThreadConfigSource::Session(SessionThreadConfig {
-                    features: BTreeMap::from([("api_key_model_discovery".to_string(), enabled)]),
+                    features: BTreeMap::from([("api_key_model_discovery".to_string(), first)]),
                     ..Default::default()
                 })])
             })
@@ -1029,7 +1058,10 @@ mod tests {
                 .build()
                 .await?,
         );
-        let loader = Arc::new(AlternatingThreadConfigLoader(AtomicUsize::new(0)));
+        let loader = Arc::new(AlternatingThreadConfigLoader {
+            calls: AtomicUsize::new(0),
+            fail: AtomicBool::new(false),
+        });
         let manager = ConfigManager::new(
             home.path().to_path_buf(),
             Vec::new(),
@@ -1077,11 +1109,32 @@ mod tests {
             .iter()
             .find(|layer| matches!(layer.name, ConfigLayerSource::SessionFlags))
             .expect("session layer");
-        assert_eq!(loader.0.load(Ordering::SeqCst), 1);
+        assert_eq!(loader.calls.load(Ordering::SeqCst), 1);
         assert_eq!(session.config["features"]["api_key_model_discovery"], true);
         assert_eq!(
             response.config.additional["features"]["api_key_model_discovery"],
             true
+        );
+
+        loader.calls.store(0, Ordering::SeqCst);
+        loader.fail.store(true, Ordering::SeqCst);
+        let error = processor
+            .read(ConfigReadParams {
+                include_layers: true,
+                cwd: None,
+            })
+            .await
+            .expect_err("config read should report the first layer acquisition failure");
+        assert_eq!(loader.calls.load(Ordering::SeqCst), 1);
+        assert!(
+            error
+                .message
+                .contains("failed to read configuration layers"),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("first layer acquisition failure"),
+            "{error:?}"
         );
         Ok(())
     }

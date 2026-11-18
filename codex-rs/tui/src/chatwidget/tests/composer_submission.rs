@@ -84,6 +84,78 @@ async fn user_submission_does_not_commit_recap_loading_to_history() {
 }
 
 #[tokio::test]
+async fn committed_pending_steer_keeps_source_but_optimistic_receipt_is_not_rebadged() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.submit_user_message(UserMessage::from("optimistic"));
+    let optimistic = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) if cell.as_any().is::<UserHistoryCell>() => {
+                Some(cell)
+            }
+            _ => None,
+        })
+        .expect("optimistic user cell");
+    assert_eq!(
+        optimistic
+            .as_any()
+            .downcast_ref::<UserHistoryCell>()
+            .unwrap()
+            .source,
+        None
+    );
+    let client_id = chat.last_rendered_user_message_client_id.clone().unwrap();
+    chat.on_committed_user_message(
+        &[UserInput::Text {
+            text: "optimistic".to_string(),
+            text_elements: Vec::new(),
+        }],
+        Some(&client_id),
+        /*from_replay*/ false,
+        "optimistic-turn",
+        "optimistic-item",
+    );
+    assert!(
+        std::iter::from_fn(|| rx.try_recv().ok()).all(|event| !matches!(
+            event,
+            AppEvent::InsertHistoryCell(cell) if cell.as_any().is::<UserHistoryCell>()
+        ))
+    );
+    assert_eq!(
+        optimistic
+            .as_any()
+            .downcast_ref::<UserHistoryCell>()
+            .unwrap()
+            .source,
+        None
+    );
+
+    let pending = pending_steer("pending");
+    let pending_id = pending.client_id.clone();
+    chat.input_queue.pending_steers.push_back(pending);
+    chat.on_committed_user_message(
+        &[UserInput::Text {
+            text: "pending".to_string(),
+            text_elements: Vec::new(),
+        }],
+        Some(&pending_id),
+        /*from_replay*/ false,
+        "pending-turn",
+        "pending-item",
+    );
+    let source = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => cell
+                .as_any()
+                .downcast_ref::<UserHistoryCell>()
+                .map(|cell| cell.source.clone()),
+            _ => None,
+        })
+        .expect("committed pending steer cell");
+    assert_eq!(source, Some(("pending-turn".into(), "pending-item".into())));
+}
+
+#[tokio::test]
 async fn hidden_shell_paste_submits_literal_prompt() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
@@ -2521,6 +2593,7 @@ async fn reconnect_resumes_unsent_input_and_reconciles_confirmed_submissions() {
                         Some(id),
                         /*from_replay*/ false,
                         "turn-1",
+                        "item-1",
                     );
                 }
             } else {
@@ -2661,6 +2734,7 @@ async fn image_submission_is_portable_for_new_turns_and_steers() {
                     echo_client_id.then_some(client_user_message_id.as_str()),
                     /*from_replay*/ false,
                     "turn",
+                    "item",
                 );
             }
             rendered.extend(drain_insert_history(&mut rx));
@@ -2675,6 +2749,7 @@ async fn image_submission_is_portable_for_new_turns_and_steers() {
                 Some(&client_user_message_id),
                 /*from_replay*/ true,
                 "turn",
+                "item",
             );
             let replayed = drain_insert_history(&mut rx);
             assert_eq!(replayed, rendered);
@@ -2787,6 +2862,7 @@ async fn image_preparation_failure_restores_full_input_without_submitting() {
                 Some(&pending_steers[0].client_id),
                 /*from_replay*/ false,
                 "turn",
+                "item",
             );
             chat.input_queue.suppress_queue_autosend = false;
             handle_turn_completed(&mut chat, "turn", /*duration_ms*/ None);

@@ -1505,12 +1505,8 @@ impl TurnRequestProcessor {
         // Reply when the target completes or aborts.
         let (submit_interrupt, listener_generation) = {
             let mut thread_state = thread_state.lock().await;
-            // Serialize registration with listener shutdown. A handler may also have
-            // loaded the old runtime before a replacement listener was installed.
-            if thread_state.listener_shutdown
-                || (thread_state.shutdown_drain.is_some()
-                    && !thread_state.listener_matches(&thread))
-            {
+            // Merge-safety anchor: registration and listener shutdown share this guard; a targeted request cannot wait without a matching live listener.
+            if !thread_state.listener_accepts_interrupts(&thread) {
                 return Err(invalid_request(
                     "thread runtime is no longer accepting interrupts",
                 ));

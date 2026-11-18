@@ -8,6 +8,7 @@
 use std::io::Result;
 use std::io::Write;
 use std::sync::atomic::AtomicBool;
+use std::sync::atomic::AtomicU8;
 use std::sync::atomic::Ordering;
 
 use crossterm::Command;
@@ -35,7 +36,7 @@ pub(super) static ALTERNATE_SCREEN: AlternateScreen = AlternateScreen {
     initial_scroll_enabled: AtomicBool::new(/*v*/ false),
     scroll_dirty: AtomicBool::new(/*v*/ false),
     keyboard_active: AtomicBool::new(/*v*/ false),
-    main_keyboard_cleanup_armed: AtomicBool::new(/*v*/ false),
+    main_keyboard_cleanup: AtomicU8::new(MainKeyboardCleanup::None as u8),
     parent_reports_key_releases: AtomicBool::new(/*v*/ false),
     link_pointer: super::link_pointer::LinkPointer::new(),
 };
@@ -53,10 +54,17 @@ pub(super) struct AlternateScreen {
     scroll_dirty: AtomicBool,
     // An editor can take over the screen after Codex has popped its keyboard mode.
     keyboard_active: AtomicBool,
-    // Arm on main-mode setup and consume on cleanup attempt, independently of scroll failures.
-    main_keyboard_cleanup_armed: AtomicBool,
+    // Consume main-mode cleanup independently of scroll failures.
+    main_keyboard_cleanup: AtomicU8,
     // Restore the main screen's input classification when this screen's keyboard frame is popped.
     parent_reports_key_releases: AtomicBool,
+}
+
+#[repr(u8)]
+enum MainKeyboardCleanup {
+    None = 0,
+    ResetOnly,
+    PopOrReset,
 }
 
 /// Report pointer motion so the owned transcript can update its return-to-bottom hover state.
@@ -79,10 +87,16 @@ impl Command for EnablePointerCapture {
 }
 
 impl AlternateScreen {
-    pub(super) fn enable_main_keyboard(&self, writer: &mut impl Write) {
-        self.main_keyboard_cleanup_armed
-            .store(/*val*/ true, Ordering::Relaxed);
-        keyboard_modes::enable_keyboard_enhancement(writer);
+    pub(super) fn enable_main_keyboard(&self, writer: &mut impl Write, disabled: bool) {
+        let cleanup = if disabled {
+            MainKeyboardCleanup::ResetOnly
+        } else {
+            MainKeyboardCleanup::PopOrReset
+        };
+        // A failed setup write may still have pushed a frame.
+        self.main_keyboard_cleanup
+            .store(cleanup as u8, Ordering::Relaxed);
+        keyboard_modes::enable_keyboard_enhancement(writer, disabled);
     }
 
     pub(super) fn set_link_pointer(&self, writer: &mut impl Write, over_link: bool) -> Result<()> {
@@ -105,11 +119,10 @@ impl AlternateScreen {
         writer.flush()?;
         self.parent_reports_key_releases
             .store(keyboard_modes::reports_key_releases(), Ordering::Relaxed);
-        let mouse_capture = keyboard_modes::enable_keyboard_enhancement(writer);
-        self.keyboard_active.store(
-            !cfg!(windows) && !keyboard_modes::keyboard_enhancement_disabled(),
-            Ordering::Relaxed,
-        );
+        let disabled = keyboard_modes::keyboard_enhancement_disabled();
+        let mouse_capture = keyboard_modes::enable_keyboard_enhancement(writer, disabled);
+        self.keyboard_active
+            .store(!cfg!(windows) && !disabled, Ordering::Relaxed);
         self.mouse_capture_disabled.store(
             mouse_capture == tmux::MouseCapture::DisabledByTmux,
             Ordering::Relaxed,
@@ -245,19 +258,18 @@ impl AlternateScreen {
             // Leave failed: another pop here would still target the alternate stack.
             return screen_result;
         }
-        // Merge-safety anchor: main keyboard cleanup is attempted only once per acquisition, after leaving the alternate stack, even if unrelated input cleanup is retried.
-        if self
-            .main_keyboard_cleanup_armed
-            .swap(/*val*/ false, Ordering::Relaxed)
-        {
-            match keyboard_restore {
-                KeyboardRestore::PopStack => {
-                    keyboard_modes::restore_keyboard_enhancement_stack(writer);
-                }
-                KeyboardRestore::ResetAfterExit => {
-                    keyboard_modes::reset_keyboard_reporting_after_exit(writer);
-                }
+        // Merge-safety anchor: attempt a main-screen pop only after an acquisition attempt, once per setup, independently of other cleanup retries.
+        let cleanup = self
+            .main_keyboard_cleanup
+            .swap(MainKeyboardCleanup::None as u8, Ordering::Relaxed);
+        match keyboard_restore {
+            KeyboardRestore::PopStack if cleanup == MainKeyboardCleanup::PopOrReset as u8 => {
+                keyboard_modes::restore_keyboard_enhancement_stack(writer);
             }
+            KeyboardRestore::ResetAfterExit if cleanup != MainKeyboardCleanup::None as u8 => {
+                keyboard_modes::reset_keyboard_reporting_after_exit(writer);
+            }
+            _ => {}
         }
         screen_result
     }

@@ -238,11 +238,29 @@ impl PluginRequestProcessor {
                 && let Some(mut remote_result) = remote_results[remote_result_index].take()
             {
                 remote_result.plugin.installed = local_result.plugin.installed;
-                remote_result.plugin.local_version = local_result.plugin.local_version;
                 data.push(remote_result);
             } else {
                 local_matches.push(local_result);
             }
+        }
+
+        // Merge-safety anchor: merged remote versions come from that remote identity's materialized package, not a local source manifest.
+        if !data.is_empty() {
+            data = self
+                .convert_remote_plugins(&config.plugins, move |manager, _| {
+                    data.into_iter()
+                        .map(|mut result| {
+                            if let Some(remote_plugin_id) = &result.plugin.remote_plugin_id {
+                                result.plugin.local_version = manager.local_remote_plugin_version(
+                                    &result.plugin.id,
+                                    remote_plugin_id,
+                                );
+                            }
+                            result
+                        })
+                        .collect()
+                })
+                .await?;
         }
 
         local_matches.sort_by_key(|result| {

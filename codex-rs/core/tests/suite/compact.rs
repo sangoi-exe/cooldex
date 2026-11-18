@@ -3581,6 +3581,7 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
 }
 
 #[test_case::test_case("invalid", false, 1, 0; "invalid_request")]
+// Merge-safety anchor: overload without server advice retains the fork's local backoff retry.
 #[test_case::test_case("server_is_overloaded", false, 1, 1; "overload_local_backoff")]
 #[test_case::test_case("server_is_overloaded", true, 1, 1; "overload_advice")]
 #[test_case::test_case("server_is_overloaded", true, 0, 0; "advice_respects_zero_cap")]

@@ -106,6 +106,48 @@ fn listener_retirement_settles_only_its_generation_once() {
 }
 
 #[tokio::test]
+async fn retired_listener_cannot_unregister_a_replacement_channel() {
+    let manager = ThreadStateManager::new();
+    let thread_id = ThreadId::new();
+    let old_state = manager.thread_state(thread_id).await;
+    old_state.lock().await.listener_generation = 1;
+    let (old_sender, mut old_receiver) = mpsc::unbounded_channel();
+    let old_identity = old_sender.downgrade();
+    manager.register_listener_command_tx(thread_id, old_sender.clone());
+
+    manager.remove_thread_state(thread_id).await;
+    let replacement_state = manager.thread_state(thread_id).await;
+    assert!(!Arc::ptr_eq(&old_state, &replacement_state));
+    replacement_state.lock().await.listener_generation = 1;
+    let (replacement_sender, mut replacement_receiver) = mpsc::unbounded_channel();
+    let replacement_identity = replacement_sender.downgrade();
+    manager.register_listener_command_tx(thread_id, replacement_sender.clone());
+
+    // The detached and replacement states can both have the same local generation.
+    assert_eq!(old_state.lock().await.listener_generation, 1);
+    manager.unregister_listener_command_tx_if_matches(thread_id, &old_identity);
+    let current = manager
+        .current_listener_command_tx(thread_id)
+        .expect("replacement remains registered");
+    assert!(current.same_channel(&replacement_sender));
+    current
+        .send(ThreadListenerCommand::EmitThreadQueueChanged)
+        .expect("replacement accepts commands");
+    assert!(matches!(
+        replacement_receiver.try_recv(),
+        Ok(ThreadListenerCommand::EmitThreadQueueChanged)
+    ));
+    assert!(old_receiver.try_recv().is_err());
+
+    drop(old_sender);
+    assert!(old_identity.upgrade().is_none());
+    manager.unregister_listener_command_tx_if_matches(thread_id, &old_identity);
+    assert!(manager.current_listener_command_tx(thread_id).is_some());
+    manager.unregister_listener_command_tx_if_matches(thread_id, &replacement_identity);
+    assert!(manager.current_listener_command_tx(thread_id).is_none());
+}
+
+#[tokio::test]
 async fn late_command_cancellation_reaches_the_current_subscriber() -> Result<()> {
     let server = wiremock::MockServer::start().await;
     let test = test_codex().build_with_auto_env(&server).await?;

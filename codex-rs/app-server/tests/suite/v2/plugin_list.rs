@@ -2217,6 +2217,12 @@ async fn plugin_installed_sync_replaces_same_version_with_conflicting_identity()
         .without_auto_env()
         .with_args(&["-c", "features.plugin_auto_sync=true"])
         .with_env_overrides(&[
+            ("CODEX_ACCESS_TOKEN", None),
+            ("CODEX_API_KEY", None),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_FEDERATION_RULE_ID", None),
+            ("OPENAI_IDENTITY_TOKEN_FILE", None),
+            ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
             (TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS, Some("1")),
             ("NO_PROXY", Some("127.0.0.1,localhost,::1")),
             ("no_proxy", Some("127.0.0.1,localhost,::1")),

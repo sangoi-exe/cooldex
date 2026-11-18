@@ -5,6 +5,7 @@ use crate::otel_config::redact_otel_exporter_headers;
 use codex_app_server_protocol::Config as ApiConfig;
 use codex_app_server_protocol::ConfigBatchWriteParams;
 use codex_app_server_protocol::ConfigEdit as ApiConfigEdit;
+#[cfg(test)]
 use codex_app_server_protocol::ConfigReadParams;
 use codex_app_server_protocol::ConfigReadProjectTrust;
 use codex_app_server_protocol::ConfigReadProjectTrustDecision;
@@ -83,6 +84,7 @@ pub(crate) enum ConfigManagerError {
         source: serde_json::Error,
     },
 
+    #[cfg(test)]
     #[error("{context}: {source}")]
     Toml {
         context: &'static str,
@@ -114,6 +116,7 @@ impl ConfigManagerError {
         Self::Json { context, source }
     }
 
+    #[cfg(test)]
     fn toml(context: &'static str, source: toml::de::Error) -> Self {
         Self::Toml { context, source }
     }
@@ -136,6 +139,8 @@ pub(crate) struct PreparedProviderWrite {
 }
 
 impl ConfigManager {
+    /// Projects layers directly for tests of the read-only layer service.
+    #[cfg(test)]
     pub(crate) async fn read(
         &self,
         params: ConfigReadParams,
@@ -153,15 +158,17 @@ impl ConfigManager {
                 ConfigManagerError::io("failed to read configuration layers", err)
             })?,
         };
-        Self::config_read_response(&layers, params.include_layers)
+        let config = ConfigToml::try_from(layers.effective_config())
+            .map_err(|err| ConfigManagerError::toml("invalid configuration", err))?;
+        Self::config_read_response(&config, &layers, params.include_layers)
     }
 
     pub(super) fn config_read_response(
+        config_toml: &ConfigToml,
         layers: &ConfigLayerStack,
         include_layers: bool,
     ) -> Result<ConfigReadResponse, ConfigManagerError> {
-        let mut effective_config_toml = ConfigToml::try_from(layers.effective_config())
-            .map_err(|err| ConfigManagerError::toml("invalid configuration", err))?;
+        let mut effective_config_toml = config_toml.clone();
         effective_config_toml.apps = apps_config_from_layer_stack(layers);
         layers
             .requirements_toml()

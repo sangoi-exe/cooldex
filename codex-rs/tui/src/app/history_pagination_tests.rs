@@ -55,6 +55,7 @@ fn overlapping_history_keeps_live_turn_state_and_newer_items() {
 
 fn user_cell(message: &str) -> Arc<dyn HistoryCell> {
     Arc::new(UserHistoryCell {
+        source: None,
         presentation: Default::default(),
         message: message.to_string(),
         text_elements: Vec::new(),
@@ -102,24 +103,27 @@ async fn fork_lineage_stays_before_repeated_older_history_pages() {
     "###);
 }
 
-#[test]
-fn repeated_prompt_matching_removes_only_the_hidden_occurrence() {
-    let cells = vec![user_cell("repeat"), user_cell("other"), user_cell("repeat")];
-    let persisted = vec![
-        (true, user_cell("repeat")),
-        (true, user_cell("repeat")),
-        (false, user_cell("other")),
-        (false, user_cell("repeat")),
-    ];
-    assert_eq!(hidden_transcript_indices(&cells, persisted), vec![0]);
+fn replay_user_cells(
+    app: &mut App,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    turns: Vec<Turn>,
+) -> Vec<Arc<dyn HistoryCell>> {
+    app.chat_widget
+        .replay_thread_turns(turns, ReplayKind::ResumeInitialMessages);
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) if cell.as_any().is::<UserHistoryCell>() => {
+                Some(Arc::from(cell))
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 #[tokio::test]
-async fn reused_user_item_id_only_hides_the_review_turn() -> Result<()> {
-    let mut app = make_test_app().await;
+async fn omitted_review_duplicate_does_not_remove_a_replayed_visible_prompt() -> Result<()> {
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    let visible_cell = user_cell("repeat");
-    app.transcript_cells = vec![user_cell("repeat"), Arc::clone(&visible_cell)];
     let user = || {
         ThreadItem::untimed(ThreadItemPayload::UserMessage {
             id: "shared".to_string(),
@@ -130,6 +134,8 @@ async fn reused_user_item_id_only_hides_the_review_turn() -> Result<()> {
             }],
         })
     };
+    let mut visible = turn("visible", TurnStatus::Completed, &[]);
+    visible.items.push(user());
     let mut review = turn("review", TurnStatus::Completed, &[]);
     review.items = vec![
         ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
@@ -142,22 +148,159 @@ async fn reused_user_item_id_only_hides_the_review_turn() -> Result<()> {
             review: "review".to_string(),
         }),
     ];
-    let mut visible = turn("visible", TurnStatus::Completed, &[]);
-    visible.items.push(user());
-    let turns = [review, visible];
+    let mut turns = vec![visible, review];
+    app.transcript_cells = replay_user_cells(&mut app, &mut events, turns.clone());
+    assert_eq!(app.transcript_cells.len(), 1);
+    let visible_cell = Arc::clone(&app.transcript_cells[0]);
+    let visible_source = &visible_cell
+        .as_any()
+        .downcast_ref::<UserHistoryCell>()
+        .unwrap()
+        .source;
+    assert_eq!(visible_source, &Some(("visible".into(), "shared".into())));
+    let mut older = turn("unrelated-older", TurnStatus::Completed, &[]);
+    older
+        .items
+        .push(ThreadItem::untimed(ThreadItemPayload::UserMessage {
+            id: "older-item".to_string(),
+            client_id: None,
+            content: vec![UserInput::Text {
+                text: "unrelated older prompt".to_string(),
+                text_elements: Vec::new(),
+            }],
+        }));
+    let page = vec![(older.id.clone(), older.items[0].payload.clone())];
+    merge_older_turns(&mut turns, vec![older]);
     let hidden = hidden_review_item_ids(&turns);
     assert_eq!(hidden, HashSet::from([("review", "shared")]));
-    app.remove_hidden_review_cells(
-        &mut tui,
+    app.remove_hidden_review_cells(&mut tui, &hidden);
+    let older_cells = app.project_older_history_cells(
+        page,
         &turns,
         &hidden,
         ThreadId::new(),
         &app.config.cwd.clone(),
         RawReasoningVisibility::Hidden,
     );
-    assert_eq!(app.transcript_cells.len(), 1);
-    assert!(Arc::ptr_eq(&app.transcript_cells[0], &visible_cell));
+    app.prepend_older_transcript_cells(older_cells);
+    assert_eq!(app.transcript_cells.len(), 2);
+    assert!(Arc::ptr_eq(&app.transcript_cells[1], &visible_cell));
     Ok(())
+}
+
+#[tokio::test]
+async fn clipped_review_marker_removes_only_its_replayed_cell() -> Result<()> {
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut visible = turn("visible", TurnStatus::Completed, &["shared"]);
+    let mut review = turn("review", TurnStatus::Completed, &["shared"]);
+    for turn in [&mut visible, &mut review] {
+        if let ThreadItemPayload::UserMessage { content, .. } = &mut turn.items[0].payload {
+            *content = vec![UserInput::Text {
+                text: "repeat".to_string(),
+                text_elements: Vec::new(),
+            }];
+        }
+    }
+    let mut turns = vec![visible, review];
+    app.transcript_cells = replay_user_cells(&mut app, &mut events, turns.clone());
+    assert_eq!(app.transcript_cells.len(), 2);
+    let visible_cell = Arc::clone(&app.transcript_cells[0]);
+    let review_cell = Arc::clone(&app.transcript_cells[1]);
+    assert_eq!(
+        review_cell
+            .as_any()
+            .downcast_ref::<UserHistoryCell>()
+            .unwrap()
+            .source,
+        Some(("review".into(), "shared".into()))
+    );
+    let unowned_cell = user_cell("repeat");
+    app.transcript_cells.push(Arc::clone(&unowned_cell));
+    turns[1].items.insert(
+        0,
+        ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
+            id: "enter".to_string(),
+            review: "review".to_string(),
+        }),
+    );
+    app.remove_hidden_review_cells(&mut tui, &hidden_review_item_ids(&turns));
+    assert_eq!(app.transcript_cells.len(), 2);
+    assert!(Arc::ptr_eq(&app.transcript_cells[0], &visible_cell));
+    assert!(Arc::ptr_eq(&app.transcript_cells[1], &unowned_cell));
+    Ok(())
+}
+
+#[tokio::test]
+async fn paginated_projection_keeps_user_sources_across_grouped_items() {
+    let app = make_test_app().await;
+    let computer = |id: &str| {
+        serde_json::from_value::<ThreadItem>(serde_json::json!({
+            "type": "mcpToolCall", "id": id, "server": "cua_repl", "tool": "js",
+            "status": "completed", "arguments": {"title": format!("Inspect {id}")},
+            "appContext": null, "pluginId": null, "readOnlyHint": null,
+            "result": {"content": [], "structuredContent": null},
+            "error": null, "durationMs": 10
+        }))
+        .expect("valid completed computer call")
+        .payload
+    };
+    let user = || ThreadItemPayload::UserMessage {
+        id: "shared".to_string(),
+        client_id: None,
+        content: vec![UserInput::Text {
+            text: "repeat".to_string(),
+            text_elements: Vec::new(),
+        }],
+    };
+    let cells = thread_items_with_turns_to_transcript_cells(
+        Some(ThreadId::new()),
+        &app.config.cwd,
+        vec![
+            ("first".to_string(), computer("call-a")),
+            ("first".to_string(), computer("call-b")),
+            ("first".to_string(), user()),
+            ("second".to_string(), user()),
+        ],
+        RawReasoningVisibility::Hidden,
+        Some(&app.config),
+    );
+    let groups = cells
+        .iter()
+        .filter_map(|cell| cell.as_any().downcast_ref::<ComputerActivityCell>())
+        .map(|cell| cell.call_ids().map(str::to_string).collect::<Vec<_>>())
+        .collect::<Vec<_>>();
+    let sources = cells
+        .iter()
+        .filter_map(|cell| cell.as_any().downcast_ref::<UserHistoryCell>())
+        .map(|cell| cell.source.clone())
+        .collect::<Vec<_>>();
+    assert_eq!(
+        groups,
+        vec![vec!["call-a".to_string(), "call-b".to_string()]]
+    );
+    assert_eq!(
+        sources,
+        vec![
+            Some(("first".into(), "shared".into())),
+            Some(("second".into(), "shared".into())),
+        ]
+    );
+    let unowned = crate::thread_transcript::thread_items_to_transcript_cells(
+        Some(ThreadId::new()),
+        &app.config.cwd,
+        [user()],
+        RawReasoningVisibility::Hidden,
+        Some(&app.config),
+    );
+    assert_eq!(
+        unowned[0]
+            .as_any()
+            .downcast_ref::<UserHistoryCell>()
+            .unwrap()
+            .source,
+        None
+    );
 }
 
 #[tokio::test]
@@ -282,11 +425,28 @@ async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Res
         ])),
     ]);
     assert!(app.browsing_needs_history());
-    app.prepend_older_transcript_cells(vec![
-        user_cell(""),
-        user_cell("older prompt"),
-        user_cell("latest prompt"),
-    ]);
+    let prompts = ["older prompt", "latest prompt"].into_iter().map(|text| {
+        (
+            "review".to_string(),
+            ThreadItemPayload::UserMessage {
+                id: text.to_string(),
+                client_id: None,
+                content: vec![UserInput::Text {
+                    text: text.to_string(),
+                    text_elements: Vec::new(),
+                }],
+            },
+        )
+    });
+    let mut older_cells = vec![user_cell("")];
+    older_cells.extend(thread_items_with_turns_to_transcript_cells(
+        Some(ThreadId::new()),
+        &app.config.cwd,
+        prompts,
+        RawReasoningVisibility::Hidden,
+        Some(&app.config),
+    ));
+    app.prepend_older_transcript_cells(older_cells);
     app.apply_backtrack_selection_internal(app.backtrack.nth_user_message);
     assert_eq!(
         (
@@ -328,14 +488,7 @@ async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Res
         }),
     );
     let turns = [review_turn];
-    app.remove_hidden_review_cells(
-        &mut tui,
-        &turns,
-        &hidden_review_item_ids(&turns),
-        ThreadId::new(),
-        &app.config.cwd.clone(),
-        RawReasoningVisibility::Hidden,
-    );
+    app.remove_hidden_review_cells(&mut tui, &hidden_review_item_ids(&turns));
     assert!(!app.backtrack.overlay_preview_active);
     assert_eq!(
         app.transcript_cells

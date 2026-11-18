@@ -15,6 +15,61 @@ use codex_protocol::permissions::NetworkSandboxPolicy;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn typed_user_notifications_retain_their_turn_and_item_source() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    while rx.try_recv().is_ok() {}
+    for (turn_id, replay_kind, text) in [
+        ("live-turn", None, "live"),
+        (
+            "buffered-turn",
+            Some(ReplayKind::ThreadSnapshot),
+            "buffered",
+        ),
+        (
+            "replay-turn",
+            Some(ReplayKind::ResumeInitialMessages),
+            "replay",
+        ),
+        (
+            "delegated-turn",
+            Some(ReplayKind::ResumeInitialMessages),
+            "<realtime_delegation><input>voice input</input></realtime_delegation>",
+        ),
+    ] {
+        chat.handle_server_notification(
+            ServerNotification::ItemCompleted(ItemCompletedNotification::new(
+                "thread".to_string(),
+                turn_id.to_string(),
+                AppServerThreadItemPayload::UserMessage {
+                    id: "shared-item".to_string(),
+                    client_id: None,
+                    content: vec![AppServerUserInput::Text {
+                        text: text.to_string(),
+                        text_elements: Vec::new(),
+                    }],
+                },
+                /*started_at_ms*/ None,
+                /*completed_at_ms*/ 0,
+            )),
+            replay_kind,
+        );
+        let sources = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::InsertHistoryCell(cell) => cell
+                    .as_any()
+                    .downcast_ref::<UserHistoryCell>()
+                    .map(|cell| cell.source.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            sources,
+            vec![Some((turn_id.to_string(), "shared-item".to_string()))]
+        );
+    }
+}
+
+#[tokio::test]
 async fn resumed_initial_messages_render_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.set_feature_enabled(Feature::CliDaybreak, /*enabled*/ false);

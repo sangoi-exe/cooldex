@@ -204,9 +204,14 @@ class InstallShTest(unittest.TestCase):
             root = Path(temp_dir)
             archive, checksum, metadata = create_package_release(root)
             names_and_actions = [
-                ("literal$HOME", "added"),
+                ("first prefix\nshared suffix", "added"),
+                ("second prefix\nshared suffix", "updated"),
+                ("second prefix\nshared suffix", "configured"),
+                ("literal$HOME", "updated"),
                 (r"""quote" ' back\$HOME and !tick`""", "updated"),
                 (r"""quote" ' back\$HOME and !tick`""", "configured"),
+                ("literal$HOME", "updated"),
+                ("literal$HOME", "configured"),
             ]
             shells = [
                 ("/bin/sh", []),
@@ -214,9 +219,16 @@ class InstallShTest(unittest.TestCase):
                 ("zsh", ["-f", "-i"]),
             ]
             env = {"HOME": str(root / "home"), "PATH": "/usr/bin:/bin"}
+            profile = root / "home/.profile"
+            begin_marker = "# >>> Codex installer >>>"
+            end_marker = "# <<< Codex installer <<<"
+            unrelated_profile = "# unrelated profile content\n"
+            decoy_added = False
 
             for name, action in names_and_actions:
                 install_dir = root / name
+                previous_profile = profile.read_bytes() if profile.exists() else None
+                previous_inode = profile.stat().st_ino if profile.exists() else None
                 result, _ = run_installer_in(
                     root,
                     VERSION,
@@ -228,29 +240,25 @@ class InstallShTest(unittest.TestCase):
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
 
-                profile = root / "home/.profile"
                 profile_text = profile.read_text()
-                self.assertEqual(profile_text.count("# >>> Codex installer >>>"), 1)
+                self.assertEqual(profile_text.count(begin_marker), 1)
+                self.assertEqual(profile_text.count(end_marker), 1)
                 if action != "added":
-                    self.assertIn("# unrelated profile content\n", profile_text)
-                lines = [
-                    line
-                    for line in profile_text.splitlines()
-                    if line.startswith("export PATH=")
-                ]
-                self.assertEqual(len(lines), 1)
-                path_line = lines[0]
+                    self.assertTrue(profile_text.endswith(unrelated_profile))
+                if action == "configured":
+                    self.assertEqual(profile.read_bytes(), previous_profile)
+                    self.assertEqual(profile.stat().st_ino, previous_inode)
+                path_line = profile_text.split(f"{begin_marker}\n", 1)[1].split(
+                    f"\n{end_marker}", 1
+                )[0]
                 message = {
                     "added": "PATH was added to",
                     "updated": "PATH was updated in",
                     "configured": "PATH is already configured in",
                 }[action]
                 self.assertIn(f"{message} {profile}", result.stdout)
-                self.assertIn("Current terminal: ", result.stdout)
-                instructions = result.stdout.split("Current terminal: ", 1)[
-                    1
-                ].splitlines()[0]
-                self.assertEqual(instructions, f"{path_line} && codex")
+                instructions = f"{path_line} && codex"
+                self.assertIn(f"Current terminal: {instructions}\n", result.stdout)
 
                 for shell, args in shells:
                     with self.subTest(action=action, shell=shell):
@@ -262,44 +270,51 @@ class InstallShTest(unittest.TestCase):
                                 shell_path,
                                 *args,
                                 "-c",
-                                'before=$PATH; . "$HOME/.profile" && printf "%s\\n%s\\n" "$before" "$PATH" && command -v codex && codex',
+                                'before=$PATH; . "$HOME/.profile" && printf "%s\\t%s\\t" "$before" "$PATH" && command -v codex && codex',
                             ],
                             env=env,
                             text=True,
                             capture_output=True,
                         )
                         self.assertEqual(lookup.returncode, 0, lookup.stderr)
-                        lookup_lines = lookup.stdout.splitlines()
-                        self.assertEqual(len(lookup_lines), 4, lookup.stdout)
+                        lookup_parts = lookup.stdout.split("\t", 2)
+                        self.assertEqual(len(lookup_parts), 3, lookup.stdout)
+                        before, after, command_output = lookup_parts
+                        self.assertEqual(after, f"{install_dir}:{before}")
                         self.assertEqual(
-                            lookup_lines[1], f"{install_dir}:{lookup_lines[0]}"
+                            command_output,
+                            f"{install_dir / 'codex'}\ncodex-cli {VERSION}\n",
                         )
-                        self.assertEqual(lookup_lines[2], str(install_dir / "codex"))
-                        self.assertEqual(lookup_lines[3], f"codex-cli {VERSION}")
 
                         launched = subprocess.run(
                             [
                                 shell_path,
                                 *args,
                                 "-c",
-                                f'before=$PATH; {instructions} && printf "%s\\n%s\\n" "$before" "$PATH" && command -v codex',
+                                f'before=$PATH; {instructions} && printf "%s\\t%s\\t" "$before" "$PATH" && command -v codex',
                             ],
                             env=env,
                             text=True,
                             capture_output=True,
                         )
                         self.assertEqual(launched.returncode, 0, launched.stderr)
-                        launch_lines = launched.stdout.splitlines()
-                        self.assertEqual(len(launch_lines), 4, launched.stdout)
-                        self.assertEqual(launch_lines[0], f"codex-cli {VERSION}")
-                        self.assertEqual(
-                            launch_lines[2], f"{install_dir}:{launch_lines[1]}"
-                        )
-                        self.assertEqual(launch_lines[3], str(install_dir / "codex"))
+                        command_output, _, path_output = launched.stdout.partition("\n")
+                        self.assertEqual(command_output, f"codex-cli {VERSION}")
+                        path_parts = path_output.split("\t", 2)
+                        self.assertEqual(len(path_parts), 3, launched.stdout)
+                        before, after, lookup_path = path_parts
+                        self.assertEqual(after, f"{install_dir}:{before}")
+                        self.assertEqual(lookup_path, f"{install_dir / 'codex'}\n")
 
                 if action == "added":
                     with profile.open("a") as profile_file:
-                        profile_file.write("# unrelated profile content\n")
+                        profile_file.write(unrelated_profile)
+                elif name == "literal$HOME" and not decoy_added:
+                    decoy = f"if false; then\n{path_line}\nfi\n"
+                    unrelated_profile += decoy
+                    with profile.open("a") as profile_file:
+                        profile_file.write(decoy)
+                    decoy_added = True
 
             already, _ = run_installer_in(
                 root,

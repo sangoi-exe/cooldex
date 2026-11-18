@@ -38,8 +38,12 @@ impl RemotePluginIdResolver {
         &self,
         installation: &ActivePluginInstallation,
     ) -> Option<String> {
+        // Merge-safety anchor: snapshot identity requires matching materialization and never falls back on a snapshot miss or mismatch.
         if let Some(snapshot_ids) = &self.snapshot_ids {
-            return snapshot_ids.get(&installation.plugin_id).cloned();
+            return snapshot_ids
+                .get(&installation.plugin_id)
+                .filter(|remote_plugin_id| installation.matches_remote_plugin(remote_plugin_id))
+                .cloned();
         }
 
         persisted_remote_plugin_id_for_installation(installation)

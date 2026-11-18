@@ -2981,6 +2981,8 @@ impl AuthManager {
                             }
                             cached_auth
                         }
+                        // Merge-safety anchor: the workload exchange owns token eligibility; its transient refusal must not revive a rejected or expired token.
+                        RefreshTokenError::Transient(_) if self.workload_identity_selected => None,
                         RefreshTokenError::Transient(_) => cached_auth.filter(|auth| {
                             validate_auth_restrictions(
                                 Some(&self.allowed_login_methods()),

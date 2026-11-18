@@ -1590,6 +1590,28 @@ pub struct ConfigBuilder {
     observe_user_config: bool,
 }
 
+// Merge-safety anchor: classified config reads retain the first load's stage and project the same decoded snapshot before materialization.
+#[derive(Debug)]
+pub enum ConfigBuildError<E> {
+    Preparation(std::io::Error),
+    Layers(std::io::Error),
+    Decode(std::io::Error),
+    Validation(E),
+    Materialization(std::io::Error),
+}
+
+impl ConfigBuildError<std::io::Error> {
+    pub fn into_io_error(self) -> std::io::Error {
+        match self {
+            Self::Preparation(err)
+            | Self::Layers(err)
+            | Self::Decode(err)
+            | Self::Validation(err)
+            | Self::Materialization(err) => err,
+        }
+    }
+}
+
 impl ConfigBuilder {
     pub fn codex_home(mut self, codex_home: PathBuf) -> Self {
         self.codex_home = Some(codex_home);
@@ -1649,7 +1671,10 @@ impl ConfigBuilder {
     pub async fn build(self) -> std::io::Result<Config> {
         // Keep the large config-loading future off small runtime thread stacks.
         // Avoid an additional async frame for ordinary config loads.
-        Box::pin(self.build_inner(|_, _, _| Ok(()))).await
+        Box::pin(self.build_inner(|_, _, _| Ok::<_, std::io::Error>(())))
+            .await
+            .map(|(config, ())| config)
+            .map_err(ConfigBuildError::into_io_error)
     }
 
     /// Validates the same loaded configuration that will be materialized, before provider
@@ -1658,13 +1683,24 @@ impl ConfigBuilder {
         self,
         validate: impl FnOnce(&ConfigToml, &ConfigOverrides, &ConfigLayerStack) -> std::io::Result<()>,
     ) -> std::io::Result<Config> {
+        Box::pin(self.build_inner(validate))
+            .await
+            .map(|(config, ())| config)
+            .map_err(ConfigBuildError::into_io_error)
+    }
+
+    /// Returns the validation result and the stage of any failure from this load.
+    pub async fn build_with_classified_validation<T, E>(
+        self,
+        validate: impl FnOnce(&ConfigToml, &ConfigOverrides, &ConfigLayerStack) -> Result<T, E>,
+    ) -> Result<(Config, T), ConfigBuildError<E>> {
         Box::pin(self.build_inner(validate)).await
     }
 
-    async fn build_inner(
+    async fn build_inner<T, E>(
         self,
-        validate: impl FnOnce(&ConfigToml, &ConfigOverrides, &ConfigLayerStack) -> std::io::Result<()>,
-    ) -> std::io::Result<Config> {
+        validate: impl FnOnce(&ConfigToml, &ConfigOverrides, &ConfigLayerStack) -> Result<T, E>,
+    ) -> Result<(Config, T), ConfigBuildError<E>> {
         let Self {
             codex_home,
             cli_overrides,
@@ -1678,21 +1714,24 @@ impl ConfigBuilder {
             observe_user_config,
         } = self;
         let codex_home = match codex_home {
-            Some(codex_home) => AbsolutePathBuf::from_absolute_path(codex_home)?,
-            None => find_codex_home()?,
-        };
+            Some(codex_home) => AbsolutePathBuf::from_absolute_path(codex_home),
+            None => find_codex_home(),
+        }
+        .map_err(ConfigBuildError::Preparation)?;
         let cli_overrides = cli_overrides.unwrap_or_default();
         let mut harness_overrides = harness_overrides.unwrap_or_default();
         let loader_overrides = loader_overrides.unwrap_or_default();
         // Merge-safety anchor: operational loads publish the authoritative appendix before the ordinary layer read; observations and ignored user config remain read-only.
         if !observe_user_config && !loader_overrides.ignore_user_config {
-            initialize_user_config_appendix(codex_home.as_path())?;
+            initialize_user_config_appendix(codex_home.as_path())
+                .map_err(ConfigBuildError::Preparation)?;
         }
         let cwd_override = harness_overrides.cwd.as_deref().or(fallback_cwd.as_deref());
         let cwd = match cwd_override {
-            Some(path) => AbsolutePathBuf::relative_to_current_dir(path)?,
-            None => AbsolutePathBuf::current_dir()?,
-        };
+            Some(path) => AbsolutePathBuf::relative_to_current_dir(path),
+            None => AbsolutePathBuf::current_dir(),
+        }
+        .map_err(ConfigBuildError::Preparation)?;
         harness_overrides.cwd = Some(cwd.to_path_buf());
         let config_layer_stack = load_config_layers_state(
             LOCAL_FS.as_ref(),
@@ -1708,10 +1747,14 @@ impl ConfigBuilder {
                 .as_deref()
                 .unwrap_or(&codex_config::NoopThreadConfigLoader),
         )
-        .await?;
-        let config_toml = config_toml_from_layers(&config_layer_stack).await?;
-        validate(&config_toml, &harness_overrides, &config_layer_stack)?;
-        Config::load_config_with_layer_stack(
+        .await
+        .map_err(ConfigBuildError::Layers)?;
+        let config_toml = config_toml_from_layers(&config_layer_stack)
+            .await
+            .map_err(ConfigBuildError::Decode)?;
+        let validation = validate(&config_toml, &harness_overrides, &config_layer_stack)
+            .map_err(ConfigBuildError::Validation)?;
+        let config = Config::load_config_with_layer_stack(
             LOCAL_FS.as_ref(),
             config_toml,
             harness_overrides,
@@ -1719,6 +1762,8 @@ impl ConfigBuilder {
             config_layer_stack,
         )
         .await
+        .map_err(ConfigBuildError::Materialization)?;
+        Ok((config, validation))
     }
 
     #[cfg(test)]

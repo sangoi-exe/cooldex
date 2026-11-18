@@ -1,6 +1,8 @@
 use super::*;
 use crate::auth::storage::FileAuthStorage;
 use crate::auth::storage::get_auth_file;
+use crate::auth::workload_identity::tests::adapter_with_isolated_registry;
+use crate::auth::workload_identity::tests::success_response;
 use crate::token_data::IdTokenInfo;
 use codex_protocol::account::PlanType as AccountPlanType;
 use codex_protocol::auth::AuthMode;
@@ -1755,6 +1757,78 @@ async fn external_auth_keeps_its_identity_through_a_transient_reload_failure() {
         .expect("auth revision sender remains alive");
     assert!(changes.borrow().generation > initial_state.generation);
     assert!(*revisions.borrow() > initial_revision);
+}
+
+#[tokio::test]
+async fn workload_identity_does_not_reuse_rejected_token_after_transient_failure() {
+    let temp_dir = tempdir().expect("tempdir");
+    let server = MockServer::start().await;
+    let request_count = Arc::new(AtomicUsize::new(0));
+    let response_count = Arc::clone(&request_count);
+    Mock::given(method("POST"))
+        .respond_with(move |_request: &wiremock::Request| {
+            match response_count.fetch_add(1, Ordering::SeqCst) {
+                0 => success_response("access-one", "account-user-one", "user-one"),
+                1..=3 => ResponseTemplate::new(503),
+                _ => success_response("access-two", "account-user-one", "user-one"),
+            }
+        })
+        .mount(&server)
+        .await;
+
+    let mut manager = AuthManager::from_optional_auth_for_testing(/*auth*/ None);
+    let manager_config = Arc::get_mut(&mut manager).expect("manager is not shared yet");
+    manager_config.codex_home = temp_dir.path().to_path_buf();
+    manager_config.workload_identity_selected = true;
+    manager
+        .install_external_auth(Arc::new(adapter_with_isolated_registry(
+            temp_dir.path(),
+            &server,
+        )))
+        .await
+        .expect("workload identity should install");
+    let initial = manager
+        .auth_with_http_client_factory()
+        .await
+        .expect("initial workload auth")
+        .0
+        .get_token()
+        .expect("initial token");
+    assert_eq!(request_count.load(Ordering::SeqCst), 1);
+
+    assert!(matches!(
+        manager.refresh_token_from_authority().await,
+        Err(RefreshTokenError::Transient(_))
+    ));
+    assert_eq!(
+        manager
+            .auth_cached()
+            .expect("refresh has not published a new snapshot")
+            .get_token()
+            .expect("cached token"),
+        initial
+    );
+    assert!(manager.auth().await.is_none());
+    assert!(manager.auth_cached().is_none());
+    assert!(manager.auth_with_http_client_factory().await.is_none());
+
+    let recovered = manager
+        .auth_with_http_client_factory()
+        .await
+        .expect("workload exchange should recover")
+        .0
+        .get_token()
+        .expect("recovered token");
+    assert_ne!(recovered, initial);
+    assert_eq!(
+        manager
+            .auth_cached()
+            .expect("recovered auth should be published")
+            .get_token()
+            .expect("cached recovered token"),
+        recovered
+    );
+    assert_eq!(request_count.load(Ordering::SeqCst), 5);
 }
 
 #[tokio::test]

@@ -10,7 +10,7 @@ use crate::history_cell::UserHistoryCell;
 use crate::history_cell::is_session_history_prefix_cell;
 use crate::pager_overlay::TranscriptHistoryState;
 use crate::thread_transcript::RawReasoningVisibility;
-use crate::thread_transcript::thread_items_to_transcript_cells;
+use crate::thread_transcript::thread_items_with_turns_to_transcript_cells;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ThreadItemsListResponse;
 
@@ -109,7 +109,7 @@ impl App {
             RawReasoningVisibility::Hidden
         };
         let width = tui.terminal.last_known_screen_size.width;
-        self.remove_hidden_review_cells(tui, &turns, &hidden_item_ids, thread_id, &cwd, visibility);
+        self.remove_hidden_review_cells(tui, &hidden_item_ids);
         let cells = self.project_older_history_cells(
             items,
             &turns,
@@ -145,41 +145,32 @@ impl App {
         Ok(())
     }
 
+    // Merge-safety anchor: remove only exact turn/item sources; identical content is not identity.
     /// Remove prompts revealed as internal review input by an older page's review marker.
     fn remove_hidden_review_cells(
         &mut self,
         tui: &mut tui::Tui,
-        turns: &[Turn],
         hidden_item_ids: &HashSet<(&str, &str)>,
-        thread_id: ThreadId,
-        cwd: &AbsolutePathBuf,
-        visibility: RawReasoningVisibility,
     ) {
         if hidden_item_ids.is_empty() {
             return;
         }
-        let user_items = turns
+        let indices = self
+            .transcript_cells
             .iter()
-            .flat_map(|turn| {
-                turn.item_payloads()
-                    .map(move |item| (turn.id.as_str(), item))
+            .enumerate()
+            .rev()
+            .filter_map(|(index, cell)| {
+                let user_cell = cell.as_any().downcast_ref::<UserHistoryCell>()?;
+                user_cell
+                    .source
+                    .as_ref()
+                    .is_some_and(|(turn_id, item_id)| {
+                        hidden_item_ids.contains(&(turn_id.as_str(), item_id.as_str()))
+                    })
+                    .then_some(index)
             })
-            .filter(|(_, item)| matches!(item, ThreadItemPayload::UserMessage { .. }))
-            .map(|(turn_id, item)| (hidden_item_ids.contains(&(turn_id, item.id())), item))
             .collect::<Vec<_>>();
-        let projected_user_cells = thread_items_to_transcript_cells(
-            Some(thread_id),
-            cwd,
-            user_items.iter().map(|(_, item)| (*item).clone()),
-            visibility,
-            Some(&self.config),
-        );
-        let persisted_user_cells = user_items
-            .into_iter()
-            .zip(projected_user_cells)
-            .map(|((hidden, _), cell)| (hidden, cell))
-            .collect();
-        let indices = hidden_transcript_indices(&self.transcript_cells, persisted_user_cells);
         if indices.is_empty() {
             return;
         }
@@ -234,10 +225,10 @@ impl App {
             for visible in items
                 .split(|(turn_id, item)| hidden_item_ids.contains(&(turn_id.as_str(), item.id())))
             {
-                cells.extend(thread_items_to_transcript_cells(
+                cells.extend(thread_items_with_turns_to_transcript_cells(
                     Some(thread_id),
                     cwd,
-                    visible.iter().map(|(_, item)| item.clone()),
+                    visible.iter().cloned(),
                     visibility,
                     Some(&self.config),
                 ));
@@ -390,37 +381,6 @@ fn hidden_review_item_ids(turns: &[Turn]) -> HashSet<(&str, &str)> {
         }
     }
     hidden
-}
-
-/// Match repeated user messages from newest to oldest so identical visible prompts stay distinct.
-fn hidden_transcript_indices(
-    cells: &[Arc<dyn HistoryCell>],
-    mut persisted_user_cells: Vec<(bool, Arc<dyn HistoryCell>)>,
-) -> Vec<usize> {
-    let mut indices = Vec::new();
-    for (index, cell) in cells.iter().enumerate().rev() {
-        let Some(user_cell) = cell.as_any().downcast_ref::<UserHistoryCell>() else {
-            continue;
-        };
-        let Some(position) = persisted_user_cells.iter().rposition(|(_, projected)| {
-            projected
-                .as_any()
-                .downcast_ref::<UserHistoryCell>()
-                .is_some_and(|projected| {
-                    projected.message == user_cell.message
-                        && projected.text_elements == user_cell.text_elements
-                        && projected.local_image_paths == user_cell.local_image_paths
-                        && projected.remote_image_urls == user_cell.remote_image_urls
-                })
-        }) else {
-            continue;
-        };
-        if persisted_user_cells[position].0 {
-            indices.push(index);
-        }
-        persisted_user_cells.truncate(position);
-    }
-    indices
 }
 
 /// Preserve events received while the request was in flight and deduplicate overlapping pages.

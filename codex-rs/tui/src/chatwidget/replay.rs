@@ -279,8 +279,11 @@ impl ChatWidget {
         let from_replay = render_source.is_replay();
         let replay_kind = render_source.replay_kind();
         match item {
+            // Merge-safety anchor: replay and live user cells retain their originating turn and item IDs.
             ThreadItemPayload::UserMessage {
-                content, client_id, ..
+                id,
+                content,
+                client_id,
             } => {
                 if let Some(replies) = crate::async_question_reply::parse_input(&content) {
                     let ids = replies
@@ -300,6 +303,7 @@ impl ChatWidget {
                     client_id.as_deref(),
                     from_replay,
                     &turn_id,
+                    &id,
                 );
             }
             ThreadItemPayload::AgentMessage {

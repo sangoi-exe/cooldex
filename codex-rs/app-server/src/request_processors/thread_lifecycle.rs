@@ -356,7 +356,13 @@ async fn start_listener(
         && matches!(config_snapshot.session_source, SessionSource::SubAgent(_));
     let thread_settings_baseline = thread_settings_from_config_snapshot(&config_snapshot);
     let thread_state = Arc::clone(listener_state.state());
-    let (mut listener_command_rx, listener_generation, mut unloading_state, attached) = {
+    let (
+        mut listener_command_rx,
+        listener_generation,
+        listener_command_identity,
+        mut unloading_state,
+        attached,
+    ) = {
         let (created, connection_ids, raw_events_enabled) = match &startup {
             ListenerStartup::Active => (false, &[][..], false),
             ListenerStartup::Subscribe {
@@ -459,22 +465,26 @@ async fn start_listener(
                         );
                         return Ok(None);
                     };
+                    let listener_command_identity = listener_command_tx.downgrade();
                     listener_task_context
                         .thread_state_manager
                         .register_listener_command_tx(conversation_id, listener_command_tx);
-                    Ok(Some((listener_command_rx, listener_generation)))
+                    Ok(Some((listener_command_rx, listener_generation, listener_command_identity)))
                 },
             )
             .await;
-        let ((listener_command_rx, listener_generation), has_subscribers_rx, attached) =
-            match installed {
-                Ok(Some((Some(listener), has_subscribers_rx, attached))) => {
-                    (listener, has_subscribers_rx, attached)
-                }
-                Ok(Some((None, _, attached))) => return ListenerStartOutcome::Started { attached },
-                Ok(None) => return ListenerStartOutcome::Stale,
-                Err(()) => return ListenerStartOutcome::Rejected,
-            };
+        let (
+            (listener_command_rx, listener_generation, listener_command_identity),
+            has_subscribers_rx,
+            attached,
+        ) = match installed {
+            Ok(Some((Some(listener), has_subscribers_rx, attached))) => {
+                (listener, has_subscribers_rx, attached)
+            }
+            Ok(Some((None, _, attached))) => return ListenerStartOutcome::Started { attached },
+            Ok(None) => return ListenerStartOutcome::Stale,
+            Err(()) => return ListenerStartOutcome::Rejected,
+        };
         drop(pending);
         // A cold V2 resume can install the child's listener before its creation callback runs.
         if created || is_v2_child {
@@ -490,6 +500,7 @@ async fn start_listener(
         (
             listener_command_rx,
             listener_generation,
+            listener_command_identity,
             UnloadingState::new(
                 config.thread_unload_delay,
                 has_subscribers_rx,
@@ -838,7 +849,11 @@ async fn start_listener(
 
         let mut thread_state = thread_state.lock().await;
         if thread_state.listener_generation == listener_generation {
-            thread_state_manager.unregister_listener_command_tx(conversation_id);
+            // Merge-safety anchor: a detached state's generation cannot retire a replacement channel.
+            thread_state_manager.unregister_listener_command_tx_if_matches(
+                conversation_id,
+                &listener_command_identity,
+            );
             thread_state.clear_listener();
         }
     });

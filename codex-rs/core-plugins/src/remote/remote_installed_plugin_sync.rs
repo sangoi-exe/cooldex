@@ -70,6 +70,7 @@ pub struct RemoteInstalledPluginBundleSyncOutcome {
 pub(crate) struct RemoteInstalledPluginBundleSyncResult {
     pub(crate) outcome: RemoteInstalledPluginBundleSyncOutcome,
     pub(crate) installed_plugins: Vec<RemoteInstalledPlugin>,
+    pub(crate) identity_backfilled: bool,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -216,6 +217,7 @@ pub(crate) async fn sync_remote_installed_plugin_bundles_once_with_snapshot(
     let mut failed_remote_plugin_ids = BTreeSet::new();
     let mut failed_materialization_remote_plugin_ids = BTreeSet::new();
     let mut installed_plugins = Vec::new();
+    let mut identity_backfilled = false;
 
     for (installed_plugin, cached_plugin, plugin_id) in validated_installed_plugins {
         let marketplace_name = cached_plugin.marketplace_name.clone();
@@ -247,15 +249,18 @@ pub(crate) async fn sync_remote_installed_plugin_bundles_once_with_snapshot(
                 }
                 // Preserve migration of older caches that predate remote install receipts.
                 Ok(None) => {
-                    if let Err(err) = store.write_remote_plugin_id(&plugin_id, &plugin.id) {
-                        warn!(
-                            remote_plugin_id = %plugin.id,
-                            plugin = %plugin.name,
-                            marketplace = %marketplace_name,
-                            error = %err,
-                            "failed to persist identity for cached remote installed plugin"
-                        );
-                        failed_remote_plugin_ids.insert(plugin.id);
+                    match store.write_remote_plugin_id(&plugin_id, &plugin.id) {
+                        Ok(()) => identity_backfilled = true,
+                        Err(err) => {
+                            warn!(
+                                remote_plugin_id = %plugin.id,
+                                plugin = %plugin.name,
+                                marketplace = %marketplace_name,
+                                error = %err,
+                                "failed to persist identity for cached remote installed plugin"
+                            );
+                            failed_remote_plugin_ids.insert(plugin.id);
+                        }
                     }
                     installed_plugins.push(cached_plugin);
                     continue;
@@ -366,6 +371,7 @@ pub(crate) async fn sync_remote_installed_plugin_bundles_once_with_snapshot(
                 .collect(),
         },
         installed_plugins,
+        identity_backfilled,
     })
 }
 
@@ -617,16 +623,18 @@ mod tests {
         );
         let auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
 
-        let outcome = sync_remote_installed_plugin_bundles_once(
+        let result = sync_remote_installed_plugin_bundles_once_with_snapshot(
             codex_home.path().to_path_buf(),
             &config,
             Some(&auth),
+            /*previous_plugin_ids*/ &[],
         )
         .await
         .expect("sync current remote plugin bundle");
+        assert!(result.identity_backfilled);
 
         assert_eq!(
-            outcome,
+            result.outcome,
             RemoteInstalledPluginBundleSyncOutcome {
                 failed_remote_plugin_ids: vec!["plugins~Plugin_missing_version".to_string()],
                 failed_materialization_remote_plugin_ids: vec![
