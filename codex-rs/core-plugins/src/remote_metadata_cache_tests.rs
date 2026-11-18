@@ -1,6 +1,8 @@
 //! Metadata publication must preserve derived caches until runtime inputs change.
 
 use super::*;
+use codex_config::SkillConfigRule;
+use codex_config::SkillConfigRuleSelector;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
@@ -73,9 +75,16 @@ enabled = true
         )
         .await
         .unwrap();
+    // Merge-safety anchor: discovered fixture skills require explicit opt-in for capability projection.
+    let skill_rules = SkillConfigRules {
+        entries: vec![SkillConfigRule {
+            selector: SkillConfigRuleSelector::Name("sample:sample-skill".to_string()),
+            enabled: true,
+        }],
+    };
     assert!(
         suggestions
-            .project(&SkillConfigRules::default(), manager.auth_mode())
+            .project(&skill_rules, manager.auth_mode())
             .has_skills
     );
 
