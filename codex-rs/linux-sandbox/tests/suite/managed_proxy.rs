@@ -345,6 +345,7 @@ exec "$CODEX_TEST_REAL_BWRAP" "$@"
     let protected_file = tempdir.path().join("protected");
     std::fs::write(&protected_file, "original").expect("write protected file");
     let pid_namespace = std::fs::read_link("/proc/self/ns/pid").expect("read caller PID namespace");
+    let wsl_interop_masked = Path::new("/run/WSL").is_dir();
     let probe = r#"
 set -eu
 printf 'command started\n'
@@ -378,8 +379,16 @@ test "$$" != "$proc_pid"
 printf 'legacy proc fallback\n'
 "#;
 
-    // Both modes still run when proc mounts are denied. Only explicit inheritance
-    // makes process IDs match the inherited proc view.
+    let wsl_masked_probe = r#"
+set -eu
+printf 'command started\n'
+if ( : < /proc/self/stat) 2>/dev/null; then exit 1; fi
+if (printf changed > "$CODEX_TEST_PROTECTED_FILE") 2>/dev/null; then exit 1; fi
+printf 'proc unavailable; write denied\n'
+"#;
+
+    // WSL interop masking hides inherited proc without a fresh mount. When the
+    // proc view is visible, only explicit inheritance makes process IDs match it.
     for inherit_pid_namespace in [false, true] {
         let mut env = create_env_from_core_vars();
         strip_proxy_env(&mut env);
@@ -422,10 +431,21 @@ printf 'legacy proc fallback\n'
         if inherit_pid_namespace {
             command.arg("--inherit-pid-namespace");
         }
-        let probe = if inherit_pid_namespace {
-            probe
+        let (probe, expected_stdout) = if wsl_interop_masked {
+            (
+                wsl_masked_probe,
+                b"command started\nproc unavailable; write denied\n".as_slice(),
+            )
+        } else if inherit_pid_namespace {
+            (
+                probe,
+                b"command started\nconsistent PIDs; restrictions preserved\n".as_slice(),
+            )
         } else {
-            legacy_probe
+            (
+                legacy_probe,
+                b"command started\nlegacy proc fallback\n".as_slice(),
+            )
         };
         command
             .args(["--", "/bin/sh", "-c", probe])
@@ -443,14 +463,7 @@ printf 'legacy proc fallback\n'
             String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr),
         );
-        assert_eq!(
-            output.stdout,
-            if inherit_pid_namespace {
-                b"command started\nconsistent PIDs; restrictions preserved\n".as_slice()
-            } else {
-                b"command started\nlegacy proc fallback\n".as_slice()
-            }
-        );
+        assert_eq!(output.stdout, expected_stdout);
         assert_eq!(
             std::fs::read_to_string(&protected_file).unwrap(),
             "original"
