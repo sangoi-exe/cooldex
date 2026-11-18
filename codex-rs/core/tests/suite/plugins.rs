@@ -1300,6 +1300,7 @@ async fn bundled_plugin_compatibility_guard_in_agent_turn(
         .await;
 
     let codex_home = Arc::new(TempDir::new()?);
+    // Merge-safety anchor: opt into installed plugins because Cooldex defaults them off.
     std::fs::write(
         codex_home.path().join("config.toml"),
         format!(

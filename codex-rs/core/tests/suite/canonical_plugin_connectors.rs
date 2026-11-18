@@ -59,6 +59,7 @@ async fn canonical_plugin_disable_overrides_shared_connector_and_can_be_cleared(
         .mount(&server)
         .await;
     let home = Arc::new(TempDir::new()?);
+    // Merge-safety anchor: opt into installed plugins because Cooldex defaults them off.
     std::fs::write(
         home.path().join("config.toml"),
         "[features]\nplugins = true\nremote_plugin = true\n[plugins._default]\nenabled = true\n[plugins.\"shared@test\"]\nenabled = true\n",
