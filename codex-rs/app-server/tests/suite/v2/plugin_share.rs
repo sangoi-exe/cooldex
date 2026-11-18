@@ -175,7 +175,7 @@ async fn plugin_share_save_uploads_local_plugin() -> Result<()> {
                     source: PluginSource::Remote,
                     installed: true,
                     installed_at: None,
-                    enabled: true,
+                    enabled: false,
                     install_policy: PluginInstallPolicy::Available,
                     install_policy_source: None,
                     must_show_installation_interstitial: Some(false),
@@ -596,7 +596,7 @@ async fn plugin_share_list_returns_created_workspace_plugins() -> Result<()> {
                     source: PluginSource::Remote,
                     installed: true,
                     installed_at: None,
-                    enabled: true,
+                    enabled: false,
                     install_policy: PluginInstallPolicy::Available,
                     install_policy_source: None,
                     must_show_installation_interstitial: Some(false),
@@ -1359,7 +1359,7 @@ async fn plugin_share_delete_removes_created_workspace_plugin() -> Result<()> {
                     source: PluginSource::Remote,
                     installed: true,
                     installed_at: None,
-                    enabled: true,
+                    enabled: false,
                     install_policy: PluginInstallPolicy::Available,
                     install_policy_source: None,
                     must_show_installation_interstitial: Some(false),
@@ -1377,6 +1377,7 @@ async fn plugin_share_delete_removes_created_workspace_plugin() -> Result<()> {
     Ok(())
 }
 
+// Merge-safety anchor: enabling the plugins feature in this fixture does not activate installed plugins.
 fn write_remote_plugin_config(codex_home: &Path, base_url: &str) -> std::io::Result<()> {
     std::fs::write(
         codex_home.join("config.toml"),

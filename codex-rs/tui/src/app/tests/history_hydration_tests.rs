@@ -801,7 +801,8 @@ async fn dynamic_read_thread_requests_only_the_newest_items_for_each_turn() -> R
 
         let reads = recorded_params(&requests, "thread/read");
         assert_eq!(reads.len(), 1);
-        assert_eq!(reads[0]["includeTurns"], false);
+        let read_params: ThreadReadParams = serde_json::from_value(reads[0].clone())?;
+        assert!(!read_params.include_turns);
         let metadata = recorded_params(&requests, "thread/turns/list");
         assert_eq!(metadata.len(), 1);
         assert_eq!(metadata[0]["itemsView"], "notLoaded");
@@ -842,7 +843,7 @@ async fn dynamic_read_thread_preserves_legacy_turn_reads_and_fallback() -> Resul
             /*git_info*/ None,
         )
         .map_err(|error| color_eyre::eyre::eyre!(error))?;
-        let (mut server, requests, proxy) = start_recording_app_server_with_history(
+        let (server, requests, proxy) = start_recording_app_server_with_history(
             &app.config,
             capabilities,
             /*blocked_thread_list*/ None,
@@ -891,9 +892,10 @@ async fn dynamic_read_thread_preserves_legacy_turn_reads_and_fallback() -> Resul
         };
         assert_eq!(
             reads
-                .iter()
-                .map(|params| params["includeTurns"].as_bool().unwrap())
-                .collect::<Vec<_>>(),
+                .into_iter()
+                .map(|params| serde_json::from_value::<ThreadReadParams>(params)
+                    .map(|params| params.include_turns))
+                .collect::<Result<Vec<_>, _>>()?,
             expected
         );
         server.shutdown().await?;
