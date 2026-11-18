@@ -210,11 +210,16 @@ fn read_windows_vscode_detection_with_timeout(
 #[path = "windows_term_program_tests.rs"]
 mod windows_term_program_tests;
 
+pub(super) enum KeyboardEnhancementAttempt {
+    Push,
+    ModifyOtherKeysOnly,
+}
+
 /// Restore keyboard reporting and return the mouse policy from the same fresh tmux probe.
 pub(super) fn enable_keyboard_enhancement(
     writer: &mut impl Write,
     disabled: bool,
-    on_push_attempt: impl FnOnce(),
+    on_attempt: impl FnOnce(KeyboardEnhancementAttempt),
 ) -> super::tmux::MouseCapture {
     let tmux_options = super::tmux::options();
     if disabled {
@@ -228,27 +233,49 @@ pub(super) fn enable_keyboard_enhancement(
     } else {
         None
     };
+    apply_keyboard_enhancement(
+        writer,
+        running_in_tmux_session,
+        tmux_extended_keys_format,
+        on_attempt,
+    );
+    tmux_options.mouse_capture
+}
 
+pub(super) fn apply_keyboard_enhancement(
+    writer: &mut impl Write,
+    running_in_tmux_session: bool,
+    tmux_extended_keys_format: Option<&str>,
+    on_attempt: impl FnOnce(KeyboardEnhancementAttempt),
+) {
     let flags = keyboard_enhancement_flags(
         terminal_info().name,
         running_in_tmux_session,
         tmux_extended_keys_format,
     );
-    if queue!(writer, DisableModifyOtherKeys).is_err() {
-        set_reports_key_releases(/*reports*/ false);
-        return tmux_options.mouse_capture;
-    }
-    on_push_attempt();
-    let result = execute!(writer, PushKeyboardEnhancementFlags(flags));
-    set_reports_key_releases(
-        result.is_ok() && flags.contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES),
-    );
+    // Merge-safety anchor: arm the attempted stack push or modifier-only fallback independently; a failed preamble must not suppress confirmed-tmux recovery.
+    let on_fallback = match queue!(writer, DisableModifyOtherKeys) {
+        Ok(()) => {
+            on_attempt(KeyboardEnhancementAttempt::Push);
+            let result = execute!(writer, PushKeyboardEnhancementFlags(flags));
+            set_reports_key_releases(
+                result.is_ok() && flags.contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES),
+            );
+            None
+        }
+        Err(_) => {
+            set_reports_key_releases(/*reports*/ false);
+            Some(on_attempt)
+        }
+    };
 
     if tmux_should_enable_modify_other_keys_for(running_in_tmux_session, tmux_extended_keys_format)
     {
+        if let Some(on_attempt) = on_fallback {
+            on_attempt(KeyboardEnhancementAttempt::ModifyOtherKeysOnly);
+        }
         let _ = execute!(writer, EnableModifyOtherKeys);
     }
-    tmux_options.mouse_capture
 }
 
 fn keyboard_enhancement_flags(

@@ -65,6 +65,7 @@ enum MainKeyboardCleanup {
     None = 0,
     ResetOnly,
     PopOrReset,
+    ModifyOtherKeysOrReset,
 }
 
 /// Report pointer motion so the owned transcript can update its return-to-bottom hover state.
@@ -88,13 +89,29 @@ impl Command for EnablePointerCapture {
 
 impl AlternateScreen {
     pub(super) fn enable_main_keyboard(&self, writer: &mut impl Write, disabled: bool) {
+        keyboard_modes::enable_keyboard_enhancement(
+            writer,
+            disabled,
+            self.begin_main_keyboard_setup(),
+        );
+    }
+
+    fn begin_main_keyboard_setup(
+        &self,
+    ) -> impl FnOnce(keyboard_modes::KeyboardEnhancementAttempt) + '_ {
         self.main_keyboard_cleanup
             .store(MainKeyboardCleanup::ResetOnly as u8, Ordering::Relaxed);
-        keyboard_modes::enable_keyboard_enhancement(writer, disabled, || {
-            // A failed push write or flush may still have reached the terminal.
+        move |attempt| {
+            // A failed write or flush may still have applied the attempted mode.
+            let cleanup = match attempt {
+                keyboard_modes::KeyboardEnhancementAttempt::Push => MainKeyboardCleanup::PopOrReset,
+                keyboard_modes::KeyboardEnhancementAttempt::ModifyOtherKeysOnly => {
+                    MainKeyboardCleanup::ModifyOtherKeysOrReset
+                }
+            };
             self.main_keyboard_cleanup
-                .store(MainKeyboardCleanup::PopOrReset as u8, Ordering::Relaxed);
-        });
+                .store(cleanup as u8, Ordering::Relaxed);
+        }
     }
 
     pub(super) fn set_link_pointer(&self, writer: &mut impl Write, over_link: bool) -> Result<()> {
@@ -118,7 +135,7 @@ impl AlternateScreen {
         self.parent_reports_key_releases
             .store(keyboard_modes::reports_key_releases(), Ordering::Relaxed);
         let disabled = keyboard_modes::keyboard_enhancement_disabled();
-        let mouse_capture = keyboard_modes::enable_keyboard_enhancement(writer, disabled, || {});
+        let mouse_capture = keyboard_modes::enable_keyboard_enhancement(writer, disabled, |_| {});
         self.keyboard_active
             .store(!cfg!(windows) && !disabled, Ordering::Relaxed);
         self.mouse_capture_disabled.store(
@@ -256,13 +273,18 @@ impl AlternateScreen {
             // Leave failed: another pop here would still target the alternate stack.
             return screen_result;
         }
-        // Merge-safety anchor: attempt a main-screen pop only after a push attempt, once per setup, independently of other cleanup retries.
+        // Merge-safety anchor: consume main keyboard cleanup once, popping only after a push attempt and resetting modifiers after a modifier-only attempt, independently of other retries.
         let cleanup = self
             .main_keyboard_cleanup
             .swap(MainKeyboardCleanup::None as u8, Ordering::Relaxed);
         match keyboard_restore {
             KeyboardRestore::PopStack if cleanup == MainKeyboardCleanup::PopOrReset as u8 => {
                 keyboard_modes::restore_keyboard_enhancement_stack(writer);
+            }
+            KeyboardRestore::PopStack
+                if cleanup == MainKeyboardCleanup::ModifyOtherKeysOrReset as u8 =>
+            {
+                let _ = execute!(writer, keyboard_modes::DisableModifyOtherKeys);
             }
             KeyboardRestore::ResetAfterExit if cleanup != MainKeyboardCleanup::None as u8 => {
                 keyboard_modes::reset_keyboard_reporting_after_exit(writer);

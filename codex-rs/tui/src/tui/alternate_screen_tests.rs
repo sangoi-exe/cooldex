@@ -453,7 +453,12 @@ fn failed_main_keyboard_preamble_preserves_parent_on_handoff() {
         failed: false,
     };
 
-    screen.enable_main_keyboard(&mut writer, /*disabled*/ false);
+    keyboard_modes::apply_keyboard_enhancement(
+        &mut writer,
+        /*running_in_tmux_session*/ false,
+        /*tmux_extended_keys_format*/ None,
+        screen.begin_main_keyboard_setup(),
+    );
     assert!(writer.failed);
     assert!(writer.output[offset..].is_empty());
     screen
@@ -478,12 +483,98 @@ fn failed_main_keyboard_preamble_still_gets_final_reset_once() {
         failed: false,
     };
 
-    screen.enable_main_keyboard(&mut writer, /*disabled*/ false);
+    keyboard_modes::apply_keyboard_enhancement(
+        &mut writer,
+        /*running_in_tmux_session*/ false,
+        /*tmux_extended_keys_format*/ None,
+        screen.begin_main_keyboard_setup(),
+    );
     assert!(writer.failed);
     screen
         .restore(&mut writer, KeyboardRestore::ResetAfterExit)
         .unwrap();
     assert_eq!(writer.output, b"\x1b[<1u\x1b[<u\x1b[>4;0m");
+    let offset = writer.output.len();
+    screen
+        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
+        .unwrap();
+    assert!(writer.output[offset..].is_empty());
+}
+
+#[test]
+fn failed_main_keyboard_preamble_tmux_fallback_cleans_modifier_only() {
+    let screen = AlternateScreen::default();
+    let mut output = Vec::new();
+    execute!(
+        output,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .unwrap();
+    let offset = output.len();
+    let mut writer = FailOnce {
+        output,
+        sequence: b"\x1b[>4;0m",
+        failed: false,
+    };
+
+    keyboard_modes::apply_keyboard_enhancement(
+        &mut writer,
+        /*running_in_tmux_session*/ true,
+        Some("csi-u"),
+        screen.begin_main_keyboard_setup(),
+    );
+    assert!(writer.failed);
+    assert_eq!(&writer.output[offset..], b"\x1b[>4;2m");
+    let offset = writer.output.len();
+    screen
+        .restore(&mut writer, KeyboardRestore::PopStack)
+        .unwrap();
+    assert_eq!(&writer.output[offset..], b"\x1b[>4;0m");
+    let offset = writer.output.len();
+    screen
+        .restore(&mut writer, KeyboardRestore::PopStack)
+        .unwrap();
+    assert!(writer.output[offset..].is_empty());
+
+    let mut terminal = KeyboardScreens::default();
+    terminal.process(&writer.output);
+    assert_eq!(terminal.state(), (false, &[1][..], &[][..]));
+
+    let offset = writer.output.len();
+    keyboard_modes::apply_keyboard_enhancement(
+        &mut writer,
+        /*running_in_tmux_session*/ true,
+        Some("csi-u"),
+        screen.begin_main_keyboard_setup(),
+    );
+    let setup = &writer.output[offset..];
+    assert!(setup.starts_with(b"\x1b[>4;0m\x1b[>"));
+    assert!(setup.ends_with(b"\x1b[>4;2m"));
+    terminal.process(setup);
+    assert_eq!(terminal.main.len(), 2);
+    let offset = writer.output.len();
+    screen
+        .restore(&mut writer, KeyboardRestore::PopStack)
+        .unwrap();
+    assert_eq!(&writer.output[offset..], b"\x1b[<1u\x1b[>4;0m");
+    terminal.process(&writer.output[offset..]);
+    assert_eq!(terminal.state(), (false, &[1][..], &[][..]));
+
+    writer.failed = false;
+    let offset = writer.output.len();
+    keyboard_modes::apply_keyboard_enhancement(
+        &mut writer,
+        /*running_in_tmux_session*/ true,
+        Some("csi-u"),
+        screen.begin_main_keyboard_setup(),
+    );
+    assert!(writer.failed);
+    assert_eq!(&writer.output[offset..], b"\x1b[>4;2m");
+    let offset = writer.output.len();
+    screen
+        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
+        .unwrap();
+    assert_eq!(&writer.output[offset..], b"\x1b[<1u\x1b[<u\x1b[>4;0m");
     let offset = writer.output.len();
     screen
         .restore(&mut writer, KeyboardRestore::ResetAfterExit)
