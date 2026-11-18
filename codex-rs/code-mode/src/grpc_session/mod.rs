@@ -55,6 +55,9 @@ mod transport;
 
 type GrpcClient = CodeModeHostClient<GrpcTransport>;
 
+#[derive(Clone)]
+struct SessionAdmission;
+
 const SHUTDOWN_ERROR: &str = "code mode session is shutting down";
 const ROUTE_HEADER: &str = "x-code-mode-route";
 
@@ -161,6 +164,7 @@ impl GrpcCodeModeSessionProvider {
                         }
                     },
                 });
+                request.extensions_mut().insert(SessionAdmission);
                 inject_span_traceparent(&mut request, &open_session_span);
                 let result = async {
                     let response = client.open_session(request).await?;
