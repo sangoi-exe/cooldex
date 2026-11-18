@@ -701,8 +701,26 @@ async fn history_fixture(
     Ok((app, codex_home, target))
 }
 
-#[tokio::test]
-async fn dynamic_read_thread_requests_only_the_newest_items_for_each_turn() -> Result<()> {
+#[test]
+fn dynamic_read_thread_requests_only_the_newest_items_for_each_turn() -> Result<()> {
+    const TEST_STACK_SIZE_BYTES: usize = 32 * 1024 * 1024;
+
+    // The embedded fixture bypasses the executable's thread-stack setup.
+    let handle = std::thread::Builder::new()
+        .stack_size(TEST_STACK_SIZE_BYTES)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            runtime.block_on(read_thread_newest_items_fixture())
+        })?;
+    match handle.join() {
+        Ok(result) => result,
+        Err(payload) => std::panic::resume_unwind(payload),
+    }
+}
+
+async fn read_thread_newest_items_fixture() -> Result<()> {
     let (app, _codex_home, target) = history_fixture(&[25, 25]).await?;
     let path = target.path.as_ref().expect("rollout path");
     let mut records = std::fs::read_to_string(path)?
