@@ -5,6 +5,7 @@ use anyhow::Result;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::LoaderOverrides;
 use codex_config::test_support::CloudConfigBundleFixture;
+use codex_core::config::ConfigBuildError;
 use codex_http_client::NetworkPolicyDenied;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
@@ -80,12 +81,20 @@ async fn embedded_transports_stay_blocked_until_the_same_policy_is_published() -
         CloudConfigBundleLoader::default(),
     )
     .with_embedded_network_policy(policy);
-    drop(manager.refresh_application_network_policy().await?);
+    drop(
+        manager
+            .refresh_application_network_policy()
+            .await
+            .map_err(ConfigBuildError::into_io_error)?,
+    );
     assert!(application.get(server.uri()).send().await.is_err());
     assert!(server.received_requests().await.unwrap().is_empty());
 
     std::fs::remove_file(&requirements)?;
-    let unrestricted = manager.refresh_application_network_policy().await?;
+    let unrestricted = manager
+        .refresh_application_network_policy()
+        .await
+        .map_err(ConfigBuildError::into_io_error)?;
     let unrelated_endpoint = format!("{}/not-the-config-endpoint", server.uri()).parse()?;
     assert_eq!(
         bootstrap_auth
@@ -106,7 +115,13 @@ async fn embedded_transports_stay_blocked_until_the_same_policy_is_published() -
     );
     assert_eq!(server.received_requests().await.unwrap().len(), 2);
     std::fs::write(&requirements, "[malformed")?;
-    assert!(manager.refresh_application_network_policy().await.is_err());
+    assert!(
+        manager
+            .refresh_application_network_policy()
+            .await
+            .map_err(ConfigBuildError::into_io_error)
+            .is_err()
+    );
     assert!(caller_client.get(server.uri()).send().await.is_err());
     assert!(worktree_client.get(&cloud_endpoint).send().await.is_err());
     assert!(
@@ -121,7 +136,10 @@ async fn embedded_transports_stay_blocked_until_the_same_policy_is_published() -
             .is_err()
     );
     std::fs::remove_file(requirements)?;
-    let recovered = manager.refresh_application_network_policy().await?;
+    let recovered = manager
+        .refresh_application_network_policy()
+        .await
+        .map_err(ConfigBuildError::into_io_error)?;
     manager.check_application_policy_load(&recovered)?;
     assert!(
         manager
@@ -202,12 +220,22 @@ async fn overlapping_policy_reloads_publish_in_order() -> Result<()> {
     );
     let first = tokio::spawn({
         let manager = manager.clone();
-        async move { manager.refresh_application_network_policy().await }
+        async move {
+            manager
+                .refresh_application_network_policy()
+                .await
+                .map_err(ConfigBuildError::into_io_error)
+        }
     });
     entered.acquire().await?.forget();
     let mut second = tokio::spawn({
         let manager = manager.clone();
-        async move { manager.refresh_application_network_policy().await }
+        async move {
+            manager
+                .refresh_application_network_policy()
+                .await
+                .map_err(ConfigBuildError::into_io_error)
+        }
     });
     assert!(
         timeout(Duration::from_millis(/*millis*/ 100), &mut second)
@@ -237,10 +265,16 @@ async fn overlapping_policy_reloads_publish_in_order() -> Result<()> {
         policy.acquire(&"https://new.example".parse()?).map(|_| ()),
         Ok(())
     );
-    let unchanged = manager.refresh_application_network_policy().await?;
+    let unchanged = manager
+        .refresh_application_network_policy()
+        .await
+        .map_err(ConfigBuildError::into_io_error)?;
     manager.check_application_policy_load(&second_load)?;
     manager.check_application_policy_load(&unchanged)?;
-    let restored = manager.refresh_application_network_policy().await?;
+    let restored = manager
+        .refresh_application_network_policy()
+        .await
+        .map_err(ConfigBuildError::into_io_error)?;
     manager.check_application_policy_load(&restored)?;
     assert!(manager.check_application_policy_load(&first_load).is_err());
     assert!(manager.check_application_policy_load(&second_load).is_err());
@@ -270,8 +304,14 @@ async fn cloud_config_change_supersedes_load_even_when_network_rules_are_unchang
         LoaderOverrides::without_managed_config_for_tests(),
         loader,
     );
-    let first = manager.refresh_application_network_policy().await?;
-    let second = manager.refresh_application_network_policy().await?;
+    let first = manager
+        .refresh_application_network_policy()
+        .await
+        .map_err(ConfigBuildError::into_io_error)?;
+    let second = manager
+        .refresh_application_network_policy()
+        .await
+        .map_err(ConfigBuildError::into_io_error)?;
     manager.check_application_policy_load(&second)?;
     let stale = manager.check_application_policy_load(&first).unwrap_err();
     assert_eq!(

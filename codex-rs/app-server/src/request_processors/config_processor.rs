@@ -109,8 +109,15 @@ impl ConfigRequestProcessor {
                 ConfigBuildError::Layers(err) => {
                     internal_error(format!("failed to read configuration layers: {err}"))
                 }
+                // Merge-safety anchor: config/read reports the effective decode error even when an overridden layer has its own diagnostic.
                 ConfigBuildError::Decode(err) => {
-                    internal_error(format!("invalid configuration: {err}"))
+                    let detail = err
+                        .get_ref()
+                        .and_then(|inner| inner.downcast_ref::<codex_config::ConfigLoadError>())
+                        .and_then(|diagnostic| std::error::Error::source(diagnostic))
+                        .and_then(|source| source.downcast_ref::<toml::de::Error>())
+                        .map_or_else(|| err.to_string(), ToString::to_string);
+                    internal_error(format!("invalid configuration: {detail}"))
                 }
                 ConfigBuildError::Validation(err) => map_error(err),
                 ConfigBuildError::Preparation(err) | ConfigBuildError::Materialization(err) => {
@@ -1050,6 +1057,7 @@ mod tests {
     #[tokio::test]
     async fn config_read_uses_one_snapshot_for_layers_and_features() -> anyhow::Result<()> {
         let home = tempfile::tempdir()?;
+        let requirements_path = home.path().join("requirements.toml");
         let initial = Arc::new(
             codex_core::config::ConfigBuilder::default()
                 .codex_home(home.path().to_path_buf())
@@ -1064,8 +1072,14 @@ mod tests {
         });
         let manager = ConfigManager::new(
             home.path().to_path_buf(),
-            Vec::new(),
-            LoaderOverrides::without_managed_config_for_tests(),
+            vec![(
+                "model".to_string(),
+                toml::Value::String("fixture-model".to_string()),
+            )],
+            LoaderOverrides {
+                system_requirements_path: Some(requirements_path.clone()),
+                ..LoaderOverrides::without_managed_config_for_tests()
+            },
             /*strict_config*/ false,
             CloudConfigBundleLoader::default(),
             codex_arg0::Arg0DispatchPaths::default(),
@@ -1136,6 +1150,81 @@ mod tests {
             error.message.contains("first layer acquisition failure"),
             "{error:?}"
         );
+
+        loader.fail.store(false, Ordering::SeqCst);
+        loader.calls.store(0, Ordering::SeqCst);
+        std::fs::write(&requirements_path, "[application.network\n")?;
+        let error = processor
+            .read(ConfigReadParams {
+                include_layers: true,
+                cwd: None,
+            })
+            .await
+            .expect_err("malformed requirements must be reported as a layer read failure");
+        assert!(
+            error
+                .message
+                .contains("failed to read configuration layers"),
+            "{error:?}"
+        );
+        assert!(error.message.contains("requirements"), "{error:?}");
+        assert_eq!(loader.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(&requirements_path)?;
+
+        let appendix_path = codex_config::loader::user_config_appendix_path(home.path());
+        std::fs::write(&appendix_path, "[[skills.config]\n")?;
+        let error = processor
+            .read(ConfigReadParams {
+                include_layers: true,
+                cwd: None,
+            })
+            .await
+            .expect_err("invalid appendix must be reported as a layer read failure");
+        assert!(
+            error
+                .message
+                .contains("failed to read configuration layers"),
+            "{error:?}"
+        );
+        assert!(
+            error.message.contains("config-extensions.toml"),
+            "{error:?}"
+        );
+        assert_eq!(loader.calls.load(Ordering::SeqCst), 0);
+        std::fs::remove_file(&appendix_path)?;
+
+        std::fs::write(
+            home.path().join("config.toml"),
+            "model = 123\nreview_model = 456\n",
+        )?;
+        let diagnostic = processor
+            .config_manager
+            .load_latest_config(None)
+            .await
+            .err()
+            .expect("the effective config must fail to decode");
+        let diagnostic = diagnostic
+            .get_ref()
+            .and_then(|inner| inner.downcast_ref::<codex_config::ConfigLoadError>())
+            .expect("the per-layer error must enrich the effective decode error");
+        assert_eq!(diagnostic.config_error().range.start.line, 1);
+        assert!(
+            std::error::Error::source(diagnostic)
+                .expect("effective decode error")
+                .to_string()
+                .contains("review_model")
+        );
+        loader.calls.store(0, Ordering::SeqCst);
+        let error = processor
+            .read(ConfigReadParams {
+                include_layers: true,
+                cwd: None,
+            })
+            .await
+            .expect_err("the effective invalid review model must be reported");
+        assert!(error.message.contains("invalid configuration"), "{error:?}");
+        assert!(error.message.contains("review_model"), "{error:?}");
+        assert_eq!(loader.calls.load(Ordering::SeqCst), 1);
         Ok(())
     }
 

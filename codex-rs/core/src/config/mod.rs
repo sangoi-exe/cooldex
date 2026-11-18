@@ -1724,7 +1724,7 @@ impl ConfigBuilder {
         // Merge-safety anchor: operational loads publish the authoritative appendix before the ordinary layer read; observations and ignored user config remain read-only.
         if !observe_user_config && !loader_overrides.ignore_user_config {
             initialize_user_config_appendix(codex_home.as_path())
-                .map_err(ConfigBuildError::Preparation)?;
+                .map_err(ConfigBuildError::Layers)?;
         }
         let cwd_override = harness_overrides.cwd.as_deref().or(fallback_cwd.as_deref());
         let cwd = match cwd_override {

@@ -199,6 +199,8 @@ class InstallShTest(unittest.TestCase):
             )
             self.assertTrue(os.access(host_path, os.X_OK))
 
+    # Merge-safety anchor: compare the complete literal export within its frame,
+    # including multiline paths, and prove the installed CLI via shell lookup.
     def test_shell_lookup_after_adding_and_updating_profile(self) -> None:
         with tempfile.TemporaryDirectory() as temp_dir:
             root = Path(temp_dir)
@@ -330,6 +332,67 @@ class InstallShTest(unittest.TestCase):
             self.assertIn(f"{install_dir} is already on PATH", already.stdout)
             self.assertIn("Current terminal: codex\n", already.stdout)
             self.assertEqual(profile.read_text(), profile_text)
+
+    def test_marker_substrings_do_not_replace_unmanaged_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            archive, checksum, metadata = create_package_release(root)
+            install_dir = root / "install-bin"
+            result, _ = run_installer_in(
+                root,
+                VERSION,
+                install_dir=install_dir,
+                metadata_json=metadata,
+                archive_path=archive,
+                checksum_path=checksum,
+                force_macos=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+
+            home = root / "home"
+            profile = home / ".profile"
+            begin_marker = "# >>> Codex installer >>>"
+            end_marker = "# <<< Codex installer <<<"
+            path_line = (
+                profile.read_text()
+                .split(f"{begin_marker}\n", 1)[1]
+                .split(f"\n{end_marker}", 1)[0]
+            )
+            original_profile = (
+                f"# unrelated text containing {begin_marker}\n"
+                f"# unrelated text containing {end_marker}\n"
+                f"if false; then\n{path_line}\nfi\n"
+            )
+            profile.write_text(original_profile)
+            original_inode = profile.stat().st_ino
+
+            result, _ = run_installer_in(
+                root,
+                VERSION,
+                install_dir=install_dir,
+                metadata_json=metadata,
+                archive_path=archive,
+                checksum_path=checksum,
+                force_macos=True,
+            )
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(f"PATH was added to {profile}", result.stdout)
+            self.assertTrue(profile.read_bytes().startswith(original_profile.encode()))
+            self.assertEqual(profile.stat().st_ino, original_inode)
+            profile_lines = profile.read_text().splitlines()
+            self.assertEqual(profile_lines.count(begin_marker), 1)
+            self.assertEqual(profile_lines.count(end_marker), 1)
+
+            lookup = subprocess.run(
+                ["/bin/sh", "-c", '. "$HOME/.profile" && command -v codex && codex'],
+                env={"HOME": str(home), "PATH": "/usr/bin:/bin"},
+                text=True,
+                capture_output=True,
+            )
+            self.assertEqual(lookup.returncode, 0, lookup.stderr)
+            self.assertEqual(
+                lookup.stdout, f"{install_dir / 'codex'}\ncodex-cli {VERSION}\n"
+            )
 
     def test_npm_and_bun_conflicts_leave_existing_install_for_manual_resolution(
         self,

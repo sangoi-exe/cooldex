@@ -18,6 +18,7 @@ use crossterm::event::KeyboardEnhancementFlags;
 use crossterm::event::PopKeyboardEnhancementFlags;
 use crossterm::event::PushKeyboardEnhancementFlags;
 use ratatui::crossterm::execute;
+use ratatui::crossterm::queue;
 
 const DISABLE_KEYBOARD_ENHANCEMENT_ENV_VAR: &str = "CODEX_TUI_DISABLE_KEYBOARD_ENHANCEMENT";
 static REPORTS_KEY_RELEASES: AtomicBool = AtomicBool::new(/*v*/ false);
@@ -213,6 +214,7 @@ mod windows_term_program_tests;
 pub(super) fn enable_keyboard_enhancement(
     writer: &mut impl Write,
     disabled: bool,
+    on_push_attempt: impl FnOnce(),
 ) -> super::tmux::MouseCapture {
     let tmux_options = super::tmux::options();
     if disabled {
@@ -232,11 +234,12 @@ pub(super) fn enable_keyboard_enhancement(
         running_in_tmux_session,
         tmux_extended_keys_format,
     );
-    let result = execute!(
-        writer,
-        DisableModifyOtherKeys,
-        PushKeyboardEnhancementFlags(flags)
-    );
+    if queue!(writer, DisableModifyOtherKeys).is_err() {
+        set_reports_key_releases(/*reports*/ false);
+        return tmux_options.mouse_capture;
+    }
+    on_push_attempt();
+    let result = execute!(writer, PushKeyboardEnhancementFlags(flags));
     set_reports_key_releases(
         result.is_ok() && flags.contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES),
     );

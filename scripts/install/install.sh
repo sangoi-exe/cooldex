@@ -619,7 +619,9 @@ add_to_path() {
   path_prefix=$(printf '%s:\n' "$BIN_DIR" | LC_ALL=C sed 's/[\\"$`]/\\&/g; s/!/"\\!"/g')
   path_line="export PATH=\"$path_prefix\$PATH\""
 
-  if [ -f "$profile" ] && grep -F "$begin_marker" "$profile" >/dev/null 2>&1; then
+  # Merge-safety anchor: compare the whole literal export inside exact marker
+  # lines, including multiline directories; unrelated marker text is not a frame.
+  if [ -f "$profile" ] && grep -Fx "$begin_marker" "$profile" >/dev/null 2>&1; then
     if CODEX_PATH_LINE="$path_line" LC_ALL=C awk -v begin="$begin_marker" -v end="$end_marker" '
       BEGIN {
         expected_count = split(ENVIRON["CODEX_PATH_LINE"], expected, "\n")
@@ -654,7 +656,7 @@ add_to_path() {
       return
     fi
 
-    if grep -F "$end_marker" "$profile" >/dev/null 2>&1; then
+    if grep -Fx "$end_marker" "$profile" >/dev/null 2>&1; then
       rewrite_path_block "$profile" "$begin_marker" "$end_marker" "$path_line"
       path_action="updated"
       return

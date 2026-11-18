@@ -7,6 +7,7 @@ use super::ConfigManager;
 use codex_config::ApplicationRequirementsToml;
 use codex_config::CloudConfigBundleLoader;
 use codex_config::NetworkDomainPermissionToml;
+use codex_core::config::ConfigBuildError;
 use codex_http_client::DestinationPolicy;
 use codex_http_client::NetworkPolicyDenied;
 use std::io;
@@ -39,53 +40,65 @@ impl ConfigManager {
             .map_err(io::Error::other)?;
         self.load_local_network_policy(self.network_policy.policy().revision())
             .await
+            .map_err(ConfigBuildError::into_io_error)
     }
 
-    async fn load_local_network_policy(
+    async fn load_local_network_policy<E>(
         &self,
         application_revision: codex_http_client::NetworkPolicyRevision,
-    ) -> io::Result<codex_config::loader::LocalApplicationRequirements> {
+    ) -> Result<codex_config::loader::LocalApplicationRequirements, ConfigBuildError<E>> {
         let local_revision = self.local_network_policy.policy().revision();
         let result = async {
             let sources = codex_config::loader::load_local_application_requirements(
                 codex_exec_server::LOCAL_FS.as_ref(),
                 &self.loader_overrides,
             )
-            .await?;
-            let application = sources.compose(Default::default())?;
+            .await
+            .map_err(ConfigBuildError::Layers)?;
+            let application = sources
+                .compose(Default::default())
+                .map_err(ConfigBuildError::Layers)?;
             self.local_network_policy
                 .publish(local_revision, destination_policy(application.as_ref()));
-            Ok(sources)
+            Ok::<_, ConfigBuildError<E>>(sources)
         }
         .await;
         if result.is_err() {
             self.local_network_policy.unavailable(local_revision);
-            self.fail_application_policy(application_revision)?;
+            self.fail_application_policy(application_revision)
+                .map_err(ConfigBuildError::Preparation)?;
         }
         result
     }
 
-    pub(crate) async fn refresh_application_network_policy(
+    // Merge-safety anchor: source acquisition failures retain the layer stage while policy lifecycle failures retain preparation.
+    pub(crate) async fn refresh_application_network_policy<E>(
         &self,
-    ) -> io::Result<ApplicationPolicyLoad> {
+    ) -> Result<ApplicationPolicyLoad, ConfigBuildError<E>> {
         let _reload = self
             .network_policy_reload
             .acquire()
             .await
-            .map_err(io::Error::other)?;
+            .map_err(|err| ConfigBuildError::Preparation(io::Error::other(err)))?;
         let revision = self.network_policy.policy().revision();
-        let local_sources = self.load_local_network_policy(revision).await?;
+        let local_sources = self.load_local_network_policy::<E>(revision).await?;
         let cloud_config = self.current_managed_config_loader();
         let result = async {
             let cloud_snapshot = cloud_config.get_snapshot().await;
-            let cloud = cloud_snapshot.bundle.clone().map_err(io::Error::other)?;
-            let application = local_sources.compose(
-                cloud
-                    .as_ref()
-                    .map(|bundle| bundle.requirements_toml.clone())
-                    .unwrap_or_default(),
-            )?;
-            Ok::<_, io::Error>((
+            let cloud = cloud_snapshot
+                .bundle
+                .clone()
+                .map_err(io::Error::other)
+                .map_err(ConfigBuildError::Layers)?;
+            let application = local_sources
+                .compose(
+                    cloud
+                        .as_ref()
+                        .map(|bundle| bundle.requirements_toml.clone())
+                        .unwrap_or_default(),
+                )
+                .map_err(ConfigBuildError::Layers)?;
+            Ok::<_, ConfigBuildError<E>>((
                 destination_policy(application.as_ref()),
                 cloud,
                 cloud_snapshot,
@@ -95,11 +108,15 @@ impl ConfigManager {
         match result {
             Ok((policy, cloud, cloud_snapshot)) => {
                 let mut current = self.network_policy_snapshot.write().map_err(|_| {
-                    io::Error::other("application network policy snapshot lock poisoned")
+                    ConfigBuildError::Preparation(io::Error::other(
+                        "application network policy snapshot lock poisoned",
+                    ))
                 })?;
                 if !self.network_policy.publish(revision, policy.clone()) {
                     *current = None;
-                    return Err(io::Error::other(NetworkPolicyDenied::Revoked));
+                    return Err(ConfigBuildError::Preparation(io::Error::other(
+                        NetworkPolicyDenied::Revoked,
+                    )));
                 }
                 let next = ApplicationPolicySnapshot {
                     revision,
@@ -121,7 +138,8 @@ impl ConfigManager {
                 })
             }
             Err(error) => {
-                self.fail_application_policy(revision)?;
+                self.fail_application_policy(revision)
+                    .map_err(ConfigBuildError::Preparation)?;
                 Err(error)
             }
         }

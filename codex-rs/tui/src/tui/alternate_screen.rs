@@ -88,15 +88,13 @@ impl Command for EnablePointerCapture {
 
 impl AlternateScreen {
     pub(super) fn enable_main_keyboard(&self, writer: &mut impl Write, disabled: bool) {
-        let cleanup = if disabled {
-            MainKeyboardCleanup::ResetOnly
-        } else {
-            MainKeyboardCleanup::PopOrReset
-        };
-        // A failed setup write may still have pushed a frame.
         self.main_keyboard_cleanup
-            .store(cleanup as u8, Ordering::Relaxed);
-        keyboard_modes::enable_keyboard_enhancement(writer, disabled);
+            .store(MainKeyboardCleanup::ResetOnly as u8, Ordering::Relaxed);
+        keyboard_modes::enable_keyboard_enhancement(writer, disabled, || {
+            // A failed push write or flush may still have reached the terminal.
+            self.main_keyboard_cleanup
+                .store(MainKeyboardCleanup::PopOrReset as u8, Ordering::Relaxed);
+        });
     }
 
     pub(super) fn set_link_pointer(&self, writer: &mut impl Write, over_link: bool) -> Result<()> {
@@ -120,7 +118,7 @@ impl AlternateScreen {
         self.parent_reports_key_releases
             .store(keyboard_modes::reports_key_releases(), Ordering::Relaxed);
         let disabled = keyboard_modes::keyboard_enhancement_disabled();
-        let mouse_capture = keyboard_modes::enable_keyboard_enhancement(writer, disabled);
+        let mouse_capture = keyboard_modes::enable_keyboard_enhancement(writer, disabled, || {});
         self.keyboard_active
             .store(!cfg!(windows) && !disabled, Ordering::Relaxed);
         self.mouse_capture_disabled.store(
@@ -258,7 +256,7 @@ impl AlternateScreen {
             // Leave failed: another pop here would still target the alternate stack.
             return screen_result;
         }
-        // Merge-safety anchor: attempt a main-screen pop only after an acquisition attempt, once per setup, independently of other cleanup retries.
+        // Merge-safety anchor: attempt a main-screen pop only after a push attempt, once per setup, independently of other cleanup retries.
         let cleanup = self
             .main_keyboard_cleanup
             .swap(MainKeyboardCleanup::None as u8, Ordering::Relaxed);

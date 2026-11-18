@@ -3665,6 +3665,118 @@ enabled = true
 }
 
 #[tokio::test]
+async fn warm_observers_refresh_identity_after_same_root_replacement() {
+    let codex_home = TempDir::new().unwrap();
+    write_cached_plugin(codex_home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, "linear");
+    write_file(
+        &codex_home.path().join(CONFIG_TOML_FILE),
+        "[features]\nplugins = true\nremote_plugin = true\n[plugins.\"linear@openai-curated-remote\"]\nenabled = true\n",
+    );
+    let config = load_config(codex_home.path(), codex_home.path()).await;
+    let store = PluginStore::new(codex_home.path().to_path_buf());
+    let plugin_id = PluginId::parse("linear@openai-curated-remote").unwrap();
+    let root = store.active_plugin_root(&plugin_id).unwrap();
+    let manifest = root.join(".codex-plugin/plugin.json");
+    let original_manifest = fs::read(manifest.as_path()).unwrap();
+    store
+        .write_remote_plugin_id(&plugin_id, "plugins~Plugin_original")
+        .unwrap();
+
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let snapshot_observer = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        Arc::clone(&auth_manager),
+    );
+    let load_observer = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        Arc::clone(&auth_manager),
+    );
+    for observer in [&snapshot_observer, &load_observer] {
+        let loaded = observer.plugins_for_config(&config).await;
+        let roots = loaded.effective_plugin_skill_roots();
+        assert_eq!(roots.len(), 1);
+        assert_eq!(
+            roots[0].plugin_identity.remote_plugin_id.as_deref(),
+            Some("plugins~Plugin_original")
+        );
+        assert!(
+            observer
+                .plugin_skill_snapshots_for_config(&config)
+                .is_some()
+        );
+    }
+    let original_configs = snapshot_observer
+        .remote_installed_plugins_snapshot()
+        .configs;
+    let replacement_source = codex_home.path().join("replacement");
+    write_plugin(codex_home.path(), "replacement", "linear");
+    write_file(
+        &replacement_source.join(".codex-plugin/plugin.json"),
+        r#"{"name":"linear","description":"replacement package"}"#,
+    );
+    let replacement = store
+        .install_with_version(
+            AbsolutePathBuf::try_from(replacement_source).unwrap(),
+            plugin_id.clone(),
+            "local".to_string(),
+        )
+        .unwrap();
+    store
+        .write_remote_plugin_id(&plugin_id, "plugins~Plugin_replacement")
+        .unwrap();
+    assert_eq!(replacement.installed_path, root);
+    assert_eq!(store.active_plugin_root(&plugin_id), Some(root));
+    assert_ne!(fs::read(manifest.as_path()).unwrap(), original_manifest);
+    assert_eq!(
+        snapshot_observer
+            .remote_installed_plugins_snapshot()
+            .configs,
+        original_configs
+    );
+    assert!(
+        snapshot_observer
+            .plugin_skill_snapshots_for_config(&config)
+            .is_none()
+    );
+
+    let fresh = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        Arc::clone(&auth_manager),
+    );
+    let fresh_loaded = fresh.plugins_for_config(&config).await;
+    assert_eq!(
+        fresh_loaded.plugins()[0].manifest_description.as_deref(),
+        Some("replacement package")
+    );
+    assert_eq!(
+        fresh_loaded.effective_plugin_skill_roots()[0]
+            .plugin_identity
+            .remote_plugin_id
+            .as_deref(),
+        Some("plugins~Plugin_replacement")
+    );
+    assert_eq!(
+        load_observer.plugins_for_config(&config).await,
+        fresh_loaded
+    );
+    assert_eq!(
+        snapshot_observer.plugins_for_config(&config).await,
+        fresh_loaded
+    );
+    assert_eq!(
+        load_observer.plugin_skill_snapshots_for_config(&config),
+        fresh.plugin_skill_snapshots_for_config(&config)
+    );
+    assert_eq!(
+        snapshot_observer.plugin_skill_snapshots_for_config(&config),
+        fresh.plugin_skill_snapshots_for_config(&config)
+    );
+}
+
+#[tokio::test]
 async fn connector_snapshot_combines_plugin_exclusions_with_current_account_ownership() {
     let codex_home = TempDir::new().unwrap();
     let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
@@ -3741,6 +3853,7 @@ fn loaded_plugins_cache_evicts_least_recently_used_configuration() {
         manager.cache_loaded_plugins_if_current(
             generation,
             key.clone(),
+            HashMap::new(),
             Vec::new(),
             crate::skill_snapshots::new_plugin_skill_snapshots(),
         );
@@ -3748,6 +3861,7 @@ fn loaded_plugins_cache_evicts_least_recently_used_configuration() {
     manager.cache_loaded_plugins_if_current(
         generation,
         keys[LOADED_PLUGINS_CACHE_CAPACITY - 1].clone(),
+        HashMap::new(),
         Vec::new(),
         crate::skill_snapshots::new_plugin_skill_snapshots(),
     );
@@ -3755,6 +3869,7 @@ fn loaded_plugins_cache_evicts_least_recently_used_configuration() {
     manager.cache_loaded_plugins_if_current(
         generation,
         keys[LOADED_PLUGINS_CACHE_CAPACITY].clone(),
+        HashMap::new(),
         Vec::new(),
         crate::skill_snapshots::new_plugin_skill_snapshots(),
     );
@@ -3786,6 +3901,7 @@ fn loaded_plugins_cache_invalidation_rejects_stale_load_completion() {
     manager.cache_loaded_plugins_if_current(
         stale_generation,
         cache_key.clone(),
+        HashMap::new(),
         Vec::new(),
         crate::skill_snapshots::new_plugin_skill_snapshots(),
     );
@@ -8365,6 +8481,7 @@ async fn automatic_metadata_refresh_invalidates_changed_auth_when_auto_sync_is_o
         manager.cache_loaded_plugins_if_current(
             loaded_generation,
             cache_key.clone(),
+            HashMap::new(),
             Vec::new(),
             crate::skill_snapshots::new_plugin_skill_snapshots(),
         );
@@ -8797,10 +8914,11 @@ async fn failed_same_version_replacement_keeps_inventory_separate_from_runtime_i
         1
     );
 
-    let outcome = manager
+    let (outcome, effective_plugins_changed) = manager
         .reconcile_remote_installed_plugins(&config, Some(&auth))
         .await
         .unwrap();
+    assert!(effective_plugins_changed);
     tokio::time::timeout(Duration::from_secs(5), download_attempt)
         .await
         .expect("replacement download should contact the loopback listener")
@@ -8912,7 +9030,7 @@ async fn receipt_backfill_invalidates_cached_runtime_and_notifies_without_materi
     let manager = Arc::new(test_plugins_manager_with_auth_manager(
         codex_home.path().to_path_buf(),
         Some(Product::Codex),
-        auth_manager,
+        Arc::clone(&auth_manager),
     ));
     let inventory = crate::remote::fetch_remote_installed_plugins(
         &remote_plugin_service_config(&config),
@@ -8921,6 +9039,31 @@ async fn receipt_backfill_invalidates_cached_runtime_and_notifies_without_materi
     .await
     .unwrap();
     assert!(manager.write_remote_installed_plugins_cache(inventory.clone()));
+    let snapshot_observer = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        Arc::clone(&auth_manager),
+    );
+    let load_observer = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        Arc::clone(&auth_manager),
+    );
+    for observer in [&snapshot_observer, &load_observer] {
+        assert!(observer.write_remote_installed_plugins_cache(inventory.clone()));
+        assert!(
+            observer
+                .plugins_for_config(&config)
+                .await
+                .effective_plugin_skill_roots()
+                .is_empty()
+        );
+        assert!(
+            observer
+                .plugin_skill_snapshots_for_config(&config)
+                .is_some()
+        );
+    }
     assert!(
         manager
             .plugins_for_config(&config)
@@ -8960,11 +9103,55 @@ async fn receipt_backfill_invalidates_cached_runtime_and_notifies_without_materi
             .read()
             .unwrap()
             .plugins,
-        Some(inventory)
+        Some(inventory.clone())
     );
     assert_eq!(
         store.remote_plugin_id(&plugin_id).unwrap().as_deref(),
         Some("plugins~Plugin_linear")
+    );
+    assert!(
+        snapshot_observer
+            .plugin_skill_snapshots_for_config(&config)
+            .is_none()
+    );
+    let fresh = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        Arc::clone(&auth_manager),
+    );
+    assert!(fresh.write_remote_installed_plugins_cache(inventory.clone()));
+    let fresh_loaded = fresh.plugins_for_config(&config).await;
+    let fresh_roots = fresh_loaded.effective_plugin_skill_roots();
+    assert_eq!(fresh_roots.len(), 1);
+    assert_eq!(
+        fresh_roots[0].plugin_identity.remote_plugin_id.as_deref(),
+        Some("plugins~Plugin_linear")
+    );
+    for observer in [&snapshot_observer, &load_observer] {
+        assert_eq!(
+            observer
+                .remote_installed_plugins_cache
+                .read()
+                .unwrap()
+                .plugins,
+            Some(inventory.clone())
+        );
+    }
+    assert_eq!(
+        load_observer.plugins_for_config(&config).await,
+        fresh_loaded
+    );
+    assert_eq!(
+        snapshot_observer.plugins_for_config(&config).await,
+        fresh_loaded
+    );
+    assert_eq!(
+        snapshot_observer.plugin_skill_snapshots_for_config(&config),
+        fresh.plugin_skill_snapshots_for_config(&config),
+    );
+    assert_eq!(
+        load_observer.plugin_skill_snapshots_for_config(&config),
+        fresh.plugin_skill_snapshots_for_config(&config),
     );
     let loaded = manager.plugins_for_config(&config).await;
     let roots = loaded.effective_plugin_skill_roots();
@@ -9014,6 +9201,127 @@ async fn receipt_backfill_invalidates_cached_runtime_and_notifies_without_materi
 }
 
 #[tokio::test]
+async fn foreground_reconcile_reports_local_cleanup_with_unchanged_inventory() {
+    let codex_home = TempDir::new().unwrap();
+    write_cached_plugin(codex_home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, "stale");
+    let stale_root = codex_home
+        .path()
+        .join("plugins/cache/openai-curated-remote/stale");
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .and(query_param("includeDownloadUrls", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = load_config(codex_home.path(), codex_home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    use_loopback_http_client(&config);
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let auth = auth_manager.auth_cached().unwrap();
+    let manager = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        auth_manager,
+    );
+    assert!(manager.write_remote_installed_plugins_cache(Vec::new()));
+    manager.plugins_for_config(&config).await;
+    assert!(manager.plugin_skill_snapshots_for_config(&config).is_some());
+    let loaded_generation = manager.loaded_plugins_cache_generation();
+
+    let (outcome, effective_plugins_changed) = manager
+        .reconcile_remote_installed_plugins(&config, Some(&auth))
+        .await
+        .unwrap();
+    assert!(effective_plugins_changed);
+    assert_eq!(outcome.changed_plugins.len(), 1);
+    assert_eq!(
+        outcome.changed_plugins[0].plugin_id,
+        "stale@openai-curated-remote"
+    );
+    assert!(outcome.materialized_remote_plugins.is_empty());
+    assert!(!stale_root.exists());
+    assert_eq!(
+        manager
+            .remote_installed_plugins_cache
+            .read()
+            .unwrap()
+            .plugins,
+        Some(Vec::new())
+    );
+    assert!(manager.loaded_plugins_cache_generation() > loaded_generation);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn foreground_reconcile_reports_receipt_backfill_without_materialization() {
+    let codex_home = TempDir::new().unwrap();
+    write_cached_plugin(codex_home.path(), REMOTE_GLOBAL_MARKETPLACE_NAME, "linear");
+    let plugin_id = PluginId::parse("linear@openai-curated-remote").unwrap();
+    let store = PluginStore::new(codex_home.path().to_path_buf());
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .and(path("/backend-api/ps/plugins/installed"))
+        .and(query_param("includeDownloadUrls", "true"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(serde_json::json!({
+            "plugins": [{
+                "id": "plugins~Plugin_linear", "name": "linear", "scope": "GLOBAL",
+                "installation_policy": "AVAILABLE", "authentication_policy": "ON_USE", "status": "ENABLED",
+                "release": {"version": "local", "display_name": "Linear", "description": "Test plugin", "interface": {}},
+                "enabled": true,
+            }],
+            "pagination": {"next_page_token": null},
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut config = load_config(codex_home.path(), codex_home.path()).await;
+    config.chatgpt_base_url = format!("{}/backend-api", server.uri());
+    use_loopback_http_client(&config);
+    let auth_manager = test_auth_manager(Some(AuthMode::Chatgpt));
+    let auth = auth_manager.auth_cached().unwrap();
+    let manager = test_plugins_manager_with_auth_manager(
+        codex_home.path().to_path_buf(),
+        Some(Product::Codex),
+        auth_manager,
+    );
+    let mut plugin = remote_installed_linear_plugin();
+    plugin.version = Some("local".to_string());
+    let previous_inventory = vec![plugin];
+    assert!(manager.write_remote_installed_plugins_cache(previous_inventory.clone()));
+    manager.plugins_for_config(&config).await;
+    let loaded_generation = manager.loaded_plugins_cache_generation();
+
+    let (outcome, effective_plugins_changed) = manager
+        .reconcile_remote_installed_plugins(&config, Some(&auth))
+        .await
+        .unwrap();
+    assert!(effective_plugins_changed);
+    assert_eq!(outcome, RemoteInstalledPluginBundleSyncOutcome::default());
+    assert_eq!(
+        store.remote_plugin_id(&plugin_id).unwrap().as_deref(),
+        Some("plugins~Plugin_linear")
+    );
+    assert!(manager.loaded_plugins_cache_generation() > loaded_generation);
+    let current_inventory = manager
+        .remote_installed_plugins_cache
+        .read()
+        .unwrap()
+        .plugins
+        .clone()
+        .unwrap();
+    assert!(crate::remote_metadata::installed_plugin_metadata_eq(
+        &previous_inventory,
+        &current_inventory
+    ));
+    server.verify().await;
+}
+
+#[tokio::test]
 async fn reconcile_remote_installed_plugins_reports_cached_state_changes() {
     let codex_home = TempDir::new().unwrap();
     write_file(
@@ -9058,14 +9366,14 @@ async fn reconcile_remote_installed_plugins_reports_cached_state_changes() {
     };
     // None represents an uninstall. Reinstalling its retained bundle must report an
     // activation even though the known previous snapshot has no entry for the plugin.
-    for (enabled, changes) in [
-        (Some(true), Vec::new()),
-        (Some(false), vec![change.clone()]),
-        (Some(false), Vec::new()),
-        (Some(true), vec![change.clone()]),
-        (None, vec![change.clone()]),
-        (Some(true), vec![change.clone()]),
-        (Some(true), Vec::new()),
+    for (enabled, changes, effective_plugins_changed) in [
+        (Some(true), Vec::new(), true),
+        (Some(false), vec![change.clone()], true),
+        (Some(false), Vec::new(), false),
+        (Some(true), vec![change.clone()], true),
+        (None, vec![change.clone()], true),
+        (Some(true), vec![change.clone()], true),
+        (Some(true), Vec::new(), false),
     ] {
         if enabled.is_none() {
             // Fail cleanup before it reaches the bundle; removal hints must survive.
@@ -9112,10 +9420,13 @@ async fn reconcile_remote_installed_plugins_reports_cached_state_changes() {
                 .reconcile_remote_installed_plugins(&config, Some(&auth))
                 .await
                 .expect("reconcile cached plugin state"),
-            RemoteInstalledPluginBundleSyncOutcome {
-                changed_plugins: changes,
-                ..Default::default()
-            }
+            (
+                RemoteInstalledPluginBundleSyncOutcome {
+                    changed_plugins: changes,
+                    ..Default::default()
+                },
+                effective_plugins_changed,
+            )
         );
         assert!(plugin_root.exists());
         if enabled.is_none() {

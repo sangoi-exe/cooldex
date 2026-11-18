@@ -602,6 +602,7 @@ pub struct PluginsManager {
 #[derive(Clone)]
 struct LoadedPluginsCacheEntry {
     key: PluginLoadCacheKey,
+    remote_plugin_configs: HashMap<String, PluginConfig>,
     plugins: Vec<LoadedPlugin>,
     plugin_skill_snapshots: SkillRootSnapshots<PluginSkillRoot>,
 }
@@ -618,6 +619,7 @@ impl LoadedPluginsCache {
         cache: &Mutex<Self>,
         key: &PluginLoadCacheKey,
         store: &PluginStore,
+        remote_snapshot: impl FnOnce() -> RemoteInstalledPluginsSnapshot,
     ) -> Option<Arc<LoadedPluginsCacheEntry>> {
         let (generation, entry) = {
             let cache = cache
@@ -626,18 +628,31 @@ impl LoadedPluginsCache {
             let entry = cache.entries.iter().find(|entry| &entry.key == key)?;
             (cache.generation, Arc::clone(entry))
         };
-        // Another process can replace installed versions without invalidating this manager.
-        // Keep the parsed skills paired with the installation whose paths they advertise.
-        // Validate outside the cache lock so filesystem work does not block other cache keys.
-        let stale = entry.plugins.iter().any(|plugin| {
-            let Ok(plugin_id) = PluginId::parse(&plugin.config_name) else {
-                return false;
-            };
-            let installed_root = store
-                .active_plugin_root(&plugin_id)
-                .unwrap_or_else(|| store.plugin_base_root(&plugin_id));
-            installed_root != plugin.root
-        });
+        // Merge-safety anchor: another manager can change receipt-qualified runtime inputs at the same root, including previously omitted rows.
+        let remote_snapshot = remote_snapshot();
+        let stale = entry.remote_plugin_configs != remote_snapshot.configs
+            || entry.plugins.iter().any(|plugin| {
+                let Ok(plugin_id) = PluginId::parse(&plugin.config_name) else {
+                    return false;
+                };
+                let installation = store.active_plugin_installation(&plugin_id);
+                let installed_root = installation
+                    .as_ref()
+                    .map(|installation| installation.root.clone())
+                    .unwrap_or_else(|| store.plugin_base_root(&plugin_id));
+                if installed_root != plugin.root {
+                    return true;
+                }
+                if !plugin.enabled {
+                    return false;
+                }
+                let current_remote_id = installation.as_ref().and_then(|installation| {
+                    remote_snapshot
+                        .remote_plugin_id_resolver
+                        .remote_plugin_id_for_installation(installation)
+                });
+                current_remote_id.as_deref() != plugin.remote_plugin_id.as_deref()
+            });
         let mut cache = cache
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -933,7 +948,7 @@ impl PluginsManager {
             self.remote_global_catalog_active(config),
             RemoteInstalledPluginsAuthIdentity::from_auth(auth.as_ref()),
         );
-        LoadedPluginsCache::get(&self.loaded_plugins_cache, &key, &self.store)
+        self.cached_loaded_plugins_entry(&key)
             .map(|cached| cached.plugin_skill_snapshots.clone())
     }
 
@@ -1016,10 +1031,12 @@ impl PluginsManager {
             let plugin_skill_snapshots = new_plugin_skill_snapshots();
             cache_outcome = RequestOutcome::Load;
             let load_started = Instant::now();
+            let remote_snapshot = self.remote_installed_plugins_snapshot();
+            let remote_plugin_configs = remote_snapshot.configs.clone();
             let plugins = load_plugins_from_layer_stack(
                 &config.config_layer_stack,
                 &config.plugins,
-                self.remote_installed_plugins_snapshot(),
+                remote_snapshot,
                 &self.store,
                 Some(&plugin_skill_snapshots),
                 self.restriction_product,
@@ -1041,6 +1058,7 @@ impl PluginsManager {
             self.cache_loaded_plugins_if_current(
                 cache_generation,
                 cache_key,
+                remote_plugin_configs,
                 plugins.clone(),
                 plugin_skill_snapshots,
             );
@@ -1149,8 +1167,17 @@ impl PluginsManager {
         .await
     }
 
+    fn cached_loaded_plugins_entry(
+        &self,
+        key: &PluginLoadCacheKey,
+    ) -> Option<Arc<LoadedPluginsCacheEntry>> {
+        LoadedPluginsCache::get(&self.loaded_plugins_cache, key, &self.store, || {
+            self.remote_installed_plugins_snapshot()
+        })
+    }
+
     fn cached_loaded_plugins(&self, key: &PluginLoadCacheKey) -> Option<Vec<LoadedPlugin>> {
-        LoadedPluginsCache::get(&self.loaded_plugins_cache, key, &self.store)
+        self.cached_loaded_plugins_entry(key)
             .map(|cached| cached.plugins.clone())
     }
 
@@ -1165,6 +1192,7 @@ impl PluginsManager {
         &self,
         generation: u64,
         key: PluginLoadCacheKey,
+        remote_plugin_configs: HashMap<String, PluginConfig>,
         plugins: Vec<LoadedPlugin>,
         plugin_skill_snapshots: SkillRootSnapshots<PluginSkillRoot>,
     ) {
@@ -1178,6 +1206,7 @@ impl PluginsManager {
         cache.entries.retain(|entry| entry.key != key);
         cache.entries.push_front(Arc::new(LoadedPluginsCacheEntry {
             key,
+            remote_plugin_configs,
             plugins,
             plugin_skill_snapshots,
         }));
@@ -1827,7 +1856,7 @@ impl PluginsManager {
                         failed_materialization_remote_plugin_ids = ?outcome.failed_materialization_remote_plugin_ids,
                         "completed remote installed plugin bundle sync"
                     );
-                    if (effective_plugins_changed || !outcome.changed_plugins.is_empty())
+                    if effective_plugins_changed
                         && let Some(on_effective_plugins_changed) = on_effective_plugins_changed
                     {
                         on_effective_plugins_changed(EffectivePluginsChange {
@@ -1868,6 +1897,7 @@ impl PluginsManager {
     }
 
     /// Synchronizes remote bundles and publishes the same installed-plugin snapshot.
+    /// The returned flag indicates whether effective plugins changed.
     ///
     /// The shared gate orders this blocking path with background bundle synchronization. A
     /// reconciled publication advances the cache generation so metadata fetches that started
@@ -1876,12 +1906,11 @@ impl PluginsManager {
         &self,
         config: &PluginsConfigInput,
         auth: Option<&CodexAuth>,
-    ) -> Result<RemoteInstalledPluginBundleSyncOutcome, RemoteInstalledPluginBundleSyncError> {
+    ) -> Result<(RemoteInstalledPluginBundleSyncOutcome, bool), RemoteInstalledPluginBundleSyncError>
+    {
         let _guard = self.acquire_remote_installed_plugin_sync_guard().await?;
-        let (outcome, _) = self
-            .reconcile_remote_installed_plugins_after_acquiring_gate(config, auth)
-            .await?;
-        Ok(outcome)
+        self.reconcile_remote_installed_plugins_after_acquiring_gate(config, auth)
+            .await
     }
 
     async fn reconcile_remote_installed_plugins_after_acquiring_gate(
@@ -1964,14 +1993,12 @@ impl PluginsManager {
         outcome
             .changed_plugins
             .sort_unstable_by(|left, right| left.plugin_id.cmp(&right.plugin_id));
-        let Some(mut effective_plugins_changed) = self
-            .write_remote_installed_plugins_cache_snapshot(
-                generation,
-                result.installed_plugins,
-                auth,
-                RemoteInstalledPluginsCachePublication::Reconcile,
-            )
-        else {
+        let Some(effective_plugins_changed) = self.write_remote_installed_plugins_cache_snapshot(
+            generation,
+            result.installed_plugins,
+            auth,
+            RemoteInstalledPluginsCachePublication::Reconcile,
+        ) else {
             return Err(RemoteInstalledPluginBundleSyncError::Superseded);
         };
         reconciliation.committed = true;
@@ -1981,7 +2008,9 @@ impl PluginsManager {
         {
             self.clear_loaded_plugins_cache();
         }
-        effective_plugins_changed |= result.identity_backfilled;
+        let effective_plugins_changed = effective_plugins_changed
+            || result.identity_backfilled
+            || !outcome.changed_plugins.is_empty();
         Ok((outcome, effective_plugins_changed))
     }
 

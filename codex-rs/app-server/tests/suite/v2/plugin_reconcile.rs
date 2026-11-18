@@ -7,14 +7,23 @@ use app_test_support::ChatGptAuthFixture;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::write_chatgpt_auth;
+use codex_app_server_protocol::HookTrustStatus;
+use codex_app_server_protocol::HooksListParams;
+use codex_app_server_protocol::HooksListResponse;
+use codex_app_server_protocol::McpServerToolCallParams;
+use codex_app_server_protocol::McpServerToolCallResponse;
 use codex_app_server_protocol::PluginReconcileChangedPlugin;
 use codex_app_server_protocol::PluginReconcileResponse;
+use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ThreadStartParams;
+use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_features::Feature;
 use core_test_support::responses;
+use core_test_support::stdio_server_bin;
 use flate2::Compression;
 use flate2::write::GzEncoder;
 use pretty_assertions::assert_eq;
@@ -45,7 +54,7 @@ async fn plugin_reconcile_syncs_bundles_and_reports_changes(
 ) -> Result<()> {
     let server = MockServer::start().await;
     // Both scopes must retain background-sync behavior with remote_plugin disabled.
-    let (mut app_server, codex_home) = start_app_server(&server).await?;
+    let (mut app_server, codex_home) = start_app_server(&server, /*local_thread*/ false).await?;
     let thread = app_server.start_thread(Default::default()).await?.thread;
     let bundle_url = format!("{}/bundle", server.uri());
     let plugin_id = format!("linear@{marketplace}");
@@ -206,6 +215,130 @@ async fn plugin_reconcile_syncs_bundles_and_reports_changes(
     Ok(())
 }
 
+// Merge-safety anchor: receipt-only reconciliation refreshes the existing thread without trusting hooks.
+#[tokio::test]
+async fn plugin_reconcile_backfill_refreshes_existing_thread_mcp_without_trusting_hooks()
+-> Result<()> {
+    let server = MockServer::start().await;
+    let (mut app_server, codex_home) = start_app_server(&server, /*local_thread*/ true).await?;
+    let mut plugin = installed_plugin("1.0.0", "", "WORKSPACE");
+    plugin["release"]["bundle_download_url"] = Value::Null;
+
+    mount_installed_snapshot(&server, vec![plugin.clone()]).await;
+    assert_eq!(
+        reconcile(&mut app_server).await?,
+        PluginReconcileResponse {
+            changed_plugins: Vec::new(),
+            failed_remote_plugin_ids: vec![REMOTE_PLUGIN_ID.to_string()],
+            failed_materialization_remote_plugin_ids: vec![REMOTE_PLUGIN_ID.to_string()],
+        }
+    );
+    server.verify().await;
+    server.reset().await;
+
+    let store = codex_core_plugins::store::PluginStore::new(codex_home.path().to_path_buf());
+    let plugin_id = codex_plugin::PluginId::new("linear".into(), "workspace-directory".into())?;
+    let plugin_root = store.plugin_root(&plugin_id, "1.0.0");
+    let manifest_dir = plugin_root.as_path().join(".codex-plugin");
+    let hooks_dir = plugin_root.as_path().join("hooks");
+    std::fs::create_dir_all(&manifest_dir)?;
+    std::fs::create_dir_all(&hooks_dir)?;
+    let manifest = manifest_dir.join("plugin.json");
+    let manifest_contents = json!({"name": "linear", "version": "1.0.0"}).to_string();
+    std::fs::write(&manifest, &manifest_contents)?;
+    std::fs::write(
+        plugin_root.as_path().join(".mcp.json"),
+        serde_json::to_vec(&json!({
+            "mcpServers": {"sample-mcp": {"command": stdio_server_bin()?}},
+        }))?,
+    )?;
+    std::fs::write(
+        hooks_dir.join("hooks.json"),
+        serde_json::to_vec(&json!({
+            "hooks": {"UserPromptSubmit": [{"hooks": [{
+                "type": "command", "command": "echo untrusted hook",
+            }]}]},
+        }))?,
+    )?;
+    assert_eq!(store.remote_plugin_id(&plugin_id)?, None);
+
+    let request_id = app_server
+        .send_thread_start_request(ThreadStartParams::default())
+        .await?;
+    let ThreadStartResponse { thread, .. } =
+        timeout(DEFAULT_TIMEOUT, app_server.read_response(request_id)).await??;
+    let call = || McpServerToolCallParams {
+        thread_id: thread.id.clone(),
+        server: "sample-mcp".to_string(),
+        tool: "echo".to_string(),
+        arguments: Some(json!({"message": "receipt backfilled"})),
+        meta: None,
+    };
+    // This call waits for any in-flight MCP refresh and fences the thread's current runtime.
+    let request_id = app_server.send_mcp_server_tool_call_request(call()).await?;
+    let error = timeout(
+        DEFAULT_TIMEOUT,
+        app_server.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    assert_eq!(error.error.message, "unknown MCP server 'sample-mcp'");
+
+    let config_before = std::fs::read(codex_home.path().join("config.toml"))?;
+    mount_installed_snapshot(&server, vec![plugin]).await;
+    assert_eq!(
+        reconcile(&mut app_server).await?,
+        PluginReconcileResponse::default()
+    );
+    assert_eq!(
+        store.remote_plugin_id(&plugin_id)?.as_deref(),
+        Some(REMOTE_PLUGIN_ID)
+    );
+    assert_eq!(std::fs::read_to_string(manifest)?, manifest_contents);
+    assert_eq!(
+        std::fs::read(codex_home.path().join("config.toml"))?,
+        config_before
+    );
+
+    let request_id = app_server.send_mcp_server_tool_call_request(call()).await?;
+    let response: McpServerToolCallResponse =
+        timeout(DEFAULT_TIMEOUT, app_server.read_response(request_id)).await??;
+    assert_eq!(
+        response.structured_content,
+        Some(json!({"echo": "ECHOING: receipt backfilled", "env": null}))
+    );
+
+    let request_id = app_server
+        .send_hooks_list_request(HooksListParams {
+            thread_id: Some(thread.id.clone()),
+            ..Default::default()
+        })
+        .await?;
+    let hooks: HooksListResponse =
+        timeout(DEFAULT_TIMEOUT, app_server.read_response(request_id)).await??;
+    let hook = hooks
+        .data
+        .iter()
+        .flat_map(|entry| &entry.hooks)
+        .find(|hook| hook.plugin_id.as_deref() == Some("linear@workspace-directory"))
+        .expect("backfilled plugin hook should be visible in the existing thread");
+    assert_eq!(hook.trust_status, HookTrustStatus::Untrusted);
+    assert_eq!(
+        std::fs::read(codex_home.path().join("config.toml"))?,
+        config_before
+    );
+    server.verify().await;
+    let requests = server.received_requests().await.expect("recorded requests");
+    assert_eq!(
+        requests
+            .iter()
+            .map(|request| request.url.path())
+            .filter(|path| path.starts_with("/backend-api/ps/plugins/"))
+            .collect::<Vec<_>>(),
+        vec!["/backend-api/ps/plugins/installed"]
+    );
+    Ok(())
+}
+
 async fn turn_hook_runs(
     app_server: &mut TestAppServer,
     server: &MockServer,
@@ -266,7 +399,10 @@ async fn reconcile(app_server: &mut TestAppServer) -> Result<PluginReconcileResp
     timeout(DEFAULT_TIMEOUT, app_server.read_response(request)).await?
 }
 
-async fn start_app_server(server: &MockServer) -> Result<(TestAppServer, TempDir)> {
+async fn start_app_server(
+    server: &MockServer,
+    local_thread: bool,
+) -> Result<(TestAppServer, TempDir)> {
     let codex_home = TempDir::new()?;
     let base_url = format!("{}/backend-api/", server.uri());
     MockResponsesConfig::new(&server.uri())
@@ -274,6 +410,7 @@ async fn start_app_server(server: &MockServer) -> Result<(TestAppServer, TempDir
         .disable_feature(Feature::Apps)
         .enable_feature(Feature::Plugins)
         .enable_feature(Feature::CodexHooks)
+        .disable_feature(Feature::PluginAutoSync)
         .disable_feature(Feature::RemotePlugin)
         .disable_feature(Feature::PluginSharing)
         .write(codex_home.path())?;
@@ -285,13 +422,29 @@ async fn start_app_server(server: &MockServer) -> Result<(TestAppServer, TempDir
             .chatgpt_account_id("account-123"),
         AuthCredentialsStoreMode::File,
     )?;
-    let app_server = TestAppServer::builder()
+    let builder = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_managed_config()
-        .with_env_overrides(&[(
-            "CODEX_TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS",
-            Some("1"),
-        )])
+        .with_env_overrides(&[
+            ("CODEX_ACCESS_TOKEN", None),
+            ("CODEX_API_KEY", None),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_FEDERATION_RULE_ID", None),
+            ("OPENAI_IDENTITY_TOKEN_FILE", None),
+            ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+            ("NO_PROXY", Some("127.0.0.1,localhost,::1")),
+            ("no_proxy", Some("127.0.0.1,localhost,::1")),
+            (
+                "CODEX_TEST_ALLOW_HTTP_REMOTE_PLUGIN_BUNDLE_DOWNLOADS",
+                Some("1"),
+            ),
+        ]);
+    let builder = if local_thread {
+        builder.without_auto_env()
+    } else {
+        builder
+    };
+    let app_server = builder
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
         .await?;
     Ok((app_server, codex_home))

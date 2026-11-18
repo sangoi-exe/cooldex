@@ -29,7 +29,7 @@ impl PluginRequestProcessor {
 
         // Match background bundle sync: remote_plugin controls catalog visibility, not sync.
         // The shared reconciler owns synchronization, auth checks, and cache publication.
-        let outcome = self
+        let (outcome, effective_plugins_changed) = self
             .thread_manager
             .plugins_manager()
             .reconcile_remote_installed_plugins(&plugins_input, auth.as_ref())
@@ -69,10 +69,10 @@ impl PluginRequestProcessor {
                             &config_processor,
                         )
                         .await;
-                        // Removals and disablements have no trust write to rebuild loaded hooks.
-                        // Rebuild after the trust attempt, even if it failed, to drop stale hooks.
-                        if hooks_changed {
-                            processor.thread_manager.refresh_hook_runtimes().await;
+                        // Invalidate after the trust attempt, even on failure, so removed or
+                        // disabled plugin capabilities do not remain loaded.
+                        if effective_plugins_changed {
+                            processor.on_effective_plugins_changed().await;
                         }
                         let _ = complete.send(result);
                     },
@@ -86,6 +86,9 @@ impl PluginRequestProcessor {
                 .map_err(|err| {
                     internal_error(format!("failed to trust materialized plugin hooks: {err}"))
                 })?;
+        } else if effective_plugins_changed {
+            // Merge-safety anchor: receipt-only eligibility changes invalidate live runtimes without granting materialization trust.
+            self.on_effective_plugins_changed().await;
         }
 
         Ok(Some(

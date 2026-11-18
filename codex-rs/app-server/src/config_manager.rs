@@ -162,7 +162,7 @@ impl ConfigManager {
         self
     }
 
-    // Merge-safety anchor: startup inspection propagates observation to both manager builder routes.
+    // Merge-safety anchor: startup inspection propagates observation to the shared manager builder.
     pub(crate) fn observe_user_config(mut self) -> Self {
         self.observe_user_config = true;
         self
@@ -355,7 +355,10 @@ impl ConfigManager {
         &self,
         current: &Config,
     ) -> std::io::Result<()> {
-        let policy_load = self.refresh_application_network_policy().await?;
+        let policy_load = self
+            .refresh_application_network_policy()
+            .await
+            .map_err(ConfigBuildError::into_io_error)?;
         // Existing threads retain their session route; only managed
         // requirements can invalidate it.
         let requirements = load_managed_requirements_state(
@@ -724,10 +727,7 @@ impl ConfigManager {
         ) -> Result<T, E>,
     ) -> Result<(Config, T), ConfigBuildError<E>> {
         let mcp_ema_cancellation = self.capture_mcp_ema_cancellation();
-        let policy_load = self
-            .refresh_application_network_policy()
-            .await
-            .map_err(ConfigBuildError::Preparation)?;
+        let policy_load = self.refresh_application_network_policy::<E>().await?;
         let mut request_overrides = request_overrides.unwrap_or_default();
         if let Some(value) = request_overrides.remove("bypass_hook_trust") {
             typesafe_overrides.bypass_hook_trust = Some(
@@ -787,7 +787,10 @@ impl ConfigManager {
         &self,
         cwd: Option<AbsolutePathBuf>,
     ) -> std::io::Result<ConfigLayerStack> {
-        let policy_load = self.refresh_application_network_policy().await?;
+        let policy_load = self
+            .refresh_application_network_policy()
+            .await
+            .map_err(ConfigBuildError::into_io_error)?;
         let result = load_config_layers_state(
             LOCAL_FS.as_ref(),
             &self.codex_home,

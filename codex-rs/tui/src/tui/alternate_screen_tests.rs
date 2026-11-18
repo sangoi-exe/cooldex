@@ -438,6 +438,60 @@ fn final_keyboard_reset_runs_once_even_if_main_setup_was_skipped() {
 }
 
 #[test]
+fn failed_main_keyboard_preamble_preserves_parent_on_handoff() {
+    let screen = AlternateScreen::default();
+    let mut output = Vec::new();
+    execute!(
+        output,
+        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
+    )
+    .unwrap();
+    let offset = output.len();
+    let mut writer = FailOnce {
+        output,
+        sequence: b"\x1b[>4;0m",
+        failed: false,
+    };
+
+    screen.enable_main_keyboard(&mut writer, /*disabled*/ false);
+    assert!(writer.failed);
+    assert!(writer.output[offset..].is_empty());
+    screen
+        .restore(&mut writer, KeyboardRestore::PopStack)
+        .unwrap();
+    screen
+        .restore(&mut writer, KeyboardRestore::PopStack)
+        .unwrap();
+    assert!(writer.output[offset..].is_empty());
+
+    let mut terminal = KeyboardScreens::default();
+    terminal.process(&writer.output);
+    assert_eq!(terminal.state(), (false, &[1][..], &[][..]));
+}
+
+#[test]
+fn failed_main_keyboard_preamble_still_gets_final_reset_once() {
+    let screen = AlternateScreen::default();
+    let mut writer = FailOnce {
+        output: Vec::new(),
+        sequence: b"\x1b[>4;0m",
+        failed: false,
+    };
+
+    screen.enable_main_keyboard(&mut writer, /*disabled*/ false);
+    assert!(writer.failed);
+    screen
+        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
+        .unwrap();
+    assert_eq!(writer.output, b"\x1b[<1u\x1b[<u\x1b[>4;0m");
+    let offset = writer.output.len();
+    screen
+        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
+        .unwrap();
+    assert!(writer.output[offset..].is_empty());
+}
+
+#[test]
 fn failed_main_keyboard_setup_still_gets_one_cleanup() {
     struct FailFirstFlush {
         output: Vec<u8>,
