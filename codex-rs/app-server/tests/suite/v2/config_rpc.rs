@@ -1058,6 +1058,107 @@ metrics_exporter = { otlp-http = { endpoint = "http://127.0.0.1:1/v1/metrics", p
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_read_with_relative_cwd_picks_up_external_edits() -> Result<()> {
+    let home = TempDir::new()?;
+    write_config(
+        &home,
+        "model = 'before'\n[features]\napi_key_model_discovery = false\n",
+    )?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .with_env_overrides(&[
+            ("CODEX_ACCESS_TOKEN", None),
+            ("CODEX_API_KEY", None),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_FEDERATION_RULE_ID", None),
+            ("OPENAI_IDENTITY_TOKEN_FILE", None),
+            ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+        ])
+        .with_args(&["-c", "cli_auth_credentials_store='file'"])
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+
+    for (model, enabled) in [("before", false), ("after", true)] {
+        write_config(
+            &home,
+            &format!("model = '{model}'\n[features]\napi_key_model_discovery = {enabled}\n"),
+        )?;
+        let id = server
+            .send_config_read_request(ConfigReadParams {
+                include_layers: true,
+                cwd: Some(".".into()),
+            })
+            .await?;
+        let response: ConfigReadResponse =
+            timeout(DEFAULT_READ_TIMEOUT, server.read_response(id)).await??;
+        assert_eq!(response.config.model.as_deref(), Some(model));
+        assert_eq!(
+            response.config.additional["features"]["api_key_model_discovery"],
+            enabled
+        );
+        let user = response
+            .layers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|layer| matches!(layer.name, ConfigLayerSource::User { .. }))
+            .expect("user config layer");
+        assert_eq!(user.config["model"], model);
+        assert_eq!(user.config["features"]["api_key_model_discovery"], enabled);
+        assert!(matches!(
+            response.project_trust,
+            ConfigReadProjectTrust::Evaluated { .. }
+        ));
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn config_read_prioritizes_layer_errors_over_full_config_errors() -> Result<()> {
+    let home = TempDir::new()?;
+    write_config(&home, "")?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .without_auto_env()
+        .with_env_overrides(&[
+            ("CODEX_ACCESS_TOKEN", None),
+            ("CODEX_API_KEY", None),
+            ("OPENAI_API_KEY", None),
+            ("OPENAI_FEDERATION_RULE_ID", None),
+            ("OPENAI_IDENTITY_TOKEN_FILE", None),
+            ("OPENAI_WORKLOAD_IDENTITY_CONTEXT", None),
+        ])
+        .with_args(&["-c", "cli_auth_credentials_store='file'"])
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+
+    for (config, expected) in [
+        ("model = [", "failed to read configuration layers"),
+        ("model = 123", "invalid configuration"),
+        (
+            "model_provider = 'not-a-provider'",
+            "failed to resolve feature override precedence",
+        ),
+    ] {
+        write_config(&home, config)?;
+        let id = server
+            .send_config_read_request(ConfigReadParams {
+                include_layers: false,
+                cwd: None,
+            })
+            .await?;
+        let error: JSONRPCError = timeout(
+            DEFAULT_READ_TIMEOUT,
+            server.read_stream_until_error_message(RequestId::Integer(id)),
+        )
+        .await??;
+        assert!(error.error.message.contains(expected), "{error:?}");
+    }
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn config_read_returns_effective_and_layers() -> Result<()> {
     let codex_home = TempDir::new()?;
     write_config(

@@ -96,9 +96,19 @@ impl ConfigRequestProcessor {
         &self,
         params: ConfigReadParams,
     ) -> Result<ConfigReadResponse, JSONRPCErrorError> {
-        let fallback_cwd = params.cwd.as_ref().map(PathBuf::from);
-        let mut response = self.config_manager.read(params).await.map_err(map_error)?;
-        let config = self.load_latest_config(fallback_cwd).await?;
+        let cwd = params.cwd.as_ref().map(PathBuf::from);
+        let config = match self.load_latest_config(cwd).await {
+            Ok(config) => config,
+            Err(err) => {
+                // Preserve layer read and decoding error precedence over full-config validation.
+                self.config_manager.read(params).await.map_err(map_error)?;
+                return Err(err);
+            }
+        };
+        // Merge-safety anchor: features, layers, and project trust use the same live config snapshot.
+        let mut response =
+            ConfigManager::config_read_response(&config.config_layer_stack, params.include_layers)
+                .map_err(map_error)?;
         for feature_key in SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT {
             let Some(feature) = feature_for_key(feature_key) else {
                 continue;
@@ -937,9 +947,13 @@ fn config_write_error(code: ConfigWriteErrorCode, message: impl Into<String>) ->
 
 #[cfg(test)]
 mod tests {
+    use super::ConfigRequestProcessor;
     use super::map_requirements_to_api;
     use super::reload_user_config;
     use crate::config_manager::ConfigManager;
+    use crate::model_catalog::ModelCatalog;
+    use crate::outgoing_message::OutgoingMessageSender;
+    use codex_analytics::AnalyticsEventsClient;
     use codex_app_server_protocol::AllowDenyRequirement;
     use codex_app_server_protocol::AutoReviewRequirements;
     use codex_app_server_protocol::BrowserUseAccessApprovalLifetime;
@@ -949,6 +963,8 @@ mod tests {
     use codex_app_server_protocol::ComputerUseRequirements;
     use codex_app_server_protocol::ComputerUseWindowsExeRequirement;
     use codex_app_server_protocol::ComputerUseWindowsRequirements;
+    use codex_app_server_protocol::ConfigLayerSource;
+    use codex_app_server_protocol::ConfigReadParams;
     use codex_app_server_protocol::FeedbackRequirements;
     use codex_app_server_protocol::WindowsSandboxImplementation;
     use codex_config::AllowDenyRequirementToml;
@@ -965,6 +981,11 @@ mod tests {
     use codex_config::LoaderOverrides;
     use codex_config::ModelsRequirementsToml;
     use codex_config::NewThreadModelDefaultsToml;
+    use codex_config::SessionThreadConfig;
+    use codex_config::ThreadConfigContext;
+    use codex_config::ThreadConfigLoader;
+    use codex_config::ThreadConfigLoaderFuture;
+    use codex_config::ThreadConfigSource;
     use codex_config::WindowsRequirementsToml;
     use codex_config::types::FeedbackConfigToml;
     use codex_config::types::ToolSuggestDisabledTool;
@@ -977,6 +998,93 @@ mod tests {
     use pretty_assertions::assert_eq;
     use std::collections::BTreeMap;
     use std::sync::Arc;
+    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::Ordering;
+
+    struct AlternatingThreadConfigLoader(AtomicUsize);
+
+    impl ThreadConfigLoader for AlternatingThreadConfigLoader {
+        fn load(
+            &self,
+            _context: ThreadConfigContext,
+        ) -> ThreadConfigLoaderFuture<'_, Vec<ThreadConfigSource>> {
+            let enabled = self.0.fetch_add(1, Ordering::SeqCst) == 0;
+            Box::pin(async move {
+                Ok(vec![ThreadConfigSource::Session(SessionThreadConfig {
+                    features: BTreeMap::from([("api_key_model_discovery".to_string(), enabled)]),
+                    ..Default::default()
+                })])
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn config_read_uses_one_snapshot_for_layers_and_features() -> anyhow::Result<()> {
+        let home = tempfile::tempdir()?;
+        let initial = Arc::new(
+            codex_core::config::ConfigBuilder::default()
+                .codex_home(home.path().to_path_buf())
+                .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+                .without_project_context()
+                .build()
+                .await?,
+        );
+        let loader = Arc::new(AlternatingThreadConfigLoader(AtomicUsize::new(0)));
+        let manager = ConfigManager::new(
+            home.path().to_path_buf(),
+            Vec::new(),
+            LoaderOverrides::without_managed_config_for_tests(),
+            /*strict_config*/ false,
+            CloudConfigBundleLoader::default(),
+            codex_arg0::Arg0DispatchPaths::default(),
+            loader.clone(),
+        );
+        let thread_manager = Arc::new(
+            codex_core::test_support::thread_manager_with_models_provider_and_home(
+                CodexAuth::from_api_key("dummy"),
+                initial.model_provider.clone(),
+                initial.codex_home.to_path_buf(),
+                Arc::new(EnvironmentManager::default_for_tests()),
+            ),
+        );
+        let catalog = Arc::new(ModelCatalog::new(
+            manager.clone(),
+            /*startup_cwd*/ None,
+            initial,
+            Arc::clone(&thread_manager),
+        ));
+        let analytics = AnalyticsEventsClient::disabled();
+        let (outgoing, _receiver) = tokio::sync::mpsc::channel(1);
+        let processor = ConfigRequestProcessor::new(
+            Arc::new(OutgoingMessageSender::new(outgoing, analytics.clone())),
+            manager,
+            thread_manager,
+            catalog,
+            analytics,
+        );
+
+        let response = processor
+            .read(ConfigReadParams {
+                include_layers: true,
+                cwd: None,
+            })
+            .await
+            .expect("config read should succeed");
+        let session = response
+            .layers
+            .as_ref()
+            .unwrap()
+            .iter()
+            .find(|layer| matches!(layer.name, ConfigLayerSource::SessionFlags))
+            .expect("session layer");
+        assert_eq!(loader.0.load(Ordering::SeqCst), 1);
+        assert_eq!(session.config["features"]["api_key_model_discovery"], true);
+        assert_eq!(
+            response.config.additional["features"]["api_key_model_discovery"],
+            true
+        );
+        Ok(())
+    }
 
     #[tokio::test]
     async fn reload_user_config_preserves_promoted_mcp_allowlist_denial() -> anyhow::Result<()> {
