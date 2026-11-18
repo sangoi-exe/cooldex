@@ -274,7 +274,7 @@ impl AppServerSession {
         cursor: &str,
         page: ThreadItemsListResponse,
         turns: &mut Vec<Turn>,
-    ) -> Result<Vec<ThreadItemPayload>> {
+    ) -> Result<Vec<(String, ThreadItemPayload)>> {
         if !self.is_older_history_page_pending(thread_id, cursor) {
             return Ok(Vec::new());
         }
@@ -359,7 +359,7 @@ impl AppServerSession {
         page: ThreadItemsListResponse,
         state: &mut ThreadHistoryPagination,
         turns: &mut Vec<Turn>,
-    ) -> Result<Vec<ThreadItemPayload>> {
+    ) -> Result<Vec<(String, ThreadItemPayload)>> {
         state.next_item_cursor = advancing_cursor(
             state.next_item_cursor.as_deref(),
             page.next_cursor,
@@ -402,7 +402,7 @@ impl AppServerSession {
             if let Some(turn) = turns.iter_mut().find(|turn| turn.id == entry.turn_id)
                 && !turn.items.iter().any(|item| item.id() == entry.item.id())
             {
-                items.push(entry.item.payload.clone());
+                items.push((entry.turn_id.clone(), entry.item.payload.clone()));
                 turn.items.insert(/*index*/ 0, ThreadItem::from(entry));
                 turn.items_view = TurnItemsView::Summary;
             }
@@ -599,7 +599,7 @@ impl AppServerSession {
                 rendered_rows = rendered_history_rows(
                     thread_id,
                     thread,
-                    items,
+                    items.into_iter().map(|(_, item)| item).collect(),
                     config,
                     local_settings,
                     width,

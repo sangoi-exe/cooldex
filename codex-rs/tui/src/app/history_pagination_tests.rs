@@ -106,15 +106,58 @@ async fn fork_lineage_stays_before_repeated_older_history_pages() {
 fn repeated_prompt_matching_removes_only_the_hidden_occurrence() {
     let cells = vec![user_cell("repeat"), user_cell("other"), user_cell("repeat")];
     let persisted = vec![
-        ("unloaded".to_string(), user_cell("repeat")),
-        ("hidden".to_string(), user_cell("repeat")),
-        ("middle".to_string(), user_cell("other")),
-        ("visible".to_string(), user_cell("repeat")),
+        (true, user_cell("repeat")),
+        (true, user_cell("repeat")),
+        (false, user_cell("other")),
+        (false, user_cell("repeat")),
     ];
-    assert_eq!(
-        hidden_transcript_indices(&cells, persisted, &HashSet::from(["hidden", "unloaded"])),
-        vec![0],
+    assert_eq!(hidden_transcript_indices(&cells, persisted), vec![0]);
+}
+
+#[tokio::test]
+async fn reused_user_item_id_only_hides_the_review_turn() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let visible_cell = user_cell("repeat");
+    app.transcript_cells = vec![user_cell("repeat"), Arc::clone(&visible_cell)];
+    let user = || {
+        ThreadItem::untimed(ThreadItemPayload::UserMessage {
+            id: "shared".to_string(),
+            client_id: None,
+            content: vec![UserInput::Text {
+                text: "repeat".to_string(),
+                text_elements: Vec::new(),
+            }],
+        })
+    };
+    let mut review = turn("review", TurnStatus::Completed, &[]);
+    review.items = vec![
+        ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
+            id: "enter".to_string(),
+            review: "review".to_string(),
+        }),
+        user(),
+        ThreadItem::untimed(ThreadItemPayload::ExitedReviewMode {
+            id: "exit".to_string(),
+            review: "review".to_string(),
+        }),
+    ];
+    let mut visible = turn("visible", TurnStatus::Completed, &[]);
+    visible.items.push(user());
+    let turns = [review, visible];
+    let hidden = hidden_review_item_ids(&turns);
+    assert_eq!(hidden, HashSet::from([("review", "shared")]));
+    app.remove_hidden_review_cells(
+        &mut tui,
+        &turns,
+        &hidden,
+        ThreadId::new(),
+        &app.config.cwd.clone(),
+        RawReasoningVisibility::Hidden,
     );
+    assert_eq!(app.transcript_cells.len(), 1);
+    assert!(Arc::ptr_eq(&app.transcript_cells[0], &visible_cell));
+    Ok(())
 }
 
 #[tokio::test]
@@ -157,14 +200,16 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
         first.completed_at = Some(1_700_000_000);
         first.duration_ms = Some(125_000);
         let mut second = turn("second", TurnStatus::InProgress, &[]);
-        second.items = vec![computer("newer-call")];
+        second.items = vec![computer("hidden")];
         let turns = vec![first, second];
         let hidden = hidden_review_item_ids(&turns);
-        assert_eq!(hidden, HashSet::from(["hidden"]));
+        assert_eq!(hidden, HashSet::from([("first", "hidden")]));
         let items = turns
             .iter()
-            .flat_map(Turn::item_payloads)
-            .cloned()
+            .flat_map(|turn| {
+                turn.item_payloads()
+                    .map(|item| (turn.id.clone(), item.clone()))
+            })
             .collect::<Vec<_>>();
 
         let cells = app.project_older_history_cells(
@@ -191,10 +236,7 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
         assert_eq!(
             (groups, completions, visible_users),
             (
-                vec![
-                    vec!["older-call".to_string()],
-                    vec!["newer-call".to_string()]
-                ],
+                vec![vec!["older-call".to_string()], vec!["hidden".to_string()]],
                 expected_completions,
                 0,
             ),

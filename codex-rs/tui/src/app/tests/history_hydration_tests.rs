@@ -1,8 +1,10 @@
 //! Public history requests preserve bounded metadata loading, cursor ownership and retry settings.
 
 use super::disconnect::serve_reconnect_requests;
+use super::session_lifecycle_requests::HistoryCapabilities;
 use super::session_lifecycle_requests::recorded_params;
 use super::session_lifecycle_requests::start_recording_app_server;
+use super::session_lifecycle_requests::start_recording_app_server_with_history;
 use super::*;
 use crate::app_server_session::HistoryHydrationScope;
 use crate::legacy_core::config::TerminalResizeReflowMaxRows;
@@ -13,14 +15,17 @@ use crate::session_start::SessionStartOutcome;
 use crate::session_start::complete_session_start;
 use crate::transcript_mode::TranscriptMode;
 use app_test_support::create_fake_paginated_rollout;
+use app_test_support::create_fake_rollout;
 use app_test_support::rollout_path;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ThreadItemsListResponse;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
+use codex_protocol::items::FunctionCallOutputItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::user_input::UserInput as CoreUserInput;
@@ -206,8 +211,11 @@ async fn windowed_resume_reuses_full_seed_and_keeps_fixed_context_on_pages() -> 
         )
         .await?;
     assert_eq!(
-        items.iter().map(ThreadItemPayload::id).collect::<Vec<_>>(),
-        vec!["older-item"]
+        items
+            .iter()
+            .map(|(turn_id, item)| (turn_id.as_str(), item.id()))
+            .collect::<Vec<_>>(),
+        vec![("older", "older-item")]
     );
     assert_eq!(
         started
@@ -694,6 +702,207 @@ async fn history_fixture(
 }
 
 #[tokio::test]
+async fn dynamic_read_thread_requests_only_the_newest_items_for_each_turn() -> Result<()> {
+    let (app, _codex_home, target) = history_fixture(&[25, 25]).await?;
+    let path = target.path.as_ref().expect("rollout path");
+    let mut records = std::fs::read_to_string(path)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<Result<Vec<_>, _>>()?;
+    for record in &mut records {
+        let id = record
+            .pointer("/payload/item/id")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string);
+        if let Some(id) = id.filter(|id| id == "item-0-24" || id == "item-1-24") {
+            record["payload"]["item"] =
+                serde_json::to_value(TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+                    id,
+                    name: "test".to_string(),
+                    namespace: None,
+                    output: FunctionCallOutputBody::Text("details".to_string()),
+                }))?;
+        }
+    }
+    let contents = records
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(path, format!("{contents}\n"))?;
+
+    let (mut server, requests, proxy) = start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let _: ThreadResumeResponse = server
+        .request_handle()
+        .request_typed(ClientRequest::ThreadResume {
+            request_id: server.next_request_id(),
+            params: ThreadResumeParams {
+                thread_id: target.thread_id.to_string(),
+                exclude_turns: true,
+                ..ThreadResumeParams::default()
+            },
+        })
+        .await?;
+
+    for include_outputs in [false, true] {
+        requests.lock().unwrap().clear();
+        let (_status_sender, status_updates) = tokio::sync::broadcast::channel(/*capacity*/ 1);
+        let response = crate::dynamic_tools::execute(
+            server.request_handle(),
+            codex_app_server_protocol::DynamicToolCallParams {
+                thread_id: target.thread_id.to_string(),
+                turn_id: "turn-1".to_string(),
+                call_id: "read-history".to_string(),
+                namespace: Some(crate::dynamic_tools::NAMESPACE.to_string()),
+                tool: "read_thread".to_string(),
+                arguments: json!({
+                    "threadId": target.thread_id, "turnLimit": 2, "includeOutputs": include_outputs
+                }),
+            },
+            codex_app_server_protocol::ThreadStartParams::default(),
+            app.config.features.get().clone(),
+            status_updates,
+            /*app_event_tx*/ None,
+        )
+        .await;
+        assert!(response.success, "{response:?}");
+        let [codex_app_server_protocol::DynamicToolCallOutputContentItem::InputText { text }] =
+            response.content_items.as_slice()
+        else {
+            panic!("expected a JSON text response");
+        };
+        let read: serde_json::Value = serde_json::from_str(text)?;
+        let turns = read["turns"].as_array().expect("turns");
+        assert_eq!(turns.len(), 2);
+        for (turn, index) in turns.iter().zip([1, 0]) {
+            assert_eq!(turn["id"], format!("turn-{index}"));
+            let ids = turn["items"]
+                .as_array()
+                .expect("items")
+                .iter()
+                .map(|item| item["id"].as_str().expect("item ID"))
+                .collect::<Vec<_>>();
+            let expected = (5..25)
+                .map(|item| format!("item-{index}-{item}"))
+                .collect::<Vec<_>>();
+            assert_eq!(ids, expected);
+            let output = &turn["items"][19];
+            assert_eq!(output["type"], "functionCallOutput");
+            assert_eq!(output.get("output").is_some(), include_outputs);
+            if include_outputs {
+                assert_eq!(output["output"]["text"], "details");
+            }
+        }
+
+        let reads = recorded_params(&requests, "thread/read");
+        assert_eq!(reads.len(), 1);
+        assert_eq!(reads[0]["includeTurns"], false);
+        let metadata = recorded_params(&requests, "thread/turns/list");
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0]["itemsView"], "notLoaded");
+        assert_eq!(metadata[0]["limit"], 2);
+        assert_eq!(metadata[0]["sortDirection"], "desc");
+        let item_requests = recorded_params(&requests, "thread/items/list");
+        assert_eq!(item_requests.len(), 2);
+        let mut requested_turns = Vec::new();
+        for params in item_requests {
+            assert_eq!(params["threadId"], target.thread_id.to_string());
+            assert_eq!(params["limit"], 20);
+            assert_eq!(params["sortDirection"], "desc");
+            assert!(params["cursor"].is_null());
+            assert!(params["historyWindow"].is_null());
+            requested_turns.push(params["turnId"].as_str().unwrap().to_string());
+        }
+        requested_turns.sort();
+        assert_eq!(requested_turns, vec!["turn-0", "turn-1"]);
+    }
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn dynamic_read_thread_preserves_legacy_turn_reads_and_fallback() -> Result<()> {
+    for capabilities in [
+        HistoryCapabilities::Current,
+        HistoryCapabilities::LegacyOnly,
+    ] {
+        let (app, codex_home, _target) = history_fixture(&[]).await?;
+        let legacy = create_fake_rollout(
+            codex_home.path(),
+            "2026-01-03T00-00-00",
+            "2026-01-03T00:00:00Z",
+            "legacy history",
+            Some(app.config.model_provider_id.as_str()),
+            /*git_info*/ None,
+        )
+        .map_err(|error| color_eyre::eyre::eyre!(error))?;
+        let (mut server, requests, proxy) = start_recording_app_server_with_history(
+            &app.config,
+            capabilities,
+            /*blocked_thread_list*/ None,
+            /*failed_thread_name*/ None,
+            crate::app_server_session::ThreadParamsMode::Embedded,
+            codex_config::LoaderOverrides::without_managed_config_for_tests(),
+        )
+        .await?;
+        requests.lock().unwrap().clear();
+        let (_status_sender, status_updates) = tokio::sync::broadcast::channel(/*capacity*/ 1);
+        let response = crate::dynamic_tools::execute(
+            server.request_handle(),
+            codex_app_server_protocol::DynamicToolCallParams {
+                thread_id: legacy.clone(),
+                turn_id: "source-turn".to_string(),
+                call_id: "read-legacy-history".to_string(),
+                namespace: Some(crate::dynamic_tools::NAMESPACE.to_string()),
+                tool: "read_thread".to_string(),
+                arguments: json!({"threadId": legacy}),
+            },
+            codex_app_server_protocol::ThreadStartParams::default(),
+            app.config.features.get().clone(),
+            status_updates,
+            /*app_event_tx*/ None,
+        )
+        .await;
+        assert!(response.success, "{response:?}");
+        let [codex_app_server_protocol::DynamicToolCallOutputContentItem::InputText { text }] =
+            response.content_items.as_slice()
+        else {
+            panic!("expected a JSON text response");
+        };
+        let read: serde_json::Value = serde_json::from_str(text)?;
+        assert_eq!(read["thread"]["id"], legacy);
+        assert_eq!(read["page"]["order"], "newest_first");
+        assert!(read["turns"].is_array());
+        let metadata = recorded_params(&requests, "thread/turns/list");
+        assert_eq!(metadata.len(), 1);
+        assert_eq!(metadata[0]["itemsView"], "full");
+        assert!(recorded_params(&requests, "thread/items/list").is_empty());
+        let reads = recorded_params(&requests, "thread/read");
+        let expected = if capabilities == HistoryCapabilities::LegacyOnly {
+            vec![false, true]
+        } else {
+            vec![false]
+        };
+        assert_eq!(
+            reads
+                .iter()
+                .map(|params| params["includeTurns"].as_bool().unwrap())
+                .collect::<Vec<_>>(),
+            expected
+        );
+        server.shutdown().await?;
+        proxy.await??;
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_keep_new_request()
 -> Result<()> {
     let (mut app, _codex_home, target) =
@@ -756,8 +965,11 @@ async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_k
         .apply_older_history_page(target.thread_id, &old_cursor, page, &mut thread.turns)
         .await?;
     assert_eq!(
-        items.iter().map(ThreadItemPayload::id).collect::<Vec<_>>(),
-        vec!["item-3-0", "item-5-0"]
+        items
+            .iter()
+            .map(|(turn_id, item)| (turn_id.as_str(), item.id()))
+            .collect::<Vec<_>>(),
+        vec![("turn-3", "item-3-0"), ("turn-5", "item-5-0")]
     );
     assert_eq!(
         thread
