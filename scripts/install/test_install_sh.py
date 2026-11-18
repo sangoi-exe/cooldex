@@ -199,6 +199,123 @@ class InstallShTest(unittest.TestCase):
             )
             self.assertTrue(os.access(host_path, os.X_OK))
 
+    def test_shell_lookup_after_adding_and_updating_profile(self) -> None:
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            archive, checksum, metadata = create_package_release(root)
+            names_and_actions = [
+                ("literal$HOME", "added"),
+                (r"""quote" ' back\$HOME and !tick`""", "updated"),
+                (r"""quote" ' back\$HOME and !tick`""", "configured"),
+            ]
+            shells = [
+                ("/bin/sh", []),
+                ("/bin/bash", ["--noprofile", "--norc", "-i"]),
+                ("zsh", ["-f", "-i"]),
+            ]
+            env = {"HOME": str(root / "home"), "PATH": "/usr/bin:/bin"}
+
+            for name, action in names_and_actions:
+                install_dir = root / name
+                result, _ = run_installer_in(
+                    root,
+                    VERSION,
+                    install_dir=install_dir,
+                    metadata_json=metadata,
+                    archive_path=archive,
+                    checksum_path=checksum,
+                    force_macos=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
+                profile = root / "home/.profile"
+                profile_text = profile.read_text()
+                self.assertEqual(profile_text.count("# >>> Codex installer >>>"), 1)
+                if action != "added":
+                    self.assertIn("# unrelated profile content\n", profile_text)
+                lines = [
+                    line
+                    for line in profile_text.splitlines()
+                    if line.startswith("export PATH=")
+                ]
+                self.assertEqual(len(lines), 1)
+                path_line = lines[0]
+                message = {
+                    "added": "PATH was added to",
+                    "updated": "PATH was updated in",
+                    "configured": "PATH is already configured in",
+                }[action]
+                self.assertIn(f"{message} {profile}", result.stdout)
+                self.assertIn("Current terminal: ", result.stdout)
+                instructions = result.stdout.split("Current terminal: ", 1)[
+                    1
+                ].splitlines()[0]
+                self.assertEqual(instructions, f"{path_line} && codex")
+
+                for shell, args in shells:
+                    with self.subTest(action=action, shell=shell):
+                        shell_path = shutil.which(shell)
+                        if shell_path is None:
+                            self.skipTest(f"{shell} is not installed")
+                        lookup = subprocess.run(
+                            [
+                                shell_path,
+                                *args,
+                                "-c",
+                                'before=$PATH; . "$HOME/.profile" && printf "%s\\n%s\\n" "$before" "$PATH" && command -v codex && codex',
+                            ],
+                            env=env,
+                            text=True,
+                            capture_output=True,
+                        )
+                        self.assertEqual(lookup.returncode, 0, lookup.stderr)
+                        lookup_lines = lookup.stdout.splitlines()
+                        self.assertEqual(len(lookup_lines), 4, lookup.stdout)
+                        self.assertEqual(
+                            lookup_lines[1], f"{install_dir}:{lookup_lines[0]}"
+                        )
+                        self.assertEqual(lookup_lines[2], str(install_dir / "codex"))
+                        self.assertEqual(lookup_lines[3], f"codex-cli {VERSION}")
+
+                        launched = subprocess.run(
+                            [
+                                shell_path,
+                                *args,
+                                "-c",
+                                f'before=$PATH; {instructions} && printf "%s\\n%s\\n" "$before" "$PATH" && command -v codex',
+                            ],
+                            env=env,
+                            text=True,
+                            capture_output=True,
+                        )
+                        self.assertEqual(launched.returncode, 0, launched.stderr)
+                        launch_lines = launched.stdout.splitlines()
+                        self.assertEqual(len(launch_lines), 4, launched.stdout)
+                        self.assertEqual(launch_lines[0], f"codex-cli {VERSION}")
+                        self.assertEqual(
+                            launch_lines[2], f"{install_dir}:{launch_lines[1]}"
+                        )
+                        self.assertEqual(launch_lines[3], str(install_dir / "codex"))
+
+                if action == "added":
+                    with profile.open("a") as profile_file:
+                        profile_file.write("# unrelated profile content\n")
+
+            already, _ = run_installer_in(
+                root,
+                VERSION,
+                install_dir=install_dir,
+                metadata_json=metadata,
+                archive_path=archive,
+                checksum_path=checksum,
+                force_macos=True,
+                include_install_bin_in_path=True,
+            )
+            self.assertEqual(already.returncode, 0, already.stderr)
+            self.assertIn(f"{install_dir} is already on PATH", already.stdout)
+            self.assertIn("Current terminal: codex\n", already.stdout)
+            self.assertEqual(profile.read_text(), profile_text)
+
     def test_npm_and_bun_conflicts_leave_existing_install_for_manual_resolution(
         self,
     ) -> None:
@@ -1325,6 +1442,7 @@ def run_installer_in(
     release: str,
     *,
     installer_path: Path = INSTALL_SCRIPT,
+    install_dir: Path | None = None,
     metadata_failure: bool = False,
     metadata_json: str | None = None,
     releases_metadata_json: str | None = None,
@@ -1468,7 +1586,7 @@ def run_installer_in(
     env.update(
         {
             "CODEX_HOME": str(root / "codex-home"),
-            "CODEX_INSTALL_DIR": str(root / "install-bin"),
+            "CODEX_INSTALL_DIR": str(install_dir or root / "install-bin"),
             "CODEX_NON_INTERACTIVE": "1",
             "CODEX_RELEASE": release,
             "CODEX_INSTALL_DAEMON_ONLY": "1" if daemon_only else "0",
@@ -1494,7 +1612,7 @@ def run_installer_in(
             "CODEX_TEST_CONFIG_UPDATE_FAILURE": "1" if config_update_failure else "0",
             "HOME": str(home),
             "PATH": (
-                f"{bin_dir}:{root / 'install-bin'}:/usr/bin:/bin"
+                f"{bin_dir}:{install_dir or root / 'install-bin'}:/usr/bin:/bin"
                 if include_install_bin_in_path
                 else f"{bin_dir}:/usr/bin:/bin"
             ),
