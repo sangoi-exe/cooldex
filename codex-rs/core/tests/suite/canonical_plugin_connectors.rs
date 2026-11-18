@@ -4,8 +4,10 @@ use std::sync::Arc;
 
 use anyhow::Result;
 use codex_core::TurnInputRequest;
+use codex_core_plugins::store::PluginStore;
 use codex_features::Feature;
 use codex_login::CodexAuth;
+use codex_plugin::PluginId;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
@@ -59,7 +61,7 @@ async fn canonical_plugin_disable_overrides_shared_connector_and_can_be_cleared(
     let home = Arc::new(TempDir::new()?);
     std::fs::write(
         home.path().join("config.toml"),
-        "[features]\nplugins = true\nremote_plugin = true\n[plugins.\"shared@test\"]\nenabled = true\n",
+        "[features]\nplugins = true\nremote_plugin = true\n[plugins._default]\nenabled = true\n[plugins.\"shared@test\"]\nenabled = true\n",
     )?;
     for (marketplace, name) in [("test", "shared"), ("openai-curated-remote", "calendar")] {
         let root = home
@@ -76,7 +78,7 @@ async fn canonical_plugin_disable_overrides_shared_connector_and_can_be_cleared(
         )?;
     }
     let mut builder = test_codex()
-        .with_home(home)
+        .with_home(Arc::clone(&home))
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
             config.features.enable(Feature::Apps).unwrap();
@@ -88,6 +90,12 @@ async fn canonical_plugin_disable_overrides_shared_connector_and_can_be_cleared(
     manager
         .reconcile_remote_installed_plugins(&test.config.plugins_config_input(), auth.as_ref())
         .await?;
+    let plugin_id = PluginId::parse("calendar@openai-curated-remote")?;
+    let store = PluginStore::new(home.path().to_path_buf());
+    assert_eq!(
+        store.remote_plugin_id(&plugin_id)?.as_deref(),
+        Some("plugins~Plugin_calendar")
+    );
     for (phase, (disabled, visible)) in [
         (vec!["shared@test"], true),
         (vec!["calendar@openai-curated-remote"], false),
@@ -135,7 +143,8 @@ async fn canonical_plugin_disable_overrides_shared_connector_and_can_be_cleared(
                 SEARCH_CALENDAR_CREATE_TOOL,
             )
             .is_some(),
-            visible
+            visible,
+            "unexpected calendar connector visibility in phase {phase}"
         );
     }
     Ok(())

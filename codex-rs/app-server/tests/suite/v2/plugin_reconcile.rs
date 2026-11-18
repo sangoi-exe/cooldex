@@ -407,6 +407,7 @@ async fn start_app_server(
     let base_url = format!("{}/backend-api/", server.uri());
     MockResponsesConfig::new(&server.uri())
         .with_root_config(&format!("chatgpt_base_url = \"{base_url}\""))
+        .with_extra_config("[plugins._default]\nenabled = true")
         .disable_feature(Feature::Apps)
         .enable_feature(Feature::Plugins)
         .enable_feature(Feature::CodexHooks)

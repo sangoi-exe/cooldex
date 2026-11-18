@@ -1307,6 +1307,9 @@ async fn bundled_plugin_compatibility_guard_in_agent_turn(
 plugins = true
 remote_plugin = true
 
+[plugins._default]
+enabled = true
+
 [plugins."{plugin_name}@openai-bundled"]
 enabled = true
 "#
@@ -1345,7 +1348,7 @@ enabled = true
     let chatgpt_base_url = server.uri();
     let product_sku = product_sku.map(str::to_owned);
     let mut builder = test_codex()
-        .with_home(codex_home)
+        .with_home(Arc::clone(&codex_home))
         .with_extensions(skills_extensions())
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
@@ -1359,6 +1362,14 @@ enabled = true
         .plugins_manager()
         .reconcile_remote_installed_plugins(&test.config.plugins_config_input(), auth.as_ref())
         .await?;
+    if cache_remote_plugin {
+        let plugin_id = PluginId::parse(&format!("{plugin_name}@openai-curated-remote"))?;
+        let store = PluginStore::new(codex_home.path().to_path_buf());
+        assert_eq!(
+            store.remote_plugin_id(&plugin_id)?,
+            Some(format!("plugins~Plugin_{plugin_name}"))
+        );
+    }
 
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {

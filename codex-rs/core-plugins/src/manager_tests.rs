@@ -3751,11 +3751,10 @@ async fn warm_observers_refresh_identity_after_same_root_replacement() {
         fresh_loaded.plugins()[0].manifest_description.as_deref(),
         Some("replacement package")
     );
+    let fresh_roots = fresh_loaded.effective_plugin_skill_roots();
+    assert_eq!(fresh_roots.len(), 1);
     assert_eq!(
-        fresh_loaded.effective_plugin_skill_roots()[0]
-            .plugin_identity
-            .remote_plugin_id
-            .as_deref(),
+        fresh_roots[0].plugin_identity.remote_plugin_id.as_deref(),
         Some("plugins~Plugin_replacement")
     );
     assert_eq!(
@@ -3766,14 +3765,19 @@ async fn warm_observers_refresh_identity_after_same_root_replacement() {
         snapshot_observer.plugins_for_config(&config).await,
         fresh_loaded
     );
-    assert_eq!(
-        load_observer.plugin_skill_snapshots_for_config(&config),
-        fresh.plugin_skill_snapshots_for_config(&config)
-    );
-    assert_eq!(
-        snapshot_observer.plugin_skill_snapshots_for_config(&config),
-        fresh.plugin_skill_snapshots_for_config(&config)
-    );
+    let fresh_snapshot = fresh
+        .plugin_skill_snapshots_for_config(&config)
+        .expect("fresh snapshot handle")
+        .get(&fresh_roots[0])
+        .expect("fresh parsed skill root");
+    for observer in [&load_observer, &snapshot_observer] {
+        let snapshot = observer
+            .plugin_skill_snapshots_for_config(&config)
+            .expect("refreshed snapshot handle")
+            .get(&fresh_roots[0])
+            .expect("refreshed parsed skill root");
+        assert_eq!(snapshot, fresh_snapshot);
+    }
 }
 
 #[tokio::test]
@@ -9145,14 +9149,19 @@ async fn receipt_backfill_invalidates_cached_runtime_and_notifies_without_materi
         snapshot_observer.plugins_for_config(&config).await,
         fresh_loaded
     );
-    assert_eq!(
-        snapshot_observer.plugin_skill_snapshots_for_config(&config),
-        fresh.plugin_skill_snapshots_for_config(&config),
-    );
-    assert_eq!(
-        load_observer.plugin_skill_snapshots_for_config(&config),
-        fresh.plugin_skill_snapshots_for_config(&config),
-    );
+    let fresh_snapshot = fresh
+        .plugin_skill_snapshots_for_config(&config)
+        .expect("fresh snapshot handle")
+        .get(&fresh_roots[0])
+        .expect("fresh parsed skill root");
+    for observer in [&snapshot_observer, &load_observer] {
+        let snapshot = observer
+            .plugin_skill_snapshots_for_config(&config)
+            .expect("refreshed snapshot handle")
+            .get(&fresh_roots[0])
+            .expect("refreshed parsed skill root");
+        assert_eq!(snapshot, fresh_snapshot);
+    }
     let loaded = manager.plugins_for_config(&config).await;
     let roots = loaded.effective_plugin_skill_roots();
     assert_eq!(roots.len(), 1);
