@@ -38,16 +38,16 @@ fn external_editors_keep_the_screen_and_return_the_draft() -> Result<()> {
                 },
             ),
         )?;
-        let args = if fullscreen {
-            vec!["-c", "sandbox_mode=\"read-only\""]
-        } else {
-            vec![
-                "-c",
-                "sandbox_mode=\"read-only\"",
-                "-c",
-                "tui.fullscreen_transcript=false",
-            ]
-        };
+        // Merge-safety anchor: fake API-key credentials do not isolate model discovery from the live provider.
+        let mut args = vec![
+            "-c",
+            "sandbox_mode=\"read-only\"",
+            "-c",
+            "features.api_key_model_discovery=false",
+        ];
+        if !fullscreen {
+            args.extend(["-c", "tui.fullscreen_transcript=false"]);
+        }
         let codex = codex_utils_cargo_bin::cargo_bin("codex-tui")
             .or_else(|_| codex_utils_cargo_bin::cargo_bin("codex"))?;
         let mut terminal = PtyCodex::start_binary(&codex, &repo_root, home, &args, Some(&editor))?;
