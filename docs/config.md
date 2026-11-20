@@ -147,7 +147,7 @@ safety_buffering_auto_apply = false
 
 ## Model-capacity retries
 
-Capacity failures use the existing stream retry policy: mapped server retry advice takes precedence, otherwise the existing backoff applies. The provider's `stream_max_retries` defaults to 5; this is a stream-stage retry budget, not a global five-request limit. HTTP request retries retain their independent budget, and remote V2 compaction retains its cap of 2 per transport.
+For the typed capacity outcomes, `ServerOverloaded` uses mapped server retry advice or local backoff; `PolicyCapacityUnavailable` and `RetryLimit` require mapped advice, and `FlexUnavailable` is terminal. The provider's `stream_max_retries` defaults to 5; this is a stream-stage retry budget, not a global five-request limit. HTTP request retries retain their independent budget, and remote V2 compaction retains its cap of 2 per transport.
 
 ## Lifecycle hooks
 
