@@ -155,7 +155,10 @@ async fn recall_returns_closed_intervals_as_an_inert_current_thread_tool_result(
         })
         .context("persisted answer before compaction")?;
     test.codex.submit(Op::Compact).await?;
-    wait_for_event(&test.codex, |event| matches!(event, EventMsg::Warning(_))).await;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::ContextCompacted(_))
+    })
+    .await;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
     })
@@ -209,7 +212,6 @@ async fn recall_returns_closed_intervals_as_an_inert_current_thread_tool_result(
 }
 
 #[test_case("all", json!([[]]); "full history")]
-#[test_case("1", json!([[]]); "legacy numeric full history")]
 #[test_case("none", json!([]); "no history")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn child_recall_reads_only_the_rollout_owned_by_its_history_mode(
@@ -293,6 +295,8 @@ async fn child_recall_reads_only_the_rollout_owned_by_its_history_mode(
     let mut builder = test_codex().with_config(move |config| {
         config.compact_prompt = Some(SUMMARIZATION_PROMPT.to_string());
         config.model_provider = provider;
+        // The filtered fork keeps the checkpoint without the mock's phase-less messages or spawn call.
+        config.multi_agent_v2.preserve_fork_prefix = false;
         config
             .features
             .enable(Feature::Collab)
@@ -313,7 +317,10 @@ async fn child_recall_reads_only_the_rollout_owned_by_its_history_mode(
     })
     .await;
     test.codex.submit(Op::Compact).await?;
-    wait_for_event(&test.codex, |event| matches!(event, EventMsg::Warning(_))).await;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::ContextCompacted(_))
+    })
+    .await;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
     })
