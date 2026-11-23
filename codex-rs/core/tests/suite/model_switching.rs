@@ -540,7 +540,6 @@ async fn settings_update_during_active_turn_applies_to_next_turn_only() -> Resul
             summary: Some(ReasoningSummary::Detailed),
             service_tier: Some(Some(ServiceTier::Fast.request_value().to_string())),
             approval_policy: Some(AskForApproval::Never),
-            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
             ..Default::default()
         },
     )

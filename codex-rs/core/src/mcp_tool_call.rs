@@ -6,7 +6,6 @@ use crate::config::Config;
 use crate::config::edit::ConfigEdit;
 use crate::config::edit::ConfigEditsBuilder;
 use crate::connectors;
-use crate::guardian::GuardianApprovalRequest;
 use crate::guardian::GuardianMcpAnnotations;
 use crate::guardian::GuardianReviewContext;
 use crate::mcp_openai_file::rewrite_mcp_tool_arguments_for_openai_files;
@@ -51,6 +50,7 @@ use codex_mcp::is_connector_auth_failure_from_tool_result;
 use codex_mcp::mcp_permission_prompt_is_auto_approved;
 use codex_prompts::ResolvedModelMessages;
 use codex_protocol::approvals::ElicitationRequest;
+use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::items::McpAppDisplayMode;
 use codex_protocol::items::McpAppUi;
 use codex_protocol::items::McpToolCallError;
@@ -60,7 +60,6 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::CONFIRMATION_POLICIES_META_KEY;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::mcp::is_node_repl_backed_connector;
-use codex_protocol::mcp::is_node_repl_backed_server;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY as MCP_TOOL_APPROVAL_KIND_KEY;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_MCP_TOOL_CALL as MCP_TOOL_APPROVAL_KIND_MCP_TOOL_CALL;
 use codex_protocol::mcp_approval_meta::CANCELLATION_REASON_KEY;
@@ -112,7 +111,6 @@ use tracing::field::Empty;
 use url::Url;
 
 mod account;
-pub(crate) mod conversation_history;
 mod telemetry;
 
 use account::McpToolAccountError;
@@ -267,6 +265,7 @@ pub(crate) async fn handle_mcp_tool_call(
         &invocation,
         metadata.clone(),
         GuardianReviewContext::from(step_context),
+        step_context.settings.mcp_approvals_reviewer_override,
     );
     notify_mcp_tool_call_started(
         sess.as_ref(),
@@ -1324,9 +1323,9 @@ pub(crate) struct McpToolApprovalMetadata {
 
 #[derive(Clone)]
 pub(crate) struct McpToolApprovalContext {
-    pub(crate) invocation: Option<McpInvocation>,
     pub(crate) metadata: McpToolApprovalMetadata,
     pub(crate) review_context: GuardianReviewContext,
+    pub(crate) mcp_approvals_reviewer_override: Option<ApprovalsReviewer>,
 }
 
 impl Session {
@@ -1336,14 +1335,13 @@ impl Session {
         invocation: &McpInvocation,
         metadata: McpToolApprovalMetadata,
         review_context: GuardianReviewContext,
+        mcp_approvals_reviewer_override: Option<ApprovalsReviewer>,
     ) -> Arc<McpToolApprovalContext> {
         let key = (invocation.server.clone(), call_id.to_string());
         let metadata = Arc::new(McpToolApprovalContext {
-            invocation: (invocation.server == CODEX_APPS_MCP_SERVER_NAME
-                || is_node_repl_backed_server(&invocation.server))
-            .then(|| invocation.clone()),
             metadata,
             review_context,
+            mcp_approvals_reviewer_override,
         });
         let mut registry = self
             .mcp_tool_approval_metadata
@@ -1632,8 +1630,6 @@ async fn maybe_request_mcp_tool_approval(
     environment_id: &str,
     policy: McpToolApprovalPolicy,
 ) -> Option<McpToolApproval> {
-    let turn_context = &step_context.turn;
-    let strict_auto_review = turn_context.strict_auto_review_enabled();
     // Merge-safety anchor: link-aware approval routing stays in the canonical direct call.
     let approvals_reviewer = connectors::mcp_approvals_reviewer_from_layers(
         &config.config_layer_stack,
@@ -1641,25 +1637,41 @@ async fn maybe_request_mcp_tool_approval(
             .settings
             .mcp_approvals_reviewer_override
             .unwrap_or(config.approvals_reviewer),
-        Some(turn_context.model_info().slug.as_str()),
+        Some(step_context.settings.model_info.slug.as_str()),
         &invocation.server,
         metadata.connector_id.as_deref(),
         metadata.link_id.as_deref(),
     );
-    if !strict_auto_review
-        && mcp_permission_prompt_is_auto_approved(
+    let requires_approval =
+        !mcp_permission_prompt_is_auto_approved(
             config.approval_policy.value(),
             permission_source.profile(),
             McpPermissionPromptAutoApproveContext {
                 tool_approval_mode: Some(policy.mode),
             },
-        )
-    {
-        return None;
-    }
+        ) && requires_mcp_tool_approval_for_mode(metadata.annotations.as_ref(), policy.mode);
+    let reviewer = if requires_approval {
+        approvals_reviewer
+    } else {
+        ApprovalsReviewer::User
+    };
 
-    let annotations = metadata.annotations.as_ref();
-    if !strict_auto_review && !requires_mcp_tool_approval_for_mode(annotations, policy.mode) {
+    // Merge-safety anchor: even a no-checkpoint MCP shortcut honors live managed model requirements.
+    if let Err(error) = sess
+        .check_action_approval_review(
+            &step_context.settings.model_info.slug,
+            config.approval_policy.value(),
+            reviewer,
+        )
+        .await
+    {
+        return Some(McpToolApproval {
+            decision: ReviewDecision::denied(error.to_string()),
+            source: None,
+            cancellation_reason: None,
+        });
+    }
+    if !requires_approval {
         return None;
     }
 
@@ -1670,8 +1682,7 @@ async fn maybe_request_mcp_tool_approval(
     } else {
         None
     };
-    if !strict_auto_review
-        && let Some(key) = session_approval_key.as_ref()
+    if let Some(key) = session_approval_key.as_ref()
         && mcp_tool_approval_is_remembered(sess, key).await
     {
         return Some(McpToolApproval {
@@ -1723,7 +1734,6 @@ async fn maybe_request_mcp_tool_approval(
         cancellation_token: Some(cancellation_token.clone()),
         call_id: call_id.to_string(),
         tool_name: invocation_tool_name.clone(),
-        strict_auto_review,
         approval_reason: None,
         retry_reason: None,
         network_approval_context: None,
@@ -1950,35 +1960,6 @@ fn persistent_mcp_tool_approval_key(
     approval_mode: AppToolApproval,
 ) -> Option<McpToolApprovalKey> {
     session_mcp_tool_approval_key(invocation, metadata, approval_mode)
-}
-
-pub(crate) fn build_guardian_mcp_tool_review_request(
-    call_id: &str,
-    invocation: &McpInvocation,
-    metadata: Option<&McpToolApprovalMetadata>,
-) -> GuardianApprovalRequest {
-    GuardianApprovalRequest::McpToolCall {
-        id: call_id.to_string(),
-        server: invocation.server.clone(),
-        tool_name: invocation.tool.clone(),
-        arguments: invocation.arguments.clone(),
-        connector_id: metadata.and_then(|metadata| metadata.connector_id.clone()),
-        connector_name: metadata.and_then(|metadata| metadata.connector_name.clone()),
-        connector_description: metadata.and_then(|metadata| metadata.connector_description.clone()),
-        connected_account_email: (invocation.server == CODEX_APPS_MCP_SERVER_NAME)
-            .then(|| metadata.and_then(|metadata| metadata.connected_account_email.clone()))
-            .flatten(),
-        tool_title: metadata.and_then(|metadata| metadata.tool_title.clone()),
-        tool_description: metadata.and_then(|metadata| metadata.tool_description.clone()),
-        annotations: metadata
-            .and_then(|metadata| metadata.annotations.as_ref())
-            .map(|annotations| GuardianMcpAnnotations {
-                destructive_hint: annotations.destructive_hint,
-                open_world_hint: annotations.open_world_hint,
-                read_only_hint: annotations.read_only_hint,
-            }),
-        prompt_permissions: None,
-    }
 }
 
 fn app_tool_policy(

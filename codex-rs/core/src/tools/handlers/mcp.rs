@@ -2,15 +2,11 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 use std::time::Instant;
 
-use crate::context::NodeReplReviewEvidence;
-use crate::context::NodeReplReviewEvidenceMode;
-use crate::context::node_repl_review_evidence_mode;
 use crate::function_tool::FunctionCallError;
 use crate::mcp_tool_call::handle_mcp_tool_call;
 use crate::original_image_detail::can_request_original_image_detail;
 use crate::session::session::Session;
 use crate::tools::context::McpToolOutput;
-use crate::tools::context::ToolCallSource;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 use crate::tools::context::ToolOutput;
@@ -26,8 +22,6 @@ use crate::tools::registry::ToolExecutor;
 use crate::tools::registry::ToolTelemetryTags;
 use codex_extension_api::McpToolContext;
 use codex_mcp::ToolInfo;
-use codex_protocol::mcp::is_node_repl_backed_connector;
-use codex_protocol::user_input::UserInput;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
@@ -36,8 +30,6 @@ use codex_tools::ToolSearchSourceInfo;
 use codex_tools::ToolSpec;
 use codex_tools::agent_plugin_mcp_tool_to_responses_api_tool;
 use codex_tools::mcp_tool_to_responses_api_tool;
-use codex_utils_image::PromptImageMode;
-use codex_utils_image::load_data_url_for_prompt_uncached;
 use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_string::take_bytes_at_char_boundary;
 use futures::future::BoxFuture;
@@ -366,120 +358,6 @@ impl CoreToolRuntime for McpHandler {
             .services
             .executed_tool_calls
             .record_accepted_result(&invocation.source, &invocation.call_id, result);
-        let ToolCallSource::CodeMode { cell_id, .. } = &invocation.source else {
-            return;
-        };
-        let evidence_mode = node_repl_review_evidence_mode(&invocation.turn);
-        let image_capture_enabled = invocation
-            .session
-            .services
-            .thread_extension_data
-            .get::<NodeReplReviewEvidence>()
-            .is_some_and(|evidence| evidence.image_capture_enabled());
-        if !is_node_repl_backed_connector(
-            &self.definition.tool_info.server_name,
-            self.definition.tool_info.connector_id.as_deref(),
-        ) || !result.success_for_logging()
-            || evidence_mode == NodeReplReviewEvidenceMode::Disabled && !image_capture_enabled
-        {
-            return;
-        }
-
-        let result = result.code_mode_result(&invocation.payload);
-        let Some(content) = result.get("content").and_then(Value::as_array) else {
-            return;
-        };
-        let is_encrypted = |item: &Value| {
-            item.get("_meta")
-                .and_then(|meta| meta.get("codex/encryptedContent"))
-                .and_then(Value::as_bool)
-                == Some(true)
-        };
-        let mut captured_image_bytes = 0_usize;
-        let mut items = content
-            .iter()
-            .filter_map(|item| {
-                if is_encrypted(item) {
-                    return None;
-                }
-                match item.get("type").and_then(Value::as_str) {
-                    Some("text") => item
-                        .get("text")
-                        .and_then(Value::as_str)
-                        .filter(|text| !text.trim().is_empty())
-                        .map(|text| UserInput::Text {
-                            text: text.to_string(),
-                            text_elements: Vec::new(),
-                        }),
-                    Some("image")
-                        if evidence_mode == NodeReplReviewEvidenceMode::Multimodal
-                            || image_capture_enabled =>
-                    {
-                        let payload = item.get("data").and_then(Value::as_str)?;
-                        let mime_type = item.get("mimeType").and_then(Value::as_str)?;
-                        if payload.is_empty()
-                            || !mime_type
-                                .get(..6)
-                                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("image/"))
-                        {
-                            return None;
-                        }
-                        let image_bytes = "data:;base64,"
-                            .len()
-                            .saturating_add(mime_type.len())
-                            .saturating_add(payload.len());
-                        let next_image_bytes = captured_image_bytes.saturating_add(image_bytes);
-                        if next_image_bytes > NodeReplReviewEvidence::MAX_RETAINED_BYTES {
-                            return None;
-                        }
-                        let detail = item
-                            .get("_meta")
-                            .and_then(|meta| meta.get("codex/imageDetail"))
-                            .and_then(|detail| serde_json::from_value(detail.clone()).ok());
-                        let image_url =
-                            format!("data:{};base64,{payload}", mime_type.to_ascii_lowercase());
-                        load_data_url_for_prompt_uncached(&image_url, PromptImageMode::Original)
-                            .ok()?;
-                        captured_image_bytes = next_image_bytes;
-                        Some(UserInput::Image {
-                            image: codex_protocol::models::ImageReference::Inline { image_url },
-                            detail,
-                        })
-                    }
-                    _ => None,
-                }
-            })
-            .collect::<Vec<_>>();
-        if !items
-            .iter()
-            .any(|item| matches!(item, UserInput::Text { .. }))
-            && !content.iter().any(is_encrypted)
-            && let Some(content) = result.get("structuredContent")
-            && !content.is_null()
-            && let Ok(text) = serde_json::to_string(content)
-        {
-            items.insert(
-                /*index*/ 0,
-                UserInput::Text {
-                    text,
-                    text_elements: Vec::new(),
-                },
-            );
-        }
-        invocation
-            .session
-            .services
-            .thread_extension_data
-            .get_or_init(NodeReplReviewEvidence::default)
-            .record(
-                &format!(
-                    "{}.{}",
-                    self.definition.tool_info.server_name, self.definition.tool_info.tool.name
-                ),
-                cell_id,
-                &invocation.call_id,
-                items,
-            );
     }
 
     fn telemetry_tags(&self, _invocation: &ToolInvocation) -> ToolTelemetryTags {
@@ -692,7 +570,6 @@ mod tests {
                 tool_name: codex_tools::ToolName::namespaced("memory", "create_entities"),
                 source: ToolCallSource::Direct,
                 payload,
-                native_call: None,
                 environments: Default::default(),
             }),
             Some(PreToolUsePayload {
@@ -728,7 +605,6 @@ mod tests {
                 tool_name: codex_tools::ToolName::namespaced("mcp__foo", "exec_command"),
                 source: ToolCallSource::Direct,
                 payload,
-                native_call: None,
                 environments: Default::default(),
             }),
             Some(PreToolUsePayload {
@@ -760,7 +636,6 @@ mod tests {
                     tool_name: codex_tools::ToolName::namespaced("mcp__foo", "exec_command"),
                     source: ToolCallSource::Direct,
                     payload,
-                    native_call: None,
                     environments: Default::default(),
                 },
                 json!({ "message": "rewritten" }),
@@ -823,7 +698,6 @@ mod tests {
             tool_name: codex_tools::ToolName::namespaced("filesystem", "read_file"),
             source: ToolCallSource::Direct,
             payload,
-            native_call: None,
             environments: Default::default(),
         };
         assert_eq!(
@@ -864,7 +738,6 @@ mod tests {
                 call_id: invocation.call_id.clone(),
                 payload: invocation.payload.clone(),
                 encrypted_function_args: None,
-                native_call: None,
             },
             &invocation.source,
             &invocation.step_context,

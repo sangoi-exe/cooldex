@@ -268,14 +268,12 @@ async fn managed_deny_read_requirements_follow_thread_permission_updates() -> Re
 }
 
 #[tokio::test]
-async fn managed_guardian_v1_requirements_disable_guardian_v2() -> Result<()> {
-    let server = start_mock_server().await;
-
-    for (requirements, guardian_v2_enabled) in [
-        (r#"allowed_approvals_reviewers = ["auto_review"]"#, false),
+async fn managed_review_requirements_preserve_guardian_approval_feature() -> Result<()> {
+    for (requirements, enabled) in [
+        (r#"allowed_approvals_reviewers = ["auto_review"]"#, true),
         (
             r#"allowed_approvals_reviewers = ["guardian_subagent"]"#,
-            false,
+            true,
         ),
         (
             r#"allowed_approvals_reviewers = ["auto_review", "user"]"#,
@@ -283,21 +281,22 @@ async fn managed_guardian_v1_requirements_disable_guardian_v2() -> Result<()> {
         ),
         ("[features]\nguardian_approval = true\n", true),
         ("[features]\nauto_review = true\n", true),
+        ("[features]\nauto_review = false\n", false),
     ] {
-        let mut builder = test_codex()
-            .with_pre_build_hook(|home| {
-                std::fs::write(home.join("config.toml"), "[features]\nguardianv2 = true\n")
-                    .expect("Guardian v2 configuration should be written");
-            })
-            .with_cloud_config_bundle(
+        let home = TempDir::new()?;
+        let config = ConfigBuilder::default()
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .codex_home(home.path().to_path_buf())
+            .fallback_cwd(Some(home.path().to_path_buf()))
+            .cloud_config_bundle(
                 CloudConfigBundleFixture::loader_with_enterprise_requirement(requirements),
-            );
-        let test = builder.build_with_auto_env(&server).await?;
+            )
+            .build()
+            .await?;
 
-        assert!(test.config.features.enabled(Feature::GuardianApproval));
         assert_eq!(
-            test.config.features.enabled(Feature::GuardianV2),
-            guardian_v2_enabled,
+            config.features.enabled(Feature::GuardianApproval),
+            enabled,
             "{requirements}"
         );
     }

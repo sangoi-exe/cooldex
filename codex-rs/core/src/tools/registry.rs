@@ -390,19 +390,10 @@ pub(crate) struct PostToolUsePayload {
     pub(crate) tool_response: Value,
 }
 
-/// Captured with the tool plan; review runs after hooks using the rewritten arguments.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub(crate) enum NativeReview {
-    #[default]
-    Disabled,
-    Required,
-}
-
-/// A tool runtime together with its effective exposure and review policy for the current step.
+/// A tool runtime together with its effective exposure for the current step.
 pub(crate) struct RegisteredTool {
     pub(crate) runtime: Arc<dyn CoreToolRuntime>,
     pub(crate) exposure: ToolExposure,
-    pub(crate) native_review: NativeReview,
     /// Per-step description override; never written back to a shared runtime.
     pub(crate) model_spec: Option<Arc<ToolSpec>>,
 }
@@ -476,7 +467,6 @@ impl ToolRegistry {
         RegisteredTool {
             runtime,
             exposure,
-            native_review: NativeReview::Disabled,
             model_spec,
         }
     }
@@ -523,21 +513,11 @@ impl ToolRegistry {
         runtime: Arc<dyn CoreToolRuntime>,
         exposure: ToolExposure,
     ) {
-        self.register_trusted_with_native_review(runtime, exposure, NativeReview::Disabled);
-    }
-
-    pub(crate) fn register_trusted_with_native_review(
-        &mut self,
-        runtime: Arc<dyn CoreToolRuntime>,
-        exposure: ToolExposure,
-        native_review: NativeReview,
-    ) {
         let tool_name = runtime.tool_name().with_default_namespace();
         if !self.tool_policy.allows(&tool_name) {
             return;
         }
-        let mut tool = self.prepare_tool(runtime, exposure);
-        tool.native_review = native_review;
+        let tool = self.prepare_tool(runtime, exposure);
         match self.tools.entry(tool_name) {
             Entry::Vacant(entry) => {
                 entry.insert(tool);
@@ -875,22 +855,7 @@ impl ToolRegistry {
             Err(PreToolUseError::Cancelled(err)) => return Err(err),
         }
 
-        if let Some(assessment) = &invocation.step_context.serving_assessment {
-            let mut assessment = assessment.as_ref().clone();
-            match crate::guardian::tool_permission_context(&invocation) {
-                Ok(permissions) => assessment.authorization.permissions = permissions,
-                Err(_) => assessment.requires_review = true,
-            }
-            Arc::make_mut(&mut invocation.step_context).serving_assessment =
-                Some(Arc::new(assessment));
-        }
-
-        if registered_tool.native_review == NativeReview::Required
-            && let Err(err) = super::review_native_tool_call(&invocation).await
-        {
-            return Err(fail_before_execution(&invocation, err).await);
-        }
-
+        // Merge-safety anchor: ordinary native dispatch does not call the retired Guardian evaluator.
         let invocation_guard = reservation.activate(&invocation);
         if tool.mcp_server_name().is_none() {
             notify_tool_start(&invocation, /*mcp_tool*/ None)
@@ -1114,13 +1079,9 @@ pub(crate) async fn apply_pre_tool_use(
         PreToolUseHookResult::Continue {
             updated_input: Some(input),
         } => {
-            let mut updated = tool
+            *invocation = tool
                 .with_updated_hook_input(invocation.clone(), input)
                 .map_err(PreToolUseError::Failed)?;
-            if updated.payload != invocation.payload {
-                Arc::make_mut(&mut updated.step_context).serving_assessment = None;
-            }
-            *invocation = updated;
             Ok(())
         }
     }

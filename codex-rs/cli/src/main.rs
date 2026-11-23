@@ -1123,9 +1123,6 @@ async fn dispatch_cli(
         interactive.no_daemon |= options.no_daemon;
     }
     let root_strict_config = interactive.strict_config;
-    interactive
-        .shared
-        .take_auto_review_config_overrides(&mut root_config_overrides);
     reject_root_strict_config_for_subcommand(root_strict_config, &subcommand)?;
     if let Some(subcommand) = subcommand.as_ref() {
         profile_v2_for_subcommand(&interactive, subcommand)?;
@@ -2876,6 +2873,7 @@ fn finalize_session_archive_interactive(
 /// Merge flags provided to runtime wrapper commands so they take precedence over any root-level
 /// flags. Only overrides fields explicitly set on the subcommand-scoped CLI. Also appends
 /// `-c key=value` overrides with highest precedence.
+// Merge-safety anchor: wrapper merging must not derive approval overrides from a retired Guardian shortcut.
 fn merge_interactive_cli_flags(interactive: &mut TuiCli, subcommand_cli: TuiCli) {
     let TuiCli {
         shared,
@@ -2885,19 +2883,13 @@ fn merge_interactive_cli_flags(interactive: &mut TuiCli, subcommand_cli: TuiCli)
         no_alt_screen,
         no_daemon,
         prompt,
-        mut config_overrides,
+        config_overrides,
         ..
     } = subcommand_cli;
-    let subcommand_auto_review = shared.auto_review;
     interactive
         .shared
         .apply_subcommand_overrides(shared.into_inner());
-    interactive
-        .shared
-        .take_auto_review_config_overrides(&mut config_overrides);
-    if subcommand_auto_review {
-        interactive.approval_policy = None;
-    } else if let Some(approval) = approval_policy {
+    if let Some(approval) = approval_policy {
         interactive.approval_policy = Some(approval);
     }
     if web_search {
@@ -3073,17 +3065,13 @@ enabled = true
         let cli = MultitoolCli::try_parse_from(args).expect("parse");
         let MultitoolCli {
             psp,
-            mut interactive,
+            interactive,
             config_overrides: mut root_overrides,
             subcommand,
             feature_toggles: _,
             remote: _,
         } = cli;
         apply_runtime_psp_override(psp, &mut root_overrides);
-        interactive
-            .shared
-            .take_auto_review_config_overrides(&mut root_overrides);
-
         let Subcommand::Resume(ResumeCommand {
             session_id,
             last,
@@ -3112,17 +3100,13 @@ enabled = true
         let cli = MultitoolCli::try_parse_from(args).expect("parse");
         let MultitoolCli {
             psp,
-            mut interactive,
+            interactive,
             config_overrides: mut root_overrides,
             subcommand,
             feature_toggles: _,
             remote: _,
         } = cli;
         apply_runtime_psp_override(psp, &mut root_overrides);
-        interactive
-            .shared
-            .take_auto_review_config_overrides(&mut root_overrides);
-
         let Subcommand::Fork(ForkCommand {
             session_id,
             last,
@@ -3141,17 +3125,12 @@ enabled = true
     fn finalize_exec_from_args(args: &[&str]) -> ExecCli {
         let mut cli = MultitoolCli::try_parse_from(args).expect("parse");
         apply_runtime_psp_override(cli.psp, &mut cli.config_overrides);
-        cli.interactive
-            .shared
-            .take_auto_review_config_overrides(&mut cli.config_overrides);
         let Some(Subcommand::Exec(mut exec)) = cli.subcommand else {
             panic!("expected exec subcommand");
         };
         exec.shared
             .inherit_exec_root_options(&cli.interactive.shared);
         prepend_config_flags(&mut exec.config_overrides, cli.config_overrides);
-        exec.shared
-            .take_auto_review_config_overrides(&mut exec.config_overrides);
         exec
     }
 
@@ -3470,154 +3449,86 @@ enabled = true
     }
 
     #[test]
-    fn approve_for_me_configures_interactive_mode() {
+    fn retired_automatic_review_flags_are_rejected() {
         for flag in ["--approve-for-me", "--not-so-yolo"] {
-            let mut cli = MultitoolCli::try_parse_from(["codex", flag]).expect("parse flag");
-
-            assert!(cli.interactive.auto_review);
-            cli.interactive
-                .shared
-                .take_auto_review_config_overrides(&mut cli.interactive.config_overrides);
-            assert_eq!(
-                cli.interactive.config_overrides.raw_overrides,
-                vec![
-                    r#"approvals_reviewer="auto_review""#.to_string(),
-                    r#"approval_policy="on-request""#.to_string(),
-                    r#"sandbox_mode="workspace-write""#.to_string(),
-                ]
-            );
-            assert!(!cli.interactive.auto_review);
+            for args in [
+                vec!["codex", flag],
+                vec!["codex", flag, "exec", "summarize"],
+                vec!["codex", "exec", flag, "summarize"],
+                vec!["codex", "resume", flag],
+                vec!["codex", "fork", flag],
+            ] {
+                let error = config_override_args::try_parse_from(args.clone())
+                    .expect_err("retired flag should be rejected");
+                assert_eq!(
+                    error.kind(),
+                    clap::error::ErrorKind::UnknownArgument,
+                    "{args:?}"
+                );
+            }
         }
     }
 
     #[test]
-    fn not_so_yolo_alias_is_hidden_from_help() {
-        for args in [&["codex", "--help"][..], &["codex", "exec", "--help"][..]] {
-            let help = help_from_args(args);
-
-            assert!(!help.contains("--not-so-yolo"), "{help}");
-        }
-    }
-
-    #[test]
-    fn approve_for_me_defaults_propagate_from_root_to_exec() {
-        let exec = finalize_exec_from_args(&["codex", "--approve-for-me", "exec", "summarize"]);
-
-        assert_eq!(
-            exec.config_overrides.raw_overrides,
-            vec![
-                r#"approvals_reviewer="auto_review""#.to_string(),
-                r#"approval_policy="on-request""#.to_string(),
-                r#"sandbox_mode="workspace-write""#.to_string(),
-            ]
-        );
-        assert!(exec.sandbox_mode.is_none());
-    }
-
-    #[test]
-    fn later_exec_sandbox_partially_overrides_approve_for_me() {
+    fn exec_sandbox_subcommand_option_overrides_root() {
         let exec = finalize_exec_from_args(&[
             "codex",
-            "--approve-for-me",
-            "exec",
             "--sandbox",
             "read-only",
+            "exec",
+            "--sandbox",
+            "workspace-write",
         ]);
+
+        assert_matches!(
+            exec.sandbox_mode,
+            Some(codex_utils_cli::SandboxModeCliArg::WorkspaceWrite)
+        );
+        assert!(exec.config_overrides.raw_overrides.is_empty());
+    }
+
+    #[test]
+    fn exec_inherits_root_sandbox() {
+        let exec = finalize_exec_from_args(&["codex", "--sandbox", "read-only", "exec"]);
 
         assert_matches!(
             exec.sandbox_mode,
             Some(codex_utils_cli::SandboxModeCliArg::ReadOnly)
         );
-        assert_eq!(
-            exec.config_overrides.raw_overrides,
-            vec![
-                r#"approvals_reviewer="auto_review""#.to_string(),
-                r#"approval_policy="on-request""#.to_string(),
-                r#"sandbox_mode="workspace-write""#.to_string(),
-            ]
-        );
     }
 
     #[test]
-    fn later_approve_for_me_overrides_root_exec_sandbox() {
-        let exec = finalize_exec_from_args(&[
-            "codex",
-            "--sandbox",
-            "read-only",
-            "exec",
-            "--approve-for-me",
-        ]);
-
-        assert!(exec.sandbox_mode.is_none());
-        assert_eq!(
-            exec.config_overrides.raw_overrides,
-            vec![
-                r#"approvals_reviewer="auto_review""#.to_string(),
-                r#"approval_policy="on-request""#.to_string(),
-                r#"sandbox_mode="workspace-write""#.to_string(),
-            ]
+    fn exec_subcommand_sandbox_and_bypass_override_root_modes() {
+        let sandbox =
+            finalize_exec_from_args(&["codex", "--yolo", "exec", "--sandbox", "read-only"]);
+        assert_matches!(
+            sandbox.sandbox_mode,
+            Some(codex_utils_cli::SandboxModeCliArg::ReadOnly)
         );
+        assert!(!sandbox.dangerously_bypass_approvals_and_sandbox);
+
+        let bypass =
+            finalize_exec_from_args(&["codex", "--sandbox", "read-only", "exec", "--yolo"]);
+        assert!(bypass.sandbox_mode.is_none());
+        assert!(bypass.dangerously_bypass_approvals_and_sandbox);
     }
 
     #[test]
-    fn later_resume_approval_policy_partially_overrides_approve_for_me() {
+    fn resume_approval_policy_subcommand_option_overrides_root() {
         let interactive = finalize_resume_from_args(&[
             "codex",
-            "--approve-for-me",
-            "resume",
             "--ask-for-approval",
             "never",
+            "resume",
+            "--ask-for-approval",
+            "on-request",
         ]);
 
         assert_matches!(
             interactive.approval_policy,
-            Some(codex_utils_cli::ApprovalModeCliArg::Never)
+            Some(codex_utils_cli::ApprovalModeCliArg::OnRequest)
         );
-        assert_eq!(
-            interactive.config_overrides.raw_overrides,
-            vec![
-                r#"approvals_reviewer="auto_review""#.to_string(),
-                r#"approval_policy="on-request""#.to_string(),
-                r#"sandbox_mode="workspace-write""#.to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn later_approve_for_me_overrides_root_tui_approval_policy() {
-        let interactive = finalize_resume_from_args(&[
-            "codex",
-            "--ask-for-approval",
-            "never",
-            "resume",
-            "--approve-for-me",
-        ]);
-
-        assert!(interactive.approval_policy.is_none());
-        assert_eq!(
-            interactive.config_overrides.raw_overrides,
-            vec![
-                r#"approvals_reviewer="auto_review""#.to_string(),
-                r#"approval_policy="on-request""#.to_string(),
-                r#"sandbox_mode="workspace-write""#.to_string(),
-            ]
-        );
-    }
-
-    #[test]
-    fn approve_for_me_conflicts_with_explicit_interactive_permissions() {
-        for conflicting_args in [
-            vec!["--sandbox", "read-only"],
-            vec!["--ask-for-approval", "on-request"],
-            vec!["--dangerously-bypass-approvals-and-sandbox"],
-        ] {
-            let mut args = vec!["codex", "--approve-for-me"];
-            args.extend(conflicting_args);
-
-            let error =
-                MultitoolCli::try_parse_from(args).expect_err("permission flags should conflict");
-            assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
-        }
+        assert!(interactive.config_overrides.raw_overrides.is_empty());
     }
 
     fn app_server_from_args(args: &[&str]) -> AppServerCommand {

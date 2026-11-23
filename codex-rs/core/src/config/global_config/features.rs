@@ -2,15 +2,12 @@
 
 use anyhow::Context;
 use anyhow::bail;
-use codex_config::GuardianPolicyLoader;
 use codex_config::config_toml::ConfigToml;
 use codex_features::ComputerUseConfigToml;
 use codex_features::Feature;
 use codex_features::FeatureToml;
 use codex_features::Features;
 use codex_features::FeaturesToml;
-use codex_features::GuardianV2ConfigToml;
-use codex_features::GuardianV2ReviewScopeConfigToml;
 use codex_features::RolloutBudgetConfigToml;
 use codex_features::RuntimeAuthMode;
 use codex_features::SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT;
@@ -49,11 +46,6 @@ fn classify(option: &FixedOption) -> anyhow::Result<Policy> {
         ["features", name] => return scalar(option, name),
         ["features", "token_budget", field] => token_budget_policy(option, field)?,
         ["features", "current_time_reminder", field] => current_time_policy(option, field)?,
-        [
-            "features",
-            "guardianv2",
-            "async_classifier_mode" | "free_guardian" | "thread_context",
-        ] => excluded("This compatibility setting is ignored by Guardian."),
         ["features", "multi_agent_v2", "usage_hint_enabled"] => {
             excluded("This compatibility setting is ignored.")
         }
@@ -63,7 +55,6 @@ fn classify(option: &FixedOption) -> anyhow::Result<Policy> {
             | "code_mode"
             | "code_mode_host"
             | "computer_use"
-            | "guardianv2"
             | "guardianv3"
             | "multi_agent_v2"
             | "network_proxy"
@@ -96,9 +87,6 @@ fn classify(option: &FixedOption) -> anyhow::Result<Policy> {
             active(CodeModeConfig::default().disable_in_process_fallback)
         }
         ["features", "computer_use", field] => computer_use_policy(field)?,
-        ["features", "guardianv2", field] => guardian_policy(field)?,
-        ["features", "guardianv2", "review_scope", field] => guardian_scope_policy(field)?,
-        ["features", "guardianv2", "transcript", field] => guardian_transcript_policy(field)?,
         ["features", "multi_agent_v2", field] => multi_agent_policy(field)?,
         ["features", "multi_agent_v2", "message_board_remote", field] => {
             remote_board_policy(field)?
@@ -257,70 +245,6 @@ fn computer_use_policy(field: &str) -> anyhow::Result<Policy> {
         )?),
         _ => bail!("unclassified computer use field: {field}"),
     })
-}
-
-fn guardian_policy(field: &str) -> anyhow::Result<Policy> {
-    let example = match field {
-        "transcript_mode" => {
-            return Ok(active(serialize(
-                codex_protocol::TranscriptFormat::default(),
-            )?));
-        }
-        "persist_scores" => return Ok(active(GuardianV2ConfigToml::DEFAULT_PERSIST_SCORES)),
-        "classifier_instructions" => toml::Value::String("Custom classifier instructions.".into()),
-        "review_threshold" => toml::Value::Float(0.5),
-        "reasoning_effort" => toml::Value::String("low".into()),
-        "async_classifier_conversation_token_limit"
-        | "max_action_tokens"
-        | "max_classifier_instruction_tokens"
-        | "max_parent_compaction_tokens"
-        | "max_tool_call_lag" => toml::Value::Integer(1_000),
-        "reuse_parent_compaction" => toml::Value::Boolean(true),
-        _ => bail!("unclassified Guardian field: {field}"),
-    };
-    Ok(commented(
-        example,
-        "Omission permits Guardian's model-owned or conditional default.",
-    ))
-}
-
-fn guardian_scope_policy(field: &str) -> anyhow::Result<Policy> {
-    let mut config = GuardianV2ConfigToml {
-        enabled: Some(true),
-        ..Default::default()
-    };
-    if field == "sandboxed_exec_commands" {
-        config.review_scope = Some(GuardianV2ReviewScopeConfigToml {
-            computer_use_only: Some(false),
-            ..Default::default()
-        });
-    }
-    let feature = FeatureToml::Config(config);
-    let policy = GuardianPolicyLoader::new(Some(&feature), &Default::default()).resolve(None);
-    let default = match field {
-        "computer_use_only" => policy.initial_cua_call,
-        "sandboxed_exec_commands" => policy.sandboxed_exec_commands,
-        _ => bail!("unclassified Guardian review scope field: {field}"),
-    }
-    .context("Guardian review scope default was not provided")?;
-    Ok(active(default))
-}
-
-fn guardian_transcript_policy(field: &str) -> anyhow::Result<Policy> {
-    let example = match field {
-        "sources" => toml::Value::Array(vec![toml::Value::String("tool_calls".into())]),
-        "include_images" => toml::Value::Boolean(true),
-        "max_message_entry_tokens"
-        | "max_message_transcript_tokens"
-        | "max_recent_non_user_entries"
-        | "max_tool_entry_tokens"
-        | "max_tool_transcript_tokens" => toml::Value::Integer(1_000),
-        _ => bail!("unclassified Guardian transcript field: {field}"),
-    };
-    Ok(commented(
-        example,
-        "Omission permits the selected model to supply this transcript setting.",
-    ))
 }
 
 fn multi_agent_policy(field: &str) -> anyhow::Result<Policy> {
@@ -615,9 +539,6 @@ mod tests {
             &["features", "remote_compaction_v2"][..],
             &["features", "transcript_v2"][..],
             &["features", "web_search_request"][..],
-            &["features", "guardianv2", "thread_context"][..],
-            &["features", "guardianv2", "async_classifier_mode"][..],
-            &["features", "guardianv2", "free_guardian"][..],
             &["features", "multi_agent_v2", "usage_hint_enabled"][..],
         ] {
             assert!(
@@ -625,11 +546,7 @@ mod tests {
                 "{parts:?}"
             );
         }
-        for feature in [
-            Feature::RemoteControl,
-            Feature::RemoteCompactionV2,
-            Feature::GuardianThreadContext,
-        ] {
+        for feature in [Feature::RemoteControl, Feature::RemoteCompactionV2] {
             let mut configured = Features::with_defaults();
             let before = configured.enabled(feature);
             configured.apply_map(&BTreeMap::from([(feature.key().to_string(), !before)]));

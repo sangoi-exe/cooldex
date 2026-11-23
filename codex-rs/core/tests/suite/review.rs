@@ -1,3 +1,4 @@
+use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::CodexThread;
 use codex_core::REVIEW_PROMPT;
 use codex_core::TurnInputRequest;
@@ -25,6 +26,7 @@ use codex_protocol::openai_models::ModelTokenBudgetConfig;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::ReasoningEffortPreset;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ENVIRONMENT_CONTEXT_OPEN_TAG;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExitedReviewModeEvent;
@@ -688,7 +690,7 @@ async fn review_uses_updated_turn_permissions_and_approval_policy() {
                 .features
                 .enable(Feature::TokenBudget)
                 .expect("token budget should be available");
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config
                 .permissions
@@ -973,6 +975,85 @@ async fn review_resolves_inherited_summary_preferences() -> anyhow::Result<()> {
             serde_json::json!(["gpt-5.4", "detailed"]),
             serde_json::json!(["gpt-5.4", "concise"]),
         ]
+    );
+    Ok(())
+}
+
+// Merge-safety anchor: independent code review remains available only when its selected model passes live admission.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_refuses_protected_review_model_but_allows_ordinary_review() -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let (server, request_log) =
+        start_responses_server_with_sse(completed_sse(), /*expected_requests*/ 1).await;
+    let requirements = "[auto_review]\nrequired_on_models = [\"protected-review\"]\n";
+    let protected = test_codex()
+        .with_cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(requirements),
+        )
+        .with_model("gpt-5.2")
+        .with_config(|config| {
+            config.review_model = Some("provider/protected-review".to_string());
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let submission_id = protected
+        .codex
+        .submit(Op::Review {
+            review_request: ReviewRequest {
+                target: ReviewTarget::Custom {
+                    instructions: "review the changes".to_string(),
+                },
+                user_facing_hint: None,
+            },
+        })
+        .await?;
+    let error = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let event = protected.codex.next_event().await.expect("review event");
+            match event.msg {
+                EventMsg::Error(error) => break (event.id, error),
+                EventMsg::EnteredReviewMode(_) => panic!("protected review entered review mode"),
+                _ => {}
+            }
+        }
+    })
+    .await?;
+    assert_eq!(error.0, submission_id);
+    assert_eq!(error.1.codex_error_info, Some(CodexErrorInfo::Other));
+    assert!(error.1.message.contains("provider/protected-review"));
+    assert!(error.1.message.contains("unavailable"));
+    assert!(request_log.requests().is_empty());
+
+    let ordinary = test_codex()
+        .with_cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(requirements),
+        )
+        .with_model("gpt-5.2")
+        .with_config(|config| {
+            config.review_model = Some("ordinary-review".to_string());
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    ordinary
+        .codex
+        .submit(Op::Review {
+            review_request: ReviewRequest {
+                target: ReviewTarget::Custom {
+                    instructions: "review the changes".to_string(),
+                },
+                user_facing_hint: None,
+            },
+        })
+        .await?;
+    let completed = wait_for_event(&ordinary.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    assert!(matches!(completed, EventMsg::TurnComplete(event) if event.error.is_none()));
+    assert_eq!(
+        request_log.single_request().body_json()["model"],
+        "ordinary-review"
     );
     Ok(())
 }

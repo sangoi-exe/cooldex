@@ -64,6 +64,10 @@ proxy_url = "http://127.0.0.1:43128"
         RuntimePermissionProfileOverride::from_config(app.chat_widget.config_ref()),
         before,
     );
+    assert_eq!(
+        app.runtime_approvals_reviewer_override,
+        Some(ApprovalsReviewer::AutoReview)
+    );
     assert!(
         app.agents_overview
             .requested_permission_profiles
@@ -105,6 +109,10 @@ proxy_url = "http://127.0.0.1:43128"
     );
     assert_eq!(app.chat_widget.config_ref().permissions.network, None);
     assert_eq!(app.config.permissions.network, None);
+    assert_eq!(
+        app.runtime_approvals_reviewer_override,
+        Some(ApprovalsReviewer::User)
+    );
     assert_eq!(
         app.runtime_permission_profile_override,
         Some(RuntimePermissionProfileOverride::from_config(&app.config))

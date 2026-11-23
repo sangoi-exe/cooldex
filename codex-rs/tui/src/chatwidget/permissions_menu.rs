@@ -18,37 +18,6 @@ pub(super) fn permission_preset_description(preset: &ApprovalPreset) -> &'static
     }
 }
 
-pub(crate) fn auto_review_available(config: &Config) -> bool {
-    cyber_model_approval_reviewer(config) == Some(ApprovalsReviewer::AutoReview)
-}
-
-pub(crate) fn cyber_model_approval_reviewer(config: &Config) -> Option<ApprovalsReviewer> {
-    let requirements = config.config_layer_stack.requirements();
-    if requirements
-        .approval_policy
-        .can_set(&AskForApproval::OnRequest.to_core())
-        .is_err()
-    {
-        return None;
-    }
-
-    let reviewer = if config.features.enabled(Feature::GuardianApproval)
-        && requirements
-            .approvals_reviewer
-            .can_set(&ApprovalsReviewer::AutoReview)
-            .is_ok()
-    {
-        ApprovalsReviewer::AutoReview
-    } else {
-        ApprovalsReviewer::User
-    };
-    requirements
-        .approvals_reviewer
-        .can_set(&reviewer)
-        .is_ok()
-        .then_some(reviewer)
-}
-
 impl ChatWidget {
     pub(super) fn try_select_permission_profile(
         &mut self,
@@ -57,19 +26,17 @@ impl ChatWidget {
         requested_approval_policy: Option<AskForApproval>,
         requested_reviewer: Option<ApprovalsReviewer>,
     ) -> bool {
-        let reviewer = match profile_id {
-            ":approve-for-me" if !self.config.features.enabled(Feature::GuardianApproval) => {
-                self.add_error_message(
-                    "Approve for me is unavailable. Run `/permissions` to see available profiles."
-                        .into(),
-                );
-                return false;
-            }
-            ":approve-for-me" => ApprovalsReviewer::AutoReview,
-            _ => ApprovalsReviewer::User,
-        };
+        if profile_id == ":approve-for-me"
+            || requested_reviewer == Some(ApprovalsReviewer::AutoReview)
+        {
+            self.add_error_message("Automatic approval review is no longer available.".into());
+            return false;
+        }
+        let explicit_human_mode = profile_id == ":ask-for-approval";
+        let approvals_reviewer =
+            requested_reviewer.or_else(|| explicit_human_mode.then_some(ApprovalsReviewer::User));
         let profile_id = match profile_id {
-            ":ask-for-approval" | ":approve-for-me" => BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
+            ":ask-for-approval" => BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
             id => id,
         };
         let Some(profile) = discovery
@@ -90,16 +57,6 @@ impl ChatWidget {
                 .as_ref()
                 .map(|preset| AskForApproval::from(preset.approval))
         });
-        let approvals_reviewer = requested_reviewer.or_else(|| preset.as_ref().map(|_| reviewer));
-        if approvals_reviewer == Some(ApprovalsReviewer::AutoReview)
-            && !self.config.features.enabled(Feature::GuardianApproval)
-        {
-            self.add_error_message(
-                "Approve for me is unavailable. Run `/permissions` to see available profiles."
-                    .into(),
-            );
-            return false;
-        }
         if let Some(reason) = discovery.disabled_reason(
             profile_id,
             approval_policy,
@@ -111,10 +68,10 @@ impl ChatWidget {
             return false;
         }
         let display_label = preset.as_ref().map_or(profile.id.as_str(), |preset| {
-            match (preset.id, approvals_reviewer) {
-                ("auto", Some(ApprovalsReviewer::AutoReview)) => APPROVE_FOR_ME_LABEL,
-                ("auto", _) => ASK_FOR_APPROVAL_LABEL,
-                _ => preset.label,
+            if preset.id == "auto" && approvals_reviewer == Some(ApprovalsReviewer::User) {
+                ASK_FOR_APPROVAL_LABEL
+            } else {
+                preset.label
             }
         });
         let selection = PermissionProfileSelection {
@@ -128,7 +85,6 @@ impl ChatWidget {
                 .permission_mode_actions(
                     &preset,
                     display_label.to_string(),
-                    approvals_reviewer.unwrap_or(reviewer),
                     /*profile_selection*/ Some(selection),
                     /*return_to_permissions*/ true,
                 )
@@ -176,25 +132,13 @@ impl ChatWidget {
             ":workspace",
             permission_preset_description(default).to_string(),
             AskForApproval::from(default.approval),
-            ApprovalsReviewer::User,
         )];
-        if self.config.features.enabled(Feature::GuardianApproval) {
-            items.push(self.builtin_permission_mode_selection_item(
-                &discovery,
-                default,
-                ":workspace",
-                AUTO_REVIEW_DESCRIPTION.to_string(),
-                AskForApproval::OnRequest,
-                ApprovalsReviewer::AutoReview,
-            ));
-        }
         items.push(self.builtin_permission_mode_selection_item(
             &discovery,
             full_access,
             BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS,
             permission_preset_description(full_access).to_string(),
             AskForApproval::from(full_access.approval),
-            ApprovalsReviewer::User,
         ));
         items.push(self.builtin_permission_mode_selection_item(
             &discovery,
@@ -202,7 +146,6 @@ impl ChatWidget {
             ":read-only",
             permission_preset_description(read_only).to_string(),
             AskForApproval::from(read_only.approval),
-            ApprovalsReviewer::User,
         ));
         items.extend(
             discovery
@@ -261,12 +204,11 @@ impl ChatWidget {
         id: &str,
         description: String,
         approval_policy: AskForApproval,
-        approvals_reviewer: ApprovalsReviewer,
     ) -> SelectionItem {
-        let label = match (preset.id, approvals_reviewer) {
-            ("auto", ApprovalsReviewer::AutoReview) => APPROVE_FOR_ME_LABEL,
-            ("auto", ApprovalsReviewer::User) => ASK_FOR_APPROVAL_LABEL,
-            _ => preset.label,
+        let label = if preset.id == "auto" {
+            ASK_FOR_APPROVAL_LABEL
+        } else {
+            preset.label
         };
         let active_profile_id = self
             .config
@@ -280,7 +222,7 @@ impl ChatWidget {
         let selection = PermissionProfileSelection {
             profile_id,
             approval_policy: Some(approval_policy),
-            approvals_reviewer: Some(approvals_reviewer),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
             display_label: label.to_string(),
         };
         SelectionItem {
@@ -297,11 +239,10 @@ impl ChatWidget {
                 },
                 |active| active == id,
             ) && current_approval == approval_policy
-                && current_reviewer == approvals_reviewer,
+                && current_reviewer == ApprovalsReviewer::User,
             actions: self.permission_mode_actions(
                 preset,
                 label.to_string(),
-                approvals_reviewer,
                 Some(selection),
                 /*return_to_permissions*/ true,
             ),
@@ -309,7 +250,7 @@ impl ChatWidget {
             disabled_reason: discovery.disabled_reason(
                 id,
                 Some(approval_policy),
-                Some(approvals_reviewer.into()),
+                Some(ApprovalsReviewer::User.into()),
             ),
             ..Default::default()
         }

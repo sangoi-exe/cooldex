@@ -47,7 +47,6 @@ async fn catalog_approval_headings_follow_selected_model() -> Result<()> {
             model.model_messages = Some(ModelMessages {
                 approvals: Some(ApprovalMessages {
                     request_permissions: Some(format!("# {label} permission requests")),
-                    auto_review_suffix: Some(format!("# {label} automatic review")),
                     ..Default::default()
                 }),
                 ..Default::default()
@@ -62,7 +61,7 @@ async fn catalog_approval_headings_follow_selected_model() -> Result<()> {
             config.workspace_roots = vec![config.cwd.clone()];
             config.base_instructions = Some("Help with the workspace.".to_string());
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config
                 .permissions
                 .set_permission_profile(PermissionProfile::read_only())
@@ -114,14 +113,8 @@ async fn catalog_approval_headings_follow_selected_model() -> Result<()> {
                 .collect::<Vec<_>>()
         })
         .collect::<Vec<_>>();
-    let first_headings = vec![
-        "# Model A permission requests",
-        "# Model A automatic review",
-    ];
-    let second_headings = vec![
-        "# Model B permission requests",
-        "# Model B automatic review",
-    ];
+    let first_headings = vec!["# Model A permission requests"];
+    let second_headings = vec!["# Model B permission requests"];
     assert_eq!(
         headings,
         vec![
@@ -136,7 +129,7 @@ async fn catalog_approval_headings_follow_selected_model() -> Result<()> {
         assert_eq!(&next[..previous.len()], previous);
     }
     insta::assert_snapshot!(context_snapshot::format_request_history_snapshot(
-        "Catalog permission-request and automatic-review headings follow the selected model. The switch appends new developer instructions after the prior reply and before the next user message; an unchanged follow-up preserves the full history without repeating instructions.",
+        "Catalog permission-request headings follow the selected model. The switch appends new developer instructions after the prior reply and before the next user message; an unchanged follow-up preserves the full history without repeating instructions.",
         &requests,
         &ContextSnapshotOptions::default().include_request_settings(),
     ));

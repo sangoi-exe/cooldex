@@ -1,16 +1,12 @@
-//! Checkpoint replay preserves retained evidence across migration and independent review rollback.
-//! A retired managed opt-out cannot disable capture or later checkpoint promotion.
+//! Checkpoint replay preserves retained evidence across compaction and rollback.
 
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use std::sync::Arc;
 
 use anyhow::Result;
-use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::CodexThread;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
-use codex_core::config::Constrained;
-use codex_core::context::GuardianContextMode;
 use codex_features::Feature;
 use codex_history::CodexHarnessMetadata;
 use codex_history::InitialHistory;
@@ -20,8 +16,6 @@ use codex_history::RolloutItem;
 use codex_history::VerifiedAnswer;
 use codex_history::VerifiedQuestionAnswer;
 use codex_login::CodexAuth;
-use codex_protocol::config_types::ApprovalsReviewer;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadHistoryMode;
@@ -176,26 +170,18 @@ async fn independent_history_resume_filters_rolled_back_sources(compaction: &str
     Ok(())
 }
 
-pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesRequest>> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_checkpoint_retains_evidence_across_compaction_and_resume() -> Result<()> {
+    skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let test = test_codex()
         .with_history_mode(ThreadHistoryMode::Paginated)
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
-        .with_cloud_config_bundle(
-            CloudConfigBundleFixture::loader_with_enterprise_requirement(
-                r#"
-[features]
-"guardianv2.thread_context" = false
-"#,
-            ),
-        )
         .with_model_info_override("gpt-5.5", |model| {
             model.comp_hash = Some("previous-model".to_owned());
-            model.auto_review_model_override = Some(model.slug.clone());
         })
         .with_model_info_override("gpt-5.6-luna", |model| {
             model.comp_hash = Some("current-model".to_owned());
-            model.auto_review_model_override = Some(model.slug.clone());
         })
         .with_model("gpt-5.5")
         .with_config(|config| {
@@ -208,8 +194,6 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
                 .enable(Feature::DefaultModeRequestUserInput)
                 .expect("enable user input");
             config.model_auto_compact_token_limit = Some(100_000);
-            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
         })
         .build_with_auto_env(&server)
         .await?;
@@ -221,8 +205,7 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
             responses::ev_completed(id),
         ])
     };
-    // Merge-safety anchor: a persisted `window_id` alone does not promote a pre-marker checkpoint out of Legacy mode.
-    // Pre-marker wire format, including an ordinary instruction recorded after the checkpoint.
+    // Merge-safety anchor: a legacy checkpoint's window identity must not discard its replacement history or suffix during replay.
     let history: Vec<RolloutItem> = serde_json::from_value(json!([
         {"type": "compacted", "payload": {
             "message": "old checkpoint",
@@ -238,13 +221,24 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
     ]))?;
     test.codex.ensure_rollout_materialized().await;
     test.codex.append_rollout_items(&history).await?;
-    let thread = resume(&test, &test.codex, history).await?;
-    assert_eq!(
-        GuardianContextMode::from_history(thread.conversation_history_snapshot().await.as_ref()),
-        GuardianContextMode::Legacy
+    let history = saved_history(&test, &test.codex).await?;
+    assert!(
+        history
+            .iter()
+            .any(|item| matches!(item, RolloutItem::Compacted(checkpoint)
+        if checkpoint.window_id.as_deref() == Some("019b3f6e-7a10-7cc3-8b6e-1d09e2f7a001")))
     );
+    let thread = resume(&test, &test.codex, history).await?;
+    let snapshot = thread.conversation_history_snapshot().await;
+    for id in ["old", "restriction"] {
+        assert!(
+            snapshot
+                .items()
+                .any(|item| item.id().is_some_and(|item_id| item_id.as_str() == id))
+        );
+    }
 
-    let answer = responses::mount_sse_sequence(
+    responses::mount_sse_sequence(
         &server,
         vec![
             responses::sse(vec![
@@ -255,7 +249,6 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
                 responses::ev_function_call(
                     "ask",
                     "request_user_input",
-                    // Keep the transcript independent of serde_json's preserve_order feature.
                     concat!(
                         r#"{"questions":[{"header":"Publish","id":"publish","options":["#,
                         r#"{"description":"Private repository only.","label":"Private"},"#,
@@ -292,14 +285,9 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
     finish_turn(&thread).await;
     let before_compaction = saved_history(&test, &thread).await?;
     let thread = resume(&test, &thread, before_compaction).await?;
-    assert_eq!(
-        GuardianContextMode::from_history(thread.conversation_history_snapshot().await.as_ref()),
-        GuardianContextMode::Legacy
-    );
-    let mut all_requests = answer.requests();
 
-    // Automatic compaction uses the previous model, whose checkpoint the new reviewer cannot read.
-    let compaction = responses::mount_sse_sequence(
+    // A model change compacts with the previous model before continuing with the new one.
+    responses::mount_sse_sequence(
         &server,
         vec![
             compact("cmp_previous_model"),
@@ -320,70 +308,20 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
         )
         .await?;
     finish_turn(&thread).await;
-    all_requests.extend(compaction.requests());
     let after = thread.conversation_history_snapshot().await;
     assert_eq!(
-        (
-            GuardianContextMode::from_history(after.as_ref()),
-            after
-                .latest_compaction()
-                .and_then(|checkpoint| checkpoint.model_hash)
-        ),
-        (GuardianContextMode::Legacy, Some("previous-model")),
+        after
+            .latest_compaction()
+            .and_then(|checkpoint| checkpoint.item.id())
+            .map(|id| id.as_str()),
+        Some("cmp_previous_model")
     );
 
-    // A real restart must preserve legacy review and the persisted answer for a mismatched hash.
-    let incompatible_history = saved_history(&test, &thread).await?;
-    let thread = resume(&test, &thread, incompatible_history).await?;
-    for (call_id, checkpoint) in [("resumed", None), ("after", Some("cmp_migrated"))] {
-        if let Some(checkpoint) = checkpoint {
-            let compaction = responses::mount_sse_once(&server, compact(checkpoint)).await;
-            thread.submit(Op::Compact).await?;
-            finish_turn(&thread).await;
-            all_requests.extend(compaction.requests());
-        }
-        assert_eq!(
-            GuardianContextMode::from_history(
-                thread.conversation_history_snapshot().await.as_ref()
-            ),
-            if checkpoint.is_some() {
-                GuardianContextMode::ThreadOwned
-            } else {
-                GuardianContextMode::Legacy
-            },
-        );
-        let followup = responses::mount_sse_sequence(
-            &server,
-            vec![
-                responses::sse(vec![
-                    responses::ev_function_call(
-                        call_id,
-                        "exec_command",
-                        r#"{"cmd":"exit 0","sandbox_permissions":"require_escalated"}"#,
-                    ),
-                    responses::ev_completed(&format!("{call_id}-action")),
-                ]),
-                responses::sse(vec![
-                    responses::ev_assistant_message(
-                        &format!("{call_id}-decision"),
-                        // Exercise review without starting processes on the shared executor.
-                        r#"{"outcome":"deny"}"#,
-                    ),
-                    responses::ev_completed(&format!("{call_id}-review")),
-                ]),
-                responses::sse(vec![responses::ev_completed(&format!("{call_id}-done"))]),
-            ],
-        )
-        .await;
-        thread
-            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-                text: "Run another check after compaction.".to_owned(),
-                text_elements: Vec::new(),
-            }]))
-            .await?;
-        finish_turn(&thread).await;
-        all_requests.extend(followup.requests());
-    }
+    let after_model_change = saved_history(&test, &thread).await?;
+    let thread = resume(&test, &thread, after_model_change).await?;
+    responses::mount_sse_once(&server, compact("cmp_migrated")).await;
+    thread.submit(Op::Compact).await?;
+    finish_turn(&thread).await;
     let after_compaction = saved_history(&test, &thread).await?;
     let expected_answer = VerifiedAnswer {
         turn_id: question.turn_id,
@@ -396,6 +334,23 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
     // The answer has survived suffix replay, both compactions, and checkpoint replay.
     let thread = resume(&test, &thread, after_compaction).await?;
     let history = thread.conversation_history_snapshot().await;
+    assert_eq!(
+        history
+            .latest_compaction()
+            .and_then(|checkpoint| checkpoint.item.id())
+            .map(|id| id.as_str()),
+        Some("cmp_migrated")
+    );
+    assert!(
+        history
+            .retained_context()
+            .expect("retained context")
+            .ordered_entries()
+            .any(|(_, entry)| {
+                matches!(entry, codex_history::RetainedContextEntry::UserMessage(message)
+            if message.text == "Keep the working tree unchanged.")
+            })
+    );
     assert!(
         history
             .retained_context()
@@ -412,20 +367,7 @@ pub(super) async fn migration_scenario() -> Result<Vec<responses::ResponsesReque
         .expect("retained answer evidence")
         .verified_answers()
         .collect::<Vec<_>>();
-    assert_eq!(
-        (
-            GuardianContextMode::from_history(history.as_ref()),
-            history
-                .latest_compaction()
-                .and_then(|checkpoint| checkpoint.model_hash),
-            answers,
-        ),
-        (
-            GuardianContextMode::ThreadOwned,
-            Some("current-model"),
-            vec![&expected_answer]
-        ),
-    );
+    assert_eq!(answers, vec![&expected_answer]);
     thread.shutdown_and_wait().await?;
-    Ok(all_requests)
+    Ok(())
 }

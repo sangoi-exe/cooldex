@@ -130,7 +130,7 @@ async fn system_alias_patch_creates_multiple_files_and_missing_parents_without_r
     let server = start_mock_server().await;
     let test = test_codex()
         .with_config(|config| {
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config
                 .permissions
                 .approval_policy
@@ -175,9 +175,6 @@ async fn system_alias_patch_creates_multiple_files_and_missing_parents_without_r
             EventMsg::PatchApplyBegin(begin) => auto_approved = Some(begin.auto_approved),
             EventMsg::ApplyPatchApprovalRequest(event) => {
                 panic!("unexpected approval: {}", event.call_id)
-            }
-            EventMsg::GuardianAssessment(_) => {
-                panic!("permitted temp patch should not reach Guardian")
             }
             EventMsg::TurnComplete(_) => break,
             _ => {}

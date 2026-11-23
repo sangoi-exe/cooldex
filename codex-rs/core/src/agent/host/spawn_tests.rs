@@ -54,7 +54,6 @@ async fn spawn_call(parent: &CodexThread) -> anyhow::Result<ToolInvocation> {
         payload: ToolPayload::Function {
             arguments: "{}".into(),
         },
-        native_call: None,
         environments: Default::default(),
     })
 }

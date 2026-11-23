@@ -22,8 +22,7 @@ pub enum SlashCommand {
     #[strum(serialize = "setup-default-sandbox")]
     ElevateSandbox,
     Experimental,
-    #[strum(to_string = "approve")]
-    AutoReview,
+    // Merge-safety anchor: Guardian denial retries and /approve remain retired; /review stays independent.
     Memories,
     // Merge-safety anchor: /import stays retired while ordinary skills and plugin commands remain available.
     Skills,
@@ -150,7 +149,6 @@ impl SlashCommand {
             SlashCommand::Vim => "toggle Vim mode for the composer",
             SlashCommand::ElevateSandbox => "set up elevated agent sandbox",
             SlashCommand::Experimental => "toggle experimental features",
-            SlashCommand::AutoReview => "approve one retry of a recent auto-review denial",
             SlashCommand::Memories => "configure memory use and generation",
             SlashCommand::Mcp => "list MCP tools; use /mcp verbose or /mcp login <name>",
             SlashCommand::Apps => "manage apps",
@@ -297,7 +295,6 @@ impl SlashCommand {
             | SlashCommand::Plugins
             | SlashCommand::Title
             | SlashCommand::Statusline
-            | SlashCommand::AutoReview
             | SlashCommand::Feedback
             | SlashCommand::Ide
             | SlashCommand::Quit
@@ -376,11 +373,13 @@ mod tests {
     }
 
     #[test]
-    fn auto_review_command_is_approve() {
-        assert_eq!(SlashCommand::AutoReview.command(), "approve");
-        assert_eq!(
-            SlashCommand::from_str("approve"),
-            Ok(SlashCommand::AutoReview)
+    fn approve_is_not_a_builtin_command_but_review_remains_available() {
+        assert!(SlashCommand::from_str("approve").is_err());
+        assert!(
+            !super::built_in_slash_commands()
+                .iter()
+                .any(|(name, _)| *name == "approve")
         );
+        assert_eq!(SlashCommand::from_str("review"), Ok(SlashCommand::Review));
     }
 }

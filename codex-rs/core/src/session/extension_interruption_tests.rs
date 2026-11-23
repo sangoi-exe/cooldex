@@ -48,7 +48,7 @@ async fn interrupt_with_warning_exports_turn_profile_under_caller_span() -> anyh
         .await;
     drop(turn.turn_timing_state.begin_sampling());
     turn.turn_timing_state.record_sampling_retry();
-    // Guardian uses this detached abort path rather than submitting Op::Interrupt.
+    // Exercise the detached abort path rather than submitting Op::Interrupt.
     session
         .interrupt_turn_with_warning(
             &turn.sub_id,

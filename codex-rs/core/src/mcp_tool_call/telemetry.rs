@@ -55,7 +55,7 @@ impl McpCallMetricOutcome {
             error_type: Some("approval"),
             error_code: Some("cancelled".to_string()),
             approval_source: Some(match source {
-                Some(ApprovalResolutionSource::Guardian) => "guardian",
+                Some(ApprovalResolutionSource::Config) => "config",
                 Some(ApprovalResolutionSource::User) => "user",
                 Some(ApprovalResolutionSource::Hook) => "hook",
                 None => "unknown",

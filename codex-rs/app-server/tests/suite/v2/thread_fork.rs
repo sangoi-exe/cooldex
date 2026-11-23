@@ -332,14 +332,15 @@ async fn thread_fork_creates_new_thread_and_emits_started() -> Result<()> {
     Ok(())
 }
 
+// Merge-safety anchor: fork restores historical reviewer settings but refuses unavailable live review.
 #[tokio::test]
-async fn thread_fork_preserves_persisted_approvals_reviewer() -> Result<()> {
-    assert_thread_fork_preserves_persisted_approvals_reviewer(ThreadHistoryMode::Legacy).await
+async fn thread_fork_rejects_historical_auto_reviewer() -> Result<()> {
+    assert_thread_fork_rejects_historical_auto_reviewer(ThreadHistoryMode::Legacy).await
 }
 
 #[tokio::test]
-async fn paginated_thread_fork_preserves_persisted_approvals_reviewer() -> Result<()> {
-    assert_thread_fork_preserves_persisted_approvals_reviewer(ThreadHistoryMode::Paginated).await
+async fn paginated_thread_fork_rejects_historical_auto_reviewer() -> Result<()> {
+    assert_thread_fork_rejects_historical_auto_reviewer(ThreadHistoryMode::Paginated).await
 }
 
 #[tokio::test]
@@ -451,12 +452,14 @@ async fn thread_fork_preserves_persisted_permission_profile_and_honors_overrides
     Ok(())
 }
 
-async fn assert_thread_fork_preserves_persisted_approvals_reviewer(
+async fn assert_thread_fork_rejects_historical_auto_reviewer(
     history_mode: ThreadHistoryMode,
 ) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
-    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config("approvals_reviewer = \"user\"")
+        .write(codex_home.path())?;
 
     let (source_thread_id, source_turn_id, rollout_path) = {
         let mut mcp = TestAppServer::builder()
@@ -477,6 +480,7 @@ async fn assert_thread_fork_preserves_persisted_approvals_reviewer(
         )
         .await??;
         let ThreadStartResponse { thread, .. } = to_response(start_resp)?;
+        assert_eq!(thread.history_mode, history_mode);
 
         let turn_id = mcp
             .send_turn_start_request(TurnStartParams {
@@ -504,11 +508,10 @@ async fn assert_thread_fork_preserves_persisted_approvals_reviewer(
             .send_turn_start_request(TurnStartParams {
                 thread_id: thread.id.clone(),
                 input: vec![UserInput::Text {
-                    text: "switch to auto-review".to_string(),
+                    text: "switch permissions".to_string(),
                     text_elements: Vec::new(),
                 }],
                 approval_policy: Some(AskForApproval::OnRequest),
-                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
                 permissions: Some(":read-only".to_string()),
                 ..Default::default()
             })
@@ -539,13 +542,15 @@ async fn assert_thread_fork_preserves_persisted_approvals_reviewer(
                 ..
             } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
             assert_eq!(approval_policy, AskForApproval::OnRequest);
-            assert_eq!(approvals_reviewer, ApprovalsReviewer::AutoReview);
+            assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
             assert_eq!(
                 active_permission_profile,
                 Some(ActivePermissionProfile::new(":read-only"))
             );
         }
 
+        let status = timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
+        assert!(status.success());
         (
             thread.id,
             turn.id,
@@ -553,8 +558,46 @@ async fn assert_thread_fork_preserves_persisted_approvals_reviewer(
         )
     };
 
-    // The first turn records its workspace permissions after the source switched to read-only.
+    // Construct a historical snapshot from the source's real owned settings, without selecting the retired reviewer in a live turn.
     let (items, _, _) = RolloutRecorder::load_rollout_items(&rollout_path).await?;
+    let source_id = ThreadId::from_string(&source_thread_id)?;
+    let mut settings = items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
+                if event.thread_id == Some(source_id) =>
+            {
+                Some(event.clone())
+            }
+            _ => None,
+        })
+        .expect("source-owned settings snapshot");
+    assert_eq!(
+        settings.thread_settings.approval_policy,
+        codex_protocol::protocol::AskForApproval::OnRequest
+    );
+    assert_eq!(
+        settings.thread_settings.approvals_reviewer,
+        codex_protocol::config_types::ApprovalsReviewer::User
+    );
+    assert_eq!(
+        settings
+            .thread_settings
+            .active_permission_profile
+            .as_ref()
+            .map(|profile| profile.id.as_str()),
+        Some(":read-only")
+    );
+    settings.thread_settings.approvals_reviewer =
+        codex_protocol::config_types::ApprovalsReviewer::AutoReview;
+    append_rollout_item_to_path(
+        &rollout_path,
+        &RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(settings)),
+    )
+    .await?;
+
+    // The first turn records its workspace permissions after the source switched to read-only.
     let frozen_context = items.into_iter().find(|item| {
         matches!(item, RolloutItem::TurnContext(context) if context.turn_id.as_deref() == Some(&source_turn_id))
     }).expect("first turn context");
@@ -564,6 +607,22 @@ async fn assert_thread_fork_preserves_persisted_approvals_reviewer(
         .with_codex_home(codex_home.path())
         .build_initialized()
         .await?;
+    let threads_before: std::collections::BTreeSet<_> = list_threads(&mut mcp)
+        .await?
+        .data
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect();
+    assert!(threads_before.contains(&source_thread_id));
+    let response_count_before = server
+        .received_requests()
+        .await
+        .expect("mock requests")
+        .iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .count();
+    assert_eq!(response_count_before, 2);
+    mcp.clear_message_buffer();
     let fork_id = mcp
         .send_thread_fork_request(ThreadForkParams {
             thread_id: source_thread_id.clone(),
@@ -571,23 +630,90 @@ async fn assert_thread_fork_preserves_persisted_approvals_reviewer(
             ..Default::default()
         })
         .await?;
-    let fork_resp: JSONRPCResponse = timeout(
+    let error = timeout(
         DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_response_message(RequestId::Integer(fork_id)),
+        mcp.read_stream_until_error_message(RequestId::Integer(fork_id)),
     )
     .await??;
+    assert_eq!(error.error.code, -32600);
+    assert!(
+        error
+            .error
+            .message
+            .contains("automatic approval review is unavailable"),
+        "{error:?}"
+    );
+    assert!(
+        !mcp.pending_notification_methods()
+            .iter()
+            .any(|method| method == "thread/started" || method == "turn/started")
+    );
+    let threads_after: std::collections::BTreeSet<_> = list_threads(&mut mcp)
+        .await?
+        .data
+        .into_iter()
+        .map(|thread| thread.id)
+        .collect();
+    assert_eq!(threads_after, threads_before);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("mock requests")
+            .iter()
+            .filter(|request| request.url.path().ends_with("/responses"))
+            .count(),
+        response_count_before
+    );
+
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: source_thread_id.clone(),
+            last_turn_id: Some(source_turn_id.clone()),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
+            ..Default::default()
+        })
+        .await?;
     let ThreadForkResponse {
+        thread,
         approval_policy,
         approvals_reviewer,
         active_permission_profile,
         ..
-    } = to_response(fork_resp)?;
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
 
     assert_eq!(approval_policy, AskForApproval::OnRequest);
-    assert_eq!(approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
     assert_eq!(
         active_permission_profile,
         Some(ActivePermissionProfile::new(":read-only"))
+    );
+    assert_ne!(thread.id, source_thread_id);
+    assert_eq!(thread.forked_from_id, Some(source_thread_id.clone()));
+    assert_eq!(thread.status, ThreadStatus::Idle);
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id,
+            input: vec![UserInput::Text {
+                text: "continue with human approval".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    assert_eq!(completed.turn.error, None);
+    assert_eq!(
+        server
+            .received_requests()
+            .await
+            .expect("mock requests")
+            .iter()
+            .filter(|request| request.url.path().ends_with("/responses"))
+            .count(),
+        response_count_before + 1
     );
 
     if matches!(history_mode, ThreadHistoryMode::Paginated) {

@@ -28,7 +28,6 @@ use codex_protocol::mcp::OPENAI_ELICITATION_EXTENSION_ID;
 use codex_protocol::mcp::RequestId as ProtocolRequestId;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_TOOL_SUGGESTION;
-use codex_protocol::mcp_approval_meta::APPROVALS_REVIEWER_KEY;
 use codex_protocol::mcp_approval_meta::STRICT_AUTO_REVIEW_KEY;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::Event;
@@ -45,7 +44,8 @@ use tokio::sync::oneshot;
 
 static NEXT_ELICITATION_REQUEST_ID: AtomicU64 = AtomicU64::new(0);
 
-const STRICT_AUTO_REVIEW_DECLINE_MESSAGE: &str = "Automated review of this operation failed. Do not proceed without asking the user for explicit approval.";
+const STRICT_AUTO_REVIEW_DECLINE_MESSAGE: &str =
+    "Automated review of this operation is unavailable. Do not proceed.";
 
 #[path = "user_verification_elicitation.rs"]
 mod user_verification_elicitation;
@@ -53,8 +53,9 @@ mod user_verification_elicitation;
 #[derive(Debug, Clone)]
 pub struct ElicitationReviewRequest {
     pub server_name: String,
-    pub request_id: RequestId,
     pub elicitation: Elicitation,
+    /// The sender has already selected its independent automatic acceptance.
+    pub auto_accept_without_approval: bool,
 }
 
 pub trait ElicitationReviewer: Send + Sync {
@@ -441,7 +442,7 @@ impl ElicitationRequestManager {
             .is_some_and(Value::is_object);
         let router = self.router.clone();
         let authority = self.authority.clone();
-        Box::new(move |id, elicitation| {
+        Box::new(move |_, elicitation| {
             let router = router.clone();
             let tx_event = tx_event.clone();
             let server_name = server_name.clone();
@@ -511,10 +512,7 @@ impl ElicitationRequestManager {
                     });
                 };
                 let ElicitationAuthority {
-                    config,
-                    reviewer,
-                    lifecycle,
-                    ..
+                    config, reviewer, ..
                 } = &authority;
                 let approval_policy = config.approval_policy.value();
                 let Some(permission_profile) = config.permission_profile_for_server(&server_name)
@@ -526,52 +524,11 @@ impl ElicitationRequestManager {
                     });
                 };
 
+                // Merge-safety anchor: strict MCP auto-review at this dispatch must decline, not delegate or substitute approval.
                 match elicitation
                     .meta()
                     .and_then(|meta| meta.get(STRICT_AUTO_REVIEW_KEY))
                 {
-                    Some(Value::Bool(true)) => {
-                        if matches!(
-                            approval_policy,
-                            AskForApproval::Granular(config) if !config.allows_mcp_elicitations()
-                        ) {
-                            return Ok(strict_auto_review_decline());
-                        }
-                        let Some(reviewer) = reviewer.as_ref() else {
-                            return Ok(strict_auto_review_decline());
-                        };
-                        let _active_elicitation =
-                            lifecycle.as_ref().map(ElicitationLifecycle::start);
-                        return Ok(
-                            match reviewer
-                                .review(ElicitationReviewRequest {
-                                    server_name,
-                                    request_id: id,
-                                    elicitation,
-                                })
-                                .await
-                            {
-                                Ok(Some(response))
-                                    if (response.action == ElicitationAction::Accept
-                                        && response.content == Some(serde_json::json!({}))
-                                        || matches!(
-                                            response.action,
-                                            ElicitationAction::Decline | ElicitationAction::Cancel
-                                        ) && response.content.is_none())
-                                        && response
-                                            .meta
-                                            .as_ref()
-                                            .and_then(Value::as_object)
-                                            .and_then(|meta| meta.get(APPROVALS_REVIEWER_KEY))
-                                            .and_then(Value::as_str)
-                                            == Some("auto_review") =>
-                                {
-                                    response
-                                }
-                                Ok(Some(_)) | Ok(None) | Err(_) => strict_auto_review_decline(),
-                            },
-                        );
-                    }
                     None | Some(Value::Bool(false)) => {}
                     Some(_) => return Ok(strict_auto_review_decline()),
                 }
@@ -581,13 +538,9 @@ impl ElicitationRequestManager {
                     permission_profile,
                     McpPermissionPromptAutoApproveContext::default(),
                 );
-                if permission_prompt_is_auto_approved && can_auto_accept_elicitation(&elicitation) {
-                    return Ok(ElicitationResponse {
-                        action: ElicitationAction::Accept,
-                        content: Some(serde_json::json!({})),
-                        meta: None,
-                    });
-                }
+                // Merge-safety anchor: independent acceptance crosses the existing live-policy callback before the sender emits it.
+                let auto_accept_without_approval =
+                    permission_prompt_is_auto_approved && can_auto_accept_elicitation(&elicitation);
 
                 let should_surface_form_in_full_access = router.full_access_form_input_enabled()
                     && permission_prompt_is_auto_approved
@@ -613,7 +566,9 @@ impl ElicitationRequestManager {
                     };
 
                 if !should_surface_form_in_full_access {
-                    if elicitation_is_rejected_by_policy(approval_policy) {
+                    if !auto_accept_without_approval
+                        && elicitation_is_rejected_by_policy(approval_policy)
+                    {
                         return Ok(ElicitationResponse {
                             action: ElicitationAction::Decline,
                             content: None,
@@ -624,12 +579,19 @@ impl ElicitationRequestManager {
                     if let Some(reviewer) = reviewer {
                         let request = ElicitationReviewRequest {
                             server_name: server_name.clone(),
-                            request_id: id.clone(),
                             elicitation: elicitation.clone(),
+                            auto_accept_without_approval,
                         };
                         if let Some(response) = reviewer.review(request).await? {
                             return Ok(response);
                         }
+                    }
+                    if auto_accept_without_approval {
+                        return Ok(ElicitationResponse {
+                            action: ElicitationAction::Accept,
+                            content: Some(serde_json::json!({})),
+                            meta: None,
+                        });
                     }
                 }
 

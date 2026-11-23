@@ -97,7 +97,6 @@ use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
 use codex_protocol::permissions::FileSystemSandboxPolicy;
-use codex_protocol::permissions::FileSystemSandboxPolicyContext;
 use codex_protocol::permissions::FileSystemSpecialPath;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::InternalSessionSource;
@@ -230,7 +229,6 @@ use core_test_support::PathExt;
 use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::responses;
-use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_sse_once;
@@ -335,7 +333,6 @@ impl StepContext {
             inherited_environments: environments.clone(),
             environments,
             executor_hook_sources: Vec::new(),
-            serving_assessment: None,
             extension_data: Arc::new(codex_extension_api::ExtensionData::new(turn.sub_id.clone())),
             mcp: Arc::new(codex_mcp::McpBinding::empty(mcp_config_for_test(
                 &turn.config,
@@ -7648,7 +7645,6 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
         event_publication: Mutex::new(()),
-        parent_observer_event_tx: OnceLock::new(),
         agent_status: agent_status_tx,
         state: Mutex::new(state),
         thread_settings_persistence: Semaphore::new(/*permits*/ 1),
@@ -7728,7 +7724,6 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         skills_snapshot,
     );
     session.mark_mcp_runtime_dirty();
-    crate::guardian::test_host::install(&session, &turn_context.config);
     (session, turn_context)
 }
 
@@ -8270,65 +8265,6 @@ async fn request_permission_grants_are_environment_keyed() {
 }
 
 #[tokio::test]
-async fn enable_strict_auto_review_for_turn_uses_originating_turn() {
-    let (session, turn_context) = make_session_and_context().await;
-
-    let requested_permissions = RequestPermissionProfile {
-        network: Some(codex_protocol::models::NetworkPermissions {
-            enabled: Some(true),
-        }),
-        ..RequestPermissionProfile::default()
-    };
-    session.record_granted_request_permissions_for_turn(
-        &codex_protocol::request_permissions::RequestPermissionsResponse {
-            permissions: requested_permissions,
-            scope: PermissionGrantScope::Turn,
-            strict_auto_review: true,
-        },
-        codex_exec_server::LOCAL_ENVIRONMENT_ID,
-        &turn_context,
-    );
-
-    assert!(turn_context.strict_auto_review_enabled());
-}
-
-#[test]
-fn strict_auto_review_session_scope_grants_no_permissions() {
-    let requested_permissions = RequestPermissionProfile {
-        network: Some(codex_protocol::models::NetworkPermissions {
-            enabled: Some(true),
-        }),
-        ..RequestPermissionProfile::default()
-    };
-
-    let cwd = PathUri::parse("file:///tmp").expect("test cwd should be valid");
-    let context = FileSystemSandboxPolicyContext {
-        cwd: &cwd,
-        workspace_roots: &[],
-        user_home_dir: None,
-        temporary_directories: None,
-    };
-    let response = Session::normalize_request_permissions_response(
-        requested_permissions.clone(),
-        codex_protocol::request_permissions::RequestPermissionsResponse {
-            permissions: requested_permissions,
-            scope: PermissionGrantScope::Session,
-            strict_auto_review: true,
-        },
-        &context,
-    );
-
-    assert_eq!(
-        response,
-        codex_protocol::request_permissions::RequestPermissionsResponse {
-            permissions: RequestPermissionProfile::default(),
-            scope: PermissionGrantScope::Turn,
-            strict_auto_review: false,
-        }
-    );
-}
-
-#[tokio::test]
 async fn request_permissions_emits_event_when_granular_policy_allows_requests() {
     let (session, mut turn_context, rx) = make_session_and_context_with_rx().await;
     *session.active_turn.lock().await = Some(ActiveTurn::default());
@@ -8414,7 +8350,276 @@ async fn request_permissions_emits_event_when_granular_policy_allows_requests() 
         .expect("request_permissions future timed out")
         .expect("request_permissions join error");
 
-    assert_eq!(response, Some(expected_response));
+    assert_eq!(
+        turn_context.granted_permissions(codex_exec_server::LOCAL_ENVIRONMENT_ID),
+        Some(expected_response.permissions.clone().into())
+    );
+    assert_eq!(response, Ok(Some(expected_response)));
+}
+
+#[tokio::test]
+async fn request_permissions_refuses_new_live_review_requirement_for_bound_step() {
+    let (session, mut turn_context, rx) = make_session_and_context_with_rx().await;
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    let turn_context_mut = Arc::get_mut(&mut turn_context).expect("single thread settings ref");
+    let config = Arc::make_mut(&mut turn_context_mut.config);
+    config
+        .permissions
+        .approval_policy
+        .set(AskForApproval::OnRequest)
+        .expect("test setup should allow updating approval policy");
+    config.approvals_reviewer = ApprovalsReviewer::User;
+    update_turn_settings_for_test(turn_context_mut, |settings| {
+        Arc::make_mut(&mut settings.model_info).slug = "permission-bound-model".to_string();
+        update_selected_settings_for_test(settings, |selected| {
+            selected.collaboration_mode.settings.model = "permission-bound-model".to_string();
+        });
+    });
+    let step_context = StepContext::for_test(Arc::clone(&turn_context));
+    assert_eq!(
+        step_context.settings.approval_policy(),
+        AskForApproval::OnRequest
+    );
+    assert_eq!(
+        step_context.settings.approvals_reviewer(),
+        ApprovalsReviewer::User
+    );
+    let model = step_context.settings.model_info.slug.clone();
+    let environment_id = test_environment_id(&turn_context).to_string();
+
+    let original = session.get_config().await;
+    assert!(
+        !original
+            .config_layer_stack
+            .requirements()
+            .auto_review_required_for_model(&model)
+    );
+    let mut next_config = original.as_ref().clone();
+    let mut requirements = next_config.config_layer_stack.requirements().clone();
+    requirements.auto_review_required_models = Some(Sourced::new(
+        std::collections::BTreeSet::from([model.clone()]),
+        RequirementSource::Unknown,
+    ));
+    let mut requirements_toml = next_config.config_layer_stack.requirements_toml().clone();
+    requirements_toml.auto_review = Some(codex_config::AutoReviewRequirementsToml {
+        required_on_models: Some(vec![model.clone()]),
+        ..Default::default()
+    });
+    next_config.config_layer_stack = ConfigLayerStack::new(
+        next_config
+            .config_layer_stack
+            .all_layers_low_to_high()
+            .cloned()
+            .collect(),
+        requirements,
+        requirements_toml,
+    )
+    .expect("build refreshed review requirements");
+    assert_eq!(
+        session.refresh_mcp_config(original, next_config).await,
+        crate::ConfigRefreshOutcome::Published
+    );
+    assert!(
+        session
+            .get_config()
+            .await
+            .config_layer_stack
+            .requirements()
+            .auto_review_required_for_model(&model)
+    );
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(
+        session
+            .request_permissions_for_environment(
+                &step_context,
+                "cancelled-before-review".to_string(),
+                PreparedPermissionRequest {
+                    environment_id: environment_id.clone(),
+                    reason: None,
+                    permissions: RequestPermissionProfile {
+                        network: Some(codex_protocol::models::NetworkPermissions {
+                            enabled: Some(true),
+                        }),
+                        ..Default::default()
+                    },
+                },
+                cancelled,
+            )
+            .await,
+        Ok(None)
+    );
+
+    let registry = ToolRegistry::with_handler_for_test(Arc::new(RequestPermissionsHandler));
+    let invocation = ToolInvocation {
+        session: Arc::clone(&session),
+        step_context: Arc::clone(&step_context),
+        turn: Arc::clone(&turn_context),
+        cancellation_token: CancellationToken::new(),
+        tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
+        call_id: "required-review".to_string(),
+        tool_name: codex_tools::ToolName::plain("request_permissions"),
+        source: ToolCallSource::Direct,
+        environments: Default::default(),
+        payload: ToolPayload::Function {
+            arguments: json!({
+                "permissions": { "network": { "enabled": true } },
+            })
+            .to_string(),
+        },
+    };
+    let result = tokio::time::timeout(
+        StdDuration::from_secs(1),
+        registry.dispatch_any_with_state(invocation, /*call_state*/ None),
+    )
+    .await
+    .expect("request_permissions handler timed out");
+    let Err(FunctionCallError::RespondToModel(message)) = result else {
+        panic!("expected request_permissions to fail");
+    };
+    assert_eq!(message, "automatic approval review is unavailable");
+    assert!(matches!(
+        rx.try_recv(),
+        Err(async_channel::TryRecvError::Empty)
+    ));
+    for call_id in ["cancelled-before-review", "required-review"] {
+        assert!(
+            session
+                .active_turn
+                .lock()
+                .await
+                .as_mut()
+                .expect("active turn")
+                .turn_state
+                .lock()
+                .await
+                .remove_pending_request_permissions(call_id)
+                .is_none()
+        );
+    }
+    assert_eq!(turn_context.granted_permissions(&environment_id), None);
+    assert!(
+        !session
+            .services
+            .granted_permissions_by_environment_id
+            .lock()
+            .expect("session permission grants lock poisoned")
+            .contains_key(&environment_id)
+    );
+}
+
+#[test_case(Some(PermissionGrantScope::Turn), false; "strict_turn")]
+#[test_case(Some(PermissionGrantScope::Session), false; "strict_session")]
+#[test_case(None, false; "cancelled")]
+#[test_case(None, true; "closed_sender")]
+#[tokio::test]
+async fn request_permissions_tool_refuses_strict_grants_and_preserves_cancellation(
+    scope: Option<PermissionGrantScope>,
+    close_sender: bool,
+) {
+    let (session, mut turn_context, rx) = make_session_and_context_with_rx().await;
+    *session.active_turn.lock().await = Some(ActiveTurn::default());
+    let turn_context_mut = Arc::get_mut(&mut turn_context).expect("single thread settings ref");
+    Arc::make_mut(&mut turn_context_mut.config)
+        .permissions
+        .approval_policy
+        .set(AskForApproval::Granular(GranularApprovalConfig {
+            sandbox_approval: true,
+            rules: true,
+            skill_approval: true,
+            request_permissions: true,
+            mcp_elicitations: true,
+        }))
+        .expect("test setup should allow updating approval policy");
+
+    let cancellation_token = CancellationToken::new();
+    let registry = ToolRegistry::with_handler_for_test(Arc::new(RequestPermissionsHandler));
+    let handle = tokio::spawn({
+        let session = Arc::clone(&session);
+        let turn_context = Arc::clone(&turn_context);
+        let cancellation_token = cancellation_token.clone();
+        async move {
+            let invocation = ToolInvocation {
+                session,
+                step_context: StepContext::for_test(Arc::clone(&turn_context)),
+                turn: turn_context,
+                cancellation_token,
+                tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
+                call_id: "strict-call".to_string(),
+                tool_name: codex_tools::ToolName::plain("request_permissions"),
+                source: ToolCallSource::Direct,
+                environments: Default::default(),
+                payload: ToolPayload::Function {
+                    arguments: json!({
+                        "permissions": { "network": { "enabled": true } },
+                    })
+                    .to_string(),
+                },
+            };
+            registry
+                .dispatch_any_with_state(invocation, /*call_state*/ None)
+                .await
+        }
+    });
+
+    let request_event = tokio::time::timeout(StdDuration::from_secs(1), rx.recv())
+        .await
+        .expect("request_permissions event timed out")
+        .expect("request_permissions event missing");
+    let EventMsg::RequestPermissions(request) = request_event.msg else {
+        panic!("expected request_permissions event");
+    };
+    let environment_id = request.environment_id.expect("request environment");
+    let expected_error = if let Some(scope) = scope {
+        session
+            .notify_request_permissions_response(
+                &request.call_id,
+                codex_protocol::request_permissions::RequestPermissionsResponse {
+                    permissions: request.permissions,
+                    scope,
+                    strict_auto_review: true,
+                },
+            )
+            .await;
+        "strict automatic review is unavailable; permission grant was not applied"
+    } else {
+        if close_sender {
+            let mut active = session.active_turn.lock().await;
+            let turn_state = &active.as_mut().expect("active turn").turn_state;
+            let entry = turn_state
+                .lock()
+                .await
+                .remove_pending_request_permissions(&request.call_id);
+            assert!(entry.is_some(), "request must be pending");
+            drop(entry);
+        } else {
+            cancellation_token.cancel();
+        }
+        "request_permissions was cancelled before receiving a response"
+    };
+
+    let result = tokio::time::timeout(StdDuration::from_secs(1), handle)
+        .await
+        .expect("request_permissions handler timed out")
+        .expect("request_permissions handler join error");
+    let Err(FunctionCallError::RespondToModel(message)) = result else {
+        panic!("expected request_permissions to fail");
+    };
+    assert_eq!(message, expected_error);
+    assert_eq!(turn_context.granted_permissions(&environment_id), None);
+    assert!(
+        !session
+            .services
+            .granted_permissions_by_environment_id
+            .lock()
+            .expect("session permission grants lock poisoned")
+            .contains_key(&environment_id)
+    );
+    assert!(matches!(
+        rx.try_recv(),
+        Err(async_channel::TryRecvError::Empty)
+    ));
 }
 
 #[tokio::test]
@@ -8473,9 +8678,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
         },
     })
     .to_string();
-    let prepared_action = PreparedPermissionRequest::parse(&arguments, &environment)
-        .expect("prepare permission request")
-        .approval_action(&call_id, &turn_context_mut.sub_id);
     turn_context_mut
         .initial_environments
         .environments
@@ -8500,7 +8702,6 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
                 call_id,
                 tool_name: codex_tools::ToolName::plain("request_permissions"),
                 source: ToolCallSource::Direct,
-                native_call: None,
                 environments: Default::default(),
                 payload: ToolPayload::Function { arguments },
             };
@@ -8527,17 +8728,10 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
         )),
         ..Default::default()
     };
-    assert_eq!(
-        prepared_action,
-        crate::tools::sandboxing::ApprovalAction::RequestPermissions {
-            id: call_id,
-            turn_id: turn_context.sub_id.clone(),
-            environment_id: "remote".to_string(),
-            reason: Some("need write".to_string()),
-            permissions: expected_permissions.clone(),
-        },
-    );
+    assert_eq!(request.call_id, call_id);
+    assert_eq!(request.turn_id, turn_context.sub_id);
     assert_eq!(request.environment_id.as_deref(), Some("remote"));
+    assert_eq!(request.reason.as_deref(), Some("need write"));
     assert_eq!(request.permissions, expected_permissions);
 
     session
@@ -8586,7 +8780,6 @@ async fn request_permissions_tool_rejects_invalid_requests(
         call_id: "call-1".to_string(),
         tool_name: codex_tools::ToolName::plain("request_permissions"),
         source: ToolCallSource::Direct,
-        native_call: None,
         environments: Default::default(),
         payload: ToolPayload::Function {
             arguments: json!({
@@ -8713,7 +8906,7 @@ async fn request_permissions_response_materializes_session_cwd_grants_before_rec
         .expect("request_permissions future timed out")
         .expect("request_permissions join error");
 
-    assert_eq!(response, Some(expected_response));
+    assert_eq!(response, Ok(Some(expected_response)));
     assert_eq!(
         session
             .services
@@ -8771,13 +8964,13 @@ async fn request_permissions_is_auto_denied_when_granular_policy_blocks_tool_req
 
     assert_eq!(
         response,
-        Some(
+        Ok(Some(
             codex_protocol::request_permissions::RequestPermissionsResponse {
                 permissions: RequestPermissionProfile::default(),
                 scope: PermissionGrantScope::Turn,
                 strict_auto_review: false,
             }
-        )
+        ))
     );
     assert!(
         tokio::time::timeout(StdDuration::from_millis(100), rx.recv())
@@ -9995,7 +10188,6 @@ where
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         tx_event,
         event_publication: Mutex::new(()),
-        parent_observer_event_tx: OnceLock::new(),
         agent_status: agent_status_tx,
         state: Mutex::new(state),
         thread_settings_persistence: Semaphore::new(/*permits*/ 1),
@@ -10075,7 +10267,6 @@ where
         skills_snapshot,
     ));
     session.mark_mcp_runtime_dirty();
-    crate::guardian::test_host::install(&session, &turn_context.config);
     (session, turn_context, rx_event)
 }
 
@@ -10329,12 +10520,16 @@ async fn refreshed_mcp_binding_captures_current_approval_authority() {
         .capture_step_context(Arc::clone(&old_turn), &CancellationToken::new())
         .await
         .expect("capture initial sampling step");
+    assert_eq!(
+        old_step.mcp.config().approval_policy.value(),
+        previous_policy
+    );
 
     session
         .update_settings(SessionSettingsUpdate {
             step_settings: StepSettingsUpdate {
                 approval_policy: Some(AskForApproval::Never),
-                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+                approvals_reviewer: Some(ApprovalsReviewer::User),
                 ..Default::default()
             },
             permission_profile: Some(PermissionProfile::Disabled),
@@ -10372,8 +10567,12 @@ async fn refreshed_mcp_binding_captures_current_approval_authority() {
         (
             AskForApproval::Never,
             &PermissionProfile::Disabled,
-            ApprovalsReviewer::AutoReview,
+            ApprovalsReviewer::User,
         )
+    );
+    assert_eq!(
+        old_step.mcp.config().approval_policy.value(),
+        previous_policy
     );
     assert_eq!(old_turn.approval_policy(), previous_policy);
     assert_eq!(
@@ -10389,27 +10588,22 @@ async fn refreshed_mcp_binding_captures_current_approval_authority() {
     );
 }
 
-#[test_case(false; "legacy thread reviewer")]
-#[test_case(true; "explicit live reviewer")]
 #[tokio::test]
-async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy(
-    live_update: bool,
-) {
-    let guardian_server = start_mock_server().await;
-    mount_sse_once(
-        &guardian_server,
-        sse(vec![
-            ev_response_created("guardian-review"),
-            ev_assistant_message("guardian-review", r#"{"outcome":"allow"}"#),
-            ev_completed("guardian-review"),
-        ]),
-    )
-    .await;
-    let (session, old_turn, rx) = make_session_and_context_with_auth_and_config_and_rx(
+async fn mcp_elicitation_reviewer_uses_latest_runtime_policy() {
+    let (session, old_turn, _rx) = make_session_and_context_with_auth_and_config_and_rx(
         CodexAuth::from_api_key("Test API Key"),
         Vec::new(),
         |config| {
-            config.model_provider.base_url = Some(format!("{}/v1", guardian_server.uri()));
+            config
+                .permissions
+                .approval_policy
+                .set(AskForApproval::OnRequest)
+                .expect("test approval policy should be configurable");
+            config
+                .permissions
+                .set_permission_profile(PermissionProfile::read_only())
+                .expect("test permission profile should be configurable");
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config
                 .mcp_servers
                 .set(
@@ -10433,44 +10627,32 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
 
     session.mark_mcp_runtime_dirty();
     session.refresh_mcp_if_dirty().await;
-    if live_update {
-        assert_eq!(
-            session
-                .apply_turn_settings(
-                    &old_turn.sub_id,
-                    codex_protocol::protocol::TurnSettingsUpdate {
-                        approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
-                        ..Default::default()
-                    },
-                )
-                .await,
-            codex_protocol::protocol::TurnSettingsUpdateOutcome::Applied
-        );
-    } else {
-        session
-            .update_settings(SessionSettingsUpdate {
-                step_settings: StepSettingsUpdate {
-                    approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
-                    ..Default::default()
-                },
-                ..Default::default()
-            })
-            .await
-            .expect("reviewer settings should update");
-        session.refresh_mcp_if_dirty().await;
-    }
-
-    let request = codex_mcp::ElicitationReviewRequest {
+    let old_binding = session
+        .services
+        .mcp_runtime
+        .current_binding()
+        .await
+        .expect("initial runtime should be available");
+    assert_eq!(
+        old_binding.config().approval_policy.value(),
+        AskForApproval::OnRequest
+    );
+    assert_eq!(
+        old_binding
+            .config()
+            .permission_profile_for_server("browser-use"),
+        Some(&PermissionProfile::read_only())
+    );
+    let reviewer = session.mcp_elicitation_reviewer();
+    let mut request = codex_mcp::ElicitationReviewRequest {
         server_name: "browser-use".to_string(),
-        request_id: rmcp::model::NumberOrString::Number(7),
         elicitation: codex_rmcp_client::Elicitation::Mcp(
             rmcp::model::ElicitRequestParams::FormElicitationParams {
                 meta: Some(rmcp::model::RequestMetaObject::from(
-                    serde_json::Map::from_iter([
-                        ("codex_approval_kind".to_string(), json!("mcp_tool_call")),
-                        ("codex_request_type".to_string(), json!("approval_request")),
-                        ("tool_name".to_string(), json!("access_browser_origin")),
-                    ]),
+                    serde_json::Map::from_iter([(
+                        "codex_request_type".to_string(),
+                        json!("approval_request"),
+                    )]),
                 )),
                 message: "Allow origin?".to_string(),
                 requested_schema: rmcp::model::ElicitationSchema::builder()
@@ -10478,19 +10660,14 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
                     .expect("schema should build"),
             },
         ),
+        auto_accept_without_approval: false,
     };
-    assert!(
-        session
-            .mcp_elicitation_reviewer()
+    assert_eq!(
+        reviewer
             .review(request.clone())
             .await
-            .expect("elicitation review should succeed")
-            .is_some()
-    );
-    assert!(
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .any(|event| matches!(event.msg, EventMsg::GuardianAssessment(_))),
-        "a valid elicitation should reach Guardian"
+            .expect("elicitation review should succeed"),
+        None
     );
 
     session
@@ -10505,15 +10682,29 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
         .expect("approval policy should update");
     session.refresh_mcp_if_dirty().await;
     assert_eq!(
+        old_binding.config().approval_policy.value(),
+        AskForApproval::OnRequest
+    );
+    assert_eq!(
         session
-            .mcp_elicitation_reviewer()
+            .services
+            .mcp_runtime
+            .current_config()
+            .expect("refreshed runtime should be available")
+            .approval_policy
+            .value(),
+        AskForApproval::Never
+    );
+    // A sender that already captured OnRequest can reach the callback after this refresh.
+    assert_eq!(
+        reviewer
             .review(request.clone())
             .await
             .expect("elicitation review should succeed"),
         Some(ElicitationResponse {
             action: ElicitationAction::Decline,
             content: None,
-            meta: Some(json!({ "approvals_reviewer": "auto_review" })),
+            meta: None,
         })
     );
 
@@ -10524,89 +10715,37 @@ async fn mcp_elicitation_reviewer_uses_active_reviewer_and_latest_runtime_policy
         })
         .await
         .expect("permission profile should update");
-    session.refresh_mcp_if_dirty().await;
-    assert_eq!(
-        session
-            .mcp_elicitation_reviewer()
-            .review(request.clone())
-            .await
-            .expect("elicitation review should succeed"),
-        Some(ElicitationResponse {
-            action: ElicitationAction::Decline,
-            content: None,
-            meta: Some(json!({ "approvals_reviewer": "auto_review" })),
-        })
-    );
-
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
-    let (next_turn, _) = session
-        .new_turn_with_sub_id(
-            "next-turn".to_string(),
-            SessionSettingsUpdate {
-                step_settings: StepSettingsUpdate {
-                    approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
-                    ..Default::default()
-                },
-                ..Default::default()
-            },
-            Default::default(),
-        )
+    let next_turn = session
+        .new_turn_with_default_settings("next-turn".to_string(), Default::default())
         .await
-        .expect("next turn should start with the same reviewer");
+        .expect("next turn should start with the updated permissions");
+    assert!(next_turn.initial_environments.has_full_access(
+        next_turn.approval_policy(),
+        &next_turn.config.permissions.effective_permission_profile(),
+    ));
     session
         .spawn_task(Arc::clone(&next_turn), Vec::new(), task)
         .await;
     session.refresh_mcp_if_dirty().await;
-    assert_eq!(
-        session
-            .mcp_elicitation_reviewer()
-            .review(request.clone())
-            .await
-            .expect("elicitation review should succeed"),
-        Some(ElicitationResponse {
-            action: ElicitationAction::Accept,
-            content: Some(json!({})),
-            meta: Some(json!({ "approvals_reviewer": "auto_review" })),
-        })
-    );
-
-    let selection = session
+    let current = session
         .services
-        .turn_environments
-        .selections()
-        .into_iter()
-        .next()
-        .expect("session should select its executor environment");
-    let mut owner_config = next_turn
-        .initial_environments
-        .primary()
-        .expect("ready environment")
-        .config()
-        .clone();
-    owner_config.permission_profile =
-        PermissionProfileSnapshot::legacy(PermissionProfile::read_only());
-    session
-        .environment_ready(&selection, owner_config)
-        .await
-        .expect("attachment owner should install its restricted permissions");
-    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
-    let restricted_turn = session
-        .new_turn_with_default_settings("owner-restricted".to_string(), Default::default())
-        .await
-        .expect("valid work context");
-    session.spawn_task(restricted_turn, Vec::new(), task).await;
-    session.refresh_mcp_if_dirty().await;
+        .mcp_runtime
+        .current_config()
+        .expect("full-access runtime should be available");
     assert_eq!(
-        session
-            .mcp_elicitation_reviewer()
+        current.permission_profile_for_server("browser-use"),
+        Some(&PermissionProfile::Disabled)
+    );
+    assert_eq!(current.approval_policy.value(), AskForApproval::Never);
+    // The eligible sender owns the automatic acceptance after this callback permits it.
+    request.auto_accept_without_approval = true;
+    assert_eq!(
+        reviewer
             .review(request)
             .await
             .expect("elicitation review should succeed"),
-        Some(ElicitationResponse {
-            action: ElicitationAction::Decline,
-            content: None,
-            meta: Some(json!({ "approvals_reviewer": "auto_review" })),
-        })
+        None
     );
 
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
@@ -15748,7 +15887,6 @@ async fn unified_exec_rejects_escalated_permissions_when_policy_not_on_request()
             call_id: "exec-call".to_string(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: crate::tools::context::ToolCallSource::Direct,
-            native_call: None,
             environments: Default::default(),
             payload: ToolPayload::Function {
                 arguments: serde_json::json!({

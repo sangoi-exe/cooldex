@@ -1,15 +1,10 @@
-//! Prepares and validates host approval actions for the extension-owned reviewer.
+//! Prepares and validates host approval actions.
 
 use codex_protocol::protocol::ReviewDecision;
 use codex_utils_path_uri::PathConvention;
-use std::sync::Arc;
-use tokio_util::sync::CancellationToken;
 
-use super::ApprovalRequestReasons;
 use super::GuardianApprovalRequest;
 use super::GuardianReviewContext;
-use super::GuardianReviewOptions;
-use crate::session::session::Session;
 use crate::tools::sandboxing::ApprovalAction;
 pub(crate) use codex_guardian_reviewer::ReviewAction;
 
@@ -56,6 +51,7 @@ pub(crate) fn from_approval_action(
     }
 }
 
+// Merge-safety anchor: independent Full Access still validates bound actions without a reviewer host.
 /// Preserve the checks previously made before entering Guardian from tool approvals.
 pub(super) fn validate<'a>(
     action: &'a ReviewAction,
@@ -79,14 +75,4 @@ pub(super) fn validate<'a>(
         return Err(ReviewDecision::denied(message));
     }
     Ok(request)
-}
-
-#[derive(Clone)]
-pub(super) struct ReviewRuntime {
-    pub(super) session: Arc<Session>,
-    pub(super) history_reset: CancellationToken,
-    pub(super) context: GuardianReviewContext,
-    pub(super) request: ReviewAction,
-    pub(super) reasons: ApprovalRequestReasons,
-    pub(super) options: GuardianReviewOptions,
 }

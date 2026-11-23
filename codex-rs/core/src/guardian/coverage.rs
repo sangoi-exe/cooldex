@@ -14,7 +14,6 @@ impl ApprovalAction {
                 ..
             } => GuardianScope::for_mcp_connector(server, connector_id.as_deref()),
             Self::NetworkAccess { .. } => GuardianScope::Network,
-            Self::RequestPermissions { .. } => GuardianScope::Permissions,
         }
     }
 }

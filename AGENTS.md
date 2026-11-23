@@ -372,7 +372,7 @@ but the planner must exclude only its validation and visibly retain its unvalida
 ## Cooldex Root Atlas
 
 - [Model requests, retry and remembered choice](#model-requests-retry-and-remembered-choice) — model metadata, capacity retries, and client-owned safety choices.
-- `codex-rs/async-utils/src/lib.rs`, `codex-rs/arg0/src/lib.rs`, and `codex-rs/core/src/guardian/decision.rs` — shared thread stack budget and its main-runtime, Tokio, and Guardian approval-review consumers.
+- `codex-rs/async-utils/src/lib.rs` and `codex-rs/arg0/src/lib.rs` — shared thread stack budget and its main-runtime and Tokio worker consumers.
 - [Effective TUI backend and package lanes](#effective-tui-backend-and-package-lanes) — server selection and command-center capability; `codex-rs/tui/src/session_start.rs` and `codex-rs/tui/src/app/` remain navigation and exit followers.
 - [Root instructions, effective configuration and profiles](#root-instructions-effective-configuration-and-profiles) — instruction, activation, trust, and user-file ownership; `codex-rs/config/src/config_toml.rs`, `codex-rs/core/src/config/edit.rs`, `codex-rs/app-server/src/config_manager_service.rs`, and `codex-rs/features/src/lib.rs` remain configuration and edit followers.
 - `codex-rs/config/src/schema.rs`, `codex-rs/core/src/config/global_config.rs`, `codex-rs/core/src/config/global_config/`, `codex-rs/config-schema/src/main.rs`, and `scripts/install/install.sh` — configuration schema and global inventory, schema generator, and fresh-install initialization; see [global update](#root-instructions-effective-configuration-and-profiles).

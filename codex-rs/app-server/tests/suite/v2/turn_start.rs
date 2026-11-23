@@ -4884,32 +4884,6 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
     assert_eq!(direct_steer_error.error.code, INVALID_REQUEST_ERROR_CODE);
     assert_eq!(direct_steer_error.error.message, ERROR_MESSAGE);
 
-    let direct_guardian_req = mcp
-        .send_raw_request(
-            "thread/approveGuardianDeniedAction",
-            Some(json!({
-                "threadId": child_thread_id.clone(),
-                "event": {
-                    "id": "fabricated-denial",
-                    "status": "denied",
-                    "action": {
-                        "type": "command",
-                        "source": "shell",
-                        "command": "echo blocked",
-                        "cwd": codex_home.path(),
-                    },
-                },
-            })),
-        )
-        .await?;
-    let direct_guardian_error: JSONRPCError = timeout(
-        DEFAULT_READ_TIMEOUT,
-        mcp.read_stream_until_error_message(RequestId::Integer(direct_guardian_req)),
-    )
-    .await??;
-    assert_eq!(direct_guardian_error.error.code, INVALID_REQUEST_ERROR_CODE);
-    assert_eq!(direct_guardian_error.error.message, ERROR_MESSAGE);
-
     let direct_settings_req = mcp
         .send_thread_settings_update_request(ThreadSettingsUpdateParams {
             thread_id: child_thread_id.clone(),

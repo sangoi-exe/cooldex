@@ -23,10 +23,8 @@ use codex_protocol::user_input::UserInput;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
-use core_test_support::responses::mount_response_once_match;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::sse;
-use core_test_support::responses::sse_response;
 use core_test_support::responses::start_mock_server;
 use core_test_support::startup::STARTUP_TIMEOUT;
 use core_test_support::test_codex::environment_config_for_selection;
@@ -49,7 +47,7 @@ use tokio_tungstenite::WebSocketStream;
 #[test_case(SandboxType::WindowsRestrictedToken, "", Ok(false), false; "non_mxc_default_local_binding")]
 #[test_case(SandboxType::WindowsRestrictedToken, "", Ok(false), true; "local_mxc_preference_keeps_remote_legacy")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_local_binding_policy_and_review_cleanup(
+async fn remote_local_binding_policy_and_process_completion(
     sandbox_type: SandboxType,
     local_binding: &'static str,
     expected_local_binding: Result<bool, &'static str>,
@@ -58,13 +56,12 @@ async fn remote_local_binding_policy_and_review_cleanup(
     let server = start_mock_server().await;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let exec_server_url = format!("ws://{}", listener.local_addr()?);
-    let call_id = "pending-network-at-exit";
+    let call_id = "remote-network-command";
     let parent = mount_sse_once_match(
         &server,
         |request: &wiremock::Request| {
-            let body = review_body(request);
-            body.pointer("/client_metadata/x-openai-subagent") != Some(&json!("guardian"))
-                && !body.to_string().contains("pending-network-at-exit")
+            let body = response_body(request);
+            !body.to_string().contains("remote-network-command")
         },
         sse(vec![
             ev_function_call(
@@ -76,22 +73,11 @@ async fn remote_local_binding_policy_and_review_cleanup(
         ]),
     )
     .await;
-    let pending_review = mount_response_once_match(
-        &server,
-        |request: &wiremock::Request| {
-            review_body(request).pointer("/client_metadata/x-openai-subagent")
-                == Some(&json!("guardian"))
-        },
-        sse_response(sse(vec![ev_completed("review")]))
-            .set_delay(Duration::from_secs(/*secs*/ 60)),
-    )
-    .await;
     let final_response = mount_sse_once_match(
         &server,
         |request: &wiremock::Request| {
-            let body = review_body(request);
-            body.pointer("/client_metadata/x-openai-subagent") != Some(&json!("guardian"))
-                && body.to_string().contains("pending-network-at-exit")
+            let body = response_body(request);
+            body.to_string().contains("remote-network-command")
         },
         sse(vec![
             ev_assistant_message("done", "done"),
@@ -114,8 +100,10 @@ async fn remote_local_binding_policy_and_review_cleanup(
             hook_launch.execution_id.as_deref(),
             Some(hook.process_id.as_str())
         );
+        assert_eq!(hook_launch.policy_decision_timeout_ms, None);
 
         let command = accept_process_start(&mut websocket).await;
+        assert_eq!(hook.cwd, command.cwd);
         let launch = command.network_proxy.expect("command requires the proxy");
         assert_ne!(
             command.sandbox.expect("command sandbox policy").permissions,
@@ -123,37 +111,15 @@ async fn remote_local_binding_policy_and_review_cleanup(
         );
         assert_eq!(hook_launch.environment_id, launch.environment_id);
         assert_eq!(hook_launch.proxy, launch.proxy);
-        assert!(launch.policy_decision_timeout_ms.is_some());
+        assert_eq!(
+            launch.execution_id.as_deref(),
+            Some(command.process_id.as_str())
+        );
+        assert_eq!(launch.policy_decision_timeout_ms, None);
         let allow_local_binding =
             expected_local_binding.expect("invalid MXC config must not launch");
         assert_eq!(launch.proxy.allow_local_binding, allow_local_binding);
         let process_id = command.process_id;
-        let host = if allow_local_binding {
-            "10.0.0.1"
-        } else {
-            "8.8.8.8"
-        };
-        send_exec_server_json(&mut websocket, json!({
-            "id": 1, "method": "network/policyRequest",
-            "params": {"processId": process_id, "request": {"protocol": "https_connect", "host": host, "port": 443}}
-        })).await;
-        timeout(Duration::from_secs(/*secs*/ 10), async {
-            while !pending_review.requests().iter().any(|request| {
-                request
-                    .body_json()
-                    .pointer("/client_metadata/x-openai-subagent")
-                    == Some(&json!("guardian"))
-            }) {
-                tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_millis(/*millis*/ 10)) => {},
-                    request = read_exec_server_json(&mut websocket, Duration::from_secs(/*secs*/ 10)) => {
-                        respond_to_setup_or_hook_request(&mut websocket, &request).await;
-                    }
-                }
-            }
-        })
-        .await
-        .expect("Guardian must start before process completion");
         for message in [
             json!({"method": "process/output", "params": {"processId": process_id, "seq": 1, "stream": "stdout", "chunk": BASE64_STANDARD.encode("build complete\n")}}),
             json!({"method": "process/exited", "params": {"processId": process_id, "seq": 2, "exitCode": 0, "sandboxDenied": false}}),
@@ -176,10 +142,10 @@ async fn remote_local_binding_policy_and_review_cleanup(
                 Some("process/read") => {
                     send_exec_server_json(&mut websocket, json!({"id": request["id"], "result": {"chunks": [], "nextSeq": 4, "exited": true, "exitCode": 0, "closed": true, "failure": null, "sandboxDenied": false}})).await;
                 }
-                None => panic!("withdrawn request must not be approved: {request}"),
                 _ => respond_to_setup_or_hook_request(&mut websocket, &request).await,
             }
         }
+        (command.cwd, launch.environment_id)
     });
     let test = test_codex()
         .with_exec_server_url(exec_server_url)
@@ -206,7 +172,7 @@ mode = "full"
         })
         .with_config(move |config| {
             config.project_doc_max_bytes = 0;
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config.permissions.windows_sandbox_type = sandbox_type;
             config.prefer_mxc = prefer_mxc;
             #[cfg(windows)]
@@ -250,7 +216,7 @@ mode = "full"
             }])
             .with_thread_settings(ThreadSettingsOverrides {
                 approval_policy: Some(AskForApproval::OnRequest),
-                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+                approvals_reviewer: Some(ApprovalsReviewer::User),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
                 ..Default::default()
@@ -302,7 +268,13 @@ mode = "full"
     assert!(output.contains("Process exited with code 0"), "{output}");
     assert!(output.contains("build complete"), "{output}");
     assert_eq!(parent.requests().len(), 1);
-    timeout(Duration::from_secs(/*secs*/ 10), exec_server).await??;
+    let (command_cwd, environment_id) =
+        timeout(Duration::from_secs(/*secs*/ 10), exec_server).await??;
+    assert_eq!(command_cwd, selection.cwd);
+    assert_eq!(
+        environment_id.as_deref(),
+        Some(selection.environment_id.as_str())
+    );
     Ok(())
 }
 
@@ -323,7 +295,7 @@ async fn accept_process_start(websocket: &mut WebSocketStream<TcpStream>) -> Exe
     }
 }
 
-fn review_body(request: &wiremock::Request) -> Value {
+fn response_body(request: &wiremock::Request) -> Value {
     let bytes = if request
         .headers
         .get("content-encoding")

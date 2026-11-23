@@ -4,12 +4,10 @@ use codex_core::CodexThread;
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_core::config::Constrained;
-use codex_features::Feature;
 use codex_models_manager::model_info::model_info_from_slug;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::openai_models::ApprovalMessages;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::PermissionMessages;
 use codex_protocol::protocol::AskForApproval;
@@ -30,8 +28,7 @@ use tokio::time::timeout;
 
 const INITIAL_MODEL: &str = "gpt-5.4";
 const PROTECTED_MODEL: &str = "gpt-5.2";
-const REVIEW_INSTRUCTIONS: &str = "Protected-model automatic review instructions.";
-const PERMISSION_INSTRUCTIONS: &str = "Protected-model read-only instructions.";
+const PERMISSION_INSTRUCTIONS: &str = "Selected-model read-only instructions.";
 
 #[derive(Clone, Copy)]
 enum SettingsOperation {
@@ -80,7 +77,7 @@ impl SettingsOperation {
                 let result = codex
                     .start_or_steer_turn(
                         TurnInputRequest::user_input(vec![UserInput::Text {
-                            text: "use the protected model".to_string(),
+                            text: "apply the proposed settings".to_string(),
                             text_elements: Vec::new(),
                         }])
                         .with_thread_settings(thread_settings),
@@ -116,7 +113,7 @@ impl SettingsOperation {
 #[test_case(SettingsOperation::StandaloneWithReply; "standalone settings with reply")]
 #[test_case(SettingsOperation::TurnStart; "turn-start settings")]
 #[tokio::test]
-async fn protected_model_settings_use_the_proposed_permissions(
+async fn protected_model_settings_are_rejected_regardless_of_proposed_permissions(
     operation: SettingsOperation,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -130,16 +127,11 @@ async fn protected_model_settings_use_the_proposed_permissions(
         ]),
     )
     .await;
-    let mut protected = model_info_from_slug(PROTECTED_MODEL);
-    let messages = protected.model_messages.as_mut().expect("model messages");
-    messages.approvals = Some(ApprovalMessages {
-        on_request: None,
-        on_request_auto_review: Some(REVIEW_INSTRUCTIONS.to_string()),
-        never: None,
-        unless_trusted: None,
-        granular: None,
-        ..Default::default()
-    });
+    let mut initial_model = model_info_from_slug(INITIAL_MODEL);
+    let messages = initial_model
+        .model_messages
+        .as_mut()
+        .expect("model messages");
     messages.permissions = Some(PermissionMessages {
         danger_full_access: None,
         workspace_write: None,
@@ -156,7 +148,7 @@ async fn protected_model_settings_use_the_proposed_permissions(
         )
         .with_config(move |config| {
             config.model_catalog = Some(ModelsResponse {
-                models: vec![model_info_from_slug(INITIAL_MODEL), protected],
+                models: vec![initial_model, model_info_from_slug(PROTECTED_MODEL)],
             });
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
             config.approvals_reviewer = ApprovalsReviewer::User;
@@ -164,39 +156,34 @@ async fn protected_model_settings_use_the_proposed_permissions(
                 .permissions
                 .set_permission_profile(PermissionProfile::Disabled)
                 .expect("full-access profile should be allowed");
-            config
-                .features
-                .enable(Feature::GuardianApproval)
-                .expect("test config should allow Guardian");
         })
         .build_with_auto_env(&server)
         .await?;
     let initial = test.codex.thread_settings_snapshot().await;
     assert_eq!(initial.permission_profile, PermissionProfile::Disabled);
-    let model_update = ThreadSettingsOverrides {
-        model: Some(PROTECTED_MODEL.to_string()),
-        ..Default::default()
-    };
-
-    let error = operation
-        .submit(&test.codex, model_update.clone())
-        .await
-        .expect_err("the protected model requires restricted permissions");
-    assert!(
-        error.to_string().contains("you need to use auto review"),
-        "{error}"
-    );
-    assert_eq!(test.codex.thread_settings_snapshot().await, initial);
-    assert!(response.requests().is_empty());
+    for permission_profile in [None, Some(PermissionProfile::read_only())] {
+        let error = operation
+            .submit(
+                &test.codex,
+                ThreadSettingsOverrides {
+                    model: Some(PROTECTED_MODEL.to_string()),
+                    permission_profile,
+                    ..Default::default()
+                },
+            )
+            .await
+            .expect_err("a model requiring automatic review must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("requires automatic approval review, which is unavailable"),
+            "{error}"
+        );
+        assert_eq!(test.codex.thread_settings_snapshot().await, initial);
+        assert!(response.requests().is_empty());
+    }
 
     let expected = ThreadSettingsSnapshot {
-        model: PROTECTED_MODEL.to_string(),
-        collaboration_mode: initial.collaboration_mode.with_updates(
-            Some(PROTECTED_MODEL.to_string()),
-            /*effort*/ None,
-            /*developer_instructions*/ None,
-        ),
-        approvals_reviewer: ApprovalsReviewer::AutoReview,
         permission_profile: PermissionProfile::read_only(),
         active_permission_profile: None,
         ..initial
@@ -206,7 +193,7 @@ async fn protected_model_settings_use_the_proposed_permissions(
             &test.codex,
             ThreadSettingsOverrides {
                 permission_profile: Some(PermissionProfile::read_only()),
-                ..model_update
+                ..Default::default()
             },
         )
         .await?;
@@ -219,24 +206,6 @@ async fn protected_model_settings_use_the_proposed_permissions(
         .await;
     }
 
-    // Even an update with no step-settings edits must revalidate the existing
-    // protected model against the proposed permissions.
-    let error = operation
-        .submit(
-            &test.codex,
-            ThreadSettingsOverrides {
-                permission_profile: Some(PermissionProfile::Disabled),
-                ..Default::default()
-            },
-        )
-        .await
-        .expect_err("full access must invalidate the protected model settings");
-    assert!(
-        error.to_string().contains("you need to use auto review"),
-        "{error}"
-    );
-    assert_eq!(test.codex.thread_settings_snapshot().await, expected);
-
     if matches!(
         operation,
         SettingsOperation::Standalone | SettingsOperation::StandaloneWithReply
@@ -244,9 +213,8 @@ async fn protected_model_settings_use_the_proposed_permissions(
         test.submit_text_turn("use the committed settings").await?;
     }
     let request = response.single_request();
-    assert_eq!(request.body_json()["model"], PROTECTED_MODEL);
+    assert_eq!(request.body_json()["model"], INITIAL_MODEL);
     let instructions = request.message_input_texts("developer").join("\n");
-    assert!(instructions.contains(REVIEW_INSTRUCTIONS), "{instructions}");
     assert!(
         instructions.contains(PERMISSION_INSTRUCTIONS),
         "{instructions}"

@@ -2,27 +2,25 @@
 //! Managed human checkpoints cannot be satisfied by hooks, automated review, or reusable approvals.
 
 use crate::command_canonicalization::canonicalize_command_for_approval;
+use crate::config::ConstraintError;
+use crate::config::ConstraintResult;
 use crate::exec_policy::prompt_is_rejected_by_policy;
 use crate::guardian::GuardianNetworkAccessTrigger;
 use crate::guardian::GuardianReviewContext;
-use crate::guardian::GuardianReviewOptions;
-use crate::guardian::decide_approval;
-use crate::guardian::new_guardian_review_id;
-use crate::guardian::spawn_approval_decision;
+use crate::guardian::independent_approval_decision;
 use crate::hook_runtime::run_permission_request_hooks;
 use crate::mcp_tool_call::request_mcp_tool_user_approval;
 use crate::sandboxing::SandboxPermissions;
 use crate::session::NetworkApprovalTurn;
 use crate::session::session::Session;
+use crate::session::step_settings::validate_live_approval_review;
 use crate::tools::hook_names::HookToolName;
 use crate::tools::runtimes::apply_patch::ApplyPatchApprovalKey;
 use crate::tools::runtimes::unified_exec::UnifiedExecApprovalKey;
-use crate::tools::sandboxing::ApprovalRequestReasons;
 use crate::tools::sandboxing::ExecApprovalRequirement;
 use crate::tools::sandboxing::PermissionRequestPayload;
 use crate::tools::sandboxing::ToolError;
 use crate::tools::sandboxing::with_cached_approval;
-use codex_analytics::GuardianApprovalRequestSource;
 use codex_config::types::AppToolApproval;
 use codex_hooks::PermissionRequestDecision;
 use codex_otel::ToolDecisionSource;
@@ -40,7 +38,6 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::NetworkPolicyRuleAction;
 use codex_protocol::protocol::ReviewDecision;
-use codex_protocol::request_permissions::RequestPermissionProfile;
 use codex_tools::ToolName;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
@@ -50,7 +47,6 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tokio_util::sync::CancellationToken;
 use tracing::error;
-use tracing::warn;
 
 #[derive(Clone)]
 pub(crate) struct ApprovalContext {
@@ -61,7 +57,6 @@ pub(crate) struct ApprovalContext {
     pub(crate) cancellation_token: Option<CancellationToken>,
     pub(crate) call_id: String,
     pub(crate) tool_name: ToolName,
-    pub(crate) strict_auto_review: bool,
     pub(crate) approval_reason: Option<String>,
     pub(crate) retry_reason: Option<String>,
     pub(crate) network_approval_context: Option<NetworkApprovalContext>,
@@ -155,13 +150,6 @@ pub(crate) enum ApprovalAction {
         command: Vec<String>,
         cwd: AbsolutePathBuf,
     },
-    RequestPermissions {
-        id: String,
-        environment_id: String,
-        turn_id: String,
-        reason: Option<String>,
-        permissions: RequestPermissionProfile,
-    },
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq, serde::Serialize)]
@@ -178,8 +166,7 @@ impl ApprovalAction {
             | Self::WriteStdin { environment_id, .. }
             | Self::ApplyPatch { environment_id, .. }
             | Self::McpToolCall { environment_id, .. }
-            | Self::NetworkAccess { environment_id, .. }
-            | Self::RequestPermissions { environment_id, .. } => environment_id,
+            | Self::NetworkAccess { environment_id, .. } => environment_id,
         }
     }
 
@@ -252,18 +239,6 @@ impl ApprovalAction {
                     |trigger| trigger.cwd.clone(),
                 ),
             ),
-            Self::RequestPermissions {
-                reason,
-                permissions,
-                ..
-            } => PermissionRequestPayload {
-                tool_name: HookToolName::new("request_permissions"),
-                tool_cwd: None,
-                tool_input: serde_json::json!({
-                    "reason": reason,
-                    "permissions": permissions,
-                }),
-            },
         };
         // Command hooks run on the host. Keep remote paths in the action's
         // original tool input, but never use them as the hook's top-level cwd.
@@ -298,10 +273,9 @@ impl ApprovalAction {
                 sandbox_permissions: *sandbox_permissions,
                 additional_permissions: additional_permissions.clone(),
             })],
-            Self::McpToolCall { .. }
-            | Self::NetworkAccess { .. }
-            | Self::RequestPermissions { .. }
-            | Self::WriteStdin { .. } => Vec::new(),
+            Self::McpToolCall { .. } | Self::NetworkAccess { .. } | Self::WriteStdin { .. } => {
+                Vec::new()
+            }
             Self::ApplyPatch {
                 environment_id,
                 files,
@@ -437,19 +411,6 @@ impl ApprovalAction {
                 port,
                 trigger,
             },
-            Self::RequestPermissions {
-                id,
-                environment_id,
-                turn_id,
-                reason,
-                permissions,
-            } => crate::guardian::GuardianApprovalRequest::RequestPermissions {
-                id,
-                environment_id,
-                turn_id,
-                reason,
-                permissions,
-            },
         })
     }
 }
@@ -457,12 +418,12 @@ impl ApprovalAction {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ApprovalResolutionSource {
     Hook,
-    Guardian,
+    Config,
     User,
 }
 
 /// Preserves the approval path even when the decision becomes a tool error.
-/// The source identifies the reviewer, not the actor that caused cancellation.
+/// The source identifies the resolution path, not the actor that caused cancellation.
 #[must_use]
 pub(crate) struct ApprovalResult {
     pub(crate) result: Result<ReviewDecision, ToolError>,
@@ -499,9 +460,8 @@ impl ApprovalResolution {
                 network_policy_amendment,
             } if network_policy_amendment.action == NetworkPolicyRuleAction::Deny => {
                 let rejection = match source {
-                    ApprovalResolutionSource::Hook => "rejected by configuration",
-                    ApprovalResolutionSource::Guardian => {
-                        "automatic approval review denied the action"
+                    ApprovalResolutionSource::Hook | ApprovalResolutionSource::Config => {
+                        "rejected by configuration"
                     }
                     ApprovalResolutionSource::User => "rejected by user",
                 };
@@ -520,29 +480,79 @@ impl ApprovalResolution {
     }
 }
 
+fn decision_grants_approval(decision: &ReviewDecision) -> bool {
+    match decision {
+        ReviewDecision::Approved
+        | ReviewDecision::ApprovedExecpolicyAmendment { .. }
+        | ReviewDecision::ApprovedForSession
+        | ReviewDecision::ApprovedMcpPolicyAmendment => true,
+        ReviewDecision::NetworkPolicyAmendment {
+            network_policy_amendment,
+        } => network_policy_amendment.action == NetworkPolicyRuleAction::Allow,
+        ReviewDecision::Denied { .. } | ReviewDecision::TimedOut | ReviewDecision::Abort => false,
+    }
+}
+
+pub(crate) fn routes_approval_policy_to_automatic_review(
+    policy: AskForApproval,
+    reviewer: ApprovalsReviewer,
+) -> bool {
+    matches!(
+        policy,
+        AskForApproval::OnRequest | AskForApproval::Granular(_)
+    ) && reviewer == ApprovalsReviewer::AutoReview
+}
+
 impl Session {
-    async fn check_approval_requirement(&self, ctx: &ApprovalContext) -> Result<(), ToolError> {
-        if ctx.requires_human_approval() {
-            if let Some(reason) = prompt_is_rejected_by_policy(
-                ctx.review_context.approval_policy,
-                /*prompt_is_rule*/ true,
-            ) {
-                return Err(ToolError::Rejected(reason.to_string()));
-            }
-            let config = self.get_config().await;
-            let requirements = config.config_layer_stack.requirements();
-            if ctx.strict_auto_review
-                || ctx.review_context.turn().strict_auto_review_enabled()
-                || requirements
-                    .approvals_reviewer
-                    .can_set(&ApprovalsReviewer::User)
-                    .is_err()
-                || requirements.auto_review_required_for_model(&ctx.review_context.model_info.slug)
-            {
-                return Err(ToolError::Rejected("Managed command policy requires human approval, but this session requires automatic review.".to_string()));
-            }
+    // Merge-safety anchor: action shortcuts cannot substitute for required unavailable review.
+    // Merge-safety anchor: mandatory automatic review must be refused before the independent Full Access shortcut.
+    pub(crate) async fn check_action_approval_review(
+        &self,
+        model: &str,
+        approval_policy: AskForApproval,
+        approvals_reviewer: ApprovalsReviewer,
+    ) -> ConstraintResult<()> {
+        let config = self.get_config().await;
+        let requirements = config.config_layer_stack.requirements();
+        if validate_live_approval_review(requirements, model, ApprovalsReviewer::User).is_err()
+            || routes_approval_policy_to_automatic_review(approval_policy, approvals_reviewer)
+        {
+            return Err(ConstraintError::AutomaticReviewUnavailable);
         }
         Ok(())
+    }
+
+    async fn check_approval_requirement(
+        &self,
+        action: &ApprovalAction,
+        ctx: &ApprovalContext,
+    ) -> Result<(), ToolError> {
+        let mut approval_policy = ctx.review_context.approval_policy;
+        let mut approvals_reviewer = ctx.review_context.approvals_reviewer;
+        if ctx.requires_human_approval() {
+            if let Some(reason) =
+                prompt_is_rejected_by_policy(approval_policy, /*prompt_is_rule*/ true)
+            {
+                return Err(ToolError::Rejected(reason.to_string()));
+            }
+            // A managed human-only checkpoint is not routed by a selected reviewer.
+            approvals_reviewer = ApprovalsReviewer::User;
+        } else if let ApprovalAction::McpToolCall {
+            approval_policy: mcp_policy,
+            reviewer,
+            ..
+        } = action
+        {
+            approval_policy = *mcp_policy;
+            approvals_reviewer = *reviewer;
+        }
+        self.check_action_approval_review(
+            &ctx.review_context.model_info.slug,
+            approval_policy,
+            approvals_reviewer,
+        )
+        .await
+        .map_err(|error| ToolError::Rejected(error.to_string()))
     }
 
     pub(crate) async fn request_approval(
@@ -564,7 +574,9 @@ impl Session {
         ctx: &ApprovalContext,
         user_prompt: impl Future<Output = ApprovalResolution>,
     ) -> ApprovalResult {
-        if let Err(err) = self.check_approval_requirement(ctx).await {
+        if ctx.requires_human_approval()
+            && let Err(err) = self.check_approval_requirement(action, ctx).await
+        {
             return ApprovalResult {
                 result: Err(err),
                 source: None,
@@ -577,7 +589,6 @@ impl Session {
         if matches!(action, ApprovalAction::WriteStdin { sandbox_permissions, additional_permissions_preapproved, .. }
             if sandbox_permissions.requests_sandbox_override()
                 && (!additional_permissions_preapproved || matches!(policy, AskForApproval::Never)))
-            && !(ctx.strict_auto_review && matches!(policy, AskForApproval::Never))
             && let Some(reason) =
                 prompt_is_rejected_by_policy(policy, /*prompt_is_rule*/ false)
         {
@@ -597,15 +608,24 @@ impl Session {
 
         // Hook denials always win. Managed checkpoints require a person even
         // when a hook allows the action or the session uses automatic review.
-        let mut resolution = match run_permission_request_hooks(
+        let hook_decision = run_permission_request_hooks(
             self,
             &ctx.review_context,
             &permission_request_run_id,
             action.permission_request_payload(),
             action.hook_environment_id(),
         )
-        .await
+        .await;
+        if !matches!(&hook_decision, Some(PermissionRequestDecision::Deny { .. }))
+            && let Err(err) = self.check_approval_requirement(action, ctx).await
         {
+            return ApprovalResult {
+                result: Err(err),
+                source: None,
+                cancellation_reason: None,
+            };
+        }
+        let mut resolution = match hook_decision {
             Some(PermissionRequestDecision::Allow) if !ctx.requires_human_approval() => {
                 ApprovalResolution {
                     decision: ReviewDecision::Approved,
@@ -619,12 +639,14 @@ impl Session {
                 cancellation_reason: None,
             },
             Some(PermissionRequestDecision::Allow) | None => {
-                self.request_reviewer_approval(action, ctx, user_prompt)
+                self.request_independent_or_user_approval(action, ctx, user_prompt)
                     .await
             }
         };
-        if resolution.decision == ReviewDecision::Approved {
-            if let Err(ToolError::Rejected(reason)) = self.check_approval_requirement(ctx).await {
+        if decision_grants_approval(&resolution.decision) {
+            if let Err(ToolError::Rejected(reason)) =
+                self.check_approval_requirement(action, ctx).await
+            {
                 resolution.decision = ReviewDecision::denied(reason);
             }
             if ctx.requires_human_approval()
@@ -663,11 +685,9 @@ impl Session {
                         cancellation_reason,
                     };
                 }
-                (ReviewDecision::Abort, ApprovalResolutionSource::Guardian) => {
+                (ReviewDecision::Abort, ApprovalResolutionSource::Config) => {
                     return ApprovalResult {
-                        result: Err(ToolError::Rejected(
-                            "automatic approval review was cancelled".to_string(),
-                        )),
+                        result: Err(ToolError::Rejected("approval was cancelled".to_string())),
                         source,
                         cancellation_reason,
                     };
@@ -682,104 +702,40 @@ impl Session {
         }
     }
 
-    async fn request_reviewer_approval(
+    async fn request_independent_or_user_approval(
         self: &Arc<Self>,
         action: &ApprovalAction,
         ctx: &ApprovalContext,
         user_prompt: impl Future<Output = ApprovalResolution>,
     ) -> ApprovalResolution {
         if ctx.requires_human_approval() {
-            user_prompt.await
-        } else if let Some(decision) = self.request_guardian_approval(action.clone(), ctx).await {
+            return user_prompt.await;
+        }
+        let mut context = ctx.review_context.clone();
+        if let ApprovalAction::McpToolCall {
+            approval_policy, ..
+        } = action
+        {
+            context.approval_policy = *approval_policy;
+        }
+        let action = crate::guardian::from_approval_action(action.clone(), &context);
+        // Merge-safety anchor: network approvals share the ordinary independent decision and cancellation path.
+        if let Some(decision) = independent_approval_decision(
+            self.as_ref(),
+            &context,
+            &action,
+            ctx.cancellation_token.as_ref(),
+        )
+        .await
+        {
             ApprovalResolution {
                 cancellation_reason: (decision == ReviewDecision::Abort)
                     .then_some(McpApprovalCancellationReason::Interrupted),
                 decision,
-                source: ApprovalResolutionSource::Guardian,
+                source: ApprovalResolutionSource::Config,
             }
         } else {
             user_prompt.await
-        }
-    }
-
-    pub(crate) async fn request_guardian_approval(
-        self: &Arc<Self>,
-        action: ApprovalAction,
-        ctx: &ApprovalContext,
-    ) -> Option<ReviewDecision> {
-        let mut context = ctx.review_context.clone();
-        if let ApprovalAction::McpToolCall {
-            approval_policy,
-            reviewer,
-            ..
-        } = &action
-        {
-            context.approval_policy = *approval_policy;
-            context.approvals_reviewer = *reviewer;
-        }
-        let is_network_approval = matches!(&action, ApprovalAction::NetworkAccess { .. });
-        let review_id = new_guardian_review_id();
-        let action = crate::guardian::from_approval_action(action, &context);
-
-        let reasons = ApprovalRequestReasons {
-            approval: ctx.approval_reason.clone(),
-            retry: ctx.retry_reason.clone(),
-        };
-        let options = GuardianReviewOptions {
-            require_guardian: ctx.strict_auto_review,
-            plugin_attribution_override: None,
-            approval_request_source: GuardianApprovalRequestSource::MainTurn,
-            external_cancel: ctx.cancellation_token.clone(),
-            require_synchronous_review: false,
-        };
-        if ctx.cancellation_token.is_some() {
-            spawn_approval_decision(
-                Arc::clone(self),
-                context,
-                review_id,
-                action,
-                reasons,
-                options,
-            )
-            .await
-            .unwrap_or_else(|_| {
-                Some(ReviewDecision::denied(
-                    "automatic approval review could not complete",
-                ))
-            })
-        } else if is_network_approval {
-            // Merge-safety anchor: network approval follows the canonical Guardian decision/cancellation contract, not a separate policy.
-            let review_cancel = CancellationToken::new();
-            let review_cancel_guard = review_cancel.clone().drop_guard();
-            let review = tokio::spawn(decide_approval(
-                Arc::clone(self),
-                context,
-                review_id,
-                action,
-                reasons,
-                GuardianReviewOptions {
-                    external_cancel: Some(review_cancel),
-                    ..options
-                },
-            ));
-            let decision = review.await.unwrap_or_else(|error| {
-                warn!(%error, "network Guardian review task failed");
-                Some(ReviewDecision::denied(
-                    "automatic approval review could not complete",
-                ))
-            });
-            drop(review_cancel_guard.disarm());
-            decision
-        } else {
-            decide_approval(
-                Arc::clone(self),
-                context,
-                review_id,
-                action,
-                reasons,
-                options,
-            )
-            .await
         }
     }
 
@@ -973,9 +929,6 @@ impl Session {
                 )
                 .await
             }
-            ApprovalAction::RequestPermissions { .. } => {
-                unreachable!("permission requests are routed directly to Guardian")
-            }
         };
         ApprovalResolution::user(decision)
     }
@@ -983,8 +936,9 @@ impl Session {
 
 fn record_resolution(ctx: &ApprovalContext, resolution: &ApprovalResolution) {
     let source = match resolution.source {
-        ApprovalResolutionSource::Hook => ToolDecisionSource::Config,
-        ApprovalResolutionSource::Guardian => ToolDecisionSource::AutomatedReviewer,
+        ApprovalResolutionSource::Hook | ApprovalResolutionSource::Config => {
+            ToolDecisionSource::Config
+        }
         ApprovalResolutionSource::User => ToolDecisionSource::User,
     };
     ctx.review_context.turn().session_telemetry.tool_decision(

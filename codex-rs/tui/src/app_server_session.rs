@@ -81,8 +81,6 @@ use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::SkillsListParams;
 use codex_app_server_protocol::SkillsListResponse;
 use codex_app_server_protocol::Thread;
-use codex_app_server_protocol::ThreadApproveGuardianDeniedActionParams;
-use codex_app_server_protocol::ThreadApproveGuardianDeniedActionResponse;
 use codex_app_server_protocol::ThreadArchiveParams;
 use codex_app_server_protocol::ThreadArchiveResponse;
 use codex_app_server_protocol::ThreadBackgroundTerminalsCleanParams;
@@ -143,7 +141,6 @@ use codex_app_server_protocol::UserInput;
 use codex_config::ConfigLayerSource;
 use codex_otel::TelemetryAuthMode;
 use codex_protocol::ThreadId;
-use codex_protocol::approvals::GuardianAssessmentEvent;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::BaseInstructionsProvenance;
@@ -185,7 +182,7 @@ pub(crate) enum ForkGoalContinuation {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum ForkPermissionMode {
     InheritSaved,
-    OverrideFromCurrentConfig,
+    OverrideFromCurrentConfig { approvals_reviewer: bool },
 }
 
 enum EmptyCatalogFallback {
@@ -1313,6 +1310,15 @@ impl AppServerSession {
                 self.remote_cwd_override.as_deref(),
             )
         };
+        // Merge-safety anchor: fork inheritance must not turn a config default into a reviewer choice.
+        if !matches!(
+            permission_mode,
+            ForkPermissionMode::OverrideFromCurrentConfig {
+                approvals_reviewer: true
+            }
+        ) {
+            params.approvals_reviewer = None;
+        }
         params.model_provider = match config_source {
             ForkConfigSource::Local => self
                 .model_provider_override
@@ -1971,27 +1977,6 @@ impl AppServerSession {
             })
             .await
             .wrap_err("thread/shellCommand failed in TUI")?;
-        Ok(())
-    }
-
-    pub(crate) async fn thread_approve_guardian_denied_action(
-        &mut self,
-        thread_id: ThreadId,
-        event: &GuardianAssessmentEvent,
-    ) -> Result<()> {
-        let request_id = self.next_request_id();
-        let _: ThreadApproveGuardianDeniedActionResponse = self
-            .request_handle
-            .request_typed(ClientRequest::ThreadApproveGuardianDeniedAction {
-                request_id,
-                params: ThreadApproveGuardianDeniedActionParams {
-                    thread_id: thread_id.to_string(),
-                    event: serde_json::to_value(event)
-                        .wrap_err("failed to serialize Auto Review denial event")?,
-                },
-            })
-            .await
-            .wrap_err("thread/approveGuardianDeniedAction failed in TUI")?;
         Ok(())
     }
 
@@ -3960,6 +3945,234 @@ mod tests {
 
         assert_eq!(sandbox_policy, None);
         assert_eq!(permissions, Some(expected_permissions));
+    }
+
+    #[tokio::test]
+    async fn fork_requests_only_project_selected_reviewers() -> Result<()> {
+        use codex_app_server_client::CloudOperation;
+        use codex_app_server_protocol::ApprovalsReviewer as ApiReviewer;
+        use codex_protocol::config_types::ApprovalsReviewer;
+
+        #[derive(Clone, Copy)]
+        enum ForkRequest {
+            Launch(ForkPermissionMode),
+            Session,
+            Side,
+            Profile(Option<ApprovalsReviewer>),
+        }
+
+        let home = tempfile::tempdir()?;
+        let mut config = build_config(&home).await;
+        config.model = None;
+        config.approvals_reviewer = ApprovalsReviewer::User;
+        let direct_overrides = ConfigOverrides {
+            approvals_reviewer: Some(ApprovalsReviewer::User),
+            ..Default::default()
+        };
+        let mut direct_config = ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .harness_overrides(direct_overrides.clone())
+            .build()
+            .await?;
+        direct_config.model = None;
+        let mut flag_config = ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .cli_overrides(vec![("approvals_reviewer".into(), "user".into())])
+            .build()
+            .await?;
+        flag_config.model = None;
+        let unrelated = crate::resume_permissions::ResumePermissions::from_overrides(
+            &config,
+            &ConfigOverrides {
+                approval_policy: Some(codex_protocol::protocol::AskForApproval::OnRequest),
+                ..Default::default()
+            },
+        );
+        let direct = crate::resume_permissions::ResumePermissions::from_overrides(
+            &direct_config,
+            &direct_overrides,
+        );
+        let flag = crate::resume_permissions::ResumePermissions::from_overrides(
+            &flag_config,
+            &ConfigOverrides::default(),
+        );
+        assert!(!unrelated.approvals_reviewer);
+        assert!(direct.approvals_reviewer);
+        assert!(flag.approvals_reviewer);
+
+        let thread_id = ThreadId::new();
+        let local_settings = LocalSettings::from(&config);
+        let inherit = ForkRequest::Launch(ForkPermissionMode::InheritSaved);
+        let unrelated = ForkRequest::Launch(ForkPermissionMode::OverrideFromCurrentConfig {
+            approvals_reviewer: unrelated.approvals_reviewer,
+        });
+        let direct = ForkRequest::Launch(ForkPermissionMode::OverrideFromCurrentConfig {
+            approvals_reviewer: direct.approvals_reviewer,
+        });
+        let flag = ForkRequest::Launch(ForkPermissionMode::OverrideFromCurrentConfig {
+            approvals_reviewer: flag.approvals_reviewer,
+        });
+        let profile = ForkRequest::Profile(Some(ApprovalsReviewer::User));
+        let cases = [
+            (ThreadParamsMode::Embedded, inherit, &config, None),
+            (ThreadParamsMode::Embedded, unrelated, &config, None),
+            (
+                ThreadParamsMode::Embedded,
+                direct,
+                &direct_config,
+                Some(ApiReviewer::User),
+            ),
+            (
+                ThreadParamsMode::Embedded,
+                flag,
+                &flag_config,
+                Some(ApiReviewer::User),
+            ),
+            (
+                ThreadParamsMode::Embedded,
+                ForkRequest::Session,
+                &config,
+                None,
+            ),
+            (ThreadParamsMode::Embedded, ForkRequest::Side, &config, None),
+            (ThreadParamsMode::Remote, inherit, &config, None),
+            (
+                ThreadParamsMode::Embedded,
+                profile,
+                &config,
+                Some(ApiReviewer::User),
+            ),
+            (
+                ThreadParamsMode::Embedded,
+                ForkRequest::Profile(None),
+                &config,
+                None,
+            ),
+        ];
+        let mut captured = Vec::new();
+        for (mode, kind, request_config, expected_reviewer) in cases {
+            let (client, mut commands, _events) =
+                codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+            let mut app_server = AppServerSession::new(
+                crate::backend_id::BackendId::new(),
+                AppServerClient::Cloud(client),
+                mode,
+            );
+            let selected_profile = match kind {
+                ForkRequest::Profile(approvals_reviewer) => Some(PermissionProfileSelection {
+                    profile_id: "selected-profile".to_string(),
+                    approval_policy: Some(AskForApproval::Never),
+                    approvals_reviewer,
+                    display_label: "Selected profile".to_string(),
+                }),
+                _ => None,
+            };
+            let (result, params) = tokio::join!(
+                async {
+                    match kind {
+                        ForkRequest::Launch(permission_mode) => {
+                            app_server
+                                .fork_thread_with_permission_mode(
+                                    &local_settings,
+                                    request_config.clone(),
+                                    thread_id,
+                                    permission_mode,
+                                )
+                                .await
+                        }
+                        ForkRequest::Session | ForkRequest::Profile(_) => {
+                            app_server
+                                .fork_thread_at(
+                                    &local_settings,
+                                    request_config.clone(),
+                                    thread_id,
+                                    /*last_turn_id*/ None,
+                                    /*before_turn_id*/ None,
+                                    ForkGoalContinuation::StartIfIdle,
+                                    selected_profile.as_ref(),
+                                )
+                                .await
+                        }
+                        ForkRequest::Side => {
+                            app_server
+                                .fork_side_thread(
+                                    &local_settings,
+                                    request_config.clone(),
+                                    thread_id,
+                                    /*selected_profile*/ None,
+                                )
+                                .await
+                        }
+                    }
+                },
+                async {
+                    if !matches!(kind, ForkRequest::Side) {
+                        let command =
+                            tokio::time::timeout(Duration::from_secs(10), commands.recv())
+                                .await
+                                .expect("timed out waiting for thread read")
+                                .expect("thread read request");
+                        let CloudOperation::Request(request) = command.operation else {
+                            panic!("expected thread read request");
+                        };
+                        assert!(matches!(*request, ClientRequest::ThreadRead { .. }));
+                        command
+                            .response
+                            .send(Ok(Err(JSONRPCErrorError {
+                                code: JSONRPC_INVALID_PARAMS,
+                                message: "parent not available".to_string(),
+                                data: None,
+                            })))
+                            .expect("thread read should be waiting");
+                    }
+                    let command = tokio::time::timeout(Duration::from_secs(10), commands.recv())
+                        .await
+                        .expect("timed out waiting for thread fork")
+                        .expect("thread fork request");
+                    let CloudOperation::Request(request) = command.operation else {
+                        panic!("expected thread fork request");
+                    };
+                    let ClientRequest::ThreadFork { params, .. } = *request else {
+                        panic!("expected thread/fork");
+                    };
+                    command
+                        .response
+                        .send(Ok(Err(JSONRPCErrorError {
+                            code: JSONRPC_INVALID_PARAMS,
+                            message: "stop after recording request".to_string(),
+                            data: None,
+                        })))
+                        .expect("fork should be waiting");
+                    params
+                },
+            );
+            assert!(result.is_err());
+            assert_eq!(params.approvals_reviewer, expected_reviewer);
+            assert!(
+                !params
+                    .config
+                    .as_ref()
+                    .is_some_and(|overrides| overrides.contains_key("approvals_reviewer"))
+            );
+            if mode == ThreadParamsMode::Remote {
+                assert_eq!(params.approval_policy, None);
+                assert_eq!(params.permissions, None);
+                assert_eq!(params.sandbox, None);
+            }
+            if matches!(kind, ForkRequest::Profile(_)) {
+                assert_eq!(params.permissions.as_deref(), Some("selected-profile"));
+                assert_eq!(params.approval_policy, Some(AskForApproval::Never));
+                assert_eq!(params.runtime_workspace_roots, None);
+            }
+            captured.push(params);
+        }
+
+        assert_eq!(captured[0], captured[1]);
+        let mut expected = captured[0].clone();
+        expected.approvals_reviewer = Some(ApiReviewer::User);
+        assert_eq!(captured[2], expected);
+        assert_eq!(captured[3], expected);
+        Ok(())
     }
 
     #[tokio::test]

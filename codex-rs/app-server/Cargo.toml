@@ -56,7 +56,7 @@ codex-features = { workspace = true }
 codex-multi-env-copy-file = { workspace = true }
 codex-goal-extension = { workspace = true }
 codex-git-attribution = { workspace = true }
-codex-guardian-v2 = { workspace = true }
+# Merge-safety anchor: the app server must not depend on the retired Guardian V2 evaluator.
 codex-guardian-v3 = { workspace = true }
 codex-git-utils = { workspace = true }
 codex-file-watcher = { workspace = true }

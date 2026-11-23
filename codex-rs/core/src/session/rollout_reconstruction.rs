@@ -558,7 +558,7 @@ impl ContextManager {
             history.restore_review_context(
                 checkpoint.compacted.retained_context.as_ref(),
                 checkpoint.compacted.guardian_history.as_ref(),
-                // Keep the backup during replay; the installing session resolves its reviewer.
+                // Reconstruct retained context without a reviewer hash.
                 /*reviewer_compaction_hash*/
                 None,
             );

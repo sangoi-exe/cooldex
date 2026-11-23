@@ -77,7 +77,6 @@ fn reject_options(
         || !interactive.images.is_empty()
         || interactive.model.is_some()
         || interactive.sandbox_mode.is_some()
-        || interactive.auto_review
         || interactive.dangerously_bypass_approvals_and_sandbox
         || interactive.bypass_hook_trust
         || interactive.cwd.is_some()

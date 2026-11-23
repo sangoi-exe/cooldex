@@ -1956,7 +1956,11 @@ async fn on_request_permissions_response(
             return;
         }
     };
-    outgoing.track_effective_permissions_approval_response(pending_request_id, response.clone());
+    // Merge-safety anchor: a strict response is not an effective grant; Core refuses it at the pending grant boundary.
+    if !response.strict_auto_review {
+        outgoing
+            .track_effective_permissions_approval_response(pending_request_id, response.clone());
+    }
 
     if let Err(err) = conversation
         .submit(Op::RequestPermissionsResponse {
@@ -2013,17 +2017,12 @@ fn request_permissions_response_from_client_result(
             }
         });
     let strict_auto_review = response.strict_auto_review.unwrap_or(false);
-    if strict_auto_review
-        && matches!(
-            response.scope,
-            codex_app_server_protocol::PermissionGrantScope::Session
-        )
-    {
-        error!("strict auto review is only supported for turn-scoped permission grants");
+    // Merge-safety anchor: preserve strict scope for Core's refusal without localizing an unusable grant.
+    if strict_auto_review {
         return Ok(Some(CoreRequestPermissionsResponse {
             permissions: Default::default(),
-            scope: CorePermissionGrantScope::Turn,
-            strict_auto_review: false,
+            scope: response.scope.to_core(),
+            strict_auto_review: true,
         }));
     }
     let granted_permissions: CoreAdditionalPermissionProfile = response.permissions.try_into()?;
@@ -3138,44 +3137,39 @@ mod tests {
     }
 
     #[test]
-    fn request_permissions_response_rejects_session_scoped_strict_auto_review() {
-        let response = request_permissions_response_from_client_result(Ok(Ok(serde_json::json!({
-            "scope": "session",
-            "strictAutoReview": true,
-            "permissions": {
-                "network": {
-                    "enabled": true,
+    fn request_permissions_strict_response_preserves_scope_without_localizing() {
+        for (scope, expected_scope) in [
+            ("turn", CorePermissionGrantScope::Turn),
+            ("session", CorePermissionGrantScope::Session),
+        ] {
+            let response = request_permissions_response_from_client_result(Ok(Ok(json!({
+                "scope": scope,
+                "strictAutoReview": true,
+                "permissions": {
+                    "network": { "enabled": true },
+                    "fileSystem": { "write": ["relative/path"] },
                 },
-            },
-        }))))
-        .expect("paths should localize")
-        .expect("response should be accepted");
+            }))))
+            .expect("strict grants should not be localized")
+            .expect("strict response should reach Core");
 
-        assert_eq!(
-            response,
-            CoreRequestPermissionsResponse {
-                permissions: CoreRequestPermissionProfile::default(),
-                scope: CorePermissionGrantScope::Turn,
-                strict_auto_review: false,
-            }
+            assert_eq!(
+                response,
+                CoreRequestPermissionsResponse {
+                    permissions: CoreRequestPermissionProfile::default(),
+                    scope: expected_scope,
+                    strict_auto_review: true,
+                }
+            );
+        }
+
+        assert!(
+            request_permissions_response_from_client_result(Ok(Ok(json!({
+                "permissions": { "fileSystem": { "write": ["relative/path"] } },
+            }))))
+            .is_err(),
+            "ordinary grants must still localize their paths"
         );
-    }
-
-    #[test]
-    fn request_permissions_response_preserves_turn_scoped_strict_auto_review() {
-        let response = request_permissions_response_from_client_result(Ok(Ok(serde_json::json!({
-            "strictAutoReview": true,
-            "permissions": {
-                "network": {
-                    "enabled": true,
-                },
-            },
-        }))))
-        .expect("paths should localize")
-        .expect("response should be accepted");
-
-        assert_eq!(response.scope, CorePermissionGrantScope::Turn);
-        assert!(response.strict_auto_review);
     }
 
     #[tokio::test]

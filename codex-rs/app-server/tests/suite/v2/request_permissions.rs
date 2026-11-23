@@ -43,14 +43,11 @@ use tokio::time::timeout;
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// An awaited permission approval applies to the next command in the same code-mode cell.
-/// Strict review must also apply immediately, even to a command needing no additional access.
-#[test_case(PermissionGrantScope::Turn, false; "turn")]
-#[test_case(PermissionGrantScope::Session, false; "session")]
-#[test_case(PermissionGrantScope::Turn, true; "strict_review")]
+#[test_case(PermissionGrantScope::Turn; "turn")]
+#[test_case(PermissionGrantScope::Session; "session")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn code_mode_uses_permissions_approved_in_the_same_cell(
     scope: PermissionGrantScope,
-    strict_auto_review: bool,
 ) -> Result<()> {
     skip_if_wine_exec!(
         Ok(()),
@@ -65,7 +62,6 @@ async fn code_mode_uses_permissions_approved_in_the_same_cell(
         .with_root_config(r#"approvals_reviewer = "user""#)
         .enable_feature(Feature::RequestPermissionsTool)
         .enable_feature(Feature::CodeModeOnly)
-        .enable_feature(Feature::GuardianApproval)
         .write(codex_home.path())?;
     write_models_cache_with_models(codex_home.path(), vec![model_info_from_slug("gpt-5.4")])
         .await?;
@@ -77,35 +73,20 @@ async fn code_mode_uses_permissions_approved_in_the_same_cell(
     let fs = app.auto_env()?.environment().get_filesystem();
     let ThreadStartResponse { thread, .. } = app.start_thread(ThreadStartParams::default()).await?;
 
-    let command = if strict_auto_review {
-        "echo same-cell-review"
-    } else {
-        "echo same-cell-grant > granted.txt"
-    };
-    let mut events = vec![responses::sse(vec![
-        responses::ev_response_created("same-cell"),
-        responses::ev_custom_tool_call(
-            "same-cell",
-            "exec",
-            &format!(
-                r#"// @exec: {{"yield_time_ms": 60000}}
-await tools.request_permissions({{permissions: {{file_system: {{write: ["."]}}}}}});
-text(await tools.exec_command({{cmd: "{command}"}}));"#,
+    let events = vec![
+        responses::sse(vec![
+            responses::ev_response_created("same-cell"),
+            responses::ev_custom_tool_call(
+                "same-cell",
+                "exec",
+                r#"// @exec: {"yield_time_ms": 60000}
+await tools.request_permissions({permissions: {file_system: {write: ["."]}}});
+text(await tools.exec_command({cmd: "echo same-cell-grant > granted.txt"}));"#,
             ),
-        ),
-        responses::ev_completed("same-cell"),
-    ])];
-    if strict_auto_review {
-        events.push(responses::sse(vec![
-            responses::ev_response_created("guardian-review"),
-            responses::ev_assistant_message(
-                "guardian-review",
-                r#"{"outcome":"deny","rationale":"same-cell command requires review"}"#,
-            ),
-            responses::ev_completed("guardian-review"),
-        ]));
-    }
-    events.push(create_final_assistant_message_sse_response("done")?);
+            responses::ev_completed("same-cell"),
+        ]),
+        create_final_assistant_message_sse_response("done")?,
+    ];
     let mock = responses::mount_sse_sequence(&server, events).await;
     let TurnStartResponse { turn } = app
         .request(|request_id| ClientRequest::TurnStart {
@@ -134,16 +115,14 @@ text(await tools.exec_command({{cmd: "{command}"}}));"#,
         json!({
             "permissions": params.permissions,
             "scope": scope,
-            "strictAutoReview": strict_auto_review,
+            "strictAutoReview": false,
         }),
     )
     .await?;
     let mut command_approved = false;
     loop {
         match timeout(DEFAULT_READ_TIMEOUT, app.read_next_message()).await?? {
-            JSONRPCMessage::Request(request)
-                if cfg!(windows) && !strict_auto_review && !command_approved =>
-            {
+            JSONRPCMessage::Request(request) if cfg!(windows) && !command_approved => {
                 // Without a Windows sandbox backend, command approval is still required.
                 // Check the grant before approving so stale same-cell permissions still fail.
                 let ServerRequest::CommandExecutionRequestApproval {
@@ -210,35 +189,17 @@ text(await tools.exec_command({{cmd: "{command}"}}));"#,
         .last()
         .expect("model continuation")
         .custom_tool_call_output("same-cell");
-    if strict_auto_review {
-        assert_eq!(
-            requests
-                .iter()
-                .filter(|request| {
-                    request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian"
-                })
-                .count(),
-            1,
-            "strict review must apply to the next command in the same cell; output: {output}",
-        );
-        assert!(
-            output
-                .to_string()
-                .contains("same-cell command requires review")
-        );
-    } else {
-        let contents = fs
-            .read_file(
-                &cwd.join("granted.txt")?,
-                ReadFileOptions::default(),
-                /*sandbox*/ None,
-            )
-            .await
-            .with_context(|| {
-                format!("the approved same-cell command must write the file; output: {output}")
-            })?;
-        assert_eq!(String::from_utf8(contents)?.trim(), "same-cell-grant");
-    }
+    let contents = fs
+        .read_file(
+            &cwd.join("granted.txt")?,
+            ReadFileOptions::default(),
+            /*sandbox*/ None,
+        )
+        .await
+        .with_context(|| {
+            format!("the approved same-cell command must write the file; output: {output}")
+        })?;
+    assert_eq!(String::from_utf8(contents)?.trim(), "same-cell-grant");
     Ok(())
 }
 
@@ -492,13 +453,9 @@ text(await tools.apply_patch("*** Begin Patch\n*** Add File: next.txt\n+next tur
 }
 
 /// Permission requests from a background cell still belong to its original turn.
-/// Its next operation must observe both the approved access and any strict-review requirement.
-#[test_case(false; "turn_grant")]
-#[test_case(true; "strict_review")]
+/// Its next operation must observe the approved access.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn background_cell_uses_permissions_requested_after_next_turn_starts(
-    strict_auto_review: bool,
-) -> Result<()> {
+async fn background_cell_uses_permissions_requested_after_next_turn_starts() -> Result<()> {
     skip_if_wine_exec!(
         Ok(()),
         "Wine does not emulate Windows restricted-token and ACL sandbox semantics"
@@ -512,7 +469,6 @@ async fn background_cell_uses_permissions_requested_after_next_turn_starts(
         .with_root_config(r#"approvals_reviewer = "user""#)
         .enable_feature(Feature::RequestPermissionsTool)
         .enable_feature(Feature::CodeModeOnly)
-        .enable_feature(Feature::GuardianApproval)
         .write(codex_home.path())?;
     let mut model = model_info_from_slug("gpt-5.4");
     model.apply_patch_tool_type = Some(ApplyPatchToolType::Freeform);
@@ -525,11 +481,6 @@ async fn background_cell_uses_permissions_requested_after_next_turn_starts(
     let cwd = app.auto_env()?.selection().cwd.clone();
     let fs = app.auto_env()?.environment().get_filesystem();
     let ThreadStartResponse { thread, .. } = app.start_thread(ThreadStartParams::default()).await?;
-    let operation = if strict_auto_review {
-        r#"text(await tools.exec_command({cmd: "echo background-cell-review"}));"#
-    } else {
-        r#"text(await tools.apply_patch("*** Begin Patch\n*** Add File: granted.txt\n+background-cell-grant\n*** End Patch"));"#
-    };
     let started = r#"await tools.test_sync_tool({barrier: {
         id: "next-turn-started", participants: 2, timeout_ms: 60000
     }});"#;
@@ -546,7 +497,7 @@ async fn background_cell_uses_permissions_requested_after_next_turn_starts(
 yield_control();
 {started}
 await tools.request_permissions({{permissions: {{file_system: {{write: ["."]}}}}}});
-{operation}"#,
+text(await tools.apply_patch("*** Begin Patch\n*** Add File: granted.txt\n+background-cell-grant\n*** End Patch"));"#,
                     ),
                 ),
                 responses::ev_completed("first-turn"),
@@ -587,22 +538,6 @@ await tools.request_permissions({{permissions: {{file_system: {{write: ["."]}}}}
         .and_then(|rest| rest.lines().next())
         .with_context(|| format!("background cell must yield: {output}"))?;
 
-    // Guardian and the parent may sample concurrently after the barrier releases.
-    let guardian_mock = responses::mount_sse_once_match(
-        &server,
-        wiremock::matchers::body_partial_json(json!({
-            "client_metadata": {"x-openai-subagent": "guardian"},
-        })),
-        responses::sse(vec![
-            responses::ev_response_created("guardian-review"),
-            responses::ev_assistant_message(
-                "guardian-review",
-                r#"{"outcome":"deny","rationale":"background command requires review"}"#,
-            ),
-            responses::ev_completed("guardian-review"),
-        ]),
-    )
-    .await;
     let mut events = vec![responses::sse(vec![
         responses::ev_response_created("next-turn"),
         responses::ev_custom_tool_call(
@@ -624,7 +559,7 @@ await tools.request_permissions({{permissions: {{file_system: {{write: ["."]}}}}
     events.push(create_final_assistant_message_sse_response(
         "next turn done",
     )?);
-    let mock = responses::mount_sse_sequence(&server, events).await;
+    responses::mount_sse_sequence(&server, events).await;
     let TurnStartResponse { turn } = app
         .request(|request_id| ClientRequest::TurnStart {
             request_id,
@@ -654,7 +589,7 @@ await tools.request_permissions({{permissions: {{file_system: {{write: ["."]}}}}
                         json!({
                             "permissions": params.permissions,
                             "scope": PermissionGrantScope::Turn,
-                            "strictAutoReview": strict_auto_review,
+                            "strictAutoReview": false,
                         }),
                     )
                     .await?;
@@ -696,40 +631,127 @@ await tools.request_permissions({{permissions: {{file_system: {{write: ["."]}}}}
         Vec::<String>::new(),
         "A's approved write must not need a second approval after B starts"
     );
-    let requests = mock.requests();
-    if strict_auto_review {
-        assert_eq!(
-            guardian_mock
-                .requests()
-                .iter()
-                .filter(
-                    |request| request.body_json()["client_metadata"]["x-openai-subagent"]
-                        == "guardian"
-                )
-                .count(),
-            1,
-            "strict review must apply to A's next command after B starts"
-        );
-        let output = requests
-            .last()
-            .expect("next turn continuation")
-            .function_call_output("wait-background");
-        assert!(
-            output
-                .to_string()
-                .contains("background command requires review")
-        );
-    } else {
-        assert_eq!(
-            fs.read_file(
-                &cwd.join("granted.txt")?,
-                ReadFileOptions::default(),
-                /*sandbox*/ None
-            )
-            .await?,
-            b"background-cell-grant\n"
-        );
+    assert_eq!(
+        fs.read_file(
+            &cwd.join("granted.txt")?,
+            ReadFileOptions::default(),
+            /*sandbox*/ None
+        )
+        .await?,
+        b"background-cell-grant\n"
+    );
+    Ok(())
+}
+
+// Merge-safety anchor: strict wire grants fail for either scope instead of invoking a reviewer.
+#[test_case(PermissionGrantScope::Turn; "turn")]
+#[test_case(PermissionGrantScope::Session; "session")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn request_permissions_refuses_strict_client_grant(
+    scope: PermissionGrantScope,
+) -> Result<()> {
+    let codex_home = tempfile::TempDir::new()?;
+    let server = responses::start_mock_server().await;
+    responses::mount_sse_sequence(
+        &server,
+        vec![
+            create_request_permissions_sse_response("strict-call")?,
+            create_final_assistant_message_sse_response("done")?,
+        ],
+    )
+    .await;
+    MockResponsesConfig::new(&server.uri())
+        .with_approval_policy("on-request")
+        .enable_feature(Feature::RequestPermissionsTool)
+        .write(codex_home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let ThreadStartResponse { thread, .. } = app
+        .start_thread(ThreadStartParams {
+            model: Some("mock-model".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let TurnStartResponse { turn, .. } = app
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: thread.id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: "pick a directory".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                model: Some("mock-model".to_string()),
+                ..Default::default()
+            },
+        })
+        .await?;
+
+    let request = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_request_message(),
+    )
+    .await??;
+    let ServerRequest::PermissionsRequestApproval { request_id, params } = request else {
+        anyhow::bail!("expected permission approval, got {request:?}");
+    };
+    assert_eq!((&params.thread_id, &params.turn_id), (&thread.id, &turn.id));
+    assert_eq!(params.item_id, "strict-call");
+    assert!(
+        params
+            .permissions
+            .file_system
+            .as_ref()
+            .and_then(|file_system| file_system.write.as_ref())
+            .is_some_and(|paths| !paths.is_empty())
+    );
+    app.send_response(
+        request_id,
+        json!({
+            "permissions": params.permissions,
+            "scope": scope,
+            "strictAutoReview": true,
+        }),
+    )
+    .await?;
+
+    loop {
+        match timeout(DEFAULT_READ_TIMEOUT, app.read_next_message()).await?? {
+            JSONRPCMessage::Request(request) => {
+                anyhow::bail!("unexpected substitute server request: {request:?}");
+            }
+            JSONRPCMessage::Notification(notification)
+                if notification.method == "turn/completed" =>
+            {
+                let completed: TurnCompletedNotification =
+                    serde_json::from_value(notification.params.expect("turn/completed params"))?;
+                assert_eq!(
+                    (
+                        completed.thread_id,
+                        completed.turn.id,
+                        completed.turn.status
+                    ),
+                    (thread.id, turn.id, TurnStatus::Completed),
+                );
+                break;
+            }
+            _ => {}
+        }
     }
+
+    let requests = responses::received_responses_requests(&server).await;
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[1].inputs_of_type("function_call_output").len(), 1);
+    let output = requests[1].function_call_output("strict-call");
+    assert_eq!(
+        output["output"],
+        "strict automatic review is unavailable; permission grant was not applied"
+    );
+    assert!(requests.iter().all(|request| {
+        request.body_json()["client_metadata"]["x-openai-subagent"] != "guardian"
+    }));
     Ok(())
 }
 

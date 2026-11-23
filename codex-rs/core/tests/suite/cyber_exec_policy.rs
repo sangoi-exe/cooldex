@@ -1,4 +1,5 @@
 use anyhow::Result;
+use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
 use codex_core::config::Constrained;
@@ -14,7 +15,6 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
-use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_response_created;
@@ -38,12 +38,13 @@ const TEST_COMMAND: &str = "git version";
 const SAVED_PREFIX: &str = r#"["git", "version"]"#;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum ModelSpecialty {
+enum PrefixRuleMode {
     Cyber,
     General,
+    ManagedIgnore,
 }
 
-fn configure_saved_prefix_and_guardian(config: &mut Config) {
+fn configure_saved_prefix_policy(config: &mut Config) {
     let policy_path = config.codex_home.join("rules/default.rules");
     fs::create_dir_all(policy_path.parent().expect("rules directory"))
         .expect("create rules directory");
@@ -53,7 +54,7 @@ fn configure_saved_prefix_and_guardian(config: &mut Config) {
     )
     .expect("write saved command prefix rule");
     config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-    config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+    config.approvals_reviewer = ApprovalsReviewer::User;
     config
         .set_legacy_sandbox_policy(SandboxPolicy::WorkspaceWrite {
             writable_roots: vec![],
@@ -68,7 +69,7 @@ fn command_response(response_id: &str, call_id: &str) -> Result<String> {
     let args = json!({
         "cmd": TEST_COMMAND,
         "sandbox_permissions": SandboxPermissions::RequireEscalated,
-        "justification": "Check whether a saved prefix bypasses Guardian.",
+        "justification": "Check whether the saved prefix authorizes this command.",
         "prefix_rule": ["git", "version"],
     });
 
@@ -79,84 +80,112 @@ fn command_response(response_id: &str, call_id: &str) -> Result<String> {
     ]))
 }
 
-fn guardian_allow_response(response_id: &str) -> String {
-    sse(vec![
-        ev_response_created(response_id),
-        ev_assistant_message(&format!("{response_id}-message"), r#"{"outcome":"allow"}"#),
-        ev_completed(response_id),
-    ])
-}
-
-async fn submit_model_turn(test: &TestCodex, model: &str, prompt: &str) -> Result<()> {
+async fn submit_model_turn(
+    test: &TestCodex,
+    model: &str,
+    prompt: &str,
+    expect_approval: bool,
+) -> Result<()> {
     submit_thread_settings(
         &test.codex,
         ThreadSettingsOverrides {
             model: Some(model.to_string()),
             approval_policy: Some(AskForApproval::OnRequest),
-            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
             ..Default::default()
         },
     )
     .await?;
-    test.submit_text_turn(prompt).await
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: prompt.to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let event = wait_for_event(&test.codex, |event| {
+        matches!(
+            event,
+            EventMsg::ExecApprovalRequest(_) | EventMsg::TurnComplete(_)
+        )
+    })
+    .await;
+    if expect_approval {
+        let EventMsg::ExecApprovalRequest(approval) = event else {
+            panic!("expected a user approval request, got {event:?}");
+        };
+        test.codex
+            .submit(Op::ExecApproval {
+                id: approval.effective_approval_id(),
+                turn_id: None,
+                decision: ReviewDecision::Approved,
+            })
+            .await?;
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+    } else {
+        assert!(
+            matches!(event, EventMsg::TurnComplete(_)),
+            "saved prefix should avoid a user approval request: {event:?}"
+        );
+    }
+    Ok(())
 }
 
-#[test_case(ModelSpecialty::Cyber; "cyber unified exec is reviewed")]
-#[test_case(ModelSpecialty::General; "general unified exec keeps saved approval")]
+#[test_case(PrefixRuleMode::Cyber; "cyber unified exec requires user approval")]
+#[test_case(PrefixRuleMode::General; "general unified exec keeps saved approval")]
+#[test_case(PrefixRuleMode::ManagedIgnore; "managed ignore rules require user approval")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn saved_prefix_only_bypasses_guardian_for_general_models(
-    model_specialty: ModelSpecialty,
+async fn saved_prefix_approval_is_honored_only_when_rules_apply(
+    mode: PrefixRuleMode,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
-    skip_if_wine_exec!(Ok(()), "Guardian command reviews require host-native paths");
+    skip_if_wine_exec!(Ok(()), "command approval requires host-native paths");
 
     let server = start_mock_server().await;
     let builder = test_codex();
     let mut builder = builder
         .with_model_info_override("gpt-5.4", move |model| {
-            if model_specialty == ModelSpecialty::Cyber {
+            if mode == PrefixRuleMode::Cyber {
                 model.model_specialty = Some(MODEL_SPECIALTY_CYBER.to_string());
             }
         })
-        .with_config(configure_saved_prefix_and_guardian);
-    let test = builder.build_with_auto_env(&server).await?;
-    let expected_guardian_review_count = match model_specialty {
-        ModelSpecialty::General => 0,
-        ModelSpecialty::Cyber => 1,
-    };
-
-    let mut response_bodies = vec![command_response(
-        "parent-saved-prefix-command",
-        "saved-prefix-command",
-    )?];
-    for review_index in 0..expected_guardian_review_count {
-        response_bodies.push(guardian_allow_response(&format!(
-            "guardian-saved-prefix-review-{review_index}"
-        )));
+        .with_config(configure_saved_prefix_policy);
+    if mode == PrefixRuleMode::ManagedIgnore {
+        builder = builder.with_cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                "[auto_review]\nignore_rules = [\"gpt-5.4\"]\n",
+            ),
+        );
     }
-    response_bodies.push(sse_completed("parent-saved-prefix-complete"));
-    let responses = mount_sse_sequence(&server, response_bodies).await;
+    let test = builder.build_with_auto_env(&server).await?;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            command_response("parent-saved-prefix-command", "saved-prefix-command")?,
+            sse_completed("parent-saved-prefix-complete"),
+        ],
+    )
+    .await;
 
-    submit_model_turn(&test, "gpt-5.4", "run the saved-prefix command").await?;
+    submit_model_turn(
+        &test,
+        "gpt-5.4",
+        "run the saved-prefix command",
+        mode != PrefixRuleMode::General,
+    )
+    .await?;
 
     let requests = responses.requests();
-    let guardian_request_count = requests
-        .iter()
-        .filter(|request| {
-            request.body_json()["client_metadata"]["x-openai-subagent"].as_str() == Some("guardian")
-        })
-        .count();
-    assert_eq!(guardian_request_count, expected_guardian_review_count);
+    assert_eq!(requests.len(), 2);
 
     let advertised_saved_prefix = requests[0]
         .message_input_texts("developer")
         .iter()
         .any(|message| message.contains(SAVED_PREFIX));
-    assert_eq!(
-        advertised_saved_prefix,
-        model_specialty == ModelSpecialty::General,
-    );
+    assert_eq!(advertised_saved_prefix, mode == PrefixRuleMode::General);
     assert!(
         responses
             .function_call_output_text("saved-prefix-command")
@@ -178,10 +207,7 @@ async fn cyber_model_user_approval_never_offers_a_reusable_prefix() -> Result<()
         .with_model_info_override("gpt-5.4", |model| {
             model.model_specialty = Some(MODEL_SPECIALTY_CYBER.to_string());
         })
-        .with_config(move |config| {
-            configure_saved_prefix_and_guardian(config);
-            config.approvals_reviewer = ApprovalsReviewer::User;
-        });
+        .with_config(configure_saved_prefix_policy);
     let test = builder.build_with_auto_env(&server).await?;
     let policy_path = test.codex_home_path().join("rules/default.rules");
     let initial_policy = fs::read_to_string(&policy_path)?;
@@ -250,7 +276,7 @@ async fn cyber_model_user_approval_never_offers_a_reusable_prefix() -> Result<()
 async fn switching_models_suppresses_and_restores_saved_prefix_approvals() -> Result<()> {
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
-    skip_if_wine_exec!(Ok(()), "Guardian command reviews require host-native paths");
+    skip_if_wine_exec!(Ok(()), "command approval requires host-native paths");
 
     let server = start_mock_server().await;
     let messages = |heading: &str| ModelMessages {
@@ -268,7 +294,7 @@ async fn switching_models_suppresses_and_restores_saved_prefix_approvals() -> Re
         .with_model_info_override("gpt-5.2", move |model| {
             model.model_messages = Some(messages("General model saved rule"));
         })
-        .with_config(configure_saved_prefix_and_guardian);
+        .with_config(configure_saved_prefix_policy);
     let test = builder.build_with_auto_env(&server).await?;
 
     let responses = mount_sse_sequence(
@@ -277,7 +303,6 @@ async fn switching_models_suppresses_and_restores_saved_prefix_approvals() -> Re
             command_response("parent-general-first-command", "general-first-command")?,
             sse_completed("parent-general-first-complete"),
             command_response("parent-cyber-command", "cyber-command")?,
-            guardian_allow_response("guardian-cyber-review"),
             sse_completed("parent-cyber-complete"),
             command_response("parent-general-last-command", "general-last-command")?,
             sse_completed("parent-general-last-complete"),
@@ -285,19 +310,30 @@ async fn switching_models_suppresses_and_restores_saved_prefix_approvals() -> Re
     )
     .await;
 
-    submit_model_turn(&test, "gpt-5.2", "run the first general-model command").await?;
-    submit_model_turn(&test, "gpt-5.4", "run the cyber-model command").await?;
-    submit_model_turn(&test, "gpt-5.2", "run the final general-model command").await?;
+    submit_model_turn(
+        &test,
+        "gpt-5.2",
+        "run the first general-model command",
+        /*expect_approval*/ false,
+    )
+    .await?;
+    submit_model_turn(
+        &test,
+        "gpt-5.4",
+        "run the cyber-model command",
+        /*expect_approval*/ true,
+    )
+    .await?;
+    submit_model_turn(
+        &test,
+        "gpt-5.2",
+        "run the final general-model command",
+        /*expect_approval*/ false,
+    )
+    .await?;
 
     let requests = responses.requests();
-    let guardian_requests = requests
-        .iter()
-        .filter(|request| {
-            request.body_json()["client_metadata"]["x-openai-subagent"].as_str() == Some("guardian")
-        })
-        .collect::<Vec<_>>();
-    assert_eq!(guardian_requests.len(), 1);
-    assert!(guardian_requests[0].body_contains_text(TEST_COMMAND));
+    assert_eq!(requests.len(), 6);
 
     let cyber_request = requests
         .iter()

@@ -111,26 +111,20 @@ fn parses_config_isolation_flags() {
 }
 
 #[test]
-fn approve_for_me_flag_applies_to_resume_when_passed_at_exec_root() {
+fn retired_automatic_review_flags_are_rejected() {
     for flag in ["--approve-for-me", "--not-so-yolo"] {
-        let cli = Cli::parse_from(["codex-exec", flag, "resume", "--last"]);
-
-        assert!(cli.auto_review);
-    }
-}
-
-#[test]
-fn approve_for_me_flag_conflicts_with_other_sandbox_modes() {
-    for conflicting_args in [
-        vec!["--sandbox", "read-only"],
-        vec!["--dangerously-bypass-approvals-and-sandbox"],
-    ] {
-        let mut args = vec!["codex-exec", "--approve-for-me"];
-        args.extend(conflicting_args);
-        args.push("summarize");
-
-        let error = Cli::try_parse_from(args).expect_err("flags should conflict");
-        assert_eq!(error.kind(), clap::error::ErrorKind::ArgumentConflict);
+        for args in [
+            vec!["codex-exec", flag, "summarize"],
+            vec!["codex-exec", flag, "resume", "--last"],
+            vec!["codex-exec", "resume", "--last", flag],
+        ] {
+            let error = Cli::try_parse_from(args.clone()).expect_err("retired flag should fail");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{args:?}"
+            );
+        }
     }
 }
 

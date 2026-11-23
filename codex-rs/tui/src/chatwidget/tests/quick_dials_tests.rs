@@ -96,13 +96,22 @@ async fn current_settings_offer_model_permissions_and_status_layouts() {
         "saved_quick_dials_source_unavailable_model",
         render_bottom_popup(&chat, /*width*/ 80)
     );
+    let popup = render_bottom_popup(&chat, /*width*/ 80);
+    assert!(
+        popup
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .contains("The current approvals reviewer cannot be recalled.")
+    );
+    assert!(!popup.contains("--reviewer=auto_review"));
     chat.handle_key_event(KeyCode::Enter.into());
     assert_matches!(
         events.try_recv(),
         Ok(AppEvent::OpenQuickDialEditor {
             target: QuickDialEditorTarget::PickSlot,
             dial: Some(QuickDial { input, label: None }),
-        }) if input == "/permissions :workspace --approval-policy=on-request --reviewer=auto_review"
+        }) if input == "/statusline model --colors"
     );
 
     let granular = AskForApproval::Granular {

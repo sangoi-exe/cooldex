@@ -508,6 +508,93 @@ approvals_reviewer = "user"
 }
 
 #[tokio::test]
+async fn explicit_app_auto_review_is_not_replaced_by_a_user_fallback() {
+    let codex_home = tempdir().expect("tempdir should succeed");
+    std::fs::write(
+        codex_home.path().join(CONFIG_TOML_FILE),
+        r#"
+approvals_reviewer = "user"
+
+[apps._default]
+approvals_reviewer = "auto_review"
+
+[apps.calendar]
+approvals_reviewer = "user"
+
+[apps.calendar.links.link_calendar]
+approvals_reviewer = "auto_review"
+
+[apps.drive]
+approvals_reviewer = "auto_review"
+"#,
+    )
+    .expect("write config");
+    let config = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                r#"allowed_approvals_reviewers = ["user"]"#,
+            ),
+        )
+        .build()
+        .await
+        .expect("config should build");
+    assert!(
+        config
+            .config_layer_stack
+            .requirements()
+            .approvals_reviewer
+            .can_set(&ApprovalsReviewer::AutoReview)
+            .is_err()
+    );
+
+    for (server, connector, link, expected) in [
+        (
+            CODEX_APPS_MCP_SERVER_NAME,
+            Some("calendar"),
+            Some("link_calendar"),
+            ApprovalsReviewer::AutoReview,
+        ),
+        (
+            CODEX_APPS_MCP_SERVER_NAME,
+            Some("calendar"),
+            None,
+            ApprovalsReviewer::User,
+        ),
+        (
+            CODEX_APPS_MCP_SERVER_NAME,
+            Some("drive"),
+            None,
+            ApprovalsReviewer::AutoReview,
+        ),
+        (
+            CODEX_APPS_MCP_SERVER_NAME,
+            None,
+            None,
+            ApprovalsReviewer::AutoReview,
+        ),
+        (
+            "custom_server",
+            Some("drive"),
+            None,
+            ApprovalsReviewer::User,
+        ),
+    ] {
+        assert_eq!(
+            mcp_approvals_reviewer_from_layers(
+                &config.config_layer_stack,
+                config.approvals_reviewer,
+                config.model.as_deref(),
+                server,
+                connector,
+                link,
+            ),
+            expected
+        );
+    }
+}
+
+#[tokio::test]
 async fn tool_suggest_connector_ids_include_configured_tool_suggest_discoverables() {
     let codex_home = tempdir().expect("tempdir should succeed");
     std::fs::write(

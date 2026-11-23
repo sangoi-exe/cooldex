@@ -76,7 +76,7 @@ async fn remote_resume_restores_saved_server_profile_without_permission_override
             thread_id: thread_id.to_string(),
             permissions: Some("server-only".into()),
             approval_policy: Some(codex_app_server_protocol::AskForApproval::Never),
-            approvals_reviewer: Some(codex_app_server_protocol::ApprovalsReviewer::AutoReview),
+            approvals_reviewer: Some(codex_app_server_protocol::ApprovalsReviewer::User),
             ..Default::default()
         })
         .await?;
@@ -126,7 +126,7 @@ async fn remote_resume_restores_saved_server_profile_without_permission_override
             (
                 Some("server-only".to_string()),
                 codex_app_server_protocol::AskForApproval::Never,
-                codex_protocol::config_types::ApprovalsReviewer::AutoReview,
+                codex_protocol::config_types::ApprovalsReviewer::User,
             ),
         );
     }
@@ -156,7 +156,7 @@ async fn remote_resume_restores_saved_server_profile_without_permission_override
     );
     assert_eq!(
         forked.session.approvals_reviewer,
-        codex_protocol::config_types::ApprovalsReviewer::AutoReview
+        codex_protocol::config_types::ApprovalsReviewer::User
     );
     let side = server
         .fork_side_thread(
@@ -184,7 +184,9 @@ async fn remote_resume_restores_saved_server_profile_without_permission_override
             &local_settings,
             explicit_config,
             thread_id,
-            ForkPermissionMode::OverrideFromCurrentConfig,
+            ForkPermissionMode::OverrideFromCurrentConfig {
+                approvals_reviewer: false,
+            },
         )
         .await?;
     assert_eq!(

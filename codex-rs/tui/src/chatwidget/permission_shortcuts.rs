@@ -55,67 +55,56 @@ impl ChatWidget {
             if !matches!(preset.id, "read-only" | "auto") {
                 continue;
             }
-            for reviewer in [ApprovalsReviewer::User, ApprovalsReviewer::AutoReview] {
-                if reviewer == ApprovalsReviewer::AutoReview
-                    && (preset.id != "auto"
-                        || !self.config.features.enabled(Feature::GuardianApproval))
-                {
-                    continue;
-                }
-                let approval = AskForApproval::from(preset.approval);
-                if discovery
-                    .disabled_reason(
-                        &preset.active_permission_profile.id,
-                        Some(approval),
-                        Some(reviewer.into()),
-                    )
-                    .is_some()
-                    || (server_requirements.auto_review_required_for_model(self.current_model())
-                        && reviewer != ApprovalsReviewer::AutoReview)
-                {
-                    continue;
-                }
-                // These modes still need explicit Windows setup.
-                #[cfg(target_os = "windows")]
-                if preset.id == "auto"
-                    && (matches!(
-                        self.windows_sandbox_host,
-                        crate::app::WindowsSandboxHost::Mixed
-                            | crate::app::WindowsSandboxHost::Unknown
-                    ) || (self.windows_sandbox_host != crate::app::WindowsSandboxHost::Remote
-                        && reviewer == ApprovalsReviewer::User
-                        && !self.windows_sandbox_config.is_enabled()))
-                {
-                    continue;
-                }
-                let is_current = current_approval == approval
-                    && self.config.approvals_reviewer == reviewer
-                    && active_profile.as_ref().map_or_else(
-                        || {
-                            Self::preset_matches_current(
-                                current_approval,
-                                self.config.permissions.permission_profile(),
-                                self.config.cwd.as_path(),
-                                &preset,
-                            )
-                        },
-                        |active| active.id == preset.active_permission_profile.id,
-                    );
-                let label = match (preset.id, reviewer) {
-                    ("auto", ApprovalsReviewer::User) => ASK_FOR_APPROVAL_LABEL,
-                    ("auto", ApprovalsReviewer::AutoReview) => APPROVE_FOR_ME_LABEL,
-                    _ => preset.label,
-                };
-                choices.push((
-                    is_current,
-                    PermissionProfileSelection {
-                        profile_id: preset.active_permission_profile.id.clone(),
-                        approval_policy: Some(approval),
-                        approvals_reviewer: Some(reviewer),
-                        display_label: label.to_string(),
-                    },
-                ));
+            let approval = AskForApproval::from(preset.approval);
+            if discovery
+                .disabled_reason(
+                    &preset.active_permission_profile.id,
+                    Some(approval),
+                    Some(ApprovalsReviewer::User.into()),
+                )
+                .is_some()
+                || server_requirements.auto_review_required_for_model(self.current_model())
+            {
+                continue;
             }
+            // These modes still need explicit Windows setup.
+            #[cfg(target_os = "windows")]
+            if preset.id == "auto"
+                && (matches!(
+                    self.windows_sandbox_host,
+                    crate::app::WindowsSandboxHost::Mixed | crate::app::WindowsSandboxHost::Unknown
+                ) || (self.windows_sandbox_host != crate::app::WindowsSandboxHost::Remote
+                    && !self.windows_sandbox_config.is_enabled()))
+            {
+                continue;
+            }
+            let is_current = current_approval == approval
+                && self.config.approvals_reviewer == ApprovalsReviewer::User
+                && active_profile.as_ref().map_or_else(
+                    || {
+                        Self::preset_matches_current(
+                            current_approval,
+                            self.config.permissions.permission_profile(),
+                            self.config.cwd.as_path(),
+                            &preset,
+                        )
+                    },
+                    |active| active.id == preset.active_permission_profile.id,
+                );
+            let label = if preset.id == "auto" {
+                ASK_FOR_APPROVAL_LABEL
+            } else {
+                preset.label
+            };
+            choices.push((
+                is_current,
+                PermissionProfileSelection {
+                    profile_id: preset.active_permission_profile.id.clone(),
+                    approval_policy: Some(approval),
+                    approvals_reviewer: Some(ApprovalsReviewer::User),
+                    display_label: label.to_string(),
+                },
+            ));
         }
         if !forward {
             choices.reverse();

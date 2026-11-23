@@ -23,7 +23,6 @@ use codex_models_manager::bundled_models_response;
 use codex_protocol::items::parse_hook_prompt_fragment;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::models::ContentItem;
-use codex_protocol::models::NetworkPermissions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelsResponse;
@@ -39,14 +38,10 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
-use codex_protocol::request_permissions::PermissionGrantScope;
-use codex_protocol::request_permissions::RequestPermissionProfile;
-use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::InMemoryThreadStore;
-use core_test_support::TestTargetOs;
 use core_test_support::fs_wait;
 use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::responses;
@@ -65,12 +60,10 @@ use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_host_windows;
 use core_test_support::skip_if_no_network;
-use core_test_support::skip_if_wine_exec;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
-use core_test_support::test_target_os;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
 use core_test_support::wait_for_mcp_server;
@@ -3115,154 +3108,6 @@ async fn permission_request_hook_allows_exec_command_without_user_approval() -> 
 }
 
 #[tokio::test]
-async fn permission_request_hook_allow_bypasses_strict_auto_review() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-    skip_if_wine_exec!(
-        Ok(()),
-        "request_permissions currently requires a host-native cwd"
-    );
-
-    let server = start_mock_server().await;
-    let permission_call_id = "strict-hook-permissions";
-    let command_call_id = "strict-hook-exec-command";
-    let marker_name = "strict-hook-exec-command-marker";
-    let command = match test_target_os() {
-        TestTargetOs::Linux | TestTargetOs::MacOs => format!("rm -f {marker_name}"),
-        TestTargetOs::Windows => {
-            format!("Remove-Item -Force -ErrorAction SilentlyContinue {marker_name}")
-        }
-    };
-    let requested_permissions = RequestPermissionProfile {
-        network: Some(NetworkPermissions {
-            enabled: Some(true),
-        }),
-        ..Default::default()
-    };
-    let request_permissions_args = serde_json::json!({
-        "reason": "Enable strict auto review",
-        "permissions": requested_permissions,
-    });
-    let command_args = serde_json::json!({ "cmd": command });
-    let responses = mount_sse_sequence(
-        &server,
-        vec![
-            sse(vec![
-                ev_response_created("resp-strict-hook-1"),
-                ev_function_call(
-                    permission_call_id,
-                    "request_permissions",
-                    &serde_json::to_string(&request_permissions_args)?,
-                ),
-                ev_completed("resp-strict-hook-1"),
-            ]),
-            sse(vec![
-                ev_response_created("resp-strict-hook-2"),
-                ev_function_call(
-                    command_call_id,
-                    "exec_command",
-                    &serde_json::to_string(&command_args)?,
-                ),
-                ev_completed("resp-strict-hook-2"),
-            ]),
-            sse(vec![
-                ev_response_created("resp-strict-hook-3"),
-                ev_assistant_message("msg-strict-hook", "permission hook allowed it"),
-                ev_completed("resp-strict-hook-3"),
-            ]),
-        ],
-    )
-    .await;
-
-    let mut builder = test_codex()
-        .with_pre_build_hook(|home| {
-            install_allow_permission_request_hook(home)
-                .expect("failed to write permission request hook test fixture");
-        })
-        .with_config(|config| {
-            trust_discovered_hooks(config);
-            config
-                .features
-                .enable(Feature::RequestPermissionsTool)
-                .expect("test config should allow feature update");
-        });
-    // Command hooks currently need a local executor even when the tool executor is remote.
-    let test = builder.build_with_remote_and_local_env(&server).await?;
-
-    let marker = test
-        .executor_environment()
-        .selection()
-        .cwd
-        .join(marker_name)?;
-    test.fs()
-        .write_file(
-            &marker,
-            b"seed".to_vec(),
-            Default::default(),
-            /*sandbox*/ None,
-        )
-        .await
-        .context("create strict auto-review marker")?;
-    let (sandbox_policy, permission_profile) =
-        turn_permission_fields(PermissionProfile::Disabled, test.config.cwd.as_path());
-    test.codex
-        .start_or_steer_turn(
-            TurnInputRequest::user_input(vec![UserInput::Text {
-                text: "request strict review, then run the shell command".into(),
-                text_elements: Vec::new(),
-            }])
-            .with_thread_settings(ThreadSettingsOverrides {
-                approval_policy: Some(AskForApproval::OnRequest),
-                sandbox_policy: Some(sandbox_policy),
-                permission_profile,
-                ..Default::default()
-            }),
-        )
-        .await?;
-
-    let request = wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::RequestPermissions(_))
-    })
-    .await;
-    let EventMsg::RequestPermissions(request) = request else {
-        panic!("expected request permissions event");
-    };
-    assert_eq!(request.call_id, permission_call_id);
-    test.codex
-        .submit(Op::RequestPermissionsResponse {
-            id: permission_call_id.to_string(),
-            response: RequestPermissionsResponse {
-                permissions: request.permissions,
-                scope: PermissionGrantScope::Turn,
-                strict_auto_review: true,
-            },
-        })
-        .await?;
-
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TurnComplete(_))
-    })
-    .await;
-
-    let requests = responses.requests();
-    assert_eq!(requests.len(), 3);
-    requests[2].function_call_output(command_call_id);
-    assert!(
-        test.fs()
-            .read_file(&marker, Default::default(), /*sandbox*/ None)
-            .await
-            .is_err(),
-        "hook-approved command should remove marker without Guardian review"
-    );
-    assert_single_permission_request_hook_input(
-        test.codex_home_path(),
-        &command,
-        /*description*/ None,
-    )?;
-
-    Ok(())
-}
-
-#[tokio::test]
 async fn permission_request_hook_allows_apply_patch_with_write_alias() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -3510,7 +3355,7 @@ review_domains = ["codex-network-test.invalid"]
         )
         .with_config(move |config| {
             trust_discovered_hooks(config);
-            config.approvals_reviewer = codex_config::types::ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = codex_config::types::ApprovalsReviewer::User;
             config.permissions.approval_policy = Constrained::allow_any(approval_policy);
             config
                 .permissions

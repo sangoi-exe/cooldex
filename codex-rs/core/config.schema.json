@@ -364,14 +364,6 @@
         }
       ]
     },
-    "AsyncClassifierMode": {
-      "description": "Legacy classifier modes retained for configuration and model-catalog compatibility.",
-      "enum": [
-        "snapshot",
-        "conversation"
-      ],
-      "type": "string"
-    },
     "AsyncCompactionConfigToml": {
       "additionalProperties": false,
       "description": "Background compaction settings. A threshold alone does not enable the feature.",
@@ -440,51 +432,6 @@
           "type": "string"
         }
       ]
-    },
-    "AutoReviewToml": {
-      "properties": {
-        "circuit_break_action": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/CircuitBreakAction"
-            }
-          ],
-          "description": "Controls whether circuit-breaker interruptions include a structured error. Strict mode writes structured errors that older clients may not recognize when reading shared history. Defaults to `default`."
-        },
-        "conversation_history_max_output_tokens": {
-          "description": "Maximum estimated tokens per Guardian history-tool response, before the standard serialization allowance. Defaults to 4,000; stricter parent tool limits still apply.",
-          "format": "uint",
-          "minimum": 1.0,
-          "type": "integer"
-        },
-        "experimental_conversation_history_prompt": {
-          "description": "Experimental replacement for the history-retrieval instructions when history tools and Apps are enabled. Omitted or blank values use the built-in prompt.",
-          "type": "string"
-        },
-        "experimental_denial_reconsideration_prompt": {
-          "description": "Developer message used when `features.guardian_denial_reconsideration` is enabled. Omitted or blank values use the built-in prompt. Maximum 1,000 UTF-8 bytes.",
-          "type": "string"
-        },
-        "experimental_policy_template": {
-          "description": "Experimental full Guardian prompt template containing the tenant policy placeholder.",
-          "type": "string"
-        },
-        "extra_policy": {
-          "description": "Additional policy text inserted into the Guardian template's `{{ extra_policy }}` slot.",
-          "type": "string"
-        },
-        "policy": {
-          "description": "Additional policy instructions inserted into the guardian prompt.",
-          "type": "string"
-        },
-        "timeout_ms": {
-          "description": "Overall Guardian review budget in milliseconds, including setup and retries. Defaults to 90,000. Set to 0 to wait without a review deadline; cancellation and independent transport timeouts still apply.",
-          "format": "uint32",
-          "minimum": 0.0,
-          "type": "integer"
-        }
-      },
-      "type": "object"
     },
     "AwsAuthRefreshConfig": {
       "additionalProperties": false,
@@ -678,24 +625,6 @@
         }
       },
       "type": "object"
-    },
-    "CircuitBreakAction": {
-      "oneOf": [
-        {
-          "description": "Emit the warning and interrupt without structured error details.",
-          "enum": [
-            "default"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Emit the same warning and interruption, with structured error details.",
-          "enum": [
-            "strict"
-          ],
-          "type": "string"
-        }
-      ]
     },
     "CloudToml": {
       "additionalProperties": false,
@@ -1127,40 +1056,10 @@
             "guardian_approval": {
               "type": "boolean"
             },
-            "guardian_conversation_history_tools": {
-              "type": "boolean"
-            },
-            "guardian_denial_reconsideration": {
-              "type": "boolean"
-            },
-            "guardian_enhanced_node_repl_transcripts": {
-              "type": "boolean"
-            },
-            "guardian_ext": {
-              "type": "boolean"
-            },
-            "guardian_native_multi_agent_history": {
-              "type": "boolean"
-            },
-            "guardian_node_repl_transcript_images": {
-              "type": "boolean"
-            },
-            "guardian_recorded_items": {
-              "type": "boolean"
-            },
             "guardian_reuse_parent_compaction": {
               "type": "boolean"
             },
             "guardian_root_handoff_context": {
-              "type": "boolean"
-            },
-            "guardian_trust_orchestrator_connectors": {
-              "type": "boolean"
-            },
-            "guardianv2": {
-              "$ref": "#/definitions/FeatureToml_for_GuardianV2ConfigToml"
-            },
-            "guardianv2_decisions_comparison": {
               "type": "boolean"
             },
             "guardianv3": {
@@ -1914,16 +1813,6 @@
         }
       ]
     },
-    "FeatureToml_for_GuardianV2ConfigToml": {
-      "anyOf": [
-        {
-          "type": "boolean"
-        },
-        {
-          "$ref": "#/definitions/GuardianV2ConfigToml"
-        }
-      ]
-    },
     "FeatureToml_for_GuardianV3ConfigToml": {
       "anyOf": [
         {
@@ -2243,164 +2132,6 @@
         "sandbox_approval"
       ],
       "type": "object"
-    },
-    "GuardianV2ConfigToml": {
-      "additionalProperties": false,
-      "description": "User-configurable prompt, approval, and context settings for Guardian v2.",
-      "properties": {
-        "async_classifier_conversation_token_limit": {
-          "description": "Reset retained async history when the next request exceeds this token estimate. Defaults to 100,000. Fresh requests remain subject to the model's input limit.",
-          "format": "uint",
-          "minimum": 1.0,
-          "type": "integer"
-        },
-        "async_classifier_mode": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/AsyncClassifierMode"
-            }
-          ],
-          "description": "Deprecated and ignored; asynchronous classification always uses conversations."
-        },
-        "classifier_instructions": {
-          "type": "string"
-        },
-        "enabled": {
-          "type": "boolean"
-        },
-        "free_guardian": {
-          "description": "Legacy setting retained for config compatibility; the backend now controls Guardian billing.",
-          "type": "boolean"
-        },
-        "max_action_tokens": {
-          "format": "uint",
-          "maximum": 100000.0,
-          "minimum": 100.0,
-          "type": "integer"
-        },
-        "max_classifier_instruction_tokens": {
-          "format": "uint",
-          "maximum": 100000.0,
-          "minimum": 100.0,
-          "type": "integer"
-        },
-        "max_parent_compaction_tokens": {
-          "format": "uint",
-          "maximum": 100000.0,
-          "minimum": 100.0,
-          "type": "integer"
-        },
-        "max_tool_call_lag": {
-          "format": "uint",
-          "minimum": 0.0,
-          "type": "integer"
-        },
-        "persist_scores": {
-          "description": "Persist reviewed actions and risk scores to rollout files for debugging.",
-          "type": "boolean"
-        },
-        "reasoning_effort": {
-          "$ref": "#/definitions/ReasoningEffort"
-        },
-        "reuse_parent_compaction": {
-          "type": "boolean"
-        },
-        "review_scope": {
-          "$ref": "#/definitions/GuardianV2ReviewScopeConfigToml"
-        },
-        "review_threshold": {
-          "format": "double",
-          "maximum": 1.0,
-          "minimum": 0.0,
-          "type": "number"
-        },
-        "thread_context": {
-          "description": "Deprecated and ignored; thread-owned Guardian context is always enabled.",
-          "type": "boolean"
-        },
-        "transcript": {
-          "$ref": "#/definitions/GuardianV2TranscriptConfigToml"
-        },
-        "transcript_mode": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/TranscriptFormat"
-            }
-          ],
-          "description": "Transcript encoding for synchronous Guardian review and asynchronous scoring. Defaults to line."
-        }
-      },
-      "type": "object"
-    },
-    "GuardianV2ReviewScopeConfigToml": {
-      "additionalProperties": false,
-      "description": "Optional tool-call categories available to the Guardian v2 classifier.",
-      "properties": {
-        "computer_use_only": {
-          "description": "Restrict asynchronous classification and fast approvals to browser and computer-use tools.",
-          "type": "boolean"
-        },
-        "sandboxed_exec_commands": {
-          "description": "Include sandboxed shell command calls in Guardian v2 classification.",
-          "type": "boolean"
-        }
-      },
-      "type": "object"
-    },
-    "GuardianV2TranscriptConfigToml": {
-      "additionalProperties": false,
-      "description": "Bounds and optional sources for the Guardian v2 conversation transcript.",
-      "properties": {
-        "include_images": {
-          "description": "Include recent screenshots from messages and configured tool outputs.",
-          "type": "boolean"
-        },
-        "max_message_entry_tokens": {
-          "format": "uint",
-          "maximum": 100000.0,
-          "minimum": 100.0,
-          "type": "integer"
-        },
-        "max_message_transcript_tokens": {
-          "format": "uint",
-          "maximum": 100000.0,
-          "minimum": 100.0,
-          "type": "integer"
-        },
-        "max_recent_non_user_entries": {
-          "format": "uint",
-          "minimum": 1.0,
-          "type": "integer"
-        },
-        "max_tool_entry_tokens": {
-          "format": "uint",
-          "maximum": 100000.0,
-          "minimum": 100.0,
-          "type": "integer"
-        },
-        "max_tool_transcript_tokens": {
-          "format": "uint",
-          "maximum": 100000.0,
-          "minimum": 100.0,
-          "type": "integer"
-        },
-        "sources": {
-          "items": {
-            "$ref": "#/definitions/GuardianV2TranscriptSource"
-          },
-          "type": "array"
-        }
-      },
-      "type": "object"
-    },
-    "GuardianV2TranscriptSource": {
-      "description": "Optional conversation sources available to the Guardian v2 classifier.",
-      "enum": [
-        "tool_calls",
-        "tool_outputs",
-        "reasoning"
-      ],
-      "type": "string"
     },
     "GuardianV3ConfigToml": {
       "additionalProperties": false,
@@ -5230,25 +4961,6 @@
       },
       "type": "object"
     },
-    "TranscriptFormat": {
-      "description": "Transcript encoding shared by rendering, provenance instructions and budget recovery.",
-      "oneOf": [
-        {
-          "description": "Numbered entries with a role prefix and unescaped text.",
-          "enum": [
-            "line"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Host-owned metadata with message text escaped as a JSON string.",
-          "enum": [
-            "json"
-          ],
-          "type": "string"
-        }
-      ]
-    },
     "TrustLevel": {
       "description": "Represents the trust level for a project directory. This determines the approval policy and sandbox mode applied.",
       "enum": [
@@ -7684,15 +7396,6 @@
       "default": null,
       "description": "Machine-local realtime audio device preferences used by realtime voice."
     },
-    "auto_review": {
-      "allOf": [
-        {
-          "$ref": "#/definitions/AutoReviewToml"
-        }
-      ],
-      "default": null,
-      "description": "Optional policy instructions for the guardian auto-reviewer."
-    },
     "background_terminal_max_timeout": {
       "description": "Maximum poll window for background terminal output (`write_stdin`), in milliseconds. Default: `300000` (5 minutes).",
       "format": "uint64",
@@ -8031,40 +7734,10 @@
         "guardian_approval": {
           "type": "boolean"
         },
-        "guardian_conversation_history_tools": {
-          "type": "boolean"
-        },
-        "guardian_denial_reconsideration": {
-          "type": "boolean"
-        },
-        "guardian_enhanced_node_repl_transcripts": {
-          "type": "boolean"
-        },
-        "guardian_ext": {
-          "type": "boolean"
-        },
-        "guardian_native_multi_agent_history": {
-          "type": "boolean"
-        },
-        "guardian_node_repl_transcript_images": {
-          "type": "boolean"
-        },
-        "guardian_recorded_items": {
-          "type": "boolean"
-        },
         "guardian_reuse_parent_compaction": {
           "type": "boolean"
         },
         "guardian_root_handoff_context": {
-          "type": "boolean"
-        },
-        "guardian_trust_orchestrator_connectors": {
-          "type": "boolean"
-        },
-        "guardianv2": {
-          "$ref": "#/definitions/FeatureToml_for_GuardianV2ConfigToml"
-        },
-        "guardianv2_decisions_comparison": {
           "type": "boolean"
         },
         "guardianv3": {

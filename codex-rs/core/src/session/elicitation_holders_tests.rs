@@ -205,7 +205,13 @@ async fn permission_request_holds_an_elicitation_until_response(capture: bool) {
             },
         )
         .await;
-    request.await.expect("permission request task");
+    assert!(
+        request
+            .await
+            .expect("permission request task")
+            .expect("permission request result")
+            .is_some()
+    );
     wait_until_released(&mut pause_state).await;
     assert_user_wait(&timing, timing_start, capture);
 }

@@ -3,16 +3,20 @@
 
 use super::session::Session;
 use crate::codex_thread::CodexThread;
+#[cfg(test)]
 use codex_extension_api::ThreadIdleCause;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+#[cfg(test)]
 use codex_protocol::protocol::ErrorEvent;
+#[cfg(test)]
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::TurnAbortReason;
 use std::sync::Arc;
 use tokio::sync::oneshot;
 use tokio::sync::oneshot::error::TryRecvError;
+#[cfg(test)]
 use tracing::Instrument;
 
 #[cfg(test)]
@@ -109,6 +113,7 @@ impl Session {
         }
     }
 
+    #[cfg(test)]
     pub(crate) async fn interrupt_turn_with_warning(
         self: &Arc<Self>,
         turn_id: &str,

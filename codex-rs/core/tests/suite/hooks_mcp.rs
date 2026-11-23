@@ -22,6 +22,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HookRunStatus;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use codex_utils_path_uri::LegacyAppPathString;
 use core_test_support::hooks::trust_discovered_hooks;
@@ -39,6 +40,7 @@ use core_test_support::skip_if_wine_exec;
 use core_test_support::stdio_server_bin;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
+use core_test_support::wait_for_event_with_timeout;
 use core_test_support::wait_for_mcp_server;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
@@ -342,12 +344,12 @@ fn enable_hooks_and_rmcp_server(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn permission_request_hook_allows_mcp_tool_without_user_or_guardian_review() -> Result<()> {
+async fn permission_request_hook_allows_mcp_tool_without_user_review() -> Result<()> {
     run_mcp_permission_request_hook_test(PermissionRequestHookOutcome::Allow).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn permission_request_hook_denies_mcp_tool_without_user_or_guardian_review() -> Result<()> {
+async fn permission_request_hook_denies_mcp_tool_without_user_review() -> Result<()> {
     run_mcp_permission_request_hook_test(PermissionRequestHookOutcome::Deny(
         "MCP tool access denied by the integration-test hook",
     ))
@@ -375,7 +377,7 @@ async fn run_mcp_permission_request_hook_test(outcome: PermissionRequestHookOutc
         })
         .with_config(move |config| {
             trust_discovered_hooks(config);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             insert_rmcp_test_server(
                 config,
                 rmcp_test_server_bin,
@@ -408,22 +410,37 @@ async fn run_mcp_permission_request_hook_test(outcome: PermissionRequestHookOutc
     )
     .await;
 
-    test.submit_turn_with_approval_and_permission_profile(
-        "call the rmcp echo tool with the MCP permission request hook",
-        AskForApproval::OnRequest,
-        PermissionProfile::Disabled,
+    test.codex
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "call the rmcp echo tool with the MCP permission request hook".into(),
+                text_elements: Vec::new(),
+            }])
+            .with_thread_settings(ThreadSettingsOverrides {
+                approval_policy: Some(AskForApproval::OnRequest),
+                permission_profile: Some(PermissionProfile::Disabled),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    let event = wait_for_event_with_timeout(
+        &test.codex,
+        |event| {
+            matches!(
+                event,
+                EventMsg::ElicitationRequest(_) | EventMsg::TurnComplete(_)
+            )
+        },
+        Duration::from_secs(30),
     )
-    .await?;
+    .await;
+    assert!(
+        matches!(&event, EventMsg::TurnComplete(complete) if complete.error.is_none()),
+        "the permission request hook should resolve MCP approval without prompting: {event:?}"
+    );
 
     let requests = responses.requests();
     assert_eq!(requests.len(), 2);
-    assert!(
-        requests.iter().all(|request| {
-            request.body_json()["client_metadata"]["x-openai-subagent"].as_str() != Some("guardian")
-        }),
-        "a permission request hook should resolve MCP approval before Guardian review",
-    );
-
     let output_item = requests[1].function_call_output(call_id);
     let output = match outcome {
         PermissionRequestHookOutcome::Allow => output_item["output"].as_str(),

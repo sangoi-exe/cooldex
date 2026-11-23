@@ -288,11 +288,8 @@ impl Session {
         {
             Ok(turn_context) => turn_context,
             Err(error) => {
-                self.send_event(
-                    &error.turn_context,
-                    codex_protocol::protocol::EventMsg::Error(error.error.to_error_event(None)),
-                )
-                .await;
+                self.report_turn_context_build_error(sub_id.clone(), error)
+                    .await;
                 self.cancel_reserved_turn_start(&sub_id).await;
                 return Err(TryStartTurnIfIdleError::new(
                     TryStartTurnIfIdleRejectionReason::InvalidSettings,

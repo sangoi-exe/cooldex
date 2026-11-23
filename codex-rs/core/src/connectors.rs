@@ -539,8 +539,10 @@ pub(crate) fn mcp_approvals_reviewer_from_layers(
         None
     };
 
+    // Merge-safety anchor: an explicitly selected retired reviewer must not become a User fallback.
     if let Some(reviewer) = app_reviewer
-        && requirements.approvals_reviewer.can_set(&reviewer).is_ok()
+        && (reviewer == ApprovalsReviewer::AutoReview
+            || requirements.approvals_reviewer.can_set(&reviewer).is_ok())
     {
         return reviewer;
     }

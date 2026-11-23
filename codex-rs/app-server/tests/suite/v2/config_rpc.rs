@@ -769,7 +769,7 @@ service_tier = "fast"
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn config_read_disables_guardian_v2_when_managed_config_requires_guardian_v1() -> Result<()> {
+async fn config_read_does_not_coerce_retired_feature_for_managed_reviewer() -> Result<()> {
     let codex_home = TempDir::new()?;
     write_config(&codex_home, "[features]\nguardianv2 = true\n")?;
     std::fs::write(
@@ -796,7 +796,7 @@ async fn config_read_disables_guardian_v2_when_managed_config_requires_guardian_
             .additional
             .get("features")
             .and_then(|features| features.get("guardianv2")),
-        Some(&json!(false))
+        Some(&json!(true))
     );
 
     Ok(())

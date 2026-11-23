@@ -4,7 +4,6 @@ use super::retained_context::CodeModeMessageTasks;
 use super::step_context::StepContext;
 use super::step_settings::ModelInfoOverrides;
 use super::step_settings::StepSettings;
-use super::step_settings::StepSettingsConstraints;
 use super::step_settings::StepSettingsUpdate;
 use super::*;
 use crate::agent::api::AgentControl;
@@ -73,9 +72,6 @@ pub(crate) struct Session {
     pub(super) tx_event: Sender<Event>,
     // Merge-safety anchor: ordinary publication and frontier capture share this fence; callers must not acquire settings, session state, or active-turn locks beneath it.
     pub(crate) event_publication: Mutex<()>,
-    /// Installed by Guardian before its first review; forwards items and cancellation without
-    /// transferring ownership of the private session's event receiver.
-    pub(crate) parent_observer_event_tx: OnceLock<Sender<Event>>,
     pub(super) agent_status: watch::Sender<AgentStatus>,
     pub(super) state: Mutex<SessionState>,
     /// Orders accepted settings commits and their persisted events with compaction checkpoints.
@@ -460,33 +456,11 @@ impl SessionConfiguration {
         &self,
         environments: &[TurnEnvironmentSelection],
     ) -> ConstraintResult<()> {
-        self.step_settings
-            .validate(&self.step_settings_constraints(environments))?;
+        // Merge-safety anchor: history restoration validates environments independently of live reviewer availability.
         super::environment::validate_environment_configs(
             environments,
             &self.original_config_do_not_use.features,
         )
-    }
-
-    pub(super) fn step_settings_constraints(
-        &self,
-        environments: &[TurnEnvironmentSelection],
-    ) -> StepSettingsConstraints<'_> {
-        let permission_profile = self.effective_permission_profile(environments);
-        StepSettingsConstraints {
-            requirements: self
-                .original_config_do_not_use
-                .config_layer_stack
-                .requirements(),
-            guardian_approval_enabled: self
-                .original_config_do_not_use
-                .features
-                .enabled(Feature::GuardianApproval),
-            trusted_guardian_reviewer: self.trusted_guardian_reviewer,
-            has_full_disk_write_access: permission_profile
-                .file_system_sandbox_policy()
-                .has_full_disk_write_access(),
-        }
     }
 
     pub(super) fn apply(
@@ -643,12 +617,16 @@ impl SessionConfiguration {
             next_environments,
             &next_configuration.original_config_do_not_use.features,
         )?;
-        // Apply step settings last: the proposed permissions and environment
-        // selections must be complete before deriving their validation constraints.
-        next_configuration.step_settings = Arc::new(self.step_settings.apply(
-            &updates.step_settings,
-            &next_configuration.step_settings_constraints(next_environments),
-        )?);
+        // Apply step settings last, after validating permissions and environments.
+        next_configuration.step_settings = Arc::new(
+            self.step_settings.apply(
+                &updates.step_settings,
+                next_configuration
+                    .original_config_do_not_use
+                    .config_layer_stack
+                    .requirements(),
+            )?,
+        );
         Ok(next_configuration)
     }
 
@@ -805,18 +783,6 @@ impl Session {
             request_kind,
         );
         ExecutionMetadata::from_settings(&step_context.settings).apply_to(&mut responses_metadata);
-        responses_metadata.guardian_recorded_items = self.parent_observer_event_tx.get().is_some();
-        if responses_metadata.subagent_header.as_deref()
-            == Some(crate::guardian::GUARDIAN_REVIEWER_NAME)
-            && let Some(pending) = self
-                .services
-                .thread_extension_data
-                .get::<crate::guardian::PendingReviewRouting>()
-            && let Some(parent) = &pending.0
-            && responses_metadata.parent_response_id.as_deref() == Some(parent.id.as_str())
-        {
-            responses_metadata.parent_routing_affinity = parent.routing_affinity.clone();
-        }
         responses_metadata.tool_namespaces_info = if step_context
             .turn
             .config
@@ -2290,7 +2256,6 @@ impl Session {
                 installation_id,
                 tx_event: tx_event.clone(),
                 event_publication: Mutex::new(()),
-                parent_observer_event_tx: OnceLock::new(),
                 agent_status,
                 state: Mutex::new(state),
                 thread_settings_persistence: Semaphore::new(/*permits*/ 1),

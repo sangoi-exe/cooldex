@@ -13,7 +13,6 @@ use codex_app_server_protocol::UserVerificationErrorDetails;
 use codex_app_server_protocol::UserVerificationProof;
 use codex_config::types::ApprovalsReviewer;
 use codex_protocol::ThreadId;
-use codex_protocol::approvals::GuardianAssessmentEvent;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ReasoningSummary as ReasoningSummaryConfig;
 use codex_protocol::models::ActivePermissionProfile;
@@ -184,9 +183,6 @@ pub(crate) enum AppCommand {
     Review {
         target: ReviewTarget,
     },
-    ApproveGuardianDeniedAction {
-        event: GuardianAssessmentEvent,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -355,10 +351,6 @@ impl AppCommand {
 
     pub(crate) fn review(target: ReviewTarget) -> Self {
         Self::Review { target }
-    }
-
-    pub(crate) fn approve_guardian_denied_action(event: GuardianAssessmentEvent) -> Self {
-        Self::ApproveGuardianDeniedAction { event }
     }
 
     pub(crate) fn is_review(&self) -> bool {

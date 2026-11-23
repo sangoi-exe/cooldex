@@ -3,32 +3,25 @@
 use super::environment::ensure_configs_stay_owner_provided;
 use super::environment::validate_environment_configs;
 use super::session::Session;
-use super::session::SessionConfiguration;
 use super::step_settings::ResolvedStepSettings;
-use super::step_settings::StepSettingsConstraints;
 use super::step_settings::StepSettingsUpdate;
 use super::turn_context::TurnContext;
 use crate::config::Config;
-use crate::config::ConstraintResult;
 use crate::environment_selection::validate_environment_ids_and_cwds;
 use crate::exec_policy::AllowPrefixRules;
 use codex_features::Feature;
-use codex_prompts::ResolvedModelMessages;
 use codex_protocol::openai_models::CatalogModel;
-use codex_protocol::openai_models::GuardianV2ModelConfig;
-use codex_protocol::openai_models::GuardianV2TranscriptModelConfig;
 use codex_protocol::openai_models::MODEL_SPECIALTY_CYBER;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelOrigin;
-use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
 use std::sync::Arc;
 
-/// Temporary restrictions while approvals and Guardian still read the admitted
-/// `TurnContext`. Ordinary live authorization is validated separately. Remove
-/// these restrictions as their consumers migrate to captured step settings.
+/// Temporary restrictions while approval and metadata consumers still read the
+/// admitted `TurnContext`. Ordinary live authorization is validated separately.
+/// Remove these restrictions as their consumers migrate to captured step settings.
 fn check_legacy_turn_safety(
     turn_context: &TurnContext,
     current: &ResolvedStepSettings,
@@ -80,19 +73,16 @@ fn check_legacy_turn_safety(
         turn_context.model_info(),
         &current.model_info,
         &destination.model_info,
-        &turn_context.config,
-        live_config,
     )
 }
 
+// Merge-safety anchor: retired evaluator metadata must not veto a model switch; retain effective Node REPL checks for turn-owned consumers.
 /// Model-owned portion of the temporary legacy-turn safety check. Ordinary
 /// model metadata may differ so diagnostics can expose unmigrated consumers.
 fn check_legacy_model_safety(
     admitted: &CatalogModel,
     current: &CatalogModel,
     destination: &CatalogModel,
-    admitted_config: &Config,
-    live_config: &Config,
 ) -> Result<(), String> {
     if admitted.origin == ModelOrigin::Synthetic || current.origin == ModelOrigin::Synthetic {
         return Err("the active model has only fallback metadata".to_string());
@@ -101,17 +91,8 @@ fn check_legacy_model_safety(
         return Err("the destination model has only fallback metadata".to_string());
     }
     let retained_models = [admitted, current];
-    // The Guardian reviewer extension still selects its circuit-breaker
-    // policy from the admitted model's Cyber classification.
-    let destination_is_cyber =
-        destination.model_specialty.as_deref() == Some(MODEL_SPECIALTY_CYBER);
-    if retained_models.iter().any(|model| {
-        (model.model_specialty.as_deref() == Some(MODEL_SPECIALTY_CYBER)) != destination_is_cyber
-    }) {
-        return Err("the destination changes the admitted Guardian rejection policy".to_string());
-    }
-    // TurnMetadataState pins both node REPL flags. Guardian prompt/evidence
-    // construction also reads node_repl_auto_review_required from the turn.
+    // TurnMetadataState pins both node REPL flags, and evidence capture also
+    // reads the effective review requirement from the admitted turn.
     if retained_models.iter().any(|model| {
         model.computer_use_review_required() != destination.computer_use_review_required()
     }) {
@@ -121,101 +102,11 @@ fn check_legacy_model_safety(
     }
     if retained_models
         .iter()
-        .any(|model| model.guardian != destination.guardian)
-    {
-        return Err("the destination changes the admitted Guardian coverage".to_string());
-    }
-    if retained_models
-        .iter()
         .any(|model| model.node_repl_disabled != destination.node_repl_disabled)
     {
         return Err(
             "the destination changes the admitted node REPL availability restriction".to_string(),
         );
-    }
-    // guardian::review::guardian_review_session_config and Guardian V2 still
-    // select the reviewer from the retained parent metadata.
-    if retained_models
-        .iter()
-        .any(|model| model.auto_review_model_override != destination.auto_review_model_override)
-    {
-        return Err("the destination changes the explicit Guardian reviewer model".to_string());
-    }
-
-    if (admitted_config.features.enabled(Feature::GuardianV2) || destination.guardian.is_some())
-        && admitted_config.features.enabled(Feature::GuardianApproval)
-    {
-        // GuardianV2Extension::on_tool_start reads the parent ModelInfo from
-        // thread_store. Its classifier settings are independent of the reviewer
-        // override. Local overrides may mask differences, but resolving those
-        // overrides remains the extension's responsibility.
-        let classification_settings =
-            |model: &ModelInfo| -> GuardianV2ModelConfig {
-                let mut settings = model
-                    .model_messages
-                    .as_ref()
-                    .and_then(|messages| messages.guardian_v2.clone())
-                    .unwrap_or_default();
-                // The legacy mode is accepted for compatibility but no longer selects behavior.
-                settings.async_classifier_mode = None;
-                // Missing and empty transcript records supply the same defaults.
-                if settings.transcript.as_ref().is_some_and(|transcript| {
-                    *transcript == GuardianV2TranscriptModelConfig::default()
-                }) {
-                    settings.transcript = None;
-                }
-                settings
-            };
-        let destination_settings = classification_settings(destination);
-        if retained_models
-            .iter()
-            .any(|model| classification_settings(model) != destination_settings)
-        {
-            return Err(
-                "the destination changes the admitted Guardian V2 classification settings"
-                    .to_string(),
-            );
-        }
-    }
-
-    // guardian_review_session_config and Guardian V2 can fall back to parent
-    // metadata if their preferred reviewer is unavailable, including after a
-    // catalog refresh. V1 uses the admitted config; V2 can use the live config.
-    // An unchanged explicit reviewer override prevents both fallback paths.
-    if destination.auto_review_model_override.is_none() {
-        let destination_model_messages = ResolvedModelMessages::from_model(destination);
-        let destination_auto_review = destination_model_messages.auto_review();
-        let retained_model_messages =
-            retained_models.map(|model| ResolvedModelMessages::from_model(model));
-        let retained_auto_review = retained_model_messages
-            .each_ref()
-            .map(ResolvedModelMessages::auto_review);
-        if retained_auto_review.iter().any(|auto_review| {
-            auto_review.node_repl_policy != destination_auto_review.node_repl_policy
-        }) {
-            return Err(
-                "the destination changes the Guardian parent-fallback node REPL policy".to_string(),
-            );
-        }
-        for config in [admitted_config, live_config] {
-            let destination_policy = config.resolve_guardian_policy(destination_model_messages);
-            if retained_model_messages.iter().any(|model_messages| {
-                config.resolve_guardian_policy(*model_messages) != destination_policy
-            }) {
-                return Err(
-                    "the destination changes the Guardian parent-fallback policy".to_string(),
-                );
-            }
-        }
-        let destination_template = destination_auto_review.policy_template.trim_end();
-        if retained_auto_review
-            .iter()
-            .any(|auto_review| auto_review.policy_template.trim_end() != destination_template)
-        {
-            return Err(
-                "the destination changes the Guardian parent-fallback policy template".to_string(),
-            );
-        }
     }
     Ok(())
 }
@@ -298,9 +189,7 @@ impl Session {
         // Apply only the fields the caller supplied to the settings captured above. The task can
         // progress, finish, or be cancelled while this awaits; we don't hold the update locks here.
         let prepared = if updates_step_settings {
-            let current_environments = self.services.turn_environments.selections();
-            let proposed = environments.as_deref().unwrap_or(&current_environments);
-            self.prepare_step_settings_activation(&turn_context, &current, &update, proposed)
+            self.prepare_step_settings_activation(&current, &update)
                 .await
                 .map(Some)
         } else {
@@ -354,13 +243,15 @@ impl Session {
                     .map_err(|error| error.to_string())?;
                 configs.map_err(|error| error.to_string())?;
             }
-            self.validate_active_step_settings(
-                &turn_context,
-                candidate_settings,
-                &state.session_configuration,
-                proposed,
-            )
-            .map_err(|error| error.to_string())?;
+            candidate_settings
+                .revalidate(
+                    state
+                        .session_configuration
+                        .original_config_do_not_use
+                        .config_layer_stack
+                        .requirements(),
+                )
+                .map_err(|error| error.to_string())?;
             // Neither a reviewer nor an environment change changes model-owned authority.
             if requires_model_switching {
                 check_legacy_turn_safety(
@@ -391,95 +282,28 @@ impl Session {
 
     async fn prepare_step_settings_activation(
         &self,
-        turn_context: &TurnContext,
         current: &ResolvedStepSettings,
         update: &StepSettingsUpdate,
-        environments: &[TurnEnvironmentSelection],
     ) -> Result<ResolvedStepSettings, String> {
-        let (requirements, overrides, trusted_guardian_reviewer) = {
+        let (requirements, overrides) = {
             let state = self.state.lock().await;
             let configuration = &state.session_configuration;
             let stack = &configuration.original_config_do_not_use.config_layer_stack;
             (
                 stack.requirements().clone(),
                 configuration.model_info_overrides.clone(),
-                configuration.trusted_guardian_reviewer,
             )
-        };
-        let constraints = StepSettingsConstraints {
-            requirements: &requirements,
-            guardian_approval_enabled: self.features.enabled(Feature::GuardianApproval),
-            trusted_guardian_reviewer,
-            has_full_disk_write_access: any_environment_has_full_disk_write(
-                turn_context,
-                environments,
-            ),
         };
         current
             .apply_update(
                 update,
-                &constraints,
+                &requirements,
                 self.services.models_manager.as_ref(),
                 &overrides,
                 &self.features,
             )
             .await
             .map_err(|error| error.to_string())
-    }
-
-    /// Rechecks ordinary managed authorization after asynchronous resolution.
-    /// Unlike the temporary legacy-turn check, these requirements also apply
-    /// once all execution consumers read their captured `StepContext`.
-    fn validate_active_step_settings(
-        &self,
-        turn_context: &TurnContext,
-        settings: &ResolvedStepSettings,
-        configuration: &SessionConfiguration,
-        environments: &[TurnEnvironmentSelection],
-    ) -> ConstraintResult<()> {
-        let requirements = configuration
-            .original_config_do_not_use
-            .config_layer_stack
-            .requirements();
-        settings.revalidate(&StepSettingsConstraints {
-            requirements,
-            guardian_approval_enabled: self.features.enabled(Feature::GuardianApproval),
-            trusted_guardian_reviewer: configuration.trusted_guardian_reviewer,
-            has_full_disk_write_access: any_environment_has_full_disk_write(
-                turn_context,
-                environments,
-            ),
-        })
-    }
-}
-
-fn any_environment_has_full_disk_write(
-    turn: &TurnContext,
-    environments: &[TurnEnvironmentSelection],
-) -> bool {
-    let fallback = turn.config.permissions.permission_profile();
-    let mut known = environments.iter().filter_map(|environment| {
-        let (profile, roots) = match &environment.config {
-            EnvironmentConfigState::FromThread => (fallback, &environment.workspace_roots),
-            EnvironmentConfigState::Ready(config) => (
-                config.permission_profile.permission_profile(),
-                &config.workspace_roots,
-            ),
-            EnvironmentConfigState::Pending | EnvironmentConfigState::Failed(_) => return None,
-        };
-        Some(
-            profile
-                .clone()
-                .materialize_project_roots_with_path_uris(roots)
-                .file_system_sandbox_policy()
-                .has_full_disk_write_access_for_convention(environment.cwd.infer_path_convention()),
-        )
-    });
-    match known.next() {
-        Some(first) => first || known.any(|full_write| full_write),
-        None => fallback
-            .file_system_sandbox_policy()
-            .has_full_disk_write_access(),
     }
 }
 

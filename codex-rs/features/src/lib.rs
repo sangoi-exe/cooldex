@@ -27,10 +27,6 @@ pub use feature_configs::ContextManagementConfigToml;
 pub use feature_configs::CurrentTimeReminderConfigToml;
 pub use feature_configs::CurrentTimeReminderDeliveryMode;
 pub use feature_configs::CurrentTimeSource;
-pub use feature_configs::GuardianV2ConfigToml;
-pub use feature_configs::GuardianV2ReviewScopeConfigToml;
-pub use feature_configs::GuardianV2TranscriptConfigToml;
-pub use feature_configs::GuardianV2TranscriptSource;
 pub use feature_configs::GuardianV3ConfigToml;
 pub use feature_configs::MultiAgentV2ConfigToml;
 pub use feature_configs::MultiAgentV2Policy;
@@ -422,37 +418,15 @@ pub enum Feature {
     SendAsyncMessage,
     /// Allow root agents to send async user messages without model catalog support.
     SendMessageToUserAsync,
-    /// Enable automatic review for approval prompts.
+    /// Gate retained verified-answer history for ordinary user-input responses.
     GuardianApproval,
-    /// Forward private reviewer items and interruptions to raw-event observers.
-    GuardianRecordedItems,
-    /// Removed compatibility flag for always-on thread-owned Guardian context.
-    GuardianThreadContext,
     /// Reuse encrypted parent compaction when restarting Guardian review sessions.
     /// When disabled, retain an independent review transcript across parent compaction.
     GuardianReuseParentCompaction,
     /// Limit worker Guardian root evidence to preceding root communication windows.
     GuardianRootHandoffContext,
-    /// Review state-changing MAv2 calls and preserve native calls in Guardian history.
-    GuardianNativeMultiAgentHistory,
-    /// Include completed node_repl or cua_repl Code Mode responses in Guardian reviews.
-    GuardianEnhancedNodeReplTranscripts,
-    /// Include completed node_repl or cua_repl Code Mode response images in Guardian reviews.
-    GuardianNodeReplTranscriptImages,
-    /// Trust connector identities from the plugin service orchestrator in Guardian V2.
-    GuardianTrustOrchestratorConnectors,
-    /// Give Guardian access to the root conversation's message history tools.
-    GuardianConversationHistoryTools,
-    /// Reconsider a synchronous Guardian denial once before publishing it.
-    GuardianDenialReconsideration,
-    /// Enable Guardian V2 automatic approval reviews.
-    GuardianV2,
-    /// Run Decisions alongside Guardian V2 for measurement without changing approvals.
-    GuardianV2DecisionsComparison,
     /// Enable Guardian V3 integrations.
     GuardianV3,
-    /// Removed compatibility flag for the unused Guardian extension prototype.
-    GuardianExt,
     /// Enable persisted thread goals and automatic goal continuation.
     Goals,
     /// Add current context-window metadata to model-visible context.
@@ -789,13 +763,6 @@ impl Features {
                         Feature::UseLegacyLandlock,
                     );
                 }
-                "guardianv2.thread_context" => {
-                    self.record_legacy_usage_force(
-                        "features.guardianv2.thread_context",
-                        Feature::GuardianThreadContext,
-                    );
-                    continue;
-                }
                 _ => {}
             }
             if k == "imagegenext" && m.contains_key(Feature::ImageGeneration.key()) {
@@ -864,10 +831,6 @@ fn legacy_usage_notice(alias: &str, feature: Feature) -> (String, Option<String>
         Feature::ShellZshFork | Feature::UnifiedExecZshFork => (
             format!("`[features].{canonical}` is deprecated and ignored."),
             Some(format!("The patched zsh backend has been removed. Shell commands now use the standard shell executor. Remove `{canonical}` from [features] in config.toml or profile configuration files.")),
-        ),
-        Feature::GuardianThreadContext => (
-            "`[features.guardianv2].thread_context` is deprecated and ignored.".to_string(),
-            Some("Thread-owned Guardian context is always enabled. Remove `thread_context` from [features.guardianv2] in config.toml, including profile overrides.".to_string()),
         ),
         Feature::DaemonAutoStart => (
             "`[features].daemon_auto_start` is deprecated and ignored.".to_string(),
@@ -963,12 +926,6 @@ pub struct FeaturesToml {
     pub computer_use: Option<FeatureToml<ComputerUseConfigToml>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub non_prefixed_mcp_tool_names: Option<FeatureToml<NonPrefixedMcpToolNamesConfigToml>>,
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "feature_configs::deserialize_guardian_v2_feature"
-    )]
-    pub guardianv2: Option<FeatureToml<GuardianV2ConfigToml>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub guardianv3: Option<FeatureToml<GuardianV3ConfigToml>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1028,14 +985,6 @@ impl FeaturesToml {
             .and_then(FeatureToml::enabled)
         {
             entries.insert(Feature::NonPrefixedMcpToolNames.key().to_string(), enabled);
-        }
-        if let Some(enabled) = self.guardianv2.as_ref().and_then(FeatureToml::enabled) {
-            entries.insert(Feature::GuardianV2.key().to_string(), enabled);
-        }
-        if let Some(FeatureToml::Config(config)) = &self.guardianv2
-            && let Some(enabled) = config.thread_context
-        {
-            entries.insert(Feature::GuardianThreadContext.key().to_string(), enabled);
         }
         if let Some(enabled) = self.guardianv3.as_ref().and_then(FeatureToml::enabled) {
             entries.insert(Feature::GuardianV3.key().to_string(), enabled);
@@ -2117,18 +2066,6 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: true,
     },
     FeatureSpec {
-        id: Feature::GuardianRecordedItems,
-        key: "guardian_recorded_items",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianThreadContext,
-        key: "guardianv2.thread_context",
-        stage: Stage::Removed,
-        default_enabled: false,
-    },
-    FeatureSpec {
         id: Feature::GuardianReuseParentCompaction,
         key: "guardian_reuse_parent_compaction",
         stage: Stage::Stable,
@@ -2141,63 +2078,9 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
-        id: Feature::GuardianNativeMultiAgentHistory,
-        key: "guardian_native_multi_agent_history",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianEnhancedNodeReplTranscripts,
-        key: "guardian_enhanced_node_repl_transcripts",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianNodeReplTranscriptImages,
-        key: "guardian_node_repl_transcript_images",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianTrustOrchestratorConnectors,
-        key: "guardian_trust_orchestrator_connectors",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianConversationHistoryTools,
-        key: "guardian_conversation_history_tools",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianDenialReconsideration,
-        key: "guardian_denial_reconsideration",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianV2,
-        key: "guardianv2",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianV2DecisionsComparison,
-        key: "guardianv2_decisions_comparison",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
         id: Feature::GuardianV3,
         key: "guardianv3",
         stage: Stage::UnderDevelopment,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::GuardianExt,
-        key: "guardian_ext",
-        stage: Stage::Removed,
         default_enabled: false,
     },
     FeatureSpec {

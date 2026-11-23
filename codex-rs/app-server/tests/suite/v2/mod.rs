@@ -76,7 +76,8 @@ mod gateway_oauth;
 #[path = "gcp_setup_tests.rs"]
 mod gcp_setup;
 mod git_attribution;
-mod guardian_v2;
+#[path = "guardian_goal_tests.rs"]
+mod guardian_goal;
 mod history_notes_extension;
 mod hooks_list;
 mod host_skills;

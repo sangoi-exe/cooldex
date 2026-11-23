@@ -2,7 +2,6 @@ use super::mcp_refresh::McpRefreshInvalidationGuard;
 use super::*;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::environment_selection::combine_selected_capability_roots;
-use crate::mcp_tool_call::McpToolApprovalContext;
 use codex_exec_server::DiscoverV2CapabilitiesRequest;
 use codex_exec_server::ExecutorCapabilityDiscoveryCache;
 use codex_exec_server::ExecutorCapabilityDiscoverySnapshot;
@@ -11,10 +10,7 @@ use codex_exec_server::ExecutorCapabilityDiscoveryV2Snapshot;
 use codex_exec_server::MAX_SELECTED_CAPABILITY_ROOTS;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_exec_server::supports_capability_discovery_v2;
-use codex_guardian_reviewer::GuardianElicitationReview;
-use codex_guardian_reviewer::guardian_elicitation_review_request;
-use codex_guardian_reviewer::mcp_elicitation_decline_without_message;
-use codex_guardian_reviewer::mcp_elicitation_response_from_guardian_decision;
+use codex_guardian_reviewer::is_mcp_approval_request;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::ElicitationReviewRequest;
 use codex_mcp::ElicitationReviewer;
@@ -24,17 +20,13 @@ use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_protocol::capabilities::CapabilityRootLocation;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::config_types::ApprovalsReviewer;
-use codex_protocol::mcp::is_node_repl_backed_connector;
 use codex_protocol::mcp::is_node_repl_backed_server;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY as MCP_ELICITATION_APPROVAL_KIND_KEY;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_MCP_TOOL_CALL as MCP_ELICITATION_APPROVAL_KIND_MCP_TOOL_CALL;
 use codex_protocol::mcp_approval_meta::APPROVAL_KIND_TOOL_SUGGESTION as MCP_ELICITATION_APPROVAL_KIND_TOOL_SUGGESTION;
 use codex_protocol::mcp_approval_meta::CONNECTOR_ID_KEY as MCP_ELICITATION_CONNECTOR_ID_KEY;
-use codex_protocol::mcp_approval_meta::PERSIST_KEY as MCP_ELICITATION_PERSIST_KEY;
 use codex_protocol::mcp_approval_meta::SENSITIVE_ACTION_KEY as MCP_ELICITATION_SENSITIVE_ACTION_KEY;
-use codex_protocol::mcp_approval_meta::STRICT_AUTO_REVIEW_KEY as MCP_ELICITATION_STRICT_AUTO_REVIEW_KEY;
 use codex_protocol::mcp_approval_meta::TOOL_NAME_KEY as MCP_ELICITATION_TOOL_NAME_KEY;
-use codex_protocol::openai_models::GuardianScope;
 use codex_rmcp_client::Elicitation;
 use rmcp::model::ElicitationAction;
 use serde_json::Map;
@@ -44,7 +36,7 @@ const TOOL_SUGGESTION_ACTION_KEY: &str = "suggest_type";
 const TOOL_SUGGESTION_TOOL_ID_KEY: &str = "tool_id";
 const TOOL_SUGGESTION_TOOL_TYPE_KEY: &str = "tool_type";
 
-struct GuardianMcpElicitationReviewer {
+struct McpElicitationPolicyReviewer {
     session: std::sync::Weak<Session>,
 }
 
@@ -60,7 +52,7 @@ struct PluginInstallElicitationTelemetryMetadata {
     tool_name: String,
 }
 
-impl GuardianMcpElicitationReviewer {
+impl McpElicitationPolicyReviewer {
     fn new(session: &Arc<Session>) -> Self {
         Self {
             session: Arc::downgrade(session),
@@ -68,7 +60,7 @@ impl GuardianMcpElicitationReviewer {
     }
 }
 
-impl ElicitationReviewer for GuardianMcpElicitationReviewer {
+impl ElicitationReviewer for McpElicitationPolicyReviewer {
     fn review(
         &self,
         request: ElicitationReviewRequest,
@@ -78,7 +70,7 @@ impl ElicitationReviewer for GuardianMcpElicitationReviewer {
             let Some(session) = session.upgrade() else {
                 return Ok(None);
             };
-            review_guardian_mcp_elicitation(session, request).await
+            review_mcp_elicitation(session, request).await
         })
     }
 }
@@ -684,7 +676,7 @@ impl Session {
     pub(crate) fn mcp_elicitation_reviewer(self: &Arc<Self>) -> ElicitationReviewerHandle {
         Arc::clone(
             self.mcp_elicitation_reviewer_handle
-                .get_or_init(|| Arc::new(GuardianMcpElicitationReviewer::new(self))),
+                .get_or_init(|| Arc::new(McpElicitationPolicyReviewer::new(self))),
         )
     }
 
@@ -929,62 +921,11 @@ impl Session {
     }
 }
 
-async fn review_guardian_mcp_elicitation(
+// Merge-safety anchor: MCP elicitations refuse required unavailable review without replacing independent policy or human routing.
+async fn review_mcp_elicitation(
     session: Arc<Session>,
     request: ElicitationReviewRequest,
 ) -> anyhow::Result<Option<ElicitationResponse>> {
-    let Some((turn_context, cancellation_token)) =
-        session.active_turn_context_and_cancellation_token().await
-    else {
-        return Ok(None);
-    };
-
-    let Some(mcp_config) = session.services.mcp_runtime.current_config() else {
-        return Ok(None);
-    };
-    let step_settings = turn_context.next_step_settings.load_full();
-
-    // User approval skips ordinary CUA checks, not separate sensitive requests.
-    let user_cua_execution = step_settings.approvals_reviewer() == ApprovalsReviewer::User
-        && is_node_repl_backed_server(&request.server_name)
-        && request.elicitation.meta().is_some_and(|meta| {
-            metadata_str(meta, MCP_ELICITATION_TOOL_NAME_KEY) == Some("js")
-                && metadata_str(meta, MCP_ELICITATION_CONNECTOR_ID_KEY) == Some("node_repl")
-                && metadata_str(meta, MCP_ELICITATION_APPROVAL_KIND_KEY)
-                    == Some(MCP_ELICITATION_APPROVAL_KIND_MCP_TOOL_CALL)
-                && meta.get(MCP_ELICITATION_SENSITIVE_ACTION_KEY) != Some(&Value::Bool(true))
-                && meta.get("codex_requires_user_input") != Some(&Value::Bool(true))
-        });
-
-    // Full Access skips inference, not the active-turn and cancellation checks.
-    if (user_cua_execution
-        || turn_context.initial_environments.has_full_access(
-            turn_context.approval_policy(),
-            &turn_context
-                .config
-                .permissions
-                .effective_permission_profile(),
-        ))
-        && matches!(
-            &request.elicitation,
-            Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
-                requested_schema, ..
-            }) if requested_schema.properties.is_empty()
-        )
-    {
-        let decision = if cancellation_token.is_cancelled() {
-            ReviewDecision::Abort
-        } else {
-            ReviewDecision::Approved
-        };
-        return Ok(Some(mcp_elicitation_response_from_guardian_decision(
-            decision,
-            turn_context.model_info(),
-        )));
-    }
-
-    // The invocation identifies the tool event, but a nested elicitation can
-    // review a different action and connector than the enclosing JavaScript.
     let call_id = request
         .elicitation
         .meta()
@@ -995,228 +936,160 @@ async fn review_guardian_mcp_elicitation(
         .and_then(Value::as_str);
     let approval_context = call_id
         .and_then(|call_id| session.mcp_tool_approval_metadata(&request.server_name, call_id));
-    let (originating_call_id, guardian_scope) = if let Some(call_id) = call_id
-        && let Some(McpToolApprovalContext {
-            invocation: Some(invocation),
-            metadata,
-            ..
-        }) = approval_context.as_ref()
-        && invocation.server == request.server_name
-        && is_node_repl_backed_connector(&invocation.server, metadata.connector_id.as_deref())
-    {
-        (Some(call_id), GuardianScope::ComputerUse)
-    } else {
-        (None, GuardianScope::for_mcp_server(&request.server_name))
-    };
+    let active_turn = session.active_turn_context_and_cancellation_token().await;
 
-    let require_synchronous_review = matches!(
-        request
-            .elicitation
-            .meta()
-            .and_then(|meta| meta.get(MCP_ELICITATION_SENSITIVE_ACTION_KEY)),
-        Some(Value::Bool(true))
-    );
-
-    // Bind the review to the issuing step, which may include environments that
-    // became ready after the turn started. Do not refresh an in-flight action.
-    let mut review_context = approval_context
-        .as_ref()
-        .map(|context| context.review_context.clone())
-        .unwrap_or_else(|| crate::guardian::GuardianReviewContext::from(&turn_context));
-    let strict_auto_review = matches!(
-        request
-            .elicitation
-            .meta()
-            .and_then(|meta| meta.get(MCP_ELICITATION_STRICT_AUTO_REVIEW_KEY)),
-        Some(Value::Bool(true))
-    );
-    let mut guardian_request: crate::guardian::ReviewAction = if strict_auto_review {
-        let connector_id = elicitation_connector_id(&request.elicitation);
-        // A live Browser invocation can review a nested action with its own identity.
-        // Other hosted connectors must still review their registered outer invocation.
-        let review_outer_invocation =
-            request.server_name == CODEX_APPS_MCP_SERVER_NAME && originating_call_id.is_none();
-        let trusted_guardian_request = if review_outer_invocation {
-            let Some(call_id) = call_id else {
-                return Ok(None);
-            };
-            let Some(McpToolApprovalContext {
-                invocation: Some(invocation),
-                metadata,
-                ..
-            }) = approval_context.as_ref()
-            else {
-                return Ok(None);
-            };
-            if invocation.server != request.server_name
-                || connector_id != metadata.connector_id.as_deref()
-                || request
-                    .elicitation
-                    .meta()
-                    .and_then(|meta| metadata_str(meta, MCP_ELICITATION_TOOL_NAME_KEY))
-                    != Some(invocation.tool.as_str())
-            {
-                return Ok(None);
-            }
-            Some(
-                crate::mcp_tool_call::build_guardian_mcp_tool_review_request(
-                    call_id,
-                    invocation,
-                    Some(metadata),
-                ),
+    // The sender owns this decision and its exact configuration snapshot.
+    // Check only live managed authority here; the sender emits its original response.
+    if request.auto_accept_without_approval {
+        let (model, policy) = if let Some(context) = approval_context.as_ref() {
+            (
+                Arc::clone(&context.review_context.model_info),
+                context.review_context.approval_policy,
+            )
+        } else if let Some((turn, _)) = active_turn.as_ref() {
+            (
+                Arc::clone(&turn.next_step_settings.load().model_info),
+                turn.approval_policy(),
             )
         } else {
-            None
-        };
-        if !turn_context
-            .config
-            .features
-            .enabled(Feature::GuardianApproval)
-            || mcp_config
-                .config_layer_stack
-                .requirements()
-                .approvals_reviewer
-                .can_set(&ApprovalsReviewer::AutoReview)
-                .is_err()
-            || crate::connectors::mcp_approvals_reviewer_from_layers(
-                &mcp_config.config_layer_stack,
-                ApprovalsReviewer::AutoReview,
-                Some(turn_context.model_info().slug.as_str()),
-                request.server_name.as_str(),
-                connector_id,
-                /*link_id*/ None,
-            ) != ApprovalsReviewer::AutoReview
-            || request
-                .elicitation
-                .meta()
-                .is_some_and(|meta| meta.contains_key(MCP_ELICITATION_PERSIST_KEY))
-        {
-            return Ok(None);
-        }
-
-        let GuardianElicitationReview::ApprovalRequest {
-            request: guardian_request,
-            tool_call_id,
-        } = guardian_elicitation_review_request(&request, originating_call_id)
-        else {
             return Ok(None);
         };
-        match trusted_guardian_request {
-            Some(request) => request.into(),
-            None => crate::guardian::ReviewAction {
-                tool_call_id,
-                ..(*guardian_request).into()
-            },
-        }
-    } else {
-        let approval_policy = mcp_config.approval_policy.value();
-        match approval_policy {
-            AskForApproval::Never => {
-                let Some(permission_profile) =
-                    mcp_config.permission_profile_for_server(&request.server_name)
-                else {
-                    return Ok(Some(mcp_elicitation_decline_without_message()));
-                };
-                if codex_mcp::mcp_permission_prompt_is_auto_approved(
-                    approval_policy,
-                    permission_profile,
-                    codex_mcp::McpPermissionPromptAutoApproveContext::default(),
-                ) && matches!(
-                    &request.elicitation,
-                    Elicitation::Mcp(
-                        rmcp::model::ElicitRequestParams::FormElicitationParams {
-                            requested_schema,
-                            ..
-                        }
-                    ) if requested_schema.properties.is_empty()
-                ) {
-                    return Ok(Some(ElicitationResponse {
-                        action: ElicitationAction::Accept,
-                        content: Some(serde_json::json!({})),
-                        meta: None,
-                    }));
-                }
-                return Ok(Some(mcp_elicitation_decline_without_message()));
-            }
-            AskForApproval::Granular(config) if !config.allows_mcp_elicitations() => {
-                return Ok(Some(mcp_elicitation_decline_without_message()));
-            }
-            AskForApproval::OnRequest
-            | AskForApproval::UnlessTrusted
-            | AskForApproval::Granular(_) => {}
-        }
+        return Ok(mcp_approval_unavailable(
+            &session,
+            &model.slug,
+            policy,
+            ApprovalsReviewer::User,
+        )
+        .await);
+    }
 
-        let approvals_reviewer = crate::connectors::mcp_approvals_reviewer_from_layers(
-            &mcp_config.config_layer_stack,
-            step_settings
-                .mcp_approvals_reviewer_override
-                .unwrap_or(mcp_config.approvals_reviewer),
-            Some(turn_context.model_info().slug.as_str()),
-            request.server_name.as_str(),
-            elicitation_connector_id(&request.elicitation),
-            /*link_id*/ None,
-        );
-        review_context.approval_policy = approval_policy;
-        review_context.approvals_reviewer = approvals_reviewer;
-        match guardian_elicitation_review_request(&request, originating_call_id) {
-            GuardianElicitationReview::NotRequested => return Ok(None),
-            GuardianElicitationReview::Decline(reason) => {
-                let Elicitation::Mcp(elicitation) = &request.elicitation else {
-                    return Ok(None);
-                };
-                crate::guardian::ReviewAction {
-                    action: serde_json::to_value(elicitation)
-                        .map(|elicitation| {
-                            serde_json::json!({
-                                "tool": "mcp_elicitation",
-                                "server": request.server_name,
-                                "request": elicitation,
-                            })
-                        })
-                        .map_err(|error| error.to_string()),
-                    category: GuardianScope::for_mcp_server(&request.server_name),
-                    tool_call_id: None,
-                    request: Err(reason.to_owned()),
-                }
-            }
-            GuardianElicitationReview::ApprovalRequest {
-                request: guardian_request,
-                tool_call_id,
-            } => crate::guardian::ReviewAction {
-                tool_call_id,
-                ..(*guardian_request).into()
-            },
-        }
+    let Some((turn_context, cancellation_token)) = active_turn else {
+        return Ok(None);
     };
-    guardian_request.category = guardian_scope;
-    let declined_reason = guardian_request.request.as_ref().err().cloned();
-    let decision = crate::guardian::decide_approval(
-        session,
-        review_context,
-        crate::guardian::new_guardian_review_id(),
-        guardian_request,
-        crate::tools::sandboxing::ApprovalRequestReasons {
-            approval: None,
-            retry: None,
-        },
-        crate::guardian::GuardianReviewOptions {
-            require_guardian: strict_auto_review,
-            plugin_attribution_override: None,
-            approval_request_source: codex_analytics::GuardianApprovalRequestSource::MainTurn,
-            external_cancel: Some(cancellation_token),
-            require_synchronous_review,
-        },
-    )
-    .await;
-    Ok(decision.map(|decision| {
-        if let Some(reason) = declined_reason {
-            warn!(server_name = %request.server_name,
-                request_id = %request.request_id, reason,
-                "declining Guardian MCP elicitation before review");
-            return mcp_elicitation_decline_without_message();
+    let step_settings = turn_context.next_step_settings.load_full();
+    let model = approval_context
+        .as_ref()
+        .map(|context| &context.review_context.model_info)
+        .unwrap_or(&step_settings.model_info);
+    let Some(mcp_config) = session.services.mcp_runtime.current_config() else {
+        return Ok(None);
+    };
+    let approval_policy = mcp_config.approval_policy.value();
+    let reviewer_override = approval_context
+        .as_ref()
+        .map(|context| context.mcp_approvals_reviewer_override)
+        .unwrap_or(step_settings.mcp_approvals_reviewer_override);
+    let approvals_reviewer = crate::connectors::mcp_approvals_reviewer_from_layers(
+        &mcp_config.config_layer_stack,
+        reviewer_override.unwrap_or(mcp_config.approvals_reviewer),
+        Some(model.slug.as_str()),
+        request.server_name.as_str(),
+        elicitation_connector_id(&request.elicitation),
+        /*link_id*/ None,
+    );
+    let empty_form = matches!(
+        &request.elicitation,
+        Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+            requested_schema, ..
+        }) if requested_schema.properties.is_empty()
+    );
+    // User-owned CUA execution does not skip separate sensitive or input requests.
+    let user_cua_execution = approvals_reviewer == ApprovalsReviewer::User
+        && is_node_repl_backed_server(&request.server_name)
+        && request.elicitation.meta().is_some_and(|meta| {
+            metadata_str(meta, MCP_ELICITATION_TOOL_NAME_KEY) == Some("js")
+                && metadata_str(meta, MCP_ELICITATION_CONNECTOR_ID_KEY) == Some("node_repl")
+                && metadata_str(meta, MCP_ELICITATION_APPROVAL_KIND_KEY)
+                    == Some(MCP_ELICITATION_APPROVAL_KIND_MCP_TOOL_CALL)
+                && meta.get(MCP_ELICITATION_SENSITIVE_ACTION_KEY) != Some(&Value::Bool(true))
+                && meta.get("codex_requires_user_input") != Some(&Value::Bool(true))
+        });
+    let issuing_turn = approval_context
+        .as_ref()
+        .map(|context| context.review_context.turn())
+        .unwrap_or(&turn_context);
+    let initial_full_access = issuing_turn.initial_environments.has_full_access(
+        issuing_turn.approval_policy(),
+        &issuing_turn
+            .config
+            .permissions
+            .effective_permission_profile(),
+    );
+    if empty_form && (user_cua_execution || initial_full_access) {
+        if cancellation_token.is_cancelled() {
+            return Ok(Some(mcp_elicitation_response(
+                ElicitationAction::Cancel,
+                None,
+            )));
         }
-        mcp_elicitation_response_from_guardian_decision(decision, turn_context.model_info())
-    }))
+        if let Some(response) = mcp_approval_unavailable(
+            &session,
+            &model.slug,
+            approval_policy,
+            ApprovalsReviewer::User,
+        )
+        .await
+        {
+            return Ok(Some(response));
+        }
+        return Ok(Some(mcp_elicitation_response(
+            ElicitationAction::Accept,
+            None,
+        )));
+    }
+
+    match approval_policy {
+        AskForApproval::Never => {
+            return Ok(Some(mcp_elicitation_response(
+                ElicitationAction::Decline,
+                None,
+            )));
+        }
+        AskForApproval::Granular(config) if !config.allows_mcp_elicitations() => {
+            return Ok(Some(mcp_elicitation_response(
+                ElicitationAction::Decline,
+                None,
+            )));
+        }
+        AskForApproval::OnRequest | AskForApproval::UnlessTrusted | AskForApproval::Granular(_) => {
+        }
+    }
+
+    if !is_mcp_approval_request(&request.elicitation) {
+        return Ok(None);
+    }
+    if cancellation_token.is_cancelled() {
+        return Ok(Some(mcp_elicitation_response(
+            ElicitationAction::Cancel,
+            None,
+        )));
+    }
+
+    Ok(mcp_approval_unavailable(&session, &model.slug, approval_policy, approvals_reviewer).await)
+}
+
+async fn mcp_approval_unavailable(
+    session: &Session,
+    model: &str,
+    approval_policy: AskForApproval,
+    approvals_reviewer: ApprovalsReviewer,
+) -> Option<ElicitationResponse> {
+    session
+        .check_action_approval_review(model, approval_policy, approvals_reviewer)
+        .await
+        .err()
+        .map(|error| mcp_elicitation_response(ElicitationAction::Decline, Some(error.to_string())))
+}
+
+fn mcp_elicitation_response(
+    action: ElicitationAction,
+    message: Option<String>,
+) -> ElicitationResponse {
+    ElicitationResponse {
+        content: (action == ElicitationAction::Accept).then(|| serde_json::json!({})),
+        action,
+        meta: message.map(|message| serde_json::json!({ "message": message })),
+    }
 }
 
 fn elicitation_connector_id(elicitation: &Elicitation) -> Option<&str> {

@@ -13,12 +13,7 @@ use codex_core::shell::get_shell;
 use codex_core::windows_sandbox::WindowsSandboxLevelExt;
 use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_exec_server::REMOTE_ENVIRONMENT_ID;
-use codex_extension_api::ExtensionRegistryBuilder;
-use codex_extension_api::ToolFinishInput;
-use codex_extension_api::ToolLifecycleContributor;
-use codex_extension_api::ToolLifecycleFuture;
 use codex_features::Feature;
-use codex_history::RolloutItem;
 #[cfg(unix)]
 use codex_network_proxy::CredentialProviderConfig;
 #[cfg(unix)]
@@ -30,7 +25,6 @@ use codex_network_proxy::MitmHookMatchConfig;
 use codex_network_proxy::NetworkProxyConfig;
 use codex_network_proxy::PROXY_ACTIVE_ENV_KEY;
 use codex_protocol::approvals::ExecApprovalKind;
-use codex_protocol::approvals::GuardianAssessmentAction;
 use codex_protocol::approvals::NetworkApprovalContext;
 use codex_protocol::approvals::NetworkApprovalProtocol;
 use codex_protocol::approvals::NetworkPolicyAmendment;
@@ -44,7 +38,6 @@ use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::models::NetworkPermissions;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::PermissionProfileSnapshot;
-use codex_protocol::openai_models::AutoReviewMessages;
 use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::permissions::FileSystemAccessMode;
@@ -56,7 +49,6 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
-use codex_protocol::protocol::GuardianAssessmentStatus;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -67,7 +59,8 @@ use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::user_input::UserInput;
-use codex_thread_store::LoadThreadHistoryParams;
+use codex_utils_path_uri::LegacyAppPathString;
+use codex_utils_path_uri::PathUri;
 use core_test_support::PathBufExt;
 use core_test_support::PathExt;
 use core_test_support::managed_network_requirements_loader;
@@ -115,447 +108,7 @@ use tokio::io::AsyncWriteExt;
 const NETWORK_TEST_HOST: &str = "codex-network-test.invalid";
 const NETWORK_TEST_TARGET: &str = "http://codex-network-test.invalid:80";
 
-#[test_case("experimental_network"; "legacy_requirements")]
-#[test_case("network_proxy"; "proxy_requirements")]
-#[test_case("permissions.network"; "canonical_requirements")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "requires the trusted Linux proxy bridge"
-)]
-async fn guardian_network_approval_preserves_action_and_outcome_routing(
-    requirements_table: &str,
-) -> Result<()> {
-    skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
-    skip_if_host_windows!(Ok(()));
-    skip_if_no_network!(Ok(()));
-    skip_if_sandbox!(Ok(()));
-
-    let server = start_mock_server().await;
-    let test = managed_network_unified_exec_builder(&[])?
-        .with_cloud_config_bundle(
-            CloudConfigBundleFixture::loader_with_enterprise_requirement(format!(
-                "[{requirements_table}]\nenabled = true\nallow_local_binding = true\n"
-            )),
-        )
-        .build_with_remote_and_local_env(&server)
-        .await?;
-    assert!(test.config.managed_network_requirements_enabled());
-    assert!(test.config.permissions.network.is_some());
-    assert!(test.session_configured.network_proxy.is_some());
-    let first_call_id = "guardian-network-approved";
-    let second_call_id = "guardian-network-denied";
-    let first_command = network_fetch_args(LOCAL_ENVIRONMENT_ID)["cmd"]
-        .as_str()
-        .context("expected network command")?
-        .to_string();
-    let second_command = first_command.clone();
-    let expected_command = get_shell(ShellType::Sh)
-        .context("expected local sh")?
-        .derive_exec_args(&first_command, /*use_login_shell*/ false);
-    let denial = "The destination is outside the approved test boundary.";
-    let mut actions = Vec::new();
-    let mut outputs = Vec::new();
-    for (prompt, call_id, outcome, rationale) in [
-        (
-            "approve the network request",
-            first_call_id,
-            "allow",
-            "The test request is safe.",
-        ),
-        ("deny the network request", second_call_id, "deny", denial),
-    ] {
-        mount_sse_once_match(
-            &server,
-            move |request: &wiremock::Request| {
-                !is_guardian_request(request)
-                    && request_body_contains(request, prompt)
-                    && !request_body_contains(request, call_id)
-            },
-            sse(vec![
-                ev_function_call(
-                    call_id,
-                    "exec_command",
-                    &serde_json::to_string(&network_fetch_args(LOCAL_ENVIRONMENT_ID))?,
-                ),
-                ev_completed(&format!("{call_id}-start")),
-            ]),
-        )
-        .await;
-        let guardian = mount_sse_once_match(
-            &server,
-            move |request: &wiremock::Request| guardian_request_is_for(request, call_id),
-            sse(vec![
-                ev_assistant_message(
-                    &format!("{call_id}-decision"),
-                    &json!({
-                        "risk_level": if outcome == "allow" { "low" } else { "high" },
-                        "user_authorization": if outcome == "allow" { "high" } else { "low" },
-                        "outcome": outcome,
-                        "rationale": rationale,
-                    })
-                    .to_string(),
-                ),
-                ev_completed(&format!("{call_id}-guardian")),
-            ]),
-        )
-        .await;
-
-        // Process startup can outlast exec_command's first yield. Follow the returned
-        // session until its final output instead of consuming Guardian's next response.
-        let (output_tx, output_rx) = std::sync::mpsc::channel();
-        let parent = wiremock::Mock::given(wiremock::matchers::method("POST"))
-            .and(wiremock::matchers::path("/v1/responses"))
-            .and(move |request: &wiremock::Request| {
-                !is_guardian_request(request) && request_body_contains(request, call_id)
-            })
-            .respond_with(move |request: &wiremock::Request| {
-                let body: Value = serde_json::from_slice(
-                    &decoded_request_body(request).expect("decode parent request"),
-                )
-                .expect("parse parent request");
-                let input = body["input"].as_array().expect("parent input");
-                let output = input
-                    .iter()
-                    .rev()
-                    .find(|item| item["type"] == "function_call_output")
-                    .and_then(|item| item["output"].as_str())
-                    .expect("network command or poll output");
-                let response_id = format!("{call_id}-{}", input.len());
-                let event = if let Some(session_id) = output
-                    .lines()
-                    .find_map(|line| line.strip_prefix("Process running with session ID "))
-                {
-                    ev_function_call(
-                        &response_id,
-                        "write_stdin",
-                        &json!({
-                            "session_id": session_id.parse::<i32>().expect("session id"),
-                            "chars": "",
-                            "yield_time_ms": 1_000,
-                        })
-                        .to_string(),
-                    )
-                } else {
-                    output_tx
-                        .send(output.to_string())
-                        .expect("save final output");
-                    ev_assistant_message(&response_id, "done")
-                };
-                sse_response(sse(vec![event, ev_completed(&response_id)]))
-            })
-            .mount_as_scoped(&server)
-            .await;
-        submit_managed_network_turn(
-            &test,
-            prompt,
-            vec![local(test.config.cwd.clone())],
-            ApprovalsReviewer::AutoReview,
-            AskForApproval::OnRequest,
-        )
-        .await?;
-        wait_for_completion_without_network_prompt(&test).await;
-        outputs.push(
-            output_rx
-                .try_recv()
-                .context("expected final network output")?,
-        );
-        actions.extend(guardian_network_actions(&guardian)?);
-        drop(parent);
-    }
-
-    assert_eq!(actions.len(), 2);
-    assert_eq!(
-        actions[0],
-        json!({
-            "host": NETWORK_TEST_HOST,
-            "port": 80,
-            "protocol": "http",
-            "target": NETWORK_TEST_TARGET,
-            "tool": "network_access",
-            "environment_id": LOCAL_ENVIRONMENT_ID,
-            "trigger": {
-                "callId": first_call_id,
-                "command": expected_command,
-                "cwd": test.config.cwd,
-                "sandboxPermissions": "use_default",
-                "toolName": "exec_command",
-                "tty": false,
-            },
-        })
-    );
-    assert_eq!(
-        actions[1]
-            .pointer("/trigger/callId")
-            .and_then(Value::as_str),
-        Some(second_call_id)
-    );
-    assert_eq!(
-        actions[1]
-            .pointer("/trigger/command/2")
-            .and_then(Value::as_str),
-        Some(second_command.as_str())
-    );
-
-    assert!(!outputs[0].contains("rejected"));
-    assert!(outputs[1].contains(denial));
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "requires the trusted Linux proxy bridge"
-)]
-async fn strict_auto_review_routes_network_approval_to_guardian_when_user_reviewer_is_selected()
--> Result<()> {
-    skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
-    skip_if_host_windows!(Ok(()));
-    skip_if_no_network!(Ok(()));
-    skip_if_sandbox!(Ok(()));
-
-    let server = start_mock_server().await;
-    let test = managed_network_unified_exec_test_with_features(
-        &server,
-        &[Feature::RequestPermissionsTool],
-    )
-    .await?;
-    let permission_call_id = "strict-network-permissions";
-    let network_call_id = "strict-network-access";
-    let requested_permissions = RequestPermissionProfile {
-        network: Some(NetworkPermissions {
-            enabled: Some(true),
-        }),
-        ..Default::default()
-    };
-    // Guardian and parent requests can arrive in either order after the command yields.
-    // Only Guardian requests may consume these decisions.
-    let mut guardian_responses = Vec::new();
-    for response_id in ["strict-command-guardian", "strict-network-guardian"] {
-        guardian_responses.push(
-            mount_sse_once_match(
-                &server,
-                is_guardian_request,
-                sse(vec![
-                    ev_response_created(response_id),
-                    ev_assistant_message(
-                        response_id,
-                        r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"The strict-review request is safe."}"#,
-                    ),
-                    ev_completed(response_id),
-                ]),
-            )
-            .await,
-        );
-    }
-    let _parent = wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path("/v1/responses"))
-        .and(|request: &wiremock::Request| !is_guardian_request(request))
-        .respond_with(move |request: &wiremock::Request| {
-            let body: Value = serde_json::from_slice(
-                &decoded_request_body(request).expect("decode parent request"),
-            )
-            .expect("parse parent request");
-            let input = body["input"].as_array().expect("parent input");
-            let output = input
-                .iter()
-                .rev()
-                .find(|item| item["type"] == "function_call_output");
-            let response_id = format!("strict-parent-{}", input.len());
-            let event = match output {
-                None => ev_function_call(
-                    permission_call_id,
-                    "request_permissions",
-                    &json!({
-                        "reason": "Require automatic review for the rest of this turn",
-                        "permissions": requested_permissions,
-                    })
-                    .to_string(),
-                ),
-                Some(output) if output["call_id"] == permission_call_id => ev_function_call(
-                    network_call_id,
-                    "exec_command",
-                    &network_fetch_args(LOCAL_ENVIRONMENT_ID).to_string(),
-                ),
-                Some(output) => {
-                    let output = output["output"].as_str().expect("process output");
-                    if let Some(session_id) = output
-                        .lines()
-                        .find_map(|line| line.strip_prefix("Process running with session ID "))
-                    {
-                        ev_function_call(
-                            &response_id,
-                            "write_stdin",
-                            &json!({
-                                "session_id": session_id.parse::<i32>().expect("session id"),
-                                "chars": "",
-                                "yield_time_ms": 1_000,
-                            })
-                            .to_string(),
-                        )
-                    } else {
-                        assert!(output.contains("Process exited with code"), "{output}");
-                        ev_assistant_message("strict-parent-complete", "reviewed")
-                    }
-                }
-            };
-            sse_response(sse(vec![event, ev_completed(&response_id)]))
-        })
-        .mount_as_scoped(&server)
-        .await;
-
-    submit_managed_network_turn(
-        &test,
-        "grant turn permissions, then automatically review network access",
-        vec![local(test.config.cwd.clone())],
-        ApprovalsReviewer::User,
-        AskForApproval::OnRequest,
-    )
-    .await?;
-    let EventMsg::RequestPermissions(request) = wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::RequestPermissions(_))
-    })
-    .await
-    else {
-        unreachable!("matched request permissions event")
-    };
-    assert_eq!(request.call_id, permission_call_id);
-    test.codex
-        .submit(Op::RequestPermissionsResponse {
-            id: permission_call_id.to_string(),
-            response: RequestPermissionsResponse {
-                permissions: request.permissions,
-                scope: PermissionGrantScope::Turn,
-                strict_auto_review: true,
-            },
-        })
-        .await?;
-    wait_for_completion_without_network_prompt(&test).await;
-
-    assert_eq!(
-        guardian_responses
-            .iter()
-            .flat_map(ResponseMock::requests)
-            .filter(|request| {
-                request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian"
-            })
-            .count(),
-        2,
-        "the command and network request must each receive Guardian review",
-    );
-    let actions = guardian_responses
-        .iter()
-        .map(guardian_network_actions)
-        .collect::<Result<Vec<_>>>()?
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>();
-    assert_eq!(actions.len(), 1);
-    assert_eq!(
-        actions[0]
-            .pointer("/trigger/callId")
-            .and_then(Value::as_str),
-        Some(network_call_id)
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "requires the trusted Linux proxy bridge"
-)]
-async fn cancelled_guardian_network_review_fails_closed_without_rewriting_turn_state() -> Result<()>
-{
-    skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
-    skip_if_host_windows!(Ok(()));
-    skip_if_no_network!(Ok(()));
-    skip_if_sandbox!(Ok(()));
-
-    let server = start_mock_server().await;
-    let test = managed_network_unified_exec_test(&server).await?;
-    let call_id = "guardian-network-cancelled";
-    let marker = "guardian cancellation must preserve this turn marker";
-    mount_sse_once_match(
-        &server,
-        |request: &wiremock::Request| {
-            !is_guardian_request(request) && request_body_contains(request, marker)
-        },
-        sse(vec![
-            ev_response_created("resp-guardian-cancel-parent"),
-            ev_function_call(
-                call_id,
-                "exec_command",
-                &serde_json::to_string(&network_fetch_args(LOCAL_ENVIRONMENT_ID))?,
-            ),
-            ev_completed("resp-guardian-cancel-parent"),
-        ]),
-    )
-    .await;
-    let pending_guardian = mount_response_once_match(
-        &server,
-        is_guardian_request,
-        sse_response(sse(vec![
-            ev_response_created("resp-guardian-cancelled-review"),
-            ev_assistant_message("msg-guardian-cancelled-review", r#"{"outcome":"allow"}"#),
-            ev_completed("resp-guardian-cancelled-review"),
-        ]))
-        .set_delay(Duration::from_secs(30)),
-    )
-    .await;
-    submit_managed_network_turn(
-        &test,
-        marker,
-        vec![local(test.config.cwd.clone())],
-        ApprovalsReviewer::AutoReview,
-        AskForApproval::OnRequest,
-    )
-    .await?;
-    wait_for_guardian_request(&pending_guardian).await;
-    test.codex.submit(Op::Interrupt).await?;
-    let mut saw_turn_aborted = false;
-    let mut saw_guardian_aborted = false;
-    while !saw_turn_aborted || !saw_guardian_aborted {
-        let event = tokio::time::timeout(Duration::from_secs(5), test.codex.next_event())
-            .await
-            .context("timed out waiting for parent and Guardian cancellation")?
-            .context("event stream ended while waiting for cancellation")?;
-        saw_turn_aborted |= matches!(&event.msg, EventMsg::TurnAborted(_));
-        saw_guardian_aborted |= matches!(
-            &event.msg,
-            EventMsg::GuardianAssessment(assessment)
-                if assessment.status == GuardianAssessmentStatus::Aborted
-        );
-    }
-
-    let state_check = mount_sse_once_match(
-        &server,
-        |request: &wiremock::Request| {
-            !is_guardian_request(request)
-                && request_body_contains(request, "verify preserved state")
-        },
-        sse(vec![
-            ev_response_created("resp-guardian-cancel-state-check"),
-            ev_assistant_message("msg-guardian-cancel-state-check", "state preserved"),
-            ev_completed("resp-guardian-cancel-state-check"),
-        ]),
-    )
-    .await;
-    submit_managed_network_turn(
-        &test,
-        "verify preserved state",
-        vec![local(test.config.cwd.clone())],
-        ApprovalsReviewer::User,
-        AskForApproval::OnRequest,
-    )
-    .await?;
-    wait_for_turn_complete(&test).await;
-    assert!(state_check.single_request().body_contains_text(marker));
-
-    Ok(())
-}
-
+// Merge-safety anchor: ordinary network approval and execution attribution remain covered without the retired automatic reviewer.
 #[test_case("GET", "http://codex-network-test.invalid/"; "plain_http")]
 #[test_case("CONNECT", "codex-network-test.invalid:443"; "connect")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -578,7 +131,7 @@ async fn disconnected_network_request_explains_failure_to_model(
     let call_id = "network-disconnect";
     let poll_call_id = "network-disconnect-poll";
     let command = format!(
-        r#"python3 - <<'PY'
+        r#"read _; python3 - <<'PY'
 import os, socket, time, urllib.parse
 proxy = urllib.parse.urlparse(os.environ['HTTP_PROXY'])
 sock = socket.create_connection((proxy.hostname, proxy.port), timeout=10)
@@ -591,36 +144,28 @@ PY"#
     );
     let mut args = network_exec_args(&command);
     args["environment_id"] = json!(LOCAL_ENVIRONMENT_ID);
+    args["tty"] = json!(true);
+    args["yield_time_ms"] = json!(250);
     mount_sse_once_match(
         &server,
-        |request: &wiremock::Request| {
-            !is_guardian_request(request) && !request_body_contains(request, call_id)
-        },
+        |request: &wiremock::Request| !request_body_contains(request, call_id),
         sse(vec![
             ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
             ev_completed("parent-start"),
         ]),
     )
     .await;
-    let pending_guardian = mount_response_once_match(
-        &server,
-        is_guardian_request,
-        sse_response(sse(vec![ev_completed("guardian")])).set_delay(Duration::from_secs(60)),
-    )
-    .await;
     let parent_poll = mount_sse_once_match(
         &server,
         |request: &wiremock::Request| {
-            !is_guardian_request(request)
-                && request_body_contains(request, call_id)
-                && !request_body_contains(request, poll_call_id)
+            request_body_contains(request, call_id) && !request_body_contains(request, poll_call_id)
         },
         sse(vec![
             ev_function_call(
                 poll_call_id,
                 "write_stdin",
                 &json!({
-                    "session_id": 1000, "chars": "", "yield_time_ms": 10_000,
+                    "session_id": 1000, "chars": "start\n", "yield_time_ms": 10_000,
                 })
                 .to_string(),
             ),
@@ -630,9 +175,7 @@ PY"#
     .await;
     let parent_final = mount_sse_once_match(
         &server,
-        |request: &wiremock::Request| {
-            !is_guardian_request(request) && request_body_contains(request, poll_call_id)
-        },
+        |request: &wiremock::Request| request_body_contains(request, poll_call_id),
         sse(vec![
             ev_assistant_message("done", "understood"),
             ev_completed("parent-done"),
@@ -643,12 +186,20 @@ PY"#
         &test,
         "explain why the network request fails",
         vec![local(test.config.cwd.clone())],
-        ApprovalsReviewer::AutoReview,
+        ApprovalsReviewer::User,
         AskForApproval::OnRequest,
     )
     .await?;
-    wait_for_guardian_request(&pending_guardian).await;
+    let (approval_target, protocol) = if method == "CONNECT" {
+        (
+            "https://codex-network-test.invalid:443",
+            NetworkApprovalProtocol::Https,
+        )
+    } else {
+        (NETWORK_TEST_TARGET, NetworkApprovalProtocol::Http)
+    };
     wait_for_response_request(&parent_poll).await;
+    expect_network_approval_target(&test, LOCAL_ENVIRONMENT_ID, approval_target, protocol).await?;
     fs::write(test.config.cwd.join("disconnect-now"), "close")?;
     wait_for_completion_without_network_prompt(&test).await;
 
@@ -672,162 +223,6 @@ PY"#
     Ok(())
 }
 
-#[tokio::test(flavor = "current_thread")]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "requires the trusted Linux proxy bridge"
-)]
-async fn timed_out_guardian_network_review_uses_timeout_outcome_without_user_fallback() -> Result<()>
-{
-    skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
-    skip_if_host_windows!(Ok(()));
-    skip_if_no_network!(Ok(()));
-    skip_if_sandbox!(Ok(()));
-
-    struct HoldExecResult {
-        call_id: &'static str,
-        release: tokio::sync::Notify,
-    }
-
-    impl ToolLifecycleContributor for HoldExecResult {
-        fn on_tool_finish<'a>(&'a self, input: ToolFinishInput<'a>) -> ToolLifecycleFuture<'a> {
-            Box::pin(async move {
-                if input.call_id == self.call_id {
-                    self.release.notified().await;
-                }
-            })
-        }
-    }
-
-    let call_id = "guardian-network-timeout";
-    let poll_call_id = "guardian-network-timeout-poll";
-    let hold_result = Arc::new(HoldExecResult {
-        call_id,
-        release: tokio::sync::Notify::new(),
-    });
-    let mut extensions = ExtensionRegistryBuilder::new();
-    extensions.tool_lifecycle_contributor(hold_result.clone());
-    let server = start_mock_server().await;
-    let test = managed_network_unified_exec_builder(&[])?
-        .with_extensions(Arc::new(extensions.build()))
-        .build_with_remote_and_local_env(&server)
-        .await?;
-    mount_sse_once_match(
-        &server,
-        |request: &wiremock::Request| {
-            !is_guardian_request(request)
-                && request_body_contains(request, "time out the Guardian network review")
-        },
-        sse(vec![
-            ev_response_created("resp-guardian-timeout-parent"),
-            ev_function_call(
-                call_id,
-                "exec_command",
-                &serde_json::to_string(&network_fetch_args(LOCAL_ENVIRONMENT_ID))?,
-            ),
-            ev_completed("resp-guardian-timeout-parent"),
-        ]),
-    )
-    .await;
-    let pending_guardian = mount_response_once_match(
-        &server,
-        is_guardian_request,
-        sse_response(sse(vec![
-            ev_response_created("resp-guardian-timeout-review"),
-            ev_assistant_message("msg-guardian-timeout-review", r#"{"outcome":"allow"}"#),
-            ev_completed("resp-guardian-timeout-review"),
-        ]))
-        .set_delay(Duration::from_secs(300)),
-    )
-    .await;
-    mount_sse_once_match(
-        &server,
-        |request: &wiremock::Request| {
-            !is_guardian_request(request)
-                && request_body_contains(request, call_id)
-                && request_body_contains(request, "Process running with session ID 1000")
-        },
-        sse(vec![
-            ev_response_created("resp-guardian-timeout-parent-followup"),
-            ev_function_call(
-                poll_call_id,
-                "write_stdin",
-                &serde_json::to_string(&json!({
-                    "session_id": 1000,
-                    "chars": "",
-                    "yield_time_ms": 1_000,
-                }))?,
-            ),
-            ev_completed("resp-guardian-timeout-parent-followup"),
-        ]),
-    )
-    .await;
-    let parent_final = mount_sse_once_match(
-        &server,
-        |request: &wiremock::Request| {
-            !is_guardian_request(request) && request_body_contains(request, call_id)
-        },
-        sse(vec![
-            ev_response_created("resp-guardian-timeout-parent-final"),
-            ev_assistant_message("msg-guardian-timeout-parent-final", "timed out"),
-            ev_completed("resp-guardian-timeout-parent-final"),
-        ]),
-    )
-    .await;
-
-    submit_managed_network_turn(
-        &test,
-        "time out the Guardian network review",
-        vec![local(test.config.cwd.clone())],
-        ApprovalsReviewer::AutoReview,
-        AskForApproval::OnRequest,
-    )
-    .await?;
-    wait_for_guardian_request(&pending_guardian).await;
-    tokio::time::pause();
-    tokio::time::advance(Duration::from_secs(91)).await;
-    tokio::time::resume();
-
-    // The clock jump expires the review, but cancellation and output drainage
-    // still run asynchronously. Hold the tool result until its terminal event
-    // so the model cannot poll before the final failure is available.
-    let completion = tokio::time::timeout(
-        Duration::from_secs(/*secs*/ 10),
-        wait_for_event(&test.codex, |event| match event {
-            EventMsg::ExecCommandEnd(event) => event.call_id == call_id,
-            EventMsg::ExecApprovalRequest(_) | EventMsg::TurnComplete(_) => true,
-            _ => false,
-        }),
-    )
-    .await;
-    // notify_one retains a permit if the tool-finish callback has not run yet.
-    hold_result.release.notify_one();
-    let completion = completion.context("timed out waiting for the network command to finish")?;
-    assert!(
-        matches!(completion, EventMsg::ExecCommandEnd(_)),
-        "unexpected event before command completion: {completion:?}"
-    );
-    wait_for_completion_without_network_prompt(&test).await;
-
-    let request = parent_final.single_request();
-    // If the initial exec call already returned its final error, no poll is needed.
-    let tool_output = request
-        .function_call_output_text(poll_call_id)
-        .or_else(|| request.function_call_output_text(call_id))
-        .context("expected timed-out Guardian tool output")?;
-    assert!(
-        tool_output.contains(concat!(
-            "The automatic permission approval review did not finish before its deadline. ",
-            "Do not assume the action is unsafe based on the timeout alone. ",
-            "You may retry once, or ask the user for guidance or explicit approval."
-        )),
-        "unexpected timed-out Guardian tool output: {tool_output}"
-    );
-    assert!(!tool_output.contains("rejected by user"));
-
-    Ok(())
-}
-
 #[test_case(true; "same_turn")]
 #[test_case(false; "later_turn")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -835,7 +230,7 @@ async fn timed_out_guardian_network_review_uses_timeout_outcome_without_user_fal
     not(target_os = "linux"),
     ignore = "requires the trusted Linux proxy bridge"
 )]
-async fn background_network_approval_uses_current_review_settings_and_original_execution(
+async fn background_network_approval_uses_current_turn_and_original_execution(
     same_turn: bool,
 ) -> Result<()> {
     skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
@@ -848,9 +243,9 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
         Feature::RequestPermissionsTool,
         Feature::StepModelSwitching,
     ])?
-    .with_model("guardian-parent-a")
+    .with_model("network-parent-a")
     .with_config(|config| {
-        config.model_catalog = Some(guardian_parent_catalog());
+        config.model_catalog = Some(network_parent_catalog());
     })
     .build_with_remote_and_local_env(&server)
     .await?;
@@ -864,7 +259,7 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
         ..Default::default()
     };
     let command = format!(
-        "read _; {}; echo CROSS-TURN-NETWORK-COMPLETE; read _",
+        "read _; printf 'BACKGROUND-CWD:'; pwd; {}; echo CROSS-TURN-NETWORK-COMPLETE; read _",
         remote_network_proxy_request_command("NETWORK-RESULT")
     );
     let mut start_args = network_exec_args(&command);
@@ -892,7 +287,7 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
                 permission_call_id,
                 "request_permissions",
                 &serde_json::to_string(&json!({
-                    "reason": "Automatically review the existing terminal's network access",
+                    "reason": "Request network access for the existing terminal",
                     "permissions": requested_permissions,
                 }))?,
             ),
@@ -910,32 +305,6 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
                 }))?,
             ),
             ev_completed("resp-cross-turn-network-stdin"),
-        ]),
-        // Strict review approves terminal input before the process can request network access.
-        sse(vec![
-            ev_response_created("resp-cross-turn-stdin-guardian"),
-            ev_assistant_message(
-                "msg-cross-turn-stdin-guardian",
-                r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"Continue the existing terminal."}"#,
-            ),
-            ev_completed("resp-cross-turn-stdin-guardian"),
-        ]),
-        sse(vec![
-            ev_response_created("resp-network-guardian-environment"),
-            ev_function_call(
-                "guardian-pwd",
-                "exec_command",
-                &network_exec_args("pwd").to_string(),
-            ),
-            ev_completed("resp-network-guardian-environment"),
-        ]),
-        sse(vec![
-            ev_response_created("resp-cross-turn-network-guardian"),
-            ev_assistant_message(
-                "msg-cross-turn-network-guardian",
-                r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"The existing terminal's network request is safe."}"#,
-            ),
-            ev_completed("resp-cross-turn-network-guardian"),
         ]),
         sse(vec![
             ev_response_created("resp-cross-turn-network-second-complete"),
@@ -967,6 +336,19 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
     else {
         unreachable!("matched first turn start")
     };
+    let EventMsg::ExecCommandBegin(execution) = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::ExecCommandBegin(execution) if execution.call_id == start_call_id)
+    })
+    .await
+    else {
+        unreachable!("matched background execution")
+    };
+    let original_command = get_shell(ShellType::Sh)
+        .context("expected local sh")?
+        .derive_exec_args(&command, /*use_login_shell*/ false);
+    assert_eq!(execution.turn_id, first_turn.turn_id);
+    assert_eq!(execution.command, original_command);
+    assert_eq!(execution.cwd, PathUri::from(test.config.cwd.clone()));
     let current_cwd = test.cwd.path().join("later-turn");
     fs::create_dir(&current_cwd)?;
     let active_turn_id = if same_turn {
@@ -988,7 +370,7 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
                     collaboration_mode: Some(CollaborationMode {
                         mode: ModeKind::Default,
                         settings: Settings {
-                            model: "guardian-parent-b".to_string(),
+                            model: "network-parent-b".to_string(),
                             reasoning_effort: Some(
                                 codex_protocol::openai_models::ReasoningEffort::Medium,
                             ),
@@ -1023,7 +405,7 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
             .submit(Op::TurnSettings {
                 turn_id: active_turn_id.clone(),
                 update: codex_protocol::protocol::TurnSettingsUpdate {
-                    model: Some("guardian-parent-b".to_string()),
+                    model: Some("network-parent-b".to_string()),
                     effort: Some(Some(codex_protocol::openai_models::ReasoningEffort::Medium)),
                     ..Default::default()
                 },
@@ -1041,74 +423,35 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
             response: RequestPermissionsResponse {
                 permissions: request.permissions,
                 scope: PermissionGrantScope::Turn,
-                strict_auto_review: true,
+                strict_auto_review: false,
             },
         })
         .await?;
-    let assessment = wait_for_event(&test.codex, |event| {
-        matches!(
-            event,
-            EventMsg::GuardianAssessment(assessment)
-                if assessment.status == GuardianAssessmentStatus::Approved
-                    && matches!(assessment.action, GuardianAssessmentAction::NetworkAccess { .. })
-        ) || matches!(
-            event,
-            EventMsg::ExecApprovalRequest(_) | EventMsg::TurnComplete(_)
-        )
-    })
-    .await;
-    let EventMsg::GuardianAssessment(assessment) = assessment else {
-        panic!("expected Guardian approval, got {assessment:?}");
-    };
-    assert_eq!(assessment.turn_id, active_turn_id);
+    let approval = expect_network_approval(&test, LOCAL_ENVIRONMENT_ID).await?;
+    assert_eq!(approval.turn_id, active_turn_id);
+    assert_eq!(
+        approval.cwd,
+        LegacyAppPathString::from(test.config.cwd.clone())
+    );
+    test.codex
+        .submit(Op::ExecApproval {
+            id: approval.effective_approval_id(),
+            turn_id: Some(approval.turn_id),
+            decision: ReviewDecision::Approved,
+        })
+        .await?;
     wait_for_turn_complete(&test).await;
 
-    let actions = guardian_network_actions(&responses)?;
-    assert_eq!(actions.len(), 2);
-    assert_eq!(actions[0], actions[1]);
-    let original_command = get_shell(ShellType::Sh)
-        .context("expected local sh")?
-        .derive_exec_args(&command, /*use_login_shell*/ false);
-    assert_eq!(
-        actions[0]["trigger"],
-        json!({
-            "callId": start_call_id,
-            "toolName": "exec_command",
-            "command": original_command,
-            "cwd": test.config.cwd,
-            "sandboxPermissions": "use_default",
-            "tty": true,
-        })
-    );
     let requests = responses.requests();
-    let reviews = requests
-        .iter()
-        .filter(|request| request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian")
-        .collect::<Vec<_>>();
-    assert_eq!(reviews.len(), 3);
-    for review in &reviews {
-        assert_eq!(review.body_json()["model"], "guardian-parent-b");
-        assert_eq!(review.body_json()["reasoning"]["effort"], "medium");
-    }
-    let parent_requests = requests
-        .iter()
-        .filter(|request| request.body_json()["client_metadata"]["x-openai-subagent"] != "guardian")
-        .collect::<Vec<_>>();
-    assert_eq!(parent_requests[0].body_json()["model"], "guardian-parent-a");
-    let final_parent = parent_requests
-        .last()
-        .context("parent completion request")?;
-    assert_eq!(final_parent.body_json()["model"], "guardian-parent-b");
+    assert_eq!(requests[0].body_json()["model"], "network-parent-a");
+    let final_parent = requests.last().context("parent completion request")?;
+    assert_eq!(final_parent.body_json()["model"], "network-parent-b");
     let metadata: Value = serde_json::from_str(
         final_parent.body_json()["client_metadata"]["x-codex-turn-metadata"]
             .as_str()
             .context("Responses turn metadata")?,
     )?;
-    // Strict review does not change this field's policy-routing meaning.
     assert_eq!(metadata["auto_review_enabled"], false);
-    let pwd_output = reviews[2]
-        .function_call_output_text("guardian-pwd")
-        .context("Guardian pwd output")?;
     let original_cwd = test
         .config
         .cwd
@@ -1116,13 +459,13 @@ async fn background_network_approval_uses_current_review_settings_and_original_e
         .to_str()
         .context("UTF-8 original cwd")?;
     let current_cwd = current_cwd.to_str().context("UTF-8 current cwd")?;
-    assert!(pwd_output.contains(original_cwd));
-    assert!(!pwd_output.contains(current_cwd));
     let stdin_output = responses
         .requests()
         .iter()
         .find_map(|request| request.function_call_output_text(stdin_call_id))
         .context("expected background terminal network request output")?;
+    assert!(stdin_output.contains(&format!("BACKGROUND-CWD:{original_cwd}")));
+    assert!(!stdin_output.contains(current_cwd));
     assert!(!stdin_output.contains("blocked by policy"));
     assert!(
         stdin_output.contains("NETWORK-RESULT:HTTP/1.1 502")
@@ -1152,7 +495,7 @@ async fn user_network_approval_once_session_and_denial_semantics(
 ) -> Result<()> {
     skip_if_remote!(
         Ok(()),
-        "remote executors forward network decisions only to Guardian"
+        "remote executors do not forward User network approvals"
     );
     skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
     skip_if_host_windows!(Ok(()));
@@ -1637,7 +980,7 @@ async fn allowing_network_policy_amendment_persists_context_and_bypasses_prompt(
 async fn denying_network_policy_amendment_persists_and_blocks_request() -> Result<()> {
     skip_if_remote!(
         Ok(()),
-        "remote executors forward network decisions only to Guardian"
+        "remote executors do not forward User network approvals"
     );
     skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
     skip_if_host_windows!(Ok(()));
@@ -1773,35 +1116,25 @@ async fn failed_network_policy_amendment_denies_request_and_does_not_approve_hos
     Ok(())
 }
 
-#[test_case(ApprovalsReviewer::User; "user_approval")]
-#[test_case(ApprovalsReviewer::AutoReview; "shutdown_during_guardian_retry")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[cfg_attr(
     not(target_os = "linux"),
     ignore = "requires the trusted Linux proxy bridge"
 )]
-async fn unattributed_network_request_uses_active_turn_environment_fallback(
-    approvals_reviewer: ApprovalsReviewer,
-) -> Result<()> {
+async fn unattributed_network_request_uses_active_turn_environment_fallback() -> Result<()> {
     skip_if_target_windows!(Ok(()), "uses a raw TCP proxy fixture");
     skip_if_host_windows!(Ok(()));
     skip_if_no_network!(Ok(()));
     skip_if_sandbox!(Ok(()));
 
     let server = start_mock_server().await;
-    let features = if approvals_reviewer == ApprovalsReviewer::User {
-        &[Feature::DeferredExecutor][..]
-    } else {
-        &[]
-    };
-    let test = managed_network_unified_exec_test_with_features(&server, features).await?;
-    let mut selection = local(test.config.cwd.clone());
-    if approvals_reviewer == ApprovalsReviewer::User {
-        let cwd = test.config.cwd.join("late-environment");
-        fs::create_dir(&cwd)?;
-        selection = local(cwd);
-        selection.config = EnvironmentConfigState::Pending;
-    }
+    let test =
+        managed_network_unified_exec_test_with_features(&server, &[Feature::DeferredExecutor])
+            .await?;
+    let cwd = test.config.cwd.join("late-environment");
+    fs::create_dir(&cwd)?;
+    let mut selection = local(cwd);
+    selection.config = EnvironmentConfigState::Pending;
     let pending_model = mount_response_once_match(
         &server,
         |request: &wiremock::Request| request_body_contains(request, "hold the active turn"),
@@ -1817,57 +1150,51 @@ async fn unattributed_network_request_uses_active_turn_environment_fallback(
         &test,
         "hold the active turn",
         vec![selection.clone()],
-        approvals_reviewer,
+        ApprovalsReviewer::User,
         AskForApproval::OnRequest,
     )
     .await?;
     wait_for_response_request(&pending_model).await;
 
-    if approvals_reviewer == ApprovalsReviewer::User {
-        let root = SelectedCapabilityRoot {
-            id: "late-environment".into(),
-            location: CapabilityRootLocation::Environment {
-                environment_id: selection.environment_id.clone(),
-                path: selection.cwd.clone(),
+    let root = SelectedCapabilityRoot {
+        id: "late-environment".into(),
+        location: CapabilityRootLocation::Environment {
+            environment_id: selection.environment_id.clone(),
+            path: selection.cwd.clone(),
+        },
+    };
+    test.codex
+        .environment_ready(
+            &selection,
+            EnvironmentConfig {
+                environment_hooks: Default::default(),
+                allow_login_shell: test.config.permissions.allow_login_shell,
+                workspace_roots: selection.workspace_roots.clone(),
+                permission_profile: PermissionProfileSnapshot::legacy(
+                    test.config.permissions.permission_profile().clone(),
+                ),
+                shell_environment_policy: test.config.permissions.shell_environment_policy.clone(),
+                windows_sandbox_level: WindowsSandboxLevel::from_config(&test.config),
+                windows_sandbox_type: test.config.permissions.windows_sandbox_type,
+                use_legacy_landlock: test.config.features.use_legacy_landlock(),
+                exec_policy: None,
+                mcp_policy: None,
+                network_policy: None,
+                selected_capability_roots: vec![root.clone()],
             },
-        };
-        test.codex
-            .environment_ready(
-                &selection,
-                EnvironmentConfig {
-                    environment_hooks: Default::default(),
-                    allow_login_shell: test.config.permissions.allow_login_shell,
-                    workspace_roots: selection.workspace_roots.clone(),
-                    permission_profile: PermissionProfileSnapshot::legacy(
-                        test.config.permissions.permission_profile().clone(),
-                    ),
-                    shell_environment_policy: test
-                        .config
-                        .permissions
-                        .shell_environment_policy
-                        .clone(),
-                    windows_sandbox_level: WindowsSandboxLevel::from_config(&test.config),
-                    windows_sandbox_type: test.config.permissions.windows_sandbox_type,
-                    use_legacy_landlock: test.config.features.use_legacy_landlock(),
-                    exec_policy: None,
-                    mcp_policy: None,
-                    network_policy: None,
-                    selected_capability_roots: vec![root.clone()],
-                },
-            )
-            .await?;
-        tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
-            while !test
-                .codex
-                .inspect_selected_capability_roots()
-                .ready_roots
-                .contains(&root)
-            {
-                tokio::task::yield_now().await;
-            }
-        })
+        )
         .await?;
-    }
+    tokio::time::timeout(Duration::from_secs(/*secs*/ 5), async {
+        while !test
+            .codex
+            .inspect_selected_capability_roots()
+            .ready_roots
+            .contains(&root)
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
 
     let proxy_addr = test
         .session_configured
@@ -1876,64 +1203,6 @@ async fn unattributed_network_request_uses_active_turn_environment_fallback(
         .context("expected managed network proxy")?
         .http_addr
         .clone();
-    if approvals_reviewer == ApprovalsReviewer::AutoReview {
-        mount_sse_once_match(
-            &server,
-            is_guardian_request,
-            core_test_support::responses::sse_failed(
-                "guardian-first-failure",
-                "rate_limit_exceeded",
-                "Rate limit exceeded. Please try again in 0s.",
-            ),
-        )
-        .await;
-        let retrying = mount_sse_once_match(
-            &server,
-            is_guardian_request,
-            core_test_support::responses::sse_failed(
-                "guardian-rate-limited",
-                "rate_limit_exceeded",
-                "Rate limit exceeded. Please try again in 60s.",
-            ),
-        )
-        .await;
-        let proxy_request = tokio::spawn(raw_http_proxy_request(proxy_addr, NETWORK_TEST_HOST));
-        wait_for_response_request(&retrying).await;
-        let request = retrying.single_request().body_json();
-        let thread_id = request["client_metadata"]["thread_id"]
-            .as_str()
-            .context("Guardian thread id")?;
-        let thread_id = codex_protocol::ThreadId::from_string(thread_id)?;
-        // Internal reviewers are hidden from get_thread. Their persisted terminal event
-        // confirms the reviewer's own retries finished before testing Guardian's retry wait.
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                test.thread_store.flush_thread(thread_id).await?;
-                let history = test
-                    .thread_store
-                    .load_latest_model_context(LoadThreadHistoryParams {
-                        thread_id,
-                        include_archived: false,
-                    })
-                    .await?;
-                if history.items.iter().any(|item| {
-                    matches!(item, RolloutItem::EventMsg(EventMsg::TurnComplete(event)) if event.error.is_some())
-                }) {
-                    return Ok::<(), anyhow::Error>(());
-                }
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .context("Guardian reviewer did not finish its rate-limited turn")??;
-        tokio::time::timeout(Duration::from_secs(5), test.codex.shutdown_and_wait())
-            .await
-            .context("parent shutdown waited for Guardian's 60-second retry")??;
-        let response = tokio::time::timeout(Duration::from_secs(5), proxy_request).await???;
-        assert!(response.starts_with("HTTP/1.1 403"), "{response}");
-        assert_eq!(retrying.requests().len(), 1);
-        return Ok(());
-    }
     let proxy_request = tokio::spawn(raw_http_proxy_request(proxy_addr, NETWORK_TEST_HOST));
     let approval = expect_network_approval(&test, LOCAL_ENVIRONMENT_ID).await?;
     assert_eq!(approval.command, ["network-access", NETWORK_TEST_TARGET]);
@@ -2159,7 +1428,7 @@ async fn thread_turnover_closes_managed_proxy_tunnels() -> Result<()> {
     not(target_os = "linux"),
     ignore = "requires the trusted Linux proxy bridge"
 )]
-async fn guardian_receives_exact_triggers_for_concurrent_network_requests() -> Result<()> {
+async fn concurrent_network_denials_return_to_their_originating_calls() -> Result<()> {
     skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
     skip_if_host_windows!(Ok(()));
     skip_if_no_network!(Ok(()));
@@ -2188,8 +1457,7 @@ async fn guardian_receives_exact_triggers_for_concurrent_network_requests() -> R
     mount_sse_once_match(
         &server,
         |request: &wiremock::Request| {
-            !is_guardian_request(request)
-                && request_body_contains(request, "run both network requests")
+            request_body_contains(request, "run both network requests")
                 && !request_body_contains(request, "exec-network-first")
         },
         sse(vec![
@@ -2208,49 +1476,10 @@ async fn guardian_receives_exact_triggers_for_concurrent_network_requests() -> R
         ]),
     )
     .await;
-    let first_guardian = mount_sse_once_match(
-        &server,
-        |request: &wiremock::Request| guardian_request_is_for(request, "exec-network-first"),
-        sse(vec![
-            ev_response_created("resp-network-guardian-1"),
-            ev_assistant_message(
-                "msg-network-guardian-1",
-                &json!({
-                    "risk_level": "high",
-                    "user_authorization": "low",
-                    "outcome": "deny",
-                    "rationale": first_denial,
-                })
-                .to_string(),
-            ),
-            ev_completed("resp-network-guardian-1"),
-        ]),
-    )
-    .await;
-    let second_guardian = mount_sse_once_match(
-        &server,
-        |request: &wiremock::Request| guardian_request_is_for(request, "exec-network-second"),
-        sse(vec![
-            ev_response_created("resp-network-guardian-2"),
-            ev_assistant_message(
-                "msg-network-guardian-2",
-                &json!({
-                    "risk_level": "high",
-                    "user_authorization": "low",
-                    "outcome": "deny",
-                    "rationale": second_denial,
-                })
-                .to_string(),
-            ),
-            ev_completed("resp-network-guardian-2"),
-        ]),
-    )
-    .await;
     let final_response = mount_sse_once_match(
         &server,
         |request: &wiremock::Request| {
-            !is_guardian_request(request)
-                && request_body_contains(request, "exec-network-first")
+            request_body_contains(request, "exec-network-first")
                 && request_body_contains(request, "exec-network-second")
         },
         sse(vec![
@@ -2265,32 +1494,86 @@ async fn guardian_receives_exact_triggers_for_concurrent_network_requests() -> R
         &test,
         "run both network requests",
         vec![local(test.config.cwd.clone())],
-        ApprovalsReviewer::AutoReview,
+        ApprovalsReviewer::User,
         AskForApproval::OnRequest,
     )
     .await?;
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-    let actual_triggers = loop {
-        let mut actual_triggers = guardian_network_triggers(&[&first_guardian, &second_guardian])?;
-        actual_triggers.sort_unstable();
-        actual_triggers.dedup();
-        if actual_triggers.len() == 2 {
-            break actual_triggers;
+    let shell = get_shell(ShellType::Sh).context("expected local sh")?;
+    let expected_commands = HashMap::from([
+        (
+            "exec-network-first",
+            shell.derive_exec_args(&first_command, /*use_login_shell*/ false),
+        ),
+        (
+            "exec-network-second",
+            shell.derive_exec_args(&second_command, /*use_login_shell*/ false),
+        ),
+    ]);
+    let mut executions = HashSet::new();
+    let mut hosts = HashSet::new();
+    while executions.len() < 2 || hosts.len() < 2 {
+        let event = wait_for_event_with_timeout(
+            &test.codex,
+            |event| {
+                matches!(
+                    event,
+                    EventMsg::ExecCommandBegin(_)
+                        | EventMsg::ExecApprovalRequest(_)
+                        | EventMsg::TurnComplete(_)
+                )
+            },
+            Duration::from_secs(10),
+        )
+        .await;
+        if let EventMsg::ExecCommandBegin(execution) = event {
+            assert_eq!(
+                &execution.command,
+                expected_commands
+                    .get(execution.call_id.as_str())
+                    .context("unexpected execution call id")?
+            );
+            assert_eq!(execution.cwd, PathUri::from(test.config.cwd.clone()));
+            assert!(executions.insert(execution.call_id), "duplicate execution");
+            continue;
         }
-        if tokio::time::Instant::now() >= deadline {
-            anyhow::bail!("timed out waiting for both Guardian network reviews");
-        }
-        tokio::time::sleep(Duration::from_millis(10)).await;
-    };
-    wait_for_turn_complete(&test).await;
-
-    assert_eq!(
-        actual_triggers,
-        vec![
-            ("exec-network-first".to_string(), first_command),
-            ("exec-network-second".to_string(), second_command),
-        ]
-    );
+        let EventMsg::ExecApprovalRequest(approval) = event else {
+            anyhow::bail!("turn completed before both network requests were decided");
+        };
+        let context = approval
+            .network_approval_context
+            .as_ref()
+            .context("network context")?;
+        assert_eq!(context.protocol, NetworkApprovalProtocol::Http);
+        assert_eq!(
+            approval.command,
+            [
+                "network-access".to_string(),
+                format!("http://{}:80", context.host)
+            ]
+        );
+        assert_eq!(
+            approval.environment_id.as_deref(),
+            Some(LOCAL_ENVIRONMENT_ID)
+        );
+        assert_eq!(
+            approval.cwd,
+            LegacyAppPathString::from(test.config.cwd.clone())
+        );
+        assert!(hosts.insert(context.host.clone()), "duplicate host prompt");
+        let denial = match context.host.as_str() {
+            "1.1.1.1" => first_denial,
+            "8.8.8.8" => second_denial,
+            host => anyhow::bail!("unexpected network host {host}"),
+        };
+        test.codex
+            .submit(Op::ExecApproval {
+                id: approval.effective_approval_id(),
+                turn_id: Some(approval.turn_id),
+                decision: ReviewDecision::denied(denial),
+            })
+            .await?;
+    }
+    wait_for_completion_without_network_prompt(&test).await;
     let requests = final_response.requests();
     let first_output = requests
         .iter()
@@ -2304,336 +1587,6 @@ async fn guardian_receives_exact_triggers_for_concurrent_network_requests() -> R
     assert!(!first_output.contains(second_denial));
     assert!(second_output.contains(second_denial));
     assert!(!second_output.contains(first_denial));
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[cfg_attr(
-    not(target_os = "linux"),
-    ignore = "requires the trusted Linux proxy bridge"
-)]
-async fn guardian_receives_exact_trigger_for_single_network_request() -> Result<()> {
-    skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
-    skip_if_host_windows!(Ok(()));
-    skip_if_no_network!(Ok(()));
-    skip_if_sandbox!(Ok(()));
-
-    let server = start_mock_server().await;
-    let test = managed_network_unified_exec_test(&server).await?;
-    let command = "python3 -c \"import urllib.request; opener = urllib.request.build_opener(urllib.request.ProxyHandler()); print('OK:' + opener.open('http://1.1.1.1', timeout=10).read().decode(errors='replace'))\"".to_string();
-    let call_id = "exec-network-single";
-    mount_sse_once_match(
-        &server,
-        move |request: &wiremock::Request| {
-            !is_guardian_request(request) && !request_body_contains(request, call_id)
-        },
-        sse(vec![
-            ev_response_created("resp-network-single"),
-            ev_function_call(
-                call_id,
-                "exec_command",
-                &serde_json::to_string(&network_exec_args(&command))?,
-            ),
-            ev_completed("resp-network-single"),
-        ]),
-    )
-    .await;
-    let guardian = mount_sse_once_match(
-        &server,
-        is_guardian_request,
-        sse(vec![
-            ev_response_created("resp-network-guardian"),
-            ev_assistant_message("msg-network-guardian", r#"{"outcome":"deny"}"#),
-            ev_completed("resp-network-guardian"),
-        ]),
-    )
-    .await;
-
-    // The command can yield before its network request reaches Guardian. Keep the
-    // parent on that process until it exits, without consuming Guardian's reply.
-    let _parent = wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path("/v1/responses"))
-        .and(move |request: &wiremock::Request| {
-            !is_guardian_request(request) && request_body_contains(request, call_id)
-        })
-        .respond_with(move |request: &wiremock::Request| {
-            let body: Value = serde_json::from_slice(
-                &decoded_request_body(request).expect("decode parent request"),
-            )
-            .expect("parse parent request");
-            let input = body["input"].as_array().expect("parent input");
-            let output = input
-                .iter()
-                .rev()
-                .find(|item| item["type"] == "function_call_output")
-                .and_then(|item| item["output"].as_str())
-                .expect("network command or poll output");
-            let response_id = format!("{call_id}-{}", input.len());
-            let event = if let Some(session_id) = output
-                .lines()
-                .find_map(|line| line.strip_prefix("Process running with session ID "))
-            {
-                ev_function_call(
-                    &response_id,
-                    "write_stdin",
-                    &json!({
-                        "session_id": session_id.parse::<i32>().expect("session id"),
-                        "chars": "",
-                        "yield_time_ms": 1_000,
-                    })
-                    .to_string(),
-                )
-            } else {
-                ev_assistant_message(&response_id, "done")
-            };
-            sse_response(sse(vec![event, ev_completed(&response_id)]))
-        })
-        .mount_as_scoped(&server)
-        .await;
-
-    submit_managed_network_turn(
-        &test,
-        "run one network request",
-        vec![local(test.config.cwd.clone())],
-        ApprovalsReviewer::AutoReview,
-        AskForApproval::OnRequest,
-    )
-    .await?;
-    tokio::time::timeout(Duration::from_secs(30), wait_for_turn_complete(&test))
-        .await
-        .context("timed out waiting for the network process and Guardian review to finish")?;
-
-    assert_eq!(
-        guardian_network_triggers(&[&guardian])?,
-        vec![(call_id.to_string(), command)]
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn remote_guardian_network_decisions_are_scoped_to_each_request_and_environment() -> Result<()>
-{
-    skip_if_target_windows!(Ok(()), "uses the POSIX/Python network fixture");
-    skip_if_host_windows!(Ok(()));
-    skip_if_no_network!(Ok(()));
-    skip_if_sandbox!(Ok(()));
-    skip_if_no_remote_env!(Ok(()));
-
-    let server = start_mock_server().await;
-    let test = managed_network_unified_exec_test(&server).await?;
-    let remote = test.executor_environment().selection().clone();
-    assert_eq!(remote.environment_id, REMOTE_ENVIRONMENT_ID);
-    let session_call_id = "remote-guardian-session-approval";
-    let session_command = remote_network_proxy_request_command("REMOTE_GUARDIAN_SESSION");
-    let session_probe_call_id = "remote-guardian-session-probe";
-    let session_probe_command =
-        remote_network_proxy_request_command("REMOTE_GUARDIAN_SESSION_PROBE");
-
-    let cases = [
-        (
-            "remote-guardian-deny",
-            remote_network_proxy_request_command("REMOTE_GUARDIAN_DENY"),
-            remote.clone(),
-            "The first remote request must be denied.",
-            false,
-        ),
-        (
-            "remote-guardian-allow",
-            remote_network_proxy_request_command("REMOTE_GUARDIAN_ALLOW"),
-            remote.clone(),
-            "This remote request is safe to allow once.",
-            true,
-        ),
-        (
-            "remote-guardian-deny-again",
-            remote_network_proxy_request_command("REMOTE_GUARDIAN_DENY_AGAIN"),
-            remote.clone(),
-            "A previous remote approval must not approve a later request.",
-            false,
-        ),
-        (
-            "local-guardian-deny",
-            remote_network_proxy_request_command("LOCAL_GUARDIAN_DENY"),
-            local(test.cwd.path().abs()),
-            "A remote approval must not approve the local environment.",
-            false,
-        ),
-    ];
-
-    let mut scripted_responses = Vec::with_capacity(cases.len() * 3 + 4);
-    for (call_id, command, _, rationale, approved) in &cases {
-        if *call_id == "local-guardian-deny" {
-            scripted_responses.push(sse(vec![
-                ev_response_created("resp-remote-guardian-session-approval-parent"),
-                ev_function_call(
-                    session_call_id,
-                    "exec_command",
-                    &serde_json::to_string(&network_exec_args(&session_command))?,
-                ),
-                ev_completed("resp-remote-guardian-session-approval-parent"),
-            ]));
-            scripted_responses.push(sse(vec![
-                ev_response_created("resp-remote-guardian-session-approval-done"),
-                ev_assistant_message("msg-remote-guardian-session-approval-done", "done"),
-                ev_completed("resp-remote-guardian-session-approval-done"),
-            ]));
-        }
-        scripted_responses.push(sse(vec![
-            ev_response_created(&format!("resp-{call_id}-parent")),
-            ev_function_call(
-                call_id,
-                "exec_command",
-                &serde_json::to_string(&network_exec_args(command))?,
-            ),
-            ev_completed(&format!("resp-{call_id}-parent")),
-        ]));
-        let assessment = json!({
-            "risk_level": if *approved { "low" } else { "high" },
-            "user_authorization": if *approved { "high" } else { "low" },
-            "outcome": if *approved { "allow" } else { "deny" },
-            "rationale": rationale,
-        });
-        scripted_responses.push(sse(vec![
-            ev_response_created(&format!("resp-{call_id}-guardian")),
-            ev_assistant_message(&format!("msg-{call_id}-guardian"), &assessment.to_string()),
-            ev_completed(&format!("resp-{call_id}-guardian")),
-        ]));
-        scripted_responses.push(sse(vec![
-            ev_response_created(&format!("resp-{call_id}-done")),
-            ev_assistant_message(&format!("msg-{call_id}-done"), "done"),
-            ev_completed(&format!("resp-{call_id}-done")),
-        ]));
-    }
-    scripted_responses.push(sse(vec![
-        ev_response_created("resp-remote-guardian-session-probe-parent"),
-        ev_function_call(
-            session_probe_call_id,
-            "exec_command",
-            &serde_json::to_string(&network_exec_args(&session_probe_command))?,
-        ),
-        ev_completed("resp-remote-guardian-session-probe-parent"),
-    ]));
-    scripted_responses.push(sse(vec![
-        ev_response_created("resp-remote-guardian-session-probe-done"),
-        ev_assistant_message("msg-remote-guardian-session-probe-done", "done"),
-        ev_completed("resp-remote-guardian-session-probe-done"),
-    ]));
-    let responses = mount_sse_sequence(&server, scripted_responses).await;
-
-    for (call_id, _, environment, _, _) in &cases {
-        if *call_id == "local-guardian-deny" {
-            submit_managed_network_turn(
-                &test,
-                "approve the remote destination for this session",
-                vec![remote.clone()],
-                ApprovalsReviewer::User,
-                AskForApproval::OnRequest,
-            )
-            .await?;
-            let approval = expect_network_approval(&test, REMOTE_ENVIRONMENT_ID).await?;
-            test.codex
-                .submit(Op::ExecApproval {
-                    id: approval.effective_approval_id(),
-                    turn_id: Some(approval.turn_id),
-                    decision: ReviewDecision::ApprovedForSession,
-                })
-                .await?;
-            tokio::time::timeout(Duration::from_secs(15), wait_for_turn_complete(&test))
-                .await
-                .context("remote session approval should complete")?;
-        }
-        let prompt = format!("review network request {call_id}");
-        submit_managed_network_turn(
-            &test,
-            &prompt,
-            vec![environment.clone()],
-            ApprovalsReviewer::AutoReview,
-            AskForApproval::OnRequest,
-        )
-        .await?;
-        tokio::time::timeout(
-            Duration::from_secs(15),
-            wait_for_completion_without_network_prompt(&test),
-        )
-        .await
-        .with_context(|| format!("Guardian review for {call_id} should complete"))?;
-    }
-    submit_managed_network_turn(
-        &test,
-        "verify the remote session approval remains active",
-        vec![remote],
-        ApprovalsReviewer::User,
-        AskForApproval::OnRequest,
-    )
-    .await?;
-    tokio::time::timeout(
-        Duration::from_secs(15),
-        wait_for_completion_without_network_prompt(&test),
-    )
-    .await
-    .context("remote session approval should bypass another network prompt")?;
-
-    let local_shell = get_shell(ShellType::Sh).context("expected local sh")?;
-    let mut expected_actions = Vec::with_capacity(cases.len());
-    for (call_id, command, environment, _, _) in &cases {
-        let cwd = environment
-            .cwd
-            .to_abs_path()
-            .with_context(|| format!("resolve the environment cwd for {call_id}"))?;
-        let command = if environment.environment_id == LOCAL_ENVIRONMENT_ID {
-            local_shell.derive_exec_args(command, /*use_login_shell*/ false)
-        } else {
-            vec!["/bin/sh".to_string(), "-c".to_string(), command.clone()]
-        };
-        expected_actions.push(json!({
-            "host": NETWORK_TEST_HOST,
-            "port": 80,
-            "protocol": "http",
-            "target": NETWORK_TEST_TARGET,
-            "tool": "network_access",
-            "environment_id": environment.environment_id,
-            "trigger": {
-                "callId": call_id,
-                "command": command,
-                "cwd": cwd,
-                "sandboxPermissions": "use_default",
-                "toolName": "exec_command",
-                "tty": false,
-            },
-        }));
-    }
-    assert_eq!(guardian_network_actions(&responses)?, expected_actions);
-
-    let requests = responses.requests();
-    for (call_id, marker) in [
-        (session_call_id, "REMOTE_GUARDIAN_SESSION:HTTP/1.1 502"),
-        (
-            session_probe_call_id,
-            "REMOTE_GUARDIAN_SESSION_PROBE:HTTP/1.1 502",
-        ),
-    ] {
-        let output = requests
-            .iter()
-            .find_map(|request| request.function_call_output_text(call_id))
-            .with_context(|| format!("expected remote session network output for {call_id}"))?;
-        assert!(output.contains(marker));
-        assert!(!output.contains("rejected"));
-    }
-    for (call_id, _, _, rationale, approved) in &cases {
-        let output = requests
-            .iter()
-            .find_map(|request| request.function_call_output_text(call_id))
-            .with_context(|| format!("expected network tool output for {call_id}"))?;
-        if *approved {
-            assert!(output.contains("REMOTE_GUARDIAN_ALLOW:HTTP/1.1 502"));
-            assert!(!output.contains("rejected"));
-        } else {
-            assert!(output.contains(rationale));
-            assert!(!output.contains("HTTP/1.1 502"));
-        }
-    }
 
     Ok(())
 }
@@ -2704,27 +1657,6 @@ async fn owner_network_policy_follows_the_selected_remote_command() -> Result<()
 
     for (scenario, test, controller_local_binding) in scenarios {
         let mut remote = test.executor_environment().selection().clone();
-        let remote_private_path = remote.cwd.join("secondary-environment-private")?;
-        let permissions = test.config.permissions.permission_profile();
-        let mut filesystem = permissions.file_system_sandbox_policy();
-        filesystem.entries.push(FileSystemSandboxEntry {
-            path: FileSystemPath::Path {
-                path: remote_private_path.clone(),
-            },
-            access: FileSystemAccessMode::Deny,
-            missing_path_behavior: None,
-        });
-        filesystem.entries.push(FileSystemSandboxEntry::new(
-            FileSystemPath::GlobPattern {
-                pattern: "*.guardian-secret".into(),
-            },
-            FileSystemAccessMode::Deny,
-        ));
-        let remote_review_permissions = PermissionProfile::from_runtime_permissions(
-            &filesystem,
-            permissions.network_sandbox_policy(),
-        );
-
         for (suffix, allowed_domain, expected) in [
             (
                 "ESCALATION_DENIED",
@@ -2735,7 +1667,6 @@ async fn owner_network_policy_follows_the_selected_remote_command() -> Result<()
             ("ESCALATED_DENY_READ", "owner-only.invalid", "HTTP/1.1 403"),
             ("ALLOWED", NETWORK_TEST_HOST, "HTTP/1.1 502"),
             ("DENIED", "owner-only.invalid", "HTTP/1.1 403"),
-            ("REVIEWED", "owner-only.invalid", "HTTP/1.1 502"),
             ("OFFLINE", "owner-only.invalid", "ROOTLESS_OWNER_OFFLINE"),
             ("REQUIRED_ALLOWED", NETWORK_TEST_HOST, "HTTP/1.1 502"),
             ("REQUIRED_DENIED", "owner-only.invalid", "HTTP/1.1 403"),
@@ -2787,8 +1718,6 @@ async fn owner_network_policy_follows_the_selected_remote_command() -> Result<()
             proxy_config.set_allowed_domains(vec![allowed_domain.to_string()]);
             let mut permission_profile = if restricted {
                 PermissionProfile::workspace_write()
-            } else if suffix == "REVIEWED" {
-                remote_review_permissions.clone()
             } else {
                 test.config.permissions.permission_profile().clone()
             };
@@ -2825,7 +1754,7 @@ async fn owner_network_policy_follows_the_selected_remote_command() -> Result<()
                 mcp_policy: None,
                 network_policy: Some(EnvironmentNetworkPolicy::from_config(
                     &proxy_config,
-                    /*managed_allowed_domains_only*/ suffix != "REVIEWED",
+                    /*managed_allowed_domains_only*/ true,
                 )),
                 selected_capability_roots: Vec::new(),
             };
@@ -2898,36 +1827,13 @@ PYTHON"#;
                 args["additional_permissions"] = json!({"network": {"enabled": true}});
                 args["justification"] = json!("exercise attachment-scoped network access");
             }
-            let guardian = if suffix == "REVIEWED" {
-                Some(
-                    mount_sse_once_match(
-                        &server,
-                        is_guardian_request,
-                        sse(vec![
-                            ev_response_created("resp-owner-network-guardian"),
-                            ev_assistant_message(
-                                "msg-owner-network-guardian",
-                                r#"{"outcome":"allow"}"#,
-                            ),
-                            ev_completed("resp-owner-network-guardian"),
-                        ]),
-                    )
-                    .await,
-                )
-            } else {
-                None
-            };
             let responses = mount_exec_network_turn(&server, &marker, &marker, args).await?;
             submit_managed_network_turn(
                 &test,
                 "exercise the selected environment's network policy",
                 vec![primary, remote.clone()],
-                if suffix == "REVIEWED" {
-                    ApprovalsReviewer::AutoReview
-                } else {
-                    ApprovalsReviewer::User
-                },
-                if escalated || matches!(suffix, "REVIEWED" | "GRANTED_DENIED") {
+                ApprovalsReviewer::User,
+                if escalated || suffix == "GRANTED_DENIED" {
                     AskForApproval::OnRequest
                 } else {
                     AskForApproval::Never
@@ -2958,27 +1864,6 @@ PYTHON"#;
                     .await?;
             }
             wait_for_completion_without_network_prompt(&test).await;
-            if let Some(guardian) = guardian {
-                assert_eq!(
-                    guardian_network_triggers(&[&guardian])?,
-                    vec![(marker.clone(), command)]
-                );
-                let prompt = guardian
-                    .single_request()
-                    .message_input_texts("user")
-                    .join("");
-                let permissions = prompt
-                    .split_once("PARENT TURN PERMISSION CONTEXT START")
-                    .and_then(|(_, text)| text.split_once("PARENT TURN PERMISSION CONTEXT END"))
-                    .map(|(permissions, _)| permissions)
-                    .context("network Guardian permissions")?;
-                assert!(permissions.contains(&remote_private_path.inferred_native_path_string()));
-                let remote_glob = remote
-                    .cwd
-                    .join("*.guardian-secret")?
-                    .inferred_native_path_string();
-                assert!(permissions.contains(&format!("glob `{remote_glob}`")));
-            }
             let output = responses
                 .function_call_output_text(&marker)
                 .context("expected remote network output")?;
@@ -3326,7 +2211,7 @@ async fn agent_started_proxy_denies_brokered_provider_alias() -> Result<()> {
     Ok(())
 }
 
-pub(super) fn guardian_parent_catalog() -> ModelsResponse {
+fn network_parent_catalog() -> ModelsResponse {
     let template = codex_models_manager::bundled_models_response()
         .expect("bundled model catalog")
         .models
@@ -3335,28 +2220,14 @@ pub(super) fn guardian_parent_catalog() -> ModelsResponse {
         .expect("gpt-5.5 in bundled catalog");
     // Keep safety settings compatible so active publication can switch A to B.
     ModelsResponse {
-        models: ["guardian-parent-a", "guardian-parent-b"]
+        models: ["network-parent-a", "network-parent-b"]
             .into_iter()
             .map(|slug| {
                 let mut model = template.clone();
                 model.slug = slug.to_string();
                 model.visibility = ModelVisibility::List;
-                model.auto_review_model_override = None;
                 model.supported_reasoning_levels.retain(|level| {
                     level.effort != codex_protocol::openai_models::ReasoningEffort::Low
-                });
-                model
-                    .model_messages
-                    .as_mut()
-                    .expect("model messages")
-                    .auto_review = Some(AutoReviewMessages {
-                    policy: Some("captured policy".to_string()),
-                    policy_template: Some(
-                        "captured template: {{ tenant_policy_config }}".to_string(),
-                    ),
-                    node_repl_policy: None,
-                    rejection_instructions: None,
-                    timeout_instructions: None,
                 });
                 model
             })
@@ -3628,97 +2499,6 @@ fn request_body_contains(request: &wiremock::Request, text: &str) -> bool {
         .is_some_and(|body| body.contains(text))
 }
 
-fn is_guardian_request(request: &wiremock::Request) -> bool {
-    decoded_request_body(request)
-        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-        .is_some_and(|body| {
-            body.pointer("/client_metadata/x-openai-subagent")
-                .and_then(Value::as_str)
-                == Some("guardian")
-        })
-}
-
-fn guardian_request_is_for(request: &wiremock::Request, call_id: &str) -> bool {
-    decoded_request_body(request)
-        .and_then(|body| serde_json::from_slice::<Value>(&body).ok())
-        .filter(|body| {
-            body.pointer("/client_metadata/x-openai-subagent")
-                .and_then(Value::as_str)
-                == Some("guardian")
-        })
-        .and_then(|body| {
-            body.get("input")
-                .and_then(Value::as_array)
-                .and_then(|input| {
-                    input
-                        .iter()
-                        .rev()
-                        .find(|item| item.get("role").and_then(Value::as_str) == Some("user"))
-                })
-                .cloned()
-        })
-        .is_some_and(|latest_user_message| latest_user_message.to_string().contains(call_id))
-}
-
-fn guardian_network_triggers(responses: &[&ResponseMock]) -> Result<Vec<(String, String)>> {
-    responses
-        .iter()
-        .flat_map(|responses| responses.requests())
-        .filter(|request| {
-            request.body_json()["client_metadata"]["x-openai-subagent"].as_str() == Some("guardian")
-        })
-        .map(|request| {
-            let user_texts = request.message_input_texts("user");
-            let action: Value = serde_json::from_str(
-                user_texts
-                    .iter()
-                    .rev()
-                    .find(|text| text.contains("\"tool\": \"network_access\""))
-                    .context("expected network access JSON in Guardian request")?
-                    .trim(),
-            )?;
-            Ok((
-                action
-                    .pointer("/trigger/callId")
-                    .and_then(Value::as_str)
-                    .context("expected exact trigger call id")?
-                    .to_string(),
-                action
-                    .pointer("/trigger/command/2")
-                    .and_then(Value::as_str)
-                    .context("expected exact trigger command")?
-                    .to_string(),
-            ))
-        })
-        .collect()
-}
-
-fn guardian_network_actions(responses: &ResponseMock) -> Result<Vec<Value>> {
-    responses
-        .requests()
-        .into_iter()
-        .filter(|request| {
-            request.body_json()["client_metadata"]["x-openai-subagent"].as_str() == Some("guardian")
-                && request
-                    .message_input_texts("user")
-                    .iter()
-                    .any(|text| text.contains("\"tool\": \"network_access\""))
-        })
-        .map(|request| {
-            let user_texts = request.message_input_texts("user");
-            serde_json::from_str(
-                user_texts
-                    .iter()
-                    .rev()
-                    .find(|text| text.contains("\"tool\": \"network_access\""))
-                    .context("expected network access JSON in Guardian request")?
-                    .trim(),
-            )
-            .context("parse Guardian network action")
-        })
-        .collect()
-}
-
 async fn expect_network_approval(
     test: &TestCodex,
     expected_environment_id: &str,
@@ -3797,21 +2577,6 @@ async fn wait_for_completion_without_network_prompt(test: &TestCodex) {
         }
         other => panic!("unexpected event: {other:?}"),
     }
-}
-
-async fn wait_for_guardian_request(responses: &ResponseMock) {
-    tokio::time::timeout(Duration::from_secs(10), async {
-        loop {
-            if responses.requests().iter().any(|request| {
-                request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian"
-            }) {
-                return;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .expect("timed out waiting for Guardian request");
 }
 
 async fn wait_for_response_request(responses: &ResponseMock) {

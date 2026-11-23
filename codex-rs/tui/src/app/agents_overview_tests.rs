@@ -1835,7 +1835,7 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
     ))
     .await?
     .session;
-    app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::AutoReview);
+    app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::User);
     app.harness_overrides.sandbox_mode = Some(codex_protocol::config_types::SandboxMode::ReadOnly);
     app.harness_overrides.approval_policy =
         Some(codex_protocol::protocol::AskForApproval::UnlessTrusted);
@@ -1874,7 +1874,7 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
             // A session-only /permissions choice must survive subsequent cold resumes.
             std::fs::write(
                 app.config.codex_home.join("config.toml"),
-                "approvals_reviewer = \"auto_review\"\n[tui]\nresume_cwd = \"session\"\n",
+                "approvals_reviewer = \"user\"\n[tui]\nresume_cwd = \"session\"\n",
             )?;
             app.harness_overrides.sandbox_mode =
                 Some(codex_protocol::config_types::SandboxMode::WorkspaceWrite);
@@ -1976,7 +1976,7 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
     Box::pin(app.handle_event(
         &mut tui,
         &mut app_server,
-        AppEvent::UpdateApprovalsReviewer(ApprovalsReviewer::AutoReview),
+        AppEvent::UpdateApprovalsReviewer(ApprovalsReviewer::User),
     ))
     .await?;
     app.select_agents_overview_thread(&mut tui, &mut app_server, thread_ids[4])
@@ -1989,10 +1989,7 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
             crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
         )
         .await?;
-    assert_eq!(
-        resumed.session.approvals_reviewer,
-        ApprovalsReviewer::AutoReview
-    );
+    assert_eq!(resumed.session.approvals_reviewer, ApprovalsReviewer::User);
     app_server.shutdown().await?;
     Ok(())
 }

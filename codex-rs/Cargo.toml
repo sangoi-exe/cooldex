@@ -68,7 +68,7 @@ members = [
     "ext/goal",
     "ext/git-attribution",
     "ext/guardian-reviewer",
-    "ext/guardian-v2",
+    # Merge-safety anchor: the retired Guardian V2 evaluator is not a workspace member; V3 storage remains independent.
     "ext/guardian-v3",
     "ext/history-notes",
     "ext/image-generation",
@@ -239,7 +239,7 @@ codex-multi-env-copy-file = { path = "ext/multi-env-copy-file" }
 codex-goal-extension = { path = "ext/goal" }
 codex-git-attribution = { path = "ext/git-attribution" }
 codex-guardian-reviewer = { path = "ext/guardian-reviewer" }
-codex-guardian-v2 = { path = "ext/guardian-v2" }
+# Merge-safety anchor: the retired Guardian V2 evaluator is not a workspace dependency.
 codex-guardian-v3 = { path = "ext/guardian-v3" }
 codex-history-notes-extension = { path = "ext/history-notes" }
 codex-image-generation-extension = { path = "ext/image-generation" }

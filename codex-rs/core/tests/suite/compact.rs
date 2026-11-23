@@ -1,5 +1,6 @@
 use anyhow::Result;
 use anyhow::anyhow;
+use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::TurnInputRequest;
 use codex_core::compact::SUMMARIZATION_PROMPT;
 use codex_core::compact::SUMMARY_PREFIX;
@@ -74,6 +75,7 @@ use std::fs;
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
+use test_case::test_case;
 use wiremock::MockServer;
 
 // Merge-safety anchor: local compaction coverage distinguishes the hidden operation-local
@@ -2853,6 +2855,133 @@ async fn pre_sampling_compact_runs_when_comp_hash_changes() {
         previous_model,
         next_model,
     );
+}
+
+// Merge-safety anchor: protected historical models cannot summarize, but metadata-only and replacement-model rollovers stay usable.
+#[test_case(true, false, false, true; "hash change refuses previous model")]
+#[test_case(false, true, false, true; "downshift refuses previous model")]
+#[test_case(false, false, false, false; "metadata only does not refuse")]
+#[test_case(true, false, true, false; "token budget uses replacement")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn previous_model_compaction_respects_current_review_requirements(
+    hash_changed: bool,
+    downshift: bool,
+    token_budget: bool,
+    expect_refusal: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let previous_model = "gpt-5.4";
+    let next_model = "gpt-5.2";
+    let mut responses = vec![sse(vec![
+        ev_assistant_message("m1", "before switch"),
+        ev_completed_with_tokens("r1", if downshift { 130_000 } else { 100 }),
+    ])];
+    if !expect_refusal {
+        responses.push(sse(vec![
+            ev_assistant_message("m2", "after switch"),
+            ev_completed("r2"),
+        ]));
+    }
+    let request_log = mount_sse_sequence(&server, responses).await;
+
+    let model_provider = non_openai_model_provider(&server);
+    let initial = test_codex()
+        .with_model(previous_model)
+        .with_model_info_override(previous_model, |model| {
+            model.context_window = Some(273_000);
+            model.max_context_window = Some(273_000);
+            model.comp_hash = Some("hash-a".to_string());
+        })
+        .with_config(move |config| {
+            config.model_provider = model_provider;
+            config.model_auto_compact_token_limit = Some(200_000);
+            set_test_compact_prompt(config);
+        })
+        .build(&server)
+        .await?;
+    initial.submit_text_turn("before switch").await?;
+
+    let model_provider = non_openai_model_provider(&server);
+    let resumed = test_codex()
+        .with_cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                "[auto_review]\nrequired_on_models = [\"gpt-5.4\"]\n",
+            ),
+        )
+        .with_model(previous_model)
+        .with_model_info_override(previous_model, |model| {
+            model.context_window = Some(273_000);
+            model.max_context_window = Some(273_000);
+            model.comp_hash = Some("hash-a".to_string());
+        })
+        .with_model_info_override(next_model, move |model| {
+            let context_window = if downshift { 125_000 } else { 273_000 };
+            model.context_window = Some(context_window);
+            model.max_context_window = Some(context_window);
+            model.comp_hash = Some(if hash_changed { "hash-b" } else { "hash-a" }.to_string());
+        })
+        .with_config(move |config| {
+            config.model_provider = model_provider;
+            config.model_auto_compact_token_limit = Some(200_000);
+            set_test_compact_prompt(config);
+            if token_budget {
+                config.features.enable(Feature::TokenBudget).unwrap();
+            } else {
+                config.features.disable(Feature::TokenBudget).unwrap();
+            }
+        })
+        .restart(&server, &initial)
+        .await?;
+
+    resumed
+        .codex
+        .start_or_steer_turn(disabled_permission_user_turn(
+            "after switch",
+            resumed.cwd.path().to_path_buf(),
+            next_model.to_string(),
+        ))
+        .await?;
+    let (errors, compact_started, completed) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut errors = Vec::new();
+            let mut compact_started = false;
+            loop {
+                let event = resumed.codex.next_event().await.expect("turn event");
+                match event.msg {
+                    EventMsg::Error(error) => errors.push(error),
+                    EventMsg::ItemStarted(ItemStartedEvent {
+                        item: TurnItem::ContextCompaction(_),
+                        ..
+                    }) => compact_started = true,
+                    EventMsg::TurnComplete(completed) => {
+                        break (errors, compact_started, completed);
+                    }
+                    _ => {}
+                }
+            }
+        })
+        .await?;
+    if expect_refusal {
+        assert_eq!(errors.len(), 1);
+        assert!(errors[0].message.contains(previous_model));
+        assert!(errors[0].message.contains("automatic approval review"));
+        assert!(errors[0].message.contains("unavailable"));
+        assert!(!compact_started);
+        assert_eq!(request_log.requests().len(), 1);
+    } else {
+        assert!(errors.is_empty(), "unexpected turn errors: {errors:?}");
+        assert!(completed.error.is_none());
+        assert_eq!(compact_started, token_budget);
+        assert_eq!(request_log.requests().len(), 2);
+        let requests = responses::received_responses_requests(&server).await;
+        assert_eq!(requests[0].body_json()["model"], previous_model);
+        for request in &requests[1..] {
+            assert_eq!(request.body_json()["model"], next_model);
+        }
+    }
+    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

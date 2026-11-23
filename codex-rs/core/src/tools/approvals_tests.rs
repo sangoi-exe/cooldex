@@ -4,7 +4,47 @@ use crate::session::tests::make_session_and_context_with_rx;
 use crate::session::tests::test_environment_id;
 use codex_models_manager::model_info::model_info_from_slug;
 use codex_protocol::approvals::NetworkPolicyAmendment;
+use codex_protocol::protocol::GranularApprovalConfig;
 use pretty_assertions::assert_eq;
+
+#[test]
+fn automatic_review_routing_depends_on_policy_and_reviewer() {
+    let granular = AskForApproval::Granular(GranularApprovalConfig {
+        sandbox_approval: false,
+        rules: false,
+        skill_approval: false,
+        request_permissions: false,
+        mcp_elicitations: false,
+    });
+    for (policy, reviewer, expected) in [
+        (
+            AskForApproval::UnlessTrusted,
+            ApprovalsReviewer::User,
+            false,
+        ),
+        (
+            AskForApproval::UnlessTrusted,
+            ApprovalsReviewer::AutoReview,
+            false,
+        ),
+        (AskForApproval::OnRequest, ApprovalsReviewer::User, false),
+        (
+            AskForApproval::OnRequest,
+            ApprovalsReviewer::AutoReview,
+            true,
+        ),
+        (granular, ApprovalsReviewer::User, false),
+        (granular, ApprovalsReviewer::AutoReview, true),
+        (AskForApproval::Never, ApprovalsReviewer::User, false),
+        (AskForApproval::Never, ApprovalsReviewer::AutoReview, false),
+    ] {
+        assert_eq!(
+            routes_approval_policy_to_automatic_review(policy, reviewer),
+            expected,
+            "approval policy: {policy:?}, reviewer: {reviewer:?}",
+        );
+    }
+}
 
 #[test]
 fn approval_resolution_rejects_denied_network_policy_amendment() {
@@ -71,7 +111,7 @@ fn approval_resolution_uses_acting_model_timeout_instructions() {
         );
         let resolution = ApprovalResolution {
             decision: ReviewDecision::TimedOut,
-            source: ApprovalResolutionSource::Guardian,
+            source: ApprovalResolutionSource::User,
             cancellation_reason: None,
         };
 
@@ -83,47 +123,19 @@ fn approval_resolution_uses_acting_model_timeout_instructions() {
 }
 
 #[cfg(unix)]
-#[test_case::test_case(ApprovalsReviewer::User, codex_extension_api::ApprovalDecision::AskUser; "manual prompt")]
-#[test_case::test_case(ApprovalsReviewer::AutoReview, codex_extension_api::ApprovalDecision::Allow; "cached allow")]
+#[test_case::test_case(ApprovalsReviewer::User; "manual prompt")]
+#[test_case::test_case(ApprovalsReviewer::AutoReview; "automatic review unavailable")]
 #[tokio::test]
 async fn non_utf8_cwd_preserves_approval_routing(
     reviewer: ApprovalsReviewer,
-    decision: codex_extension_api::ApprovalDecision,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    use codex_extension_api::ApprovalDecision;
     use std::os::unix::ffi::OsStringExt;
-
-    struct Contributor {
-        cwd: codex_utils_path_uri::LegacyAppPathString,
-        decision: ApprovalDecision,
-    }
-
-    impl codex_extension_api::ApprovalReviewContributor for Contributor {
-        fn decide<'a>(
-            &'a self,
-            input: &'a codex_extension_api::ApprovalDecisionInput<'_>,
-        ) -> codex_extension_api::ExtensionFuture<'a, Option<ApprovalDecision>> {
-            Box::pin(async move {
-                assert_eq!(input.action["cwd"], serde_json::json!(self.cwd));
-                Some(self.decision.clone())
-            })
-        }
-    }
 
     let cwd = PathUri::from_abs_path(&AbsolutePathBuf::try_from(PathBuf::from(
         std::ffi::OsString::from_vec(b"/tmp/non-utf8-\xe9".to_vec()),
     ))?);
-    let (mut session, turn, events) = make_session_and_context_with_rx().await;
-    let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
-    extensions.approval_review_contributor(Arc::new(Contributor {
-        cwd: codex_utils_path_uri::LegacyAppPathString::from_path_uri(&cwd, PathConvention::Posix)?,
-        decision,
-    }));
-    Arc::get_mut(&mut session)
-        .context("session is uniquely owned")?
-        .services
-        .extensions = Arc::new(extensions.build());
+    let (session, turn, events) = make_session_and_context_with_rx().await;
     *session.active_turn.lock().await = active_turn_for_tests();
     let mut review_context = GuardianReviewContext::from(&turn);
     review_context.approval_policy = AskForApproval::OnRequest;
@@ -134,7 +146,6 @@ async fn non_utf8_cwd_preserves_approval_routing(
         cancellation_token: None,
         call_id: "non-utf8-cwd".to_string(),
         tool_name: ToolName::plain("exec_command"),
-        strict_auto_review: false,
         approval_reason: None,
         retry_reason: None,
         network_approval_context: None,
@@ -145,22 +156,17 @@ async fn non_utf8_cwd_preserves_approval_routing(
         command: vec!["npm".to_string(), "install".to_string()],
         hook_command: "npm install".to_string(),
         cwd: cwd.clone(),
-        sandbox_permissions: if reviewer == ApprovalsReviewer::User {
-            SandboxPermissions::RequireEscalated
-        } else {
-            SandboxPermissions::UseDefault
-        },
+        sandbox_permissions: SandboxPermissions::RequireEscalated,
         additional_permissions: None,
         justification: None,
         tty: false,
         proposed_execpolicy_amendment: None,
     };
-    let prompt = session.request_user_approval(&action, &context);
-    let approval = session.request_reviewer_approval(&action, &context, prompt);
+    let approval = session.request_approval(action, context);
     tokio::pin!(approval);
-    let expected = if reviewer == ApprovalsReviewer::User {
+    if reviewer == ApprovalsReviewer::User {
         tokio::select! {
-            resolution = &mut approval => panic!("expected a user prompt, got {resolution:?}"),
+            _ = &mut approval => panic!("expected a user prompt"),
             event = events.recv() => {
                 let codex_protocol::protocol::EventMsg::ExecApprovalRequest(request) =
                     event.context("receive user prompt")?.msg
@@ -172,19 +178,17 @@ async fn non_utf8_cwd_preserves_approval_routing(
                 session.notify_approval(&request.call_id, ReviewDecision::Approved).await;
             }
         }
-        ApprovalResolution {
-            decision: ReviewDecision::Approved,
-            source: ApprovalResolutionSource::User,
-            cancellation_reason: None,
-        }
+        let result = approval.await;
+        assert!(matches!(result.result, Ok(ReviewDecision::Approved)));
+        assert_eq!(result.source, Some(ApprovalResolutionSource::User));
+        assert_eq!(result.cancellation_reason, None);
     } else {
-        ApprovalResolution {
-            decision: ReviewDecision::Approved,
-            source: ApprovalResolutionSource::Guardian,
-            cancellation_reason: None,
-        }
-    };
-    assert_eq!(approval.await, expected);
+        let result = approval.await;
+        assert!(matches!(result.result, Err(ToolError::Rejected(reason))
+            if reason == ConstraintError::AutomaticReviewUnavailable.to_string()));
+        assert_eq!(result.source, None);
+        assert_eq!(result.cancellation_reason, None);
+    }
     assert!(events.try_recv().is_err());
     Ok(())
 }
@@ -222,16 +226,14 @@ async fn explicit_mcp_reviewer_override_takes_precedence_over_action_context() {
         cancellation_token: None,
         call_id: "mcp-override".to_string(),
         tool_name: ToolName::plain("dangerous"),
-        strict_auto_review: false,
         approval_reason: None,
         retry_reason: None,
         network_approval_context: None,
     };
 
-    let prompt = session.request_user_approval(&action, &context);
     tokio::select! {
-        resolution = session.request_reviewer_approval(&action, &context, prompt) => {
-            panic!("expected a user approval request, got {resolution:?}");
+        _ = session.request_approval(action, context) => {
+            panic!("expected a user approval request");
         }
         event = events.recv() => {
             let codex_protocol::protocol::EventMsg::ElicitationRequest(request) =
@@ -248,6 +250,55 @@ async fn explicit_mcp_reviewer_override_takes_precedence_over_action_context() {
             );
         }
     }
+}
+
+#[tokio::test]
+async fn cancelled_independent_network_approval_never_prompts() {
+    let (session, turn, _events) = make_session_and_context_with_rx().await;
+    *session.active_turn.lock().await = active_turn_for_tests();
+    let mut review_context = GuardianReviewContext::from(&turn);
+    review_context.approval_policy = AskForApproval::OnRequest;
+    review_context.approvals_reviewer = ApprovalsReviewer::User;
+    let cancellation = CancellationToken::new();
+    cancellation.cancel();
+    let context = ApprovalContext {
+        exec_requirement: None,
+        review_context,
+        cancellation_token: Some(cancellation),
+        call_id: "network-1".to_string(),
+        tool_name: ToolName::plain("exec_command"),
+        approval_reason: None,
+        retry_reason: None,
+        network_approval_context: None,
+    };
+    let action = ApprovalAction::NetworkAccess {
+        id: "network-1".to_string(),
+        turn_id: "turn-1".to_string(),
+        environment_id: test_environment_id(&turn).to_owned(),
+        target: "https://example.com:443".to_string(),
+        host: "example.com".to_string(),
+        protocol: NetworkApprovalProtocol::Https,
+        port: 443,
+        trigger: None,
+        hook_command: "curl https://example.com".to_string(),
+        hook_run_id: "hook-1".to_string(),
+        command: vec!["curl".to_string(), "https://example.com".to_string()],
+        cwd: AbsolutePathBuf::try_from(std::env::temp_dir()).unwrap(),
+    };
+
+    let result = session
+        .request_approval_with_user_prompt(&action, &context, async {
+            panic!("cancelled independent approval must not prompt")
+        })
+        .await;
+    assert!(
+        matches!(result.result, Err(ToolError::Rejected(reason)) if reason == "approval was cancelled")
+    );
+    assert_eq!(result.source, Some(ApprovalResolutionSource::Config));
+    assert_eq!(
+        result.cancellation_reason,
+        Some(McpApprovalCancellationReason::Interrupted),
+    );
 }
 
 #[test]

@@ -69,7 +69,7 @@ impl<'a> ExecutionMetadata<'a> {
             model: settings.model_info.slug.as_str(),
             reasoning_effort: settings.effective_reasoning_effort(),
             node_repl_disabled: settings.model_info.node_repl_disabled,
-            auto_review_enabled: crate::guardian::routes_approval_policy_to_guardian(
+            auto_review_enabled: crate::tools::routes_approval_policy_to_automatic_review(
                 settings.approval_policy(),
                 settings.approvals_reviewer(),
             ),

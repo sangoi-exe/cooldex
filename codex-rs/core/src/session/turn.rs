@@ -46,6 +46,7 @@ use crate::session::TurnInput;
 use crate::session::daemon_recovery::RecordedTurnInput;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::session::step_settings::validate_live_approval_review;
 use crate::session::turn_context::TurnContext;
 use crate::skills::emit_explicit_skill_invocations;
 use crate::state::PostCompactRecoveryIdentity;
@@ -180,7 +181,7 @@ pub(crate) struct McpStartupRequirements {
 pub(crate) async fn run_turn(
     sess: Arc<Session>,
     turn_context: Arc<TurnContext>,
-    mut input: Vec<TurnInput>,
+    input: Vec<TurnInput>,
     mcp_startup_requirements: &mut McpStartupRequirements,
     prewarmed_client_session: Option<ModelClientSession>,
     cancellation_token: CancellationToken,
@@ -206,9 +207,6 @@ pub(crate) async fn run_turn(
         .is_none();
     let auto_summarization_enabled =
         auto_compaction_enabled && !turn_context.config.features.enabled(Feature::TokenBudget);
-    if crate::guardian::is_basic_session_source(&turn_context.session_source) {
-        crate::guardian::check_pending_guardian_input(&sess, &turn_context).await?;
-    }
     // Record results from hooks that finished after the previous turn before this turn's user prompt.
     drain_async_hook_results(&sess, &turn_context, /*before_user_prompt*/ true).await;
 
@@ -361,49 +359,6 @@ pub(crate) async fn run_turn(
     if run_pending_session_start_hooks(&sess, &turn_context).await {
         return Ok(None);
     }
-    if crate::guardian::is_basic_session_source(&turn_context.session_source)
-        && let Err(error) = crate::guardian::finalize_guardian_input(
-            &sess,
-            &first_step_context,
-            &mut input,
-            codex_guardian_context::HistoryTruncation::Preserve,
-        )
-        .await
-    {
-        // Token-budget compaction resets history, which can discard the evidence
-        // referenced by a pending delta review. Leave budget failures unreusable.
-        if !auto_summarization_enabled
-            || !matches!(error.details(), CodexErrorDetails::ContextWindowExceeded)
-        {
-            return Err(error);
-        }
-        // Incoming evidence can overflow even below the normal history
-        // threshold. Keep it pending while compacting, then select once more.
-        sess.services
-            .thread_extension_data
-            .insert(crate::guardian::ExhaustedReviewBudget::Compacting);
-        run_auto_compact(
-            &sess,
-            Arc::clone(&first_step_context),
-            Arc::clone(&first_step_context),
-            &mut client_session,
-            CompactionReason::ContextLimit,
-            CompactionPhase::PreTurn,
-            /*candidate*/ None,
-            &cancellation_token,
-        )
-        .await?;
-        world_state = sess
-            .record_context_updates_and_set_reference_context_item(first_step_context.as_ref())
-            .await?;
-        crate::guardian::finalize_guardian_input(
-            &sess,
-            &first_step_context,
-            &mut input,
-            codex_guardian_context::HistoryTruncation::Allow,
-        )
-        .await?;
-    }
     let mut can_drain_pending_input = input.is_empty();
     if run_hooks_and_record_inputs(
         &sess,
@@ -415,17 +370,6 @@ pub(crate) async fn run_turn(
     .await?
     {
         return Ok(None);
-    }
-
-    // Guardian can replace its submitted prompt with response items during finalization.
-    // Those skip UserInput telemetry above, so emit the saved prompt after acceptance.
-    if crate::guardian::is_basic_session_source(&turn_context.session_source)
-        && !user_input.is_empty()
-        && input
-            .iter()
-            .all(|item| matches!(item, TurnInput::ResponseItem(_)))
-    {
-        turn_context.session_telemetry.user_prompt(&user_input);
     }
 
     // Only speculate after hooks accept the turn, using its finalized tools and permissions.
@@ -490,7 +434,6 @@ pub(crate) async fn run_turn(
     // 2. After auto-compact, while a model/tool continuation is pending.
 
     let mut next_step_context = Some(first_step_context);
-    let mut guardian_budget_compacted = false;
     loop {
         // Note that pending_input would be something like a message the user
         // submitted through the UI while the model was running. Though the UI
@@ -609,7 +552,6 @@ pub(crate) async fn run_turn(
         .await;
         match sampling_request_result {
             Ok((sampling_request_output, notify_messages)) => {
-                guardian_budget_compacted = false;
                 let SamplingRequestResult {
                     needs_follow_up: model_needs_follow_up,
                     last_agent_message: sampling_request_last_agent_message,
@@ -866,38 +808,6 @@ pub(crate) async fn run_turn(
                 }
                 continue;
             }
-            Err(err)
-                if auto_summarization_enabled
-                    && matches!(err.details(), CodexErrorDetails::ContextWindowExceeded)
-                    && !guardian_budget_compacted
-                    && sess
-                        .services
-                        .thread_extension_data
-                        .get::<crate::guardian::ExhaustedReviewBudget>()
-                        .is_some() =>
-            {
-                // Tool continuations can also cross the complete-request limit.
-                // Only summarizing compaction preserves the action and evidence;
-                // token-budget resets must fail closed and retire the reviewer.
-                // Retry once per model step, so ineffective compaction cannot loop.
-                guardian_budget_compacted = true;
-                sess.services
-                    .thread_extension_data
-                    .insert(crate::guardian::ExhaustedReviewBudget::Compacting);
-                run_auto_compact(
-                    &sess,
-                    Arc::clone(&step_context),
-                    Arc::clone(&step_context),
-                    &mut client_session,
-                    CompactionReason::ContextLimit,
-                    CompactionPhase::MidTurn,
-                    /*candidate*/ None,
-                    &cancellation_token,
-                )
-                .await?;
-                can_drain_pending_input = false;
-                continue;
-            }
             Err(err) if matches!(err.details(), CodexErrorDetails::TurnAborted) => {
                 return Err(err);
             }
@@ -985,7 +895,7 @@ pub(crate) async fn run_hooks_and_record_inputs(
 ) -> CodexResult<bool> {
     let mut blocked_input = false;
     let mut accepted_user_input = false;
-    for input_item in recordable_inputs(sess, input) {
+    for input_item in recordable_inputs(input) {
         let input_item = input_item?;
         let hook_outcome = inspect_pending_input(sess, turn_context, &input_item).await;
         if hook_outcome.should_stop {
@@ -1022,23 +932,11 @@ pub(crate) async fn run_hooks_and_record_inputs(
 }
 
 /// Yields usable input in order, then reports unsupported audio after valid siblings can be recorded.
-pub(crate) fn recordable_inputs<'a>(
-    sess: &Session,
-    input: &'a [TurnInput],
-) -> impl Iterator<Item = CodexResult<Cow<'a, TurnInput>>> {
+pub(crate) fn recordable_inputs(
+    input: &[TurnInput],
+) -> impl Iterator<Item = CodexResult<Cow<'_, TurnInput>>> {
     let rejected_audio = input.iter().any(turn_input_has_uploaded_audio_file);
-    // Only finalized evidence may enter reusable Guardian history.
-    let items: &[TurnInput] = if sess
-        .services
-        .thread_extension_data
-        .get::<crate::guardian::PendingReviewContext>()
-        .is_some()
-    {
-        &[]
-    } else {
-        input
-    };
-    items
+    input
         .iter()
         .filter_map(|item| {
             let mut item = Cow::Borrowed(item);
@@ -1455,11 +1353,7 @@ async fn track_turn_resolved_config_analytics(
                 .and_then(ServiceTier::from_request_value),
             approval_policy: turn_context.approval_policy(),
             approvals_reviewer: turn_context.config.approvals_reviewer,
-            guardian_v2_enabled: sess
-                .services
-                .thread_extension_data
-                .get::<codex_extension_api::GuardianV2Enabled>()
-                .is_some(),
+            guardian_v2_enabled: false,
             sandbox_network_access: turn_context.network_sandbox_policy().is_enabled(),
             multi_agent_version: turn_context.multi_agent_version,
             collaboration_mode: turn_context.mode(),
@@ -1578,6 +1472,19 @@ async fn maybe_run_previous_model_inline_compact(
         CompactionReason::ModelDownshift
     };
 
+    // Merge-safety anchor: previous-model compaction requires live admission; token-budget rollover uses the replacement model.
+    if !turn_context.config.features.enabled(Feature::TokenBudget) {
+        let current_config = sess.get_config().await;
+        validate_live_approval_review(
+            current_config.config_layer_stack.requirements(),
+            &previous_model_turn_context.model_info().slug,
+            previous_model_turn_context
+                .initial_settings
+                .approvals_reviewer(),
+        )
+        .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+    }
+
     let step_context = sess
         .capture_step_context(previous_model_turn_context, cancellation_token)
         .await?;
@@ -1619,12 +1526,6 @@ async fn run_auto_compact(
     cancellation_token: &CancellationToken,
 ) -> CodexResult<bool> {
     let turn_context = &step_context.turn;
-    if matches!(phase, CompactionPhase::PreTurn)
-        && crate::guardian::is_basic_session_source(&turn_context.session_source)
-        && !crate::guardian::should_compact_guardian_input(sess)?
-    {
-        return Ok(false);
-    }
     let world_state = Arc::new(
         sess.build_world_state_for_step(&replacement_step_context, /*new_window*/ true)
             .await?,
@@ -1888,15 +1789,6 @@ async fn run_sampling_request(
         let responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
-        if crate::guardian::is_basic_session_source(&turn_context.session_source) {
-            crate::guardian::prepare_guardian_prompt(
-                &sess,
-                &mut prompt,
-                step_context.as_ref(),
-                &responses_metadata,
-            )
-            .await?;
-        }
         // Merge-safety anchor: notification extraction reads only user input, never transient assistant/developer recovery carriers.
         if first_attempt && turn_context.config.notify.is_some() {
             notify_messages = legacy_notify_input_messages(&prompt.input);
@@ -2866,22 +2758,9 @@ async fn try_run_sampling_request(
         run_model_request_hooks(&sess, &step_context, &hooks, PreModelRequest).await;
     }
     let sampling_timing_guard = turn_context.turn_timing_state.begin_sampling();
-    let mut response_id_for_assessment = None;
-    let mut pending_assessment: Option<codex_api::GuardianAssessment> = None;
     let mut response_completed = false;
     let mut request_token_usage = None;
     let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
-    // Catalog policies can enable adaptive review independently of the legacy scorer flag.
-    // Capture evidence whenever Guardian is available; the reviewer resolves the policy.
-    let assessment_authorization = if turn_context
-        .config
-        .features
-        .enabled(Feature::GuardianApproval)
-    {
-        Some(crate::guardian::ScoreAuthorization::for_session(&sess, &Default::default()).await)
-    } else {
-        None
-    };
     let stream = client_session
         .stream(
             &prompt,
@@ -3049,32 +2928,13 @@ async fn try_run_sampling_request(
 
         match event {
             ResponseEvent::Created { response_id } => {
-                response_id_for_assessment.clone_from(&response_id);
                 if let Some(response_id) = response_id {
-                    turn_context
-                        .extension_data
-                        .insert(crate::guardian::ParentResponse {
-                            id: response_id.clone(),
-                            routing_affinity: stream.routing_affinity.clone(),
-                        });
                     turn_context
                         .extension_data
                         .insert(codex_api::ResponseId(response_id));
                 }
             }
             ResponseEvent::OutputItemDone(mut item) => {
-                // Serving emits one final value immediately before this item's completion.
-                // After this handoff, the invocation/cell owns it independently of the stream.
-                let assessment = pending_assessment
-                    .take()
-                    .filter(|value| item.id().is_some_and(|id| id.as_str() == value.item_id))
-                    .zip(assessment_authorization.as_ref())
-                    .map(|(value, authorization)| {
-                        Arc::new(crate::guardian::ServingAssessment {
-                            requires_review: value.requires_review,
-                            authorization: authorization.clone(),
-                        })
-                    });
                 assign_missing_streamed_response_item_id(&mut item, active_item.as_ref());
                 sess.reserve_assistant_message_order(&turn_context, &item)
                     .await;
@@ -3134,15 +2994,11 @@ async fn try_run_sampling_request(
                     continue;
                 }
 
-                let mut tool_runtime = tool_runtime.clone();
-                if assessment.is_some() {
-                    Arc::make_mut(&mut tool_runtime.step_context).serving_assessment = assessment;
-                }
                 let mut ctx = HandleOutputCtx {
                     sess: sess.clone(),
                     step_context: Arc::clone(&step_context),
                     turn_store: Arc::clone(&turn_store),
-                    tool_runtime,
+                    tool_runtime: tool_runtime.clone(),
                     defer_tool_dispatch: defer_tool_dispatch || *draining_for_mailbox,
                     cancellation_token: cancellation_token.child_token(),
                 };
@@ -3343,11 +3199,8 @@ async fn try_run_sampling_request(
                 sess.emit_turn_moderation_metadata(&turn_context, metadata)
                     .await;
             }
-            ResponseEvent::GuardianAssessment(assessment) => {
-                if response_id_for_assessment.as_deref() == Some(assessment.response_id.as_str()) {
-                    pending_assessment = Some(assessment);
-                }
-            }
+            // Merge-safety anchor: recognize provider assessments without restoring retired approval scoring.
+            ResponseEvent::GuardianAssessment(_) => {}
             ResponseEvent::SafetyBuffering(buffering) => {
                 sess.send_event(
                     &turn_context,

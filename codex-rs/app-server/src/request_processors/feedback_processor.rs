@@ -222,8 +222,8 @@ impl FeedbackRequestProcessor {
 
         let mut attachment_paths = Vec::new();
         let mut seen_attachment_paths = HashSet::new();
-        // Keep actor/reviewer pairs together: reported thread, recent failed-review
-        // children, then newest remaining children. Captured failures precede these files.
+        // Merge-safety anchor: stored feedback and thread rollouts remain without a live Guardian trunk attachment.
+        // Reported thread first, then children with retained failures and remaining children.
         if include_logs {
             for thread in feedback_index
                 .iter_mut()
@@ -244,18 +244,6 @@ impl FeedbackRequestProcessor {
                     attachment_paths.push(FeedbackAttachmentPath {
                         path: rollout_path,
                         attachment_filename_override: None,
-                    });
-                }
-                if let Ok(conversation) = self.thread_manager.get_thread(thread.thread_id).await
-                    && let Some(guardian_rollout_path) =
-                        conversation.guardian_trunk_rollout_path().await
-                    && seen_attachment_paths.insert(guardian_rollout_path.clone())
-                {
-                    let filename = auto_review_rollout_filename(thread.thread_id);
-                    thread.guardian_rollout_filename = Some(filename.clone());
-                    attachment_paths.push(FeedbackAttachmentPath {
-                        path: guardian_rollout_path,
-                        attachment_filename_override: Some(filename),
                     });
                 }
             }
@@ -537,10 +525,6 @@ fn tool_cache_feedback_attachments(
     }
 
     attachments
-}
-
-fn auto_review_rollout_filename(thread_id: ThreadId) -> String {
-    format!("auto-review-rollout-{thread_id}.jsonl")
 }
 
 #[cfg(target_os = "windows")]

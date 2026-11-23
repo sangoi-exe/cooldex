@@ -1,8 +1,8 @@
+use anyhow::Context;
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_mock_responses_server_repeating_assistant;
-use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::ApprovalsReviewer::AutoReview;
 use codex_app_server_protocol::ApprovalsReviewer::User;
 use codex_app_server_protocol::AskForApproval;
@@ -12,9 +12,9 @@ use codex_app_server_protocol::AskForApproval::UnlessTrusted;
 use codex_app_server_protocol::JSONRPCError;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::SandboxMode;
-use codex_app_server_protocol::SandboxPolicy;
 use codex_app_server_protocol::ThreadForkParams as ForkParams;
-use codex_app_server_protocol::ThreadForkResponse as ForkResponse;
+use codex_app_server_protocol::ThreadLoadedListParams;
+use codex_app_server_protocol::ThreadLoadedListResponse;
 use codex_app_server_protocol::ThreadResumeParams as ResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse as ResumeResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams as UpdateParams;
@@ -22,17 +22,22 @@ use codex_app_server_protocol::ThreadSettingsUpdateResponse as UpdateResponse;
 use codex_app_server_protocol::ThreadSettingsUpdatedNotification as SettingsUpdated;
 use codex_app_server_protocol::ThreadStartParams as StartParams;
 use codex_app_server_protocol::TurnStartParams as TurnParams;
-use codex_app_server_protocol::TurnStartResponse as TurnResponse;
+use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_features::Feature;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
+use wiremock::MockServer;
 
 const TIMEOUT: Duration = Duration::from_secs(10);
 const MODEL: &str = "protected-model";
+const MODEL_ALIAS: &str = "provider_1/protected-model";
+const ORDINARY_MODEL: &str = "mock-model";
 const REQUIREMENTS: &str = "[auto_review]\nrequired_on_models = [\"protected-model\"]\n";
+const UNAVAILABLE: &str = "automatic approval review is unavailable";
 const APPROVAL_POLICIES: [AskForApproval; 4] = [
     UnlessTrusted,
     OnRequest,
@@ -45,7 +50,6 @@ const APPROVAL_POLICIES: [AskForApproval; 4] = [
     },
     Never,
 ];
-const UNSAFE: [(Option<AskForApproval>, Option<ApprovalsReviewer>); 1] = [(None, Some(User))];
 
 macro_rules! params {
     ($ty:ident, $($field:ident $(= $value:expr)?),* $(,)?) => {
@@ -60,6 +64,7 @@ async fn app_server(
     let home = TempDir::new()?;
     config
         .disable_feature(Feature::ComputerUse)
+        .with_provider_config("supports_websockets = false")
         .write(home.path())?;
     std::fs::write(home.path().join("requirements.toml"), requirements)?;
     let server = TestAppServer::builder()
@@ -69,9 +74,9 @@ async fn app_server(
     Ok((home, server))
 }
 
-async fn managed_server() -> Result<(TempDir, TestAppServer)> {
+async fn managed_server(uri: &str) -> Result<(TempDir, TestAppServer)> {
     app_server(
-        MockResponsesConfig::new("http://localhost/unused").with_approval_policy("on-request"),
+        MockResponsesConfig::new(uri).with_approval_policy("on-request"),
         REQUIREMENTS,
     )
     .await
@@ -84,85 +89,85 @@ async fn assert_error(server: &mut TestAppServer, request_id: i64, message: &str
     )
     .await??;
     assert_eq!(error.error.code, -32600);
-    assert!(error.error.message.contains(message));
+    assert!(error.error.message.contains(message), "{error:?}");
     Ok(())
 }
 
-async fn assert_protected_update(
-    server: &mut TestAppServer,
-    expected_policy: AskForApproval,
-) -> Result<()> {
-    let updated: SettingsUpdated =
-        timeout(TIMEOUT, server.read_notification("thread/settings/updated")).await??;
-    let settings = updated.thread_settings;
-    assert_protected_with_policy(
-        &settings.model,
-        settings.approval_policy,
-        settings.approvals_reviewer,
-        expected_policy,
-    );
+fn protected_error(model: &str) -> String {
+    format!("model `{model}` requires automatic approval review, which is unavailable")
+}
+
+async fn assert_loaded_threads(server: &mut TestAppServer, expected: &[String]) -> Result<()> {
+    let id = server
+        .send_thread_loaded_list_request(ThreadLoadedListParams::default())
+        .await?;
+    let response: ThreadLoadedListResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(response.data.as_slice(), expected);
+    assert_eq!(response.next_cursor, None);
     Ok(())
 }
 
-fn assert_protected(model: &str, policy: AskForApproval, reviewer: ApprovalsReviewer) {
-    assert_protected_with_policy(model, policy, reviewer, OnRequest);
+fn assert_no_notifications(server: &TestAppServer, methods: &[&str]) {
+    let pending = server.pending_notification_methods();
+    for method in methods {
+        assert!(
+            !pending.iter().any(|pending| pending.as_str() == *method),
+            "{pending:?}"
+        );
+    }
 }
 
-fn assert_protected_with_policy(
-    model: &str,
-    policy: AskForApproval,
-    reviewer: ApprovalsReviewer,
-    expected_policy: AskForApproval,
-) {
-    assert_eq!(
-        (model, policy, reviewer),
-        (MODEL, expected_policy, AutoReview)
-    );
+async fn response_request_count(server: &MockServer) -> Result<usize> {
+    Ok(server
+        .received_requests()
+        .await
+        .context("mock server did not record requests")?
+        .iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .count())
+}
+
+fn input(text: &str) -> Vec<UserInput> {
+    vec![UserInput::Text {
+        text: text.to_string(),
+        text_elements: Vec::new(),
+    }]
 }
 
 #[tokio::test]
-async fn thread_start_enforces_protected_model_auto_review() -> Result<()> {
-    let (_home, mut server) = managed_server().await?;
-    let started = server
-        .start_thread(params!(StartParams, model = Some(MODEL.to_string())))
-        .await?;
-    assert_protected(
-        &started.model,
-        started.approval_policy,
-        started.approvals_reviewer,
-    );
-    for approval_policy in APPROVAL_POLICIES {
-        let started = server
-            .start_thread(params!(
+async fn thread_start_refuses_protected_models_and_unavailable_review() -> Result<()> {
+    let responses = create_mock_responses_server_repeating_assistant("Done").await;
+    let (_home, mut server) = managed_server(&responses.uri()).await?;
+    for model in [MODEL, MODEL_ALIAS] {
+        let id = server
+            .send_thread_start_request_with_auto_env(params!(
                 StartParams,
-                model = Some(MODEL.to_string()),
-                approval_policy = Some(approval_policy),
+                model = Some(model.to_string()),
             ))
             .await?;
-        assert_protected_with_policy(
-            &started.model,
-            started.approval_policy,
-            started.approvals_reviewer,
-            approval_policy,
-        );
-    }
-    for (approval_policy, approvals_reviewer) in UNSAFE {
-        let started = server
-            .start_thread(params!(
+        assert_error(&mut server, id, &protected_error(model)).await?;
+        for approval_policy in APPROVAL_POLICIES {
+            let id = server
+                .send_thread_start_request_with_auto_env(params!(
+                    StartParams,
+                    model = Some(model.to_string()),
+                    approval_policy = Some(approval_policy),
+                    approvals_reviewer = Some(User),
+                ))
+                .await?;
+            assert_error(&mut server, id, &protected_error(model)).await?;
+        }
+        let id = server
+            .send_thread_start_request_with_auto_env(params!(
                 StartParams,
-                model = Some(MODEL.to_string()),
-                approval_policy,
-                approvals_reviewer,
+                model = Some(model.to_string()),
+                approvals_reviewer = Some(AutoReview),
             ))
             .await?;
-        assert_protected(
-            &started.model,
-            started.approval_policy,
-            started.approvals_reviewer,
-        );
+        assert_error(&mut server, id, &protected_error(model)).await?;
     }
-    let started = server
-        .start_thread(params!(
+    let id = server
+        .send_thread_start_request_with_auto_env(params!(
             StartParams,
             model = Some(MODEL.to_string()),
             approval_policy = Some(Never),
@@ -170,127 +175,177 @@ async fn thread_start_enforces_protected_model_auto_review() -> Result<()> {
             sandbox = Some(SandboxMode::DangerFullAccess),
         ))
         .await?;
-    assert_protected_with_policy(
-        &started.model,
-        started.approval_policy,
-        started.approvals_reviewer,
-        Never,
-    );
-    assert!(matches!(
-        started.sandbox,
-        SandboxPolicy::WorkspaceWrite { .. }
-    ));
-    let (_home, mut disabled) = app_server(
-        MockResponsesConfig::new("http://localhost/unused")
-            .with_approval_policy("on-request")
-            .disable_feature(Feature::GuardianApproval),
-        REQUIREMENTS,
+    assert_error(&mut server, id, &protected_error(MODEL)).await?;
+    assert_loaded_threads(&mut server, &[]).await?;
+    assert_no_notifications(&server, &["thread/started"]);
+
+    let (_home, mut selected) = app_server(
+        MockResponsesConfig::new(&responses.uri())
+            .with_root_config("approvals_reviewer = \"auto_review\""),
+        "",
     )
     .await?;
-    let id = disabled
+    let id = selected
+        .send_thread_start_request_with_auto_env(StartParams::default())
+        .await?;
+    assert_error(&mut selected, id, UNAVAILABLE).await?;
+    let id = selected
         .send_thread_start_request_with_auto_env(params!(
             StartParams,
-            model = Some(MODEL.to_string())
+            approvals_reviewer = Some(AutoReview),
         ))
         .await?;
-    assert_error(&mut disabled, id, "you need to use auto review").await
-}
-
-#[tokio::test]
-async fn thread_and_turn_settings_enforce_protected_model_auto_review() -> Result<()> {
-    let (_home, mut server) = managed_server().await?;
-    let thread = server.start_thread(StartParams::default()).await?.thread;
-    let id = server
-        .send_thread_settings_update_request(params!(
-            UpdateParams,
-            thread_id = thread.id.clone(),
-            model = Some(MODEL.to_string())
-        ))
+    assert_error(&mut selected, id, UNAVAILABLE).await?;
+    assert_loaded_threads(&mut selected, &[]).await?;
+    assert_no_notifications(&selected, &["thread/started"]);
+    let human = selected
+        .start_thread(params!(StartParams, approvals_reviewer = Some(User)))
         .await?;
-    let _: UpdateResponse = timeout(TIMEOUT, server.read_response(id)).await??;
-    assert_protected_update(&mut server, OnRequest).await?;
-    for (approval_policy, approvals_reviewer) in UNSAFE {
-        let id = server
-            .send_thread_settings_update_request(params!(
-                UpdateParams,
-                thread_id = thread.id.clone(),
-                approval_policy,
-                approvals_reviewer,
-            ))
-            .await?;
-        assert_error(&mut server, id, "you need to use auto review").await?;
-    }
-    for approval_policy in APPROVAL_POLICIES {
-        let id = server
-            .send_thread_settings_update_request(params!(
-                UpdateParams,
-                thread_id = thread.id.clone(),
-                approval_policy = Some(approval_policy),
-            ))
-            .await?;
-        let _: UpdateResponse = timeout(TIMEOUT, server.read_response(id)).await??;
-        assert_protected_update(&mut server, approval_policy).await?;
-    }
-    let id = server
-        .send_thread_settings_update_request(params!(
-            UpdateParams,
-            thread_id = thread.id.clone(),
-            sandbox_policy = Some(SandboxPolicy::DangerFullAccess),
-        ))
-        .await?;
-    assert_error(&mut server, id, "you need to use auto review").await?;
-    let id = server
-        .send_turn_start_request(params!(
-            TurnParams,
-            thread_id = thread.id,
-            approvals_reviewer = Some(User)
-        ))
-        .await?;
-    assert_error(&mut server, id, "you need to use auto review").await?;
-
-    let turn_thread = server.start_thread(StartParams::default()).await?.thread;
-    let id = server
-        .send_turn_start_request(params!(
-            TurnParams,
-            thread_id = turn_thread.id.clone(),
-            model = Some(MODEL.to_string()),
-            approvals_reviewer = Some(User)
-        ))
-        .await?;
-    assert_error(&mut server, id, "you need to use auto review").await?;
-    let id = server
-        .send_turn_start_request(params!(
-            TurnParams,
-            thread_id = turn_thread.id,
-            model = Some(MODEL.to_string())
-        ))
-        .await?;
-    let _: TurnResponse = timeout(TIMEOUT, server.read_response(id)).await??;
-    assert_protected_update(&mut server, OnRequest).await?;
-
-    for approval_policy in APPROVAL_POLICIES {
-        let policy_turn_thread = server
-            .start_thread(params!(
-                StartParams,
-                approval_policy = Some(approval_policy)
-            ))
-            .await?
-            .thread;
-        let id = server
-            .send_turn_start_request(params!(
-                TurnParams,
-                thread_id = policy_turn_thread.id,
-                model = Some(MODEL.to_string()),
-            ))
-            .await?;
-        let _: TurnResponse = timeout(TIMEOUT, server.read_response(id)).await??;
-        assert_protected_update(&mut server, approval_policy).await?;
-    }
+    assert_eq!(
+        (human.model.as_str(), human.approvals_reviewer),
+        (ORDINARY_MODEL, User)
+    );
+    assert_eq!(response_request_count(&responses).await?, 0);
     Ok(())
 }
 
 #[tokio::test]
-async fn thread_resume_and_fork_upgrade_legacy_protected_model_settings() -> Result<()> {
+async fn thread_and_turn_settings_refuse_review_without_publishing_or_running() -> Result<()> {
+    let responses = create_mock_responses_server_repeating_assistant("Done").await;
+    let (home, mut server) =
+        app_server(MockResponsesConfig::new(&responses.uri()), REQUIREMENTS).await?;
+    let started = server.start_thread(StartParams::default()).await?;
+    assert_eq!(
+        (
+            started.model.as_str(),
+            started.approval_policy,
+            started.approvals_reviewer
+        ),
+        (ORDINARY_MODEL, Never, User)
+    );
+    let thread_id = started.thread.id;
+    server.clear_message_buffer();
+
+    for model in [MODEL, MODEL_ALIAS] {
+        let id = server
+            .send_thread_settings_update_request(params!(
+                UpdateParams,
+                thread_id = thread_id.clone(),
+                model = Some(model.to_string()),
+            ))
+            .await?;
+        assert_error(&mut server, id, &protected_error(model)).await?;
+        let id = server
+            .send_turn_start_request(params!(
+                TurnParams,
+                thread_id = thread_id.clone(),
+                model = Some(model.to_string()),
+                approvals_reviewer = Some(User),
+                input = input("This protected turn must not run"),
+            ))
+            .await?;
+        assert_error(&mut server, id, &protected_error(model)).await?;
+        let id = server
+            .send_turn_start_request(params!(
+                TurnParams,
+                thread_id = thread_id.clone(),
+                model = Some(model.to_string()),
+                input = input("This default-reviewer turn must not run"),
+            ))
+            .await?;
+        assert_error(&mut server, id, &protected_error(model)).await?;
+    }
+    let id = server
+        .send_thread_settings_update_request(params!(
+            UpdateParams,
+            thread_id = thread_id.clone(),
+            approvals_reviewer = Some(AutoReview),
+        ))
+        .await?;
+    assert_error(&mut server, id, UNAVAILABLE).await?;
+    let id = server
+        .send_turn_start_request(params!(
+            TurnParams,
+            thread_id = thread_id.clone(),
+            approvals_reviewer = Some(AutoReview),
+            input = input("This automatic-review turn must not run"),
+        ))
+        .await?;
+    assert_error(&mut server, id, UNAVAILABLE).await?;
+    assert_loaded_threads(&mut server, std::slice::from_ref(&thread_id)).await?;
+    assert_no_notifications(&server, &["thread/settings/updated", "turn/started"]);
+    assert_eq!(response_request_count(&responses).await?, 0);
+
+    let id = server
+        .send_thread_settings_update_request(params!(
+            UpdateParams,
+            thread_id = thread_id.clone(),
+            approval_policy = Some(OnRequest),
+            approvals_reviewer = Some(User),
+        ))
+        .await?;
+    let _: UpdateResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    let updated: SettingsUpdated =
+        timeout(TIMEOUT, server.read_notification("thread/settings/updated")).await??;
+    assert_eq!(updated.thread_id, thread_id);
+    assert_eq!(
+        (
+            updated.thread_settings.model.as_str(),
+            updated.thread_settings.approval_policy,
+            updated.thread_settings.approvals_reviewer,
+        ),
+        (ORDINARY_MODEL, OnRequest, User)
+    );
+    assert_no_notifications(&server, &["thread/settings/updated", "turn/started"]);
+    let completed = timeout(
+        TIMEOUT,
+        server.start_turn_and_wait_for_completion(params!(
+            TurnParams,
+            thread_id = thread_id.clone(),
+            input = input("Continue with human approval"),
+        )),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    assert_eq!(completed.turn.error, None);
+    let requests = responses
+        .received_requests()
+        .await
+        .context("mock server did not record requests")?;
+    let response_requests: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .collect();
+    assert_eq!(response_requests.len(), 1);
+    let body = response_requests[0].body_json::<serde_json::Value>()?;
+    assert_eq!(body["model"].as_str(), Some(ORDINARY_MODEL));
+
+    server.shutdown_gracefully().await?;
+    let mut resumed_server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(TIMEOUT)
+        .await?;
+    let id = resumed_server
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id,
+            approvals_reviewer = Some(User),
+        ))
+        .await?;
+    let resumed: ResumeResponse = timeout(TIMEOUT, resumed_server.read_response(id)).await??;
+    assert_eq!(
+        (
+            resumed.model.as_str(),
+            resumed.approval_policy,
+            resumed.approvals_reviewer
+        ),
+        (ORDINARY_MODEL, OnRequest, User)
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn fork_refuses_protected_work_but_resume_keeps_legacy_settings() -> Result<()> {
     let responses = create_mock_responses_server_repeating_assistant("Done").await;
     let (home, mut legacy) = app_server(
         MockResponsesConfig::new(&responses.uri()).with_model(MODEL),
@@ -300,24 +355,26 @@ async fn thread_resume_and_fork_upgrade_legacy_protected_model_settings() -> Res
     let started = legacy.start_thread(StartParams::default()).await?;
     assert_eq!(
         (started.approval_policy, started.approvals_reviewer),
-        (Never, User),
+        (Never, User)
     );
     let thread_id = started.thread.id;
-    legacy
-        .start_turn_and_wait_for_completion(params!(
+    let completed = timeout(
+        TIMEOUT,
+        legacy.start_turn_and_wait_for_completion(params!(
             TurnParams,
             thread_id = thread_id.clone(),
-            input = vec![UserInput::Text {
-                text: "Save legacy settings".to_string(),
-                text_elements: Vec::new()
-            }],
-        ))
-        .await?;
-    drop(legacy);
+            input = input("Save legacy settings"),
+        )),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    legacy.shutdown_gracefully().await?;
+    assert_eq!(response_request_count(&responses).await?, 1);
+
     MockResponsesConfig::new(&responses.uri())
-        .with_model("ordinary-model")
         .with_approval_policy("on-request")
         .disable_feature(Feature::ComputerUse)
+        .with_provider_config("supports_websockets = false")
         .write(home.path())?;
     std::fs::write(home.path().join("requirements.toml"), REQUIREMENTS)?;
     let mut server = TestAppServer::builder()
@@ -332,72 +389,124 @@ async fn thread_resume_and_fork_upgrade_legacy_protected_model_settings() -> Res
             model = Some(MODEL.to_string()),
             approval_policy = Some(Never),
             approvals_reviewer = Some(User),
+            sandbox = Some(SandboxMode::DangerFullAccess),
         ))
         .await?;
-    let fork: ForkResponse = timeout(TIMEOUT, server.read_response(id)).await??;
-    assert_protected_with_policy(
-        &fork.model,
-        fork.approval_policy,
-        fork.approvals_reviewer,
-        Never,
-    );
+    assert_error(&mut server, id, &protected_error(MODEL)).await?;
     let id = server
         .send_thread_fork_request(params!(
             ForkParams,
             thread_id = thread_id.clone(),
-            model = Some(MODEL.to_string())
+            model = Some(MODEL_ALIAS.to_string()),
         ))
         .await?;
-    let fork: ForkResponse = timeout(TIMEOUT, server.read_response(id)).await??;
-    assert_protected_with_policy(
-        &fork.model,
-        fork.approval_policy,
-        fork.approvals_reviewer,
-        Never,
-    );
+    assert_error(&mut server, id, &protected_error(MODEL_ALIAS)).await?;
     let id = server
-        .send_thread_resume_request(params!(
+        .send_thread_fork_request(params!(
+            ForkParams,
+            thread_id = thread_id.clone(),
+            model = Some(ORDINARY_MODEL.to_string()),
+            approvals_reviewer = Some(AutoReview),
+        ))
+        .await?;
+    assert_error(&mut server, id, UNAVAILABLE).await?;
+    assert_loaded_threads(&mut server, &[]).await?;
+    assert_no_notifications(&server, &["thread/started"]);
+    assert_eq!(response_request_count(&responses).await?, 1);
+
+    for params in [
+        params!(
             ResumeParams,
             thread_id = thread_id.clone(),
-            approval_policy = Some(Never),
-            approvals_reviewer = Some(User),
+            approvals_reviewer = Some(AutoReview)
+        ),
+        params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            config = Some(
+                [("approvals_reviewer".to_string(), json!("auto_review"))]
+                    .into_iter()
+                    .collect()
+            )
+        ),
+    ] {
+        let id = server.send_thread_resume_request(params).await?;
+        assert_error(&mut server, id, UNAVAILABLE).await?;
+    }
+    assert_loaded_threads(&mut server, &[]).await?;
+    let id = server
+        .send_thread_resume_request(params!(ResumeParams, thread_id = thread_id.clone()))
+        .await?;
+    let resumed: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(
+        (
+            resumed.model.as_str(),
+            resumed.approval_policy,
+            resumed.approvals_reviewer
+        ),
+        (MODEL, Never, User)
+    );
+    server.clear_message_buffer();
+    let id = server
+        .send_turn_start_request(params!(
+            TurnParams,
+            thread_id = thread_id.clone(),
+            input = input("This restored protected turn must not run"),
         ))
         .await?;
-    let resumed: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
-    assert_protected_with_policy(
-        &resumed.model,
-        resumed.approval_policy,
-        resumed.approvals_reviewer,
-        Never,
-    );
+    assert_error(&mut server, id, &protected_error(MODEL)).await?;
+    for params in [
+        params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            approvals_reviewer = Some(AutoReview)
+        ),
+        params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            config = Some(
+                [("approvals_reviewer".to_string(), json!("auto_review"))]
+                    .into_iter()
+                    .collect()
+            )
+        ),
+    ] {
+        let id = server.send_thread_resume_request(params).await?;
+        assert_error(&mut server, id, UNAVAILABLE).await?;
+    }
     let id = server
-        .send_thread_resume_request(params!(ResumeParams, thread_id))
+        .send_thread_resume_request(params!(ResumeParams, thread_id = thread_id.clone()))
         .await?;
     let resumed: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
-    assert_protected_with_policy(
-        &resumed.model,
-        resumed.approval_policy,
-        resumed.approvals_reviewer,
-        Never,
+    assert_eq!(
+        (
+            resumed.model.as_str(),
+            resumed.approval_policy,
+            resumed.approvals_reviewer
+        ),
+        (MODEL, Never, User)
     );
+    assert_no_notifications(&server, &["thread/settings/updated", "turn/started"]);
+    assert_eq!(response_request_count(&responses).await?, 1);
     Ok(())
 }
 
 #[tokio::test]
-async fn thread_settings_update_enforces_global_reviewer_requirements() -> Result<()> {
+async fn thread_start_refuses_managed_automatic_reviewer_requirement() -> Result<()> {
+    let responses = create_mock_responses_server_repeating_assistant("Done").await;
     let (_home, mut server) = app_server(
-        MockResponsesConfig::new("http://localhost/unused").with_approval_policy("on-request"),
+        MockResponsesConfig::new(&responses.uri()).with_approval_policy("on-request"),
         "allowed_approvals_reviewers = [\"auto_review\"]\n",
     )
     .await?;
-    let thread = server.start_thread(StartParams::default()).await?;
-    assert_eq!(thread.approvals_reviewer, AutoReview);
-    let id = server
-        .send_thread_settings_update_request(params!(
-            UpdateParams,
-            thread_id = thread.thread.id,
-            approvals_reviewer = Some(User)
-        ))
-        .await?;
-    assert_error(&mut server, id, "approvals_reviewer").await
+    for approvals_reviewer in [None, Some(User), Some(AutoReview)] {
+        let id = server
+            .send_thread_start_request_with_auto_env(params!(StartParams, approvals_reviewer))
+            .await?;
+        assert_error(&mut server, id, UNAVAILABLE).await?;
+    }
+    assert_loaded_threads(&mut server, &[]).await?;
+    assert_no_notifications(&server, &["thread/started"]);
+    assert_eq!(response_request_count(&responses).await?, 0);
+    Ok(())
 }

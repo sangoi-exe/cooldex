@@ -4,10 +4,14 @@ use crate::session::step_settings::StepSettingsUpdate;
 use crate::session::tests::make_session_and_context;
 use crate::session::tests::make_session_and_context_with_rx;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_context::TurnContextBuildError;
 use crate::state::TaskKind;
 use crate::tasks::SessionTask;
 use crate::tasks::SessionTaskResult;
 use crate::test_support::GatedModelsManager;
+use codex_config::ConfigLayerStack;
+use codex_config::RequirementSource;
+use codex_config::Sourced;
 use codex_features::Feature;
 use codex_models_manager::manager::StaticModelsManager;
 use codex_protocol::AgentPath;
@@ -41,6 +45,7 @@ use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use core_test_support::test_codex::local_selections;
 use pretty_assertions::assert_eq;
+use std::collections::BTreeSet;
 use std::collections::HashMap;
 use test_case::test_case;
 use tokio::time::sleep;
@@ -480,6 +485,11 @@ async fn steering_order_wait_allows_retirement_without_rerouting_input(standalon
 #[tokio::test]
 async fn accepted_input_applies_thread_settings() {
     let (session, turn_context, _rx) = make_session_and_context_with_rx().await;
+    {
+        let mut state = session.state.lock().await;
+        Arc::make_mut(&mut state.session_configuration.step_settings).approvals_reviewer =
+            ApprovalsReviewer::AutoReview;
+    }
     let config = session.get_config().await;
     handle(
         &session,
@@ -490,7 +500,7 @@ async fn accepted_input_applies_thread_settings() {
         .with_thread_settings(ThreadSettingsOverrides {
             environments: Some(local_selections(config.cwd.clone()).into_requests()),
             approval_policy: Some(config.permissions.approval_policy.value()),
-            approvals_reviewer: Some(codex_config::types::ApprovalsReviewer::AutoReview),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
             sandbox_policy: Some(config.legacy_sandbox_policy()),
             summary: config.model_reasoning_summary,
             personality: config.personality,
@@ -514,7 +524,7 @@ async fn accepted_input_applies_thread_settings() {
         let state = session.state.lock().await;
         assert_eq!(
             state.session_configuration.step_settings.approvals_reviewer,
-            codex_config::types::ApprovalsReviewer::AutoReview
+            ApprovalsReviewer::User
         );
     }
     session.refresh_mcp_if_dirty().await;
@@ -525,7 +535,7 @@ async fn accepted_input_applies_thread_settings() {
         .await
         .expect("refreshed runtime should be available");
     assert!(
-        binding.config().approvals_reviewer == codex_config::types::ApprovalsReviewer::AutoReview,
+        binding.config().approvals_reviewer == ApprovalsReviewer::User,
         "server elicitation authority changes must reach the active MCP runtime"
     );
 }
@@ -965,7 +975,7 @@ async fn automatic_admission_rechecks_plan_mode_without_committing_sparse_settin
         service_tier: Some(Some(ServiceTier::Fast.request_value().to_string())),
         environments: Some(proposed_environments.clone().into_requests()),
         approval_policy: Some(AskForApproval::Never),
-        approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+        approvals_reviewer: Some(ApprovalsReviewer::User),
         ..Default::default()
     };
     let default_override = ThreadSettingsOverrides {
@@ -1062,7 +1072,7 @@ async fn automatic_admission_rechecks_plan_mode_without_committing_sparse_settin
     assert!(session.mcp_refresh.is_pending());
     assert_eq!(
         *records.lock().expect("config records lock"),
-        vec![(AskForApproval::Never, ApprovalsReviewer::AutoReview)]
+        vec![(AskForApproval::Never, ApprovalsReviewer::User)]
     );
 }
 
@@ -1203,7 +1213,7 @@ async fn recipient_daybreak_rejection_does_not_publish_started_input_settings() 
             model: Some(UNSUPPORTED.to_string()),
             environments: Some(proposed_environments.into_requests()),
             approval_policy: Some(AskForApproval::Never),
-            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
             ..Default::default()
         })
         .on_start(TurnStartOptions {
@@ -1399,6 +1409,236 @@ async fn admission_revalidates_constraints_before_committing(kind: TurnStartKind
             .0,
         Vec::<TurnInput>::new()
     );
+}
+
+#[test_case(TurnStartKind::User; "ordinary")]
+#[test_case(TurnStartKind::Recovery; "recovery")]
+#[test_case(TurnStartKind::Automatic; "automatic")]
+#[tokio::test]
+async fn live_admission_rejects_retained_automatic_reviewer(kind: TurnStartKind) {
+    let (session, _turn_context, rx) = make_session_and_context_with_rx().await;
+    {
+        let mut state = session.state.lock().await;
+        Arc::make_mut(&mut state.session_configuration.step_settings).approvals_reviewer =
+            ApprovalsReviewer::AutoReview;
+    }
+    let settings = session.thread_settings_snapshot().await;
+    let environments = session.services.turn_environments.selections();
+    let prepared = PreparedTurnInputSettings::prepare(
+        &session,
+        ThreadSettingsOverrides::default(),
+        TurnStartOptions::default(),
+    )
+    .await
+    .expect("empty settings have no preview update");
+    let error = prepared
+        .apply_started(&session, "unavailable-live-review".to_string(), kind)
+        .await
+        .err()
+        .expect("live work must reject the retained automatic reviewer");
+    assert!(
+        error
+            .to_string()
+            .contains("automatic approval review is unavailable")
+    );
+    assert_eq!(session.thread_settings_snapshot().await, settings);
+    assert_eq!(
+        session.services.turn_environments.selections(),
+        environments
+    );
+    assert!(session.active_turn.lock().await.is_none());
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| event.id == "unavailable-live-review")
+        .collect();
+    assert!(
+        matches!(events.as_slice(), [Event { msg: EventMsg::Error(error), .. }]
+        if error.message.contains("automatic approval review is unavailable"))
+    );
+}
+
+#[test_case(false; "protected model")]
+#[test_case(true; "required reviewer")]
+#[tokio::test]
+async fn default_work_checks_current_requirements_without_blocking_context_restore(
+    reviewer_required: bool,
+) {
+    let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
+    let mut selected = {
+        let mut state = session.state.lock().await;
+        let configuration = &mut state.session_configuration;
+        Arc::make_mut(&mut configuration.step_settings).approvals_reviewer =
+            ApprovalsReviewer::User;
+        let selected = configuration.clone();
+        let model = selected
+            .step_settings
+            .collaboration_mode
+            .model()
+            .to_string();
+        let config = Arc::make_mut(&mut configuration.original_config_do_not_use);
+        let mut requirements = config.config_layer_stack.requirements().clone();
+        if reviewer_required {
+            requirements.approvals_reviewer.value =
+                Constrained::allow_only(ApprovalsReviewer::AutoReview);
+        } else {
+            requirements.auto_review_required_models = Some(Sourced::new(
+                BTreeSet::from([model]),
+                RequirementSource::Unknown,
+            ));
+        }
+        config.config_layer_stack = ConfigLayerStack::new(
+            config
+                .config_layer_stack
+                .all_layers_low_to_high()
+                .cloned()
+                .collect(),
+            requirements,
+            config.config_layer_stack.requirements_toml().clone(),
+        )
+        .expect("set current managed requirements");
+        selected
+    };
+    let workspace = tempfile::tempdir().expect("create proposed workspace");
+    selected.environments = local_selections(
+        AbsolutePathBuf::try_from(workspace.path()).expect("absolute workspace path"),
+    )
+    .environments;
+    let restored = session.new_default_turn().await;
+    assert_eq!(
+        restored.initial_settings.approvals_reviewer(),
+        ApprovalsReviewer::User
+    );
+    let environments = session.services.turn_environments.selections();
+    assert_ne!(selected.environments, environments);
+    let published_model = session.services.thread_extension_data.get::<ModelInfo>();
+    let error = session
+        .new_turn_with_configuration(
+            "refused-default-work".to_string(),
+            selected,
+            Default::default(),
+        )
+        .await
+        .expect_err("current managed requirements must refuse work");
+    let TurnContextBuildError::LiveApprovalReview(error) = error else {
+        panic!("expected early reviewer refusal");
+    };
+    let expected = if reviewer_required {
+        "automatic approval review is unavailable"
+    } else {
+        "requires automatic approval review"
+    };
+    assert!(error.to_string().contains(expected));
+    assert_eq!(
+        session.services.turn_environments.selections(),
+        environments
+    );
+    assert_eq!(
+        session.services.thread_extension_data.get::<ModelInfo>(),
+        published_model
+    );
+    assert!(session.active_turn.lock().await.is_none());
+}
+
+#[tokio::test]
+async fn unavailable_compaction_keeps_the_running_task() {
+    let (session, turn_context, rx) = make_session_and_context_with_rx().await;
+    session
+        .spawn_task(
+            Arc::clone(&turn_context),
+            Vec::new(),
+            NeverEndingTask {
+                kind: TaskKind::Regular,
+                listen_to_cancellation_token: true,
+            },
+        )
+        .await;
+    let (_, cancellation) = session
+        .active_turn_context_and_cancellation_token()
+        .await
+        .expect("regular task is running");
+    {
+        let mut state = session.state.lock().await;
+        Arc::make_mut(&mut state.session_configuration.step_settings).approvals_reviewer =
+            ApprovalsReviewer::AutoReview;
+    }
+    super::super::handlers::compact(&session, "refused-compact".to_string()).await;
+    assert!(!cancellation.is_cancelled());
+    assert!(
+        session
+            .active_turn_context_and_cancellation_token()
+            .await
+            .is_some()
+    );
+    assert!(std::iter::from_fn(|| rx.try_recv().ok()).any(|event| {
+        event.id == "refused-compact"
+            && matches!(event.msg, EventMsg::Error(error)
+                if error.message.contains("automatic approval review is unavailable"))
+    }));
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
+#[tokio::test]
+async fn unavailable_shell_review_and_idle_injection_report_without_starting_work() {
+    let (session, _turn_context, rx) = make_session_and_context_with_rx().await;
+    {
+        let mut state = session.state.lock().await;
+        Arc::make_mut(&mut state.session_configuration.step_settings).approvals_reviewer =
+            ApprovalsReviewer::AutoReview;
+    }
+    let history_before = session.clone_history().await.annotated_items().to_vec();
+    let environments = session.services.turn_environments.selections();
+    super::super::handlers::run_user_shell_command(
+        &session,
+        "refused-shell".to_string(),
+        "echo must-not-run".to_string(),
+        None,
+    )
+    .await;
+    super::super::handlers::review(
+        &session,
+        &session.get_config().await,
+        "refused-review".to_string(),
+        codex_protocol::protocol::ReviewRequest {
+            target: codex_protocol::protocol::ReviewTarget::UncommittedChanges,
+            user_facing_hint: None,
+        },
+    )
+    .await;
+    let input = vec![TurnInput::ResponseItem(
+        user_message("original idle injection").into(),
+    )];
+    let error = session
+        .try_start_turn_if_idle(input.clone())
+        .await
+        .expect_err("unavailable review must refuse idle injection");
+    assert_eq!(
+        error.reason(),
+        crate::codex_thread::TryStartTurnIfIdleRejectionReason::InvalidSettings
+    );
+    assert_eq!(error.into_input(), input);
+    assert!(session.active_turn.lock().await.is_none());
+    assert_eq!(
+        session.clone_history().await.annotated_items(),
+        &history_before
+    );
+    assert_eq!(
+        session.services.turn_environments.selections(),
+        environments
+    );
+    let errors: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter_map(|event| match event.msg {
+            EventMsg::Error(error)
+                if error
+                    .message
+                    .contains("automatic approval review is unavailable") =>
+            {
+                Some(event.id)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(errors.len(), 3);
+    assert!(errors.iter().any(|id| id == "refused-shell"));
+    assert!(errors.iter().any(|id| id == "refused-review"));
 }
 
 #[tokio::test]
@@ -1681,6 +1921,58 @@ async fn reserved_terminal_error_wake_revalidates_before_consumption(enter_plan:
             TurnInput::InterAgentCommunication(communication.into()),
             TurnInput::InterAgentCommunication(follow_up.into()),
         ]
+    );
+}
+
+#[tokio::test]
+async fn unavailable_pending_work_retains_mail_and_releases_reservation() {
+    let (session, _turn_context, rx) = make_session_and_context_with_rx().await;
+    {
+        let mut state = session.state.lock().await;
+        Arc::make_mut(&mut state.session_configuration.step_settings).approvals_reviewer =
+            ApprovalsReviewer::AutoReview;
+    }
+    let communication = InterAgentCommunication::new(
+        AgentPath::try_from("/root/worker").expect("valid worker path"),
+        AgentPath::root(),
+        Vec::new(),
+        "queued follow-up".to_string(),
+        /*trigger_turn*/ true,
+    );
+    session
+        .input_queue
+        .enqueue_mailbox_communication(communication.clone().into(), Default::default())
+        .await;
+    let history_before = session.clone_history().await.annotated_items().to_vec();
+    let environments = session.services.turn_environments.selections();
+    let published_model = session.services.thread_extension_data.get::<ModelInfo>();
+    session
+        .maybe_start_turn_for_pending_work_with_sub_id("refused-pending-work".to_string())
+        .await;
+    assert!(session.active_turn.lock().await.is_none());
+    assert_eq!(
+        session.clone_history().await.annotated_items(),
+        &history_before
+    );
+    assert_eq!(
+        session.services.turn_environments.selections(),
+        environments
+    );
+    assert_eq!(
+        session.services.thread_extension_data.get::<ModelInfo>(),
+        published_model
+    );
+    assert!(session.input_queue.has_trigger_turn_mailbox_items().await);
+    assert_eq!(
+        session.input_queue.drain_mailbox_input_items().await.0,
+        vec![TurnInput::InterAgentCommunication(communication.into())]
+    );
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|event| event.id == "refused-pending-work")
+        .collect();
+    assert!(
+        matches!(events.as_slice(), [Event { msg: EventMsg::Error(error), .. }]
+        if error.message.contains("automatic approval review is unavailable"))
     );
 }
 

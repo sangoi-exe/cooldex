@@ -93,9 +93,6 @@ pub(super) async fn run_main_inner(
         )
     };
 
-    cli.shared
-        .take_auto_review_config_overrides(&mut cli.config_overrides);
-
     // Map the legacy --search flag to the canonical web_search mode.
     let overrides_before_search = cli.config_overrides.raw_overrides.len();
     if cli.web_search {

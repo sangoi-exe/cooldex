@@ -3111,7 +3111,9 @@ def build_plan(
                 + ", ".join(omitted_wsl)
             )
         elif not selected_wsl_filters:
-            selection.warnings.append("Focused runtime selection omits WSL runtime tests")
+            selection.warnings.append(
+                "Focused runtime selection omits WSL runtime tests"
+            )
         if not selected_python_tests:
             selection.warnings.append(
                 "Focused runtime selection omits Python unittest runtime tests"

@@ -123,12 +123,12 @@ impl ResolvedStepSettings {
     pub(super) async fn apply_update(
         &self,
         update: &StepSettingsUpdate,
-        constraints: &StepSettingsConstraints<'_>,
+        requirements: &ConfigRequirements,
         models_manager: &dyn ModelsManager,
         overrides: &ModelInfoOverrides,
         features: &Features,
     ) -> ConstraintResult<Self> {
-        let selected = self.selected.apply(update, constraints)?;
+        let selected = self.selected.apply(update, requirements)?;
         let model_info =
             if selected.collaboration_mode.model() == self.selected.collaboration_mode.model() {
                 Arc::clone(&self.model_info)
@@ -143,23 +143,13 @@ impl ResolvedStepSettings {
     }
 
     /// Rechecks the retained selection against current managed constraints.
-    pub(super) fn revalidate(
-        &self,
-        constraints: &StepSettingsConstraints<'_>,
-    ) -> ConstraintResult<()> {
-        // TODO: Revisit the split with StepSettings::validate, which does not
-        // check inherited approval values against the supplied managed allow-lists.
-        // Sharing these checks would also make ordinary settings updates stricter
-        // after a requirements refresh.
-        self.selected.validate(constraints)?;
-        constraints
-            .requirements
+    pub(super) fn revalidate(&self, requirements: &ConfigRequirements) -> ConstraintResult<()> {
+        // StepSettings::validate checks the model and reviewer; revalidation
+        // also checks the inherited approval policy against current requirements.
+        self.selected.validate(requirements)?;
+        requirements
             .approval_policy
-            .can_set(&self.approval_policy())?;
-        constraints
-            .requirements
-            .approvals_reviewer
-            .can_set(&self.approvals_reviewer())
+            .can_set(&self.approval_policy())
     }
 
     pub(super) fn telemetry(&self, base: &SessionTelemetry) -> SessionTelemetry {
@@ -226,13 +216,29 @@ pub(crate) struct StepSettingsUpdate {
     pub(crate) approvals_reviewer: Option<ApprovalsReviewer>,
 }
 
-/// Constraints used when applying and validating a candidate settings version.
-/// Each caller supplies the permissions of the target environment selection.
-pub(crate) struct StepSettingsConstraints<'a> {
-    pub(crate) requirements: &'a ConfigRequirements,
-    pub(crate) guardian_approval_enabled: bool,
-    pub(crate) trusted_guardian_reviewer: bool,
-    pub(crate) has_full_disk_write_access: bool,
+// Merge-safety anchor: protected models and reviewer requirements refuse live use instead of silently enabling automatic review.
+/// Refuses settings that require the unavailable automatic approval reviewer.
+pub(crate) fn validate_live_approval_review(
+    requirements: &ConfigRequirements,
+    model: &str,
+    approvals_reviewer: ApprovalsReviewer,
+) -> ConstraintResult<()> {
+    if requirements.auto_review_required_for_model(model) {
+        return Err(ConstraintError::AutoReviewRequired {
+            model: model.to_string(),
+        });
+    }
+
+    if requirements
+        .approvals_reviewer
+        .can_set(&ApprovalsReviewer::User)
+        .is_err()
+        || approvals_reviewer == ApprovalsReviewer::AutoReview
+    {
+        return Err(ConstraintError::AutomaticReviewUnavailable);
+    }
+
+    Ok(())
 }
 
 impl StepSettings {
@@ -248,12 +254,11 @@ impl StepSettings {
             .await
     }
 
-    /// Applies edits and validates the result against the supplied constraints.
-    /// Callers must supply the constraints of the proposed target environment.
+    /// Applies edits and validates the result against the supplied requirements.
     pub(crate) fn apply(
         &self,
         update: &StepSettingsUpdate,
-        constraints: &StepSettingsConstraints<'_>,
+        requirements: &ConfigRequirements,
     ) -> ConstraintResult<Self> {
         let mut next = self.clone();
         next.collaboration_mode = update.collaboration_mode.clone().unwrap_or_else(|| {
@@ -284,56 +289,19 @@ impl StepSettings {
             next.approval_policy.set(approval_policy)?;
         }
         if let Some(approvals_reviewer) = update.approvals_reviewer {
-            constraints
-                .requirements
-                .approvals_reviewer
-                .can_set(&approvals_reviewer)?;
             next.approvals_reviewer = approvals_reviewer;
         }
-        if !constraints.trusted_guardian_reviewer
-            && self.collaboration_mode.model() != next.collaboration_mode.model()
-            && constraints
-                .requirements
-                .auto_review_required_for_model(next.collaboration_mode.model())
-            && update.approvals_reviewer.is_none()
-        {
-            constraints
-                .requirements
-                .approvals_reviewer
-                .can_set(&ApprovalsReviewer::AutoReview)?;
-            next.approvals_reviewer = ApprovalsReviewer::AutoReview;
-        }
-        next.validate(constraints)?;
+        next.validate(requirements)?;
         Ok(next)
     }
 
     /// Checks directly constructed settings or rechecks changed constraints.
-    pub(super) fn validate(
-        &self,
-        constraints: &StepSettingsConstraints<'_>,
-    ) -> ConstraintResult<()> {
-        if constraints.trusted_guardian_reviewer {
-            return Ok(());
-        }
-
-        let model = self.collaboration_mode.model();
-        if !constraints
-            .requirements
-            .auto_review_required_for_model(model)
-        {
-            return Ok(());
-        }
-
-        if self.approvals_reviewer == ApprovalsReviewer::AutoReview
-            && !constraints.has_full_disk_write_access
-            && constraints.guardian_approval_enabled
-        {
-            return Ok(());
-        }
-
-        Err(ConstraintError::AutoReviewRequired {
-            model: model.to_string(),
-        })
+    pub(super) fn validate(&self, requirements: &ConfigRequirements) -> ConstraintResult<()> {
+        validate_live_approval_review(
+            requirements,
+            self.collaboration_mode.model(),
+            self.approvals_reviewer,
+        )
     }
 }
 

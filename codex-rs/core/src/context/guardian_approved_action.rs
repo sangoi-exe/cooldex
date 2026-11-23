@@ -12,6 +12,7 @@ pub(crate) struct GuardianApprovedAction {
 impl GuardianApprovedAction {
     pub(crate) const KIND: &str = "guardian.approved_action";
 
+    #[cfg(test)]
     pub(crate) fn new(approved_action_json: String) -> Self {
         Self {
             approved_action_json,

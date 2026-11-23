@@ -16,16 +16,6 @@ use toml::Table;
 use toml::Value as TomlValue;
 
 #[test]
-fn guardian_transcript_mode_rejects_invalid_values() {
-    for input in [
-        "[guardianv2]\ntranscript_mode = 'xml'",
-        "[guardianv2]\ntranscript_mode = true",
-    ] {
-        assert!(toml::from_str::<FeaturesToml>(input).is_err());
-    }
-}
-
-#[test]
 fn sleep_tool_config_rejects_unknown_mode() {
     assert!(toml::from_str::<FeaturesToml>("[sleep_tool]\nmode = 'off'").is_err());
 }
@@ -229,15 +219,24 @@ fn code_mode_host_feature_config_preserves_boolean_toggle() {
 }
 
 #[test]
-fn guardian_v2_feature_config_preserves_boolean_toggle() {
-    let features: FeaturesToml =
-        toml::from_str("guardianv2 = true").expect("Guardian v2 boolean should deserialize");
-
-    assert_eq!(features.guardianv2, Some(FeatureToml::Enabled(true)));
-    assert_eq!(
-        features.entries(),
-        BTreeMap::from([("guardianv2".to_owned(), true)])
-    );
+fn retired_guardian_evaluator_features_are_not_registered() {
+    for key in [
+        "guardianv2",
+        "guardianv2.thread_context",
+        "guardianv2_decisions_comparison",
+        "guardian_recorded_items",
+        "guardian_native_multi_agent_history",
+        "guardian_trust_orchestrator_connectors",
+        "guardian_denial_reconsideration",
+        "guardian_enhanced_node_repl_transcripts",
+        "guardian_node_repl_transcript_images",
+        "guardian_conversation_history_tools",
+        "guardian_ext",
+    ] {
+        assert_eq!(feature_for_key(key), None, "{key}");
+        assert!(!crate::is_known_feature_key(key), "{key}");
+    }
+    assert!(toml::from_str::<FeaturesToml>("[guardianv2]\nenabled = true").is_err());
 }
 
 #[test]
@@ -274,195 +273,6 @@ fn guardian_v3_feature_config_resolves_base_and_profile_toggles() {
             FeatureOverrides::default(),
         );
         assert_eq!(features.enabled(Feature::GuardianV3), enabled);
-    }
-}
-
-#[test]
-fn guardian_thread_context_is_ignored_with_a_migration_notice() {
-    let enabled_context = "[guardianv2]\nthread_context = true";
-    let disabled_context = "[guardianv2]\nthread_context = false";
-    for (base, profile, deprecated) in [
-        ("", "", false),
-        ("guardianv2 = false", "", false),
-        (disabled_context, "", true),
-        (enabled_context, "", true),
-        (enabled_context, disabled_context, true),
-        (disabled_context, enabled_context, true),
-        (
-            "[guardianv2]\nenabled = false\nthread_context = true",
-            "",
-            true,
-        ),
-    ] {
-        let base = toml::from_str::<FeaturesToml>(base).expect("base features");
-        let profile = toml::from_str::<FeaturesToml>(profile).expect("profile features");
-        let features = Features::from_sources(
-            FeatureConfigSource {
-                features: Some(&base),
-                ..Default::default()
-            },
-            FeatureConfigSource {
-                features: Some(&profile),
-                ..Default::default()
-            },
-            FeatureOverrides::default(),
-        );
-        assert_eq!(
-            features
-                .legacy_feature_usages()
-                .map(|usage| usage.alias.as_str())
-                .collect::<Vec<_>>(),
-            if deprecated {
-                vec!["features.guardianv2.thread_context"]
-            } else {
-                Vec::new()
-            },
-        );
-    }
-}
-
-#[test]
-fn guardian_v2_feature_config_deserializes_classifier_and_transcript_settings() {
-    let features: FeaturesToml = toml::from_str(
-        r#"
-[guardianv2]
-enabled = true
-free_guardian = true
-persist_scores = true
-classifier_instructions = "Review this action"
-review_threshold = 0.65
-max_tool_call_lag = 2
-async_classifier_conversation_token_limit = 120000
-reasoning_effort = "minimal"
-max_action_tokens = 512
-max_classifier_instruction_tokens = 256
-reuse_parent_compaction = false
-max_parent_compaction_tokens = 384
-
-[guardianv2.review_scope]
-computer_use_only = true
-sandboxed_exec_commands = true
-
-[guardianv2.transcript]
-sources = ["tool_outputs", "reasoning"]
-include_images = true
-max_message_entry_tokens = 128
-max_tool_entry_tokens = 128
-max_message_transcript_tokens = 512
-max_tool_transcript_tokens = 256
-max_recent_non_user_entries = 12
-"#,
-    )
-    .expect("Guardian v2 settings should deserialize");
-
-    assert_eq!(
-        features.guardianv2,
-        Some(FeatureToml::Config(crate::GuardianV2ConfigToml {
-            transcript_mode: None,
-            async_classifier_mode: None,
-            async_classifier_conversation_token_limit: Some(120_000),
-            enabled: Some(true),
-            free_guardian: Some(true),
-            thread_context: None,
-            persist_scores: Some(true),
-            classifier_instructions: Some("Review this action".to_owned()),
-            review_threshold: Some(0.65),
-            max_tool_call_lag: Some(2),
-            reasoning_effort: Some(codex_protocol::openai_models::ReasoningEffort::Minimal),
-            max_action_tokens: Some(512),
-            max_classifier_instruction_tokens: Some(256),
-            reuse_parent_compaction: Some(false),
-            max_parent_compaction_tokens: Some(384),
-            review_scope: Some(crate::GuardianV2ReviewScopeConfigToml {
-                computer_use_only: Some(true),
-                sandboxed_exec_commands: Some(true),
-            }),
-            transcript: Some(crate::GuardianV2TranscriptConfigToml {
-                sources: Some(vec![
-                    crate::GuardianV2TranscriptSource::ToolOutputs,
-                    crate::GuardianV2TranscriptSource::Reasoning,
-                ]),
-                include_images: Some(true),
-                max_message_entry_tokens: Some(128),
-                max_tool_entry_tokens: Some(128),
-                max_message_transcript_tokens: Some(512),
-                max_tool_transcript_tokens: Some(256),
-                max_recent_non_user_entries: Some(12),
-            }),
-        }))
-    );
-    assert_eq!(
-        features.entries(),
-        BTreeMap::from([("guardianv2".to_owned(), true)])
-    );
-}
-
-#[test]
-fn guardian_v2_feature_config_rejects_invalid_settings() {
-    for setting in [
-        "max_action_tokens",
-        "max_classifier_instruction_tokens",
-        "max_parent_compaction_tokens",
-        "transcript.max_message_entry_tokens",
-        "transcript.max_tool_entry_tokens",
-        "transcript.max_message_transcript_tokens",
-        "transcript.max_tool_transcript_tokens",
-    ] {
-        for value in [99, 100_001] {
-            let settings = format!("[guardianv2]\n{setting} = {value}");
-            assert!(
-                toml::from_str::<FeaturesToml>(&settings).is_err(),
-                "out-of-range Guardian v2 setting should fail: {setting} = {value}"
-            );
-        }
-    }
-
-    for settings in [
-        "review_threshold = -0.1",
-        "review_threshold = 1.1",
-        "review_threshold = nan",
-        "async_classifier_conversation_token_limit = 0",
-        "transcript.max_recent_non_user_entries = 0",
-        "transcript.max_message_entry_tokens = 200\ntranscript.max_message_transcript_tokens = 100",
-        "transcript.max_tool_entry_tokens = 200\ntranscript.max_tool_transcript_tokens = 100",
-    ] {
-        assert!(
-            toml::from_str::<FeaturesToml>(&format!("[guardianv2]\n{settings}")).is_err(),
-            "invalid Guardian v2 settings should fail: {settings}"
-        );
-    }
-}
-
-#[test]
-fn guardian_v2_feature_config_accepts_boundary_values() {
-    for (threshold, tokens) in [(0.0, 100), (1.0, 100_000)] {
-        let features: FeaturesToml = toml::from_str(&format!(
-            "[guardianv2]\n\
-             review_threshold = {threshold:.1}\n\
-             max_action_tokens = {tokens}\n\
-             max_classifier_instruction_tokens = {tokens}\n\
-             max_parent_compaction_tokens = {tokens}\n\
-             [guardianv2.transcript]\n\
-             max_message_entry_tokens = {tokens}\n\
-             max_tool_entry_tokens = {tokens}\n\
-             max_message_transcript_tokens = {tokens}\n\
-             max_tool_transcript_tokens = {tokens}\n\
-             max_recent_non_user_entries = 1"
-        ))
-        .expect("Guardian v2 boundary settings should deserialize");
-
-        assert!(matches!(features.guardianv2, Some(FeatureToml::Config(_))));
-    }
-
-    for setting in [
-        "max_message_transcript_tokens",
-        "max_tool_transcript_tokens",
-    ] {
-        let features: FeaturesToml =
-            toml::from_str(&format!("[guardianv2.transcript]\n{setting} = 100"))
-                .expect("partial Guardian v2 transcript settings should deserialize");
-
-        assert!(matches!(features.guardianv2, Some(FeatureToml::Config(_))));
     }
 }
 

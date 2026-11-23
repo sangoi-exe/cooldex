@@ -20,7 +20,6 @@ use codex_config::RequirementSource;
 use codex_config::Sourced;
 use codex_config::config_toml::AgentRoleToml;
 use codex_config::config_toml::AgentsToml;
-use codex_config::config_toml::AutoReviewToml;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::ExperimentalRequestUserInput;
 use codex_config::config_toml::ProjectConfig;
@@ -9171,20 +9170,18 @@ async fn loads_post_compact_recovery_instructions() -> std::io::Result<()> {
 }
 
 #[tokio::test]
-async fn load_config_uses_requirements_guardian_policy_config() -> std::io::Result<()> {
+async fn managed_guardian_policy_text_remains_in_requirements() -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
     let config_layer_stack = ConfigLayerStack::new(
         Vec::new(),
         Default::default(),
         codex_config::ConfigRequirementsToml {
-            guardian_policy_config: Some(
-                "  Use the workspace-managed guardian policy.  ".to_string(),
-            ),
+            guardian_policy_config: Some("  Managed policy.  ".to_string()),
+            guardian_extra_policy: Some("  Managed extra policy.  ".to_string()),
             ..Default::default()
         },
     )
     .map_err(std::io::Error::other)?;
-
     let config = Config::load_config_with_layer_stack(
         LOCAL_FS.as_ref(),
         ConfigToml::default(),
@@ -9197,267 +9194,17 @@ async fn load_config_uses_requirements_guardian_policy_config() -> std::io::Resu
     )
     .await?;
 
-    assert_eq!(
-        config.guardian_policy_config.as_deref(),
-        Some("Use the workspace-managed guardian policy.")
-    );
-
-    Ok(())
-}
-
-#[test]
-fn config_toml_deserializes_auto_review_policy_and_template() {
-    let cfg = toml::from_str::<ConfigToml>(
-        r#"
-[auto_review]
-policy = "Use the user-configured guardian policy."
-extra_policy = "Use the user-configured additional policy."
-experimental_policy_template = "Configured template: {{ tenant_policy_config }}"
-"#,
-    )
-    .expect("TOML deserialization should succeed");
-
-    let auto_review = cfg.auto_review.as_ref().expect("auto-review config");
+    let requirements = config.config_layer_stack.requirements_toml();
     assert_eq!(
         (
-            auto_review.policy.as_deref(),
-            auto_review.extra_policy.as_deref(),
-            auto_review.experimental_policy_template.as_deref(),
+            requirements.guardian_policy_config.as_deref(),
+            requirements.guardian_extra_policy.as_deref(),
         ),
         (
-            Some("Use the user-configured guardian policy."),
-            Some("Use the user-configured additional policy."),
-            Some("Configured template: {{ tenant_policy_config }}"),
+            Some("  Managed policy.  "),
+            Some("  Managed extra policy.  ")
         )
     );
-}
-
-#[test_case::test_case("", codex_protocol::TranscriptFormat::Line; "default_line")]
-#[test_case::test_case("[guardianv2]\ntranscript_mode = 'line'", codex_protocol::TranscriptFormat::Line; "explicit_line")]
-#[test_case::test_case("[guardianv2]\ntranscript_mode = 'json'", codex_protocol::TranscriptFormat::Json; "explicit_json")]
-#[test_case::test_case("[guardianv2]\nasync_classifier_mode = 'snapshot'", codex_protocol::TranscriptFormat::Line; "legacy_snapshot")]
-#[test_case::test_case("[guardianv2]\nasync_classifier_mode = 'conversation'", codex_protocol::TranscriptFormat::Line; "legacy_conversation")]
-#[tokio::test]
-async fn load_config_uses_auto_review_guardian_policy_config_and_template(
-    features: &str,
-    expected_mode: codex_protocol::TranscriptFormat,
-) -> std::io::Result<()> {
-    let codex_home = TempDir::new()?;
-    let cfg = ConfigToml {
-        features: Some(toml::from_str(features).unwrap()),
-        auto_review: Some(AutoReviewToml {
-            timeout_ms: None,
-            circuit_break_action: None,
-            policy: Some("  Use the user-configured guardian policy.  ".to_string()),
-            extra_policy: Some("  Use the user-configured additional policy.  ".to_string()),
-            experimental_policy_template: Some(
-                "  Configured template: {{ tenant_policy_config }}  ".to_string(),
-            ),
-            experimental_conversation_history_prompt: None,
-            experimental_denial_reconsideration_prompt: Some(
-                "  Reconsider this review carefully.  ".to_owned(),
-            ),
-            conversation_history_max_output_tokens: None,
-        }),
-        ..Default::default()
-    };
-
-    let config = Config::load_from_base_config_with_overrides(
-        cfg,
-        ConfigOverrides {
-            cwd: Some(codex_home.path().to_path_buf()),
-            ..Default::default()
-        },
-        codex_home.abs(),
-    )
-    .await?;
-
-    assert_eq!(
-        (
-            config.guardian_transcript_mode,
-            config.guardian_policy_config.as_deref(),
-            config.guardian_extra_policy.as_deref(),
-            config.guardian_policy_template.as_deref(),
-            config.guardian_denial_reconsideration_prompt.as_deref(),
-        ),
-        (
-            expected_mode,
-            Some("Use the user-configured guardian policy."),
-            Some("Use the user-configured additional policy."),
-            Some("Configured template: {{ tenant_policy_config }}"),
-            Some("Reconsider this review carefully."),
-        )
-    );
-
-    assert_eq!(
-        config.startup_warnings.iter().any(|warning| warning
-            .contains("`[features.guardianv2].async_classifier_mode` is deprecated and ignored.")),
-        features.contains("async_classifier_mode"),
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn load_config_rejects_oversized_guardian_reconsideration_prompt() -> std::io::Result<()> {
-    let codex_home = TempDir::new()?;
-    let cfg = ConfigToml {
-        auto_review: Some(AutoReviewToml {
-            experimental_denial_reconsideration_prompt: Some("é".repeat(501)),
-            ..Default::default()
-        }),
-        ..Default::default()
-    };
-    let error = Config::load_from_base_config_with_overrides(
-        cfg,
-        ConfigOverrides {
-            cwd: Some(codex_home.path().to_path_buf()),
-            ..Default::default()
-        },
-        codex_home.abs(),
-    )
-    .await
-    .unwrap_err();
-    assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
-    assert_eq!(
-        error.to_string(),
-        "auto_review.experimental_denial_reconsideration_prompt exceeds 1,000 UTF-8 bytes"
-    );
-    Ok(())
-}
-
-#[tokio::test]
-async fn requirements_guardian_policy_beats_auto_review() -> std::io::Result<()> {
-    let codex_home = TempDir::new()?;
-    for (managed_extra, expected_extra) in [
-        (
-            Some("  Use the managed additional policy.  "),
-            "Use the managed additional policy.",
-        ),
-        (Some("   "), "Use the user-configured additional policy."),
-        (None, "Use the user-configured additional policy."),
-    ] {
-        let config_layer_stack = ConfigLayerStack::new(
-            Vec::new(),
-            Default::default(),
-            codex_config::ConfigRequirementsToml {
-                guardian_policy_config: Some("Use the managed guardian policy.".to_string()),
-                guardian_extra_policy: managed_extra.map(str::to_owned),
-                ..Default::default()
-            },
-        )
-        .map_err(std::io::Error::other)?;
-        let cfg = ConfigToml {
-            auto_review: Some(AutoReviewToml {
-                timeout_ms: None,
-                circuit_break_action: None,
-                policy: Some("Use the user-configured guardian policy.".to_string()),
-                extra_policy: Some("Use the user-configured additional policy.".to_string()),
-                experimental_policy_template: None,
-                experimental_conversation_history_prompt: None,
-                experimental_denial_reconsideration_prompt: None,
-                conversation_history_max_output_tokens: None,
-            }),
-            ..Default::default()
-        };
-
-        let config = Config::load_config_with_layer_stack(
-            LOCAL_FS.as_ref(),
-            cfg,
-            ConfigOverrides {
-                cwd: Some(codex_home.path().to_path_buf()),
-                ..Default::default()
-            },
-            codex_home.abs(),
-            config_layer_stack,
-        )
-        .await?;
-
-        assert_eq!(
-            (
-                config.guardian_policy_config.as_deref(),
-                config.guardian_extra_policy.as_deref(),
-            ),
-            (
-                Some("Use the managed guardian policy."),
-                Some(expected_extra),
-            )
-        );
-    }
-    Ok(())
-}
-
-#[tokio::test]
-async fn load_config_ignores_empty_auto_review_guardian_policy_config() -> std::io::Result<()> {
-    let codex_home = TempDir::new()?;
-    let cfg = ConfigToml {
-        auto_review: Some(AutoReviewToml {
-            timeout_ms: None,
-            circuit_break_action: None,
-            policy: Some("   ".to_string()),
-            extra_policy: Some("   ".to_string()),
-            experimental_policy_template: None,
-            experimental_conversation_history_prompt: Some(String::new()),
-            experimental_denial_reconsideration_prompt: Some("  ".to_owned()),
-            conversation_history_max_output_tokens: None,
-        }),
-        ..Default::default()
-    };
-
-    let config = Config::load_from_base_config_with_overrides(
-        cfg,
-        ConfigOverrides {
-            cwd: Some(codex_home.path().to_path_buf()),
-            ..Default::default()
-        },
-        codex_home.abs(),
-    )
-    .await?;
-
-    assert_eq!(
-        (
-            config.guardian_policy_config,
-            config.guardian_extra_policy,
-            config.guardian_conversation_history_prompt,
-            config.guardian_denial_reconsideration_prompt,
-        ),
-        (None, None, None, None)
-    );
-
-    Ok(())
-}
-
-#[tokio::test]
-async fn load_config_ignores_empty_requirements_guardian_policy_config() -> std::io::Result<()> {
-    let codex_home = TempDir::new()?;
-    let config_layer_stack = ConfigLayerStack::new(
-        Vec::new(),
-        Default::default(),
-        codex_config::ConfigRequirementsToml {
-            guardian_policy_config: Some("   ".to_string()),
-            guardian_extra_policy: Some("   ".to_string()),
-            ..Default::default()
-        },
-    )
-    .map_err(std::io::Error::other)?;
-
-    let config = Config::load_config_with_layer_stack(
-        LOCAL_FS.as_ref(),
-        ConfigToml::default(),
-        ConfigOverrides {
-            cwd: Some(codex_home.path().to_path_buf()),
-            ..Default::default()
-        },
-        codex_home.abs(),
-        config_layer_stack,
-    )
-    .await?;
-
-    assert_eq!(
-        (config.guardian_policy_config, config.guardian_extra_policy),
-        (None, None)
-    );
-
     Ok(())
 }
 
@@ -12739,7 +12486,6 @@ shell_tool = false
 }
 
 #[test_case::test_case(Feature::Personality; "personality")]
-#[test_case::test_case(Feature::GuardianThreadContext; "guardian thread context")]
 #[test_case::test_case(Feature::DaemonAutoStart; "daemon auto start")]
 #[test_case::test_case(Feature::Worktrees; "worktrees")]
 #[test_case::test_case(Feature::RealtimeConversation; "realtime conversation")]
@@ -12935,7 +12681,7 @@ async fn approvals_reviewer_can_be_set_in_config_without_guardian_approval() -> 
 }
 
 #[tokio::test]
-async fn requirements_disallowing_default_approvals_reviewer_falls_back_to_required_default()
+async fn requirements_disallowing_default_approvals_reviewer_preserve_default()
 -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
 
@@ -12949,13 +12695,16 @@ async fn requirements_disallowing_default_approvals_reviewer_falls_back_to_requi
         .build()
         .await?;
 
-    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::User);
+    let reviewers = &config.config_layer_stack.requirements().approvals_reviewer;
+    assert!(reviewers.can_set(&ApprovalsReviewer::User).is_err());
+    assert!(reviewers.can_set(&ApprovalsReviewer::AutoReview).is_ok());
     Ok(())
 }
 
 #[tokio::test]
-async fn root_approvals_reviewer_falls_back_when_disallowed_by_requirements() -> std::io::Result<()>
-{
+async fn root_approvals_reviewer_is_preserved_when_disallowed_by_requirements()
+-> std::io::Result<()> {
     let codex_home = TempDir::new()?;
     std::fs::write(
         codex_home.path().join(CONFIG_TOML_FILE),
@@ -12974,12 +12723,12 @@ async fn root_approvals_reviewer_falls_back_when_disallowed_by_requirements() ->
         .build()
         .await?;
 
-    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::User);
     assert!(
-        config.startup_warnings.iter().any(|warning| {
-            warning
-                .contains("Configured value for `approvals_reviewer` is disallowed by requirements")
-        }),
+        config
+            .startup_warnings
+            .iter()
+            .all(|warning| !warning.contains("approvals_reviewer")),
         "{:?}",
         config.startup_warnings
     );
@@ -12987,7 +12736,7 @@ async fn root_approvals_reviewer_falls_back_when_disallowed_by_requirements() ->
 }
 
 #[tokio::test]
-async fn profile_approvals_reviewer_falls_back_when_disallowed_by_requirements()
+async fn profile_approvals_reviewer_is_preserved_when_disallowed_by_requirements()
 -> std::io::Result<()> {
     let codex_home = TempDir::new()?;
     let selected_config = codex_home.path().join("default.config.toml");
@@ -13013,7 +12762,51 @@ async fn profile_approvals_reviewer_falls_back_when_disallowed_by_requirements()
         .build()
         .await?;
 
-    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::User);
+    Ok(())
+}
+
+#[tokio::test]
+async fn approvals_reviewer_preserves_config_and_typed_override_with_requirements()
+-> std::io::Result<()> {
+    let codex_home = TempDir::new()?;
+    for (configured, typed_override, expected) in [
+        ("guardian_subagent", None, ApprovalsReviewer::AutoReview),
+        (
+            "guardian_subagent",
+            Some(ApprovalsReviewer::User),
+            ApprovalsReviewer::User,
+        ),
+        (
+            "user",
+            Some(ApprovalsReviewer::AutoReview),
+            ApprovalsReviewer::AutoReview,
+        ),
+    ] {
+        std::fs::write(
+            codex_home.path().join(CONFIG_TOML_FILE),
+            format!("approvals_reviewer = \"{configured}\"\n"),
+        )?;
+        let config = ConfigBuilder::without_managed_config_for_tests()
+            .codex_home(codex_home.path().to_path_buf())
+            .fallback_cwd(Some(codex_home.path().to_path_buf()))
+            .harness_overrides(ConfigOverrides {
+                approvals_reviewer: typed_override,
+                ..Default::default()
+            })
+            .cloud_config_bundle(
+                CloudConfigBundleFixture::loader_with_enterprise_requirement(
+                    r#"allowed_approvals_reviewers = ["user"]"#,
+                ),
+            )
+            .build()
+            .await?;
+
+        assert_eq!(config.approvals_reviewer, expected);
+        let reviewers = &config.config_layer_stack.requirements().approvals_reviewer;
+        assert!(reviewers.can_set(&ApprovalsReviewer::User).is_ok());
+        assert!(reviewers.can_set(&ApprovalsReviewer::AutoReview).is_err());
+    }
     Ok(())
 }
 

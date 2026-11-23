@@ -16,8 +16,12 @@ pub enum ConstraintError {
         requirement_source: RequirementSource,
     },
 
-    #[error("To use model `{model}`, you need to use auto review.")]
+    // Merge-safety anchor: retired automatic review errors must not suggest it is available.
+    #[error("model `{model}` requires automatic approval review, which is unavailable")]
     AutoReviewRequired { model: String },
+
+    #[error("automatic approval review is unavailable")]
+    AutomaticReviewUnavailable,
 
     #[error("field `{field_name}` cannot be empty")]
     EmptyField { field_name: String },

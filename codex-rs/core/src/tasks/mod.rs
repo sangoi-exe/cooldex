@@ -37,6 +37,7 @@ use crate::session::turn::McpStartupRequirements;
 use crate::session::turn::run_hooks_and_record_inputs;
 use crate::session::turn_context::NewTurnContextOptions;
 use crate::session::turn_context::TurnContext;
+use crate::session::turn_context::TurnContextBuildError;
 use crate::state::ActiveTurn;
 use crate::state::RunningTask;
 use crate::state::TaskKind;
@@ -53,6 +54,7 @@ use codex_otel::TURN_UNIFIED_EXEC_RUNNING_PROCESSES_METRIC;
 use codex_otel::auth_storage::AuthStorageOriginator;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ErrorEvent;
+use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
@@ -627,7 +629,35 @@ impl Session {
             .await
         {
             Ok(turn_context) => turn_context,
-            Err(error) => {
+            // Merge-safety anchor: unavailable review leaves original pending mail unclaimed while releasing only this unopened reservation.
+            Err(TurnContextBuildError::LiveApprovalReview(error)) => {
+                let released = {
+                    let mut active = self.active_turn.lock().await;
+                    if active.as_ref().is_some_and(|turn| {
+                        turn.task.is_none()
+                            && turn.reserved_turn_id.as_deref() == Some(sub_id.as_str())
+                            && Arc::ptr_eq(&turn.turn_state, &turn_state)
+                    }) {
+                        *active = None;
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if released {
+                    self.send_event_raw(Event {
+                        id: sub_id,
+                        rollout_origin: None,
+                        msg: EventMsg::Error(error.to_error_event(None)),
+                    })
+                    .await;
+                }
+                return;
+            }
+            Err(TurnContextBuildError::RecipientPolicy {
+                turn_context,
+                error,
+            }) => {
                 let input = {
                     let active = self.active_turn.lock().await;
                     if let Some(turn) = active.as_ref().filter(|turn| {
@@ -646,8 +676,7 @@ impl Session {
                     }
                 };
                 let Some(input) = input else {
-                    error
-                        .turn_context
+                    turn_context
                         .turn_metadata_state
                         .cancel_git_enrichment_task();
                     return;
@@ -655,17 +684,16 @@ impl Session {
                 // Merge-safety anchor: rejected recipient policy records the claimed original mail through native input hooks without starting a task.
                 let _ = run_hooks_and_record_inputs(
                     self,
-                    &error.turn_context,
-                    &error.turn_context.capture_current_model_info(),
+                    &turn_context,
+                    &turn_context.capture_current_model_info(),
                     &input,
                     PersistContext::Standard,
                 )
                 .await;
-                let error_event = error.error.to_error_event(None);
-                self.send_event(&error.turn_context, EventMsg::Error(error_event.clone()))
+                let error_event = error.to_error_event(None);
+                self.send_event(&turn_context, EventMsg::Error(error_event.clone()))
                     .await;
-                error
-                    .turn_context
+                turn_context
                     .turn_metadata_state
                     .cancel_git_enrichment_task();
                 {
@@ -679,9 +707,9 @@ impl Session {
                     }
                 }
                 // Merge-safety anchor: a rejected V2 child never starts a task, so emit its one terminal outcome here through the normal Session owner after mail recording and reservation cleanup.
-                if error.turn_context.multi_agent_version == MultiAgentVersion::V2
+                if turn_context.multi_agent_version == MultiAgentVersion::V2
                     && matches!(
-                        &error.turn_context.session_source,
+                        &turn_context.session_source,
                         SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
                             agent_path: Some(_),
                             ..
@@ -689,7 +717,7 @@ impl Session {
                     )
                 {
                     self.notify_parent_of_terminal_status(
-                        &error.turn_context,
+                        &turn_context,
                         AgentStatus::Errored(error_event.message),
                         error_event.codex_error_info,
                     )

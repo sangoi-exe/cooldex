@@ -4,9 +4,13 @@ use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use codex_app_server_protocol::AdditionalContextEntry;
 use codex_app_server_protocol::AdditionalContextKind;
+use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
+use codex_app_server_protocol::JSONRPCRequest;
 use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ThreadApproveGuardianDeniedActionParams;
+use codex_app_server_protocol::ThreadGuardianReviewParams;
 use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadInjectItemsParams;
 use codex_app_server_protocol::ThreadInjectItemsResponse;
@@ -28,6 +32,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::GuardianAssessmentEvent;
 use codex_rollout::InitialHistory;
 use codex_rollout::RolloutItem;
 use codex_state::StateRuntime;
@@ -764,41 +769,54 @@ async fn turn_tool_output_retention_preserves_sender_metadata() -> Result<()> {
 }
 
 #[tokio::test]
-async fn guardian_review_returns_the_injected_call_id_when_policy_skips_review() -> Result<()> {
-    let server = responses::start_mock_server().await;
-    let codex_home = TempDir::new()?;
-    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
-    let rules = codex_home.path().join("rules");
-    std::fs::create_dir_all(&rules)?;
-    std::fs::write(
-        rules.join("default.rules"),
-        r#"prefix_rule(pattern=["git", "init", "guardian-skipped"], decision="allow")"#,
-    )?;
+async fn guardian_rpcs_are_unavailable_before_thread_lookup_or_event_parsing() -> Result<()> {
     let mut app = TestAppServer::builder()
-        .with_codex_home(codex_home.path())
-        .build_initialized()
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
         .await?;
-    let start = app
-        .send_thread_start_request_with_auto_env(ThreadStartParams::default())
-        .await?;
-    let ThreadStartResponse { thread, .. } = app.read_response(start).await?;
-    let inject = app
-        .send_thread_inject_items_request(ThreadInjectItemsParams {
-            thread_id: thread.id.clone(),
-            items: vec![json!({
-                "type": "function_call", "name": "exec_command", "call_id": "recorded",
-                "arguments": r#"{"cmd":"git init guardian-skipped"}"#,
-            })],
-        })
-        .await?;
-    let _: ThreadInjectItemsResponse = app.read_response(inject).await?;
-    let review = app
-        .send_raw_request(
-            "thread/guardianReview",
-            Some(json!({"threadId": thread.id})),
+    let thread_id = ThreadId::new().to_string();
+    let denial = json!({
+        "id": "guardian-review",
+        "status": "denied",
+        "action": { "type": "mcp_tool_call", "server": "example", "tool_name": "write" },
+    });
+    let _: GuardianAssessmentEvent = serde_json::from_value(denial.clone())?;
+    let requests = [
+        ClientRequest::ThreadGuardianReview {
+            request_id: RequestId::Integer(0),
+            params: ThreadGuardianReviewParams {
+                thread_id: thread_id.clone(),
+            },
+        },
+        ClientRequest::ThreadApproveGuardianDeniedAction {
+            request_id: RequestId::Integer(0),
+            params: ThreadApproveGuardianDeniedActionParams {
+                thread_id: thread_id.clone(),
+                event: denial,
+            },
+        },
+        ClientRequest::ThreadApproveGuardianDeniedAction {
+            request_id: RequestId::Integer(0),
+            params: ThreadApproveGuardianDeniedActionParams {
+                thread_id,
+                event: Value::Null,
+            },
+        },
+    ];
+
+    for request in requests {
+        let JSONRPCRequest { method, params, .. } =
+            serde_json::from_value(serde_json::to_value(request)?)?;
+        let request_id = app.send_raw_request(&method, params).await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            app.read_stream_until_error_message(RequestId::Integer(request_id)),
         )
-        .await?;
-    let response: Value = app.read_response(review).await?;
-    assert_eq!(response, json!({"callId":"recorded", "assessment":null}));
+        .await??;
+        assert_eq!(error.error.code, -32600, "unexpected error for {method}");
+        assert_eq!(
+            error.error.message, "automatic approval review is unavailable in Cooldex",
+            "unexpected error for {method}"
+        );
+    }
     Ok(())
 }

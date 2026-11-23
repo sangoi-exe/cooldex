@@ -22,6 +22,7 @@ use tokio::sync::oneshot;
 use super::TurnTokenUsage;
 use crate::agent::types::AgentExecutionGuard;
 use crate::codex_thread::TryStartTurnIfIdleRejectionReason;
+use crate::function_tool::FunctionCallError;
 use crate::session::TurnInput;
 use crate::session::TurnInputQueue;
 use crate::session::step_context::StepContext;
@@ -155,7 +156,7 @@ pub(crate) struct AcceptedUserInputResponse {
 }
 
 pub(crate) struct PendingRequestPermissions {
-    pub(crate) tx_response: oneshot::Sender<RequestPermissionsResponse>,
+    pub(crate) tx_response: oneshot::Sender<Result<RequestPermissionsResponse, FunctionCallError>>,
     pub(crate) requested_permissions: RequestPermissionProfile,
     pub(crate) environment: TurnEnvironment,
     /// Background cells can request permissions after a different turn becomes active.

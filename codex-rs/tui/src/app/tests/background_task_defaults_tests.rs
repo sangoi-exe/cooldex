@@ -696,7 +696,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
     let home = tempdir()?;
     std::fs::write(
         home.path().join("config.toml"),
-        "approval_policy = \"never\"\napprovals_reviewer = \"auto_review\"\ndefault_permissions = \":workspace\"\n[permissions.server-only]\nextends = \":read-only\"\n",
+        "approval_policy = \"never\"\napprovals_reviewer = \"user\"\ndefault_permissions = \":workspace\"\n[permissions.server-only]\nextends = \":read-only\"\n",
     )?;
     let server_config = ConfigBuilder::default()
         .codex_home(home.path().into())
@@ -893,7 +893,7 @@ async fn command_center_new_restores_blank_drafts_and_builtin_permissions() -> R
     };
     app.cli_kv_overrides.push((
         "approvals_reviewer".into(),
-        TomlValue::String("auto_review".into()),
+        TomlValue::String("user".into()),
     ));
     let (mut server, requests, proxy) = start_recording_app_server_with_history(
         &app.config,
@@ -1144,7 +1144,7 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
         std::fs::write(
             home.join("config.toml"),
             format!(
-                "approvals_reviewer = \"auto_review\"\nsandbox_mode = \"workspace-write\"\napproval_policy = \"on-request\"\nwindows.sandbox = \"unelevated\"\n[projects.{:?}]\ntrust_level = \"trusted\"\n",
+                "approvals_reviewer = \"user\"\nsandbox_mode = \"workspace-write\"\napproval_policy = \"on-request\"\nwindows.sandbox = \"unelevated\"\n[projects.{:?}]\ntrust_level = \"trusted\"\n",
                 codex_config::loader::project_trust_key(&source),
             ),
         )?;
@@ -1219,8 +1219,6 @@ async fn command_center_new_checkout_and_worktree_preserve_source_and_default_br
             Some("existing-owner".into())
         );
         // Exercise the menu's ordered events, not the separate profile-selection API.
-        app.chat_widget
-            .set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
         Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::OpenPermissionsPopup)).await?;
         tokio::time::timeout(Duration::from_secs(3), async {
             while let Some(event) = events.recv().await {

@@ -1,10 +1,7 @@
+<!-- Merge-safety anchor: managed human checkpoints remain independent of the retired automatic reviewer. -->
 # Managed human command checkpoints (experimental)
 
-A matching managed `requirements.toml` prefix rule with `decision = "prompt-user"`
-requires a fresh human decision, including when the thread uses automatic review.
-Prefix matching, exact-path precedence, and executable mappings stay unchanged. Clients
-supporting this workflow must initialize with `experimentalApi: true` and
-`requiredHumanApproval: true`.
+A matching managed `requirements.toml` prefix rule with `decision = "prompt-user"` requires a fresh human decision. Prefix matching, exact-path precedence, and executable mappings stay unchanged. Clients supporting this workflow must initialize with `experimentalApi: true` and `requiredHumanApproval: true`.
 
 The server sends `item/commandExecution/requestApproval` with `kind: "humanCommand"`,
 a unique `approvalId`, and the command to display. Only `accept`, `decline`, and
@@ -110,14 +107,12 @@ Revisions are equality tokens, not clocks: never compare or merge them across
 threads or hosts. When concurrent responses disagree, refresh with `thread/read`.
 Offscreen threads converge on page refresh.
 
-# Guardian circuit-breaker errors
+<!-- Merge-safety anchor: recognized Guardian RPCs refuse before thread lookup or work rather than restoring the upstream evaluator. -->
+# Automatic approval review
 
-Set `auto_review.circuit_break_action = "strict"` to include `TooManyDenials` in
-`TurnAborted.error` when Guardian reaches its denial limit. App-server exposes it
-as `turn.error.codexErrorInfo = "tooManyDenials"` in notifications and history.
+Automatic Guardian approval review is unavailable in Cooldex. Valid requests to the recognized `thread/guardianReview` and `thread/approveGuardianDeniedAction` RPCs return JSON-RPC error `-32600` before thread lookup or work.
 
-The default, `"default"`, leaves this error unset. Both modes preserve the warning,
-denial limit, and interrupted status; neither emits a separate `Error` event.
+The protocol still represents historical values such as `turn.error.codexErrorInfo = "tooManyDenials"`; they do not imply that new automatic reviews run. The `review/start` operation remains a separate code-review operation.
 
 # Model catalog provider requirements
 
@@ -221,12 +216,10 @@ Clients that used `"detached"` should call `thread/start` and pass the new threa
 to `review/start`. To keep the original conversation history with custom review
 instructions, use `thread/fork` followed by `turn/start`.
 
+<!-- Merge-safety anchor: internal worker protection does not restore a live Guardian reviewer. -->
 # Thread removal
 
-`thread/archive` and `thread/delete` reject attempts to remove a live internal
-worker with JSON-RPC error `-32600`. The worker's owner controls its shutdown.
-For example, a Guardian reviewer remains available to its parent conversation
-after a client tries to archive or delete it.
+`thread/archive` and `thread/delete` reject attempts to remove a live internal worker with JSON-RPC error `-32600`. The worker's owner controls its shutdown.
 
 After the owner releases the worker, its saved conversation can be archived or
 deleted normally. Ordinary client-controlled threads keep their existing behavior.
@@ -575,8 +568,8 @@ Routing compares origins by scheme, host, and effective port, ignoring API paths
 `chatgpt_base_url` must match discovery; if neither provides an origin, `NO_CONSTRAINT` uses the
 configured base URL.
 
+<!-- Merge-safety anchor: Cooldex does not route requests through the retired Guardian v2 classifier. -->
 Responses HTTP (including compaction) and WebSockets wait for discovery and preserve API paths.
-Guardian v2 classifier HTTP and pooled WebSockets use the same routing.
 HTTP redirects are rejected. `us` and `us_cr` set `X-OpenAI-Account-Routing-Override`;
 `NO_CONSTRAINT` omits it.
 

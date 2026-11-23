@@ -2,11 +2,9 @@ use anyhow::Context;
 use anyhow::Result;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
-use codex_core::config::Constrained;
 use codex_features::Feature;
 use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
-use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
@@ -15,7 +13,6 @@ use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::openai_models::ApplyPatchToolType;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::openai_models::ToolMode;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::ThreadSettingsOverrides;
@@ -74,6 +71,15 @@ async fn vertex_credential_file_is_retained_when_refreshing_after_401() -> Resul
         })
         .build_with_auto_env(&server)
         .await?;
+
+    let models = test.thread_manager.get_models_manager().try_list_models()?;
+    insta::assert_debug_snapshot!(
+        "gcp_model_picker",
+        models
+            .iter()
+            .map(|model| (&model.model, model.show_in_picker, model.is_default))
+            .collect::<Vec<_>>()
+    );
 
     test.submit_turn("say hello").await?;
 
@@ -342,80 +348,6 @@ async fn missing_vertex_credentials_explain_how_to_reauthenticate() -> Result<()
 `gcloud auth application-default login` to reauthenticate."
     );
     assert!(response.requests().is_empty());
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn vertex_guardian_requests_use_luna() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = responses::start_mock_server().await;
-    let response = responses::mount_sse_sequence(
-        &server,
-        vec![
-            responses::sse(vec![
-                responses::ev_response_created("parent-tool"),
-                responses::ev_function_call(
-                    "reviewed-tool",
-                    "exec_command",
-                    r#"{"cmd":"true","sandbox_permissions":"require_escalated","justification":"test"}"#,
-                ),
-                responses::ev_completed("parent-tool"),
-            ]),
-            responses::sse(vec![
-                responses::ev_response_created("guardian-review"),
-                responses::ev_assistant_message("guardian", r#"{"outcome":"deny"}"#),
-                responses::ev_completed("guardian-review"),
-            ]),
-            responses::sse(vec![responses::ev_completed("parent-complete")]),
-        ],
-    )
-    .await;
-    let auth_fixture = ProviderAuthCommandFixture::fixed_token("vertex-access-token")?;
-    let mut provider = ModelProviderInfo::create_gcp_provider();
-    provider.base_url = Some(format!("{}/v1", server.uri()));
-    provider.auth = Some(auth_fixture.auth());
-    let test = test_codex()
-        .with_model("gpt-6.1-sol")
-        .with_config(move |config| {
-            config.model_provider_id = GCP_PROVIDER_ID.to_string();
-            config.model_provider = provider;
-            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-        })
-        .build_with_auto_env(&server)
-        .await?;
-
-    let models = test.thread_manager.get_models_manager().try_list_models()?;
-    insta::assert_debug_snapshot!(
-        "gcp_model_picker",
-        models
-            .iter()
-            .map(|model| (&model.model, model.show_in_picker, model.is_default))
-            .collect::<Vec<_>>()
-    );
-
-    test.submit_text_turn("run a command").await?;
-
-    let requests = response.requests();
-    assert_eq!(
-        requests
-            .iter()
-            .map(|request| request.body_json()["model"].clone())
-            .collect::<Vec<_>>(),
-        vec![
-            json!("gpt-6.1-sol"),
-            json!("gpt-6-luna"),
-            json!("gpt-6.1-sol")
-        ]
-    );
-    let guardian_request = &requests[1];
-    assert_eq!(guardian_request.path(), "/v1/responses");
-    assert_eq!(
-        guardian_request.header("authorization").as_deref(),
-        Some("Bearer vertex-access-token")
-    );
 
     Ok(())
 }

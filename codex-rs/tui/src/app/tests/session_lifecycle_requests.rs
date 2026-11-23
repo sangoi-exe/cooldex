@@ -4994,8 +4994,8 @@ async fn changing_directory_preserves_project_trust_permissions_history_and_hook
     app.agent_navigation.upsert(
         child, /*agent_nickname*/ None, /*agent_role*/ None, /*is_closed*/ false,
     );
-    app.set_approvals_reviewer_in_app_and_widget(ApprovalsReviewer::AutoReview);
-    app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::AutoReview);
+    app.set_approvals_reviewer_in_app_and_widget(ApprovalsReviewer::User);
+    app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::User);
     app.runtime_permission_profile_override =
         Some(RuntimePermissionProfileOverride::from_config(&app.config));
     for (path, expected) in [(&failed, 0), (&trusted, 2)] {
@@ -5033,7 +5033,7 @@ async fn changing_directory_preserves_project_trust_permissions_history_and_hook
     let configured = app.primary_session_configured.as_ref().expect("session");
     let source = codex_utils_path_uri::PathUri::from_abs_path(&agents.abs());
     assert!(configured.instruction_source_paths.contains(&source));
-    assert_eq!(configured.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(configured.approvals_reviewer, ApprovalsReviewer::User);
     let earlier_skills_requests = recorded_params(&requests, "skills/list");
     app.submit_active_thread_op(
         &mut server,
@@ -5075,7 +5075,7 @@ async fn changing_directory_preserves_project_trust_permissions_history_and_hook
     let params = &forks[0];
     assert_eq!(params["threadId"], serde_json::json!(original.to_string()));
     assert_eq!(params["cwd"], serde_json::json!(trusted));
-    assert_eq!(params["approvalsReviewer"].as_str(), Some("auto_review"));
+    assert_eq!(params["approvalsReviewer"], serde_json::Value::Null);
     assert_eq!(params["developerInstructions"], "destination policy");
     assert_eq!(params["deferGoalContinuation"], serde_json::json!(true));
     assert_eq!(&params["runtimeWorkspaceRoots"], &json!([trusted]));

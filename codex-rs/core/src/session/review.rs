@@ -1,4 +1,5 @@
 use super::step_settings::ResolvedStepSettings;
+use super::step_settings::validate_live_approval_review;
 use super::*;
 use codex_protocol::openai_models::ModelOrigin;
 
@@ -27,6 +28,20 @@ pub(super) async fn spawn_review_thread(
         .models_manager
         .get_model_info(&model, &config.to_models_manager_config())
         .await;
+    // Merge-safety anchor: independently selected review models must pass live approval-review admission before review work starts.
+    let current_config = sess.get_config().await;
+    if let Err(error) = validate_live_approval_review(
+        current_config.config_layer_stack.requirements(),
+        &review_model_info.slug,
+        parent_turn_context.initial_settings.approvals_reviewer(),
+    ) {
+        sess.send_event(
+            &parent_turn_context,
+            EventMsg::Error(CodexErr::InvalidRequest(error.to_string()).to_error_event(None)),
+        )
+        .await;
+        return;
+    }
     // For reviews, disable web_search and view_image regardless of global settings.
     let mut review_features = sess.features.clone();
     let _ = review_features.disable(Feature::WebSearchRequest);
@@ -82,7 +97,7 @@ pub(super) async fn spawn_review_thread(
                 .or_else(|| config.service_tier.clone()),
         )
     };
-    let auto_review_enabled = crate::guardian::routes_approval_policy_to_guardian(
+    let auto_review_enabled = crate::tools::routes_approval_policy_to_automatic_review(
         per_turn_config.permissions.approval_policy.value(),
         per_turn_config.approvals_reviewer,
     );

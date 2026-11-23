@@ -28,7 +28,6 @@ use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
 use test_case::test_case;
-use wiremock::matchers::body_partial_json;
 
 const SERVER: &str = r#"
 import json
@@ -93,7 +92,7 @@ pub(super) enum RequestKind {
 #[test_case(Caller::FullAccessHost(Some(RestrictRootCapabilities)), RequestKind::FormInput; "restricted_full_access_host_declines_form_input")]
 #[test_case(Caller::Subagent, RequestKind::Permission; "subagent_permission_remains_interactive")]
 #[test_case(Caller::FullAccessSubagent, RequestKind::Permission; "full_access_subagent_automatically_approves_permission")]
-#[test_case(Caller::Subagent, RequestKind::StrictReview; "subagent_keeps_strict_automatic_safety_review")]
+#[test_case(Caller::Subagent, RequestKind::StrictReview; "subagent_strict_review_declines_without_reviewer")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn mcp_server_elicitations_follow_approval_policy(
     caller: Caller,
@@ -187,6 +186,18 @@ pub(super) async fn mcp_server_elicitation_scenario(
         }
     });
     let thread = test.thread_manager.start_thread(options).await?.thread;
+    if matches!(request_kind, RequestKind::StrictReview) {
+        let SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id,
+            depth,
+            ..
+        }) = thread.session_source()
+        else {
+            panic!("strict elicitation must belong to the child thread");
+        };
+        assert_eq!(*parent_thread_id, test.session_configured.thread_id);
+        assert_eq!(*depth, 1);
+    }
     wait_for_mcp_server(&thread, "elicitation").await?;
     let tool_call = responses::mount_sse_once(
         &server,
@@ -201,28 +212,6 @@ pub(super) async fn mcp_server_elicitation_scenario(
         ]),
     )
     .await;
-    let guardian = if matches!(request_kind, RequestKind::StrictReview) {
-        Some(
-            responses::mount_sse_once_match(
-                &server,
-                body_partial_json(json!({"client_metadata": {"x-openai-subagent": "guardian"}})),
-                responses::sse(vec![
-                    responses::ev_assistant_message(
-                        "review-result",
-                        &json!({
-                            "risk_level": "low", "user_authorization": "high", "outcome": "allow",
-                            "rationale": "The user requested this action."
-                        })
-                        .to_string(),
-                    ),
-                    responses::ev_completed("guardian-review"),
-                ]),
-            )
-            .await,
-        )
-    } else {
-        None
-    };
     let follow_up = responses::mount_sse_once(
         &server,
         responses::sse(vec![
@@ -333,8 +322,8 @@ pub(super) async fn mcp_server_elicitation_scenario(
     )?;
     let expected = if matches!(request_kind, RequestKind::StrictReview) {
         json!({
-            "action": "accept", "content": {},
-            "_meta": {"approvals_reviewer": "auto_review"}
+            "action": "decline",
+            "_meta": {"message": "Automated review of this operation is unavailable. Do not proceed."}
         })
     } else if matches!(caller, Caller::FullAccessHost(Some(_))) {
         json!({"action": "decline"})
@@ -343,11 +332,26 @@ pub(super) async fn mcp_server_elicitation_scenario(
     };
     assert_eq!(response, expected);
     let mut requests = tool_call.requests();
-    if let Some(guardian) = guardian {
-        assert!(guardian.single_request().body_contains_text("write_record"));
-        requests.extend(guardian.requests());
-    }
     requests.extend(follow_up.requests());
+    if matches!(request_kind, RequestKind::StrictReview) {
+        assert_eq!(
+            requests.len(),
+            2,
+            "strict review must not invoke another model"
+        );
+        let response_path = requests[0].path();
+        let response_requests = server
+            .received_requests()
+            .await
+            .expect("mock server retains requests")
+            .into_iter()
+            .filter(|request| request.url.path() == response_path.as_str())
+            .count();
+        assert_eq!(
+            response_requests, 2,
+            "strict review must not invoke another model"
+        );
+    }
     thread.shutdown_and_wait().await?;
     test.codex.shutdown_and_wait().await?;
     Ok(requests)

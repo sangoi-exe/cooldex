@@ -1,16 +1,11 @@
-//! Checks Guardian persistence boundaries without blocking unrelated turn progress.
+//! Checks that sender-history reads do not block unrelated turn progress.
 
 use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
-use codex_core::config::Constrained;
 use codex_history::RolloutItem;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::models::ResponseItem;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadHistoryMode;
-use codex_protocol::protocol::ThreadSource;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::AppendThreadItemsParams;
@@ -42,27 +37,13 @@ use serde_json::json;
 use std::any::Any;
 use std::sync::Arc;
 use std::time::Duration;
-use tokio::sync::Mutex;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
 use tokio::time::timeout;
 
-struct PendingSave {
-    history: StoredModelContext,
-    complete: oneshot::Sender<()>,
-}
-
-#[derive(Default)]
-struct ReviewerSaves {
-    thread_id: Option<ThreadId>,
-    reviews: usize,
-}
-
-struct GatedReviewerStore {
+struct GatedHistoryReadStore {
     inner: InMemoryThreadStore,
-    reviewer: Mutex<ReviewerSaves>,
-    saves: mpsc::UnboundedSender<PendingSave>,
-    reads: Option<mpsc::UnboundedSender<oneshot::Sender<()>>>,
+    reads: mpsc::UnboundedSender<oneshot::Sender<()>>,
 }
 
 macro_rules! delegate_store_methods {
@@ -73,12 +54,13 @@ macro_rules! delegate_store_methods {
     };
 }
 
-impl ThreadStore for GatedReviewerStore {
+impl ThreadStore for GatedHistoryReadStore {
     fn as_any(&self) -> &dyn Any {
         self
     }
 
     delegate_store_methods! {
+        fn create_thread(params: CreateThreadParams) -> ();
         fn resume_thread(params: ResumeThreadParams) -> Arc<Vec<RolloutItem>>;
         fn append_items(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
         fn discard_thread(thread_id: ThreadId) -> ();
@@ -91,15 +73,7 @@ impl ThreadStore for GatedReviewerStore {
         fn unarchive_thread(params: ArchiveThreadParams) -> StoredThread;
         fn delete_thread(params: DeleteThreadParams) -> ();
         fn shutdown_thread(thread_id: ThreadId) -> ();
-    }
-
-    fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move {
-            if params.thread_source == Some(ThreadSource::GuardianReview) {
-                self.reviewer.lock().await.thread_id = Some(params.thread_id);
-            }
-            ThreadStore::create_thread(&self.inner, params).await
-        })
+        fn flush_thread(thread_id: ThreadId) -> ();
     }
 
     fn persist_thread(
@@ -115,151 +89,12 @@ impl ThreadStore for GatedReviewerStore {
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredModelContext> {
         Box::pin(async move {
-            if let Some(reads) = &self.reads {
-                let (complete, completed) = oneshot::channel();
-                reads.send(complete).expect("read receiver");
-                completed.await.expect("release the sender read");
-            }
+            let (complete, completed) = oneshot::channel();
+            self.reads.send(complete).expect("read receiver");
+            completed.await.expect("release the sender read");
             ThreadStore::load_latest_model_context(&self.inner, params).await
         })
     }
-
-    fn flush_thread(&self, thread_id: ThreadId) -> ThreadStoreFuture<'_, ()> {
-        Box::pin(async move {
-            let is_reviewer = self.reviewer.lock().await.thread_id == Some(thread_id);
-            let pending = if is_reviewer {
-                let history = ThreadStore::load_latest_model_context(
-                    &self.inner,
-                    LoadThreadHistoryParams {
-                        thread_id,
-                        include_archived: true,
-                    },
-                )
-                .await?;
-                let reviews = history.items.iter().filter(|item| matches!(
-                    item, RolloutItem::ResponseItem(item)
-                        if matches!(&item.item, ResponseItem::Message { role, .. } if role == "assistant")
-                )).count();
-                let mut reviewer = self.reviewer.lock().await;
-                if reviews > reviewer.reviews {
-                    reviewer.reviews = reviews;
-                    Some(history)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            if let Some(history) = pending {
-                let (complete, completed) = oneshot::channel();
-                self.saves
-                    .send(PendingSave { history, complete })
-                    .expect("save receiver");
-                completed.await.expect("release the reviewer save");
-            }
-            self.inner.flush_thread(thread_id).await
-        })
-    }
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn guardian_saves_each_completed_review_before_releasing_its_action() -> anyhow::Result<()> {
-    core_test_support::skip_if_no_network!(Ok(()));
-    core_test_support::skip_if_wine_exec!(Ok(()), "uses the Unix command approval harness");
-    let server = responses::start_mock_server().await;
-    let (saves, mut pending_saves) = mpsc::unbounded_channel();
-    let store = Arc::new(GatedReviewerStore {
-        inner: InMemoryThreadStore::default(),
-        reviewer: Mutex::new(ReviewerSaves::default()),
-        saves,
-        reads: None,
-    });
-    let test = test_codex()
-        .with_thread_store(store)
-        .with_history_mode(ThreadHistoryMode::Legacy)
-        .with_config(|config| {
-            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-        })
-        .build_with_auto_env(&server)
-        .await?;
-    let command = json!({
-        "cmd": "true", "sandbox_permissions": "require_escalated",
-        "justification": "Run the authorized command.",
-    })
-    .to_string();
-    let approval = r#"{"risk_level":"low","user_authorization":"high","outcome":"allow"}"#;
-    let mut turns = Vec::new();
-    for index in 0..2 {
-        turns.push(responses::sse(vec![
-            responses::ev_function_call(&format!("command-{index}"), "exec_command", &command),
-            responses::ev_completed(&format!("parent-{index}")),
-        ]));
-        turns.push(responses::sse(vec![
-            responses::ev_assistant_message(&format!("review-{index}"), approval),
-            responses::ev_completed(&format!("guardian-{index}")),
-        ]));
-    }
-    turns.push(responses::sse(vec![responses::ev_completed("parent-done")]));
-    let mock = responses::mount_sse_sequence(&server, turns).await;
-    test.codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-            text: "Run both commands.".to_owned(),
-            text_elements: Vec::new(),
-        }]))
-        .await?;
-
-    let mut reviewer_id = None;
-    for review in 1..=2 {
-        let pending = timeout(Duration::from_secs(10), pending_saves.recv())
-            .await?
-            .expect("review save");
-        assert_eq!(
-            pending.history.items.iter().find_map(|item| match item {
-                RolloutItem::SessionMeta(meta) => Some(meta.meta.history_mode),
-                _ => None,
-            }),
-            Some(ThreadHistoryMode::Paginated)
-        );
-        assert_eq!(
-            *reviewer_id.get_or_insert(pending.history.thread_id),
-            pending.history.thread_id
-        );
-        assert_eq!(
-            pending
-                .history
-                .items
-                .iter()
-                .filter(|item| matches!(item, RolloutItem::EventMsg(EventMsg::TurnComplete(_))))
-                .count(),
-            review,
-            "the first save after inference must include turn completion"
-        );
-        // The parent cannot consume the approval while its review is still being saved.
-        assert!(
-            timeout(
-                Duration::from_millis(50),
-                wait_for_event(&test.codex, |event| {
-                    matches!(event, EventMsg::ExecCommandBegin(_))
-                })
-            )
-            .await
-            .is_err()
-        );
-        assert_eq!(mock.requests().len(), review * 2);
-        pending.complete.send(()).expect("finish save");
-        wait_for_event(&test.codex, |event| {
-            matches!(event, EventMsg::ExecCommandEnd(_))
-        })
-        .await;
-    }
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TurnComplete(_))
-    })
-    .await;
-    assert_eq!(mock.requests().len(), 5);
-    test.codex.shutdown_and_wait().await?;
-    Ok(())
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -278,13 +113,10 @@ async fn sender_history_read_does_not_block_turn_completion() -> anyhow::Result<
         }],
     ])
     .await;
-    let (saves, _pending_saves) = mpsc::unbounded_channel();
     let (reads, mut pending_reads) = mpsc::unbounded_channel();
-    let store = Arc::new(GatedReviewerStore {
+    let store = Arc::new(GatedHistoryReadStore {
         inner: InMemoryThreadStore::default(),
-        reviewer: Mutex::new(ReviewerSaves::default()),
-        saves,
-        reads: Some(reads),
+        reads,
     });
     let base_url = format!("{}/v1", streaming.uri());
     let test = test_codex()

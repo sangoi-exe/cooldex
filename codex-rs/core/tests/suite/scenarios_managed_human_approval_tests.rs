@@ -1,6 +1,6 @@
 #![cfg(test)]
 
-//! Managed checkpoints require a fresh human decision even with automatic review, hooks, and saved rules.
+//! Managed checkpoints require a fresh human decision despite hooks and saved rules.
 
 #[cfg(not(target_os = "windows"))]
 use super::super::hooks::install_allow_permission_request_hook;
@@ -20,7 +20,6 @@ use core_test_support::responses::ev_function_call;
 use core_test_support::responses::mount_sse_once;
 #[cfg(not(target_os = "windows"))]
 use pretty_assertions::assert_eq;
-use tokio_util::sync::CancellationToken;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn managed_checkpoint_requires_fresh_human_decisions() -> Result<()> {
@@ -57,7 +56,7 @@ justification = "A person must approve this command."
                 .permissions
                 .set_permission_profile(PermissionProfile::Disabled)
                 .expect("permissions");
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             fs::create_dir_all(config.codex_home.join("rules")).expect("rules directory");
             fs::write(
                 config.codex_home.join("rules/allow.rules"),
@@ -140,25 +139,8 @@ justification = "A person must approve this command."
         }
         requests.push(result);
     }
-    // Direct Guardian review cannot substitute for the managed human checkpoint either.
-    test.codex
-        .inject_response_items(vec![serde_json::from_value(json!({
-            "type": "function_call", "name": "exec_command", "call_id": "direct-review",
-            "arguments": r#"{"cmd":"echo checkpoint-ok","login":false}"#,
-        }))?])
-        .await?;
-    let error = test
-        .codex
-        .guardian_review(&CancellationToken::new())
-        .await
-        .expect_err("managed checkpoint requires a human");
-    assert!(matches!(
-        error.details(),
-        codex_protocol::error::CodexErrorDetails::InvalidRequest(message)
-            if message == "Managed command policy requires human approval."
-    ));
     let mut snapshot = context_snapshot::format_request_history_snapshot(
-        "Managed command checkpoints override saved allow rules and automatic review. Reusable decisions are rejected, and each successful execution requires a fresh human decision.",
+        "Managed command checkpoints override saved allow rules. Reusable decisions are rejected, and each successful execution requires a fresh human decision.",
         &requests,
         &ContextSnapshotOptions::default().rewrite_known_segments(),
     );

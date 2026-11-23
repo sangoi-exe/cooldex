@@ -1096,14 +1096,15 @@ impl ThreadRequestProcessor {
             .map(|response| Some(response.into()))
     }
 
+    // Merge-safety anchor: this retired RPC must refuse before parsing, thread lookup, or operation submission.
     pub(crate) async fn thread_approve_guardian_denied_action(
         &self,
-        request_id: &ConnectionRequestId,
-        params: ThreadApproveGuardianDeniedActionParams,
+        _request_id: &ConnectionRequestId,
+        _params: ThreadApproveGuardianDeniedActionParams,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        self.thread_approve_guardian_denied_action_inner(request_id, params)
-            .await
-            .map(|response| Some(response.into()))
+        Err(invalid_request(
+            "automatic approval review is unavailable in Cooldex",
+        ))
     }
 
     pub(crate) async fn conversation_summary(
@@ -2761,27 +2762,6 @@ impl ThreadRequestProcessor {
         Ok(ThreadShellCommandResponse {})
     }
 
-    async fn thread_approve_guardian_denied_action_inner(
-        &self,
-        request_id: &ConnectionRequestId,
-        params: ThreadApproveGuardianDeniedActionParams,
-    ) -> Result<ThreadApproveGuardianDeniedActionResponse, JSONRPCErrorError> {
-        let ThreadApproveGuardianDeniedActionParams { thread_id, event } = params;
-        let event = serde_json::from_value(event)
-            .map_err(|err| invalid_request(format!("invalid Guardian denial event: {err}")))?;
-        let (_, thread) = self.load_thread(&thread_id).await?;
-        ensure_direct_input_allowed(thread.as_ref()).await?;
-
-        self.submit_core_op(
-            request_id,
-            thread.as_ref(),
-            Op::ApproveGuardianDeniedAction { event },
-        )
-        .await
-        .map_err(|err| internal_error(format!("failed to approve Guardian denial: {err}")))?;
-        Ok(ThreadApproveGuardianDeniedActionResponse {})
-    }
-
     async fn thread_list_response_inner(
         &self,
         params: ThreadListParams,
@@ -3930,6 +3910,22 @@ impl ThreadRequestProcessor {
         if params.sandbox.is_some() && params.permissions.is_some() {
             return Err(invalid_request(
                 "`permissions` cannot be combined with `sandbox`",
+            ));
+        }
+        // Merge-safety anchor: refuse an explicitly unavailable reviewer before warm resume can ignore it, without rejecting restored history.
+        let explicit_reviewer = params
+            .approvals_reviewer
+            .map(codex_app_server_protocol::ApprovalsReviewer::to_core)
+            .or_else(|| {
+                params
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("approvals_reviewer"))
+                    .and_then(|value| serde_json::from_value(value.clone()).ok())
+            });
+        if explicit_reviewer == Some(codex_config::types::ApprovalsReviewer::AutoReview) {
+            return Err(invalid_request(
+                "automatic approval review is unavailable in Cooldex",
             ));
         }
         let redact_resume_payloads =

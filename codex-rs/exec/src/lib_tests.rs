@@ -578,14 +578,13 @@ async fn thread_resume_params_only_include_explicit_review_policy_override() {
 }
 
 #[tokio::test]
-async fn build_exec_config_retries_without_invalid_headless_policy_for_auto_review() {
+async fn invalid_headless_policy_preserves_config_error() {
     let codex_home = tempdir().expect("create temp codex home");
     let cwd = tempdir().expect("create temp cwd");
     std::fs::write(
         codex_home.path().join("config.toml"),
         r#"
 approval_policy = "on-request"
-approvals_reviewer = "auto_review"
 "#,
     )
     .expect("write config");
@@ -606,15 +605,11 @@ allowed_sandbox_modes = ["read-only", "workspace-write"]
         sandbox_mode: Some(SandboxMode::DangerFullAccess),
         ..Default::default()
     };
-    let build_config = |overrides| {
-        ConfigBuilder::default()
-            .codex_home(codex_home.path().to_path_buf())
-            .loader_overrides(loader_overrides.clone())
-            .harness_overrides(overrides)
-            .build()
-    };
-
-    let error = build_config(overrides.clone())
+    let error = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .loader_overrides(loader_overrides)
+        .harness_overrides(overrides)
+        .build()
         .await
         .expect_err("synthetic headless approval policy should fail");
     assert!(
@@ -622,45 +617,6 @@ allowed_sandbox_modes = ["read-only", "workspace-write"]
             .to_string()
             .contains("`approval_policy = \"never\"` cannot be used")
     );
-
-    let config = build_exec_config(
-        overrides,
-        /*preserve_headless_approval_policy*/ false,
-        build_config,
-    )
-    .await
-    .expect("auto-review config should retry without the synthetic approval policy");
-
-    assert_eq!(
-        config.permissions.approval_policy.value(),
-        AskForApproval::OnRequest
-    );
-    assert_eq!(config.approvals_reviewer, ApprovalsReviewer::AutoReview);
-}
-
-#[tokio::test]
-async fn build_exec_config_preserves_headless_error_when_retry_fails() {
-    let overrides = ConfigOverrides {
-        approval_policy: Some(AskForApproval::Never),
-        ..Default::default()
-    };
-
-    let error = build_exec_config(
-        overrides,
-        /*preserve_headless_approval_policy*/ false,
-        |overrides| async move {
-            let message = if overrides.approval_policy == Some(AskForApproval::Never) {
-                "headless error"
-            } else {
-                "retry error"
-            };
-            Err(std::io::Error::other(message))
-        },
-    )
-    .await
-    .expect_err("failed speculative retry should preserve the original error");
-
-    assert_eq!(error.to_string(), "headless error");
 }
 
 #[tokio::test]

@@ -51,17 +51,22 @@ fn schema_candidates_cover_fixed_global_paths_without_instance_entries() -> anyh
         &["features", "local_thread_store_compression"],
         &["features", "artifact"],
         &["features", "computer_use", "enabled"],
-        &["features", "guardianv2", "thread_context"],
     ] {
         assert!(paths.contains(&path(expected)), "missing {expected:?}");
     }
     for excluded in [
         &["disable_paste_burst"][..],
         &["features", "computer_use"],
+        &["features", "guardianv2"],
         &["features", "guardianv2.thread_context"],
+        &["auto_review", "policy"],
     ] {
         assert!(!paths.contains(&path(excluded)), "unexpected {excluded:?}");
     }
+    assert!(!paths.iter().any(|candidate| {
+        candidate.starts_with(&path(&["features", "guardianv2"]))
+            || candidate.starts_with(&path(&["auto_review"]))
+    }));
     assert!(!paths.iter().any(|path| {
         matches!(
             path.first().map(String::as_str),

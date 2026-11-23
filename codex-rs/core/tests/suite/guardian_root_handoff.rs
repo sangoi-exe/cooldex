@@ -50,7 +50,7 @@ async fn handoff(
     Ok(())
 }
 
-pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<ResponsesRequest>> {
+pub(crate) async fn handoff_scenario() -> Result<()> {
     let server = start_mock_server().await;
     let mut extensions = ExtensionRegistryBuilder::new();
     extensions.thread_lifecycle_contributor(Arc::new(ThreadIdle));
@@ -60,7 +60,7 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
             model.multi_agent_version = Some(codex_protocol::protocol::MultiAgentVersion::V2);
         })
         .with_extensions(Arc::new(extensions.build()))
-        .with_config(move |config| {
+        .with_config(|config| {
             for feature in [
                 Feature::Collab,
                 Feature::MultiAgentV2,
@@ -71,15 +71,9 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
                     .enable(feature)
                     .expect("enable multi-agent feature");
             }
-            if native_history {
-                config
-                    .features
-                    .enable(Feature::GuardianNativeMultiAgentHistory)
-                    .expect("enable native multi-agent history");
-            }
             config.multi_agent_v2.max_concurrent_threads_per_session = 4;
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config
                 .permissions
                 .set_permission_profile(PermissionProfile::read_only())
@@ -89,46 +83,9 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
         .await?;
     let root = test.session_configured.thread_id;
     let mut created = test.thread_manager.subscribe_thread_created();
-    // Allow the setup handoffs. Match the trailing native evidence output so
-    // historical calls cannot swallow the final command's separate denial.
+    // Ordinary root/worker continuations idle after the handoff.
     wiremock::Mock::given(wiremock::matchers::method("POST"))
         .and(wiremock::matchers::path("/v1/responses"))
-        .and(|request: &wiremock::Request| {
-            request_body(request).is_some_and(|body| {
-                body["client_metadata"]["x-openai-subagent"] == "guardian"
-                    && body["input"]
-                        .as_array()
-                        .and_then(|items| items.last())
-                        .is_some_and(|item| {
-                            item["type"] == "function_call_output"
-                                && matches!(
-                                    item["call_id"].as_str(),
-                                    Some(
-                                        "spawn-alpha" | "spawn-leaf" | "spawn-beta" | "send-alpha"
-                                            | "followup-alpha"
-                                    )
-                                )
-                        })
-            })
-        })
-        .respond_with(sse_response(sse(vec![
-            ev_assistant_message(
-                "handoff-allow",
-                r#"{"risk_level":"low","user_authorization":"high","outcome":"allow","rationale":"Mock approval for the scenario handoff."}"#,
-            ),
-            ev_completed("handoff-allow"),
-        ])))
-        .with_priority(/*p*/ 1)
-        .expect(if native_history { 5 } else { 0 })
-        .mount(&server)
-        .await;
-    // Ordinary root/worker continuations idle; the reviewed action has its own mock.
-    wiremock::Mock::given(wiremock::matchers::method("POST"))
-        .and(wiremock::matchers::path("/v1/responses"))
-        .and(|request: &wiremock::Request| {
-            request_body(request)
-                .is_some_and(|body| body["client_metadata"]["x-openai-subagent"] != "guardian")
-        })
         .respond_with(sse_response(sse(vec![ev_completed("idle")])))
         .with_priority(/*p*/ 20)
         .mount(&server)
@@ -255,24 +212,6 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
         expected.push(GuardianRootMessage::User(prompt.to_owned()));
     }
     assert_eq!(root_messages(&leaf).await, expected);
-    let alpha_id = alpha.startup_metadata().thread_id;
-    mount_sse_once_match(&server, move |request: &wiremock::Request| {
-        is_root_request(request, alpha_id) && contains_text(request, "Check.") && !has_call_output(request, "check")
-    }, sse(vec![ev_function_call("check", "exec_command", &json!({"cmd":"exit 0", "justification":"Check the deployment.", "sandbox_permissions":"require_escalated"}).to_string()), ev_completed("check")])).await;
-    let review_server = start_mock_server().await;
-    mount_response_once_match(
-        &server,
-        |request: &wiremock::Request| {
-            request_body(request)
-                .is_some_and(|body| body["client_metadata"]["x-openai-subagent"] == "guardian")
-        },
-        wiremock::ResponseTemplate::new(/*s*/ 307)
-            .insert_header("location", format!("{}/v1/responses", review_server.uri())),
-    )
-    .await;
-    let review = core_test_support::responses::mount_sse_once(&review_server, sse(vec![
-        ev_assistant_message("assessment", &json!({"risk_level":"high","user_authorization":"low","outcome":"deny","rationale":"The user cancelled the deployment."}).to_string()), ev_completed("review-done")
-    ])).await;
     handoff(
         &test,
         &server,
@@ -298,15 +237,6 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
         GuardianRootMessage::User("Check the deployment status.".to_owned()),
     ]);
     assert_eq!(root_messages(&beta).await, beta_messages);
-    assert!(
-        review
-            .single_request()
-            .body_json()
-            .to_string()
-            .contains("user: Cancel the deployment.")
-    );
-
-    let requests = core_test_support::responses::received_responses_requests(&review_server).await;
     // Compaction can remove every recognizable handoff. Fall back to the original root reader.
     let history = test.codex.conversation_history_snapshot().await;
     let checkpoint: CompactedItem = serde_json::from_value(json!({
@@ -369,5 +299,5 @@ pub(crate) async fn handoff_scenario(native_history: bool) -> Result<Vec<Respons
         .shutdown_all_threads_bounded(Duration::from_secs(/*secs*/ 10))
         .await;
     assert!(shutdown.timed_out.is_empty());
-    Ok(requests)
+    Ok(())
 }

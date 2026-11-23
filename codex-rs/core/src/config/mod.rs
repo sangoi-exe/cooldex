@@ -25,7 +25,6 @@ use codex_config::SandboxModeRequirement;
 use codex_config::Sourced;
 use codex_config::ThreadConfigLoader;
 use codex_config::apply_default_gcp_auth;
-use codex_config::config_toml::CircuitBreakAction;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::DEFAULT_PROJECT_DOC_MAX_BYTES;
 use codex_config::config_toml::ProjectConfig;
@@ -744,40 +743,6 @@ pub struct Config {
 
     /// Developer instructions override injected as a separate message.
     pub developer_instructions: Option<String>,
-
-    /// Guardian-specific policy config override from requirements.toml or config.toml.
-    /// This is inserted into the fixed guardian prompt template under the
-    /// `# Policy Configuration` section rather than replacing the whole
-    /// guardian developer prompt.
-    pub guardian_policy_config: Option<String>,
-
-    /// Additional Guardian policy from requirements.toml or config.toml.
-    /// Rendered into `{{ extra_policy }}` alongside the resolved tenant policy.
-    pub guardian_extra_policy: Option<String>,
-
-    /// Guardian prompt template override from config.toml.
-    /// The resolved policy config replaces its `{{ tenant_policy_config }}`
-    /// placeholder when a review session is built.
-    pub guardian_policy_template: Option<String>,
-    /// Transcript encoding shared by Guardian review and scoring.
-    pub guardian_transcript_mode: codex_protocol::TranscriptFormat,
-
-    /// Optional replacement for the gated history-retrieval instructions.
-    /// Blank config values are treated as unset, like other Guardian policy overrides.
-    pub guardian_conversation_history_prompt: Option<String>,
-
-    /// Optional bounded developer message for the gated denial reconsideration pass.
-    pub guardian_denial_reconsideration_prompt: Option<String>,
-
-    /// Optional per-response history-tool budget. Guardian defaults to 4,000 tokens and
-    /// preserves stricter parent tool limits.
-    pub guardian_conversation_history_max_output_tokens: Option<NonZeroUsize>,
-
-    /// Include a structured error when Guardian's circuit breaker interrupts a turn.
-    pub guardian_circuit_break_action: CircuitBreakAction,
-
-    /// Overall Guardian review budget. None means unlimited; cancellation still applies.
-    pub guardian_review_timeout: Option<Duration>,
 
     /// Whether to inject the `<permissions instructions>` developer block.
     pub include_permissions_instructions: bool,
@@ -1812,16 +1777,6 @@ impl Config {
                 .log_dir
                 .is_some();
         configured.then_some(self.log_dir.as_path())
-    }
-
-    /// Resolves the configured, reviewer-catalog, or bundled Guardian policy.
-    pub fn resolve_guardian_policy<'a>(
-        &'a self,
-        model_messages: ResolvedModelMessages<'a>,
-    ) -> &'a str {
-        self.guardian_policy_config
-            .as_deref()
-            .unwrap_or(model_messages.auto_review().policy)
     }
 
     pub(crate) fn multi_agent_version_override(&self) -> Option<MultiAgentVersion> {
@@ -3754,7 +3709,7 @@ impl Config {
             feedback: _,
             otel: _,
             approval_policy: mut constrained_approval_policy,
-            approvals_reviewer: mut constrained_approvals_reviewer,
+            approvals_reviewer: _,
             auto_review_required_models: _,
             permission_profile: mut constrained_permission_profile,
             windows_sandbox_mode: mut constrained_windows_sandbox_mode,
@@ -3862,16 +3817,6 @@ impl Config {
             feature_requirements,
             &mut startup_warnings,
         )?;
-        if let Some(FeatureToml::Config(guardian)) = cfg
-            .features
-            .as_ref()
-            .and_then(|features| features.guardianv2.as_ref())
-            && guardian.async_classifier_mode.is_some()
-        {
-            startup_warnings.push(
-                "`[features.guardianv2].async_classifier_mode` is deprecated and ignored. Async classification always uses conversations; remove this setting from config.toml or profile configuration files.".to_owned(),
-            );
-        }
         let mcp_enterprise_managed_auth = McpEnterpriseManagedAuthConfig::resolve(
             &config_layer_stack,
             cfg.mcp_enterprise_managed_auth.as_ref(),
@@ -4355,20 +4300,10 @@ impl Config {
             );
             approval_policy = constrained_approval_policy.value();
         }
-        let approvals_reviewer_was_explicit =
-            approvals_reviewer_override.is_some() || cfg.approvals_reviewer.is_some();
-        let mut approvals_reviewer = approvals_reviewer_override
+        // Merge-safety anchor: retain the requested reviewer; live admission enforces requirements without coercing restored history.
+        let approvals_reviewer = approvals_reviewer_override
             .or(cfg.approvals_reviewer)
             .unwrap_or(ApprovalsReviewer::User);
-        if !approvals_reviewer_was_explicit
-            && let Err(err) = constrained_approvals_reviewer.can_set(&approvals_reviewer)
-        {
-            tracing::warn!(
-                error = %err,
-                "default approvals reviewer is disallowed by requirements; falling back to required default"
-            );
-            approvals_reviewer = constrained_approvals_reviewer.value();
-        }
         let web_search_mode =
             resolve_web_search_mode(&cfg, &features).unwrap_or(WebSearchMode::Cached);
         let web_search_config = resolve_web_search_config(&cfg);
@@ -4679,66 +4614,6 @@ impl Config {
         let include_environment_context_time = cfg
             .include_environment_context_time
             .unwrap_or(DEFAULT_INCLUDE_ENVIRONMENT_CONTEXT_TIME);
-        let guardian_policy_config =
-            guardian_policy_config_from_requirements(config_layer_stack.requirements_toml())
-                .or_else(|| {
-                    cfg.auto_review
-                        .as_ref()
-                        .and_then(|auto_review| normalize_guardian_policy_config(
-                            auto_review.policy.as_deref(),
-                        ))
-                });
-        let guardian_extra_policy = normalize_guardian_policy_config(
-            config_layer_stack
-                .requirements_toml()
-                .guardian_extra_policy
-                .as_deref(),
-        )
-        .or_else(|| {
-            cfg.auto_review.as_ref().and_then(|auto_review| {
-                normalize_guardian_policy_config(auto_review.extra_policy.as_deref())
-            })
-        });
-        let guardian_transcript_mode = cfg
-            .features
-            .as_ref()
-            .and_then(|features| features.guardianv2.as_ref())
-            .and_then(|feature| match feature {
-                FeatureToml::Config(config) => config.transcript_mode,
-                FeatureToml::Enabled(_) => None,
-            })
-            .unwrap_or_default();
-        let guardian_policy_template = cfg
-            .auto_review
-            .as_ref()
-            .and_then(|auto_review| {
-                normalize_guardian_policy_config(
-                    auto_review.experimental_policy_template.as_deref(),
-                )
-            });
-        let guardian_conversation_history_prompt = cfg.auto_review.as_ref().and_then(|auto_review| {
-            normalize_guardian_policy_config(
-                auto_review.experimental_conversation_history_prompt.as_deref(),
-            )
-        });
-        let guardian_conversation_history_max_output_tokens = cfg
-            .auto_review
-            .as_ref()
-            .and_then(|auto_review| auto_review.conversation_history_max_output_tokens);
-        let guardian_denial_reconsideration_prompt = cfg.auto_review.as_ref().and_then(|auto_review| {
-            normalize_guardian_policy_config(
-                auto_review.experimental_denial_reconsideration_prompt.as_deref(),
-            )
-        });
-        if guardian_denial_reconsideration_prompt
-            .as_ref()
-            .is_some_and(|prompt| prompt.len() > crate::context::GuardianDenialReconsideration::MAX_BYTES)
-        {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "auto_review.experimental_denial_reconsideration_prompt exceeds 1,000 UTF-8 bytes",
-            ));
-        }
         let personality = personality.or(cfg.personality);
 
         let experimental_compact_prompt_path = cfg.experimental_compact_prompt_file.as_ref();
@@ -4806,12 +4681,6 @@ impl Config {
                 })
                 .map_err(std::io::Error::from)?;
         }
-        apply_requirement_constrained_value(
-            "approvals_reviewer",
-            approvals_reviewer,
-            &mut constrained_approvals_reviewer,
-            &mut startup_warnings,
-        )?;
         let permission_profile_was_constrained = apply_requirement_constrained_value(
             "permission_profile",
             permission_profile,
@@ -5001,7 +4870,7 @@ impl Config {
             },
             explicit_permission_profile_mode,
             custom_permission_profiles,
-            approvals_reviewer: constrained_approvals_reviewer.value(),
+            approvals_reviewer,
             enforce_residency: enforce_residency.value,
             notify: cfg.notify,
             base_instructions,
@@ -5103,25 +4972,6 @@ impl Config {
                 .show_raw_agent_reasoning
                 .or(show_raw_agent_reasoning)
                 .unwrap_or(false),
-            guardian_policy_config,
-            guardian_extra_policy,
-            guardian_policy_template,
-            guardian_transcript_mode,
-            guardian_conversation_history_prompt,
-            guardian_denial_reconsideration_prompt,
-            guardian_conversation_history_max_output_tokens,
-            guardian_review_timeout: cfg
-                .auto_review
-                .as_ref()
-                .and_then(|auto_review| auto_review.timeout_ms)
-                .map_or(Some(codex_guardian_reviewer::REVIEW_TIMEOUT), |timeout_ms| {
-                    (timeout_ms != 0).then(|| Duration::from_millis(u64::from(timeout_ms)))
-                }),
-            guardian_circuit_break_action: cfg
-                .auto_review
-                .as_ref()
-                .and_then(|auto_review| auto_review.circuit_break_action)
-                .unwrap_or_default(),
             model_reasoning_effort: cfg.model_reasoning_effort,
             plan_mode_reasoning_effort: cfg.plan_mode_reasoning_effort,
             model_reasoning_summary: cfg.model_reasoning_summary,
@@ -5495,12 +5345,6 @@ impl Config {
     }
 }
 
-fn guardian_policy_config_from_requirements(
-    requirements_toml: &ConfigRequirementsToml,
-) -> Option<String> {
-    normalize_guardian_policy_config(requirements_toml.guardian_policy_config.as_deref())
-}
-
 fn merge_managed_permission_profiles(
     configured_permissions: Option<&PermissionsToml>,
     requirements_toml: &ConfigRequirementsToml,
@@ -5680,13 +5524,6 @@ fn is_permission_allowed(
         .get(profile_id)
         .copied()
         .unwrap_or(false)
-}
-
-fn normalize_guardian_policy_config(value: Option<&str>) -> Option<String> {
-    value.and_then(|value| {
-        let trimmed = value.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_string())
-    })
 }
 
 /// Returns the path to the Codex configuration directory, which can be

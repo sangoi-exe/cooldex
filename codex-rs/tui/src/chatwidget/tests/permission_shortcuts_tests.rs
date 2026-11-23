@@ -1,37 +1,25 @@
-use super::permissions::requirements_stack;
 use super::*;
 use ApprovalsReviewer::AutoReview;
 use ApprovalsReviewer::User;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
-async fn permission_shortcuts_cycle_builtin_modes() {
+async fn permission_shortcuts_cycle_human_builtin_modes() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     let thread_id = ThreadId::new();
     chat.thread_id = Some(thread_id);
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
     chat.chat_keymap.next_permission_mode = vec![crate::key_hint::plain(KeyCode::F(8))];
     chat.chat_keymap.previous_permission_mode = vec![crate::key_hint::plain(KeyCode::F(7))];
     #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
+    chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
     chat.permission_discovery = Some(crate::permission_discovery::PermissionDiscovery::local(
         &chat.config,
     ));
-    chat.config.config_layer_stack = requirements_stack(
-        serde_json::from_value(serde_json::json!({
-            "allowed_approvals_reviewers": ["auto_review"],
-            "allowed_permission_profiles": {":workspace": false, ":read-only": false}
-        }))
-        .unwrap(),
-    );
     chat.turn_lifecycle.agent_turn_running = true;
-    for (current, reviewer, key, expected, next_reviewer) in [
-        (":workspace", User, KeyCode::F(8), ":workspace", AutoReview),
-        (":workspace", AutoReview, KeyCode::F(8), ":read-only", User),
-        (":read-only", User, KeyCode::F(8), ":workspace", User),
-        (":read-only", User, KeyCode::F(7), ":workspace", AutoReview),
+    for (current, key, expected) in [
+        (":workspace", KeyCode::F(8), ":read-only"),
+        (":read-only", KeyCode::F(8), ":workspace"),
+        (":read-only", KeyCode::F(7), ":workspace"),
     ] {
         let profile = if current == ":read-only" {
             PermissionProfile::read_only()
@@ -45,7 +33,7 @@ async fn permission_shortcuts_cycle_builtin_modes() {
                 ActivePermissionProfile::new(current),
             ))
             .expect("set current profile");
-        chat.config.approvals_reviewer = reviewer;
+        chat.config.approvals_reviewer = User;
         chat.handle_key_event(KeyEvent::from(key));
         chat.handle_key_event(KeyEvent::from(key));
         let AppEvent::ApplyPermissionShortcut {
@@ -66,7 +54,7 @@ async fn permission_shortcuts_cycle_builtin_modes() {
                 thread_id,
                 expected,
                 Some(AskForApproval::OnRequest),
-                Some(next_reviewer)
+                Some(User)
             )
         );
         assert!(
@@ -84,18 +72,8 @@ async fn permission_shortcuts_cycle_builtin_modes() {
             .unwrap();
         chat.config.approvals_reviewer = User;
         chat.handle_key_event(KeyEvent::from(KeyCode::F(8)));
-        assert!(matches!(
-            rx.try_recv(),
-            Ok(AppEvent::ApplyPermissionShortcut {
-                selection: PermissionProfileSelection {
-                    approvals_reviewer: Some(AutoReview),
-                    ..
-                },
-                ..
-            })
-        ));
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::InsertHistoryCell(_))));
         assert!(rx.try_recv().is_err());
-        chat.complete_permission_shortcut(thread_id);
         chat.windows_sandbox_host = crate::app::WindowsSandboxHost::Remote;
         chat.handle_key_event(KeyEvent::from(KeyCode::F(8)));
         assert!(matches!(
@@ -116,7 +94,6 @@ async fn permission_shortcuts_cycle_builtin_modes() {
 async fn permission_shortcuts_respect_managed_mode_requirements() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
     chat.config.approvals_reviewer = AutoReview;
     chat.chat_keymap.next_permission_mode = vec![crate::key_hint::plain(KeyCode::F(8))];
     chat.config

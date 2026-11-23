@@ -434,6 +434,7 @@ async fn fresh_startup_uses_server_defaults_with_explicit_and_managed_precedence
         ("embedded_saved", false, None, None, None),
         ("typed_reviewer", false, None, None, None),
         ("kv_reviewer", false, None, None, None),
+        ("kv_granular", false, None, None, None),
         ("cli_model", true, Some("cli-model"), None, None),
         ("kv_model", false, Some("kv-model"), None, None),
         (
@@ -483,8 +484,8 @@ requires_openai_auth = false
             server_home.path().join("config.toml"),
             match choice {
                 "managed" => "",
-                "kv_reviewer" => {
-                    "model = \"server-model\"\napproval_policy = { granular = { sandbox_approval = false, rules = false, request_permissions = true, mcp_elicitations = false } }\n"
+                "kv_reviewer" | "kv_granular" => {
+                    "model = \"server-model\"\napprovals_reviewer = \"user\"\napproval_policy = { granular = { sandbox_approval = false, rules = false, request_permissions = true, mcp_elicitations = false } }\n"
                 }
                 _ => {
                     "model = \"server-model\"\nmodel_reasoning_effort = \"high\"\napproval_policy = \"on-request\"\napprovals_reviewer = \"user\"\n"
@@ -520,11 +521,13 @@ requires_openai_auth = false
                 cli_kv_overrides.push(("approval_policy".into(), "never".into()));
                 cli_kv_overrides.push(("approvals_reviewer".into(), "auto_review".into()));
             }
-            "kv_reviewer" => {
-                cli_kv_overrides.extend([
-                    ("approvals_reviewer".into(), "user".into()),
-                    ("approvals_reviewer".into(), "auto_review".into()),
-                ]);
+            "kv_reviewer" | "kv_granular" => {
+                if choice == "kv_reviewer" {
+                    cli_kv_overrides.extend([
+                        ("approvals_reviewer".into(), "user".into()),
+                        ("approvals_reviewer".into(), "auto_review".into()),
+                    ]);
+                }
                 cli_kv_overrides.extend(
                     ["sandbox_approval", "rules", "mcp_elicitations"]
                         .map(|key| (format!("approval_policy.granular.{key}"), true.into())),
@@ -612,6 +615,13 @@ requires_openai_auth = false
                 ReasoningEffortConfig::High,
             );
         }
+        let client_settings = std::fs::read(client_home.path().join("config.toml"))?;
+        let server_settings = std::fs::read(server_home.path().join("config.toml"))?;
+        let profile_settings = if matches!(choice, "profile_model" | "profile_effort") {
+            Some(std::fs::read(client_home.path().join("work.config.toml"))?)
+        } else {
+            None
+        };
         let started = crate::app_server_session::start_thread_with_request_handle(
             server.request_handle(),
             &crate::local_settings::LocalSettings::from(&config),
@@ -621,7 +631,7 @@ requires_openai_auth = false
             server.thread_tool_transport(),
             launch_choices,
         )
-        .await?;
+        .await;
         let starts = recorded_params(&requests, "thread/start");
         assert_eq!(starts.len(), 1, "{choice}");
         let expected_reviewer = match choice {
@@ -644,24 +654,6 @@ requires_openai_auth = false
             serde_json::json!(expected_policy),
             "{choice}"
         );
-        if choice == "kv_reviewer" {
-            assert_eq!(
-                started.session.approval_policy,
-                AskForApproval::Granular {
-                    sandbox_approval: true,
-                    rules: true,
-                    skill_approval: false,
-                    request_permissions: true,
-                    mcp_elicitations: true,
-                }
-            );
-        }
-        if choice == "embedded_saved" {
-            assert_eq!(
-                started.session.approvals_reviewer,
-                ApprovalsReviewer::AutoReview
-            );
-        }
         assert_eq!(
             (
                 starts[0]["model"].clone(),
@@ -684,6 +676,59 @@ requires_openai_auth = false
                 serde_json::json!({"cwd": server_config.cwd.display().to_string(), "includeLayers": true})
             ],
         );
+        if matches!(
+            choice,
+            "embedded_saved" | "kv_reviewer" | "profile_model" | "profile_effort"
+        ) {
+            let Err(error) = started else {
+                panic!("{choice}: unavailable automatic reviewer must be refused");
+            };
+            assert!(
+                format!("{error:#}").contains("automatic approval review is unavailable"),
+                "{choice}: {error:#}"
+            );
+            assert!(
+                server
+                    .thread_loaded_list(codex_app_server_protocol::ThreadLoadedListParams {
+                        cursor: None,
+                        limit: None,
+                    })
+                    .await?
+                    .data
+                    .is_empty(),
+                "{choice}: refusal must not publish a thread"
+            );
+            assert_eq!(
+                std::fs::read(client_home.path().join("config.toml"))?,
+                client_settings
+            );
+            assert_eq!(
+                std::fs::read(server_home.path().join("config.toml"))?,
+                server_settings
+            );
+            if let Some(profile_settings) = profile_settings {
+                assert_eq!(
+                    std::fs::read(client_home.path().join("work.config.toml"))?,
+                    profile_settings
+                );
+            }
+            server.shutdown().await?;
+            proxy.await??;
+            continue;
+        }
+        let started = started?;
+        if choice == "kv_granular" {
+            assert_eq!(
+                started.session.approval_policy,
+                AskForApproval::Granular {
+                    sandbox_approval: true,
+                    rules: true,
+                    skill_approval: false,
+                    request_permissions: true,
+                    mcp_elicitations: true,
+                }
+            );
+        }
         if choice == "saved" {
             assert_eq!(started.session.approvals_reviewer, ApprovalsReviewer::User);
             let (mut app, _events, mut ops) = make_test_app_with_channels().await;

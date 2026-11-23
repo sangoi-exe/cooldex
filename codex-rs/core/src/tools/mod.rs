@@ -11,8 +11,7 @@ pub(crate) mod hosted_spec;
 pub(crate) mod lifecycle;
 pub(crate) mod metadata_metrics;
 mod multi_agent_tool;
-mod native_tool_review;
-pub(crate) use native_tool_review::review as review_native_tool_call;
+// Merge-safety anchor: native tool dispatch does not load the retired Guardian evaluator.
 pub(crate) mod network_approval;
 pub(crate) mod orchestrator;
 pub(crate) mod parallel;
@@ -32,6 +31,7 @@ use crate::session::turn_context::TurnContext;
 pub(crate) use approvals::ApprovalContext;
 pub(crate) use approvals::ApprovalResolution;
 pub(crate) use approvals::ApprovalResolutionSource;
+pub(crate) use approvals::routes_approval_policy_to_automatic_review;
 use codex_features::Feature;
 use codex_protocol::exec_output::ExecToolCallOutput;
 use codex_protocol::openai_models::ModelInfo;

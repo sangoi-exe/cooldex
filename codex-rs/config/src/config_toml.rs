@@ -3,7 +3,6 @@
 use std::collections::BTreeMap;
 use std::collections::HashMap;
 use std::num::NonZeroU64;
-use std::num::NonZeroUsize;
 use std::path::Path;
 
 use crate::HooksToml;
@@ -187,10 +186,6 @@ pub struct ConfigToml {
     /// been escalated. This does not disable separate safety checks such as
     /// ARC.
     pub approvals_reviewer: Option<ApprovalsReviewer>,
-
-    /// Optional policy instructions for the guardian auto-reviewer.
-    #[serde(default)]
-    pub auto_review: Option<AutoReviewToml>,
 
     pub browser_use: Option<BrowserUseConfigToml>,
 
@@ -578,49 +573,6 @@ pub enum ThreadStoreToml {
     Local {},
     // Merge-safety anchor: the supported in-memory runtime variant remains visible in the config schema.
     InMemory { id: String },
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq, JsonSchema)]
-pub struct AutoReviewToml {
-    /// Overall Guardian review budget in milliseconds, including setup and retries.
-    /// Defaults to 90,000. Set to 0 to wait without a review deadline; cancellation
-    /// and independent transport timeouts still apply.
-    pub timeout_ms: Option<u32>,
-    /// Controls whether circuit-breaker interruptions include a structured error.
-    /// Strict mode writes structured errors that older clients may not
-    /// recognize when reading shared history. Defaults to `default`.
-    pub circuit_break_action: Option<CircuitBreakAction>,
-    /// Additional policy instructions inserted into the guardian prompt.
-    pub policy: Option<String>,
-    /// Additional policy text inserted into the Guardian template's `{{ extra_policy }}` slot.
-    pub extra_policy: Option<String>,
-    /// Experimental full Guardian prompt template containing the tenant policy placeholder.
-    pub experimental_policy_template: Option<String>,
-    /// Experimental replacement for the history-retrieval instructions when history tools
-    /// and Apps are enabled. Omitted or blank values use the built-in prompt.
-    pub experimental_conversation_history_prompt: Option<String>,
-    /// Developer message used when `features.guardian_denial_reconsideration` is enabled.
-    /// Omitted or blank values use the built-in prompt. Maximum 1,000 UTF-8 bytes.
-    pub experimental_denial_reconsideration_prompt: Option<String>,
-    /// Maximum estimated tokens per Guardian history-tool response, before the standard
-    /// serialization allowance. Defaults to 4,000; stricter parent tool limits still apply.
-    pub conversation_history_max_output_tokens: Option<NonZeroUsize>,
-}
-
-// Merge-safety anchor: Guardian and the global catalog share the history-tool fallback.
-impl AutoReviewToml {
-    /// Default per-response Guardian history-tool budget, before serialization allowance.
-    pub const DEFAULT_CONVERSATION_HISTORY_MAX_OUTPUT_TOKENS: usize = 4_000;
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, Default, PartialEq, Eq, JsonSchema)]
-#[serde(rename_all = "snake_case")]
-pub enum CircuitBreakAction {
-    /// Emit the warning and interrupt without structured error details.
-    #[default]
-    Default,
-    /// Emit the same warning and interruption, with structured error details.
-    Strict,
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema)]

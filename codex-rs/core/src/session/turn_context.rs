@@ -4,6 +4,7 @@ use super::step_settings::ResolvedStepSettings;
 use super::token_budget::has_explicit_settings;
 use super::token_budget::resolve_token_budget;
 use super::*;
+use crate::config::ConstraintError;
 use crate::config::TokenBudgetConfig;
 use crate::cyber_access_program;
 use crate::environment_selection::EnvironmentAttachment;
@@ -340,16 +341,22 @@ pub(crate) struct NewTurnContextOptions {
     pub(crate) cyber_access_program: Option<CyberAccessProgram>,
 }
 
-/// Retains the rejected context so callers can preserve already-drained input without starting work.
+/// Distinguishes live-work refusal from recipient-policy rejection after context construction.
 #[derive(Debug)]
-pub(crate) struct TurnContextBuildError {
-    pub(crate) turn_context: Arc<TurnContext>,
-    pub(crate) error: CodexErr,
+pub(crate) enum TurnContextBuildError {
+    LiveApprovalReview(CodexErr),
+    RecipientPolicy {
+        turn_context: Arc<TurnContext>,
+        error: CodexErr,
+    },
 }
 
 impl From<TurnContextBuildError> for CodexErr {
     fn from(error: TurnContextBuildError) -> Self {
-        error.error
+        match error {
+            TurnContextBuildError::LiveApprovalReview(error)
+            | TurnContextBuildError::RecipientPolicy { error, .. } => error,
+        }
     }
 }
 
@@ -533,7 +540,6 @@ impl TurnContext {
         &self,
         environment_id: &str,
         permissions: AdditionalPermissionProfile,
-        strict_auto_review: bool,
     ) {
         let mut grants = self
             .turn_grants
@@ -550,18 +556,6 @@ impl TurnContext {
                 .granted_permissions_by_environment_id
                 .insert(environment_id.to_string(), granted_permissions);
         }
-        grants.strict_auto_review_enabled |= strict_auto_review;
-    }
-
-    #[expect(
-        clippy::expect_used,
-        reason = "poisoned grant state must not authorize further operations"
-    )]
-    pub(crate) fn strict_auto_review_enabled(&self) -> bool {
-        self.turn_grants
-            .lock()
-            .expect("turn permission grants lock poisoned")
-            .strict_auto_review_enabled
     }
 
     pub(crate) fn attribution(&self) -> codex_history::TurnAttribution {
@@ -964,12 +958,10 @@ impl TurnContext {
     }
 }
 
-/// Grants and their review requirement share a lock so readers cannot see a new grant before
-/// its strict-review requirement.
+/// Turn-scoped grants by environment.
 #[derive(Debug, Default)]
 struct TurnGrants {
     granted_permissions_by_environment_id: HashMap<String, AdditionalPermissionProfile>,
-    strict_auto_review_enabled: bool,
 }
 
 fn local_time_context() -> (String, String) {
@@ -1115,7 +1107,7 @@ impl Session {
         let permission_profile = environments.permission_profile_or_else(|| {
             per_turn_config.permissions.effective_permission_profile()
         });
-        let auto_review_enabled = crate::guardian::routes_approval_policy_to_guardian(
+        let auto_review_enabled = crate::tools::routes_approval_policy_to_automatic_review(
             per_turn_config.permissions.approval_policy.value(),
             per_turn_config.approvals_reviewer,
         );
@@ -1247,7 +1239,7 @@ impl Session {
             ModelInfoOverrides,
             CatalogModel,
         )> = None;
-        // Merge-safety anchor: recipient admission and settings publication share the final candidate; asynchronous metadata preparation cannot commit a stale patch.
+        // Merge-safety anchor: live reviewer and recipient admission share the final candidate with settings publication; asynchronous metadata preparation cannot commit a stale patch.
         let (effects, model_info, program) = loop {
             let mut state = self.state.lock().await;
             let mut candidate =
@@ -1255,19 +1247,7 @@ impl Session {
                     Ok(candidate) => candidate,
                     Err(error) => {
                         drop(state);
-                        warn!("rejected session settings update: {error}");
-                        let message = CodexErr::InvalidRequest(error.to_string()).to_string();
-                        self.send_event_raw(Event {
-                            id: sub_id,
-                            rollout_origin: None,
-                            msg: EventMsg::Error(ErrorEvent {
-                                misalignment: None,
-                                message: message.clone(),
-                                codex_error_info: Some(CodexErrorInfo::BadRequest),
-                            }),
-                        })
-                        .await;
-                        return Err(CodexErr::InvalidRequest(message));
+                        return Err(self.reject_session_settings_update(sub_id, error).await);
                     }
                 };
             if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
@@ -1315,6 +1295,19 @@ impl Session {
                 continue;
             }
             let (_, _, _, model_info) = prepared.take().expect("matching prepared model metadata");
+            if model_info.slug != candidate.step_settings.collaboration_mode.model()
+                && let Err(error) = validate_live_approval_review(
+                    candidate
+                        .original_config_do_not_use
+                        .config_layer_stack
+                        .requirements(),
+                    &model_info.slug,
+                    candidate.step_settings.approvals_reviewer,
+                )
+            {
+                drop(state);
+                return Err(self.reject_session_settings_update(sub_id, error).await);
+            }
             let config = self.build_effective_session_config(&candidate);
             let program = cyber_access_program::for_recipient_role(
                 config.agent_role_daybreak,
@@ -1351,6 +1344,26 @@ impl Session {
         Ok(Some((Arc::new(turn_context), commit.snapshot)))
     }
 
+    async fn reject_session_settings_update(
+        &self,
+        sub_id: String,
+        error: ConstraintError,
+    ) -> CodexErr {
+        warn!("rejected session settings update: {error}");
+        let message = CodexErr::InvalidRequest(error.to_string()).to_string();
+        self.send_event_raw(Event {
+            id: sub_id,
+            rollout_origin: None,
+            msg: EventMsg::Error(ErrorEvent {
+                misalignment: None,
+                message: message.clone(),
+                codex_error_info: Some(CodexErrorInfo::BadRequest),
+            }),
+        })
+        .await;
+        CodexErr::InvalidRequest(message)
+    }
+
     /// Builds a context from the caller's chosen settings and environments without starting work.
     async fn new_turn_from_configuration(
         &self,
@@ -1379,7 +1392,7 @@ impl Session {
             Ok(program) => Self::set_turn_cyber_access_program(&mut turn_context, program),
             Err(error) => {
                 Self::set_turn_cyber_access_program(&mut turn_context, None);
-                return Err(TurnContextBuildError {
+                return Err(TurnContextBuildError::RecipientPolicy {
                     turn_context: Arc::new(turn_context),
                     error,
                 });
@@ -1655,6 +1668,33 @@ impl Session {
             .await
     }
 
+    /// Checks reviewer availability before an operation interrupts existing work.
+    pub(crate) async fn validate_default_turn_approval_review(
+        &self,
+    ) -> Result<(), TurnContextBuildError> {
+        let state = self.state.lock().await;
+        let configuration = &state.session_configuration;
+        Self::validate_live_turn_approval_review(configuration, &configuration.step_settings)
+    }
+
+    // Merge-safety anchor: real work checks current reviewer requirements without gating context-only history restoration.
+    fn validate_live_turn_approval_review(
+        current: &SessionConfiguration,
+        selected: &StepSettings,
+    ) -> Result<(), TurnContextBuildError> {
+        validate_live_approval_review(
+            current
+                .original_config_do_not_use
+                .config_layer_stack
+                .requirements(),
+            selected.collaboration_mode.model(),
+            selected.approvals_reviewer,
+        )
+        .map_err(|error| {
+            TurnContextBuildError::LiveApprovalReview(CodexErr::InvalidRequest(error.to_string()))
+        })
+    }
+
     /// Builds new work from the exact configuration selected by turn admission.
     pub(crate) async fn new_turn_with_configuration(
         &self,
@@ -1662,11 +1702,42 @@ impl Session {
         session_configuration: SessionConfiguration,
         options: NewTurnContextOptions,
     ) -> Result<Arc<TurnContext>, TurnContextBuildError> {
+        {
+            let state = self.state.lock().await;
+            Self::validate_live_turn_approval_review(
+                &state.session_configuration,
+                &session_configuration.step_settings,
+            )?;
+        }
         let turn_environments = self
             .activate_turn_environments(&session_configuration)
             .await;
         self.new_turn_from_configuration(sub_id, session_configuration, turn_environments, options)
             .await
+    }
+
+    pub(crate) async fn report_turn_context_build_error(
+        &self,
+        sub_id: String,
+        error: TurnContextBuildError,
+    ) {
+        match error {
+            TurnContextBuildError::LiveApprovalReview(error) => {
+                self.send_event_raw(Event {
+                    id: sub_id,
+                    rollout_origin: None,
+                    msg: EventMsg::Error(error.to_error_event(None)),
+                })
+                .await;
+            }
+            TurnContextBuildError::RecipientPolicy {
+                turn_context,
+                error,
+            } => {
+                self.send_event(&turn_context, EventMsg::Error(error.to_error_event(None)))
+                    .await;
+            }
+        }
     }
 
     pub(crate) async fn new_startup_prewarm_turn_with_sub_id(

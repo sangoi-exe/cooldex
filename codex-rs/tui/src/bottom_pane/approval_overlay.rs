@@ -429,9 +429,9 @@ impl ApprovalOverlay {
             return;
         };
         let granted_permissions = match decision {
-            PermissionsDecision::GrantForTurn
-            | PermissionsDecision::GrantForTurnWithStrictAutoReview
-            | PermissionsDecision::GrantForSession => permissions.clone(),
+            PermissionsDecision::GrantForTurn | PermissionsDecision::GrantForSession => {
+                permissions.clone()
+            }
             PermissionsDecision::Deny => Default::default(),
         };
         let scope = if matches!(decision, PermissionsDecision::GrantForSession) {
@@ -439,15 +439,9 @@ impl ApprovalOverlay {
         } else {
             PermissionGrantScope::Turn
         };
-        let strict_auto_review = matches!(
-            decision,
-            PermissionsDecision::GrantForTurnWithStrictAutoReview
-        );
         if request.thread_label().is_none() {
             let message = if granted_permissions.is_empty() {
                 "You did not grant additional permissions"
-            } else if strict_auto_review {
-                "You granted additional permissions with strict auto review"
             } else if matches!(scope, PermissionGrantScope::Session) {
                 "You granted additional permissions for this session"
             } else {
@@ -464,7 +458,7 @@ impl ApprovalOverlay {
             codex_protocol::request_permissions::RequestPermissionsResponse {
                 permissions: granted_permissions,
                 scope,
-                strict_auto_review,
+                strict_auto_review: false,
             },
         );
     }
@@ -823,7 +817,6 @@ enum ApprovalDecision {
 #[derive(Clone, Copy)]
 enum PermissionsDecision {
     GrantForTurn,
-    GrantForTurnWithStrictAutoReview,
     GrantForSession,
     Deny,
 }
@@ -1059,6 +1052,7 @@ fn patch_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
     ]
 }
 
+// Merge-safety anchor: permission grants remain human decisions without a strict auto-review shortcut.
 fn permissions_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
     let deny_shortcuts = keymap
         .deny
@@ -1072,13 +1066,6 @@ fn permissions_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
             label: "Yes, grant these permissions for this turn".to_string(),
             decision: ApprovalDecision::Permissions(PermissionsDecision::GrantForTurn),
             shortcuts: keymap.approve.clone(),
-        },
-        ApprovalOption {
-            label: "Yes, grant for this turn with strict auto review".to_string(),
-            decision: ApprovalDecision::Permissions(
-                PermissionsDecision::GrantForTurnWithStrictAutoReview,
-            ),
-            shortcuts: vec![key_hint::plain(KeyCode::Char('r'))],
         },
         ApprovalOption {
             label: "Yes, grant these permissions for this session".to_string(),
@@ -1958,7 +1945,6 @@ mod tests {
             labels,
             vec![
                 "Yes, grant these permissions for this turn".to_string(),
-                "Yes, grant for this turn with strict auto review".to_string(),
                 "Yes, grant these permissions for this session".to_string(),
                 "No, continue without permissions".to_string(),
             ]
@@ -2024,6 +2010,38 @@ mod tests {
     }
 
     #[test]
+    fn retired_strict_review_shortcut_does_not_grant_and_normal_turn_grant_still_works() {
+        let (tx, mut rx) = unbounded_channel::<AppEvent>();
+        let tx = AppEventSender::new(tx);
+        let request = make_permissions_request();
+        let ApprovalRequest::Permissions(ref permissions_request) = request else {
+            panic!("expected permissions request");
+        };
+        let requested_permissions = permissions_request.permissions.clone();
+        let mut view = make_overlay(request, tx, Features::with_defaults());
+
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+
+        assert!(!view.is_complete());
+        assert!(rx.try_recv().is_err());
+
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(view.is_complete());
+        let response = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                AppEvent::SubmitThreadOp {
+                    op: Op::RequestPermissionsResponse { response, .. },
+                    ..
+                } => Some(response),
+                _ => None,
+            })
+            .expect("expected permission approval response");
+        assert_eq!(response.permissions, requested_permissions);
+        assert_eq!(response.scope, PermissionGrantScope::Turn);
+        assert!(!response.strict_auto_review);
+    }
+
+    #[test]
     fn permissions_session_shortcut_submits_session_scope() {
         let (tx, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
@@ -2039,6 +2057,7 @@ mod tests {
             } = ev
             {
                 assert_eq!(response.scope, PermissionGrantScope::Session);
+                assert!(!response.strict_auto_review);
                 saw_op = true;
                 break;
             }
@@ -2087,30 +2106,26 @@ mod tests {
     }
 
     #[test]
-    fn permissions_strict_auto_review_shortcut_submits_turn_scope_with_strict_review() {
+    fn permissions_cancel_submits_empty_grant() {
         let (tx, mut rx) = unbounded_channel::<AppEvent>();
         let tx = AppEventSender::new(tx);
         let mut view = make_overlay(make_permissions_request(), tx, Features::with_defaults());
 
-        view.handle_key_event(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        view.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-        let mut saw_op = false;
-        while let Ok(ev) = rx.try_recv() {
-            if let AppEvent::SubmitThreadOp {
-                op: Op::RequestPermissionsResponse { response, .. },
-                ..
-            } = ev
-            {
-                assert_eq!(response.scope, PermissionGrantScope::Turn);
-                assert!(response.strict_auto_review);
-                saw_op = true;
-                break;
-            }
-        }
-        assert!(
-            saw_op,
-            "expected permission approval decision to emit a strict auto review response"
-        );
+        assert!(view.is_complete());
+        let response = std::iter::from_fn(|| rx.try_recv().ok())
+            .find_map(|event| match event {
+                AppEvent::SubmitThreadOp {
+                    op: Op::RequestPermissionsResponse { response, .. },
+                    ..
+                } => Some(response),
+                _ => None,
+            })
+            .expect("expected permission cancellation response");
+        assert!(response.permissions.is_empty());
+        assert_eq!(response.scope, PermissionGrantScope::Turn);
+        assert!(!response.strict_auto_review);
     }
 
     #[test]

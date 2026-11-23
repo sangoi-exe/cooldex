@@ -121,7 +121,6 @@ impl ChatWidget {
             self.backend_banner_notice_model = None;
             self.automatic_model_switch_state =
                 backend_banners::AutomaticModelSwitchState::default();
-            self.review.recent_auto_review_denials = RecentAutoReviewDenials::default();
             self.clear_thread_usage_state();
         }
         self.turn_lifecycle.reset_thread();

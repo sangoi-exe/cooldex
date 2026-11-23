@@ -160,7 +160,6 @@ fn agents_accept_interactive_configuration_overrides() -> Result<()> {
         ["agents", "--no-daemon"].as_slice(),
         ["--search", "agents"].as_slice(),
         ["--model", "gpt-5", "agents"].as_slice(),
-        ["--approve-for-me", "agents"].as_slice(),
         ["--cd", ".", "agents"].as_slice(),
     ] {
         let mut cmd = codex_command(codex_home.path())?;

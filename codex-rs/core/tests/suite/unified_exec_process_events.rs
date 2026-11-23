@@ -113,7 +113,7 @@ enum PushedExecScenario {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ManagedNetworkScenario {
     None,
-    Enabled { policy_callbacks: bool },
+    Enabled { strict_allowlist: bool },
     Disabled,
 }
 
@@ -865,14 +865,14 @@ async fn serve_exec_with_pushed_events(
 #[test_case(PushedExecScenario::DirectDenied, ManagedNetworkScenario::None, false ; "direct_sandbox_denial")]
 #[test_case(PushedExecScenario::LegacyExit, ManagedNetworkScenario::None, false ; "legacy_exit_metadata")]
 #[test_case(PushedExecScenario::ReplayGap, ManagedNetworkScenario::None, false ; "truncated_event_replay")]
-#[test_case(PushedExecScenario::Complete, ManagedNetworkScenario::Enabled { policy_callbacks: true }, false ; "managed_network_uses_executor_proxy_launch")]
-#[test_case(PushedExecScenario::CredentialMasking, ManagedNetworkScenario::Enabled { policy_callbacks: true }, false ; "credential_masking_launches_on_supported_executor")]
-#[test_case(PushedExecScenario::CredentialMaskingCustomProvidersUnsupported, ManagedNetworkScenario::Enabled { policy_callbacks: true }, false ; "configured_credential_provider_warns_and_runs_on_old_executor")]
-#[test_case(PushedExecScenario::CredentialMaskingUnsupported, ManagedNetworkScenario::Enabled { policy_callbacks: true }, false ; "credential_masking_warns_and_runs_unsupported_executor")]
-#[test_case(PushedExecScenario::CredentialMaskingUnsupportedShell, ManagedNetworkScenario::Enabled { policy_callbacks: true }, false ; "credential_masking_warns_and_runs_unsupported_shell")]
-#[test_case(PushedExecScenario::Complete, ManagedNetworkScenario::Enabled { policy_callbacks: false }, false ; "strict_managed_allowlist_omits_policy_callbacks")]
+#[test_case(PushedExecScenario::Complete, ManagedNetworkScenario::Enabled { strict_allowlist: false }, false ; "managed_network_uses_executor_proxy_launch")]
+#[test_case(PushedExecScenario::CredentialMasking, ManagedNetworkScenario::Enabled { strict_allowlist: false }, false ; "credential_masking_launches_on_supported_executor")]
+#[test_case(PushedExecScenario::CredentialMaskingCustomProvidersUnsupported, ManagedNetworkScenario::Enabled { strict_allowlist: false }, false ; "configured_credential_provider_warns_and_runs_on_old_executor")]
+#[test_case(PushedExecScenario::CredentialMaskingUnsupported, ManagedNetworkScenario::Enabled { strict_allowlist: false }, false ; "credential_masking_warns_and_runs_unsupported_executor")]
+#[test_case(PushedExecScenario::CredentialMaskingUnsupportedShell, ManagedNetworkScenario::Enabled { strict_allowlist: false }, false ; "credential_masking_warns_and_runs_unsupported_shell")]
+#[test_case(PushedExecScenario::Complete, ManagedNetworkScenario::Enabled { strict_allowlist: true }, false ; "strict_managed_allowlist_omits_policy_callbacks")]
 #[test_case(PushedExecScenario::Complete, ManagedNetworkScenario::Disabled, false ; "disabled_managed_network_omits_executor_proxy_launch")]
-#[cfg_attr(not(windows), test_case(PushedExecScenario::Complete, ManagedNetworkScenario::Enabled { policy_callbacks: true }, true ; "foreign_windows_managed_network_preserves_approval_registration"))]
+#[cfg_attr(not(windows), test_case(PushedExecScenario::Complete, ManagedNetworkScenario::Enabled { strict_allowlist: false }, true ; "foreign_windows_managed_network_uses_executor_proxy_launch"))]
 #[cfg_attr(not(windows), test_case(PushedExecScenario::Complete, ManagedNetworkScenario::None, true ; "foreign_windows_workspace_sandbox"))]
 #[test_case(PushedExecScenario::DenyWin, ManagedNetworkScenario::None, true ; "old_windows_deny_read_allows_approved_escalation")]
 #[test_case(PushedExecScenario::DenyWinUnchanged, ManagedNetworkScenario::None, true ; "old_windows_deny_read_keeps_unmaterializable_policy_unchanged")]
@@ -919,12 +919,6 @@ async fn exec_command_consumes_pushed_remote_process_events(
     );
     let managed_network_configured = !matches!(managed_network, ManagedNetworkScenario::None);
     let managed_network_enabled = matches!(managed_network, ManagedNetworkScenario::Enabled { .. });
-    let policy_callbacks = matches!(
-        managed_network,
-        ManagedNetworkScenario::Enabled {
-            policy_callbacks: true
-        }
-    );
     let deny_read = matches!(
         scenario,
         PushedExecScenario::DenyWin
@@ -1067,10 +1061,10 @@ async fn exec_command_consumes_pushed_remote_process_events(
     if managed_network_configured {
         let cloud_config_bundle = match managed_network {
             ManagedNetworkScenario::Enabled {
-                policy_callbacks: true,
+                strict_allowlist: false,
             } => managed_network_requirements_loader(),
             ManagedNetworkScenario::Enabled {
-                policy_callbacks: false,
+                strict_allowlist: true,
             } => CloudConfigBundleFixture::loader_with_enterprise_requirement(
                 r#"
 [experimental_network]
@@ -1174,7 +1168,7 @@ timeout = 900
         if managed_network_configured {
             #[cfg(windows)]
             config.set_windows_sandbox_enabled(/*value*/ true);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config.bypass_hook_trust = true;
         }
     });
@@ -1787,7 +1781,7 @@ timeout = 900
         );
         assert_eq!(
             params["networkProxy"]["policyDecisionTimeoutMs"].as_u64(),
-            policy_callbacks.then_some(1_000_000)
+            None
         );
         assert_eq!(params["networkProxy"]["environmentId"], "remote");
         assert!(params["networkProxy"]["executionId"].as_str().is_some());
@@ -1975,6 +1969,3 @@ timeout = 900
 
 #[path = "network_approval_completion.rs"]
 mod network_approval_completion;
-
-#[path = "guardian_sandbox_retry.rs"]
-mod guardian_sandbox_retry;

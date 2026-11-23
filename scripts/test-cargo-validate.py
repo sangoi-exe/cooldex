@@ -84,7 +84,6 @@ class CargoValidateTests(unittest.TestCase):
             "codex-git-utils": "git-utils",
             "codex-guardian-context": "guardian-context",
             "codex-guardian-reviewer": "ext/guardian-reviewer",
-            "codex-guardian-v2": "ext/guardian-v2",
             "codex-guardian-v3": "ext/guardian-v3",
             "codex-history": "history",
             "codex-history-notes-extension": "ext/history-notes",
@@ -2814,7 +2813,6 @@ class CargoValidateTests(unittest.TestCase):
             ("codex-websocket-client", "codex-rs/websocket-client/Cargo.toml"),
             ("codex-async-utils", "codex-rs/async-utils/Cargo.toml"),
             ("codex-code-mode-runtime", "codex-rs/code-mode-runtime/Cargo.toml"),
-            ("codex-guardian-v2", "codex-rs/ext/guardian-v2/Cargo.toml"),
             ("codex-guardian-v3", "codex-rs/ext/guardian-v3/Cargo.toml"),
             (
                 "codex-history-notes-extension",

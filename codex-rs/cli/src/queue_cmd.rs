@@ -71,7 +71,7 @@ fn configure_help(command: Command) -> Command {
     })
 }
 
-/// Check both scopes before root flags such as `--approve-for-me` become config overrides.
+/// Check options supplied at either the root or queue scope.
 pub(super) fn validate_options(command: &Command, root: &ArgMatches) -> Result<(), clap::Error> {
     let Some(queue) = root.subcommand_matches("queue") else {
         return Ok(());

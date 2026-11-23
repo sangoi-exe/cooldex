@@ -1465,10 +1465,6 @@ impl App {
                 self.lookup_message_history_batch(thread_id, cursor, log_id)
                     .await?;
             }
-            AppEvent::ApproveRecentAutoReviewDenial { thread_id, id } => {
-                self.chat_widget
-                    .approve_recent_auto_review_denial(thread_id, id);
-            }
             AppEvent::SubmitThreadOp { thread_id, op } => {
                 self.submit_thread_op(app_server, thread_id, op).await?;
             }
@@ -2753,7 +2749,8 @@ impl App {
                                     AppCommand::override_turn_context(
                                         /*cwd*/ None,
                                         Some(AskForApproval::from(preset.approval)),
-                                        Some(self.config.approvals_reviewer),
+                                        (self.config.approvals_reviewer == ApprovalsReviewer::User)
+                                            .then_some(ApprovalsReviewer::User),
                                         Some(preset.permission_profile.clone()),
                                         Some(preset.active_permission_profile.clone()),
                                         /*model*/ None,
@@ -2820,11 +2817,6 @@ impl App {
                 if self.chat_widget.thread_id() == thread_id {
                     self.chat_widget.recall_quick_dial(slot);
                 }
-            }
-            AppEvent::CyberModelAutoReviewNotice => {
-                self.chat_widget.add_warning_message(
-                    "Cyber models default to \"Approve for me\" for safety reasons.".to_string(),
-                );
             }
             AppEvent::PluginUninstallLoaded {
                 cwd,

@@ -56,12 +56,13 @@ mod apply_patch_system_aliases;
 mod approvals;
 mod audio_truncation;
 mod auth_recovery_policy;
-mod auto_review;
 mod base_instructions;
 #[path = "bedrock_multi_agent_tests.rs"]
 mod bedrock_multi_agent;
 #[path = "bedrock_service_tier_tests.rs"]
 mod bedrock_service_tier;
+mod builtin_model_catalog;
+mod canonical_plugin_connectors;
 mod catalog_permission_messages;
 mod cli_stream;
 mod client;
@@ -77,6 +78,7 @@ mod compact;
 mod compact_remote;
 mod compact_resume_fork;
 mod context_annotations;
+mod critical_path_runtime;
 mod current_time_reminder;
 mod cyber_access_program;
 mod cyber_exec_policy;
@@ -90,35 +92,18 @@ mod exec_policy;
 mod extension_sandbox;
 mod external_auth;
 mod fork_thread;
+mod gateway_auth;
 mod gcp;
 mod git_enrichment;
 mod guardian_authorization;
-mod guardian_authorization_refresh;
-#[path = "guardian_cached_score_tests.rs"]
-mod guardian_cached_score;
 #[path = "guardian_checkpoint_migration_tests.rs"]
 mod guardian_checkpoint_migration;
-// Uses the same command-approval harness as guardian_review below.
-mod builtin_model_catalog;
-mod canonical_plugin_connectors;
-mod critical_path_runtime;
-mod gateway_auth;
-mod guardian_connector_trust;
-#[cfg(not(target_os = "windows"))]
-mod guardian_context_budget;
-#[path = "guardian_cyber_access_program_tests.rs"]
-mod guardian_cyber_access_program;
 mod guardian_history;
 mod guardian_mcp_elicitation;
 #[cfg(not(target_os = "windows"))]
 #[path = "guardian_persistence_tests.rs"]
 mod guardian_persistence;
 mod guardian_retained_context;
-mod guardian_retry;
-#[cfg(not(target_os = "windows"))]
-mod guardian_review;
-#[cfg(not(target_os = "windows"))]
-mod guardian_review_cancellation;
 #[cfg(not(target_os = "windows"))]
 mod guardian_subagent_authorization;
 #[cfg(not(target_os = "windows"))]

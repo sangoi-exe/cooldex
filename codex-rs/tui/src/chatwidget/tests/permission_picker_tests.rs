@@ -8,7 +8,6 @@ async fn clipped_full_access_confirmation_discloses_hidden_warning_text() {
     let mut snapshots = Vec::new();
     for (specialty, height) in [(None, 10), (Some("cyber"), 16)] {
         let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-        chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
         let current_model = chat.current_model().to_owned();
         Arc::make_mut(&mut chat.model_catalog)
             .models

@@ -757,12 +757,6 @@ pub(crate) enum AppEvent {
     /// A blocking image-preparation worker has finished; payload stays with its widget.
     ImagesPrepared(Uuid),
 
-    /// Approve one retry of a recent auto-review denial selected in the TUI.
-    ApproveRecentAutoReviewDenial {
-        thread_id: ThreadId,
-        id: String,
-    },
-
     /// Kick off an asynchronous file search for the given query (text after
     /// the `@`). Previous searches may be cancelled by the app layer so there
     /// is at most one in-flight search.
@@ -1370,9 +1364,6 @@ pub(crate) enum AppEvent {
         slot: u8,
         thread_id: Option<ThreadId>,
     },
-
-    /// Show the cyber auto-review notice after the model selection confirmation.
-    CyberModelAutoReviewNotice,
 
     /// Read the owning server preference before showing the voice picker.
     OpenRealtimeSettings,

@@ -383,6 +383,9 @@ impl ChatWidget {
             .permissions
             .active_permission_profile()
             .map(|profile| -> Result<QuickDial, &'static str> {
+                if self.config.approvals_reviewer != ApprovalsReviewer::User {
+                    return Err("The current approvals reviewer cannot be recalled.");
+                }
                 let approval_policy =
                     AskForApproval::from(self.config.permissions.approval_policy.value());
                 let approval_policy = match approval_policy {

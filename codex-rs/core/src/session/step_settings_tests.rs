@@ -17,15 +17,9 @@ use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::AutoReviewMessages;
 use codex_protocol::openai_models::GuardianV2ModelConfig;
+use codex_protocol::openai_models::ModelOrigin;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::TruncationPolicyConfig;
-use codex_protocol::permissions::FileSystemAccessMode;
-use codex_protocol::permissions::FileSystemPath;
-use codex_protocol::permissions::FileSystemSandboxEntry;
-use codex_protocol::permissions::FileSystemSandboxKind;
-use codex_protocol::permissions::FileSystemSandboxPolicy;
-use codex_protocol::permissions::FileSystemSpecialPath;
-use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::TurnEnvironmentSelections;
 use core_test_support::test_codex::local;
 use pretty_assertions::assert_eq;
@@ -72,10 +66,10 @@ async fn proposed_permission_profile_is_checked_before_step_settings() {
         .requirements()
         .clone();
     requirements.approvals_reviewer.value = Constrained::allow_only(ApprovalsReviewer::User);
-    let reviewer_error = requirements
-        .approvals_reviewer
-        .can_set(&ApprovalsReviewer::AutoReview)
-        .unwrap_err();
+    let reviewer_error = ConstraintError::AutomaticReviewUnavailable;
+    let protected_model_error = ConstraintError::AutoReviewRequired {
+        model: "protected-model".to_string(),
+    };
     requirements.auto_review_required_models = Some(Sourced::new(
         BTreeSet::from(["protected-model".to_string()]),
         RequirementSource::Unknown,
@@ -115,7 +109,7 @@ async fn proposed_permission_profile_is_checked_before_step_settings() {
                 collaboration_mode: Some(protected_mode),
                 ..Default::default()
             },
-            &reviewer_error,
+            &protected_model_error,
         ),
     ] {
         assert_eq!(
@@ -123,7 +117,10 @@ async fn proposed_permission_profile_is_checked_before_step_settings() {
                 .step_settings
                 .apply(
                     &step_settings,
-                    &configuration.step_settings_constraints(&[]),
+                    configuration
+                        .original_config_do_not_use
+                        .config_layer_stack
+                        .requirements(),
                 )
                 .err()
                 .as_ref(),
@@ -146,7 +143,7 @@ async fn proposed_permission_profile_is_checked_before_step_settings() {
 }
 
 #[tokio::test]
-async fn model_review_requirement_uses_the_proposed_permission_profile() {
+async fn model_review_requirement_rejects_all_permission_profiles() {
     let mut configuration = make_session_configuration_for_tests().await;
     configuration.permission_profile_state = PermissionProfileState::from_constrained_legacy(
         Constrained::allow_any(PermissionProfile::Disabled),
@@ -157,6 +154,7 @@ async fn model_review_requirement_uses_the_proposed_permission_profile() {
         .features
         .enable(Feature::GuardianApproval)
         .unwrap();
+    configuration.trusted_guardian_reviewer = true;
     let mut requirements = configuration
         .original_config_do_not_use
         .config_layer_stack
@@ -172,79 +170,27 @@ async fn model_review_requirement_uses_the_proposed_permission_profile() {
         /*effort*/ None,
         /*developer_instructions*/ None,
     );
-    let updates = SessionSettingsUpdate {
-        step_settings: StepSettingsUpdate {
-            collaboration_mode: Some(collaboration_mode.clone()),
-            ..Default::default()
-        },
-        ..Default::default()
-    };
-    assert_eq!(
-        configuration.apply(&updates, &[]).err(),
-        Some(ConstraintError::AutoReviewRequired {
-            model: "protected-model".to_string()
-        }),
-    );
-    let updated = configuration
-        .apply(
-            &SessionSettingsUpdate {
-                permission_profile: Some(PermissionProfile::read_only()),
-                ..updates
+    for profile in [PermissionProfile::Disabled, PermissionProfile::read_only()] {
+        let updates = SessionSettingsUpdate {
+            permission_profile: Some(profile),
+            step_settings: StepSettingsUpdate {
+                collaboration_mode: Some(collaboration_mode.clone()),
+                ..Default::default()
             },
-            &[],
-        )
-        .expect("the proposed restricted profile permits the protected model");
-    assert_eq!(
-        updated.step_settings.as_ref(),
-        &StepSettings {
-            collaboration_mode,
-            approvals_reviewer: ApprovalsReviewer::AutoReview,
-            ..configuration.step_settings.as_ref().clone()
-        }
-    );
-    assert_eq!(updated.permission_profile(), PermissionProfile::read_only());
-    assert_eq!(
-        updated
-            .apply(
-                &SessionSettingsUpdate {
-                    permission_profile: Some(PermissionProfile::Disabled),
-                    ..Default::default()
-                },
-                &[],
-            )
-            .err(),
-        Some(ConstraintError::AutoReviewRequired {
-            model: "protected-model".to_string(),
-        }),
-    );
+            ..Default::default()
+        };
+        assert_eq!(
+            configuration.apply(&updates, &[]).err(),
+            Some(ConstraintError::AutoReviewRequired {
+                model: "protected-model".to_string()
+            }),
+        );
+    }
 }
 
 #[tokio::test]
-async fn environment_only_update_revalidates_existing_step_settings() {
+async fn environment_validation_is_separate_from_live_step_settings() {
     let mut configuration = make_session_configuration_for_tests().await;
-    let profile = PermissionProfile::from_runtime_permissions(
-        &FileSystemSandboxPolicy {
-            kind: FileSystemSandboxKind::Restricted,
-            glob_scan_max_depth: None,
-            entries: vec![
-                FileSystemSandboxEntry::new(
-                    FileSystemPath::Special {
-                        value: FileSystemSpecialPath::Root,
-                    },
-                    FileSystemAccessMode::Write,
-                ),
-                FileSystemSandboxEntry::new(
-                    FileSystemPath::Special {
-                        value: FileSystemSpecialPath::project_roots(/*subpath*/ None),
-                    },
-                    FileSystemAccessMode::Read,
-                ),
-            ],
-        },
-        NetworkSandboxPolicy::Restricted,
-    );
-    configuration.permission_profile_state =
-        PermissionProfileState::from_constrained_legacy(Constrained::allow_any(profile)).unwrap();
     let settings = Arc::make_mut(&mut configuration.step_settings);
     settings.collaboration_mode = settings.collaboration_mode.with_updates(
         Some("protected-model".to_string()),
@@ -269,8 +215,7 @@ async fn environment_only_update_revalidates_existing_step_settings() {
 
     let environments = vec![local(configuration.cwd().clone())];
     assert_eq!(configuration.validate(&environments), Ok(()));
-    // Removing the selected workspace also removes its read-only carveout,
-    // leaving this profile with full-disk write access.
+    // Live environment-only updates still revalidate the retained model and reviewer.
     assert_eq!(
         configuration
             .apply(
@@ -308,19 +253,93 @@ fn configured_settings() -> StepSettings {
     }
 }
 
-fn step_settings_constraints(requirements: &ConfigRequirements) -> StepSettingsConstraints<'_> {
-    StepSettingsConstraints {
-        requirements,
-        guardian_approval_enabled: false,
-        trusted_guardian_reviewer: false,
-        has_full_disk_write_access: false,
+#[test]
+fn live_review_validation_rejects_required_and_selected_automatic_review() {
+    let mut requirements = ConfigRequirements::default();
+    assert_eq!(
+        validate_live_approval_review(&requirements, "model-a", ApprovalsReviewer::User),
+        Ok(())
+    );
+    assert_eq!(
+        validate_live_approval_review(&requirements, "model-a", ApprovalsReviewer::AutoReview),
+        Err(ConstraintError::AutomaticReviewUnavailable)
+    );
+
+    requirements.auto_review_required_models = Some(Sourced::new(
+        BTreeSet::from(["protected-model".to_string()]),
+        RequirementSource::Unknown,
+    ));
+    for model in ["protected-model", "provider/protected-model"] {
+        for reviewer in [ApprovalsReviewer::User, ApprovalsReviewer::AutoReview] {
+            assert_eq!(
+                validate_live_approval_review(&requirements, model, reviewer),
+                Err(ConstraintError::AutoReviewRequired {
+                    model: model.to_string()
+                })
+            );
+        }
     }
+
+    requirements.approvals_reviewer.value = Constrained::allow_only(ApprovalsReviewer::AutoReview);
+    assert_eq!(
+        validate_live_approval_review(&requirements, "model-a", ApprovalsReviewer::User),
+        Err(ConstraintError::AutomaticReviewUnavailable)
+    );
+    assert!(
+        requirements
+            .approvals_reviewer
+            .can_set(&ApprovalsReviewer::User)
+            .is_err()
+    );
+}
+
+#[test]
+fn live_user_override_is_allowed_when_both_reviewers_are_permitted() {
+    let mut requirements = ConfigRequirements::default();
+    requirements.approvals_reviewer.value = Constrained::allow_any(ApprovalsReviewer::AutoReview);
+    let mut restored = configured_settings();
+    restored.approvals_reviewer = ApprovalsReviewer::AutoReview;
+    assert_eq!(
+        restored.apply(&StepSettingsUpdate::default(), &requirements),
+        Err(ConstraintError::AutomaticReviewUnavailable)
+    );
+
+    let selected_user = restored
+        .apply(
+            &StepSettingsUpdate {
+                approvals_reviewer: Some(ApprovalsReviewer::User),
+                ..Default::default()
+            },
+            &requirements,
+        )
+        .expect("explicit user review is allowed");
+    assert_eq!(selected_user.approvals_reviewer, ApprovalsReviewer::User);
+
+    let model_info = Arc::new(CatalogModel {
+        model: Arc::new(model_info_from_slug("model-a")),
+        origin: ModelOrigin::Synthetic,
+    });
+    let features = Features::with_defaults();
+    let restored =
+        ResolvedStepSettings::new(Arc::new(restored), Arc::clone(&model_info), &features);
+    assert_eq!(
+        restored.revalidate(&requirements),
+        Err(ConstraintError::AutomaticReviewUnavailable)
+    );
+    let selected_user = ResolvedStepSettings::new(Arc::new(selected_user), model_info, &features);
+    assert_eq!(selected_user.revalidate(&requirements), Ok(()));
+
+    let mut auto_only = requirements.clone();
+    auto_only.approvals_reviewer.value = Constrained::allow_only(ApprovalsReviewer::AutoReview);
+    assert_eq!(
+        selected_user.revalidate(&auto_only),
+        Err(ConstraintError::AutomaticReviewUnavailable)
+    );
 }
 
 #[test]
 fn sparse_patch_uses_the_settings_version_being_updated() {
     let requirements = ConfigRequirements::default();
-    let constraints = step_settings_constraints(&requirements);
     let initial = configured_settings();
     let tier_update = StepSettingsUpdate {
         service_tier: Some(Some("fast".to_string())),
@@ -333,12 +352,12 @@ fn sparse_patch_uses_the_settings_version_being_updated() {
                 effort: Some(Some(ReasoningEffort::High)),
                 ..Default::default()
             },
-            &constraints,
+            &requirements,
         )
         .expect("model update should apply");
 
     let updated = latest
-        .apply(&tier_update, &constraints)
+        .apply(&tier_update, &requirements)
         .expect("a previously prepared sparse update should apply");
     let expected = StepSettings {
         service_tier: Some(ServiceTier::Fast.request_value().to_string()),
@@ -350,7 +369,6 @@ fn sparse_patch_uses_the_settings_version_being_updated() {
 #[test]
 fn collaboration_replacement_wins_and_effort_clear_remains_sparse() {
     let requirements = ConfigRequirements::default();
-    let constraints = step_settings_constraints(&requirements);
     let initial = configured_settings();
     let replacement = CollaborationMode {
         mode: ModeKind::Plan,
@@ -368,7 +386,7 @@ fn collaboration_replacement_wins_and_effort_clear_remains_sparse() {
                 collaboration_mode: Some(replacement.clone()),
                 ..Default::default()
             },
-            &constraints,
+            &requirements,
         )
         .expect("collaboration mode should replace model and effort edits");
     assert_eq!(
@@ -385,7 +403,7 @@ fn collaboration_replacement_wins_and_effort_clear_remains_sparse() {
                 effort: Some(None),
                 ..Default::default()
             },
-            &constraints,
+            &requirements,
         )
         .expect("effort clear should apply");
     assert_eq!(

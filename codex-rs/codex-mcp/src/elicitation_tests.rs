@@ -321,6 +321,7 @@ async fn abandonment_resolve_reports_failed_response_delivery_once() {
 
 struct RecordingReviewer {
     calls: AtomicUsize,
+    auto_accept_without_approval: AtomicBool,
     active_elicitations: Arc<AtomicUsize>,
     response: ReviewerResponse,
 }
@@ -329,6 +330,7 @@ impl RecordingReviewer {
     fn new(response: ReviewerResponse) -> Arc<Self> {
         Arc::new(Self {
             calls: AtomicUsize::default(),
+            auto_accept_without_approval: AtomicBool::default(),
             active_elicitations: Arc::default(),
             response,
         })
@@ -342,6 +344,8 @@ impl ElicitationReviewer for RecordingReviewer {
     ) -> BoxFuture<'static, Result<Option<ElicitationResponse>>> {
         assert_eq!(request.server_name, "independent-mcp");
         self.calls.fetch_add(/*val*/ 1, Relaxed);
+        self.auto_accept_without_approval
+            .store(request.auto_accept_without_approval, Relaxed);
         let active_elicitations = self.active_elicitations.clone();
         let active_during_review = usize::from(
             request
@@ -373,6 +377,16 @@ fn approved_response() -> ElicitationResponse {
         action: ElicitationAction::Accept,
         content: Some(json!({})),
         meta: Some(json!({ "approvals_reviewer": "auto_review" })),
+    }
+}
+
+fn strict_unavailable_response() -> ElicitationResponse {
+    ElicitationResponse {
+        action: ElicitationAction::Decline,
+        content: None,
+        meta: Some(json!({
+            "message": "Automated review of this operation is unavailable. Do not proceed.",
+        })),
     }
 }
 
@@ -447,18 +461,18 @@ fn form_elicitations(meta: Option<Value>, properties: Value) -> [Elicitation; 3]
 
 #[tokio::test]
 async fn permission_elicitation_preserves_automatic_review_decisions() {
-    for (strict_auto_review, approval_policy, expected_reviews) in [
-        (false, AskForApproval::OnRequest, 1),
-        (true, AskForApproval::OnRequest, 1),
-        (true, AskForApproval::Never, 1),
-        (false, AskForApproval::Never, 0),
-    ] {
+    for approval_policy in [AskForApproval::OnRequest, AskForApproval::Never] {
         for response in [
             approved_response(),
             ElicitationResponse {
                 action: ElicitationAction::Decline,
                 content: None,
                 meta: Some(json!({"approvals_reviewer": "auto_review", "message": "Denied"})),
+            },
+            ElicitationResponse {
+                action: ElicitationAction::Cancel,
+                content: None,
+                meta: Some(json!({"approvals_reviewer": "auto_review"})),
             },
         ] {
             let reviewer = RecordingReviewer::new(Ok(Some(response.clone())));
@@ -471,29 +485,53 @@ async fn permission_elicitation_preserves_automatic_review_decisions() {
                 Some(json!({
                     "codex_request_type": "approval_request",
                     "codex_approval_kind": "mcp_tool_call",
-                    "codex_strict_auto_review": strict_auto_review,
+                    "codex_strict_auto_review": false,
                     "tool_name": "access_browser_origin",
                     "tool_params": {"origin": "https://example.com"},
                 })),
                 json!({}),
             );
-            let expected = if expected_reviews == 0 {
-                ElicitationResponse {
-                    meta: None,
-                    ..approved_response()
-                }
-            } else {
-                response
-            };
             assert_eq!(
                 sender(RequestId::Number(7), request).await.unwrap(),
-                expected
+                response
             );
-            assert_eq!(reviewer.calls.load(Relaxed), expected_reviews);
+            assert_eq!(reviewer.calls.load(Relaxed), 1);
+            assert_eq!(
+                reviewer.auto_accept_without_approval.load(Relaxed),
+                approval_policy == AskForApproval::Never
+            );
             assert_eq!(reviewer.active_elicitations.load(Relaxed), 0);
             assert!(events.is_empty());
             assert!(manager.router.requests.lock().unwrap().pending.is_empty());
         }
+    }
+}
+
+#[tokio::test]
+async fn full_access_positive_can_be_declined_by_the_existing_policy_callback() {
+    let denial = ElicitationResponse {
+        action: ElicitationAction::Decline,
+        content: None,
+        meta: Some(json!({"message": "automatic approval review is unavailable"})),
+    };
+    for response in [Some(denial.clone()), None] {
+        let reviewer = RecordingReviewer::new(Ok(response.clone()));
+        let (_, events, sender) = elicitation_fixture(
+            AskForApproval::Never,
+            PermissionProfile::Disabled,
+            Some(reviewer.clone()),
+        );
+        assert_eq!(
+            send_elicitation(&sender, None).await,
+            response.unwrap_or(ElicitationResponse {
+                action: ElicitationAction::Accept,
+                content: Some(json!({})),
+                meta: None,
+            })
+        );
+        assert_eq!(reviewer.calls.load(Relaxed), 1);
+        assert!(reviewer.auto_accept_without_approval.load(Relaxed));
+        assert!(events.is_empty());
     }
 }
 
@@ -518,7 +556,7 @@ async fn elicitation_without_an_automatic_decision_prompts() {
                 elicitation_id: "test-auth".into(),
             },
         ));
-        let expected_reviews = requests.len() + 1;
+        let expected_reviews = requests.len();
         for elicitation in requests {
             let pending = tokio::spawn(sender(RequestId::Number(7), elicitation));
             let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
@@ -550,7 +588,7 @@ async fn elicitation_without_an_automatic_decision_prompts() {
         }
         assert_eq!(
             send_elicitation(&sender, Some(json!(true))).await,
-            strict_auto_review_decline()
+            strict_unavailable_response()
         );
         if let Some(reviewer) = reviewer {
             assert_eq!(reviewer.calls.load(Relaxed), expected_reviews);
@@ -559,24 +597,6 @@ async fn elicitation_without_an_automatic_decision_prompts() {
         assert!(events.is_empty());
         assert!(manager.router.requests.lock().unwrap().pending.is_empty());
     }
-}
-
-async fn assert_declined(marker: Value, response: Option<ReviewerResponse>) {
-    let expected_calls = usize::from(marker == Value::Bool(true));
-    let reviewer = response.map(RecordingReviewer::new);
-    let (_, events, sender) = elicitation_fixture(
-        AskForApproval::Never,
-        PermissionProfile::Disabled,
-        reviewer.clone(),
-    );
-    assert_eq!(
-        send_elicitation(&sender, Some(marker)).await,
-        strict_auto_review_decline()
-    );
-    if let Some(reviewer) = reviewer {
-        assert_eq!(reviewer.calls.load(Relaxed), expected_calls);
-    }
-    assert!(events.is_empty());
 }
 
 #[test]
@@ -630,7 +650,7 @@ fn closed_event_channel_immediately_cleans_up_pending_elicitation() {
 }
 
 #[tokio::test]
-async fn strict_auto_review_respects_explicit_elicitation_denials() {
+async fn strict_auto_review_declines_before_review_or_full_access() {
     for policy in [
         AskForApproval::OnRequest,
         AskForApproval::UnlessTrusted,
@@ -650,20 +670,31 @@ async fn strict_auto_review_respects_explicit_elicitation_denials() {
         let reviewer = RecordingReviewer::new(Ok(Some(approved_response())));
         let (manager, events, sender) =
             elicitation_fixture(policy, PermissionProfile::Disabled, Some(reviewer.clone()));
-        assert_eq!(
-            send_elicitation(&sender, Some(json!(true))).await,
-            if explicitly_denied {
-                strict_auto_review_decline()
-            } else {
-                approved_response()
+        for marker in [
+            json!(true),
+            json!(null),
+            json!("true"),
+            json!(1),
+            json!({}),
+            json!([true]),
+        ] {
+            for request in
+                form_elicitations(Some(json!({ (STRICT_AUTO_REVIEW_KEY): marker })), json!({}))
+            {
+                assert_eq!(
+                    sender(RequestId::Number(7), request).await.unwrap(),
+                    strict_unavailable_response()
+                );
             }
-        );
+        }
         if policy == AskForApproval::Never {
+            let (allow_manager, _, _) =
+                elicitation_fixture(policy, PermissionProfile::Disabled, None);
             for (server_name, marker) in [
                 ("independent-mcp", Some(json!(false))),
                 ("another-independent-mcp", None),
             ] {
-                let sender = manager.make_sender(
+                let sender = allow_manager.make_sender(
                     server_name.into(),
                     /*tx_event*/ None,
                     &ClientMcpExtensions::default(),
@@ -677,12 +708,23 @@ async fn strict_auto_review_respects_explicit_elicitation_denials() {
                 );
             }
         }
+        if explicitly_denied {
+            assert_eq!(
+                send_elicitation(&sender, Some(json!(false))).await,
+                ElicitationResponse {
+                    action: ElicitationAction::Decline,
+                    content: None,
+                    meta: None,
+                },
+            );
+        }
         manager.router.set_auto_deny(/*auto_deny*/ true);
         assert_eq!(
             send_elicitation(&sender, Some(json!(true))).await,
             ElicitationResponse {
+                action: ElicitationAction::Decline,
+                content: None,
                 meta: None,
-                ..strict_auto_review_decline()
             },
         );
         assert_eq!(
@@ -690,67 +732,26 @@ async fn strict_auto_review_respects_explicit_elicitation_denials() {
                 reviewer.calls.load(Relaxed),
                 reviewer.active_elicitations.load(Relaxed)
             ),
-            (usize::from(!explicitly_denied), 0),
+            (0, 0),
         );
         assert!(events.is_empty(), "strict review must not emit an event");
+        assert!(manager.router.requests.lock().unwrap().pending.is_empty());
     }
 }
 
 #[tokio::test]
-async fn strict_auto_review_preserves_guardian_denials_and_cancellations() {
-    for response in [
-        ElicitationResponse {
-            action: ElicitationAction::Decline,
-            content: None,
-            meta: Some(json!({
-                "approvals_reviewer": "auto_review",
-                "message": "The user has not authorized sending this data. Ask the user for approval.",
-            })),
-        },
-        ElicitationResponse {
-            action: ElicitationAction::Cancel,
-            content: None,
-            meta: Some(json!({ "approvals_reviewer": "auto_review" })),
-        },
-    ] {
-        let reviewer = RecordingReviewer::new(Ok(Some(response.clone())));
-        let (_, events, sender) = elicitation_fixture(
-            AskForApproval::Never,
-            PermissionProfile::Disabled,
-            Some(reviewer.clone()),
-        );
-        assert_eq!(send_elicitation(&sender, Some(json!(true))).await, response);
-        assert_eq!(reviewer.calls.load(Relaxed), 1);
-        assert!(events.is_empty(), "strict review must not emit an event");
-    }
-}
-
-#[tokio::test]
-async fn strict_auto_review_fails_closed_without_a_canonical_decision() {
-    for marker in ["null", "\"true\"", "1", "{}", "[true]"] {
-        let marker = serde_json::from_str(marker).expect("valid malformed marker");
-        assert_declined(marker, Some(Ok(Some(approved_response())))).await;
-    }
-    for response in [Ok(None), Err("reviewer failed")] {
-        assert_declined(json!(true), Some(response)).await;
-    }
-    let invalid_decisions: [fn(&mut ElicitationResponse); 6] = [
-        |response| {
-            response.action = ElicitationAction::Decline;
-            response.meta = Some(json!({ "message": "Ask the user to approve this request." }));
-        },
-        |response| response.action = ElicitationAction::Cancel,
-        |response| response.meta = None,
-        |response| response.meta = Some(json!({ "approvals_reviewer": "user" })),
-        |response| response.meta = Some(json!({ "approvals_reviewer": "guardian_subagent" })),
-        |response| response.content = Some(json!({ "approved_for_session": true })),
-    ];
-    for make_invalid in invalid_decisions {
-        let mut response = approved_response();
-        make_invalid(&mut response);
-        assert_declined(json!(true), Some(Ok(Some(response)))).await;
-    }
-    assert_declined(json!(true), /*response*/ None).await;
+async fn strict_auto_review_declines_without_a_reviewer() {
+    let (manager, events, sender) = elicitation_fixture(
+        AskForApproval::Never,
+        PermissionProfile::Disabled,
+        /*reviewer*/ None,
+    );
+    assert_eq!(
+        send_elicitation(&sender, Some(json!(true))).await,
+        strict_unavailable_response()
+    );
+    assert!(events.is_empty(), "strict review must not emit an event");
+    assert!(manager.router.requests.lock().unwrap().pending.is_empty());
 }
 
 #[tokio::test]

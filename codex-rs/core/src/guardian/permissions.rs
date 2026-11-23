@@ -1,8 +1,6 @@
-//! Fresh reviews of environment-owned MCP calls use the prepared environment's rules.
-//! Other reviews and early scoring use the issuing context.
+//! Projects the issuing tool environment's filesystem restrictions for lifecycle contributors.
 
 use codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID;
-use codex_file_system::FileSystemSandboxContext;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemSandboxPolicyContext;
 use codex_utils_absolute_path::AbsolutePathBuf;
@@ -13,39 +11,6 @@ use crate::session::turn_context::TurnEnvironment;
 use crate::tools::context::ToolEnvironments;
 use crate::tools::context::ToolInvocation;
 
-// Bound both JSON and permission evidence without restricting manual approvals.
-const MAX_GUARDIAN_ENVIRONMENT_ID_BYTES: usize = 256;
-
-pub(super) fn check_environment_id(id: Option<&str>) -> anyhow::Result<()> {
-    if id.is_some_and(|id| id.len() > MAX_GUARDIAN_ENVIRONMENT_ID_BYTES) {
-        anyhow::bail!(
-            "approval environment id exceeds Guardian's {MAX_GUARDIAN_ENVIRONMENT_ID_BYTES}-byte limit"
-        );
-    }
-    Ok(())
-}
-
-pub(super) fn for_mcp_environment(
-    environment_id: &str,
-    sandbox: &FileSystemSandboxContext,
-) -> anyhow::Result<GuardianPermissionContext> {
-    check_environment_id(Some(environment_id))?;
-    if environment_id == DEFAULT_MCP_SERVER_ENVIRONMENT_ID
-        && let Ok(cwd) = sandbox.cwd.to_abs_path()
-    {
-        return Ok(host_permissions(
-            Some(environment_id.to_owned()),
-            &sandbox.permissions,
-            &cwd,
-        ));
-    }
-    executor_permissions(
-        environment_id,
-        &sandbox.permissions,
-        sandbox.policy_context(),
-    )
-}
-
 pub(crate) fn for_tool(invocation: &ToolInvocation) -> anyhow::Result<GuardianPermissionContext> {
     let context = GuardianReviewContext::from(&invocation.step_context);
     let environment_id = if matches!(invocation.environments, ToolEnvironments::Mcp { .. })
@@ -54,7 +19,7 @@ pub(crate) fn for_tool(invocation: &ToolInvocation) -> anyhow::Result<GuardianPe
     {
         // Local execution tools can only resolve to an environment present in the step.
         // Host MCP tools and resources can also serve remote-only turns: their hooks use
-        // the server owner, while Guardian needs the turn's primary permissions.
+        // the server owner, while lifecycle permission context needs the turn's primary permissions.
         None
     } else {
         invocation.environments.single_id()
@@ -108,9 +73,9 @@ fn executor_permissions(
     profile: &PermissionProfile,
     paths: FileSystemSandboxPolicyContext<'_>,
 ) -> anyhow::Result<GuardianPermissionContext> {
-    // Remote restrictions must not be interpreted using the filesystem running Guardian.
+    // Remote restrictions must not be interpreted using the controller's filesystem.
     // Older executors may not report their temp folders. If a rule explicitly denies those
-    // folders, decline automatic approval rather than guess. Default rules do not deny them.
+    // folders, return an error rather than guess. Default rules do not deny them.
     let file_system_policy = profile.file_system_sandbox_policy();
     let mut denied_globs = file_system_policy
         .get_unreadable_globs_with_context(&paths)

@@ -79,6 +79,7 @@ async fn permission_shortcut_confirms_without_persisting() -> Result<()> {
     let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
     let codex_home = tempdir()?;
     app.config.codex_home = codex_home.path().to_path_buf().abs();
+    app.config.approvals_reviewer = ApprovalsReviewer::User;
     app.config
         .permissions
         .set_permission_profile_from_session_snapshot(PermissionProfileSnapshot::active(
@@ -95,7 +96,7 @@ async fn permission_shortcut_confirms_without_persisting() -> Result<()> {
         .handle_thread_session_quiet(started.session.clone());
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
-    let contents = std::fs::read_to_string(&config_path)?;
+    assert_eq!(std::fs::read_to_string(&config_path)?, contents);
     while events.try_recv().is_ok() {}
 
     let before = RuntimePermissionProfileOverride::from_config(app.chat_widget.config_ref());

@@ -2553,7 +2553,6 @@ fn map_response_stream(
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
     last_response_tx: Option<oneshot::Sender<LastResponse>>,
 ) -> ResponseStream {
-    let routing_affinity = api_stream.routing_affinity.take();
     let upstream_request_id = api_stream.upstream_request_id.take();
     let interrupt = api_stream.interrupt.take();
     let mut stream = map_response_events(
@@ -2565,7 +2564,6 @@ fn map_response_stream(
         last_response_tx,
     );
     stream.interrupt = interrupt;
-    stream.routing_affinity = routing_affinity;
     stream
 }
 
@@ -2751,7 +2749,6 @@ where
     });
 
     ResponseStream {
-        routing_affinity: None,
         rx_event,
         interrupt: None,
         consumer_dropped: consumer_dropped_for_stream,

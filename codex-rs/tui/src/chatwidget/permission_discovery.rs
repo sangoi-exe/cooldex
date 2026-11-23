@@ -33,9 +33,8 @@ fn parse_approval_policy(value: &str) -> Result<AskForApproval, String> {
 fn parse_reviewer(value: &str) -> Result<ApprovalsReviewer, String> {
     match value {
         "user" => Ok(ApprovalsReviewer::User),
-        "auto_review" => Ok(ApprovalsReviewer::AutoReview),
         value => Err(format!(
-            "Unknown permission reviewer `{value}`. Expected `user` or `auto_review`."
+            "Unknown permission reviewer `{value}`. Expected `user`."
         )),
     }
 }
@@ -43,7 +42,7 @@ fn parse_reviewer(value: &str) -> Result<ApprovalsReviewer, String> {
 fn parse_permission_profile_args(args: &str) -> Result<PermissionProfileArgs, String> {
     let parsed = slash_command_args::parse(args, &["--approval-policy", "--reviewer"], &[], &[])?;
     let profile_id = parsed.positionals.first().cloned().ok_or_else(|| {
-        "Usage: /permissions <profile-id> [--approval-policy=<policy>] [--reviewer=user|auto_review]"
+        "Usage: /permissions <profile-id> [--approval-policy=<policy>] [--reviewer=user]"
             .to_string()
     })?;
     if let Some(argument) = parsed.positionals.get(1) {

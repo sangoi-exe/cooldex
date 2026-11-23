@@ -25,7 +25,6 @@ async fn remote_windows_agent_permission_uses_server_selection() {
     let actions = chat.permission_mode_actions(
         &preset,
         "Agent".to_string(),
-        ApprovalsReviewer::User,
         /*profile_selection*/ None,
         /*return_to_permissions*/ false,
     );
@@ -153,7 +152,6 @@ async fn cancelled_permissions_command_does_not_apply_after_later_modal() {
 async fn permissions_command_preserves_full_access_confirmation() {
     let (mut chat, mut events, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
     chat.permission_discovery = Some(Discovery::local(&chat.config));
     chat.input_queue
         .queued_user_messages
@@ -161,7 +159,7 @@ async fn permissions_command_preserves_full_access_confirmation() {
 
     chat.dispatch_command_with_args(
         SlashCommand::Permissions,
-        format!("{BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS} --reviewer=auto_review"),
+        format!("{BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS} --reviewer=user"),
         Vec::new(),
     );
 
@@ -173,7 +171,7 @@ async fn permissions_command_preserves_full_access_confirmation() {
             profile_selection: Some(profile_selection),
         }) if preset.id == "full-access"
             && profile_selection.profile_id == BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS
-            && profile_selection.approvals_reviewer == Some(ApprovalsReviewer::AutoReview)
+            && profile_selection.approvals_reviewer == Some(ApprovalsReviewer::User)
             => (preset, return_to_permissions, Some(profile_selection))
     );
     assert_matches!(events.try_recv(), Ok(AppEvent::SettingsSelectionClosed));
@@ -442,7 +440,6 @@ pub(super) fn requirements_stack(
 async fn approvals_selection_popup_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
     chat.open_approvals_popup();
 
     let popup = render_bottom_popup(&chat, /*width*/ 80);
@@ -610,72 +607,57 @@ async fn profile_permissions_selection_emits_active_custom_profile() {
 }
 
 #[tokio::test]
-async fn profile_permissions_selection_emits_auto_review_mode_event() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+async fn bare_builtin_profile_does_not_replace_reviewer() {
+    let (mut chat, mut events, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
-    chat.config.explicit_permission_profile_mode = true;
-    chat.config
-        .permissions
-        .set_permission_profile_from_session_snapshot(PermissionProfileSnapshot::active(
-            PermissionProfile::workspace_write(),
-            ActivePermissionProfile::new(":workspace"),
-        ))
-        .expect("set active profile");
-
-    chat.open_permission_profiles_popup(Discovery::local(&chat.config));
-    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
-    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-
-    let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-    assert_eq!(events.len(), 1);
-    assert!(chat.try_select_permission_profile(
-        &Discovery::local(&chat.config),
-        ":approve-for-me",
-        /*requested_approval_policy*/ None,
-        /*requested_reviewer*/ None,
-    ));
-    for event in events
-        .into_iter()
-        .chain(std::iter::from_fn(|| rx.try_recv().ok()))
-    {
-        assert!(matches!(
-            event,
-            AppEvent::SelectPermissionProfile(PermissionProfileSelection {
-                profile_id,
-                approval_policy: Some(AskForApproval::OnRequest),
-                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
-                display_label,
-            }) if profile_id == ":workspace" && display_label == "Approve for me"
-        ));
-    }
-}
-
-#[tokio::test]
-async fn permissions_command_selects_auto_review_mode() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
-    chat.config.explicit_permission_profile_mode = true;
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
+    chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
+    chat.thread_id = Some(ThreadId::new());
+    chat.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
     chat.permission_discovery = Some(Discovery::local(&chat.config));
 
-    chat.select_permission_profile(
-        ":workspace --approval-policy on-request --reviewer auto_review",
-    );
-
+    chat.select_permission_profile(":workspace");
     assert_matches!(
-        rx.try_recv(),
+        events.try_recv(),
         Ok(AppEvent::SelectPermissionProfile(PermissionProfileSelection {
             profile_id,
             approval_policy: Some(AskForApproval::OnRequest),
-            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
-            display_label,
-        })) if profile_id == ":workspace" && display_label == "Approve for me"
+            approvals_reviewer: None,
+            ..
+        })) if profile_id == ":workspace"
+    );
+}
+
+#[tokio::test]
+async fn retired_auto_review_choice_is_not_offered_or_accepted() {
+    let (mut chat, mut events, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+    chat.config
+        .permissions
+        .approval_policy
+        .set(AskForApproval::OnRequest.to_core())
+        .unwrap();
+    chat.config
+        .permissions
+        .set_permission_profile(PermissionProfile::workspace_write())
+        .unwrap();
+    chat.open_legacy_permissions_popup();
+    let popup = render_bottom_popup(&chat, /*width*/ 120);
+    assert!(!popup.contains("Approve for me"));
+    assert!(!popup.contains("Ask for approval (current)"));
+    chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+    while events.try_recv().is_ok() {}
+
+    assert!(!chat.try_select_permission_profile(
+        &Discovery::local(&chat.config),
+        ":approve-for-me",
+        None,
+        None,
+    ));
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).all(|event| !matches!(
+            event,
+            AppEvent::SelectPermissionProfile(_) | AppEvent::UpdateApprovalsReviewer(_)
+        ))
     );
 }
 
@@ -717,7 +699,6 @@ async fn permissions_command_restores_quoted_profile_and_complete_settings() {
 #[tokio::test]
 async fn permissions_command_rejects_unavailable_auto_review_and_settles_input() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
     chat.permission_discovery = Some(Discovery::local(&chat.config));
     chat.input_queue
         .queued_user_messages
@@ -760,7 +741,6 @@ async fn invalid_permissions_arguments_settle_suppressed_input() {
 async fn profile_permissions_full_access_always_opens_confirmation() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.config.explicit_permission_profile_mode = true;
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
     chat.local_settings.notices.hide_full_access_warning = Some(true);
 
     chat.open_permission_profiles_popup(Discovery::local(&chat.config));
@@ -1316,7 +1296,6 @@ async fn approvals_popup_shows_disabled_presets() {
 #[tokio::test]
 async fn approvals_popup_navigation_skips_disabled() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
 
     chat.config.permissions.approval_policy = Constrained::new(
         AskForApproval::OnRequest.to_core(),
@@ -1416,9 +1395,17 @@ async fn permissions_selection_emits_history_cell_when_selection_changes() {
     {
         chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
     }
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
+    chat.config
+        .permissions
+        .approval_policy
+        .set(AskForApproval::Never.to_core())
+        .unwrap();
+    chat.config
+        .permissions
+        .set_permission_profile(PermissionProfile::Disabled)
+        .unwrap();
     chat.open_permissions_popup();
-    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+    chat.handle_key_event(KeyEvent::from(KeyCode::Up));
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
 
     let cells = drain_insert_history(&mut rx);
@@ -1441,7 +1428,6 @@ async fn permissions_selection_history_snapshot_after_mode_switch() {
     {
         chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
     }
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
     chat.open_permissions_popup();
     chat.handle_key_event(KeyEvent::from(KeyCode::Down));
     #[cfg(target_os = "windows")]
@@ -1489,11 +1475,7 @@ async fn permissions_selection_history_snapshot_full_access_to_default() {
         .expect("set permission profile");
 
     chat.open_permissions_popup();
-    let popup = render_bottom_popup(&chat, /*width*/ 120);
     chat.handle_key_event(KeyEvent::from(KeyCode::Up));
-    if popup.contains("Approve for me") {
-        chat.handle_key_event(KeyEvent::from(KeyCode::Up));
-    }
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
 
     let cells = drain_insert_history(&mut rx);
@@ -1546,287 +1528,12 @@ async fn permissions_selection_emits_history_cell_when_current_is_selected() {
 }
 
 #[tokio::test]
-async fn permissions_selection_hides_auto_review_when_feature_disabled() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
-    chat.open_permissions_popup();
-    let popup = render_bottom_popup(&chat, /*width*/ 120);
-
-    assert!(
-        !popup.contains("Approve for me"),
-        "expected Approve for me to stay hidden until the feature is enabled: {popup}"
-    );
-    assert!(!chat.try_select_permission_profile(
-        &Discovery::local(&chat.config),
-        ":approve-for-me",
-        /*requested_approval_policy*/ None,
-        /*requested_reviewer*/ None,
-    ));
-    let cell = assert_matches!(rx.try_recv(), Ok(AppEvent::InsertHistoryCell(cell)) => cell);
-    insta::assert_snapshot!(lines_to_single_string(&cell.display_lines(/*width*/ 120)), @"■ Approve for me is unavailable. Run `/permissions` to see available profiles.");
-}
-
-#[tokio::test]
-async fn permissions_selection_hides_auto_review_when_feature_disabled_even_if_auto_review_is_active()
- {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
-    chat.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-    chat.config
-        .permissions
-        .approval_policy
-        .set(AskForApproval::OnRequest.to_core())
-        .expect("set approval policy");
-    chat.config
-        .permissions
-        .set_permission_profile(PermissionProfile::workspace_write())
-        .expect("set permission profile");
-
-    chat.open_permissions_popup();
-    let popup = render_bottom_popup(&chat, /*width*/ 120);
-
-    assert!(
-        !popup.contains("Approve for me"),
-        "expected Approve for me to stay hidden when the feature is disabled: {popup}"
-    );
-}
-
-#[tokio::test]
-async fn permissions_selection_marks_auto_review_current_after_session_configured() {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
-    let _ = chat
-        .config
-        .features
-        .set_enabled(Feature::GuardianApproval, /*enabled*/ true);
-
-    chat.handle_thread_session(crate::session_state::ThreadSessionState {
-        daybreak_enabled: false,
-        windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
-        thread_id: ThreadId::new(),
-        forked_from_id: None,
-        fork_parent_title: None,
-        thread_name: None,
-        model: "gpt-test".to_string(),
-        model_provider_id: "test-provider".to_string(),
-        service_tier: None,
-        approval_policy: AskForApproval::OnRequest,
-        approvals_reviewer: ApprovalsReviewer::AutoReview,
-        permission_profile: PermissionProfile::workspace_write(),
-        active_permission_profile: None,
-        cwd: test_project_path().abs(),
-        runtime_workspace_roots: Vec::new(),
-        instruction_source_paths: Vec::new(),
-        reasoning_effort: None,
-        collaboration_mode: None,
-        message_history: None,
-        network_proxy: None,
-        rollout_path: Some(PathBuf::new()),
-    });
-
-    chat.open_permissions_popup();
-    chat.on_permission_profiles_loaded(
-        chat.permission_popup_request_id.unwrap(),
-        Ok(Discovery::local(&chat.config)),
-    );
-    let popup = render_bottom_popup(&chat, /*width*/ 120);
-
-    assert_chatwidget_snapshot!("permissions_unnamed_server_profile", popup);
-    assert!(
-        popup.contains("Approve for me (current)"),
-        "expected Approve for me to be current after SessionConfigured sync: {popup}"
-    );
-}
-
-#[tokio::test]
-async fn permissions_selection_marks_auto_review_current_with_custom_workspace_write_details() {
-    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
-    let _ = chat
-        .config
-        .features
-        .set_enabled(Feature::GuardianApproval, /*enabled*/ true);
-
-    let extra_root = test_path_buf("/tmp/guardian-approvals-extra").abs();
-    let cwd = test_project_path().abs();
-    let permission_profile = app_server_workspace_write_profile(extra_root);
-
-    chat.handle_thread_session(crate::session_state::ThreadSessionState {
-        daybreak_enabled: false,
-        windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
-        thread_id: ThreadId::new(),
-        forked_from_id: None,
-        fork_parent_title: None,
-        thread_name: None,
-        model: "gpt-test".to_string(),
-        model_provider_id: "test-provider".to_string(),
-        service_tier: None,
-        approval_policy: AskForApproval::OnRequest,
-        approvals_reviewer: ApprovalsReviewer::AutoReview,
-        permission_profile,
-        active_permission_profile: None,
-        cwd,
-        runtime_workspace_roots: Vec::new(),
-        instruction_source_paths: Vec::new(),
-        reasoning_effort: None,
-        collaboration_mode: None,
-        message_history: None,
-        network_proxy: None,
-        rollout_path: Some(PathBuf::new()),
-    });
-
-    chat.open_permissions_popup();
-    chat.on_permission_profiles_loaded(
-        chat.permission_popup_request_id.unwrap(),
-        Ok(Discovery::local(&chat.config)),
-    );
-    let popup = render_bottom_popup(&chat, /*width*/ 120);
-
-    assert!(
-        popup.contains("Approve for me (current)"),
-        "expected Approve for me to be current even with custom workspace-write details: {popup}"
-    );
-}
-
-#[tokio::test]
-async fn permissions_selection_can_disable_auto_review() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
-    chat.config
-        .permissions
-        .approval_policy
-        .set(AskForApproval::OnRequest.to_core())
-        .expect("set approval policy");
-    chat.config
-        .permissions
-        .set_permission_profile(PermissionProfile::workspace_write())
-        .expect("set permission profile");
-    chat.set_approvals_reviewer(ApprovalsReviewer::AutoReview);
-
-    chat.open_permissions_popup();
-    chat.handle_key_event(KeyEvent::from(KeyCode::Up));
-    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-
-    let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            AppEvent::UpdateApprovalsReviewer(ApprovalsReviewer::User)
-        )),
-        "expected selecting Ask for approval from Approve for me to switch back to manual approval review: {events:?}"
-    );
-    assert!(
-        !events
-            .iter()
-            .any(|event| matches!(event, AppEvent::UpdateFeatureFlags { .. })),
-        "expected permissions selection to leave feature flags unchanged: {events:?}"
-    );
-}
-
-#[tokio::test]
-async fn permissions_selection_sends_approvals_reviewer_in_override_turn_context() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    #[cfg(target_os = "windows")]
-    {
-        chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
-    }
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
-    chat.config
-        .permissions
-        .approval_policy
-        .set(AskForApproval::OnRequest.to_core())
-        .expect("set approval policy");
-    chat.config
-        .permissions
-        .set_permission_profile(PermissionProfile::workspace_write())
-        .expect("set permission profile");
-    chat.set_approvals_reviewer(ApprovalsReviewer::User);
-
-    chat.open_permissions_popup();
-    let popup = render_bottom_popup(&chat, /*width*/ 120);
-    assert!(
-        popup
-            .lines()
-            .any(|line| line.contains("(current)") && line.contains('›')),
-        "expected permissions popup to open with the current preset selected: {popup}"
-    );
-
-    chat.handle_key_event(KeyEvent::from(KeyCode::Down));
-    let popup = render_bottom_popup(&chat, /*width*/ 120);
-    assert!(
-        popup
-            .lines()
-            .any(|line| line.contains("Approve for me") && line.contains('›')),
-        "expected one Down from Ask for approval to select Approve for me: {popup}"
-    );
-    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-
-    let op = std::iter::from_fn(|| rx.try_recv().ok())
-        .find_map(|event| match event {
-            AppEvent::CodexOp(op @ Op::OverrideTurnContext { .. }) => Some(op),
-            _ => None,
-        })
-        .expect("expected OverrideTurnContext op");
-
-    assert_eq!(
-        op,
-        Op::OverrideTurnContext {
-            cwd: None,
-            approval_policy: Some(AskForApproval::OnRequest),
-            approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
-            permission_profile: Some(PermissionProfile::workspace_write()),
-            active_permission_profile: Some(ActivePermissionProfile::new(
-                BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
-            )),
-            model: None,
-            effort: None,
-            summary: None,
-            service_tier: None,
-            collaboration_mode: None,
-        }
-    );
-
-    let active_permission_profile_update = std::iter::from_fn(|| rx.try_recv().ok())
-        .find_map(|event| match event {
-            AppEvent::UpdateActivePermissionProfile(active_permission_profile) => {
-                Some(active_permission_profile)
-            }
-            _ => None,
-        })
-        .expect("expected UpdateActivePermissionProfile event");
-
-    assert_eq!(
-        active_permission_profile_update,
-        ActivePermissionProfile::new(BUILT_IN_PERMISSION_PROFILE_WORKSPACE)
-    );
-}
-
-#[tokio::test]
 async fn permissions_full_access_history_cell_emitted_only_after_confirmation() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     #[cfg(target_os = "windows")]
     {
         chat.set_windows_sandbox_mode(Some(WindowsSandboxSetupMode::Unelevated));
     }
-    chat.set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
     chat.open_permissions_popup();
     chat.handle_key_event(KeyEvent::from(KeyCode::Down));
     #[cfg(target_os = "windows")]

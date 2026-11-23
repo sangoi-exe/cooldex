@@ -564,29 +564,6 @@ fn bypass_hook_trust_startup_warning_snapshot() {
 }
 
 #[tokio::test]
-async fn cyber_model_auto_review_notice_snapshot() -> Result<()> {
-    let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
-    let mut app_server =
-        crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-
-    app.handle_event(
-        &mut tui,
-        &mut app_server,
-        AppEvent::CyberModelAutoReviewNotice,
-    )
-    .await?;
-
-    let cell = match app_event_rx.try_recv() {
-        Ok(AppEvent::InsertHistoryCell(cell)) => cell,
-        other => panic!("expected InsertHistoryCell event, got {other:?}"),
-    };
-    let rendered = lines_to_single_string(&cell.transcript_lines(/*width*/ 80));
-    assert_app_snapshot!("cyber_model_auto_review_notice", rendered);
-    Ok(())
-}
-
-#[tokio::test]
 #[serial_test::serial]
 async fn external_editor_writable_directory_rejected_snapshot() -> Result<()> {
     struct RestoreVisual(Option<std::ffi::OsString>);
@@ -4353,322 +4330,40 @@ default_permissions = "locked-down"
 }
 
 #[tokio::test]
-async fn update_feature_flags_enabling_guardian_selects_auto_review() -> Result<()> {
-    let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
+async fn feature_toggle_does_not_change_reviewer_or_permissions() -> Result<()> {
+    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
     let codex_home = tempdir()?;
     app.config.codex_home = codex_home.path().to_path_buf().abs();
-    let auto_review = auto_review_mode();
-    let mut app_server = start_config_write_test_app_server(&app).await?;
+    let config_path = codex_home.path().join("config.toml");
+    std::fs::write(&config_path, "approvals_reviewer = \"user\"\n")?;
+    let initial_policy = app.config.permissions.approval_policy.value();
+    let initial_profile = app.config.permissions.permission_profile().clone();
+    app.set_approvals_reviewer_in_app_and_widget(ApprovalsReviewer::AutoReview);
+    let mut server = start_config_write_test_app_server(&app).await?;
 
-    app.update_feature_flags(&mut app_server, vec![(Feature::GuardianApproval, true)])
+    app.update_feature_flags(&mut server, vec![(Feature::PreventIdleSleep, true)])
         .await;
 
-    assert!(app.config.features.enabled(Feature::GuardianApproval));
-    assert!(
-        app.chat_widget
-            .config_ref()
-            .features
-            .enabled(Feature::GuardianApproval)
-    );
-    assert_eq!(
-        app.config.approvals_reviewer,
-        auto_review.approvals_reviewer
-    );
-    assert_eq!(
-        AskForApproval::from(app.config.permissions.approval_policy.value()),
-        auto_review.approval_policy
-    );
-    assert_eq!(
-        AskForApproval::from(
-            app.chat_widget
-                .config_ref()
-                .permissions
-                .approval_policy
-                .value(),
-        ),
-        auto_review.approval_policy
-    );
-    assert_eq!(
-        app.chat_widget
-            .config_ref()
-            .permissions
-            .permission_profile(),
-        &auto_review.permission_profile()
-    );
-    assert_eq!(
-        app.config.permissions.active_permission_profile(),
-        Some(auto_review.active_permission_profile.clone())
-    );
-    assert_eq!(
-        app.chat_widget
-            .config_ref()
-            .permissions
-            .active_permission_profile(),
-        Some(auto_review.active_permission_profile.clone())
-    );
+    assert!(app.config.features.enabled(Feature::PreventIdleSleep));
+    assert_eq!(app.config.approvals_reviewer, ApprovalsReviewer::AutoReview);
     assert_eq!(
         app.chat_widget.config_ref().approvals_reviewer,
-        auto_review.approvals_reviewer
-    );
-    assert_eq!(app.runtime_approval_policy_override, None);
-    assert_eq!(
-        app.runtime_permission_profile_override,
-        Some(RuntimePermissionProfileOverride::from_config(&app.config))
+        ApprovalsReviewer::AutoReview
     );
     assert_eq!(
-        op_rx.try_recv(),
-        Ok(Op::OverrideTurnContext {
-            cwd: None,
-            approval_policy: Some(auto_review.approval_policy),
-            approvals_reviewer: Some(auto_review.approvals_reviewer),
-            permission_profile: Some(auto_review.permission_profile()),
-            active_permission_profile: Some(auto_review.active_permission_profile.clone()),
-            model: None,
-            effort: None,
-            summary: None,
-            service_tier: None,
-            collaboration_mode: None,
-        })
-    );
-    let cell = match app_event_rx.try_recv() {
-        Ok(AppEvent::InsertHistoryCell(cell)) => cell,
-        other => panic!("expected InsertHistoryCell event, got {other:?}"),
-    };
-    let rendered = cell
-        .display_lines(/*width*/ 120)
-        .into_iter()
-        .map(|line| line.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rendered.contains("Permissions updated to Approve for me"));
-
-    let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
-    assert!(config.contains("guardian_approval = true"));
-    assert!(config.contains("approvals_reviewer = \"auto_review\""));
-    assert!(config.contains("approval_policy = \"on-request\""));
-    assert!(config.contains("sandbox_mode = \"workspace-write\""));
-    app_server.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn update_feature_flags_disabling_guardian_clears_review_policy_and_restores_default()
--> Result<()> {
-    let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
-    let codex_home = tempdir()?;
-    app.config.codex_home = codex_home.path().to_path_buf().abs();
-    let config_toml_path = codex_home.path().join("config.toml").abs();
-    let config_toml = "approvals_reviewer = \"guardian_subagent\"\napproval_policy = \"on-request\"\nsandbox_mode = \"workspace-write\"\n\n[features]\nguardian_approval = true\n";
-    std::fs::write(config_toml_path.as_path(), config_toml)?;
-    let user_config = toml::from_str::<TomlValue>(config_toml)?;
-    app.config.config_layer_stack = app
-        .config
-        .config_layer_stack
-        .with_user_config(&config_toml_path, user_config)?;
-    app.config
-        .features
-        .set_enabled(Feature::GuardianApproval, /*enabled*/ true)?;
-    app.chat_widget
-        .set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
-    app.config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-    app.chat_widget
-        .set_approvals_reviewer(ApprovalsReviewer::AutoReview);
-    app.config
-        .permissions
-        .approval_policy
-        .set(AskForApproval::OnRequest.to_core())?;
-    app.config
-        .permissions
-        .set_permission_profile(PermissionProfile::workspace_write())?;
-    app.chat_widget
-        .set_approval_policy(AskForApproval::OnRequest);
-    app.chat_widget
-        .set_permission_profile_from_session_snapshot(PermissionProfileSnapshot::legacy(
-            PermissionProfile::workspace_write(),
-        ))?;
-    let mut app_server = start_config_write_test_app_server(&app).await?;
-
-    app.update_feature_flags(&mut app_server, vec![(Feature::GuardianApproval, false)])
-        .await;
-
-    assert!(!app.config.features.enabled(Feature::GuardianApproval));
-    assert!(
-        !app.chat_widget
-            .config_ref()
-            .features
-            .enabled(Feature::GuardianApproval)
-    );
-    assert_eq!(app.config.approvals_reviewer, ApprovalsReviewer::User);
-    assert_eq!(
-        AskForApproval::from(app.config.permissions.approval_policy.value()),
-        AskForApproval::OnRequest
+        app.config.permissions.approval_policy.value(),
+        initial_policy
     );
     assert_eq!(
-        app.chat_widget.config_ref().approvals_reviewer,
-        ApprovalsReviewer::User
+        app.config.permissions.permission_profile(),
+        &initial_profile
     );
-    assert_eq!(app.runtime_approval_policy_override, None);
-    assert_eq!(
-        op_rx.try_recv(),
-        Ok(Op::OverrideTurnContext {
-            cwd: None,
-            approval_policy: None,
-            approvals_reviewer: Some(ApprovalsReviewer::User),
-            permission_profile: None,
-            active_permission_profile: None,
-            model: None,
-            effort: None,
-            summary: None,
-            service_tier: None,
-            collaboration_mode: None,
-        })
-    );
-    let cell = match app_event_rx.try_recv() {
-        Ok(AppEvent::InsertHistoryCell(cell)) => cell,
-        other => panic!("expected InsertHistoryCell event, got {other:?}"),
-    };
-    let rendered = cell
-        .display_lines(/*width*/ 120)
-        .into_iter()
-        .map(|line| line.to_string())
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert!(rendered.contains("Permissions updated to Ask for approval"));
-
-    let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
-    assert!(!config.contains("guardian_approval = true"));
-    assert!(!config.contains("approvals_reviewer ="));
-    assert!(config.contains("approval_policy = \"on-request\""));
-    assert!(config.contains("sandbox_mode = \"workspace-write\""));
-    app_server.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn update_feature_flags_enabling_guardian_overrides_explicit_manual_review_policy()
--> Result<()> {
-    let (mut app, _app_event_rx, mut op_rx) = make_test_app_with_channels().await;
-    let codex_home = tempdir()?;
-    app.config.codex_home = codex_home.path().to_path_buf().abs();
-    let auto_review = auto_review_mode();
-    let config_toml_path = codex_home.path().join("config.toml").abs();
-    let config_toml = "approvals_reviewer = \"user\"\n";
-    std::fs::write(config_toml_path.as_path(), config_toml)?;
-    let user_config = toml::from_str::<TomlValue>(config_toml)?;
-    app.config.config_layer_stack = app
-        .config
-        .config_layer_stack
-        .with_user_config(&config_toml_path, user_config)?;
-    app.config.approvals_reviewer = ApprovalsReviewer::User;
-    app.chat_widget
-        .set_approvals_reviewer(ApprovalsReviewer::User);
-    let mut app_server = start_config_write_test_app_server(&app).await?;
-
-    app.update_feature_flags(&mut app_server, vec![(Feature::GuardianApproval, true)])
-        .await;
-
-    assert!(app.config.features.enabled(Feature::GuardianApproval));
-    assert_eq!(
-        app.config.approvals_reviewer,
-        auto_review.approvals_reviewer
-    );
-    assert_eq!(
-        app.chat_widget.config_ref().approvals_reviewer,
-        auto_review.approvals_reviewer
-    );
-    assert_eq!(
-        AskForApproval::from(app.config.permissions.approval_policy.value()),
-        auto_review.approval_policy
-    );
-    assert_eq!(
-        app.chat_widget
-            .config_ref()
-            .permissions
-            .permission_profile(),
-        &auto_review.permission_profile()
-    );
-    assert_eq!(
-        op_rx.try_recv(),
-        Ok(Op::OverrideTurnContext {
-            cwd: None,
-            approval_policy: Some(auto_review.approval_policy),
-            approvals_reviewer: Some(auto_review.approvals_reviewer),
-            permission_profile: Some(auto_review.permission_profile()),
-            active_permission_profile: Some(auto_review.active_permission_profile.clone()),
-            model: None,
-            effort: None,
-            summary: None,
-            service_tier: None,
-            collaboration_mode: None,
-        })
-    );
-
-    let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
-    assert!(config.contains("approvals_reviewer = \"auto_review\""));
-    assert!(config.contains("guardian_approval = true"));
-    assert!(config.contains("approval_policy = \"on-request\""));
-    assert!(config.contains("sandbox_mode = \"workspace-write\""));
-    app_server.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn update_feature_flags_disabling_guardian_clears_manual_review_policy_without_history()
--> Result<()> {
-    let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
-    let codex_home = tempdir()?;
-    app.config.codex_home = codex_home.path().to_path_buf().abs();
-    let config_toml_path = codex_home.path().join("config.toml").abs();
-    let config_toml = "approvals_reviewer = \"user\"\napproval_policy = \"on-request\"\nsandbox_mode = \"workspace-write\"\n\n[features]\nguardian_approval = true\n";
-    std::fs::write(config_toml_path.as_path(), config_toml)?;
-    let user_config = toml::from_str::<TomlValue>(config_toml)?;
-    app.config.config_layer_stack = app
-        .config
-        .config_layer_stack
-        .with_user_config(&config_toml_path, user_config)?;
-    app.config
-        .features
-        .set_enabled(Feature::GuardianApproval, /*enabled*/ true)?;
-    app.chat_widget
-        .set_feature_enabled(Feature::GuardianApproval, /*enabled*/ true);
-    app.config.approvals_reviewer = ApprovalsReviewer::User;
-    app.chat_widget
-        .set_approvals_reviewer(ApprovalsReviewer::User);
-    let mut app_server = start_config_write_test_app_server(&app).await?;
-
-    app.update_feature_flags(&mut app_server, vec![(Feature::GuardianApproval, false)])
-        .await;
-
-    assert!(!app.config.features.enabled(Feature::GuardianApproval));
-    assert_eq!(app.config.approvals_reviewer, ApprovalsReviewer::User);
-    assert_eq!(
-        app.chat_widget.config_ref().approvals_reviewer,
-        ApprovalsReviewer::User
-    );
-    assert_eq!(
-        op_rx.try_recv(),
-        Ok(Op::OverrideTurnContext {
-            cwd: None,
-            approval_policy: None,
-            approvals_reviewer: Some(ApprovalsReviewer::User),
-            permission_profile: None,
-            active_permission_profile: None,
-            model: None,
-            effort: None,
-            summary: None,
-            service_tier: None,
-            collaboration_mode: None,
-        })
-    );
-    assert!(
-        app_event_rx.try_recv().is_err(),
-        "manual review should not emit a permissions history update when the effective state stays default"
-    );
-
-    let config = std::fs::read_to_string(codex_home.path().join("config.toml"))?;
-    assert!(!config.contains("guardian_approval = true"));
-    assert!(!config.contains("approvals_reviewer ="));
-    app_server.shutdown().await?;
+    assert!(events.try_recv().is_err());
+    assert!(ops.try_recv().is_err());
+    let config = std::fs::read_to_string(config_path)?;
+    assert!(config.contains("approvals_reviewer = \"user\""));
+    assert!(config.contains("prevent_idle_sleep = true"));
+    server.shutdown().await?;
     Ok(())
 }
 
@@ -9869,7 +9564,7 @@ async fn override_turn_context_sends_thread_settings_update() {
         let op = AppCommand::override_turn_context(
             /*cwd*/ None,
             Some(AskForApproval::OnRequest),
-            Some(ApprovalsReviewer::AutoReview),
+            Some(ApprovalsReviewer::User),
             /*permission_profile*/ None,
             Some(ActivePermissionProfile::new(
                 codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE,
@@ -9912,7 +9607,7 @@ async fn override_turn_context_sends_thread_settings_update() {
         );
         assert_eq!(
             notification.thread_settings.approvals_reviewer.to_core(),
-            ApprovalsReviewer::AutoReview
+            ApprovalsReviewer::User
         );
         let notified_mode = &notification.thread_settings.collaboration_mode;
         assert_eq!(notified_mode.mode, collaboration_mode.mode);
@@ -9953,10 +9648,7 @@ async fn override_turn_context_sends_thread_settings_update() {
         );
         assert_eq!(updated_session.service_tier.as_deref(), Some(service_tier));
         assert_eq!(updated_session.approval_policy, AskForApproval::OnRequest);
-        assert_eq!(
-            updated_session.approvals_reviewer,
-            ApprovalsReviewer::AutoReview
-        );
+        assert_eq!(updated_session.approvals_reviewer, ApprovalsReviewer::User);
         assert_eq!(
             updated_session
                 .active_permission_profile
@@ -9970,127 +9662,29 @@ async fn override_turn_context_sends_thread_settings_update() {
 }
 
 #[tokio::test]
-async fn selecting_cyber_model_defaults_active_thread_to_auto_review() {
-    Box::pin(async {
-        let (mut app, mut events, _) = make_test_app_with_channels().await;
-        app.config
-            .permissions
-            .approval_policy
-            .set(AskForApproval::UnlessTrusted.to_core())
-            .expect("set approval policy");
-        app.chat_widget
-            .set_approval_policy(AskForApproval::UnlessTrusted);
-        let mut model = app
-            .model_catalog
-            .try_list_models()
-            .expect("model catalog")
-            .into_iter()
-            .find(|model| model.model == "gpt-5.5")
-            .expect("gpt-5.5 model");
-        model.model_specialty = Some(MODEL_SPECIALTY_CYBER.to_string());
-        app.model_catalog = Arc::new(ModelCatalog::new(vec![model]));
+async fn selecting_cyber_model_does_not_select_permissions() {
+    let mut app = make_test_app().await;
+    let mut model = app
+        .model_catalog
+        .try_list_models()
+        .expect("model catalog")
+        .into_iter()
+        .find(|model| model.model == "gpt-5.5")
+        .expect("gpt-5.5 model");
+    model.model_specialty = Some(MODEL_SPECIALTY_CYBER.to_string());
+    app.model_catalog = Arc::new(ModelCatalog::new(vec![model]));
+    app.active_thread_id = Some(ThreadId::new());
 
-        let mut app_server =
-            crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref())
-                .await
-                .expect("embedded app server");
-        let started = app_server
-            .start_thread(app.chat_widget.config_ref())
-            .await
-            .expect("thread/start should succeed");
-        assert_eq!(
-            started.session.approval_policy,
-            AskForApproval::UnlessTrusted
-        );
-        assert_eq!(started.session.approvals_reviewer, ApprovalsReviewer::User);
-        let thread_id = started.session.thread_id;
-        app.chat_widget
-            .handle_thread_session_quiet(started.session.clone());
-        app.enqueue_primary_thread_session(started.session, started.turns)
-            .await
-            .expect("primary thread should be registered");
-
-        let mut tui = crate::tui::test_support::make_test_tui().expect("test tui");
-        let previous_model = app.chat_widget.current_model().to_string();
-        app.pending_server_profiles.insert(
-            thread_id,
-            PermissionProfileSelection {
-                profile_id: "server-only".into(),
-                approval_policy: None,
-                approvals_reviewer: None,
-                display_label: "server-only".into(),
-            },
-        );
-        app.handle_event(
-            &mut tui,
-            &mut app_server,
-            AppEvent::ApplyAdvancedReasoning {
-                model: "gpt-5.5".to_string(),
-                effort: ReasoningEffortConfig::High,
-            },
-        )
-        .await
-        .expect("pending permission selection should block the cyber model");
-        assert_eq!(app.chat_widget.current_model(), previous_model);
-        let previous_selection = app.pending_server_profiles.remove(&thread_id).unwrap();
-        app.agents_overview
-            .requested_permission_profiles
-            .insert(thread_id, previous_selection);
-        app.handle_event(
-            &mut tui,
-            &mut app_server,
-            AppEvent::UpdateModel("gpt-5.5".to_string()),
-        )
-        .await
-        .expect("model selection should succeed");
-
-        assert!(app.pending_server_profiles.contains_key(&thread_id));
-        assert!(
-            !app.agents_overview
-                .requested_permission_profiles
-                .contains_key(&thread_id)
-        );
-        while events.try_recv().is_ok() {}
-        // Until the cyber model's permissions are confirmed, do not offer another selection.
-        app.chat_widget.handle_paste("/permissions".into());
-        app.chat_widget.handle_key_event(KeyCode::Enter.into());
-        let event = std::iter::from_fn(|| events.try_recv().ok())
-            .find(|event| matches!(event, AppEvent::OpenPermissionsPopup))
-            .expect("slash permissions goes through app permission guards");
-        app.handle_event(&mut tui, &mut app_server, event)
-            .await
-            .expect("permissions menu");
-        insta::assert_snapshot!(
-            next_history_message(&mut events),
-            @"■ Wait for permissions to update before changing permissions."
-        );
-        let notification = next_thread_settings_updated(&mut app_server, thread_id).await;
-        assert_eq!(
-            notification.thread_settings.approval_policy,
-            AskForApproval::OnRequest
-        );
-        assert_eq!(
-            notification.thread_settings.approvals_reviewer.to_core(),
-            ApprovalsReviewer::AutoReview
-        );
-        assert_eq!(
-            notification
-                .thread_settings
-                .active_permission_profile
-                .as_ref()
-                .expect("active permission profile")
-                .id,
-            codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE
-        );
-        app.enqueue_thread_notification(
-            thread_id,
-            ServerNotification::ThreadSettingsUpdated(notification),
-        )
-        .await
-        .expect("settings notification should apply");
-        assert!(!app.pending_server_profiles.contains_key(&thread_id));
-    })
-    .await;
+    for reviewer in [ApprovalsReviewer::User, ApprovalsReviewer::AutoReview] {
+        app.config.approvals_reviewer = reviewer;
+        let params = app
+            .active_thread_model_setting_update_params("gpt-5.5".to_string())
+            .expect("active thread should produce update params");
+        assert_eq!(params.model.as_deref(), Some("gpt-5.5"));
+        assert_eq!(params.approval_policy, None);
+        assert_eq!(params.approvals_reviewer, None);
+        assert_eq!(params.permissions, None);
+    }
 }
 
 #[tokio::test]
@@ -10226,117 +9820,6 @@ async fn changing_cyber_model_reasoning_preserves_selected_permissions() {
             );
             assert_eq!(settings.collaboration_mode.settings.model, model_name);
         }
-    })
-    .await;
-}
-
-#[tokio::test]
-async fn selecting_cyber_model_falls_back_to_user_when_auto_review_is_unavailable() {
-    let mut app = make_test_app().await;
-    let mut model = app
-        .model_catalog
-        .try_list_models()
-        .expect("model catalog")
-        .into_iter()
-        .find(|model| model.model == "gpt-5.5")
-        .expect("gpt-5.5 model");
-    model.model_specialty = Some(MODEL_SPECIALTY_CYBER.to_string());
-    app.model_catalog = Arc::new(ModelCatalog::new(vec![model]));
-    let _ = app.config.features.disable(Feature::GuardianApproval);
-    app.chat_widget
-        .set_feature_enabled(Feature::GuardianApproval, /*enabled*/ false);
-    app.active_thread_id = Some(ThreadId::new());
-
-    let params = app
-        .active_thread_model_setting_update_params("gpt-5.5".to_string())
-        .expect("active thread should produce update params");
-
-    assert_eq!(
-        params.approval_policy,
-        Some(codex_app_server_protocol::AskForApproval::OnRequest)
-    );
-    assert_eq!(
-        params.approvals_reviewer,
-        Some(codex_app_server_protocol::ApprovalsReviewer::User)
-    );
-}
-
-#[tokio::test]
-async fn selecting_cyber_model_respects_auto_review_requirements() {
-    Box::pin(async {
-        let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
-        let requirements_toml = codex_config::ConfigRequirementsToml {
-            allowed_approval_policies: Some(vec![AskForApproval::UnlessTrusted.to_core()]),
-            ..Default::default()
-        };
-        let mut requirements_with_sources = codex_config::ConfigRequirementsWithSources::default();
-        requirements_with_sources.merge_unset_fields(
-            codex_config::RequirementSource::Unknown,
-            requirements_toml.clone(),
-        );
-        let requirements = codex_config::ConfigRequirements::try_from(requirements_with_sources)
-            .expect("reviewer requirements");
-        app.config.config_layer_stack =
-            codex_config::ConfigLayerStack::new(Vec::new(), requirements, requirements_toml)
-                .expect("auto-review requirements stack");
-        app.config
-            .permissions
-            .approval_policy
-            .set(AskForApproval::UnlessTrusted.to_core())
-            .expect("set approval policy");
-        app.chat_widget
-            .set_approval_policy(AskForApproval::UnlessTrusted);
-        app.chat_widget.sync_plugin_mentions_config(&app.config);
-
-        let mut model = app
-            .model_catalog
-            .try_list_models()
-            .expect("model catalog")
-            .into_iter()
-            .find(|model| model.model == "gpt-5.5")
-            .expect("gpt-5.5 model");
-        model.model_specialty = Some(MODEL_SPECIALTY_CYBER.to_string());
-        app.model_catalog = Arc::new(ModelCatalog::new(vec![model]));
-
-        let mut app_server =
-            crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref())
-                .await
-                .expect("embedded app server");
-        let started = app_server
-            .start_thread(app.chat_widget.config_ref())
-            .await
-            .expect("thread/start should succeed");
-        assert_eq!(
-            started.session.approval_policy,
-            AskForApproval::UnlessTrusted
-        );
-        let thread_id = started.session.thread_id;
-        app.enqueue_primary_thread_session(started.session, started.turns)
-            .await
-            .expect("primary thread should be registered");
-
-        let mut tui = crate::tui::test_support::make_test_tui().expect("test tui");
-        app.handle_event(
-            &mut tui,
-            &mut app_server,
-            AppEvent::UpdateModel("gpt-5.5".to_string()),
-        )
-        .await
-        .expect("model selection should succeed");
-
-        let notification = next_thread_settings_updated(&mut app_server, thread_id).await;
-        assert_eq!(
-            notification.thread_settings.approval_policy,
-            AskForApproval::UnlessTrusted
-        );
-        assert_eq!(
-            notification.thread_settings.approvals_reviewer.to_core(),
-            ApprovalsReviewer::User
-        );
-        assert!(
-            std::iter::from_fn(|| app_event_rx.try_recv().ok())
-                .all(|event| !matches!(event, AppEvent::CyberModelAutoReviewNotice))
-        );
     })
     .await;
 }

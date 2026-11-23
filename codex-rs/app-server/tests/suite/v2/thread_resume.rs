@@ -67,6 +67,7 @@ use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_app_server_protocol::ThreadSettingsUpdateResponse;
+use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
 use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
@@ -92,6 +93,8 @@ use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::Settings;
+use codex_protocol::items::TurnItem;
+use codex_protocol::items::UserMessageItem;
 use codex_protocol::mcp::CallToolResult;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_DANGER_FULL_ACCESS;
 use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY;
@@ -103,6 +106,7 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ImageGenerationEndEvent;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::McpInvocation;
 use codex_protocol::protocol::McpToolCallEndEvent;
 use codex_protocol::protocol::MultiAgentVersion;
@@ -116,7 +120,10 @@ use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TokenUsageInfo;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::protocol::TurnAbortedEvent;
+use codex_protocol::protocol::TurnCompleteEvent;
+use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::TurnStartedEvent;
+use codex_protocol::protocol::WorldStateItem;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_rollout::CompactedItem;
@@ -1535,64 +1542,118 @@ async fn cold_resume_workspace_roots_validate_foreign_startup_paths() -> Result<
     Ok(())
 }
 
+// Merge-safety anchor: fixed-window resume retains a stored automatic reviewer without admitting unavailable live review.
 #[tokio::test]
-async fn thread_resume_preserves_persisted_approvals_reviewer() -> Result<()> {
+async fn windowed_resume_preserves_historical_reviewer_and_refuses_work() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
-    mock_responses_config(&server.uri()).write(codex_home.path())?;
-
-    let thread_id = {
-        let mut mcp = TestAppServer::builder()
-            .with_codex_home(codex_home.path())
-            .without_auto_env()
-            .build_initialized()
-            .await?;
-
-        let start_id = mcp
-            .send_thread_start_request(ThreadStartParams {
-                model: Some("gpt-5.4".to_string()),
-                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
-                ..Default::default()
-            })
-            .await?;
-        let ThreadStartResponse { thread, .. } =
-            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(start_id)).await??;
-
-        let turn_id = mcp
-            .send_turn_start_request(TurnStartParams {
-                thread_id: thread.id.clone(),
-                client_user_message_id: None,
-                input: vec![UserInput::Text {
-                    text: "materialize this thread".to_string(),
+    mock_responses_config(&server.uri())
+        .with_root_config("approvals_reviewer = \"user\"")
+        .write(codex_home.path())?;
+    let thread_id = create_fake_paginated_rollout(
+        codex_home.path(),
+        "2025-01-05T12-00-00",
+        "2025-01-05T12:00:00Z",
+        "history before compaction",
+        Some("mock_provider"),
+        /*git_info*/ None,
+    )?;
+    let thread_id_typed = ThreadId::from_string(&thread_id)?;
+    let path = rollout_path(codex_home.path(), "2025-01-05T12-00-00", &thread_id);
+    append_rollout_item_to_path(
+        &path,
+        &RolloutItem::Compacted(Box::new(CompactedItem {
+            message: "compacted history".to_string(),
+            replacement_history: Some(Vec::new()),
+            retained_context: None,
+            guardian_history: None,
+            mcp_resource_origins: None,
+            window_number: Some(1),
+            first_window_id: None,
+            previous_window_id: None,
+            window_id: None,
+            post_compact_recovery: None,
+            compaction_response_id: None,
+            latest_token_usage_record: None,
+            resume_metadata: None,
+        })),
+    )
+    .await?;
+    let checkpoint_offset = std::fs::metadata(&path)?.len();
+    // Compaction persists current settings after its checkpoint; this snapshot is stored data, not a live request to select the retired reviewer.
+    let settings: ThreadSettingsAppliedEvent = serde_json::from_value(json!({
+        "thread_id": thread_id,
+        "thread_settings": {
+            "model": "gpt-5.4",
+            "model_provider_id": "mock_provider",
+            "cwd": normalized_existing_path(codex_home.path())?,
+            "approval_policy": "on-request",
+            "approvals_reviewer": "auto_review",
+            "permission_profile": PermissionProfile::read_only(),
+            "collaboration_mode": { "mode": "default", "settings": { "model": "gpt-5.4" } },
+        },
+    }))?;
+    let after_turn = "after-compaction-turn";
+    for item in [
+        RolloutItem::WorldState(WorldStateItem::full(Default::default())),
+        RolloutItem::TurnContext(TurnContextItem {
+            turn_id: Some("compacted-turn".to_string()),
+            root_turn_id: None,
+            disabled_plugin_ids: None,
+            cwd: AbsolutePathBuf::try_from(normalized_existing_path(codex_home.path())?)?,
+            approval_policy: codex_protocol::protocol::AskForApproval::OnRequest,
+            approvals_reviewer: Some(codex_protocol::config_types::ApprovalsReviewer::AutoReview),
+            sandbox_policy: codex_protocol::protocol::SandboxPolicy::new_read_only_policy(),
+            permission_profile: Some(PermissionProfile::read_only()),
+            active_permission_profile: None,
+            file_system_sandbox_policy: None,
+            model: "gpt-5.4".to_string(),
+            comp_hash: None,
+            collaboration_mode: None,
+            multi_agent_version: None,
+            realtime_active: None,
+            cyber_access_program: None,
+            effort: None,
+            summary: None,
+        }),
+        RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(settings)),
+        RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+            turn_attribution: None,
+            turn_id: after_turn.to_string(),
+            root_turn_id: None,
+            trace_id: None,
+            started_at: None,
+            model_context_window: None,
+            collaboration_mode_kind: Default::default(),
+        })),
+        RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            content_token_count: None,
+            thread_id: thread_id_typed,
+            turn_id: after_turn.to_string(),
+            item: TurnItem::UserMessage(UserMessageItem {
+                id: "after-compaction-user".to_string(),
+                client_id: None,
+                content: vec![codex_protocol::user_input::UserInput::Text {
+                    text: "history after compaction".to_string(),
                     text_elements: Vec::new(),
                 }],
-                ..Default::default()
-            })
-            .await?;
-        timeout(
-            DEFAULT_READ_TIMEOUT,
-            mcp.read_stream_until_response_message(RequestId::Integer(turn_id)),
-        )
-        .await??;
-        timeout(
-            DEFAULT_READ_TIMEOUT,
-            mcp.read_stream_until_notification_message("turn/completed"),
-        )
-        .await??;
-
-        thread.id
-    };
-
-    let config_path = codex_home.path().join("config.toml");
-    let config = std::fs::read_to_string(&config_path)?;
-    std::fs::write(
-        config_path,
-        config.replace(
-            "approval_policy = \"never\"\n",
-            "approval_policy = \"never\"\napprovals_reviewer = \"user\"\n",
-        ),
-    )?;
-
+            }),
+            started_at_ms: None,
+            completed_at_ms: 1,
+        })),
+        RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+            root_turn_id: None,
+            turn_id: after_turn.to_string(),
+            last_agent_message: None,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+        })),
+    ] {
+        append_rollout_item_to_path(&path, &item).await?;
+    }
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -1600,15 +1661,153 @@ async fn thread_resume_preserves_persisted_approvals_reviewer() -> Result<()> {
         .await?;
     let resume_id = mcp
         .send_thread_resume_request(ThreadResumeParams {
-            thread_id,
+            thread_id: thread_id.clone(),
+            exclude_turns: true,
+            history_window: Some(ThreadResumeHistoryWindow::LatestCompaction),
+            initial_turns_page: Some(ThreadResumeInitialTurnsPageParams {
+                limit: Some(5),
+                sort_direction: Some(SortDirection::Desc),
+                items_view: Some(TurnItemsView::Full),
+            }),
             ..Default::default()
         })
         .await?;
     let ThreadResumeResponse {
-        approvals_reviewer, ..
+        thread,
+        approval_policy,
+        approvals_reviewer,
+        history_window,
+        initial_turns_page,
+        ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
-
+    assert_eq!(thread.id, thread_id);
+    assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
+    assert_eq!(approval_policy, AskForApproval::OnRequest);
     assert_eq!(approvals_reviewer, ApprovalsReviewer::AutoReview);
+    let window = history_window.expect("resolved fixed history window");
+    let checkpoint = window.checkpoint.expect("compaction checkpoint");
+    assert_eq!(checkpoint.rollout_id, thread_id_typed);
+    assert_eq!(checkpoint.byte_offset, checkpoint_offset);
+    assert_eq!(checkpoint.ordinal, Some(3));
+    assert!(window.excluded_items.is_empty());
+    let page = initial_turns_page.expect("fixed window initial page");
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.data[0].id, after_turn);
+    assert_eq!(page.data[0].items.len(), 1);
+    assert_eq!(page.data[0].items[0].id(), "after-compaction-user");
+    assert!(matches!(
+        &page.data[0].items[0].payload,
+        ThreadItemPayload::UserMessage { content, .. }
+            if matches!(content.as_slice(), [UserInput::Text { text, .. }] if text == "history after compaction")
+    ));
+
+    mcp.clear_message_buffer();
+    let turn_id = mcp
+        .send_turn_start_request(TurnStartParams {
+            thread_id: thread_id.clone(),
+            input: vec![UserInput::Text {
+                text: "this turn must not run".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(turn_id)),
+    )
+    .await??;
+    assert_eq!(error.error.code, -32600);
+    assert!(
+        error
+            .error
+            .message
+            .contains("automatic approval review is unavailable")
+    );
+
+    let resume_id = mcp
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            exclude_turns: true,
+            history_window: Some(ThreadResumeHistoryWindow::Resolved {
+                window: window.clone(),
+            }),
+            initial_turns_page: Some(ThreadResumeInitialTurnsPageParams {
+                limit: Some(5),
+                sort_direction: Some(SortDirection::Desc),
+                items_view: Some(TurnItemsView::Full),
+            }),
+            ..Default::default()
+        })
+        .await?;
+    let resumed: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+    assert_eq!(resumed.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(resumed.history_window, Some(window));
+    assert_eq!(
+        resumed
+            .initial_turns_page
+            .expect("fixed window reattach page")
+            .data,
+        page.data
+    );
+    assert_eq!(resumed.thread.status, ThreadStatus::Idle);
+    let pending = mcp.pending_notification_methods();
+    assert!(!pending.iter().any(|method| method == "turn/started"));
+    assert!(
+        !pending
+            .iter()
+            .any(|method| method == "thread/settings/updated")
+    );
+    let requests = server.received_requests().await.expect("mock requests");
+    assert!(
+        requests
+            .iter()
+            .all(|request| !request.url.path().ends_with("/responses"))
+    );
+
+    // A deliberate human selection is distinct from the inherited historical value.
+    let update_id = mcp
+        .send_thread_settings_update_request(ThreadSettingsUpdateParams {
+            thread_id: thread_id.clone(),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadSettingsUpdateResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(update_id)).await??;
+    let updated: ThreadSettingsUpdatedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("thread/settings/updated"),
+    )
+    .await??;
+    assert_eq!(updated.thread_id, thread_id);
+    assert_eq!(
+        updated.thread_settings.approvals_reviewer,
+        ApprovalsReviewer::User
+    );
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id,
+            input: vec![UserInput::Text {
+                text: "continue with human approval".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    assert_eq!(completed.turn.error, None);
+    let requests = server.received_requests().await.expect("mock requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/responses"))
+            .count(),
+        1
+    );
 
     Ok(())
 }
@@ -1742,7 +1941,7 @@ stream_max_retries = 0
 }
 
 #[tokio::test]
-async fn thread_resume_preserves_goal_first_and_fork_approvals_reviewer() -> Result<()> {
+async fn thread_resume_preserves_goal_first_and_fork_human_reviewer() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri())
@@ -1759,7 +1958,7 @@ async fn thread_resume_preserves_goal_first_and_fork_approvals_reviewer() -> Res
         let start_id = mcp
             .send_thread_start_request_with_auto_env(ThreadStartParams {
                 model: Some("gpt-5.2-codex".to_string()),
-                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+                approvals_reviewer: Some(ApprovalsReviewer::User),
                 history_mode: Some(ThreadHistoryMode::Legacy),
                 ..Default::default()
             })
@@ -1769,8 +1968,8 @@ async fn thread_resume_preserves_goal_first_and_fork_approvals_reviewer() -> Res
         let rollout_path = thread.path.clone().expect("thread path");
 
         for objective in [
-            "keep auto review after restart",
-            "still keep auto review after restart",
+            "keep human review after restart",
+            "still keep human review after restart",
         ] {
             let goal_id = mcp
                 .send_raw_request(
@@ -1849,10 +2048,7 @@ async fn thread_resume_preserves_goal_first_and_fork_approvals_reviewer() -> Res
         .without_managed_config()
         .build_initialized()
         .await?;
-    for (thread_id, expected_reviewer) in [
-        (thread_id, ApprovalsReviewer::AutoReview),
-        (fork_thread_id, ApprovalsReviewer::User),
-    ] {
+    for thread_id in [thread_id, fork_thread_id] {
         let resume_id = mcp
             .send_thread_resume_request(ThreadResumeParams {
                 thread_id,
@@ -1863,14 +2059,14 @@ async fn thread_resume_preserves_goal_first_and_fork_approvals_reviewer() -> Res
             approvals_reviewer, ..
         } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
 
-        assert_eq!(approvals_reviewer, expected_reviewer);
+        assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
     }
 
     Ok(())
 }
 
 #[tokio::test]
-async fn thread_resume_preserves_acknowledged_model_effort_and_approvals_reviewer_update()
+async fn thread_resume_preserves_acknowledged_model_effort_and_approval_settings_update()
 -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
@@ -1944,7 +2140,7 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approvals_reviewe
                 model: Some("gpt-5.2-codex".to_string()),
                 effort: Some(ReasoningEffort::Ultra),
                 approval_policy: Some(AskForApproval::OnRequest),
-                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+                approvals_reviewer: Some(ApprovalsReviewer::User),
                 permissions: Some(":read-only".to_string()),
                 cwd: Some(persisted_cwd.clone()),
                 ..Default::default()
@@ -2008,7 +2204,7 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approvals_reviewe
 
     assert_eq!(model, "gpt-5.2-codex");
     assert_eq!(reasoning_effort, Some(ReasoningEffort::Ultra));
-    assert_eq!(approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
     assert_eq!(thread.cwd.as_path(), live_cwd);
     assert_eq!(cwd.as_path(), live_cwd);
 
@@ -2036,12 +2232,16 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approvals_reviewe
     .await??;
     timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
 
-    // A running turn can record its original permissions after the thread accepts an update.
+    // A running turn with historically selected automatic review can record its original permissions after a deliberate human settings update.
     let (items, _, _) = RolloutRecorder::load_rollout_items(&rollout_path).await?;
-    let frozen_context = items
+    let mut frozen_context = items
         .into_iter()
         .find(|item| matches!(item, RolloutItem::TurnContext(_)))
         .expect("initial turn context");
+    let RolloutItem::TurnContext(context) = &mut frozen_context else {
+        unreachable!("selected turn context")
+    };
+    context.approvals_reviewer = Some(codex_protocol::config_types::ApprovalsReviewer::AutoReview);
     append_rollout_item_to_path(&rollout_path, &frozen_context).await?;
 
     let mut mcp = TestAppServer::builder()
@@ -2057,7 +2257,7 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approvals_reviewe
     let fork: ThreadForkResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
     assert_eq!(fork.approval_policy, AskForApproval::OnRequest);
-    assert_eq!(fork.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert_eq!(fork.approvals_reviewer, ApprovalsReviewer::User);
     assert_eq!(
         fork.active_permission_profile,
         Some(ActivePermissionProfile::new(":read-only"))
@@ -2089,7 +2289,7 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approvals_reviewe
         ),
         (
             AskForApproval::OnRequest,
-            ApprovalsReviewer::AutoReview,
+            ApprovalsReviewer::User,
             Some(ActivePermissionProfile::new(":read-only")),
         )
     );

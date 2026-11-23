@@ -422,13 +422,9 @@ async fn disabled_turn_settings_update_reports_rejection_without_changing_future
     Ok(())
 }
 
-#[test_case(ApprovalsReviewer::User, ApprovalsReviewer::AutoReview; "enable auto review")]
-#[test_case(ApprovalsReviewer::AutoReview, ApprovalsReviewer::User; "disable auto review")]
+// Merge-safety anchor: live turn settings cannot enable retired automatic review or change human approval routing.
 #[tokio::test]
-async fn live_reviewer_updates_route_approvals_without_changing_future_turns(
-    initial: ApprovalsReviewer,
-    updated: ApprovalsReviewer,
-) -> Result<()> {
+async fn auto_reviewer_update_is_rejected_and_human_approvals_continue() -> Result<()> {
     skip_if_wine_exec!(Ok(()), "command approval requires host-native paths");
 
     let server = responses::start_mock_server().await;
@@ -447,7 +443,7 @@ async fn live_reviewer_updates_route_approvals_without_changing_future_turns(
         ),
         responses::ev_completed("paused"),
     ])];
-    for (index, reviewer) in [&updated, &initial].into_iter().enumerate() {
+    for index in 0..2 {
         replies.push(responses::sse(vec![
             responses::ev_function_call(
                 &format!("command-{index}"),
@@ -456,20 +452,12 @@ async fn live_reviewer_updates_route_approvals_without_changing_future_turns(
             ),
             responses::ev_completed(&format!("command-response-{index}")),
         ]));
-        if *reviewer == ApprovalsReviewer::AutoReview {
-            replies.push(responses::sse(vec![
-                responses::ev_assistant_message("review", r#"{"outcome":"deny"}"#),
-                responses::ev_completed("review-response"),
-            ]));
-        }
         replies.push(responses::sse_completed(&format!("done-{index}")));
     }
     let requests = responses::mount_sse_sequence(&server, replies).await;
     let codex_home = TempDir::new()?;
     // Reviewer-only updates do not require the experimental model-switching feature.
-    mock_config(codex_home.path(), &server.uri())?
-        .enable_feature(Feature::GuardianApproval)
-        .write(codex_home.path())?;
+    mock_config(codex_home.path(), &server.uri())?.write(codex_home.path())?;
     let mut app = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized_with_timeout(DEFAULT_TIMEOUT)
@@ -477,32 +465,41 @@ async fn live_reviewer_updates_route_approvals_without_changing_future_turns(
     let id = app
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             approval_policy: Some(AskForApproval::OnRequest),
-            approvals_reviewer: Some(initial),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
             ..Default::default()
         })
         .await?;
     let ThreadStartResponse { thread, .. } =
         timeout(DEFAULT_TIMEOUT, app.read_response(id)).await??;
-    let turn_id = start_turn(&mut app, &thread.id).await?;
+    let mut turn_id = start_turn(&mut app, &thread.id).await?;
     let request = timeout(DEFAULT_TIMEOUT, app.read_stream_until_request_message()).await??;
-    let ServerRequest::ToolRequestUserInput { request_id, .. } = request else {
+    let ServerRequest::ToolRequestUserInput { request_id, params } = request else {
         anyhow::bail!("expected paused turn, received {request:?}");
     };
-    let result: TurnSettingsUpdateResponse = app
-        .request(|request_id| ClientRequest::TurnSettingsUpdate {
-            request_id,
-            params: TurnSettingsUpdateParams {
+    assert_eq!(params.thread_id, thread.id);
+    assert_eq!(params.turn_id, turn_id);
+    let id = app
+        .send_request(
+            "turn/settings/update",
+            Some(serde_json::to_value(TurnSettingsUpdateParams {
                 thread_id: thread.id.clone(),
-                turn_id,
-                approvals_reviewer: Some(updated),
+                turn_id: turn_id.clone(),
+                approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
                 ..Default::default()
-            },
-        })
+            })?),
+        )
         .await?;
+    let error = timeout(
+        DEFAULT_TIMEOUT,
+        app.read_stream_until_error_message(RequestId::Integer(id)),
+    )
+    .await??;
     assert_eq!(
-        result,
-        TurnSettingsUpdateResponse {
-            status: TurnSettingsUpdateStatus::Applied,
+        error.error,
+        JSONRPCErrorError {
+            code: -32600,
+            message: "automatic approval review is unavailable".to_string(),
+            data: None,
         }
     );
     app.send_response(
@@ -511,29 +508,32 @@ async fn live_reviewer_updates_route_approvals_without_changing_future_turns(
     )
     .await?;
 
-    for (index, reviewer) in [updated, initial].into_iter().enumerate() {
+    for index in 0..2 {
         if index != 0 {
-            start_turn(&mut app, &thread.id).await?;
+            turn_id = start_turn(&mut app, &thread.id).await?;
         }
-        if reviewer == ApprovalsReviewer::User {
-            let request =
-                timeout(DEFAULT_TIMEOUT, app.read_stream_until_request_message()).await??;
-            let ServerRequest::CommandExecutionRequestApproval { request_id, .. } = request else {
-                anyhow::bail!("expected manual approval, received {request:?}");
-            };
-            app.send_response(request_id, json!({"decision": "decline"}))
-                .await?;
-        }
+        let request = timeout(DEFAULT_TIMEOUT, app.read_stream_until_request_message()).await??;
+        let ServerRequest::CommandExecutionRequestApproval { request_id, params } = request else {
+            anyhow::bail!("expected manual approval, received {request:?}");
+        };
+        assert_eq!(params.thread_id, thread.id);
+        assert_eq!(params.turn_id, turn_id);
+        app.send_response(request_id, json!({"decision": "decline"}))
+            .await?;
         let completed: TurnCompletedNotification =
             timeout(DEFAULT_TIMEOUT, app.read_notification("turn/completed")).await??;
+        assert_eq!(completed.thread_id, thread.id);
+        assert_eq!(completed.turn.id, turn_id);
         assert_eq!(completed.turn.status, TurnStatus::Completed);
+        assert_eq!(completed.turn.error, None);
     }
+    let requests = requests.requests();
+    assert_eq!(requests.len(), 5);
     let guardian_requests = requests
-        .requests()
-        .into_iter()
+        .iter()
         .filter(|request| request.body_json()["client_metadata"]["x-openai-subagent"] == "guardian")
         .count();
-    assert_eq!(guardian_requests, 1);
+    assert_eq!(guardian_requests, 0);
     Ok(())
 }
 

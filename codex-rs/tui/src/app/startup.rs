@@ -860,7 +860,16 @@ impl App {
                     .await;
                 }
                 let permission_mode = if explicit_permission_override {
-                    crate::app_server_session::ForkPermissionMode::OverrideFromCurrentConfig
+                    // Merge-safety anchor: unrelated permission choices must not replace a saved reviewer.
+                    let approvals_reviewer =
+                        crate::resume_permissions::ResumePermissions::from_overrides(
+                            &config,
+                            &harness_overrides,
+                        )
+                        .approvals_reviewer;
+                    crate::app_server_session::ForkPermissionMode::OverrideFromCurrentConfig {
+                        approvals_reviewer,
+                    }
                 } else {
                     crate::app_server_session::ForkPermissionMode::InheritSaved
                 };

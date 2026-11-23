@@ -32,7 +32,6 @@ use codex_execpolicy::Evaluation;
 use codex_execpolicy::Policy;
 use codex_execpolicy::RuleMatch;
 use codex_features::Feature;
-use codex_model_provider::create_model_provider;
 use codex_network_proxy::EnvironmentNetworkPolicy;
 use codex_network_proxy::NetworkDecision;
 use codex_network_proxy::NetworkDecisionSource;
@@ -43,32 +42,19 @@ use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::error::SandboxErr;
 use codex_protocol::models::AdditionalPermissionProfile as PermissionProfile;
 use codex_protocol::models::ContentItemKind;
-use codex_protocol::models::ImageReference;
 use codex_protocol::models::NetworkPermissions;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::network_policy::NetworkPolicyDecisionPayload;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
-use codex_protocol::request_permissions::RequestPermissionsResponse;
 use core_test_support::PathExt;
 use core_test_support::TempDirExt;
 use core_test_support::codex_linux_sandbox_exe_or_skip;
-use core_test_support::responses::ev_assistant_message;
-use core_test_support::responses::ev_completed;
-use core_test_support::responses::ev_response_created;
-use core_test_support::responses::mount_response_once;
-use core_test_support::responses::mount_sse_once;
-use core_test_support::responses::mount_sse_sequence;
-use core_test_support::responses::sse;
-use core_test_support::responses::sse_response;
-use core_test_support::responses::start_mock_server;
 use pretty_assertions::assert_eq;
 use std::fs;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
-use test_case::test_case;
 use tokio::time::timeout;
 use tokio_util::sync::CancellationToken;
 
@@ -98,7 +84,7 @@ async fn activate_turn_with_new_review_authority(session: &Arc<Session>) -> Arc<
             SessionSettingsUpdate {
                 step_settings: StepSettingsUpdate {
                     approval_policy: Some(AskForApproval::Never),
-                    approvals_reviewer: Some(ApprovalsReviewer::AutoReview),
+                    approvals_reviewer: Some(ApprovalsReviewer::User),
                     ..Default::default()
                 },
                 permission_profile: Some(codex_protocol::models::PermissionProfile::Disabled),
@@ -120,16 +106,17 @@ async fn activate_turn_with_new_review_authority(session: &Arc<Session>) -> Arc<
         )
         .await;
 
-    let (active_turn, _, _, _) = session
-        .active_turn_context_and_strict_auto_review()
+    let (active_turn, settings, _) = session
+        .active_turn_context_and_settings()
         .await
         .expect("next turn should have active review authority");
     assert_eq!(
-        (
-            active_turn.approval_policy(),
-            active_turn.config.approvals_reviewer
-        ),
-        (AskForApproval::Never, ApprovalsReviewer::AutoReview)
+        (settings.approval_policy(), settings.approvals_reviewer()),
+        (AskForApproval::Never, ApprovalsReviewer::User)
+    );
+    assert_eq!(
+        active_turn.permission_profile(),
+        codex_protocol::models::PermissionProfile::Disabled
     );
     active_turn
 }
@@ -149,7 +136,7 @@ fn captured_step_with_user_reviewer(
         .approval_policy
         .set(admitted_policy)
         .expect("set admitted turn approval policy");
-    config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+    config.approvals_reviewer = ApprovalsReviewer::User;
 
     let mut step = StepContext::for_test(Arc::clone(turn));
     let captured = Arc::get_mut(&mut step).expect("step context should not be shared");
@@ -179,178 +166,21 @@ async fn next_exec_approval(
     .expect("captured action should request user approval")
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn request_permissions_routes_to_guardian_when_reviewer_is_enabled() {
-    let server = start_mock_server().await;
-    let guardian_request_log = mount_sse_sequence(
-        &server,
-        vec![
-            sse(vec![
-            ev_response_created("resp-guardian"),
-            ev_assistant_message(
-                "msg-guardian",
-                &serde_json::json!({
-                    "risk_level": "low",
-                    "user_authorization": "high",
-                    "outcome": "allow",
-                    "rationale": "The request grants narrowly scoped network access for this turn.",
-                })
-                .to_string(),
-            ),
-            ev_completed("resp-guardian"),
-        ]);
-            2
-        ],
-    )
-    .await;
-
-    let (mut session, mut turn_context_raw) = make_session_and_context().await;
-    update_turn_settings_for_test(&mut turn_context_raw, |settings| {
-        Arc::make_mut(&mut settings.model_info).node_repl_auto_review_required = true;
-    });
-    Arc::make_mut(&mut turn_context_raw.config)
-        .permissions
-        .approval_policy
-        .set(AskForApproval::OnRequest)
-        .expect("test setup should allow updating approval policy");
-    let mut config = (*turn_context_raw.config).clone();
-    config
-        .features
-        .enable(Feature::GuardianApproval)
-        .expect("test setup should allow enabling guardian approvals");
-    config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-    config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
-    let config = Arc::new(config);
-    let models_manager = models_manager_with_provider(
-        config.codex_home.to_path_buf(),
-        Arc::clone(&session.services.auth_manager),
-        config.model_provider.clone(),
-    );
-    session.services.models_manager = models_manager;
-    crate::guardian::test_host::install(&session, &config);
-    turn_context_raw.config = Arc::clone(&config);
-    turn_context_raw.provider = create_model_provider(
-        config.model_provider.clone(),
-        turn_context_raw.auth_manager.clone(),
-    );
-    let image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-    let evidence = session
-        .services
-        .thread_extension_data
-        .get_or_init(crate::context::NodeReplReviewEvidence::default);
-    let image = UserInput::Image {
-        image: ImageReference::Inline {
-            image_url: image_url.to_string(),
-        },
-        detail: None,
-    };
-    evidence.record("js", "cell", "image", vec![image]);
-    let session = Arc::new(session);
-    let turn_context = Arc::new(turn_context_raw);
-    session
-        .start_task(
-            Arc::clone(&turn_context),
-            Vec::new(),
-            super::NeverEndingTask {
-                kind: crate::state::TaskKind::Regular,
-                listen_to_cancellation_token: true,
-            },
-            None,
-        )
-        .await;
-    let step_context = StepContext::for_test(Arc::clone(&turn_context));
-
-    let requested_permissions = RequestPermissionProfile {
-        network: Some(NetworkPermissions {
-            enabled: Some(true),
-        }),
-        ..RequestPermissionProfile::default()
-    };
-    let environment = turn_context
-        .initial_environments
-        .primary()
-        .expect("primary environment")
-        .selection();
-    let response = tokio::time::timeout(
-        Duration::from_secs(45),
-        session.request_permissions_for_environment(
-            &step_context,
-            "perm-call-1".to_string(),
-            PreparedPermissionRequest {
-                environment_id: environment.environment_id.clone(),
-                reason: Some("need network".to_string()),
-                permissions: requested_permissions.clone(),
-            },
-            CancellationToken::new(),
-        ),
-    )
-    .await
-    .expect("request_permissions should not wait for a client approval");
-
-    assert_eq!(
-        response,
-        Some(RequestPermissionsResponse {
-            permissions: requested_permissions.clone(),
-            scope: PermissionGrantScope::Turn,
-            strict_auto_review: false,
-        })
-    );
-    let second_response = session
-        .request_permissions_for_environment(
-            &step_context,
-            "perm-call-2".to_string(),
-            PreparedPermissionRequest {
-                environment_id: environment.environment_id,
-                reason: Some("need network".to_string()),
-                permissions: requested_permissions.clone(),
-            },
-            CancellationToken::new(),
-        )
-        .await;
-    assert_eq!(second_response, response);
-    assert_eq!(
-        turn_context.granted_permissions(codex_exec_server::LOCAL_ENVIRONMENT_ID),
-        Some(requested_permissions.into())
-    );
-
-    let guardian_requests = guardian_request_log.requests();
-    assert_eq!(guardian_requests.len(), 2);
-    let guardian_request = &guardian_requests[0];
-    assert_eq!(guardian_request.path(), "/v1/responses");
-    for request in &guardian_requests {
-        assert_eq!(request.message_input_image_urls("user"), [image_url]);
-    }
-    assert!(guardian_request.body_contains_text("request_permissions"));
-    assert!(guardian_request.body_contains_text("need network"));
-}
-
 #[tokio::test]
 async fn request_permissions_uses_issuing_step_policy_and_reviewer() {
-    let server = start_mock_server().await;
-    let guardian_requests = mount_sse_once(
-        &server,
-        sse(vec![
-            ev_assistant_message("guardian", r#"{"outcome":"allow"}"#),
-            ev_completed("guardian-review"),
-        ]),
-    )
-    .await;
-    let (session, turn, _) = make_session_and_context_with_auth_and_config_and_rx(
+    let (session, turn, events) = make_session_and_context_with_auth_and_config_and_rx(
         CodexAuth::from_api_key("Test API Key"),
         Vec::new(),
         |config| {
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::Never);
             config.approvals_reviewer = ApprovalsReviewer::User;
-            config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
-            config.model_provider.supports_websockets = false;
-            config
-                .features
-                .enable(Feature::GuardianApproval)
-                .expect("enable Guardian");
         },
     )
     .await;
     *session.active_turn.lock().await = Some(ActiveTurn::default());
+    assert_eq!(turn.approval_policy(), AskForApproval::Never);
+    assert_eq!(turn.config.approvals_reviewer, ApprovalsReviewer::User);
+
     let mut step = StepContext::for_test(turn);
     let captured = Arc::get_mut(&mut step).expect("unshared step");
     // The issuing step differs from the admitted Never/User turn.
@@ -361,12 +191,13 @@ async fn request_permissions_uses_issuing_step_policy_and_reviewer() {
             .expect("set step policy");
         selected.approvals_reviewer = ApprovalsReviewer::AutoReview;
     });
-    let permissions = RequestPermissionProfile {
-        network: Some(NetworkPermissions {
-            enabled: Some(true),
-        }),
-        ..Default::default()
-    };
+    let environment_id = step
+        .environments
+        .primary()
+        .expect("primary environment")
+        .selection
+        .environment_id
+        .clone();
 
     let response = timeout(
         Duration::from_secs(5),
@@ -374,194 +205,54 @@ async fn request_permissions_uses_issuing_step_policy_and_reviewer() {
             &step,
             "step-permissions".to_string(),
             PreparedPermissionRequest {
-                environment_id: step
-                    .environments
-                    .primary()
-                    .expect("primary environment")
-                    .selection
-                    .environment_id
-                    .clone(),
+                environment_id: environment_id.clone(),
                 reason: Some("need network".to_string()),
-                permissions: permissions.clone(),
+                permissions: RequestPermissionProfile {
+                    network: Some(NetworkPermissions {
+                        enabled: Some(true),
+                    }),
+                    ..Default::default()
+                },
             },
             CancellationToken::new(),
         ),
     )
     .await
-    .expect("issuing step should route to Guardian without a user approval");
-
-    assert_eq!(
-        response,
-        Some(RequestPermissionsResponse {
-            permissions,
-            scope: PermissionGrantScope::Turn,
-            strict_auto_review: false,
-        })
-    );
+    .expect("issuing step should refuse unavailable review");
+    let Err(FunctionCallError::RespondToModel(message)) = response else {
+        panic!("expected issuing step to refuse unavailable review");
+    };
+    assert_eq!(message, "automatic approval review is unavailable");
+    assert!(matches!(
+        events.try_recv(),
+        Err(async_channel::TryRecvError::Empty)
+    ));
     assert!(
-        guardian_requests
-            .single_request()
-            .body_contains_text("request_permissions")
-    );
-}
-
-#[derive(Clone, Copy)]
-enum ReviewCancellationSource {
-    Action,
-    ParentShutdown,
-}
-
-#[test_case::test_case(ReviewCancellationSource::Action; "action")]
-#[test_case::test_case(ReviewCancellationSource::ParentShutdown; "parent_shutdown")]
-#[tokio::test]
-async fn request_permissions_guardian_review_stops_when_cancelled(
-    source: ReviewCancellationSource,
-) {
-    let server = start_mock_server().await;
-    let _guardian_request_log = mount_response_once(
-        &server,
-        sse_response(sse(vec![ev_response_created("resp-guardian-delayed")]))
-            .set_delay(Duration::from_secs(60)),
-    )
-    .await;
-
-    let (mut session, mut turn_context, rx_event) = make_session_and_context_with_rx().await;
-    let active_turn = ActiveTurn::default();
-    *session.active_turn.lock().await = Some(active_turn);
-    let turn_context_raw = Arc::get_mut(&mut turn_context).expect("single turn context ref");
-    Arc::make_mut(&mut turn_context_raw.config)
-        .permissions
-        .approval_policy
-        .set(AskForApproval::OnRequest)
-        .expect("test setup should allow updating approval policy");
-    let mut config = (*turn_context_raw.config).clone();
-    config
-        .features
-        .enable(Feature::GuardianApproval)
-        .expect("test setup should allow enabling guardian approvals");
-    config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-    config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
-    let config = Arc::new(config);
-    let models_manager = models_manager_with_provider(
-        config.codex_home.to_path_buf(),
-        Arc::clone(&session.services.auth_manager),
-        config.model_provider.clone(),
-    );
-    Arc::get_mut(&mut session)
-        .expect("single session ref")
-        .services
-        .models_manager = models_manager;
-    crate::guardian::test_host::install(&session, &config);
-    turn_context_raw.config = Arc::clone(&config);
-    turn_context_raw.provider = create_model_provider(
-        config.model_provider.clone(),
-        turn_context_raw.auth_manager.clone(),
-    );
-
-    let requested_permissions = RequestPermissionProfile {
-        network: Some(NetworkPermissions {
-            enabled: Some(true),
-        }),
-        ..RequestPermissionProfile::default()
-    };
-    let cancellation_token = CancellationToken::new();
-    let request_handle = tokio::spawn({
-        let session = Arc::clone(&session);
-        let turn_context = Arc::clone(&turn_context);
-        let requested_permissions = requested_permissions.clone();
-        let cancellation_token = cancellation_token.clone();
-        async move {
-            let environment = turn_context
-                .initial_environments
-                .primary()
-                .expect("primary environment")
-                .selection();
-            session
-                .request_permissions_for_environment(
-                    &StepContext::for_test(Arc::clone(&turn_context)),
-                    "perm-call-cancelled".to_string(),
-                    PreparedPermissionRequest {
-                        environment_id: environment.environment_id,
-                        reason: Some("need network".to_string()),
-                        permissions: requested_permissions,
-                    },
-                    cancellation_token,
-                )
-                .await
-        }
-    });
-
-    timeout(Duration::from_secs(5), async {
-        loop {
-            let event = rx_event.recv().await.expect("event channel should be open");
-            if matches!(
-                event.msg,
-                codex_protocol::protocol::EventMsg::GuardianAssessment(_)
-            ) {
-                break;
-            }
-        }
-    })
-    .await
-    .expect("guardian review should start before cancellation");
-
-    let reviewer_tasks = session
-        .services
-        .thread_extension_data
-        .get::<codex_guardian_reviewer::ReviewerTasks>()
-        .expect("reviewer tasks installed");
-    match source {
-        ReviewCancellationSource::Action => cancellation_token.cancel(),
-        ReviewCancellationSource::ParentShutdown => reviewer_tasks.cancellation.cancel(),
-    }
-
-    let response = timeout(Duration::from_secs(5), request_handle)
-        .await
-        .expect("request_permissions should stop when cancelled")
-        .expect("request_permissions task should not panic");
-    let expected_response = match source {
-        ReviewCancellationSource::Action => None,
-        ReviewCancellationSource::ParentShutdown => Some(RequestPermissionsResponse {
-            permissions: RequestPermissionProfile::default(),
-            scope: PermissionGrantScope::Turn,
-            strict_auto_review: false,
-        }),
-    };
-    assert_eq!(response, expected_response);
-    if matches!(source, ReviewCancellationSource::ParentShutdown) {
-        reviewer_tasks.tasks.close();
-        timeout(Duration::from_secs(5), reviewer_tasks.tasks.wait())
+        session
+            .active_turn
+            .lock()
             .await
-            .expect("parent shutdown must finish reviewer cleanup");
-    }
-    assert_eq!(
-        turn_context.granted_permissions(codex_exec_server::LOCAL_ENVIRONMENT_ID),
-        None
+            .as_mut()
+            .expect("active turn")
+            .turn_state
+            .lock()
+            .await
+            .remove_pending_request_permissions("step-permissions")
+            .is_none()
+    );
+    assert_eq!(step.turn.granted_permissions(&environment_id), None);
+    assert!(
+        !session
+            .services
+            .granted_permissions_by_environment_id
+            .lock()
+            .expect("session permission grants lock poisoned")
+            .contains_key(&environment_id)
     );
 }
 
 #[tokio::test]
-async fn guardian_allows_exec_command_additional_permissions_requests_past_policy_validation() {
-    let server = start_mock_server().await;
-    let _request_log = mount_sse_once(
-        &server,
-        sse(vec![
-            ev_response_created("resp-guardian"),
-            ev_assistant_message(
-                "msg-guardian",
-                &serde_json::json!({
-                    "risk_level": "low",
-                    "user_authorization": "high",
-                    "outcome": "allow",
-                    "rationale": "The request only widens permissions for a benign local echo command.",
-                })
-                .to_string(),
-            ),
-            ev_completed("resp-guardian"),
-        ]),
-    )
-    .await;
-
+async fn exec_command_allows_valid_additional_permissions() {
     let (mut session, mut turn_context_raw) = make_session_and_context().await;
     Arc::make_mut(&mut turn_context_raw.config)
         .permissions
@@ -585,24 +276,8 @@ async fn guardian_allows_exec_command_additional_permissions_requests_past_polic
     environment.config_mut().permission_profile =
         config.permissions.permission_profile_state().snapshot();
     config.codex_linux_sandbox_exe = codex_linux_sandbox_exe_or_skip!();
-    config
-        .features
-        .enable(Feature::GuardianApproval)
-        .expect("test setup should allow enabling guardian approvals");
-    config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
-    let config = Arc::new(config);
-    let models_manager = models_manager_with_provider(
-        config.codex_home.to_path_buf(),
-        Arc::clone(&session.services.auth_manager),
-        config.model_provider.clone(),
-    );
-    session.services.models_manager = models_manager;
-    crate::guardian::test_host::install(&session, &config);
-    turn_context_raw.config = Arc::clone(&config);
-    turn_context_raw.provider = create_model_provider(
-        config.model_provider.clone(),
-        turn_context_raw.auth_manager.clone(),
-    );
+    config.approvals_reviewer = ApprovalsReviewer::User;
+    turn_context_raw.config = Arc::new(config);
     let session = Arc::new(session);
     let turn_context = Arc::new(turn_context_raw);
     let yield_time_ms: u64 = 10_000;
@@ -621,7 +296,6 @@ async fn guardian_allows_exec_command_additional_permissions_requests_past_polic
             call_id: "test-call".to_string(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: crate::tools::context::ToolCallSource::Direct,
-            native_call: None,
             environments: Default::default(),
             payload: ToolPayload::Function {
                 arguments: serde_json::json!({
@@ -648,145 +322,13 @@ async fn guardian_allows_exec_command_additional_permissions_requests_past_polic
 }
 
 #[tokio::test]
-async fn strict_auto_review_turn_grant_forces_guardian_for_exec_command_policy_skip() {
-    let server = start_mock_server().await;
-    let guardian_request_log = mount_sse_once(
-        &server,
-        sse(vec![
-            ev_response_created("resp-guardian"),
-            ev_assistant_message(
-                "msg-guardian",
-                &serde_json::json!({
-                    "risk_level": "low",
-                    "user_authorization": "high",
-                    "outcome": "allow",
-                    "rationale": "The command stays within the strict turn permission grant.",
-                })
-                .to_string(),
-            ),
-            ev_completed("resp-guardian"),
-        ]),
-    )
-    .await;
-
-    let (mut session, mut turn_context_raw) = make_session_and_context().await;
-    session
-        .reserve_turn_start(&turn_context_raw.sub_id)
-        .await
-        .expect("strict auto review fixture should reserve its active turn");
-    session.record_granted_request_permissions_for_turn(
-        &RequestPermissionsResponse {
-            permissions: RequestPermissionProfile {
-                network: Some(NetworkPermissions {
-                    enabled: Some(true),
-                }),
-                ..Default::default()
-            },
-            scope: PermissionGrantScope::Turn,
-            strict_auto_review: true,
-        },
-        codex_exec_server::LOCAL_ENVIRONMENT_ID,
-        &turn_context_raw,
-    );
-
-    Arc::make_mut(&mut turn_context_raw.config)
-        .permissions
-        .approval_policy
-        .set(AskForApproval::Never)
-        .expect("test setup should allow updating approval policy");
-    let mut config = (*turn_context_raw.config).clone();
-    // Keep Never outside Full Access without requiring an OS sandbox for this routing test.
-    config
-        .permissions
-        .set_permission_profile(codex_protocol::models::PermissionProfile::External {
-            network: NetworkSandboxPolicy::Restricted,
-        })
-        .expect("test setup should allow external sandbox permissions");
-    let TurnEnvironmentState::Ready(environment) =
-        &mut turn_context_raw.initial_environments.environments[0]
-    else {
-        panic!("primary environment should be ready");
-    };
-    environment.config_mut().permission_profile =
-        config.permissions.permission_profile_state().snapshot();
-    config.approvals_reviewer = ApprovalsReviewer::User;
-    config.model_provider.base_url = Some(format!("{}/v1", server.uri()));
-    let config = Arc::new(config);
-    let models_manager = models_manager_with_provider(
-        config.codex_home.to_path_buf(),
-        Arc::clone(&session.services.auth_manager),
-        config.model_provider.clone(),
-    );
-    session.services.models_manager = models_manager;
-    crate::guardian::test_host::install(&session, &config);
-    turn_context_raw.config = Arc::clone(&config);
-    turn_context_raw.provider = create_model_provider(
-        config.model_provider.clone(),
-        turn_context_raw.auth_manager.clone(),
-    );
-    let session = Arc::new(session);
-    let turn_context = Arc::new(turn_context_raw);
-    assert!(
-        session
-            .start_task(
-                Arc::clone(&turn_context),
-                Vec::new(),
-                super::NeverEndingTask {
-                    kind: crate::state::TaskKind::Regular,
-                    listen_to_cancellation_token: true,
-                },
-                None,
-            )
-            .await,
-        "strict auto review fixture should admit its reserved active turn"
-    );
-
-    let handler = crate::tools::handlers::ExecCommandHandler::default();
-    #[allow(deprecated)]
-    let workdir = Some(turn_context.cwd.to_string_lossy().to_string());
-    let step_context = StepContext::for_test(Arc::clone(&turn_context));
-    let resp = handler
-        .handle(ToolInvocation {
-            session: Arc::clone(&session),
-            turn: Arc::clone(&turn_context),
-            step_context,
-            cancellation_token: CancellationToken::new(),
-            tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
-            call_id: "strict-shell-command-call".to_string(),
-            tool_name: codex_tools::ToolName::plain("exec_command"),
-            source: ToolCallSource::Direct,
-            native_call: None,
-            environments: Default::default(),
-            payload: ToolPayload::Function {
-                arguments: serde_json::json!({
-                    "cmd": "echo hi",
-                    "login": false,
-                    "workdir": workdir,
-                    "yield_time_ms": 10_000_u64,
-                })
-                .to_string(),
-            },
-        })
-        .await;
-
-    let output = expect_text_output(&resp.expect("expected Ok result"));
-    assert!(output.contains("hi"));
-    let guardian_request = guardian_request_log.single_request();
-    assert!(guardian_request.body_contains_text("echo hi"));
-}
-
-#[test_case(AskForApproval::Never; "policy_precheck")]
-#[test_case(AskForApproval::OnRequest; "reviewer_routing")]
-#[tokio::test]
-async fn network_approval_uses_published_task_authority_within_same_turn(
-    admitted_policy: AskForApproval,
-) {
+async fn network_approval_uses_published_task_authority_within_same_turn() {
     let (session, turn, events) = make_session_and_context_with_auth_and_config_and_rx(
         CodexAuth::from_api_key("Test API Key"),
         Vec::new(),
-        move |config| {
-            config.permissions.approval_policy = Constrained::allow_any(admitted_policy);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+        |config| {
+            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::Never);
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config
                     .permissions
                     .set_permission_profile(
@@ -796,6 +338,7 @@ async fn network_approval_uses_published_task_authority_within_same_turn(
         },
     )
     .await;
+    assert_eq!(turn.approval_policy(), AskForApproval::Never);
     session
         .start_task(
             Arc::clone(&turn),
@@ -826,6 +369,18 @@ async fn network_approval_uses_published_task_authority_within_same_turn(
         });
         task.turn_context.next_step_settings.store(settings);
     }
+    let (_, current_settings, _) = session
+        .active_turn_context_and_settings()
+        .await
+        .expect("active task settings");
+    assert_eq!(
+        current_settings.approval_policy(),
+        AskForApproval::OnRequest
+    );
+    assert_eq!(
+        current_settings.approvals_reviewer(),
+        ApprovalsReviewer::User
+    );
     let decision = session
         .services
         .network_approval
@@ -897,6 +452,14 @@ async fn delayed_exec_command_uses_its_captured_authority_after_next_turn_starts
     );
     let current_turn = activate_turn_with_new_review_authority(&session).await;
     assert_ne!(action_turn.sub_id, current_turn.sub_id);
+    assert_ne!(
+        action_turn.permission_profile(),
+        current_turn.permission_profile()
+    );
+    assert_eq!(
+        step_context.settings.approval_policy(),
+        AskForApproval::OnRequest
+    );
 
     let call_id = "delayed-captured-authority-shell-command";
     let command = "echo captured-action-authority";
@@ -910,7 +473,6 @@ async fn delayed_exec_command_uses_its_captured_authority_after_next_turn_starts
         call_id: call_id.to_string(),
         tool_name: codex_tools::ToolName::plain("exec_command"),
         source: ToolCallSource::Direct,
-        native_call: None,
         environments: Default::default(),
         payload: ToolPayload::Function {
             arguments: serde_json::json!({
@@ -1022,6 +584,14 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
 
     let current_turn = activate_turn_with_new_review_authority(&session).await;
     assert_ne!(action_turn.sub_id, current_turn.sub_id);
+    assert_ne!(
+        action_turn.permission_profile(),
+        current_turn.permission_profile()
+    );
+    assert_eq!(
+        step_context.settings.approval_policy(),
+        AskForApproval::UnlessTrusted
+    );
 
     let call_id = "captured-action-sandbox-retry";
     let context = ToolCtx {
@@ -1087,17 +657,13 @@ async fn sandbox_denied_retry_uses_the_action_policy_and_reviewer() {
 }
 
 #[tokio::test]
-async fn guardian_allows_unified_exec_additional_permissions_requests_past_policy_validation() {
+async fn unified_exec_validates_required_additional_permissions() {
     let (mut session, mut turn_context_raw) = make_session_and_context().await;
     Arc::make_mut(&mut turn_context_raw.config)
         .permissions
         .approval_policy
         .set(AskForApproval::OnRequest)
         .expect("test setup should allow updating approval policy");
-    Arc::make_mut(&mut turn_context_raw.config)
-        .features
-        .enable(Feature::GuardianApproval)
-        .expect("test setup should allow enabling guardian approvals");
     session
         .features
         .enable(Feature::ExecPermissionApprovals)
@@ -1118,7 +684,6 @@ async fn guardian_allows_unified_exec_additional_permissions_requests_past_polic
             call_id: "exec-call".to_string(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: crate::tools::context::ToolCallSource::Direct,
-            native_call: None,
             environments: Default::default(),
             payload: ToolPayload::Function {
                 arguments: serde_json::json!({
@@ -1228,7 +793,6 @@ async fn exec_command_allows_sticky_turn_permissions_without_inline_request_perm
             }),
             ..Default::default()
         },
-        /*strict_auto_review*/ false,
     );
     let session = Arc::new(session);
     let turn_context = Arc::new(turn_context_raw);
@@ -1247,7 +811,6 @@ async fn exec_command_allows_sticky_turn_permissions_without_inline_request_perm
             call_id: "sticky-turn-grant".to_string(),
             tool_name: codex_tools::ToolName::plain("exec_command"),
             source: crate::tools::context::ToolCallSource::Direct,
-            native_call: None,
             environments: Default::default(),
             payload: ToolPayload::Function {
                 arguments: serde_json::json!({

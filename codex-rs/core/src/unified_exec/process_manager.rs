@@ -917,8 +917,6 @@ impl UnifiedExecProcessManager {
         }
         // Serialize writes and polls on the original terminal.
         let _interaction_guard = locked_process.interaction_lock().lock_owned().await;
-        // A queued write must observe strict review enabled while it was waiting.
-        let strict_auto_review = context.step_context.turn.strict_auto_review_enabled();
         let approval = {
             let store = self.process_store.lock().await;
             let entry = store
@@ -926,7 +924,7 @@ impl UnifiedExecProcessManager {
                 .get(&process_id)
                 .filter(|entry| Arc::ptr_eq(&entry.process, locked_process))
                 .ok_or(UnifiedExecError::UnknownProcessId { process_id })?;
-            entry.stdin_approval(context, request.input, strict_auto_review)?
+            entry.stdin_approval(context, request.input)?
         };
         if let Some((approval, approval_reason)) = approval {
             let unreviewable_input_error = || {
@@ -977,7 +975,6 @@ impl UnifiedExecProcessManager {
                 cancellation_token: Some(context.cancellation_token.clone()),
                 call_id: context.call_id.clone(),
                 tool_name: ToolName::plain("write_stdin"),
-                strict_auto_review,
                 approval_reason: Some(approval_reason),
                 retry_reason: None,
                 network_approval_context: None,

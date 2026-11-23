@@ -37,9 +37,6 @@ fn validate_args(args: &[&str]) -> anyhow::Result<bool> {
         .raw_overrides
         .extend(cli.feature_toggles.to_overrides()?);
     crate::apply_runtime_psp_override(cli.psp, &mut cli.config_overrides);
-    cli.interactive
-        .shared
-        .take_auto_review_config_overrides(&mut cli.config_overrides);
     crate::reject_root_strict_config_for_subcommand(
         cli.interactive.strict_config,
         &cli.subcommand,
@@ -102,7 +99,6 @@ fn config_update_parser_and_option_gates() -> anyhow::Result<()> {
         vec!["codex", "--psp", "config", "update"],
         vec!["codex", "--model", "selected", "config", "update"],
         vec!["codex", "--sandbox", "read-only", "config", "update"],
-        vec!["codex", "--approve-for-me", "config", "update"],
         vec!["codex", "--search", "config", "update"],
         vec!["codex", "--cd", "/tmp", "config", "update"],
     ] {

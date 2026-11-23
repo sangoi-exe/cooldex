@@ -38,7 +38,6 @@ use tempfile::TempDir;
 use test_case::test_case;
 
 const REQUEST_TOOL_BODY: &str = "The built-in `request_permissions` tool is available in this session. Invoke it when you need to request additional `network` or `file_system` permissions before later shell-like commands need them. Request only the specific permissions required for the task.";
-const AUTO_REVIEW_BODY: &str = "`approvals_reviewer` is `auto_review`: Sandbox escalations with require_escalated will be reviewed for compliance with the policy. If a rejection happens, you should proceed only with a materially safer alternative, or inform the user of the risk and send a final message to ask for approval.";
 
 fn permissions_texts(request: &ResponsesRequest) -> Vec<String> {
     request
@@ -85,13 +84,11 @@ fn permissions_annotations(
 fn model_with_approval_messages(
     slug: &str,
     on_request: &str,
-    on_request_auto_review: &str,
 ) -> codex_protocol::openai_models::ModelInfo {
     let mut model = model_info_from_slug(slug);
     model.model_messages = Some(ModelMessages {
         approvals: Some(ApprovalMessages {
             on_request: Some(on_request.to_string()),
-            on_request_auto_review: Some(on_request_auto_review.to_string()),
             ..Default::default()
         }),
         ..Default::default()
@@ -137,11 +134,7 @@ async fn catalog_approval_message_is_sent_in_initial_permissions() -> Result<()>
     .await;
     let model_slug = "catalog-approvals-model";
     let override_instructions = "literal {{ personality }} override";
-    let model = model_with_approval_messages(
-        model_slug,
-        "catalog user approval instructions",
-        "catalog auto-review approval instructions",
-    );
+    let model = model_with_approval_messages(model_slug, "catalog user approval instructions");
     let mut builder = test_codex()
         .with_model(model_slug)
         .with_config(move |config| {
@@ -198,10 +191,9 @@ async fn catalog_approval_instruction_parts_are_sent_in_initial_permissions(
     model.use_responses_lite = true;
     model.model_messages = Some(ModelMessages {
         approvals: Some(ApprovalMessages {
-            on_request_auto_review: matches!(case, ApprovalInstructionCase::Complete)
+            on_request: matches!(case, ApprovalInstructionCase::Complete)
                 .then(|| "Complete catalog approval instructions".to_string()),
             request_permissions: heading("Catalog permission tool"),
-            auto_review_suffix: heading("Catalog automatic review"),
             ..Default::default()
         }),
         permissions: Some(sandbox.clone()),
@@ -214,7 +206,7 @@ async fn catalog_approval_instruction_parts_are_sent_in_initial_permissions(
         .with_model(model_slug)
         .with_config(move |config| {
             config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
+            config.approvals_reviewer = ApprovalsReviewer::User;
             config
                 .permissions
                 .set_permission_profile(PermissionProfile::read_only())
@@ -238,15 +230,12 @@ async fn catalog_approval_instruction_parts_are_sent_in_initial_permissions(
 
     let request = req.single_request();
     let bundled_rule = include_str!("../../../prompts/templates/permissions/approval_policy/on_request_rule_request_permission.md").replace("\r\n", "\n");
-    let bundled_approval = format!(
-        "{bundled_rule}\n\n# request_permissions Tool\n\n{REQUEST_TOOL_BODY}\n\n{AUTO_REVIEW_BODY}"
-    );
+    let bundled_approval =
+        format!("{bundled_rule}\n\n# request_permissions Tool\n\n{REQUEST_TOOL_BODY}");
     let expected = match case {
         ApprovalInstructionCase::Complete => "Complete catalog approval instructions".to_string(),
         ApprovalInstructionCase::Present => {
-            format!(
-                "{bundled_rule}\n\nCatalog permission tool\n\n{REQUEST_TOOL_BODY}\n\nCatalog automatic review\n\n{AUTO_REVIEW_BODY}"
-            )
+            format!("{bundled_rule}\n\nCatalog permission tool\n\n{REQUEST_TOOL_BODY}")
         }
         ApprovalInstructionCase::Absent => bundled_approval.clone(),
     };
@@ -301,8 +290,8 @@ async fn model_change_appends_new_catalog_approval_message() -> Result<()> {
     .await;
     let first_slug = "catalog-approvals-model-a";
     let second_slug = "catalog-approvals-model-b";
-    let first = model_with_approval_messages(first_slug, "model A approvals", "model A auto");
-    let second = model_with_approval_messages(second_slug, "model B approvals", "model B auto");
+    let first = model_with_approval_messages(first_slug, "model A approvals");
+    let second = model_with_approval_messages(second_slug, "model B approvals");
     let mut builder = test_codex()
         .with_model(first_slug)
         .with_config(move |config| {

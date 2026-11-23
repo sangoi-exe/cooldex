@@ -1,12 +1,9 @@
 //! Source-backed policies for fixed runtime and settings configuration options.
 
 use std::collections::BTreeMap;
-use std::num::NonZeroUsize;
 
 use anyhow::Context;
 use anyhow::bail;
-use codex_config::config_toml::AutoReviewToml;
-use codex_config::config_toml::CircuitBreakAction;
 use codex_config::config_toml::ConfigToml;
 use codex_config::config_toml::ThreadStoreToml;
 use codex_config::types::ApprovalsReviewer;
@@ -56,7 +53,6 @@ const ROOTS: &[&str] = &[
     "analytics",
     "approval_policy",
     "approvals_reviewer",
-    "auto_review",
     "background_terminal_max_timeout",
     "check_for_update_on_startup",
     "compact_prompt",
@@ -162,9 +158,8 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
         )?,
         ["approvals_reviewer"] => commented(
             ApprovalsReviewer::User,
-            "Managed requirements may choose a different reviewer when no reviewer is explicit.",
+            "Managed requirements may disallow this reviewer; live use is rejected when automatic review is required.",
         )?,
-        ["auto_review", field] => auto_review_policy(field)?,
         ["background_terminal_max_timeout"] => {
             active(DEFAULT_MAX_BACKGROUND_TERMINAL_TIMEOUT_MS.max(MIN_EMPTY_YIELD_TIME_MS))?
         }
@@ -363,34 +358,6 @@ fn agent_policy(field: &str) -> anyhow::Result<Policy> {
     })
 }
 
-fn auto_review_policy(field: &str) -> anyhow::Result<Policy> {
-    Ok(match field {
-        "circuit_break_action" => active(CircuitBreakAction::default())?,
-        "conversation_history_max_output_tokens" => active(
-            NonZeroUsize::new(AutoReviewToml::DEFAULT_CONVERSATION_HISTORY_MAX_OUTPUT_TOKENS)
-                .context("Guardian history default must be nonzero")?
-                .get(),
-        )?,
-        "timeout_ms" => active(u32::try_from(
-            codex_guardian_reviewer::REVIEW_TIMEOUT.as_millis(),
-        )?)?,
-        "experimental_policy_template" => commented(
-            "Policy: {{ tenant_policy_config }}\nAdditional: {{ extra_policy }}",
-            "A custom template replaces the built-in Guardian prompt; supply a complete review template.",
-        )?,
-        "experimental_conversation_history_prompt"
-        | "experimental_denial_reconsideration_prompt" => commented(
-            "Custom review instructions.",
-            "Omission uses the built-in Guardian instructions.",
-        )?,
-        "extra_policy" | "policy" => commented(
-            "Custom review policy.",
-            "Omission leaves the local policy unset; managed policy may take precedence.",
-        )?,
-        _ => bail!("unclassified auto_review config candidate: {field}"),
-    })
-}
-
 fn memories_policy(field: &str) -> anyhow::Result<Policy> {
     let defaults = MemoriesConfig::default();
     Ok(match field {
@@ -581,13 +548,6 @@ mod tests {
         assert_eq!(
             policy(&policies, &["thread_unload_delay_secs"]),
             &active(DEFAULT_THREAD_UNLOAD_DELAY_SECS)?
-        );
-        assert_eq!(
-            policy(
-                &policies,
-                &["auto_review", "conversation_history_max_output_tokens"]
-            ),
-            &active(AutoReviewToml::DEFAULT_CONVERSATION_HISTORY_MAX_OUTPUT_TOKENS)?,
         );
         assert_eq!(
             policy(&policies, &["memories", "max_rollouts_per_startup"]),

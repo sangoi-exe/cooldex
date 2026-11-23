@@ -152,23 +152,6 @@ impl AgentsMdManager {
         self.state.lock().await.cache.loaded.clone()
     }
 
-    /// Captures even an empty result, but never attributes another environment's cache
-    /// to a turn-only reviewer that has no issuing step snapshot.
-    pub(crate) async fn project_snapshot(
-        &self,
-        config: &Config,
-        environments: &TurnEnvironmentSnapshot,
-    ) -> Option<Arc<LoadedAgentsMd>> {
-        let selections = environments
-            .turn_environments()
-            .map(|environment| environment.selection.clone())
-            .collect::<Vec<_>>();
-        let state = self.state.lock().await;
-        (state.cache.selections.as_ref() == Some(&selections)
-            && state.cache.active_project_trust_level == config.active_project.trust_level)
-            .then(|| state.cache.loaded.clone().unwrap_or_default())
-    }
-
     pub(crate) async fn inherited_instructions(&self) -> SessionInstructions {
         let state = self.state.lock().await;
         SessionInstructions {

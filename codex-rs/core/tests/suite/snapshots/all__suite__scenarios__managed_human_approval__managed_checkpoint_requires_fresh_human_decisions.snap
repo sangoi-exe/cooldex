@@ -2,7 +2,7 @@
 source: core/tests/suite/scenarios_managed_human_approval_tests.rs
 expression: snapshot
 ---
-Scenario: Managed command checkpoints override saved allow rules and automatic review. Reusable decisions are rejected, and each successful execution requires a fresh human decision.
+Scenario: Managed command checkpoints override saved allow rules. Reusable decisions are rejected, and each successful execution requires a fresh human decision.
 
 ## Window 1
 -- request 1 (turn) --

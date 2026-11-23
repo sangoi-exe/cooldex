@@ -49,6 +49,7 @@ use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::exec_policy::BANNED_PREFIX_SUGGESTIONS;
 use crate::exec_policy::ExecPolicyManager;
 use crate::exec_policy::default_policy_path;
+use crate::function_tool::FunctionCallError;
 use crate::image_preparation::ImagePreparationMode;
 use crate::image_preparation::ImageResizeNoticeMode;
 use crate::image_preparation::prepare_response_items as prepare_image_response_items;
@@ -59,6 +60,7 @@ use crate::realtime_history::RealtimeEventOrder;
 use crate::session::step_context::StepContext;
 use crate::session::step_settings::ResolvedStepSettings;
 use crate::session::step_settings::StepSettings;
+use crate::session::step_settings::validate_live_approval_review;
 use crate::session::turn_context::TurnEnvironment;
 use crate::shell_snapshot::SnapshotCredentialBrokerState;
 use crate::stream_events_utils::mark_thread_memory_mode_polluted_if_external_context;
@@ -122,6 +124,7 @@ use codex_protocol::approvals::ExecPolicyAmendment;
 use codex_protocol::approvals::NetworkPolicyAmendment;
 use codex_protocol::approvals::NetworkPolicyRuleAction;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
+#[cfg(test)]
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
@@ -157,8 +160,6 @@ use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::MULTI_AGENT_MODE_OPEN_TAG;
 use codex_protocol::protocol::MultiAgentVersion;
-use codex_protocol::protocol::PrivateSessionEvent;
-use codex_protocol::protocol::PrivateSessionEventPayload;
 use codex_protocol::protocol::RawResponseItemEvent;
 use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SessionSource;
@@ -261,7 +262,6 @@ mod daemon_recovery;
 mod environment;
 mod extension_interruption;
 pub(crate) mod extension_metrics;
-mod guardian_checkpoint;
 mod handlers;
 pub(crate) mod inject;
 mod reasoning_effort;
@@ -333,7 +333,6 @@ pub enum SteerInputError {
 }
 
 use crate::exec_policy::ExecPolicyUpdateError;
-use crate::guardian::GuardianReviewSessionManager;
 use crate::mcp::McpEnvironmentScope;
 use crate::mcp::McpManager;
 use crate::mcp::McpThreadIdentity;
@@ -358,7 +357,6 @@ use crate::stream_events_utils::HandleOutputCtx;
 #[cfg(test)]
 use crate::stream_events_utils::handle_output_item_done;
 use crate::tasks::ReviewTask;
-use crate::tools::ApprovalContext;
 use crate::tools::handlers::PreparedPermissionRequest;
 use crate::tools::network_approval::NetworkApprovalService;
 use crate::tools::network_approval::build_blocked_request_observer;
@@ -439,7 +437,6 @@ use codex_protocol::turn_input::TurnInputSubmission;
 use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use codex_skills_extension::HostSkillsService;
-use codex_tools::ToolName;
 use codex_utils_absolute_path::AbsolutePathBuf;
 #[cfg(test)]
 use codex_utils_stream_parser::ProposedPlanSegment;
@@ -761,6 +758,53 @@ impl Session {
         } else {
             instructions
         };
+        let mut config = Arc::new(config);
+        let configured_runtime = crate::runtime_auth::runtime_for_config(
+            &runtime_auth,
+            config.as_ref(),
+            Arc::clone(&auth_manager),
+            &installation_id,
+        );
+        let refresh_strategy = if session_source.is_non_root_agent() {
+            codex_models_manager::manager::RefreshStrategy::Offline
+        } else {
+            codex_models_manager::manager::RefreshStrategy::OnlineIfUncached
+        };
+        if configured_runtime.is_some()
+            || config.model.is_none()
+            || !matches!(
+                refresh_strategy,
+                codex_models_manager::manager::RefreshStrategy::Offline
+            )
+        {
+            let _ = models_manager
+                .list_models(refresh_strategy, config.http_client_factory())
+                .await;
+        }
+        let model = models_manager
+            .get_default_model(
+                &config.model,
+                allow_provider_model_fallback,
+                refresh_strategy,
+                config.http_client_factory(),
+            )
+            .await;
+        if model.trim().is_empty() {
+            return Err(CodexErr::InvalidRequest(
+                "No models are available. Set `model` explicitly or check your model catalog configuration.".to_string(),
+            ));
+        }
+        let trusted_guardian_reviewer = crate::guardian::is_basic_session_source(&session_source)
+            && !matches!(conversation_history, InitialHistory::Resumed(_));
+        // Merge-safety anchor: resumed history remains inspectable, while fresh and forked sessions refuse before policy migration or publication.
+        if !matches!(conversation_history, InitialHistory::Resumed(_)) {
+            validate_live_approval_review(
+                config.config_layer_stack.requirements(),
+                &model,
+                config.approvals_reviewer,
+            )
+            .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
+        }
         let exec_policy = if isolation == codex_extension_api::SessionIsolation::Isolated {
             let source_requirements = config
                 .config_layer_stack
@@ -803,77 +847,6 @@ impl Session {
                     .map_err(|err| CodexErr::Fatal(format!("failed to load rules: {err}")))?,
             )
         };
-
-        let mut config = Arc::new(config);
-        let configured_runtime = crate::runtime_auth::runtime_for_config(
-            &runtime_auth,
-            config.as_ref(),
-            Arc::clone(&auth_manager),
-            &installation_id,
-        );
-        let refresh_strategy = if session_source.is_non_root_agent() {
-            codex_models_manager::manager::RefreshStrategy::Offline
-        } else {
-            codex_models_manager::manager::RefreshStrategy::OnlineIfUncached
-        };
-        if configured_runtime.is_some()
-            || config.model.is_none()
-            || !matches!(
-                refresh_strategy,
-                codex_models_manager::manager::RefreshStrategy::Offline
-            )
-        {
-            let _ = models_manager
-                .list_models(refresh_strategy, config.http_client_factory())
-                .await;
-        }
-        let model = models_manager
-            .get_default_model(
-                &config.model,
-                allow_provider_model_fallback,
-                refresh_strategy,
-                config.http_client_factory(),
-            )
-            .await;
-        if model.trim().is_empty() {
-            return Err(CodexErr::InvalidRequest(
-                "No models are available. Set `model` explicitly or check your model catalog configuration.".to_string(),
-            ));
-        }
-        let trusted_guardian_reviewer = crate::guardian::is_basic_session_source(&session_source)
-            && !matches!(conversation_history, InitialHistory::Resumed(_));
-        if config
-            .config_layer_stack
-            .requirements()
-            .auto_review_required_for_model(&model)
-            && !trusted_guardian_reviewer
-        {
-            let config = Arc::make_mut(&mut config);
-            if matches!(
-                config.legacy_sandbox_policy(),
-                SandboxPolicy::DangerFullAccess
-            ) {
-                let permission_profile = PermissionProfile::workspace_write();
-                config
-                    .permissions
-                    .set_permission_profile(permission_profile.clone())
-                    .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
-                if let Some(network) = config.permissions.network.as_ref() {
-                    config.permissions.network = Some(
-                        network
-                            .recompute_for_permission_profile(&permission_profile)
-                            .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?,
-                    );
-                }
-            }
-            config
-                .config_layer_stack
-                .requirements()
-                .approvals_reviewer
-                .can_set(&ApprovalsReviewer::AutoReview)
-                .map_err(|err| CodexErr::InvalidRequest(err.to_string()))?;
-            config.approvals_reviewer = ApprovalsReviewer::AutoReview;
-        }
         if allow_provider_model_fallback
             && let Some(requested_model) = config.model.as_ref()
             && model != *requested_model
@@ -2096,21 +2069,6 @@ impl Session {
             .zip(metadata)
             .map(|(item, metadata)| ResponseItemEnvelope { item, metadata })
             .collect();
-        // Ordinary replay needs no reviewer or network refresh. Only an opaque
-        // checkpoint can make reconstruction depend on reviewer compatibility.
-        let reviewer_compaction_hash = if codex_history::CompactionCheckpoint::latest(&history)
-            .is_some_and(codex_history::CompactionCheckpoint::is_usable)
-            && turn_context
-                .config
-                .features
-                .enabled(Feature::GuardianReuseParentCompaction)
-        {
-            let context = crate::guardian::GuardianReviewContext::from(turn_context);
-            let (_, reviewer) = crate::guardian::resolve_review_model(self, &context).await;
-            reviewer.comp_hash.clone()
-        } else {
-            None
-        };
         {
             let mut state = self.state.lock().await;
             state.replace_annotated_history(
@@ -2118,10 +2076,11 @@ impl Session {
                 reference_context_item,
                 HistoryReplacement::Reset,
             );
+            // Merge-safety anchor: restore historical context without resolving a retired reviewer model.
             state.history.restore_review_context(
                 Some(&retained_context),
                 guardian_history.as_ref(),
-                reviewer_compaction_hash.as_deref(),
+                /*reviewer_compaction_hash*/ None,
             );
             state.last_started_turn_id = last_started_turn_id;
             state.turn_attribution = turn_attribution;
@@ -2824,13 +2783,6 @@ impl Session {
             ));
     }
 
-    /// Returns the reviewer pool installed by the Guardian extension.
-    pub(crate) fn guardian_review_session(&self) -> Option<Arc<GuardianReviewSessionManager>> {
-        self.services
-            .thread_extension_data
-            .get::<GuardianReviewSessionManager>()
-    }
-
     pub(crate) async fn is_private_guardian_reviewer(&self) -> bool {
         self.state
             .lock()
@@ -3166,31 +3118,6 @@ impl Session {
     }
 
     async fn deliver_event_raw(&self, event: Event) {
-        if let Some(parent_tx) = self.parent_observer_event_tx.get() {
-            let forwarded = match &event.msg {
-                EventMsg::RawResponseItem(item) => {
-                    Some(PrivateSessionEventPayload::RecordedItem(item.clone()))
-                }
-                EventMsg::TurnAborted(aborted) => {
-                    Some(PrivateSessionEventPayload::TurnAborted(aborted.clone()))
-                }
-                _ => None,
-            };
-            if let Some(forwarded) = forwarded {
-                // Queue observer events before the private consumer can finish the review.
-                // They bypass the parent's history and retain the reviewer's identity.
-                let _ = parent_tx
-                    .send(Event {
-                        rollout_origin: None,
-                        id: event.id.clone(),
-                        msg: EventMsg::PrivateSessionEvent(PrivateSessionEvent {
-                            thread_id: self.thread_id,
-                            event: forwarded,
-                        }),
-                    })
-                    .await;
-            }
-        }
         // Record the last known agent status.
         if let Some(status) = agent_status_from_event(&event.msg) {
             self.agent_status.send_replace(status);
@@ -3676,7 +3603,7 @@ impl Session {
         call_id: String,
         request: PreparedPermissionRequest,
         cancellation_token: CancellationToken,
-    ) -> Option<RequestPermissionsResponse> {
+    ) -> Result<Option<RequestPermissionsResponse>, FunctionCallError> {
         let turn_context = &step_context.turn;
         let user_wait_owner = self.user_wait_timing_owner(turn_context, Some(&call_id));
         let approval_policy = step_context.settings.approval_policy();
@@ -3686,106 +3613,47 @@ impl Session {
             .find(|candidate| candidate.selection.environment_id == request.environment_id)
             .cloned()
         else {
-            return Some(RequestPermissionsResponse {
+            return Ok(Some(RequestPermissionsResponse {
                 permissions: RequestPermissionProfile::default(),
                 scope: PermissionGrantScope::Turn,
                 strict_auto_review: false,
-            });
+            }));
         };
         let cwd = environment.cwd();
         match approval_policy {
             AskForApproval::Never => {
-                return Some(RequestPermissionsResponse {
+                return Ok(Some(RequestPermissionsResponse {
                     permissions: RequestPermissionProfile::default(),
                     scope: PermissionGrantScope::Turn,
                     strict_auto_review: false,
-                });
+                }));
             }
             AskForApproval::Granular(granular_config)
                 if !granular_config.allows_request_permissions() =>
             {
-                return Some(RequestPermissionsResponse {
+                return Ok(Some(RequestPermissionsResponse {
                     permissions: RequestPermissionProfile::default(),
                     scope: PermissionGrantScope::Turn,
                     strict_auto_review: false,
-                });
+                }));
             }
             AskForApproval::OnRequest
             | AskForApproval::UnlessTrusted
             | AskForApproval::Granular(_) => {}
         }
 
-        let action = request.approval_action(&call_id, &turn_context.sub_id);
-        let requested_permissions = request.permissions;
-        let sandbox_context = environment.sandbox_context(/*additional_permissions*/ None);
-        let context = sandbox_context.policy_context();
-        {
-            let approval_context = ApprovalContext {
-                exec_requirement: None,
-                review_context: crate::guardian::GuardianReviewContext::from(step_context),
-                cancellation_token: Some(cancellation_token.clone()),
-                call_id: call_id.clone(),
-                tool_name: ToolName::plain("request_permissions"),
-                strict_auto_review: false,
-                approval_reason: None,
-                retry_reason: None,
-                network_approval_context: None,
-            };
-            let decision = tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => return None,
-                decision = self.request_guardian_approval(
-                    action,
-                    &approval_context,
-                ) => decision,
-            };
-            if let Some(decision) = decision {
-                let (permissions, scope) = match decision {
-                    ReviewDecision::Approved
-                    | ReviewDecision::ApprovedExecpolicyAmendment { .. }
-                    | ReviewDecision::NetworkPolicyAmendment {
-                        network_policy_amendment:
-                            NetworkPolicyAmendment {
-                                action: NetworkPolicyRuleAction::Allow,
-                                ..
-                            },
-                    } => (requested_permissions.clone(), PermissionGrantScope::Turn),
-                    ReviewDecision::ApprovedForSession => {
-                        (requested_permissions.clone(), PermissionGrantScope::Session)
-                    }
-                    ReviewDecision::ApprovedMcpPolicyAmendment
-                    | ReviewDecision::NetworkPolicyAmendment {
-                        network_policy_amendment:
-                            NetworkPolicyAmendment {
-                                action: NetworkPolicyRuleAction::Deny,
-                                ..
-                            },
-                    }
-                    | ReviewDecision::Abort
-                    | ReviewDecision::Denied { .. }
-                    | ReviewDecision::TimedOut => (
-                        RequestPermissionProfile::default(),
-                        PermissionGrantScope::Turn,
-                    ),
-                };
-                let response = RequestPermissionsResponse {
-                    permissions,
-                    scope,
-                    strict_auto_review: false,
-                };
-                let response = Self::normalize_request_permissions_response(
-                    requested_permissions,
-                    response,
-                    &context,
-                );
-                self.record_granted_request_permissions_for_turn(
-                    &response,
-                    &environment.selection.environment_id,
-                    turn_context,
-                );
-                return Some(response);
-            }
+        // Merge-safety anchor: required unavailable review must refuse before a permission prompt or grant.
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return Ok(None),
+            result = self.check_action_approval_review(
+                &step_context.settings.model_info.slug,
+                approval_policy,
+                step_context.settings.approvals_reviewer(),
+            ) => result.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
         }
+
+        let requested_permissions = request.permissions;
 
         let _elicitation = self.services.elicitations.register();
         let (tx_response, rx_response) = oneshot::channel();
@@ -3831,9 +3699,9 @@ impl Session {
                     let mut ts = at.turn_state.lock().await;
                     let _ = ts.remove_pending_request_permissions(&call_id);
                 }
-                None
+                Ok(None)
             }
-            response = rx_response => response.ok(),
+            response = rx_response => response.ok().transpose(),
         }
     }
 
@@ -3935,6 +3803,17 @@ impl Session {
         };
         match entry {
             Some(entry) => {
+                // Merge-safety anchor: strict responses must be refused before normalization or grant recording.
+                if response.strict_auto_review {
+                    entry
+                        .tx_response
+                        .send(Err(FunctionCallError::RespondToModel(
+                            "strict automatic review is unavailable; permission grant was not applied"
+                                .to_string(),
+                        )))
+                        .ok();
+                    return;
+                }
                 let sandbox_context = entry
                     .environment
                     .sandbox_context(/*additional_permissions*/ None);
@@ -3948,7 +3827,7 @@ impl Session {
                     &entry.environment.selection.environment_id,
                     &entry.turn_context,
                 );
-                entry.tx_response.send(response).ok();
+                entry.tx_response.send(Ok(response)).ok();
             }
             None => {
                 warn!("No pending request_permissions found for call_id: {call_id}");
@@ -3961,14 +3840,6 @@ impl Session {
         response: RequestPermissionsResponse,
         context: &FileSystemSandboxPolicyContext<'_>,
     ) -> RequestPermissionsResponse {
-        if response.strict_auto_review && matches!(response.scope, PermissionGrantScope::Session) {
-            return RequestPermissionsResponse {
-                permissions: RequestPermissionProfile::default(),
-                scope: PermissionGrantScope::Turn,
-                strict_auto_review: false,
-            };
-        }
-
         if response.permissions.is_empty() {
             return response;
         }
@@ -3997,11 +3868,7 @@ impl Session {
         match response.scope {
             PermissionGrantScope::Turn => {
                 let permissions: AdditionalPermissionProfile = response.permissions.clone().into();
-                turn_context.record_granted_permissions(
-                    environment_id,
-                    permissions,
-                    response.strict_auto_review,
-                );
+                turn_context.record_granted_permissions(environment_id, permissions);
             }
             PermissionGrantScope::Session => {
                 self.services.record_granted_permissions(
@@ -4012,22 +3879,20 @@ impl Session {
         }
     }
 
-    pub(crate) async fn active_turn_context_and_strict_auto_review(
+    pub(crate) async fn active_turn_context_and_settings(
         &self,
     ) -> Option<(
         Arc<TurnContext>,
         Arc<ResolvedStepSettings>,
         TurnEnvironmentSnapshot,
-        bool,
     )> {
         let active = self.active_turn.lock().await;
         let active = active.as_ref()?;
         let task = active.task.as_ref()?;
         let turn_context = Arc::clone(&task.turn_context);
         let settings = turn_context.next_step_settings.load_full();
-        let strict_auto_review = turn_context.strict_auto_review_enabled();
         let environments = self.services.turn_environments.snapshot_now();
-        Some((turn_context, settings, environments, strict_auto_review))
+        Some((turn_context, settings, environments))
     }
 
     #[expect(
@@ -4728,7 +4593,6 @@ impl Session {
         }
         let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
         Ok(Arc::new(StepContext {
-            serving_assessment: None,
             preempt: turn_context
                 .config
                 .features

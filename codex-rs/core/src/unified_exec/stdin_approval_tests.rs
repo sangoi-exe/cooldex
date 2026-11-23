@@ -204,10 +204,6 @@ async fn internal_grants_do_not_require_review_or_hide_agent_grants() -> anyhow:
             permissions.review_requirement(&permissions.policy, environment.permission_profile()),
             Ok(expected)
         );
-        if additional_permissions.is_none() {
-            // Strict review can still request this description for ordinary stdin.
-            insta::assert_snapshot!("internal_grant", permissions.approval_reason(expected)?);
-        }
         let mut bypassed = permissions;
         bypassed.launch_permissions = SandboxPermissions::RequireEscalated;
         assert_eq!(

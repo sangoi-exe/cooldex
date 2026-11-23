@@ -1,3 +1,4 @@
+use crate::config::ConstraintError;
 use crate::config::NetworkProxySpec;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::guardian::GuardianNetworkAccessTrigger;
@@ -471,20 +472,6 @@ impl Default for NetworkApprovalService {
 }
 
 impl NetworkApprovalService {
-    /// Replace the target session's approval cache with the source session's
-    /// currently approved hosts.
-    #[expect(
-        clippy::await_holding_invalid_type,
-        reason = "the approval snapshot must not interleave with a session policy commit"
-    )]
-    pub(crate) async fn sync_session_approved_hosts_to(&self, other: &Self) {
-        let _commit_guard = self.session_policy_commit_lock.lock().await;
-        let approved_hosts = self.session_approved_hosts.lock().await.clone();
-        let mut other_approved_hosts = other.session_approved_hosts.lock().await;
-        other_approved_hosts.clear();
-        other_approved_hosts.extend(approved_hosts.iter().cloned());
-    }
-
     async fn register_call(&self, call: ActiveNetworkApprovalCall) {
         let mut calls = self
             .calls
@@ -738,11 +725,11 @@ impl NetworkApprovalService {
         {
             return NetworkDecision::deny(REASON_NOT_ALLOWED);
         }
-        let active_turn = session.active_turn_context_and_strict_auto_review().await;
+        let active_turn = session.active_turn_context_and_settings().await;
         let Some(environment_id) = active_environment_id.or_else(|| {
             active_turn
                 .as_ref()
-                .and_then(|(_, _, environments, _)| environments.primary())
+                .and_then(|(_, _, environments)| environments.primary())
                 .map(|environment| environment.selection.environment_id.clone())
         }) else {
             return NetworkDecision::deny(REASON_NOT_ALLOWED);
@@ -750,6 +737,23 @@ impl NetworkApprovalService {
         let key = HostApprovalKey::from_request(&request, protocol, environment_id.clone());
 
         if let Some(decision) = self.session_host_decision(&key).await {
+            // Merge-safety anchor: a remembered host grant cannot replace required review.
+            if matches!(&decision, NetworkDecision::Allow)
+                && let Some((_, settings, _)) = &active_turn
+                && let Err(error) = session
+                    .check_action_approval_review(
+                        &settings.model_info.slug,
+                        settings.approval_policy(),
+                        settings.approvals_reviewer(),
+                    )
+                    .await
+            {
+                let reason = error.to_string();
+                if let Some(owner_call) = owner_call.as_ref() {
+                    self.record_call_outcome(&owner_call.registration_id, reason.clone());
+                }
+                return NetworkDecision::deny(reason);
+            }
             return decision;
         }
 
@@ -758,8 +762,7 @@ impl NetworkApprovalService {
             format!("Network access to \"{target}\" was blocked by policy.");
         let prompt_reason = format!("Network access to {} requires approval", request.host);
 
-        let Some((turn_context, settings, active_environments, strict_auto_review)) = active_turn
-        else {
+        let Some((turn_context, settings, active_environments)) = active_turn else {
             if let Some(owner_call) = owner_call.as_ref() {
                 self.record_call_outcome(&owner_call.registration_id, policy_denial_message);
             }
@@ -776,7 +779,23 @@ impl NetworkApprovalService {
         };
         let (pending, is_owner) = self.get_or_create_pending_approval(pending_key.clone());
         if !is_owner {
-            return pending.wait_for_decision().await.to_network_decision();
+            let decision = pending.wait_for_decision().await;
+            if !matches!(decision, PendingApprovalDecision::Deny)
+                && let Err(error) = session
+                    .check_action_approval_review(
+                        &settings.model_info.slug,
+                        settings.approval_policy(),
+                        settings.approvals_reviewer(),
+                    )
+                    .await
+            {
+                let reason = error.to_string();
+                if let Some(owner_call) = owner_call.as_ref() {
+                    self.record_call_outcome(&owner_call.registration_id, reason.clone());
+                }
+                return NetworkDecision::deny(reason);
+            }
+            return decision.to_network_decision();
         }
         let mut pending_owner = PendingHostApprovalOwner::new(
             self,
@@ -879,7 +898,6 @@ impl NetworkApprovalService {
             cancellation_token: None,
             call_id: approval_call_id,
             tool_name: telemetry_tool_name.clone(),
-            strict_auto_review,
             approval_reason: Some(prompt_reason),
             retry_reason: Some(policy_denial_message.clone()),
             network_approval_context: Some(network_approval_context.clone()),
@@ -912,8 +930,10 @@ impl NetworkApprovalService {
         let approval_decision = match approval_result.result {
             Ok(decision) => decision,
             Err(ToolError::Rejected(rejection)) => {
+                let review_unavailable =
+                    rejection == ConstraintError::AutomaticReviewUnavailable.to_string();
                 if let Some(owner_call) = owner_call.as_ref() {
-                    self.record_call_outcome(&owner_call.registration_id, rejection);
+                    self.record_call_outcome(&owner_call.registration_id, rejection.clone());
                 }
                 turn_context.session_telemetry.tool_decision(
                     &telemetry_tool_name,
@@ -922,7 +942,11 @@ impl NetworkApprovalService {
                     /*source*/ None,
                 );
                 pending_owner.complete(PendingApprovalDecision::Deny);
-                return NetworkDecision::deny(REASON_NOT_ALLOWED);
+                return NetworkDecision::deny(if review_unavailable {
+                    rejection
+                } else {
+                    REASON_NOT_ALLOWED.to_string()
+                });
             }
             Err(ToolError::Codex(err)) => {
                 let telemetry_decision = if matches!(
