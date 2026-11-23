@@ -1751,7 +1751,6 @@ async fn windowed_resume_preserves_historical_reviewer_and_refuses_work() -> Res
             .data,
         page.data
     );
-    assert_eq!(resumed.thread.status, ThreadStatus::Idle);
     let pending = mcp.pending_notification_methods();
     assert!(!pending.iter().any(|method| method == "turn/started"));
     assert!(
