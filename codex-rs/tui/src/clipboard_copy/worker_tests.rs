@@ -11,7 +11,78 @@ use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
 use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
+use std::cell::RefCell;
 use std::time::Duration;
+
+#[test]
+fn clipboard_worker_emits_only_a_supported_terminal_request() {
+    for (tmux_session, native_succeeds, expected, expected_output) in [
+        (true, true, Ok(CopyStatus::Confirmed), ""),
+        (
+            true,
+            false,
+            Err("native clipboard: native unavailable; terminal clipboard: OSC 52 unavailable in tmux".to_string()),
+            "",
+        ),
+        (
+            false,
+            false,
+            Ok(CopyStatus::Unconfirmed),
+            "\x1bP\x1b]52;c;aGVsbG8=\x07\x1b\\",
+        ),
+    ] {
+        let mut worker = ClipboardWorker::default();
+        let frames = FrameRequester::test_dummy();
+        worker
+            .start(
+                frames.clone(),
+                move |text, format, setup| {
+                    let terminal_sequence = Cell::new(None);
+                    let outcome = setup.begin_delivery().and_then(|()| {
+                        super::super::copy_to_clipboard_with(
+                            text,
+                            format,
+                            super::super::CopyEnvironment {
+                                tmux_session,
+                                herdr_session: false,
+                                ssh_session: true,
+                                forwarded_x11: false,
+                                wsl_session: false,
+                            },
+                            |text| queue_osc52(text, /*screen_session*/ true, &terminal_sequence),
+                            |_, _| {
+                                if native_succeeds {
+                                    Ok(None)
+                                } else {
+                                    Err("native unavailable".into())
+                                }
+                            },
+                            |_| unreachable!("not WSL"),
+                        )
+                    });
+                    (outcome, terminal_sequence.into_inner())
+                },
+                || |_| unreachable!("copy-only backend"),
+            )
+            .unwrap();
+        assert_eq!(
+            worker.copy("hello".into(), CopyFormat::PlainText, frames),
+            Ok(CopyStatus::Pending(1))
+        );
+        let output = RefCell::new(String::new());
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        while worker.is_busy() && Instant::now() < deadline {
+            worker.poll_with(|sequence| {
+                output.borrow_mut().push_str(sequence);
+                Ok(())
+            });
+            std::thread::yield_now();
+        }
+        assert!(!worker.is_busy());
+        assert_eq!(worker.poll_with(|_| panic!("result already consumed")), Some(&(1, expected)));
+        assert_eq!(output.into_inner(), expected_output);
+    }
+}
 
 #[tokio::test]
 async fn blocked_copy_allows_overlay_exit_rejects_backlog_and_wakes_completion() {

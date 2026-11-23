@@ -165,6 +165,8 @@ impl TranscriptImage {
         let payload = (|| -> Result<_> {
             Ok(match self.protocol {
                 ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => {
+                    // Merge-safety anchor: transcript Kitty output must honor the tmux veto even when pet detection is bypassed.
+                    crate::pets::ensure_kitty_available()?;
                     let mut png = tempfile::Builder::new().suffix(".png").tempfile()?;
                     DynamicImage::ImageRgba8(cropped).write_to(&mut png, ImageFormat::Png)?;
                     png.flush()?;

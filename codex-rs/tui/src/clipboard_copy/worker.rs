@@ -125,6 +125,21 @@ struct Response {
     terminal_sequence: Option<String>,
 }
 
+fn queue_osc52(
+    text: &str,
+    screen_session: bool,
+    terminal_sequence: &Cell<Option<String>>,
+) -> Result<(), String> {
+    // Merge-safety anchor: clipboard routing excludes tmux before this callback.
+    let target = if screen_session {
+        super::Osc52Target::Screen
+    } else {
+        super::Osc52Target::Direct
+    };
+    terminal_sequence.set(Some(super::osc52_sequence(text, target)?));
+    Ok(())
+}
+
 #[derive(Default)]
 pub(crate) struct ClipboardWorker {
     requests: Option<mpsc::Sender<Request>>,
@@ -243,15 +258,7 @@ impl ClipboardWorker {
                         format,
                         || setup.begin_delivery(),
                         |text| {
-                            let target = if std::env::var_os("TMUX").is_some() {
-                                super::Osc52Target::Tmux
-                            } else if std::env::var_os("STY").is_some() {
-                                super::Osc52Target::Screen
-                            } else {
-                                super::Osc52Target::Direct
-                            };
-                            terminal_sequence.set(Some(super::osc52_sequence(text, target)?));
-                            Ok(())
+                            queue_osc52(text, std::env::var_os("STY").is_some(), &terminal_sequence)
                         },
                     );
                     (result, terminal_sequence.into_inner())
@@ -451,6 +458,13 @@ impl ClipboardWorker {
 
     /// Poll only while the UI owns the terminal. Retain one result for its original consumer.
     pub(crate) fn poll(&mut self) -> Option<&(u64, CopyResult)> {
+        self.poll_with(super::write_osc52)
+    }
+
+    fn poll_with(
+        &mut self,
+        write_osc52: impl FnOnce(&str) -> Result<(), String>,
+    ) -> Option<&(u64, CopyResult)> {
         if let Some(read) = &mut self.pending_read {
             if read.owner.strong_count() == 0 {
                 read.expired = true;
@@ -507,7 +521,7 @@ impl ClipboardWorker {
                     }
                     let mut result = response.result;
                     if let Some(sequence) = response.terminal_sequence
-                        && let Err(error) = super::write_osc52(&sequence)
+                        && let Err(error) = write_osc52(&sequence)
                         && result != Ok(CopyStatus::Confirmed)
                     {
                         result = Err(error);

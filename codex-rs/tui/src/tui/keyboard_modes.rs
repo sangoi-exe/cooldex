@@ -18,7 +18,6 @@ use crossterm::event::KeyboardEnhancementFlags;
 use crossterm::event::PopKeyboardEnhancementFlags;
 use crossterm::event::PushKeyboardEnhancementFlags;
 use ratatui::crossterm::execute;
-use ratatui::crossterm::queue;
 
 const DISABLE_KEYBOARD_ENHANCEMENT_ENV_VAR: &str = "CODEX_TUI_DISABLE_KEYBOARD_ENHANCEMENT";
 static REPORTS_KEY_RELEASES: AtomicBool = AtomicBool::new(/*v*/ false);
@@ -210,88 +209,39 @@ fn read_windows_vscode_detection_with_timeout(
 #[path = "windows_term_program_tests.rs"]
 mod windows_term_program_tests;
 
-pub(super) enum KeyboardEnhancementAttempt {
-    Push,
-    ModifyOtherKeysOnly,
-}
-
-/// Restore keyboard reporting and return the mouse policy from the same fresh tmux probe.
+/// Restore keyboard reporting on the current screen.
 pub(super) fn enable_keyboard_enhancement(
     writer: &mut impl Write,
     disabled: bool,
-    on_attempt: impl FnOnce(KeyboardEnhancementAttempt),
-) -> super::tmux::MouseCapture {
-    let tmux_options = super::tmux::options();
-    if disabled {
-        set_reports_key_releases(/*reports*/ false);
-        return tmux_options.mouse_capture;
-    }
-
-    let running_in_tmux_session = running_in_tmux_session();
-    let tmux_extended_keys_format = if running_in_tmux_session {
-        tmux_options.extended_keys_format.as_deref()
-    } else {
-        None
-    };
-    apply_keyboard_enhancement(
-        writer,
-        running_in_tmux_session,
-        tmux_extended_keys_format,
-        on_attempt,
-    );
-    tmux_options.mouse_capture
-}
-
-pub(super) fn apply_keyboard_enhancement(
-    writer: &mut impl Write,
-    running_in_tmux_session: bool,
-    tmux_extended_keys_format: Option<&str>,
-    on_attempt: impl FnOnce(KeyboardEnhancementAttempt),
+    on_push: impl FnOnce(),
 ) {
-    let flags = keyboard_enhancement_flags(
-        terminal_info().name,
-        running_in_tmux_session,
-        tmux_extended_keys_format,
-    );
-    // Merge-safety anchor: arm the attempted stack push or modifier-only fallback independently; a failed preamble must not suppress confirmed-tmux recovery.
-    let on_fallback = match queue!(writer, DisableModifyOtherKeys) {
-        Ok(()) => {
-            on_attempt(KeyboardEnhancementAttempt::Push);
-            let result = execute!(writer, PushKeyboardEnhancementFlags(flags));
-            set_reports_key_releases(
-                result.is_ok() && flags.contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES),
-            );
-            None
-        }
-        Err(_) => {
-            set_reports_key_releases(/*reports*/ false);
-            Some(on_attempt)
-        }
-    };
-
-    if tmux_should_enable_modify_other_keys_for(running_in_tmux_session, tmux_extended_keys_format)
-    {
-        if let Some(on_attempt) = on_fallback {
-            on_attempt(KeyboardEnhancementAttempt::ModifyOtherKeysOnly);
-        }
-        let _ = execute!(writer, EnableModifyOtherKeys);
+    // Crossterm's Windows input-record API does not push a keyboard stack.
+    if disabled || cfg!(windows) {
+        set_reports_key_releases(/*reports*/ false);
+        return;
     }
+
+    // Merge-safety anchor: do not reintroduce active tmux negotiation or modifier-only fallback.
+    let flags = keyboard_enhancement_flags(terminal_info().name, running_in_tmux_session());
+    // Arm cleanup before the write: a failed write or flush may still have applied the push.
+    on_push();
+    let result = execute!(writer, PushKeyboardEnhancementFlags(flags));
+    set_reports_key_releases(
+        result.is_ok() && flags.contains(KeyboardEnhancementFlags::REPORT_EVENT_TYPES),
+    );
 }
 
 fn keyboard_enhancement_flags(
     terminal_name: TerminalName,
     running_in_tmux_session: bool,
-    tmux_extended_keys_format: Option<&str>,
 ) -> KeyboardEnhancementFlags {
     let flags = KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES
         | KeyboardEnhancementFlags::REPORT_ALTERNATE_KEYS;
 
     // iTerm and Ghostty can leak shortcut release events that the terminal consumes.
-    // tmux's xterm key format also loses Shift-Enter when event types are
-    // reported. An unavailable/unrecognized tmux probe must take the same safe
-    // fallback. Preserve repeat classification on confirmed csi-u transports.
+    // Without probing the tmux key format, preserve Shift-Enter conservatively.
     if matches!(terminal_name, TerminalName::Ghostty | TerminalName::Iterm2)
-        || (running_in_tmux_session && !matches!(tmux_extended_keys_format, Some("csi-u")))
+        || running_in_tmux_session
     {
         flags
     } else {
@@ -318,18 +268,8 @@ fn tmux_session_detected(tmux: Option<&str>, tmux_pane: Option<&str>) -> bool {
     tmux.is_some() || tmux_pane.is_some()
 }
 
-fn tmux_should_enable_modify_other_keys_for(
-    running_in_tmux_session: bool,
-    extended_keys_format: Option<&str>,
-) -> bool {
-    // Only request mode 2 when tmux confirms csi-u formatting. Older tmux
-    // versions do not expose this option and may emit xterm-style sequences,
-    // which crossterm does not parse consistently for modified keys.
-    running_in_tmux_session && matches!(extended_keys_format, Some("csi-u"))
-}
-
 pub(super) fn restore_keyboard_enhancement_stack(writer: &mut impl Write) {
-    if execute!(writer, PopKeyboardEnhancementFlags, DisableModifyOtherKeys).is_ok() {
+    if execute!(writer, PopKeyboardEnhancementFlags).is_ok() {
         set_reports_key_releases(/*reports*/ false);
     }
 }
@@ -338,8 +278,7 @@ pub(super) fn reset_keyboard_reporting_after_exit(writer: &mut impl Write) {
     if execute!(
         writer,
         PopKeyboardEnhancementFlags,
-        ResetKeyboardEnhancementFlags,
-        DisableModifyOtherKeys
+        ResetKeyboardEnhancementFlags
     )
     .is_ok()
     {
@@ -369,61 +308,14 @@ impl Command for ResetKeyboardEnhancementFlags {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct EnableModifyOtherKeys;
-
-impl Command for EnableModifyOtherKeys {
-    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        f.write_str("\x1b[>4;2m")
-    }
-
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "modifyOtherKeys enable is not implemented for the legacy Windows API",
-        ))
-    }
-
-    #[cfg(windows)]
-    fn is_ansi_code_supported(&self) -> bool {
-        false
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) struct DisableModifyOtherKeys;
-
-impl Command for DisableModifyOtherKeys {
-    fn write_ansi(&self, f: &mut impl fmt::Write) -> fmt::Result {
-        f.write_str("\x1b[>4;0m")
-    }
-
-    #[cfg(windows)]
-    fn execute_winapi(&self) -> std::io::Result<()> {
-        Err(std::io::Error::new(
-            std::io::ErrorKind::Unsupported,
-            "modifyOtherKeys reset is not implemented for the legacy Windows API",
-        ))
-    }
-
-    #[cfg(windows)]
-    fn is_ansi_code_supported(&self) -> bool {
-        false
-    }
-}
-
 #[cfg(test)]
 mod tests {
-    use super::DisableModifyOtherKeys;
-    use super::EnableModifyOtherKeys;
     use super::ResetKeyboardEnhancementFlags;
     use super::VscodeDetection;
     use super::keyboard_enhancement_disabled_for;
     use super::keyboard_enhancement_flags;
     use super::parse_bool_env;
     use super::tmux_session_detected;
-    use super::tmux_should_enable_modify_other_keys_for;
     use super::vscode_terminal_detected;
     use codex_terminal_detection::TerminalName;
     use crossterm::Command;
@@ -441,8 +333,7 @@ mod tests {
         assert_eq!(
             ansi_for(PushKeyboardEnhancementFlags(keyboard_enhancement_flags(
                 TerminalName::Iterm2,
-                /*running_in_tmux_session*/ false,
-                /*tmux_extended_keys_format*/ None
+                /*running_in_tmux_session*/ false
             ))),
             "\x1b[>5u"
         );
@@ -453,8 +344,7 @@ mod tests {
         assert_eq!(
             ansi_for(PushKeyboardEnhancementFlags(keyboard_enhancement_flags(
                 TerminalName::Ghostty,
-                /*running_in_tmux_session*/ false,
-                /*tmux_extended_keys_format*/ None
+                /*running_in_tmux_session*/ false
             ))),
             "\x1b[>5u"
         );
@@ -465,34 +355,9 @@ mod tests {
         assert_eq!(
             ansi_for(PushKeyboardEnhancementFlags(keyboard_enhancement_flags(
                 TerminalName::Kitty,
-                /*running_in_tmux_session*/ false,
-                /*tmux_extended_keys_format*/ None
+                /*running_in_tmux_session*/ false
             ))),
             "\x1b[>7u"
-        );
-    }
-
-    #[test]
-    fn keyboard_enhancement_preserves_repeat_reporting_for_csi_u_tmux() {
-        assert_eq!(
-            ansi_for(PushKeyboardEnhancementFlags(keyboard_enhancement_flags(
-                TerminalName::Kitty,
-                /*running_in_tmux_session*/ true,
-                Some("csi-u")
-            ))),
-            "\x1b[>7u"
-        );
-    }
-
-    #[test]
-    fn keyboard_enhancement_preserves_shift_enter_for_xterm_tmux() {
-        assert_eq!(
-            ansi_for(PushKeyboardEnhancementFlags(keyboard_enhancement_flags(
-                TerminalName::Kitty,
-                /*running_in_tmux_session*/ true,
-                Some("xterm")
-            ))),
-            "\x1b[>5u"
         );
     }
 
@@ -501,23 +366,23 @@ mod tests {
         assert_eq!(
             ansi_for(PushKeyboardEnhancementFlags(keyboard_enhancement_flags(
                 TerminalName::Unknown,
-                /*running_in_tmux_session*/ false,
-                /*tmux_extended_keys_format*/ None
+                /*running_in_tmux_session*/ false
             ))),
             "\x1b[>7u"
         );
     }
 
     #[test]
-    fn keyboard_enhancement_uses_conservative_flags_when_tmux_format_is_unknown() {
-        assert_eq!(
-            ansi_for(PushKeyboardEnhancementFlags(keyboard_enhancement_flags(
-                TerminalName::Unknown,
-                /*running_in_tmux_session*/ true,
-                /*tmux_extended_keys_format*/ None,
-            ))),
-            "\x1b[>5u"
-        );
+    fn keyboard_enhancement_uses_conservative_flags_in_tmux() {
+        for terminal_name in [TerminalName::Kitty, TerminalName::Unknown] {
+            assert_eq!(
+                ansi_for(PushKeyboardEnhancementFlags(keyboard_enhancement_flags(
+                    terminal_name,
+                    /*running_in_tmux_session*/ true,
+                ))),
+                "\x1b[>5u"
+            );
+        }
     }
 
     #[test]
@@ -602,40 +467,7 @@ mod tests {
     }
 
     #[test]
-    fn tmux_modify_other_keys_only_requests_confirmed_csi_u_format() {
-        assert!(tmux_should_enable_modify_other_keys_for(
-            /*running_in_tmux_session*/ true,
-            Some("csi-u")
-        ));
-        assert!(!tmux_should_enable_modify_other_keys_for(
-            /*running_in_tmux_session*/ true, /*extended_keys_format*/ None
-        ));
-        assert!(!tmux_should_enable_modify_other_keys_for(
-            /*running_in_tmux_session*/ true,
-            Some("xterm")
-        ));
-        assert!(!tmux_should_enable_modify_other_keys_for(
-            /*running_in_tmux_session*/ true,
-            Some("")
-        ));
-        assert!(!tmux_should_enable_modify_other_keys_for(
-            /*running_in_tmux_session*/ false,
-            Some("csi-u")
-        ));
-    }
-
-    #[test]
     fn reset_keyboard_enhancement_flags_clears_all_pushed_levels() {
         assert_eq!(ansi_for(ResetKeyboardEnhancementFlags), "\x1b[<u");
-    }
-
-    #[test]
-    fn enable_modify_other_keys_requests_xterm_keyboard_reporting() {
-        assert_eq!(ansi_for(EnableModifyOtherKeys), "\x1b[>4;2m");
-    }
-
-    #[test]
-    fn disable_modify_other_keys_resets_xterm_keyboard_reporting() {
-        assert_eq!(ansi_for(DisableModifyOtherKeys), "\x1b[>4;0m");
     }
 }

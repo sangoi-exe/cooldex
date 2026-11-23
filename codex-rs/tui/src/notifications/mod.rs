@@ -5,6 +5,7 @@ use std::io;
 
 use bel::BelBackend;
 use codex_config::types::NotificationMethod;
+use codex_terminal_detection::Multiplexer;
 use codex_terminal_detection::TerminalInfo;
 use codex_terminal_detection::TerminalName;
 use codex_terminal_detection::terminal_info;
@@ -19,15 +20,17 @@ pub enum DesktopNotificationBackend {
 impl DesktopNotificationBackend {
     pub fn for_method(method: NotificationMethod) -> Self {
         match method {
-            NotificationMethod::Auto => {
-                if supports_osc9(&terminal_info()) {
-                    Self::Osc9(Osc9Backend::new())
-                } else {
-                    Self::Bel(BelBackend)
-                }
-            }
+            NotificationMethod::Auto => Self::for_auto(&terminal_info()),
             NotificationMethod::Osc9 => Self::Osc9(Osc9Backend::new()),
             NotificationMethod::Bel => Self::Bel(BelBackend),
+        }
+    }
+
+    fn for_auto(terminal: &TerminalInfo) -> Self {
+        if !is_tmux(terminal) && supports_osc9(terminal) {
+            Self::Osc9(Osc9Backend::new())
+        } else {
+            Self::Bel(BelBackend)
         }
     }
 
@@ -50,6 +53,13 @@ pub fn detect_backend(method: NotificationMethod) -> DesktopNotificationBackend 
     DesktopNotificationBackend::for_method(method)
 }
 
+// Merge-safety anchor: Auto uses BEL in tmux, while forced OSC 9 remains selected and fails at emission.
+fn is_tmux(terminal: &TerminalInfo) -> bool {
+    std::env::var_os("TMUX").is_some()
+        || std::env::var_os("TMUX_PANE").is_some()
+        || matches!(terminal.multiplexer, Some(Multiplexer::Tmux { .. }))
+}
+
 fn supports_osc9(terminal: &TerminalInfo) -> bool {
     matches!(
         terminal.name,
@@ -64,11 +74,38 @@ fn supports_osc9(terminal: &TerminalInfo) -> bool {
 #[cfg(test)]
 mod tests {
     use super::detect_backend;
+    use super::is_tmux;
     use super::supports_osc9;
     use codex_config::types::NotificationMethod;
+    use codex_terminal_detection::Multiplexer;
     use codex_terminal_detection::TerminalInfo;
     use codex_terminal_detection::TerminalName;
     use pretty_assertions::assert_eq;
+
+    struct EnvVarGuard {
+        name: &'static str,
+        previous: Option<std::ffi::OsString>,
+    }
+
+    impl EnvVarGuard {
+        fn new(name: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var_os(name);
+            match value {
+                Some(value) => unsafe { std::env::set_var(name, value) },
+                None => unsafe { std::env::remove_var(name) },
+            }
+            Self { name, previous }
+        }
+    }
+
+    impl Drop for EnvVarGuard {
+        fn drop(&mut self) {
+            match self.previous.take() {
+                Some(value) => unsafe { std::env::set_var(self.name, value) },
+                None => unsafe { std::env::remove_var(self.name) },
+            }
+        }
+    }
 
     fn test_terminal(name: TerminalName) -> TerminalInfo {
         TerminalInfo {
@@ -95,6 +132,53 @@ mod tests {
             detect_backend(NotificationMethod::Bel),
             super::DesktopNotificationBackend::Bel(_)
         ));
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn recognizes_typed_tmux_detection() {
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
+        let mut terminal = test_terminal(TerminalName::Ghostty);
+        terminal.multiplexer = Some(Multiplexer::Tmux { version: None });
+
+        assert!(is_tmux(&terminal));
+        assert_eq!(
+            super::DesktopNotificationBackend::for_auto(&terminal).method(),
+            NotificationMethod::Bel
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn raw_tmux_pane_marker_selects_bel_but_forced_osc9_fails() {
+        // Initialize the detector before changing the process environment for this test.
+        let _ = codex_terminal_detection::terminal_info();
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
+        let terminal = test_terminal(TerminalName::Ghostty);
+        assert_eq!(
+            super::DesktopNotificationBackend::for_auto(&terminal).method(),
+            NotificationMethod::Osc9
+        );
+        let mut forced = detect_backend(NotificationMethod::Osc9);
+        unsafe {
+            std::env::set_var("TMUX_PANE", "");
+        }
+
+        assert_eq!(
+            super::DesktopNotificationBackend::for_auto(&terminal).method(),
+            NotificationMethod::Bel
+        );
+        assert_eq!(
+            detect_backend(NotificationMethod::Auto).method(),
+            NotificationMethod::Bel
+        );
+        assert_eq!(forced.method(), NotificationMethod::Osc9);
+        assert_eq!(
+            forced.notify("not delivered").unwrap_err().kind(),
+            std::io::ErrorKind::Unsupported
+        );
     }
 
     #[test]

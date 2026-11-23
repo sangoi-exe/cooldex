@@ -406,8 +406,10 @@ where
                     crate::pets::ImageProtocol::Kitty
                     | crate::pets::ImageProtocol::KittyLocalFile => {
                         let id = crate::transcript_image::FIRST_IMAGE_ID + index as u32;
-                        self.backend
-                            .write_all(crate::pets::kitty_delete_image(id).as_bytes())?;
+                        // Merge-safety anchor: transcript cleanup must honor the Kitty tmux output veto.
+                        if let Some(command) = crate::pets::kitty_delete_image(id) {
+                            self.backend.write_all(command.as_bytes())?;
+                        }
                     }
                     crate::pets::ImageProtocol::Sixel => self.invalidate_viewport(),
                 }
@@ -915,6 +917,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn transcript_images_survive_unrelated_redraws_and_are_removed_for_overlays() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("viewed.png");
@@ -983,6 +986,60 @@ mod tests {
             assert_eq!(terminal.backend().output().matches("_Ga=d").count(), 1);
             assert!(retained.is_empty());
         }
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn transcript_kitty_draw_and_cleanup_emit_no_graphics_in_tmux() {
+        struct RestoreEnv(Option<std::ffi::OsString>);
+
+        impl Drop for RestoreEnv {
+            fn drop(&mut self) {
+                match self.0.take() {
+                    Some(value) => unsafe { std::env::set_var("TMUX_PANE", value) },
+                    None => unsafe { std::env::remove_var("TMUX_PANE") },
+                }
+            }
+        }
+
+        let _pane = RestoreEnv(std::env::var_os("TMUX_PANE"));
+        unsafe { std::env::set_var("TMUX_PANE", "") };
+        let image = std::sync::Arc::new(crate::transcript_image::TranscriptImage {
+            protocol: crate::pets::ImageProtocol::KittyLocalFile,
+            columns: 1,
+            rows: 1,
+            pixels: image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 110, 200, 255])),
+            cell_width: 8,
+            cell_height: 16,
+        });
+        let mut terminal = Terminal::with_options(CaptureBackend::new(40, 12)).unwrap();
+        let size = terminal.last_known_screen_size;
+        terminal.set_viewport_area(Rect::new(0, 0, size.width, size.height));
+        let mut retained = Vec::new();
+
+        terminal
+            .draw_with_size(size, &mut retained, |frame| {
+                Line::from("visible").render(Rect::new(0, 0, 7, 1), frame.buffer_mut());
+                frame
+                    .image_placements
+                    .push(crate::transcript_image::ImagePlacement {
+                        image: std::sync::Arc::clone(&image),
+                        area: Rect::new(2, 2, 1, 1),
+                        first_row: 0,
+                        file: None,
+                    });
+            })
+            .unwrap();
+        assert_eq!(retained.len(), 1);
+        assert!(retained[0].file.is_none());
+        assert!(terminal.backend().output().contains("visible"));
+        assert!(!terminal.backend().output().contains("\x1b_G"));
+
+        terminal
+            .draw_with_size(size, &mut retained, |_| {})
+            .unwrap();
+        assert!(retained.is_empty());
+        assert!(!terminal.backend().output().contains("\x1b_G"));
     }
 
     impl Backend for CaptureBackend {

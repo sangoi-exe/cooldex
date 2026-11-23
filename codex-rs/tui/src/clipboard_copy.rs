@@ -2,12 +2,12 @@
 //!
 //! Local copying uses the native clipboard, or the Windows clipboard directly on WSL.
 //! WSL sessions over SSH with a forwarded X11 display use the native clipboard instead.
-//! In tmux and Herdr, also forward to the attached terminal so clients attached after Codex
-//! started receive the copy. Over SSH, wrap OSC 52 for GNU screen when detected.
+//! In Herdr or over SSH, also forward to the attached terminal. For GNU screen,
+//! wrap OSC 52 when detected. In tmux, terminal forwarding is unavailable.
 //!
 //! Terminal writes have no delivery acknowledgement: a successful send must not
 //! suppress native copying. Both the host and attached client's clipboards may
-//! change. Outside tmux, Herdr, and SSH, use OSC 52 only if native copying fails.
+//! change. Outside Herdr and SSH, use OSC 52 only if native copying fails.
 //!
 //! On Linux, X11 and some Wayland compositors require the process that wrote the
 //! clipboard to keep its handle open. `ClipboardLease` wraps the `arboard::Clipboard`
@@ -21,16 +21,14 @@
 //! Image paste lives in `clipboard_paste`.
 
 pub(crate) mod primary;
-mod tmux;
 pub(crate) mod worker;
 mod wsl;
 
 use base64::Engine;
 use std::io::Write;
 use std::sync::Arc;
-use tmux::copy as tmux_clipboard_copy;
 
-/// Maximum raw bytes sent through tmux or directly encoded into OSC 52.
+/// Maximum raw bytes encoded into OSC 52.
 /// Large payloads are rejected before encoding to avoid overwhelming the terminal.
 const OSC52_MAX_RAW_BYTES: usize = 100_000;
 /// Whether copied text should also have a rendered HTML representation and its source.
@@ -85,8 +83,8 @@ impl CopyStatus {
 
 /// Copy text to the system clipboard.
 ///
-/// Try native copying, then independently attempt terminal forwarding in tmux,
-/// Herdr, or SSH. A terminal send is best effort and does not confirm clipboard delivery.
+/// Try native copying, then independently attempt terminal forwarding in Herdr or SSH,
+/// except inside tmux. A terminal send is best effort and does not confirm clipboard delivery.
 /// Terminal forwarding may replace native HTML with plain text.
 ///
 /// Native or WSL success returns `Copied`, even if terminal forwarding fails.
@@ -129,15 +127,9 @@ fn copy_to_clipboard(
     // Decide before propagating setup success or failure: either result could otherwise
     // start a native write or fallback long after the user abandoned this request.
     begin_delivery()?;
-    copy_to_clipboard_with(
-        text,
-        format,
-        environment,
-        tmux_clipboard_copy,
-        osc52,
-        native_copy,
-        |text| wsl::copy(text, wsl_deadline),
-    )
+    copy_to_clipboard_with(text, format, environment, osc52, native_copy, |text| {
+        wsl::copy(text, wsl_deadline)
+    })
 }
 
 /// Keeps a platform clipboard owner alive when the backend requires one.
@@ -185,7 +177,6 @@ fn copy_to_clipboard_with(
     text: &str,
     format: CopyFormat,
     environment: CopyEnvironment,
-    tmux_copy_fn: impl Fn(&str) -> Result<(), String>,
     osc52_copy_fn: impl Fn(&str) -> Result<(), String>,
     arboard_copy_fn: impl FnOnce(&str, Option<&str>) -> Result<Option<ClipboardLease>, String>,
     wsl_copy_fn: impl Fn(&str) -> Result<(), String>,
@@ -195,20 +186,9 @@ fn copy_to_clipboard_with(
     }
 
     let terminal_copy = || {
+        // Merge-safety anchor: tmux is detection-only and must not forward clipboard output.
         if environment.tmux_session {
-            let raw_bytes = text.len();
-            let result = if raw_bytes > OSC52_MAX_RAW_BYTES {
-                Err(format!(
-                    "tmux clipboard payload too large ({raw_bytes} bytes; max {OSC52_MAX_RAW_BYTES})"
-                ))
-            } else {
-                tmux_copy_fn(text)
-            };
-            result.or_else(|tmux_error| {
-                osc52_copy_fn(text).map_err(|osc_error| {
-                    format!("tmux clipboard: {tmux_error}; OSC 52 fallback: {osc_error}")
-                })
-            })
+            Err("OSC 52 unavailable in tmux".to_string())
         } else {
             osc52_copy_fn(text)
         }
@@ -234,11 +214,10 @@ fn copy_to_clipboard_with(
     };
     // Copy natively first: an X11 SelectionClear from a terminal write can otherwise
     // race with arboard reusing its ownership window and clear the new native data.
-    // Persistent multiplexer sessions may gain remote clients after Codex starts, so still
-    // forward even when no SSH variables were inherited or native copying succeeded.
-    let terminal_result =
-        (environment.tmux_session || environment.herdr_session || environment.ssh_session)
-            .then(terminal_copy);
+    // Herdr or SSH clients can need terminal forwarding even when native copying succeeded.
+    let terminal_result = (!environment.tmux_session
+        && (environment.herdr_session || environment.ssh_session))
+        .then(terminal_copy);
     match native_result {
         Ok(lease) => Ok(CopyOutcome::Copied(lease)),
         Err(native_error) => terminal_result
@@ -326,7 +305,6 @@ fn write_osc52_to_writer(mut writer: impl Write, sequence: &str) -> Result<(), S
 
 enum Osc52Target {
     Direct,
-    Tmux,
     Screen,
 }
 
@@ -342,7 +320,6 @@ fn osc52_sequence(text: &str, target: Osc52Target) -> Result<String, String> {
     let osc = format!("\x1b]52;c;{encoded}\x07");
     Ok(match target {
         Osc52Target::Direct => osc,
-        Osc52Target::Tmux => format!("\x1bPtmux;\x1b{osc}\x1b\\"),
         Osc52Target::Screen => {
             // Screen buffers each DCS separately. Stay below even its older 256-byte
             // string limit while forwarding one continuous OSC 52 to the outer terminal.
@@ -424,6 +401,8 @@ mod tests {
 
     #[test]
     fn osc52_rejects_payload_larger_than_limit() {
+        let at_limit = "x".repeat(OSC52_MAX_RAW_BYTES);
+        assert!(osc52_sequence(&at_limit, Osc52Target::Direct).is_ok());
         let text = "x".repeat(OSC52_MAX_RAW_BYTES + 1);
         assert_eq!(
             osc52_sequence(&text, Osc52Target::Direct),
@@ -431,14 +410,6 @@ mod tests {
                 "OSC 52 payload too large ({} bytes; max {OSC52_MAX_RAW_BYTES})",
                 OSC52_MAX_RAW_BYTES + 1
             ))
-        );
-    }
-
-    #[test]
-    fn osc52_wraps_tmux_passthrough() {
-        assert_eq!(
-            osc52_sequence("hello", Osc52Target::Tmux),
-            Ok("\u{1b}Ptmux;\u{1b}\u{1b}]52;c;aGVsbG8=\u{7}\u{1b}\\".to_string())
         );
     }
 
@@ -460,7 +431,6 @@ mod tests {
                 ..remote_tmux_environment()
             },
             |_| Ok(()),
-            |_| Ok(()),
             |_, _| Ok(Some(super::ClipboardLease::test())),
             |_| panic!("forwarded X11 must not write to the Windows host clipboard"),
         );
@@ -470,7 +440,6 @@ mod tests {
 
     #[test]
     fn ssh_on_wsl_attempts_windows_and_osc52() {
-        let tmux_calls = Cell::new(/*value*/ 0_u8);
         let osc_calls = Cell::new(/*value*/ 0_u8);
         let native_calls = Cell::new(/*value*/ 0_u8);
         let wsl_calls = Cell::new(/*value*/ 0_u8);
@@ -478,10 +447,6 @@ mod tests {
             "**hello**",
             CopyFormat::Markdown,
             remote_environment(),
-            |_| {
-                tmux_calls.set(tmux_calls.get() + 1);
-                Ok(())
-            },
             |text| {
                 assert_eq!(text, "**hello**");
                 osc_calls.set(osc_calls.get() + 1);
@@ -498,7 +463,6 @@ mod tests {
         );
 
         assert!(matches!(result, Ok(CopyOutcome::Copied(None))));
-        assert_eq!(tmux_calls.get(), 0);
         assert_eq!(osc_calls.get(), 1);
         assert_eq!(native_calls.get(), 0);
         assert_eq!(wsl_calls.get(), 1);
@@ -506,7 +470,6 @@ mod tests {
 
     #[test]
     fn ssh_reports_failure_when_all_backends_fail() {
-        let tmux_calls = Cell::new(/*value*/ 0_u8);
         let osc_calls = Cell::new(/*value*/ 0_u8);
         let native_calls = Cell::new(/*value*/ 0_u8);
         let wsl_calls = Cell::new(/*value*/ 0_u8);
@@ -514,10 +477,6 @@ mod tests {
             "hello",
             CopyFormat::PlainText,
             remote_environment(),
-            |_| {
-                tmux_calls.set(tmux_calls.get() + 1);
-                Ok(())
-            },
             |_| {
                 osc_calls.set(osc_calls.get() + 1);
                 Err("blocked".into())
@@ -539,30 +498,20 @@ mod tests {
             error,
             "Windows clipboard: powershell unavailable; native clipboard: native unavailable; terminal clipboard: blocked"
         );
-        assert_eq!(tmux_calls.get(), 0);
         assert_eq!(osc_calls.get(), 1);
         assert_eq!(native_calls.get(), 1);
         assert_eq!(wsl_calls.get(), 1);
     }
 
     #[test]
-    fn ssh_on_wsl_inside_tmux_attempts_windows_and_tmux() {
-        let tmux_calls = Cell::new(/*value*/ 0_u8);
-        let osc_calls = Cell::new(/*value*/ 0_u8);
+    fn ssh_on_wsl_inside_tmux_uses_windows_without_terminal_forwarding() {
         let native_calls = Cell::new(/*value*/ 0_u8);
         let wsl_calls = Cell::new(/*value*/ 0_u8);
         let result = copy_to_clipboard_with(
             "hello",
             CopyFormat::PlainText,
             remote_tmux_environment(),
-            |_| {
-                tmux_calls.set(tmux_calls.get() + 1);
-                Ok(())
-            },
-            |_| {
-                osc_calls.set(osc_calls.get() + 1);
-                Ok(())
-            },
+            |_| panic!("tmux must not forward to the terminal"),
             |_, _| {
                 native_calls.set(native_calls.get() + 1);
                 Ok(None)
@@ -574,63 +523,28 @@ mod tests {
         );
 
         assert!(matches!(result, Ok(CopyOutcome::Copied(None))));
-        assert_eq!(tmux_calls.get(), 1);
-        assert_eq!(osc_calls.get(), 0);
         assert_eq!(native_calls.get(), 0);
         assert_eq!(wsl_calls.get(), 1);
     }
 
     #[test]
-    fn ssh_inside_tmux_falls_back_to_osc52_when_tmux_copy_fails() {
-        let tmux_calls = Cell::new(/*value*/ 0_u8);
-        let osc_calls = Cell::new(/*value*/ 0_u8);
-        let native_calls = Cell::new(/*value*/ 0_u8);
-        let wsl_calls = Cell::new(/*value*/ 0_u8);
+    fn ssh_inside_tmux_reports_failure_when_native_backends_fail() {
         let result = copy_to_clipboard_with(
             "hello",
             CopyFormat::PlainText,
             remote_tmux_environment(),
-            |_| {
-                tmux_calls.set(tmux_calls.get() + 1);
-                Err("tmux unavailable".into())
-            },
-            |_| {
-                osc_calls.set(osc_calls.get() + 1);
-                Ok(())
-            },
-            |_, _| {
-                native_calls.set(native_calls.get() + 1);
-                Ok(None)
-            },
-            |_| {
-                wsl_calls.set(wsl_calls.get() + 1);
-                Ok(())
-            },
-        );
-
-        assert!(matches!(result, Ok(CopyOutcome::Copied(None))));
-        assert_eq!(tmux_calls.get(), 1);
-        assert_eq!(osc_calls.get(), 1);
-        assert_eq!(native_calls.get(), 0);
-        assert_eq!(wsl_calls.get(), 1);
-    }
-
-    #[test]
-    fn ssh_inside_tmux_reports_tmux_and_osc52_errors_when_both_fail() {
-        let result = copy_to_clipboard_with(
-            "hello",
-            CopyFormat::PlainText,
-            remote_tmux_environment(),
-            |_| Err("tmux unavailable".into()),
-            |_| Err("osc blocked".into()),
+            |_| panic!("tmux must not forward to the terminal"),
             |_, _| Err("native unavailable".into()),
             |_| Err("powershell unavailable".into()),
         );
 
         let Err(error) = result else {
-            panic!("expected tmux and OSC 52 errors");
+            panic!("expected native and unavailable terminal errors");
         };
-        insta::assert_snapshot!("all_copy_backends_fail", error);
+        assert_eq!(
+            error,
+            "Windows clipboard: powershell unavailable; native clipboard: native unavailable; terminal clipboard: OSC 52 unavailable in tmux"
+        );
     }
 
     #[test]
@@ -642,7 +556,6 @@ mod tests {
             "hello",
             CopyFormat::PlainText,
             local_environment(),
-            |_| Ok(()),
             |_| {
                 osc_calls.set(osc_calls.get() + 1);
                 Ok(())
@@ -684,7 +597,6 @@ mod tests {
                     format.clone(),
                     environment,
                     |_| panic!("native copy should succeed"),
-                    |_| panic!("native copy should succeed"),
                     |actual_text, actual_html| {
                         assert_eq!((actual_text, actual_html), (text, html));
                         Ok(Some(super::ClipboardLease::test()))
@@ -705,7 +617,6 @@ mod tests {
             "**hello**",
             CopyFormat::Markdown,
             local_environment(),
-            |_| Ok(()),
             |text| {
                 assert_eq!(text, "**hello**");
                 osc_calls.set(osc_calls.get() + 1);
@@ -728,9 +639,7 @@ mod tests {
     }
 
     #[test]
-    fn local_tmux_fallback_prefers_tmux_when_native_fails() {
-        let tmux_calls = Cell::new(/*value*/ 0_u8);
-        let osc_calls = Cell::new(/*value*/ 0_u8);
+    fn local_tmux_reports_unavailable_terminal_when_native_fails() {
         let native_calls = Cell::new(/*value*/ 0_u8);
         let wsl_calls = Cell::new(/*value*/ 0_u8);
         let result = copy_to_clipboard_with(
@@ -740,14 +649,7 @@ mod tests {
                 tmux_session: true,
                 ..local_environment()
             },
-            |_| {
-                tmux_calls.set(tmux_calls.get() + 1);
-                Ok(())
-            },
-            |_| {
-                osc_calls.set(osc_calls.get() + 1);
-                Ok(())
-            },
+            |_| panic!("tmux must not forward to the terminal"),
             |_, _| {
                 native_calls.set(native_calls.get() + 1);
                 Err("native unavailable".into())
@@ -758,9 +660,9 @@ mod tests {
             },
         );
 
-        assert!(matches!(result, Ok(CopyOutcome::Requested)));
-        assert_eq!(tmux_calls.get(), 1);
-        assert_eq!(osc_calls.get(), 0);
+        assert!(
+            matches!(result, Err(error) if error == "native clipboard: native unavailable; terminal clipboard: OSC 52 unavailable in tmux")
+        );
         assert_eq!(native_calls.get(), 1);
         assert_eq!(wsl_calls.get(), 0);
     }
@@ -774,7 +676,6 @@ mod tests {
             "hello",
             CopyFormat::PlainText,
             local_wsl_environment(),
-            |_| Ok(()),
             |_| {
                 osc_calls.set(osc_calls.get() + 1);
                 Ok(())
@@ -804,7 +705,6 @@ mod tests {
             "hello",
             CopyFormat::PlainText,
             local_wsl_environment(),
-            |_| Ok(()),
             |_| {
                 osc_calls.set(osc_calls.get() + 1);
                 Ok(())
@@ -834,7 +734,6 @@ mod tests {
             "hello",
             CopyFormat::PlainText,
             local_environment(),
-            |_| Ok(()),
             |_| {
                 osc_calls.set(osc_calls.get() + 1);
                 Err("osc blocked".into())
@@ -870,7 +769,6 @@ mod tests {
             "hello",
             CopyFormat::PlainText,
             local_wsl_environment(),
-            |_| Ok(()),
             |_| {
                 osc_calls.set(osc_calls.get() + 1);
                 Err("osc blocked".into())

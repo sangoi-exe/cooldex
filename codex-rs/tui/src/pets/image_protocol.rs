@@ -89,6 +89,9 @@ pub enum ProtocolSelection {
 impl ProtocolSelection {
     pub(crate) fn resolve(self) -> PetImageSupport {
         match self {
+            Self::Kitty if is_tmux() => {
+                PetImageSupport::Unsupported(PetImageUnsupportedReason::Tmux)
+            }
             Self::Kitty => PetImageSupport::Supported(ImageProtocol::Kitty),
             Self::Sixel => PetImageSupport::Supported(ImageProtocol::Sixel),
             Self::Auto => detect_pet_image_support(),
@@ -110,7 +113,7 @@ impl FromStr for ProtocolSelection {
 }
 
 pub(crate) fn detect_pet_image_support() -> PetImageSupport {
-    if env::var_os("TMUX").is_some() || env::var_os("TMUX_PANE").is_some() {
+    if is_tmux() {
         return PetImageSupport::Unsupported(PetImageUnsupportedReason::Tmux);
     }
 
@@ -130,6 +133,13 @@ pub(crate) fn detect_pet_image_support() -> PetImageSupport {
     }
 
     pet_image_support_for_terminal(&terminal_info())
+}
+
+// Merge-safety anchor: Kitty output is unavailable in tmux, including raw markers that detection cannot parse.
+fn is_tmux() -> bool {
+    env::var_os("TMUX").is_some()
+        || env::var_os("TMUX_PANE").is_some()
+        || matches!(terminal_info().multiplexer, Some(Multiplexer::Tmux { .. }))
 }
 
 fn pet_image_support_for_terminal(info: &TerminalInfo) -> PetImageSupport {
@@ -216,8 +226,8 @@ fn parse_dotted_version(version: Option<&str>) -> Option<(u64, u64, u64)> {
     Some((major, minor, patch))
 }
 
-pub fn kitty_delete_image(image_id: u32) -> String {
-    wrap_for_tmux_if_needed(&format!("{ESC}_Ga=d,d=I,i={image_id},q=2;{ST}"))
+pub fn kitty_delete_image(image_id: u32) -> Option<String> {
+    (!is_tmux()).then(|| format!("{ESC}_Ga=d,d=I,i={image_id},q=2;{ST}"))
 }
 
 pub fn kitty_transmit_png_with_id(
@@ -248,7 +258,7 @@ pub fn kitty_transmit_png_with_id(
         }
     }
 
-    Ok(wrap_for_tmux_if_needed(&command))
+    Ok(command)
 }
 
 pub fn kitty_transmit_png_file_with_id(
@@ -265,7 +275,7 @@ pub fn kitty_transmit_png_file_with_id(
     let command =
         format!("{ESC}_Ga=T,t=f,f=100,c={columns},r={rows},q=2{image_id},C=1;{payload}{ST}");
 
-    Ok(wrap_for_tmux_if_needed(&command))
+    Ok(command)
 }
 
 fn kitty_image_id_arg(image_id: Option<u32>) -> String {
@@ -274,13 +284,11 @@ fn kitty_image_id_arg(image_id: Option<u32>) -> String {
         .unwrap_or_default()
 }
 
-fn wrap_for_tmux_if_needed(command: &str) -> String {
-    if env::var_os("TMUX").is_none() {
-        return command.to_string();
+pub(crate) fn ensure_kitty_available() -> Result<()> {
+    if is_tmux() {
+        bail!("Kitty graphics are unavailable in tmux");
     }
-
-    let escaped = command.replace(ESC, "\x1b\x1b");
-    format!("{ESC}Ptmux;{escaped}{ST}")
+    Ok(())
 }
 
 pub fn sixel_frame(frame_path: &Path, cache_dir: &Path, height_px: u16) -> Result<PathBuf> {
@@ -345,6 +353,7 @@ mod tests {
     #[serial]
     fn kitty_png_transmission_encodes_inline_data() {
         let _guard = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.png");
         fs::write(&path, b"png").unwrap();
@@ -357,16 +366,56 @@ mod tests {
         assert!(command.starts_with("\x1b_Ga=T,t=d,f=100,c=4,r=3,q=2,m=0,C=1;"));
         assert!(command.contains("cG5n"));
         assert!(command.ends_with("\x1b\\"));
+        assert_eq!(
+            kitty_delete_image(7).as_deref(),
+            Some("\x1b_Ga=d,d=I,i=7,q=2;\x1b\\")
+        );
     }
 
     #[test]
     #[serial]
-    fn tmux_passthrough_wraps_and_escapes_control_sequence() {
-        let _guard = EnvVarGuard::new("TMUX", Some("session"));
+    fn raw_tmux_pane_marker_refuses_kitty_pet_output() {
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", Some(""));
         assert_eq!(
-            wrap_for_tmux_if_needed("\x1b_Gx;\x1b\\"),
-            "\x1bPtmux;\x1b\x1b_Gx;\x1b\x1b\\\x1b\\"
+            ProtocolSelection::Auto.resolve(),
+            PetImageSupport::Unsupported(PetImageUnsupportedReason::Tmux)
         );
+        assert_eq!(
+            ProtocolSelection::Kitty.resolve(),
+            PetImageSupport::Unsupported(PetImageUnsupportedReason::Tmux)
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("frame.png");
+        fs::write(&path, b"png").unwrap();
+
+        assert_eq!(kitty_delete_image(7), None);
+
+        let request = super::super::AmbientPetDraw {
+            frame: path,
+            protocol: ImageProtocol::Kitty,
+            x: 2,
+            y: 3,
+            clear_top_y: 3,
+            columns: 4,
+            rows: 3,
+            height_px: 75,
+            sixel_dir: PathBuf::new(),
+        };
+        let mut output = Vec::new();
+        let mut state = super::super::PetImageRenderState {
+            last_protocol: Some(ImageProtocol::KittyLocalFile),
+            ..Default::default()
+        };
+        let error = super::super::render_ambient_pet_image(&mut output, &mut state, Some(request))
+            .unwrap_err();
+        assert!(matches!(error, super::super::PetImageRenderError::Asset(_)));
+        assert!(output.is_empty());
+        assert_eq!(state.last_protocol, Some(ImageProtocol::KittyLocalFile));
+
+        super::super::render_ambient_pet_image(&mut output, &mut state, /*request*/ None).unwrap();
+        assert!(output.is_empty());
+        assert_eq!(state.last_protocol, None);
     }
 
     #[test]
@@ -398,12 +447,12 @@ mod tests {
 
     #[test]
     #[serial]
-    fn explicit_protocol_still_resolves_inside_tmux() {
+    fn explicit_kitty_is_disabled_inside_tmux_but_sixel_is_unchanged() {
         let _guard = EnvVarGuard::new("TMUX", Some("session"));
 
         assert_eq!(
             ProtocolSelection::Kitty.resolve(),
-            PetImageSupport::Supported(ImageProtocol::Kitty)
+            PetImageSupport::Unsupported(PetImageUnsupportedReason::Tmux)
         );
         assert_eq!(
             ProtocolSelection::Sixel.resolve(),
@@ -683,6 +732,7 @@ mod tests {
     #[serial]
     fn kitty_file_png_transmission_encodes_local_file_reference() {
         let _guard = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("frame.png");
         fs::write(&path, b"png").unwrap();

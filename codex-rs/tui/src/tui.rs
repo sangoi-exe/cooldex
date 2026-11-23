@@ -81,14 +81,12 @@ mod panic_tests;
 mod screen_size;
 mod scrollback;
 mod selection_clipboard;
-mod size_monitor;
 #[cfg(all(test, unix))]
 #[path = "tui_startup_tests.rs"]
 mod startup_tests;
 mod terminal_stderr;
 #[cfg(test)]
 pub(crate) mod test_support;
-mod tmux;
 #[cfg(any(windows, test))]
 mod windows_console;
 #[cfg(any(windows, test))]
@@ -344,9 +342,7 @@ fn restore_common(
 
     let screen_result = match handoff {
         TerminalHandoff::KeepScreen if ALTERNATE_SCREEN.is_active() => {
-            let result = ALTERNATE_SCREEN.release_input(&mut stdout());
-            let _ = execute!(stdout(), keyboard_modes::DisableModifyOtherKeys);
-            result
+            ALTERNATE_SCREEN.release_input(&mut stdout())
         }
         TerminalHandoff::Restore | TerminalHandoff::KeepScreen => {
             ALTERNATE_SCREEN.restore(&mut stdout(), keyboard_restore)
@@ -770,12 +766,7 @@ impl Tui {
         let _ = crate::terminal_palette::default_colors();
         let terminal_info = codex_terminal_detection::terminal_info();
         let scrollback = ScrollbackStrategy::detect(&terminal_info);
-        let mut event_broker = EventBroker::new();
-        event_broker.size_monitor = size_monitor::SizeMonitor::start(
-            &terminal_info,
-            terminal.last_known_screen_size,
-            draw_tx.clone(),
-        );
+        let event_broker = EventBroker::new();
 
         Self {
             link_hover: link_pointer::LinkHover::default(),

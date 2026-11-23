@@ -46,6 +46,7 @@ pub(crate) use image_protocol::PetImageSupport;
 pub(crate) use image_protocol::PetImageUnsupportedReason;
 #[cfg(not(test))]
 pub(crate) use image_protocol::detect_pet_image_support;
+pub(crate) use image_protocol::ensure_kitty_available;
 pub(crate) use image_protocol::kitty_delete_image;
 pub(crate) use image_protocol::kitty_transmit_png_file_with_id;
 pub(crate) use image_protocol::kitty_transmit_png_with_id;
@@ -160,8 +161,10 @@ fn render_pet_image(
     use image_protocol::ImageProtocol;
 
     let Some(request) = request else {
-        if state.last_protocol.take().is_some_and(is_kitty_protocol) {
-            write!(writer, "{}", image_protocol::kitty_delete_image(image_id))?;
+        if state.last_protocol.take().is_some_and(is_kitty_protocol)
+            && let Some(command) = image_protocol::kitty_delete_image(image_id)
+        {
+            write!(writer, "{command}")?;
         }
         if let Some(area) = state.last_sixel_clear_area.take() {
             queue!(writer, SavePosition)?;
@@ -172,10 +175,16 @@ fn render_pet_image(
         return Ok(());
     };
 
-    if state.last_protocol.take().is_some_and(is_kitty_protocol)
-        || is_kitty_protocol(request.protocol)
+    // Merge-safety anchor: the tmux Kitty veto must run before emitting a delete or claiming render state.
+    if is_kitty_protocol(request.protocol) {
+        image_protocol::ensure_kitty_available().map_err(PetImageRenderError::Asset)?;
+    }
+
+    if (state.last_protocol.take().is_some_and(is_kitty_protocol)
+        || is_kitty_protocol(request.protocol))
+        && let Some(command) = image_protocol::kitty_delete_image(image_id)
     {
-        write!(writer, "{}", image_protocol::kitty_delete_image(image_id))?;
+        write!(writer, "{command}")?;
     }
     state.last_protocol = Some(request.protocol);
 
@@ -287,6 +296,7 @@ mod tests {
     use super::*;
 
     #[test]
+    #[serial_test::serial]
     fn ambient_pet_image_restores_cursor_after_drawing() {
         let dir = tempfile::tempdir().unwrap();
         let frame = dir.path().join("frame.png");
@@ -318,6 +328,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn kitty_pet_image_clear_deletes_without_moving_cursor() {
         let dir = tempfile::tempdir().unwrap();
         let frame = dir.path().join("frame.png");
@@ -348,6 +359,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn kitty_local_file_pet_image_uses_file_reference_without_inline_payload() {
         let dir = tempfile::tempdir().unwrap();
         let frame = dir.path().join("frame.png");
@@ -443,29 +455,35 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn missing_frame_is_an_asset_error() {
         let dir = tempfile::tempdir().unwrap();
-        let request = AmbientPetDraw {
-            frame: dir.path().join("missing.png"),
-            protocol: ImageProtocol::Kitty,
-            x: 2,
-            y: 3,
-            clear_top_y: 3,
-            columns: 4,
-            rows: 5,
-            height_px: 75,
-            sixel_dir: PathBuf::new(),
-        };
-        let mut output = Vec::new();
-        let mut state = PetImageRenderState::default();
+        for protocol in [ImageProtocol::Kitty, ImageProtocol::KittyLocalFile] {
+            let request = AmbientPetDraw {
+                frame: dir.path().join("missing.png"),
+                protocol,
+                x: 2,
+                y: 3,
+                clear_top_y: 3,
+                columns: 4,
+                rows: 5,
+                height_px: 75,
+                sixel_dir: PathBuf::new(),
+            };
+            let mut output = Vec::new();
+            let mut state = PetImageRenderState::default();
 
-        let err = render_ambient_pet_image(&mut output, &mut state, Some(request)).unwrap_err();
+            let err = render_ambient_pet_image(&mut output, &mut state, Some(request)).unwrap_err();
 
-        assert!(matches!(err, PetImageRenderError::Asset(_)));
-        assert!(err.source().is_some());
+            assert!(matches!(err, PetImageRenderError::Asset(_)));
+            assert!(err.source().is_some());
+            assert_eq!(output.as_slice(), b"\x1b_Ga=d,d=I,i=49374,q=2;\x1b\\");
+            assert_eq!(state.last_protocol, Some(protocol));
+        }
     }
 
     #[test]
+    #[serial_test::serial]
     fn writer_failure_is_a_terminal_error() {
         struct FailingWriter;
 

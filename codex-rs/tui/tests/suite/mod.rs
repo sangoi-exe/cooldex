@@ -9,7 +9,6 @@ mod focus_palette;
 mod provider_defaults;
 #[cfg(unix)]
 mod reconnect;
-mod resize_reflow;
 #[cfg(unix)]
 mod screen_reader;
 mod status_indicator;

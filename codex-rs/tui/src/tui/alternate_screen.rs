@@ -3,7 +3,7 @@
 //! Push only on entry and pop before leaving or yielding input to an editor. The main screen
 //! keeps its own TUI mode until the handoff returns to it. Transcript surfaces retain pointer
 //! reporting across overlays and disable it before yielding. Promoting an overlay must not push
-//! another keyboard frame. Refresh tmux's input policy on entry for mouse-capture requests.
+//! another keyboard frame.
 
 use std::io::Result;
 use std::io::Write;
@@ -25,13 +25,11 @@ use super::DisableAlternateScroll;
 use super::EnableAlternateScroll;
 use super::KeyboardRestore;
 use super::keyboard_modes;
-use super::tmux;
 
 // Panic and exit cleanup cannot borrow Tui. Track the actual screen independently of its owner.
 pub(super) static ALTERNATE_SCREEN: AlternateScreen = AlternateScreen {
     active: AtomicBool::new(/*v*/ false),
     mouse_active: AtomicBool::new(/*v*/ false),
-    mouse_capture_disabled: AtomicBool::new(/*v*/ false),
     input_configured: AtomicBool::new(/*v*/ false),
     initial_scroll_enabled: AtomicBool::new(/*v*/ false),
     scroll_dirty: AtomicBool::new(/*v*/ false),
@@ -46,8 +44,6 @@ pub(super) struct AlternateScreen {
     link_pointer: super::link_pointer::LinkPointer,
     active: AtomicBool,
     mouse_active: AtomicBool,
-    // Refresh alongside keyboard modes whenever this screen is entered or restored.
-    mouse_capture_disabled: AtomicBool,
     // A cleanup/setup error must not make the next identical request look already applied.
     input_configured: AtomicBool,
     pub(super) initial_scroll_enabled: AtomicBool,
@@ -65,7 +61,6 @@ enum MainKeyboardCleanup {
     None = 0,
     ResetOnly,
     PopOrReset,
-    ModifyOtherKeysOrReset,
 }
 
 /// Report pointer motion so the owned transcript can update its return-to-bottom hover state.
@@ -96,21 +91,12 @@ impl AlternateScreen {
         );
     }
 
-    fn begin_main_keyboard_setup(
-        &self,
-    ) -> impl FnOnce(keyboard_modes::KeyboardEnhancementAttempt) + '_ {
+    fn begin_main_keyboard_setup(&self) -> impl FnOnce() + '_ {
         self.main_keyboard_cleanup
             .store(MainKeyboardCleanup::ResetOnly as u8, Ordering::Relaxed);
-        move |attempt| {
-            // A failed write or flush may still have applied the attempted mode.
-            let cleanup = match attempt {
-                keyboard_modes::KeyboardEnhancementAttempt::Push => MainKeyboardCleanup::PopOrReset,
-                keyboard_modes::KeyboardEnhancementAttempt::ModifyOtherKeysOnly => {
-                    MainKeyboardCleanup::ModifyOtherKeysOrReset
-                }
-            };
+        move || {
             self.main_keyboard_cleanup
-                .store(cleanup as u8, Ordering::Relaxed);
+                .store(MainKeyboardCleanup::PopOrReset as u8, Ordering::Relaxed);
         }
     }
 
@@ -135,13 +121,9 @@ impl AlternateScreen {
         self.parent_reports_key_releases
             .store(keyboard_modes::reports_key_releases(), Ordering::Relaxed);
         let disabled = keyboard_modes::keyboard_enhancement_disabled();
-        let mouse_capture = keyboard_modes::enable_keyboard_enhancement(writer, disabled, |_| {});
+        keyboard_modes::enable_keyboard_enhancement(writer, disabled, || {});
         self.keyboard_active
             .store(!cfg!(windows) && !disabled, Ordering::Relaxed);
-        self.mouse_capture_disabled.store(
-            mouse_capture == tmux::MouseCapture::DisabledByTmux,
-            Ordering::Relaxed,
-        );
         self.configure_input(writer, capture_mouse)
     }
 
@@ -154,7 +136,8 @@ impl AlternateScreen {
             .store(/*val*/ false, Ordering::Relaxed);
         // Merge-safety anchor: scroll restoration remains independent of the fork's pointer and keyboard cleanup across handoffs and overlays.
         self.scroll_dirty.store(/*val*/ true, Ordering::Relaxed);
-        let result = if capture_mouse && !self.mouse_capture_disabled.load(Ordering::Relaxed) {
+        // Merge-safety anchor: mouse capture follows the TUI request, not an active tmux option probe.
+        let result = if capture_mouse {
             // A partial write can already enable reporting; cleanup must still attempt to stop it.
             self.mouse_active.store(/*val*/ true, Ordering::Relaxed);
             execute!(writer, DisableAlternateScroll, EnablePointerCapture).and_then(|()| {
@@ -217,8 +200,6 @@ impl AlternateScreen {
         // Crossterm never pushes a keyboard stack on native Windows: its input-record API
         // already reports enhanced keys, and its push/pop commands return Unsupported.
         let keyboard_result = if self.keyboard_active.load(Ordering::Relaxed) {
-            // modifyOtherKeys is not stacked per screen; keep the main screen's fallback enabled
-            // until terminal handoff restores its keyboard modes too.
             let result = execute!(writer, PopKeyboardEnhancementFlags);
             if result.is_ok() {
                 self.keyboard_active.store(/*val*/ false, Ordering::Relaxed);
@@ -273,18 +254,13 @@ impl AlternateScreen {
             // Leave failed: another pop here would still target the alternate stack.
             return screen_result;
         }
-        // Merge-safety anchor: consume main keyboard cleanup once, popping only after a push attempt and resetting modifiers after a modifier-only attempt, independently of other retries.
+        // Merge-safety anchor: consume main keyboard cleanup once, popping only after a push attempt, independently of other retries.
         let cleanup = self
             .main_keyboard_cleanup
             .swap(MainKeyboardCleanup::None as u8, Ordering::Relaxed);
         match keyboard_restore {
             KeyboardRestore::PopStack if cleanup == MainKeyboardCleanup::PopOrReset as u8 => {
                 keyboard_modes::restore_keyboard_enhancement_stack(writer);
-            }
-            KeyboardRestore::PopStack
-                if cleanup == MainKeyboardCleanup::ModifyOtherKeysOrReset as u8 =>
-            {
-                let _ = execute!(writer, keyboard_modes::DisableModifyOtherKeys);
             }
             KeyboardRestore::ResetAfterExit if cleanup != MainKeyboardCleanup::None as u8 => {
                 keyboard_modes::reset_keyboard_reporting_after_exit(writer);

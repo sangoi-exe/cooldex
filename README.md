@@ -54,7 +54,6 @@ You can also use Codex with an API key, but this requires [additional setup](htt
 
 ## TODO
 
-- Remove Cooldex's tmux integration.
 
 ## Docs
 

@@ -17,7 +17,7 @@ struct KeyboardScreens {
 }
 
 #[test]
-fn refreshed_mouse_policy_applies_to_fullscreen_and_overlays() {
+fn mouse_policy_applies_to_fullscreen_and_overlays() {
     for owned in [false, true] {
         let screen = AlternateScreen::default();
         let mut output = Vec::new();
@@ -28,35 +28,30 @@ fn refreshed_mouse_policy_applies_to_fullscreen_and_overlays() {
         screen
             .enter(&mut output, input.captures_mouse(owned))
             .unwrap();
-        for disabled in [true, false, true] {
-            screen
-                .mouse_capture_disabled
-                .store(disabled, Ordering::Relaxed);
-            for next in [
-                MouseCapture::Enabled,
-                MouseCapture::Inherit,
-                MouseCapture::Disabled,
-            ] {
-                input.apply(&screen, &mut output, next, owned).unwrap();
-                terminal.process(&std::mem::take(&mut output));
-                let capture = match next {
-                    MouseCapture::Inherit => owned,
-                    MouseCapture::Enabled => true,
-                    MouseCapture::Disabled => false,
-                };
-                let expected = if !disabled && capture {
-                    vt100::MouseProtocolMode::AnyMotion
-                } else {
-                    vt100::MouseProtocolMode::None
-                };
-                assert_eq!(
-                    (
-                        terminal.screen().alternate_screen(),
-                        terminal.screen().mouse_protocol_mode()
-                    ),
-                    (true, expected),
-                );
-            }
+        for next in [
+            MouseCapture::Enabled,
+            MouseCapture::Inherit,
+            MouseCapture::Disabled,
+        ] {
+            input.apply(&screen, &mut output, next, owned).unwrap();
+            terminal.process(&std::mem::take(&mut output));
+            let capture = match next {
+                MouseCapture::Inherit => owned,
+                MouseCapture::Enabled => true,
+                MouseCapture::Disabled => false,
+            };
+            let expected = if capture {
+                vt100::MouseProtocolMode::AnyMotion
+            } else {
+                vt100::MouseProtocolMode::None
+            };
+            assert_eq!(
+                (
+                    terminal.screen().alternate_screen(),
+                    terminal.screen().mouse_protocol_mode()
+                ),
+                (true, expected),
+            );
         }
         screen.leave(&mut output).unwrap();
     }
@@ -110,7 +105,7 @@ fn alternate_scroll_is_restored_across_handoff_and_exit() {
             alternate_scroll: initial_scroll,
             ..Default::default()
         };
-        enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ true).unwrap();
+        screen.enter(&mut output, /*capture_mouse*/ true).unwrap();
         terminal.process(&std::mem::take(&mut output));
         assert!(!terminal.alternate_scroll);
 
@@ -122,7 +117,7 @@ fn alternate_scroll_is_restored_across_handoff_and_exit() {
         assert_eq!(terminal.alternate_scroll, initial_scroll);
 
         screen.leave(&mut output).unwrap();
-        enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ true).unwrap();
+        screen.enter(&mut output, /*capture_mouse*/ true).unwrap();
         screen
             .restore(&mut output, KeyboardRestore::PopStack)
             .unwrap();
@@ -139,7 +134,9 @@ fn failed_scroll_restoration_is_retried_after_screen_exit() {
             .initial_scroll_enabled
             .store(initial_scroll, Ordering::Relaxed);
         let mut output = Vec::new();
-        enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ initial_scroll).unwrap();
+        screen
+            .enter(&mut output, /*capture_mouse*/ initial_scroll)
+            .unwrap();
         let sequence: &[u8] = if initial_scroll {
             b"\x1b[?1007h"
         } else {
@@ -197,23 +194,6 @@ fn editor_handoff_balances_keyboard_stacks_if_editor_leaves_the_screen() {
         keyboard.process(&output);
         assert_eq!(keyboard.state(), (false, &[1][..], &[][..]));
     }
-}
-
-// Capture-specific tests must not inherit the tmux session running the test binary.
-fn enter_with_mouse_enabled(
-    screen: &AlternateScreen,
-    writer: &mut impl Write,
-    capture_mouse: bool,
-) -> Result<()> {
-    screen.enter(writer, capture_mouse)?;
-    if screen
-        .mouse_capture_disabled
-        .swap(/*val*/ false, Ordering::Relaxed)
-        && capture_mouse
-    {
-        screen.configure_input(writer, capture_mouse)?;
-    }
-    Ok(())
 }
 
 struct FailOnce {
@@ -428,7 +408,7 @@ fn final_keyboard_reset_runs_once_even_if_main_setup_was_skipped() {
         screen
             .restore(&mut output, KeyboardRestore::ResetAfterExit)
             .unwrap();
-        assert_eq!(&output[offset..], b"\x1b[<1u\x1b[<u\x1b[>4;0m");
+        assert_eq!(&output[offset..], b"\x1b[<1u\x1b[<u");
         let offset = output.len();
         screen
             .restore(&mut output, KeyboardRestore::ResetAfterExit)
@@ -438,148 +418,17 @@ fn final_keyboard_reset_runs_once_even_if_main_setup_was_skipped() {
 }
 
 #[test]
-fn failed_main_keyboard_preamble_preserves_parent_on_handoff() {
+fn main_keyboard_setup_pushes_only_keyboard_flags() {
     let screen = AlternateScreen::default();
     let mut output = Vec::new();
-    execute!(
-        output,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )
-    .unwrap();
+    screen.enable_main_keyboard(&mut output, /*disabled*/ false);
+    assert!(output.as_slice() == b"\x1b[>5u" || output.as_slice() == b"\x1b[>7u");
+
     let offset = output.len();
-    let mut writer = FailOnce {
-        output,
-        sequence: b"\x1b[>4;0m",
-        failed: false,
-    };
-
-    keyboard_modes::apply_keyboard_enhancement(
-        &mut writer,
-        /*running_in_tmux_session*/ false,
-        /*tmux_extended_keys_format*/ None,
-        screen.begin_main_keyboard_setup(),
-    );
-    assert!(writer.failed);
-    assert!(writer.output[offset..].is_empty());
     screen
-        .restore(&mut writer, KeyboardRestore::PopStack)
+        .restore(&mut output, KeyboardRestore::PopStack)
         .unwrap();
-    screen
-        .restore(&mut writer, KeyboardRestore::PopStack)
-        .unwrap();
-    assert!(writer.output[offset..].is_empty());
-
-    let mut terminal = KeyboardScreens::default();
-    terminal.process(&writer.output);
-    assert_eq!(terminal.state(), (false, &[1][..], &[][..]));
-}
-
-#[test]
-fn failed_main_keyboard_preamble_still_gets_final_reset_once() {
-    let screen = AlternateScreen::default();
-    let mut writer = FailOnce {
-        output: Vec::new(),
-        sequence: b"\x1b[>4;0m",
-        failed: false,
-    };
-
-    keyboard_modes::apply_keyboard_enhancement(
-        &mut writer,
-        /*running_in_tmux_session*/ false,
-        /*tmux_extended_keys_format*/ None,
-        screen.begin_main_keyboard_setup(),
-    );
-    assert!(writer.failed);
-    screen
-        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
-        .unwrap();
-    assert_eq!(writer.output, b"\x1b[<1u\x1b[<u\x1b[>4;0m");
-    let offset = writer.output.len();
-    screen
-        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
-        .unwrap();
-    assert!(writer.output[offset..].is_empty());
-}
-
-#[test]
-fn failed_main_keyboard_preamble_tmux_fallback_cleans_modifier_only() {
-    let screen = AlternateScreen::default();
-    let mut output = Vec::new();
-    execute!(
-        output,
-        PushKeyboardEnhancementFlags(KeyboardEnhancementFlags::DISAMBIGUATE_ESCAPE_CODES)
-    )
-    .unwrap();
-    let offset = output.len();
-    let mut writer = FailOnce {
-        output,
-        sequence: b"\x1b[>4;0m",
-        failed: false,
-    };
-
-    keyboard_modes::apply_keyboard_enhancement(
-        &mut writer,
-        /*running_in_tmux_session*/ true,
-        Some("csi-u"),
-        screen.begin_main_keyboard_setup(),
-    );
-    assert!(writer.failed);
-    assert_eq!(&writer.output[offset..], b"\x1b[>4;2m");
-    let offset = writer.output.len();
-    screen
-        .restore(&mut writer, KeyboardRestore::PopStack)
-        .unwrap();
-    assert_eq!(&writer.output[offset..], b"\x1b[>4;0m");
-    let offset = writer.output.len();
-    screen
-        .restore(&mut writer, KeyboardRestore::PopStack)
-        .unwrap();
-    assert!(writer.output[offset..].is_empty());
-
-    let mut terminal = KeyboardScreens::default();
-    terminal.process(&writer.output);
-    assert_eq!(terminal.state(), (false, &[1][..], &[][..]));
-
-    let offset = writer.output.len();
-    keyboard_modes::apply_keyboard_enhancement(
-        &mut writer,
-        /*running_in_tmux_session*/ true,
-        Some("csi-u"),
-        screen.begin_main_keyboard_setup(),
-    );
-    let setup = &writer.output[offset..];
-    assert!(setup.starts_with(b"\x1b[>4;0m\x1b[>"));
-    assert!(setup.ends_with(b"\x1b[>4;2m"));
-    terminal.process(setup);
-    assert_eq!(terminal.main.len(), 2);
-    let offset = writer.output.len();
-    screen
-        .restore(&mut writer, KeyboardRestore::PopStack)
-        .unwrap();
-    assert_eq!(&writer.output[offset..], b"\x1b[<1u\x1b[>4;0m");
-    terminal.process(&writer.output[offset..]);
-    assert_eq!(terminal.state(), (false, &[1][..], &[][..]));
-
-    writer.failed = false;
-    let offset = writer.output.len();
-    keyboard_modes::apply_keyboard_enhancement(
-        &mut writer,
-        /*running_in_tmux_session*/ true,
-        Some("csi-u"),
-        screen.begin_main_keyboard_setup(),
-    );
-    assert!(writer.failed);
-    assert_eq!(&writer.output[offset..], b"\x1b[>4;2m");
-    let offset = writer.output.len();
-    screen
-        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
-        .unwrap();
-    assert_eq!(&writer.output[offset..], b"\x1b[<1u\x1b[<u\x1b[>4;0m");
-    let offset = writer.output.len();
-    screen
-        .restore(&mut writer, KeyboardRestore::ResetAfterExit)
-        .unwrap();
-    assert!(writer.output[offset..].is_empty());
+    assert_eq!(&output[offset..], b"\x1b[<1u");
 }
 
 #[test]
@@ -664,7 +513,7 @@ fn owned_overlay_promotion_and_handoff_balance_both_keyboard_stacks() {
         /*rows*/ 24, /*cols*/ 80, /*scrollback_len*/ 0,
     );
     screen.enable_main_keyboard(&mut output, /*disabled*/ false);
-    enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ false).unwrap();
+    screen.enter(&mut output, /*capture_mouse*/ false).unwrap();
     keyboard.process(&output);
     terminal.process(&std::mem::take(&mut output));
     let stacks = (keyboard.main.clone(), keyboard.alternate.clone());
@@ -702,7 +551,7 @@ fn owned_overlay_promotion_and_handoff_balance_both_keyboard_stacks() {
                 vt100::MouseProtocolEncoding::Default,
             ),
         );
-        enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ true).unwrap();
+        screen.enter(&mut output, /*capture_mouse*/ true).unwrap();
         keyboard.process(&output);
         terminal.process(&std::mem::take(&mut output));
     }
@@ -721,7 +570,7 @@ fn owned_overlay_promotion_and_handoff_balance_both_keyboard_stacks() {
 fn failed_mouse_encoding_setup_is_cleaned_up() {
     let screen = AlternateScreen::default();
     let mut output = Vec::new();
-    enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ false).unwrap();
+    screen.enter(&mut output, /*capture_mouse*/ false).unwrap();
     let mut writer = FailOnce {
         output,
         sequence: b"\x1b[?1006h",
@@ -757,7 +606,7 @@ fn failed_mouse_encoding_setup_is_cleaned_up() {
 fn failed_mouse_cleanup_still_leaves_owned_screen_and_remains_retryable() {
     let screen = AlternateScreen::default();
     let mut output = Vec::new();
-    enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ true).unwrap();
+    screen.enter(&mut output, /*capture_mouse*/ true).unwrap();
     let mut writer = FailOnce {
         output,
         sequence: b"\x1b[?1006l\x1b[?1015l\x1b[?1003l\x1b[?1002l\x1b[?1000l",
@@ -810,7 +659,7 @@ fn pager_capture_restores_picker_input_without_a_screen_transition() {
     let mut terminal = vt100::Parser::new(
         /*rows*/ 12, /*cols*/ 40, /*scrollback_len*/ 0,
     );
-    enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ false).unwrap();
+    screen.enter(&mut output, /*capture_mouse*/ false).unwrap();
     terminal.process(&std::mem::take(&mut output));
     assert_eq!(
         terminal.screen().mouse_protocol_mode(),
@@ -871,7 +720,7 @@ fn pager_capture_restores_picker_input_without_a_screen_transition() {
 fn failed_pager_capture_setup_restores_requested_and_actual_picker_policy() {
     let screen = AlternateScreen::default();
     let mut output = Vec::new();
-    enter_with_mouse_enabled(&screen, &mut output, /*capture_mouse*/ false).unwrap();
+    screen.enter(&mut output, /*capture_mouse*/ false).unwrap();
     let mut writer = FailOnce {
         output,
         sequence: b"\x1b[?1000h\x1b[?1002h\x1b[?1003h",
@@ -939,7 +788,7 @@ fn identical_default_request_retries_after_failed_fallback_cleanup() {
         failed_setup: false,
         failed_cleanup: false,
     };
-    enter_with_mouse_enabled(&screen, &mut writer, /*capture_mouse*/ false).unwrap();
+    screen.enter(&mut writer, /*capture_mouse*/ false).unwrap();
     let mut input = MouseCapture::Inherit;
     let result = input.apply(
         &screen,
