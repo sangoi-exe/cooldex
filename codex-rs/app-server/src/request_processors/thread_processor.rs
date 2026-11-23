@@ -1143,7 +1143,7 @@ impl ThreadRequestProcessor {
         thread: &CodexThread,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
-    ) -> Result<(), JSONRPCErrorError> {
+    ) {
         let mcp_elicitations_auto_deny = xcode_26_4_mcp_elicitations_auto_deny(
             app_server_client_name.as_deref(),
             app_server_client_version.as_deref(),
@@ -1154,8 +1154,7 @@ impl ThreadRequestProcessor {
                 app_server_client_version,
                 mcp_elicitations_auto_deny,
             )
-            .await
-            .map_err(|err| internal_error(format!("failed to set app server client info: {err}")))
+            .await;
     }
 
     async fn finalize_thread_teardown(&self, thread_id: ThreadId) {
@@ -1712,7 +1711,7 @@ impl ThreadRequestProcessor {
             app_server_client_name,
             app_server_client_version,
         )
-        .await?;
+        .await;
 
         let instruction_sources = thread.legacy_instruction_sources().await;
         let config_snapshot = thread
@@ -2584,7 +2583,7 @@ impl ThreadRequestProcessor {
             app_server_client_name,
             app_server_client_version,
         )
-        .await?;
+        .await;
         let SessionConfiguredEvent { rollout_path, .. } = session_configured;
         let rollout_path = rollout_path.ok_or_else(|| {
             internal_error(format!(
@@ -4478,16 +4477,12 @@ impl ThreadRequestProcessor {
                         )),
                     };
                 }
-                if let Err(err) = Self::set_app_server_client_info(
+                Self::set_app_server_client_info(
                     codex_thread.as_ref(),
                     app_server_client_name,
                     app_server_client_version,
                 )
-                .await
-                {
-                    self.outgoing.send_error(request_id, err).await;
-                    return Ok(ControlFlow::Break(()));
-                }
+                .await;
                 let instruction_sources = codex_thread.legacy_instruction_sources().await;
                 let SessionConfiguredEvent { rollout_path, .. } = session_configured;
                 let Some(rollout_path) = rollout_path else {
@@ -4960,7 +4955,7 @@ impl ThreadRequestProcessor {
                 app_server_client_name,
                 app_server_client_version,
             )
-            .await?;
+            .await;
 
             let history_source_path =
                 existing_thread_rollout_path.or_else(|| source_thread.rollout_path.clone());
@@ -5902,7 +5897,7 @@ impl ThreadRequestProcessor {
             app_server_client_name,
             app_server_client_version,
         )
-        .await?;
+        .await;
         if session_configured.rollout_path.is_some()
             && let Some(name) = source_thread_name.clone()
         {

@@ -773,7 +773,7 @@ async fn cold_root_resume_restores_agent_identity_after_real_child_compaction() 
             Some("1.0.0".to_string()),
             /*mcp_elicitations_auto_deny*/ false,
         )
-        .await?;
+        .await;
     drop(initial);
     assert_eq!(
         resumed.thread_manager.list_thread_ids().await,

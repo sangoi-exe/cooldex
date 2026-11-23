@@ -5826,11 +5826,10 @@ async fn resolved_environments_for_configuration(
 }
 
 #[tokio::test]
-async fn session_configuration_apply_client_metadata_preserves_permissions() {
-    let mut configuration = make_session_configuration_for_tests().await;
+async fn set_app_server_client_info_preserves_permissions_and_legacy_settings() {
+    let (session, _turn_context, _rx_events) = make_session_and_context_with_rx().await;
     let workspace = tempfile::tempdir().expect("create workspace");
     let cwd = workspace.path().abs();
-    configuration.legacy_fallback_cwd = cwd.clone();
     let permission_profile = PermissionProfile::from_runtime_permissions_with_enforcement(
         SandboxEnforcement::Managed,
         &FileSystemSandboxPolicy::restricted(vec![
@@ -5849,29 +5848,74 @@ async fn session_configuration_apply_client_metadata_preserves_permissions() {
         ]),
         NetworkSandboxPolicy::Restricted,
     );
-    configuration
-        .set_permission_profile_for_tests(permission_profile)
-        .expect("set custom permission profile");
-    let expected = configuration.thread_settings_snapshot(&[]);
-    let updated = configuration
-        .apply(
-            &SessionSettingsUpdate {
-                app_server_client_name: Some("codex-tui".to_string()),
-                app_server_client_version: Some("1.0.0".to_string()),
-                ..Default::default()
-            },
-            &[],
-        )
-        .expect("update client metadata");
+    let expected_step_settings = {
+        let mut state = session.state.lock().await;
+        let configuration = &mut state.session_configuration;
+        configuration.legacy_fallback_cwd = cwd;
+        configuration
+            .set_permission_profile_for_tests(permission_profile.clone())
+            .expect("set custom permission profile");
+        Arc::make_mut(&mut configuration.step_settings).approvals_reviewer =
+            ApprovalsReviewer::AutoReview;
+        Arc::clone(&configuration.step_settings)
+    };
+    let expected = session.thread_settings_snapshot().await;
+    assert_eq!(expected.permission_profile, permission_profile);
+    assert_eq!(expected.approvals_reviewer, ApprovalsReviewer::AutoReview);
+    assert!(matches!(
+        session
+            .update_settings(SessionSettingsUpdate::default())
+            .await,
+        Err(codex_config::ConstraintError::AutomaticReviewUnavailable)
+    ));
 
-    assert_eq!(updated.thread_settings_snapshot(&[]), expected);
-    assert_eq!(
-        (
-            updated.app_server_client_name,
-            updated.app_server_client_version
-        ),
-        (Some("codex-tui".to_string()), Some("1.0.0".to_string())),
-    );
+    session
+        .set_app_server_client_info(
+            Some("previous-client".to_string()),
+            Some("0.9.0".to_string()),
+            /*mcp_elicitations_auto_deny*/ false,
+        )
+        .await;
+    session
+        .set_app_server_client_info(
+            Some("codex-tui".to_string()),
+            /*app_server_client_version*/ None,
+            /*mcp_elicitations_auto_deny*/ true,
+        )
+        .await;
+    let metadata = session.app_server_client_metadata().await;
+    assert_eq!(metadata.client_name.as_deref(), Some("codex-tui"));
+    assert_eq!(metadata.client_version.as_deref(), Some("0.9.0"));
+    assert!(session.services.mcp_runtime.elicitations_auto_deny());
+
+    session
+        .set_app_server_client_info(
+            /*app_server_client_name*/ None,
+            Some("1.0.0".to_string()),
+            /*mcp_elicitations_auto_deny*/ false,
+        )
+        .await;
+    let metadata = session.app_server_client_metadata().await;
+    assert_eq!(metadata.client_name.as_deref(), Some("codex-tui"));
+    assert_eq!(metadata.client_version.as_deref(), Some("1.0.0"));
+    assert!(!session.services.mcp_runtime.elicitations_auto_deny());
+
+    session
+        .set_app_server_client_info(
+            /*app_server_client_name*/ None, /*app_server_client_version*/ None,
+            /*mcp_elicitations_auto_deny*/ true,
+        )
+        .await;
+    let metadata = session.app_server_client_metadata().await;
+    assert_eq!(metadata.client_name.as_deref(), Some("codex-tui"));
+    assert_eq!(metadata.client_version.as_deref(), Some("1.0.0"));
+    assert!(session.services.mcp_runtime.elicitations_auto_deny());
+    assert_eq!(session.thread_settings_snapshot().await, expected);
+    let state = session.state.lock().await;
+    assert!(Arc::ptr_eq(
+        &state.session_configuration.step_settings,
+        &expected_step_settings,
+    ));
 }
 
 #[tokio::test]

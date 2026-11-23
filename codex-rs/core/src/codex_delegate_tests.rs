@@ -271,8 +271,7 @@ async fn delegate_start_analytics_honors_child_opt_out_with_enabled_parent() {
             Some("1.0.0".to_string()),
             /*mcp_elicitations_auto_deny*/ false,
         )
-        .await
-        .expect("set parent client metadata");
+        .await;
 
     let mut expected_events = Vec::new();
     for analytics_enabled in [false, true] {

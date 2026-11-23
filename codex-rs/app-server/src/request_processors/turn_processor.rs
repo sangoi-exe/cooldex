@@ -577,10 +577,7 @@ impl TurnRequestProcessor {
             app_server_client_name,
             app_server_client_version,
         )
-        .await
-        .inspect_err(|error| {
-            self.track_error_response(&request_id, error, /*error_type*/ None);
-        })?;
+        .await;
         let runtime_workspace_roots = params
             .runtime_workspace_roots
             .map(resolve_runtime_workspace_roots);
@@ -1026,7 +1023,7 @@ impl TurnRequestProcessor {
         thread: &CodexThread,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
-    ) -> Result<(), JSONRPCErrorError> {
+    ) {
         let mcp_elicitations_auto_deny = xcode_26_4_mcp_elicitations_auto_deny(
             app_server_client_name.as_deref(),
             app_server_client_version.as_deref(),
@@ -1037,8 +1034,7 @@ impl TurnRequestProcessor {
                 app_server_client_version,
                 mcp_elicitations_auto_deny,
             )
-            .await
-            .map_err(|err| internal_error(format!("failed to set app server client info: {err}")))
+            .await;
     }
 
     async fn turn_steer_inner(

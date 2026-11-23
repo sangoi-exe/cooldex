@@ -2502,17 +2502,21 @@ impl Session {
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         mcp_elicitations_auto_deny: bool,
-    ) -> ConstraintResult<()> {
-        self.update_settings(SessionSettingsUpdate {
-            app_server_client_name,
-            app_server_client_version,
-            ..Default::default()
-        })
-        .await?;
+    ) {
+        // Merge-safety anchor: client metadata attachment must not revalidate retained live-work settings.
+        {
+            let mut state = self.state.lock().await;
+            if let Some(app_server_client_name) = app_server_client_name {
+                state.session_configuration.app_server_client_name = Some(app_server_client_name);
+            }
+            if let Some(app_server_client_version) = app_server_client_version {
+                state.session_configuration.app_server_client_version =
+                    Some(app_server_client_version);
+            }
+        }
         self.services
             .mcp_runtime
             .set_elicitations_auto_deny(mcp_elicitations_auto_deny);
-        Ok(())
     }
 
     pub(crate) async fn instruction_sources(&self) -> Vec<PathUri> {
