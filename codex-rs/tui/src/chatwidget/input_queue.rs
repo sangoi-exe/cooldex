@@ -12,6 +12,7 @@ use super::UserMessage;
 use super::UserMessageHistoryRecord;
 use super::UserMessageSource;
 use super::user_message_preview_text;
+use super::user_messages::PickerInputRelease;
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(super) struct PendingInputPreview {
@@ -22,6 +23,7 @@ pub(super) struct PendingInputPreview {
 
 #[derive(Debug, Default)]
 pub(super) struct InputQueueState {
+    pub(super) picker_input_release: Option<PickerInputRelease>,
     /// The visible draft confirmed during startup, awaiting the protected-input handoff.
     pub(super) startup_submission: Option<crate::bottom_pane::ComposerDraftSnapshot>,
     /// User inputs queued while a turn is in progress.
@@ -72,6 +74,7 @@ impl InputQueueState {
     }
 
     pub(super) fn clear(&mut self) {
+        self.picker_input_release = None;
         self.startup_submission = None;
         self.recovered_queue = false;
         self.queued_user_messages.clear();

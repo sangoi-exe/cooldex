@@ -16,15 +16,27 @@ pub(super) struct PendingImageSubmission {
     pub(super) message: UserMessage,
     history_record: UserMessageHistoryRecord,
     source: UserMessageSource,
+    picker_origin: Option<PickerInputOrigin>,
     result: oneshot::Receiver<Result<Vec<UserInput>, String>>,
 }
 
 impl ChatWidget {
+    #[cfg(test)]
     pub(super) fn prepare_image_submission(
         &mut self,
         message: UserMessage,
         history_record: UserMessageHistoryRecord,
         source: UserMessageSource,
+    ) {
+        self.prepare_picker_image_submission(message, history_record, source, None);
+    }
+
+    pub(super) fn prepare_picker_image_submission(
+        &mut self,
+        message: UserMessage,
+        history_record: UserMessageHistoryRecord,
+        source: UserMessageSource,
+        picker_origin: Option<PickerInputOrigin>,
     ) {
         let id = uuid::Uuid::new_v4();
         let images = message.local_images.clone();
@@ -52,6 +64,7 @@ impl ChatWidget {
             message,
             history_record,
             source,
+            picker_origin,
             result,
         });
         self.refresh_pending_input_preview();
@@ -59,6 +72,28 @@ impl ChatWidget {
     }
 
     pub(crate) fn on_images_prepared(&mut self, id: uuid::Uuid) {
+        self.finish_images_prepared(id, None);
+    }
+
+    pub(crate) fn picker_image_origin(&self, id: uuid::Uuid) -> Option<&PickerInputOrigin> {
+        self.pending_image_submission
+            .as_ref()
+            .filter(|pending| pending.id == id)?
+            .picker_origin
+            .as_ref()
+    }
+
+    pub(crate) fn cancel_picker_image_submission(&mut self, id: uuid::Uuid) {
+        if self.picker_image_origin(id).is_some() {
+            self.cancel_image_submission();
+        }
+    }
+
+    pub(crate) fn finish_images_prepared(
+        &mut self,
+        id: uuid::Uuid,
+        ready: Option<&mut ReadyPickerInput>,
+    ) {
         let Some(mut pending) = self
             .pending_image_submission
             .take_if(|pending| pending.id == id)
@@ -71,12 +106,13 @@ impl ChatWidget {
             .unwrap_or_else(|error| Err(format!("Failed to prepare images: {error}")))
         {
             Ok(images) => {
-                let (accepted, _) = self.submit_user_message_with_prepared_images(
+                let (accepted, _) = self.submit_user_message_for_picker(
                     pending.message,
                     pending.history_record,
                     ShellEscapePolicy::Disallow,
                     pending.source,
                     Some(images),
+                    ready,
                 );
                 if !accepted {
                     self.input_queue.recovered_queue |=
@@ -99,10 +135,15 @@ impl ChatWidget {
 
     pub(super) fn requeue_image_submission(&mut self) {
         if let Some(pending) = self.pending_image_submission.take() {
+            let picker_held = pending.picker_origin.is_some();
+            if let Some(origin) = pending.picker_origin.as_ref() {
+                self.retain_picker_release_for_requeue(origin);
+            }
             self.input_queue
                 .queued_user_messages
                 .push_front(QueuedUserMessage {
                     source: pending.source,
+                    picker_held,
                     ..QueuedUserMessage::new(pending.message, QueuedInputAction::Literal)
                 });
             self.input_queue

@@ -11,12 +11,14 @@ use std::collections::VecDeque;
 use std::ops::Deref;
 use std::path::PathBuf;
 
+use crate::backend_id::BackendId;
 use crate::bottom_pane::LocalImageAttachment;
 use crate::bottom_pane::MentionBinding;
 use crate::bottom_pane::QueuedInputAction;
 use codex_app_server_protocol::ImageReference;
 use codex_app_server_protocol::TextElement as AppServerTextElement;
 use codex_app_server_protocol::UserInput;
+use codex_protocol::ThreadId;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::config_types::ModeKind;
@@ -84,6 +86,7 @@ pub(super) struct QueuedUserMessage {
     pub(super) delivery: MessageDelivery,
     pub(super) pending_pastes: Vec<(String, String)>,
     pub(super) source: UserMessageSource,
+    pub(super) picker_held: bool,
 }
 
 impl QueuedUserMessage {
@@ -95,12 +98,54 @@ impl QueuedUserMessage {
             delivery: MessageDelivery::Unsent,
             pending_pastes: Vec::new(),
             source: UserMessageSource::Prompt,
+            picker_held: false,
         }
     }
 
     pub(super) fn into_user_message(self) -> UserMessage {
         self.user_message
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct PickerInputOrigin {
+    pub(crate) backend_id: BackendId,
+    pub(crate) thread_id: ThreadId,
+    pub(crate) model: String,
+    pub(crate) mode: ModeKind,
+    pub(crate) effort: Option<ReasoningEffortConfig>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum PickerInputKind {
+    Initial,
+    Queued,
+}
+
+/// Tracks only input held when the picker choice was confirmed.
+#[derive(Debug, Clone, PartialEq)]
+pub(super) struct PickerInputRelease {
+    pub(super) origin: PickerInputOrigin,
+    pub(super) initial: bool,
+    pub(super) rejected: usize,
+}
+
+pub(super) fn hold_picker_input(
+    origin: PickerInputOrigin,
+    initial: bool,
+    rejected: usize,
+    queued: &mut VecDeque<QueuedUserMessage>,
+) -> Option<PickerInputRelease> {
+    for message in queued.iter_mut() {
+        message.picker_held = matches!(message.delivery, MessageDelivery::Unsent);
+    }
+    (initial || rejected > 0 || queued.iter().any(|message| message.picker_held)).then_some(
+        PickerInputRelease {
+            origin,
+            initial,
+            rejected,
+        },
+    )
 }
 
 impl From<UserMessage> for QueuedUserMessage {
@@ -151,6 +196,7 @@ pub(crate) struct ThreadInputState {
     pub(crate) pending_thread_settings:
         Option<codex_app_server_protocol::ThreadSettingsUpdatedNotification>,
     pub(super) initial_user_message: Option<UserMessage>,
+    pub(super) picker_input_release: Option<PickerInputRelease>,
     pub(super) startup_submission: Option<crate::bottom_pane::ComposerDraftSnapshot>,
     pub(super) composer: Option<ThreadComposerState>,
     pub(super) safety_buffering_prompt: Option<UserMessage>,
@@ -854,6 +900,15 @@ impl ChatWidget {
 }
 
 impl ThreadInputState {
+    pub(crate) fn hold_picker_input(&mut self, origin: PickerInputOrigin, release_initial: bool) {
+        self.picker_input_release = hold_picker_input(
+            origin,
+            release_initial && self.initial_user_message.is_some(),
+            self.rejected_steers_queue.len(),
+            &mut self.queued_user_messages,
+        );
+    }
+
     // Merge-safety anchor: a confirmed picker baseline must survive parked input restoration.
     pub(crate) fn apply_confirmed_model_selection(
         &mut self,

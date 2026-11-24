@@ -157,6 +157,39 @@ impl App {
             self.verify_managed_daemon().await;
         }
 
+        // Picker-held input is prepared and submitted on the same dispatcher stack as its origin check.
+        let event = match event {
+            AppEvent::ReleasePickerInput { origin, kind } => {
+                if app_server.backend_id() != origin.backend_id
+                    || self.active_thread_id != Some(origin.thread_id)
+                    || !self.chat_widget.picker_input_matches(&origin)
+                    || !self.can_settle_settings_selection()
+                {
+                    return Ok(AppRunControl::Continue);
+                }
+                let ready = self.chat_widget.prepare_picker_input(origin, kind);
+                self.apply_picker_effects(tui, app_server, ready.effects).await?;
+                let Some(op) = ready.op else { return Ok(AppRunControl::Continue); };
+                AppEvent::CodexOp(op)
+            }
+            AppEvent::ImagesPrepared(id) if self.chat_widget.picker_image_origin(id).is_some() => {
+                let origin = self.chat_widget.picker_image_origin(id).expect("checked picker image").clone();
+                if app_server.backend_id() != origin.backend_id || self.active_thread_id != Some(origin.thread_id) {
+                    return Ok(AppRunControl::Continue);
+                }
+                if !self.chat_widget.picker_origin_matches(&origin) {
+                    self.chat_widget.cancel_picker_image_submission(id);
+                    return Ok(AppRunControl::Continue);
+                }
+                let mut ready = crate::chatwidget::ReadyPickerInput { origin, effects: Vec::new(), op: None };
+                self.chat_widget.finish_images_prepared(id, Some(&mut ready));
+                self.apply_picker_effects(tui, app_server, ready.effects).await?;
+                let Some(op) = ready.op else { return Ok(AppRunControl::Continue); };
+                AppEvent::CodexOp(op)
+            }
+            event => event,
+        };
+
         // Keep the picker check and model update in one event without recursively polling this
         // large dispatcher on the TUI thread's stack.
         let (event, sparkle_model) = match event {
@@ -1193,6 +1226,7 @@ impl App {
             AppEvent::ImagesPrepared(id) => {
                 self.chat_widget.on_images_prepared(id);
             }
+            AppEvent::ReleasePickerInput { .. } => unreachable!("picker input was normalized before dispatch"),
             AppEvent::CodexOp(AppCommand::ListSkills { cwds, force_reload: true })
                 if self.awaiting_side_replay(tui)
                     && let Some(thread_id) = self.active_thread_id
@@ -4040,6 +4074,19 @@ impl App {
 
     // Merge-safety anchor: model confirmation settles synchronously on its displayed origin using the shared permission gates.
     pub(super) fn settle_settings_selection(&mut self, release_model_initial: bool) -> bool {
+        if !self.can_settle_settings_selection() {
+            return false;
+        }
+        self.chat_widget
+            .set_queue_autosend_suppressed(/*suppressed*/ false);
+        if release_model_initial {
+            self.chat_widget.submit_initial_user_message_if_pending();
+        }
+        self.chat_widget.maybe_send_next_queued_input();
+        true
+    }
+
+    fn can_settle_settings_selection(&self) -> bool {
         if self.chat_widget.permission_popup_pending
             || !self.chat_widget.no_modal_or_popup_active()
             || self.model_selection_pending_for_thread(self.chat_widget.thread_id())
@@ -4075,15 +4122,28 @@ impl App {
                 .as_ref()
                 .and_then(RuntimePermissionProfileOverride::turn_permission_profile),
         );
-        if turn_permissions_overrides(permissions_override, config.cwd.as_path()).is_ok() {
-            self.chat_widget
-                .set_queue_autosend_suppressed(/*suppressed*/ false);
-            if release_model_initial {
-                self.chat_widget.submit_initial_user_message_if_pending();
+        turn_permissions_overrides(permissions_override, config.cwd.as_path()).is_ok()
+    }
+
+    async fn apply_picker_effects(
+        &mut self,
+        tui: &mut tui::Tui,
+        app_server: &mut AppServerSession,
+        effects: Vec<crate::chatwidget::PickerReadyEffect>,
+    ) -> Result<()> {
+        for effect in effects {
+            match effect {
+                crate::chatwidget::PickerReadyEffect::History(
+                    crate::chatwidget::PickerHistoryEffect::Cell(cell),
+                ) => self.insert_history_cell(tui, cell),
+                crate::chatwidget::PickerReadyEffect::History(
+                    crate::chatwidget::PickerHistoryEffect::CommitPendingUsage,
+                ) => self.insert_pending_usage_output_if_ready(tui),
+                crate::chatwidget::PickerReadyEffect::SettingsUpdate { thread_id, op } => {
+                    self.submit_thread_op(app_server, thread_id, op).await?;
+                }
             }
-            self.chat_widget.maybe_send_next_queued_input();
-            return true;
         }
-        false
+        Ok(())
     }
 }

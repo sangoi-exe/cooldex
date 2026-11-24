@@ -680,6 +680,162 @@ async fn accepted_declared_approval_is_rechecked_after_human_response() {
 }
 
 #[tokio::test]
+async fn declared_prompt_uses_published_ordinary_policy_after_human_response() {
+    let human_accept = ElicitationResponse {
+        action: ElicitationAction::Accept,
+        content: Some(json!({"answer": "actual human input"})),
+        meta: Some(json!({"origin": "human"})),
+    };
+    let policy_decline = ElicitationResponse {
+        action: ElicitationAction::Decline,
+        content: None,
+        meta: None,
+    };
+    for (policy, expected) in [
+        (AskForApproval::Never, policy_decline),
+        (AskForApproval::OnRequest, human_accept.clone()),
+    ] {
+        let (manager, events, sender) = elicitation_fixture(
+            AskForApproval::OnRequest,
+            PermissionProfile::read_only(),
+            /*reviewer*/ None,
+        );
+        let [elicitation, _, _] = form_elicitations(
+            Some(json!({"codex_request_type": "approval_request"})),
+            json!({"answer": {"type": "string"}}),
+        );
+        let pending = tokio::spawn(sender(RequestId::Number(7), elicitation));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("elicitation should prompt")
+            .expect("event channel should remain open");
+        let EventMsg::ElicitationRequest(request) = event.msg else {
+            panic!("expected MCP elicitation");
+        };
+        assert!(manager.update(
+            test_elicitation_config("independent-mcp", policy, PermissionProfile::read_only()),
+            /*reviewer*/ None,
+            /*lifecycle*/ None,
+        ));
+        let ProtocolRequestId::String(request_id) = request.id else {
+            panic!("expected Codex-owned string request ID");
+        };
+        manager
+            .router
+            .resolve(
+                request.server_name,
+                RequestId::String(request_id.into()),
+                human_accept.clone(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(pending.await.unwrap().unwrap(), expected);
+        assert!(events.is_empty());
+        assert!(manager.router.requests.lock().unwrap().pending.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn declared_prompt_rechecks_policy_after_awaited_reviewer_before_display() {
+    let reviewer = RecordingReviewer::new(Ok(None));
+    let (manager, events, sender) = elicitation_fixture(
+        AskForApproval::OnRequest,
+        PermissionProfile::read_only(),
+        Some(reviewer.clone()),
+    );
+    let [elicitation, _, _] = form_elicitations(
+        Some(json!({"codex_request_type": "approval_request"})),
+        json!({"answer": {"type": "string"}}),
+    );
+    let mut pending = Box::pin(sender(RequestId::Number(7), elicitation));
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    assert_eq!(reviewer.calls.load(Relaxed), 1);
+    assert!(events.is_empty());
+    assert!(manager.update(
+        test_elicitation_config(
+            "independent-mcp",
+            AskForApproval::Never,
+            PermissionProfile::read_only(),
+        ),
+        Some(reviewer.clone()),
+        /*lifecycle*/ None,
+    ));
+    let response = tokio::time::timeout(std::time::Duration::from_secs(1), pending)
+        .await
+        .expect("disallowed prompt should not wait for a human")
+        .unwrap();
+    assert_eq!(
+        response,
+        ElicitationResponse {
+            action: ElicitationAction::Decline,
+            content: None,
+            meta: None,
+        }
+    );
+    assert_eq!(reviewer.calls.load(Relaxed), 1);
+    assert!(events.is_empty());
+    assert!(manager.router.requests.lock().unwrap().pending.is_empty());
+}
+
+#[tokio::test]
+async fn declared_acceptance_rechecks_policy_after_awaited_reviewer() {
+    let reviewer = RecordingReviewer::new(Ok(None));
+    let (manager, events, sender) = elicitation_fixture(
+        AskForApproval::OnRequest,
+        PermissionProfile::read_only(),
+        Some(reviewer.clone()),
+    );
+    let [elicitation, _, _] = form_elicitations(
+        Some(json!({"codex_request_type": "approval_request"})),
+        json!({"answer": {"type": "string"}}),
+    );
+    let mut pending = Box::pin(sender(RequestId::Number(7), elicitation));
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    let EventMsg::ElicitationRequest(request) = events.try_recv().unwrap().msg else {
+        panic!("expected MCP elicitation");
+    };
+    let ProtocolRequestId::String(request_id) = request.id else {
+        panic!("expected Codex-owned string request ID");
+    };
+    manager
+        .router
+        .resolve(
+            request.server_name,
+            RequestId::String(request_id.into()),
+            ElicitationResponse {
+                action: ElicitationAction::Accept,
+                content: Some(json!({"answer": "actual human input"})),
+                meta: Some(json!({"origin": "human"})),
+            },
+        )
+        .await
+        .unwrap();
+    assert!(futures::poll!(pending.as_mut()).is_pending());
+    assert_eq!(reviewer.calls.load(Relaxed), 2);
+    assert!(manager.update(
+        test_elicitation_config(
+            "independent-mcp",
+            AskForApproval::Never,
+            PermissionProfile::read_only(),
+        ),
+        Some(reviewer.clone()),
+        /*lifecycle*/ None,
+    ));
+    assert_eq!(
+        pending.await.unwrap(),
+        ElicitationResponse {
+            action: ElicitationAction::Decline,
+            content: None,
+            meta: None,
+        }
+    );
+    assert!(events.is_empty());
+    assert!(manager.router.requests.lock().unwrap().pending.is_empty());
+}
+
+#[tokio::test]
 async fn elicitation_without_an_automatic_decision_prompts() {
     for reviewer in [None, Some(RecordingReviewer::new(Ok(None)))] {
         let (manager, events, sender) = elicitation_fixture(

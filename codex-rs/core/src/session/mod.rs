@@ -243,6 +243,7 @@ use crate::config::StartedNetworkProxy;
 use crate::config::resolve_web_search_mode_for_turn;
 use crate::context_manager::ContextManager;
 use crate::context_manager::HistoryReplacement;
+use crate::thread_manager::RevertReplacement;
 use crate::thread_rollout_truncation::initial_history_has_prior_user_turns;
 use codex_config::CONFIG_TOML_FILE;
 use codex_config::ConfigLayerSource;
@@ -1815,6 +1816,11 @@ impl Session {
     }
 
     async fn record_initial_history(&self, conversation_history: InitialHistory) {
+        let emit_resumed_settings_checkpoint = self
+            .services
+            .thread_extension_data
+            .remove::<RevertReplacement>()
+            .is_none();
         let (is_subagent, is_paginated_subagent) = {
             let state = self.state.lock().await;
             let session_configuration = &state.session_configuration;
@@ -1921,8 +1927,11 @@ impl Session {
                     }
                     _ => None,
                 });
-                // Merge-safety anchor: a metadata-only resume must not turn an unavailable startup default into historical fact.
-                if can_checkpoint && persisted_settings != Some(&current_settings) {
+                // Merge-safety anchor: a resume must not checkpoint an unavailable default or a revert replacement's intermediate settings.
+                if emit_resumed_settings_checkpoint
+                    && can_checkpoint
+                    && persisted_settings != Some(&current_settings)
+                {
                     let _ = self
                         .persist_rollout_items(&[RolloutItem::EventMsg(
                             EventMsg::ThreadSettingsApplied(ThreadSettingsAppliedEvent {

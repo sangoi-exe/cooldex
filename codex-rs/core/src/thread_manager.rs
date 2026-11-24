@@ -344,6 +344,9 @@ pub struct StartThreadOptions {
     pub disabled_plugin_ids: Option<Vec<String>>,
 }
 
+// Merge-safety anchor: revert replacements carry a startup-only marker so intermediate settings are not checkpointed before restoration.
+pub(crate) struct RevertReplacement;
+
 /// A private, non-sharing provider also detaches a resumed root from its previous live provider.
 struct InheritedThreadInstructions(Instructions);
 
@@ -359,6 +362,12 @@ impl ThreadInstructionsProvider for InheritedThreadInstructions {
 }
 
 impl StartThreadOptions {
+    /// Skip the intermediate resume checkpoint; the caller restores settings and decides whether to checkpoint them.
+    pub fn for_revert_replacement(mut self) -> Self {
+        self.thread_extension_init.insert(RevertReplacement);
+        self
+    }
+
     /// Use the spawning thread's applied text in place of the destination's live thread provider.
     /// An empty text clears the thread contribution. Supply it again on cold resume.
     pub fn set_inherited_thread_instructions(&mut self, instructions: Instructions) {

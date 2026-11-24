@@ -716,15 +716,41 @@ impl ChatWidget {
     }
 
     pub(crate) fn set_collaboration_mask_from_user_action(&mut self, mask: CollaborationModeMask) {
-        self.set_collaboration_mask(mask);
-        self.submit_collaboration_mode_settings_update();
+        self.set_collaboration_mask_from_user_action_for_picker(mask, None);
+    }
+
+    // Merge-safety anchor: a picker-released Plan turn keeps its mode update ahead of the turn.
+    pub(super) fn set_collaboration_mask_from_user_action_for_picker(
+        &mut self,
+        mask: CollaborationModeMask,
+        mut ready: Option<&mut ReadyPickerInput>,
+    ) {
+        self.set_collaboration_mask_for_picker(mask, ready.as_deref_mut());
+        if let Some((thread_id, op)) = self.collaboration_mode_settings_update() {
+            if let Some(ready) = ready {
+                ready
+                    .effects
+                    .push(PickerReadyEffect::SettingsUpdate { thread_id, op });
+            } else {
+                self.app_event_tx
+                    .send(AppEvent::SubmitThreadOp { thread_id, op });
+            }
+        }
     }
 
     /// Update the active collaboration mask.
     ///
     /// When collaboration modes are enabled and a preset is selected,
     /// the current mode is attached to submissions as `Op::UserTurn { collaboration_mode: Some(...) }`.
-    pub(crate) fn set_collaboration_mask(&mut self, mut mask: CollaborationModeMask) {
+    pub(crate) fn set_collaboration_mask(&mut self, mask: CollaborationModeMask) {
+        self.set_collaboration_mask_for_picker(mask, None);
+    }
+
+    fn set_collaboration_mask_for_picker(
+        &mut self,
+        mut mask: CollaborationModeMask,
+        ready: Option<&mut ReadyPickerInput>,
+    ) {
         if !self.collaboration_modes_enabled() {
             return;
         }
@@ -757,18 +783,25 @@ impl ChatWidget {
             message.push_str(" for ");
             message.push_str(next_mode.display_name());
             message.push_str(" mode.");
-            self.add_info_message(message, /*hint*/ None);
+            if let Some(ready) = ready {
+                let cell = Box::new(history_cell::new_info_event(message, /*hint*/ None));
+                ready.effects.extend(
+                    self.prepare_boxed_history(cell)
+                        .into_iter()
+                        .map(PickerReadyEffect::History),
+                );
+                self.request_redraw();
+            } else {
+                self.add_info_message(message, /*hint*/ None);
+            }
         }
         self.request_redraw();
     }
 
-    fn submit_collaboration_mode_settings_update(&self) {
-        let Some(thread_id) = self.thread_id else {
-            return;
-        };
-        self.app_event_tx.send(AppEvent::SubmitThreadOp {
-            thread_id,
-            op: AppCommand::override_turn_context(
+    fn collaboration_mode_settings_update(&self) -> Option<(ThreadId, AppCommand)> {
+        Some((
+            self.thread_id?,
+            AppCommand::override_turn_context(
                 /*cwd*/ None,
                 /*approval_policy*/ None,
                 /*approvals_reviewer*/ None,
@@ -780,6 +813,6 @@ impl ChatWidget {
                 /*service_tier*/ None,
                 Some(self.effective_collaboration_mode()),
             ),
-        });
+        ))
     }
 }

@@ -6,131 +6,69 @@ use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use crossterm::event::KeyCode;
 use pretty_assertions::assert_eq;
 
-#[tokio::test]
-async fn combined_picker_keeps_restored_queue_until_live_confirmation() -> Result<()> {
-    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
-    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    let started = server.start_thread(&app.config).await?;
+// Exercise real app-event dispatch with navigation queued ahead of the confirmed release.
+async fn picker_release_stays_with_origin(
+    offscreen_confirmation: bool,
+    queued_plan: bool,
+) -> Result<()> {
+    let queued_text = if queued_plan {
+        "/plan draft a small plan"
+    } else {
+        "queued for the origin"
+    };
+    let submitted_text = if queued_plan {
+        "draft a small plan"
+    } else {
+        queued_text
+    };
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    set_test_initial_prompt(&mut app, String::new());
+    app.chat_widget.initial_user_message = None;
+    let origin_cwd = app.config.codex_home.join("picker-origin");
+    let other_cwd = app.config.codex_home.join("picker-other");
+    std::fs::create_dir_all(&origin_cwd)?;
+    std::fs::create_dir_all(&other_cwd)?;
+    let mut origin_config = app.config.clone();
+    origin_config.cwd =
+        codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(&origin_cwd)?;
+    let mut other_config = app.config.clone();
+    other_config.cwd = codex_utils_absolute_path::AbsolutePathBuf::from_absolute_path(&other_cwd)?;
+    let (mut server, requests, proxy) = session_lifecycle_requests::start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
+    let (mut other_backend, other_requests, other_proxy) =
+        session_lifecycle_requests::start_recording_app_server(
+            &app.config,
+            /*blocked_thread_list*/ None,
+            /*failed_thread_name*/ None,
+        )
+        .await?;
+    let started = server.start_thread(&origin_config).await?;
     let thread_id = started.session.thread_id;
+    let other = server.start_thread(&other_config).await?.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    while events.try_recv().is_ok() {}
-    while ops.try_recv().is_ok() {}
-
+    app.chat_widget.set_collaboration_mask(
+        collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
+    );
     app.chat_widget
-        .set_queue_autosend_suppressed(/*suppressed*/ true);
-    app.chat_widget
-        .restore_user_message_to_composer("queued for selected model".into());
-    app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    assert_eq!(
-        app.chat_widget.queued_user_message_texts(),
-        vec!["queued for selected model"]
-    );
-    Box::pin(app.handle_event(
-        &mut tui,
-        &mut server,
-        AppEvent::ApplyModelSelection {
-            model: "gpt-5.6-terra".into(),
-            effort: Some(ReasoningEffortConfig::High),
-        },
-    ))
-    .await?;
-    assert!(app.pending_model_default_selection.is_some());
-    app.handle_event(&mut tui, &mut server, AppEvent::SettingsSelectionClosed)
-        .await?;
-    while let Ok(event) = events.try_recv() {
-        if matches!(event, AppEvent::SettingsSelectionSettled) {
-            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
-        }
-    }
-    assert!(
-        ops.try_recv().is_err(),
-        "picker close must not drain the queue"
-    );
-
-    app.store_active_thread_receiver().await;
-    app.active_thread_id = None;
-    let other = ThreadId::new();
-    app.ensure_thread_channel(other);
-    app.activate_thread_channel(other).await;
-    app.chat_widget.handle_thread_session(test_thread_session(
-        other,
-        test_path_buf("/tmp/other-thread"),
-    ));
-    app.store_active_thread_receiver().await;
-    app.active_thread_id = None;
-    let (receiver, snapshot) = app.activate_thread_for_replay(thread_id).await.unwrap();
-    app.active_thread_id = Some(thread_id);
-    app.active_thread_rx = Some(receiver);
-    app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ true);
-    assert_eq!(
-        app.chat_widget.queued_user_message_texts(),
-        vec!["queued for selected model"]
-    );
-    assert!(
-        std::iter::from_fn(|| ops.try_recv().ok()).all(|op| !matches!(op, Op::UserTurn { .. })),
-        "replay must not drain a pending origin"
-    );
-
+        .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::High));
+    app.sync_active_thread_plan_mode_reasoning_setting(&mut server)
+        .await;
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
     app.enqueue_thread_notification(
         thread_id,
         ServerNotification::ThreadSettingsUpdated(settings),
     )
     .await?;
-    let turn = next_user_turn_op(&mut ops);
-    while let Ok(event) = events.try_recv() {
-        if matches!(event, AppEvent::SettingsSelectionSettled) {
-            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
-        }
-    }
-    match turn {
-        Op::UserTurn {
-            items,
-            model,
-            effort,
-            collaboration_mode,
-            ..
-        } => {
-            assert_eq!(
-                items,
-                vec![UserInput::Text {
-                    text: "queued for selected model".into(),
-                    text_elements: Vec::new()
-                }]
-            );
-            assert_eq!(model, "gpt-5.6-terra");
-            assert_eq!(effort, Some(ReasoningEffortConfig::High));
-            let mode = collaboration_mode.expect("selected collaboration mode");
-            assert_eq!(mode.model(), "gpt-5.6-terra");
-            assert_eq!(mode.reasoning_effort(), Some(ReasoningEffortConfig::High));
-        }
-        other => panic!("expected queued user turn, got {other:?}"),
-    }
-    assert!(
-        std::iter::from_fn(|| ops.try_recv().ok()).all(|op| !matches!(op, Op::UserTurn { .. }))
-    );
-    server.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn offscreen_confirmation_waits_for_origin_replay_to_drain_queue() -> Result<()> {
-    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
-    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    let started = server.start_thread(&app.config).await?;
-    let thread_id = started.session.thread_id;
-    app.enqueue_primary_thread_session(started.session, started.turns)
-        .await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     while events.try_recv().is_ok() {}
-    while ops.try_recv().is_ok() {}
+
     app.chat_widget
         .set_queue_autosend_suppressed(/*suppressed*/ true);
-    app.chat_widget
-        .restore_user_message_to_composer("queued while parked".into());
-    app.chat_widget.handle_key_event(KeyCode::Enter.into());
     Box::pin(app.handle_event(
         &mut tui,
         &mut server,
@@ -141,68 +79,241 @@ async fn offscreen_confirmation_waits_for_origin_replay_to_drain_queue() -> Resu
     ))
     .await?;
     assert!(app.pending_model_default_selection.is_some());
-    app.store_active_thread_receiver().await;
-    app.active_thread_id = None;
-    let other = ThreadId::new();
-    app.ensure_thread_channel(other);
-    app.activate_thread_channel(other).await;
-    app.chat_widget.handle_thread_session(test_thread_session(
-        other,
-        test_path_buf("/tmp/other-thread"),
-    ));
-    let other_mode = app.chat_widget.effective_collaboration_mode();
-    while events.try_recv().is_ok() {}
+    if queued_plan {
+        assert!(app.chat_widget.queue_user_message_with_options(
+            queued_text.into(),
+            crate::bottom_pane::QueuedInputAction::ParseSlash,
+            Vec::new()
+        ));
+    } else {
+        app.chat_widget
+            .restore_user_message_to_composer(queued_text.into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    }
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        vec![queued_text]
+    );
+    Box::pin(app.handle_event(&mut tui, &mut server, AppEvent::SettingsSelectionSettled)).await?;
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        vec![queued_text]
+    );
+    assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
+
+    let mut exercised_other_backend = false;
+    if !offscreen_confirmation {
+        app.app_event_tx.send(AppEvent::SelectAgentThread(other));
+        drive_picker_events(
+            &mut app,
+            &mut events,
+            &mut tui,
+            &mut server,
+            &mut other_backend,
+            thread_id,
+            &mut exercised_other_backend,
+        )
+        .await?;
+        app.app_event_tx
+            .send(AppEvent::SelectAgentThread(thread_id));
+        drive_picker_events(
+            &mut app,
+            &mut events,
+            &mut tui,
+            &mut server,
+            &mut other_backend,
+            thread_id,
+            &mut exercised_other_backend,
+        )
+        .await?;
+        assert!(app.pending_model_default_selection.is_some());
+        assert_eq!(
+            app.chat_widget.queued_user_message_texts(),
+            vec![queued_text]
+        );
+        assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
+    }
+    app.app_event_tx.send(AppEvent::SelectAgentThread(other));
+    if offscreen_confirmation {
+        drive_picker_events(
+            &mut app,
+            &mut events,
+            &mut tui,
+            &mut server,
+            &mut other_backend,
+            thread_id,
+            &mut exercised_other_backend,
+        )
+        .await?;
+        assert_eq!(app.active_thread_id, Some(other));
+        // Use the overview representation here; the displayed-confirmation case uses the channel store.
+        let parked = app.thread_event_channels[&thread_id]
+            .store
+            .lock()
+            .await
+            .input_state
+            .take()
+            .expect("parked origin input");
+        app.agents_overview.input_states.insert(thread_id, parked);
+    }
     app.enqueue_thread_notification(
         thread_id,
         ServerNotification::ThreadSettingsUpdated(settings),
     )
     .await?;
     assert!(app.pending_model_default_selection.is_none());
-    assert_eq!(app.chat_widget.effective_collaboration_mode(), other_mode);
-    assert!(
-        std::iter::from_fn(|| ops.try_recv().ok()).all(|op| !matches!(op, Op::UserTurn { .. })),
-        "confirmation must not drain the displayed task"
-    );
-    assert!(
-        std::iter::from_fn(|| events.try_recv().ok())
-            .all(|event| !matches!(event, AppEvent::SettingsSelectionSettled))
-    );
+    drive_picker_events(
+        &mut app,
+        &mut events,
+        &mut tui,
+        &mut server,
+        &mut other_backend,
+        thread_id,
+        &mut exercised_other_backend,
+    )
+    .await?;
+    assert_eq!(app.active_thread_id, Some(other));
+    assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
+    assert!(session_lifecycle_requests::recorded_params(&requests, "turn/steer").is_empty());
+    assert!(app.transcript_cells.iter().all(|cell| {
+        !lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains(submitted_text)
+    }));
 
-    app.store_active_thread_receiver().await;
-    app.active_thread_id = None;
-    let (receiver, snapshot) = app.activate_thread_for_replay(thread_id).await.unwrap();
-    app.active_thread_id = Some(thread_id);
-    app.active_thread_rx = Some(receiver);
-    app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ true);
-    match next_user_turn_op(&mut ops) {
-        Op::UserTurn {
-            items,
-            model,
-            effort,
-            collaboration_mode,
-            ..
-        } => {
-            assert_eq!(
-                items,
-                vec![UserInput::Text {
-                    text: "queued while parked".into(),
-                    text_elements: Vec::new()
-                }]
-            );
-            assert_eq!(model, "gpt-5.6-terra");
-            assert_eq!(effort, Some(ReasoningEffortConfig::High));
-            let mode = collaboration_mode.expect("selected collaboration mode");
-            assert_eq!(mode.model(), "gpt-5.6-terra");
-            assert_eq!(mode.reasoning_effort(), Some(ReasoningEffortConfig::High));
-        }
-        other => panic!("expected queued user turn, got {other:?}"),
-    }
+    let requests_before_return = requests.lock().expect("request recorder lock").len();
+    app.app_event_tx
+        .send(AppEvent::SelectAgentThread(thread_id));
+    drive_picker_events(
+        &mut app,
+        &mut events,
+        &mut tui,
+        &mut server,
+        &mut other_backend,
+        thread_id,
+        &mut exercised_other_backend,
+    )
+    .await?;
+    assert_eq!(app.active_thread_id, Some(thread_id));
     assert!(
-        std::iter::from_fn(|| ops.try_recv().ok()).all(|op| !matches!(op, Op::UserTurn { .. }))
+        exercised_other_backend,
+        "the actual replay release was checked against the other backend"
+    );
+    assert!(session_lifecycle_requests::recorded_params(&other_requests, "turn/start").is_empty());
+    assert!(session_lifecycle_requests::recorded_params(&other_requests, "turn/steer").is_empty());
+    let turns = session_lifecycle_requests::recorded_params(&requests, "turn/start");
+    assert_eq!(turns.len(), 1);
+    if queued_plan {
+        let recorded = requests.lock().expect("request recorder lock");
+        let replay_requests = &recorded[requests_before_return..];
+        let turn_index = replay_requests
+            .iter()
+            .position(|request| request.method == "turn/start")
+            .expect("origin turn request");
+        let settings_index = replay_requests
+            .iter()
+            .position(|request| {
+                request.method == "thread/settings/update"
+                    && request.params.as_ref().is_some_and(|params| {
+                        params["threadId"] == thread_id.to_string()
+                            && params["collaborationMode"]["mode"] == "plan"
+                    })
+            })
+            .expect("queued Plan settings update");
+        assert!(
+            settings_index < turn_index,
+            "queued Plan settings must precede its turn"
+        );
+    }
+    assert!(session_lifecycle_requests::recorded_params(&requests, "turn/steer").is_empty());
+    let turn: codex_app_server_protocol::TurnStartParams =
+        serde_json::from_value(turns[0].clone())?;
+    assert_eq!(turn.thread_id, thread_id.to_string());
+    assert_eq!(turn.cwd.as_deref(), Some(origin_cwd.as_path()));
+    assert_eq!(turn.model.as_deref(), Some("gpt-5.6-terra"));
+    assert_eq!(turn.effort, Some(ReasoningEffortConfig::High));
+    assert_eq!(
+        turn.input,
+        vec![UserInput::Text {
+            text: submitted_text.into(),
+            text_elements: Vec::new()
+        }]
+    );
+    let mode = turn.collaboration_mode.expect("confirmed Plan mode");
+    assert_eq!(mode.mode, codex_protocol::config_types::ModeKind::Plan);
+    assert_eq!(mode.model(), "gpt-5.6-terra");
+    assert_eq!(mode.reasoning_effort(), Some(ReasoningEffortConfig::High));
+    assert_eq!(
+        app.transcript_cells
+            .iter()
+            .filter(
+                |cell| lines_to_single_string(&cell.display_lines(/*width*/ 100))
+                    .contains(submitted_text)
+            )
+            .count(),
+        1
     );
     server.shutdown().await?;
+    other_backend.shutdown().await?;
+    proxy.await??;
+    other_proxy.await??;
     Ok(())
+}
+
+async fn drive_picker_events(
+    app: &mut App,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+    tui: &mut crate::tui::Tui,
+    server: &mut AppServerSession,
+    other_backend: &mut AppServerSession,
+    origin_thread: ThreadId,
+    exercised_other_backend: &mut bool,
+) -> Result<()> {
+    let mut handled = 0;
+    while let Ok(event) = events.try_recv() {
+        handled += 1;
+        assert!(handled < 256, "picker event queue did not settle");
+        if let AppEvent::ReleasePickerInput { origin, kind } = &event
+            && app.active_thread_id == Some(origin_thread)
+            && !*exercised_other_backend
+        {
+            Box::pin(app.handle_event(
+                tui,
+                other_backend,
+                AppEvent::ReleasePickerInput {
+                    origin: origin.clone(),
+                    kind: *kind,
+                },
+            ))
+            .await?;
+            *exercised_other_backend = true;
+        }
+        Box::pin(app.handle_event(tui, server, event)).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn combined_picker_keeps_restored_queue_until_live_confirmation() -> Result<()> {
+    picker_release_stays_with_origin(
+        /*offscreen_confirmation*/ false, /*queued_plan*/ false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn offscreen_confirmation_waits_for_origin_replay_to_drain_queue() -> Result<()> {
+    picker_release_stays_with_origin(
+        /*offscreen_confirmation*/ true, /*queued_plan*/ false,
+    )
+    .await
+}
+
+#[tokio::test]
+async fn queued_plan_picker_release_uses_origin_dispatch() -> Result<()> {
+    picker_release_stays_with_origin(
+        /*offscreen_confirmation*/ false, /*queued_plan*/ true,
+    )
+    .await
 }
 
 #[tokio::test]

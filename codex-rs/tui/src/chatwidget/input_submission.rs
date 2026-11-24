@@ -63,14 +63,18 @@ impl ChatWidget {
         drain
     }
 
-    pub(super) fn submit_queued_shell_prompt(&mut self, user_message: UserMessage) -> QueueDrain {
+    pub(super) fn submit_queued_shell_prompt(
+        &mut self,
+        user_message: UserMessage,
+        ready: Option<&mut ReadyPickerInput>,
+    ) -> QueueDrain {
         match user_message.text.strip_prefix('!') {
             Some(command) => {
                 let history_text = user_message.text.clone();
                 self.submit_shell_command_with_history(command, &history_text)
             }
             None => {
-                self.submit_user_message(user_message);
+                self.submit_prompt_for_picker(user_message, ShellEscapePolicy::Allow, ready);
                 QueueDrain::Stop
             }
         }
@@ -80,6 +84,22 @@ impl ChatWidget {
         let _accepted = self.submit_user_message_with_history_record(
             user_message,
             UserMessageHistoryRecord::UserMessageText,
+        );
+    }
+
+    pub(super) fn submit_prompt_for_picker(
+        &mut self,
+        user_message: UserMessage,
+        shell_escape_policy: ShellEscapePolicy,
+        ready: Option<&mut ReadyPickerInput>,
+    ) {
+        self.submit_user_message_for_picker(
+            user_message,
+            UserMessageHistoryRecord::UserMessageText,
+            shell_escape_policy,
+            UserMessageSource::Prompt,
+            None,
+            ready,
         );
     }
 
@@ -156,6 +176,25 @@ impl ChatWidget {
         source: UserMessageSource,
         prepared_images: Option<Vec<UserInput>>,
     ) -> (bool, Option<AppCommand>) {
+        self.submit_user_message_for_picker(
+            user_message,
+            history_record,
+            shell_escape_policy,
+            source,
+            prepared_images,
+            None,
+        )
+    }
+
+    pub(super) fn submit_user_message_for_picker(
+        &mut self,
+        user_message: UserMessage,
+        history_record: UserMessageHistoryRecord,
+        shell_escape_policy: ShellEscapePolicy,
+        source: UserMessageSource,
+        prepared_images: Option<Vec<UserInput>>,
+        mut ready: Option<&mut ReadyPickerInput>,
+    ) -> (bool, Option<AppCommand>) {
         self.bottom_pane.dismiss_composer_sparkle();
         if self.has_misalignment_policy_violation() {
             return (false, None);
@@ -165,6 +204,9 @@ impl ChatWidget {
             || self.pending_image_submission.is_some()
             || self.safety_recourse.is_some()
         {
+            if let Some(ready) = ready.as_ref() {
+                self.retain_picker_release_for_requeue(&ready.origin);
+            }
             let model_prompt = source == UserMessageSource::Prompt
                 && (shell_escape_policy == ShellEscapePolicy::Disallow
                     || !user_message.text.starts_with('!'));
@@ -179,6 +221,7 @@ impl ChatWidget {
                 QueuedUserMessage {
                     source,
                     prepared_images,
+                    picker_held: ready.is_some(),
                     ..QueuedUserMessage::new(
                         user_message,
                         match shell_escape_policy {
@@ -198,6 +241,9 @@ impl ChatWidget {
             return (true, None);
         }
         if !self.is_session_configured() {
+            if let Some(ready) = ready.as_ref() {
+                self.retain_picker_release_for_requeue(&ready.origin);
+            }
             let model_prompt = source == UserMessageSource::Prompt
                 && (shell_escape_policy == ShellEscapePolicy::Disallow
                     || !user_message.text.starts_with('!'));
@@ -206,6 +252,7 @@ impl ChatWidget {
                 .queued_user_messages
                 .push_front(QueuedUserMessage {
                     source,
+                    picker_held: ready.is_some(),
                     ..QueuedUserMessage::from(user_message)
                 });
             self.input_queue
@@ -278,7 +325,15 @@ impl ChatWidget {
         if let Some(prepared_images) = prepared_images {
             items.extend(prepared_images);
         } else if self.snapshot_local_images && !local_images.is_empty() {
-            self.prepare_image_submission(
+            let picker_origin = ready.as_ref().map(|ready| {
+                let mut origin = ready.origin.clone();
+                let mode = self.effective_collaboration_mode();
+                origin.model = mode.model().to_string();
+                origin.mode = mode.mode;
+                origin.effort = mode.reasoning_effort();
+                origin
+            });
+            self.prepare_picker_image_submission(
                 UserMessage {
                     text,
                     local_images,
@@ -288,6 +343,7 @@ impl ChatWidget {
                 },
                 history_record,
                 source,
+                picker_origin,
             );
             return (true, None);
         } else {
@@ -512,15 +568,29 @@ impl ChatWidget {
         let render_before_submit =
             render_in_history && matches!(&self.codex_op_target, CodexOpTarget::AppEvent);
         if render_before_submit {
-            self.on_user_message_display(
-                user_message_display_for_history(submitted_message.clone(), &history_record),
-                /*source*/ None,
-            );
+            let display =
+                user_message_display_for_history(submitted_message.clone(), &history_record);
+            if let Some(ready) = ready.as_deref_mut() {
+                ready.effects.extend(
+                    self.prepare_user_message_display(display, /*source*/ None)
+                        .into_iter()
+                        .map(PickerReadyEffect::History),
+                );
+            } else {
+                self.on_user_message_display(display, /*source*/ None);
+            }
         }
 
         // The app submits recourse turns directly to the verified fork.
-        if source != UserMessageSource::SafetyRecourse && !self.submit_op(op.clone()) {
-            return (false, None);
+        if source != UserMessageSource::SafetyRecourse {
+            if let Some(ready) = ready.as_deref_mut() {
+                if !self.prepare_op_for_submission(&op) {
+                    return (false, None);
+                }
+                ready.op = Some(op.clone());
+            } else if !self.submit_op(op.clone()) {
+                return (false, None);
+            }
         }
         if source != UserMessageSource::QuestionAnswer {
             self.bottom_pane.clear_pending_questions();

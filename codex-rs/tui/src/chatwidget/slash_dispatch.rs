@@ -23,6 +23,26 @@ enum SlashCommandDispatchSource {
     Queued,
 }
 
+enum QueuedSlash<'a> {
+    UserText,
+    Unknown(&'a str),
+    Bare(SlashCommandItem),
+    Inline {
+        command: SlashCommand,
+        rest: &'a str,
+        rest_offset: usize,
+    },
+}
+
+impl QueuedSlash<'_> {
+    fn submits_user_turn(&self) -> bool {
+        matches!(
+            self,
+            Self::UserText | Self::Bare(SlashCommandItem::Builtin(SlashCommand::Init))
+        ) || matches!(self, Self::Inline { command: SlashCommand::Plan, rest, .. } if !rest.trim().is_empty())
+    }
+}
+
 struct PreparedSlashCommandArgs {
     args: String,
     text_elements: Vec<TextElement>,
@@ -85,6 +105,13 @@ impl ChatWidget {
     }
 
     fn apply_plan_slash_command(&mut self) -> bool {
+        self.apply_plan_slash_command_for_picker(None)
+    }
+
+    fn apply_plan_slash_command_for_picker(
+        &mut self,
+        ready: Option<&mut ReadyPickerInput>,
+    ) -> bool {
         if !self.collaboration_modes_enabled() {
             self.add_info_message(
                 "Collaboration modes are disabled.".to_string(),
@@ -93,7 +120,7 @@ impl ChatWidget {
             return false;
         }
         if let Some(mask) = collaboration_modes::plan_mask(self.model_catalog.as_ref()) {
-            self.set_collaboration_mask_from_user_action(mask);
+            self.set_collaboration_mask_from_user_action_for_picker(mask, ready);
             true
         } else {
             self.add_info_message(
@@ -165,6 +192,15 @@ impl ChatWidget {
         &mut self,
         cmd: SlashCommand,
         source: SlashCommandDispatchSource,
+    ) {
+        self.dispatch_command_from_source_for_picker(cmd, source, None);
+    }
+
+    fn dispatch_command_from_source_for_picker(
+        &mut self,
+        cmd: SlashCommand,
+        source: SlashCommandDispatchSource,
+        ready: Option<&mut ReadyPickerInput>,
     ) {
         if cmd != SlashCommand::Copy {
             self.transcript.last_status_copy_targets = None;
@@ -335,7 +371,11 @@ impl ChatWidget {
             }
             SlashCommand::Init => {
                 const INIT_PROMPT: &str = include_str!("../../assets/prompt_for_init_command.md");
-                self.submit_user_message(INIT_PROMPT.to_string().into());
+                self.submit_prompt_for_picker(
+                    INIT_PROMPT.to_string().into(),
+                    ShellEscapePolicy::Allow,
+                    ready,
+                );
             }
             SlashCommand::Compact => {
                 if self.blocks_direct_input {
@@ -783,6 +823,15 @@ impl ChatWidget {
         cmd: SlashCommand,
         prepared: PreparedSlashCommandArgs,
     ) {
+        self.dispatch_prepared_command_with_args_for_picker(cmd, prepared, None);
+    }
+
+    fn dispatch_prepared_command_with_args_for_picker(
+        &mut self,
+        cmd: SlashCommand,
+        prepared: PreparedSlashCommandArgs,
+        mut ready: Option<&mut ReadyPickerInput>,
+    ) {
         if cmd != SlashCommand::Copy {
             self.transcript.last_status_copy_targets = None;
         }
@@ -797,7 +846,7 @@ impl ChatWidget {
         } = prepared;
         let trimmed = args.trim();
         if trimmed.is_empty() {
-            self.dispatch_command_from_source(cmd, source);
+            self.dispatch_command_from_source_for_picker(cmd, source, ready);
             return;
         }
         match cmd {
@@ -942,7 +991,7 @@ impl ChatWidget {
                 );
             }
             SlashCommand::Plan if !trimmed.is_empty() => {
-                let plan_available = self.apply_plan_slash_command();
+                let plan_available = self.apply_plan_slash_command_for_picker(ready.as_deref_mut());
                 let mut user_message = self.prepared_inline_user_message(
                     args,
                     text_elements,
@@ -974,10 +1023,7 @@ impl ChatWidget {
                     self.reasoning_header = None;
                     self.reasoning_summary_parts.clear();
                     self.set_status_header(String::from("Working"));
-                    self.submit_user_message_with_shell_escape_policy(
-                        user_message,
-                        ShellEscapePolicy::Disallow,
-                    );
+                    self.submit_prompt_for_picker(user_message, ShellEscapePolicy::Disallow, ready);
                 } else {
                     self.queue_user_message_with_options(
                         user_message,
@@ -1130,119 +1176,117 @@ impl ChatWidget {
             SlashCommand::Pets if !trimmed.is_empty() => {
                 self.select_pet_by_id(args);
             }
-            _ => self.dispatch_command_from_source(cmd, source),
+            _ => self.dispatch_command_from_source_for_picker(cmd, source, ready),
         }
         if source == SlashCommandDispatchSource::Live && cmd != SlashCommand::Goal {
             self.bottom_pane.drain_pending_submission_state();
         }
     }
 
+    #[cfg(test)]
     pub(super) fn submit_queued_slash_prompt(
         &mut self,
         queued_message: QueuedUserMessage,
+    ) -> QueueDrain {
+        self.submit_queued_slash_prompt_for_picker(queued_message, None)
+    }
+
+    fn classify_queued_slash<'a>(&self, text: &'a str) -> QueuedSlash<'a> {
+        let Some((name, rest, rest_offset)) = parse_slash_name(text) else {
+            return QueuedSlash::UserText;
+        };
+        if name.contains('/') {
+            return QueuedSlash::UserText;
+        }
+        let service_tier_commands = self.current_model_service_tier_commands();
+        let Some(command) =
+            find_slash_command(name, self.builtin_command_flags(), &service_tier_commands)
+        else {
+            return QueuedSlash::Unknown(name);
+        };
+        if rest.is_empty() {
+            return QueuedSlash::Bare(command);
+        }
+        if !command.supports_inline_args() {
+            return QueuedSlash::UserText;
+        }
+        match command {
+            SlashCommandItem::Builtin(command) => QueuedSlash::Inline {
+                command,
+                rest,
+                rest_offset,
+            },
+            SlashCommandItem::ServiceTier(_) => QueuedSlash::UserText,
+        }
+    }
+
+    pub(super) fn queued_slash_submits_user_turn(&self, text: &str) -> bool {
+        self.classify_queued_slash(text).submits_user_turn()
+    }
+
+    pub(super) fn submit_queued_slash_prompt_for_picker(
+        &mut self,
+        queued_message: QueuedUserMessage,
+        ready: Option<&mut ReadyPickerInput>,
     ) -> QueueDrain {
         let QueuedUserMessage {
             user_message,
             pending_pastes,
             ..
         } = queued_message;
-        let UserMessage {
-            text,
-            local_images,
-            remote_image_urls,
-            text_elements,
-            mention_bindings,
-        } = user_message;
-        let Some((name, rest, rest_offset)) = parse_slash_name(&text) else {
-            self.submit_user_message(UserMessage {
-                text,
-                local_images,
-                remote_image_urls,
-                text_elements,
-                mention_bindings,
-            });
-            return QueueDrain::Stop;
-        };
-
-        if name.contains('/') {
-            self.submit_user_message(UserMessage {
-                text,
-                local_images,
-                remote_image_urls,
-                text_elements,
-                mention_bindings,
-            });
-            return QueueDrain::Stop;
+        match self.classify_queued_slash(&user_message.text) {
+            QueuedSlash::UserText => {
+                self.submit_prompt_for_picker(user_message, ShellEscapePolicy::Allow, ready);
+                QueueDrain::Stop
+            }
+            QueuedSlash::Unknown(name) => {
+                self.add_info_message(
+                    format!(r#"Unrecognized command '/{name}'. Type "/" for a list of supported commands."#),
+                    /*hint*/ None,
+                );
+                QueueDrain::Continue
+            }
+            QueuedSlash::Bare(SlashCommandItem::Builtin(cmd)) => {
+                self.dispatch_command_from_source_for_picker(
+                    cmd,
+                    SlashCommandDispatchSource::Queued,
+                    ready,
+                );
+                self.queued_command_drain_result(cmd)
+            }
+            QueuedSlash::Bare(SlashCommandItem::ServiceTier(command)) => {
+                self.handle_service_tier_command_dispatch(command);
+                QueueDrain::Continue
+            }
+            QueuedSlash::Inline {
+                command: cmd,
+                rest,
+                rest_offset,
+            } => {
+                let trimmed_start = rest.trim_start();
+                let leading_trimmed = rest.len().saturating_sub(trimmed_start.len());
+                let trimmed_rest = trimmed_start.trim_end();
+                let args_elements = Self::slash_command_args_elements(
+                    trimmed_rest,
+                    rest_offset + leading_trimmed,
+                    &user_message.text_elements,
+                );
+                self.dispatch_prepared_command_with_args_for_picker(
+                    cmd,
+                    PreparedSlashCommandArgs {
+                        args: trimmed_rest.to_string(),
+                        text_elements: args_elements,
+                        pending_pastes,
+                        local_images: user_message.local_images,
+                        remote_image_urls: user_message.remote_image_urls,
+                        mention_bindings: user_message.mention_bindings,
+                        source: SlashCommandDispatchSource::Queued,
+                    },
+                    ready,
+                );
+                self.queued_command_drain_result(cmd)
+            }
         }
-
-        let service_tier_commands = self.current_model_service_tier_commands();
-        let Some(command) =
-            find_slash_command(name, self.builtin_command_flags(), &service_tier_commands)
-        else {
-            self.add_info_message(
-                format!(
-                    r#"Unrecognized command '/{name}'. Type "/" for a list of supported commands."#
-                ),
-                /*hint*/ None,
-            );
-            return QueueDrain::Continue;
-        };
-
-        if rest.is_empty() {
-            return match command {
-                SlashCommandItem::Builtin(cmd) => {
-                    self.dispatch_command_from_source(cmd, SlashCommandDispatchSource::Queued);
-                    self.queued_command_drain_result(cmd)
-                }
-                SlashCommandItem::ServiceTier(command) => {
-                    self.handle_service_tier_command_dispatch(command);
-                    QueueDrain::Continue
-                }
-            };
-        }
-
-        if !command.supports_inline_args() {
-            self.submit_user_message(UserMessage {
-                text,
-                local_images,
-                remote_image_urls,
-                text_elements,
-                mention_bindings,
-            });
-            return QueueDrain::Stop;
-        }
-        let SlashCommandItem::Builtin(cmd) = command else {
-            self.submit_user_message(UserMessage {
-                text,
-                local_images,
-                remote_image_urls,
-                text_elements,
-                mention_bindings,
-            });
-            return QueueDrain::Stop;
-        };
-
-        let trimmed_start = rest.trim_start();
-        let leading_trimmed = rest.len().saturating_sub(trimmed_start.len());
-        let trimmed_rest = trimmed_start.trim_end();
-        let args_elements = Self::slash_command_args_elements(
-            trimmed_rest,
-            rest_offset + leading_trimmed,
-            &text_elements,
-        );
-        self.dispatch_prepared_command_with_args(
-            cmd,
-            PreparedSlashCommandArgs {
-                args: trimmed_rest.to_string(),
-                text_elements: args_elements,
-                pending_pastes,
-                local_images,
-                remote_image_urls,
-                mention_bindings,
-                source: SlashCommandDispatchSource::Queued,
-            },
-        );
-        self.queued_command_drain_result(cmd)
     }
 
     pub(super) fn builtin_command_flags(&self) -> BuiltinCommandFlags {

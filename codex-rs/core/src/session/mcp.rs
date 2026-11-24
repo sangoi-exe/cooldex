@@ -920,7 +920,7 @@ impl Session {
     }
 }
 
-// Merge-safety anchor: MCP elicitations retain registered account policy and refuse required unavailable review without replacing independent policy or human routing.
+// Merge-safety anchor: declared MCP approvals use registered issuer policy, never unrelated turns; independent acceptance and user-owned CUA retain distinct authority and mandatory review.
 async fn review_mcp_elicitation(
     session: Arc<Session>,
     request: ElicitationReviewRequest,
@@ -950,9 +950,7 @@ async fn review_mcp_elicitation(
     let active_issuer = active_turn.as_ref().filter(|(turn, _)| {
         approval_context
             .as_ref()
-            .map_or(call_id.is_none(), |context| {
-                Arc::ptr_eq(turn, context.review_context.turn())
-            })
+            .is_some_and(|context| Arc::ptr_eq(turn, context.review_context.turn()))
     });
     // Independent elicitations retain their existing active-turn shortcut behavior.
     let active_for_flow = if declared_approval {
@@ -1043,7 +1041,7 @@ async fn review_mcp_elicitation(
             .permissions
             .effective_permission_profile(),
     );
-    if empty_form && (user_cua_execution || initial_full_access) {
+    if empty_form && (user_cua_execution || (!declared_approval && initial_full_access)) {
         if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
             return Ok(Some(mcp_elicitation_response(
                 ElicitationAction::Cancel,

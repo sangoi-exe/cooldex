@@ -40,6 +40,7 @@ use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_features::Feature;
+use codex_protocol::ThreadId;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
@@ -428,6 +429,176 @@ async fn thread_revert_preserves_fork_cutoff_after_cold_resume() -> Result<()> {
             (Some(parent.id.as_str()), Some(expected_cutoff))
         );
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn rejected_paginated_revert_preserves_accepted_settings_after_cold_resume() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    let initial_workspace = TempDir::new()?;
+    let initial_cwd =
+        AbsolutePathBuf::from_absolute_path(initial_workspace.path().canonicalize()?)?;
+    let updated_workspace = TempDir::new()?;
+    let saved_cwd = AbsolutePathBuf::from_absolute_path(updated_workspace.path().canonicalize()?)?;
+    let extra_workspace = TempDir::new()?;
+    let saved_roots = vec![
+        saved_cwd.clone(),
+        AbsolutePathBuf::from_absolute_path(extra_workspace.path().canonicalize()?)?,
+    ];
+    MockResponsesConfig::new(&server.uri())
+        .with_model("gpt-5.5")
+        .write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build()
+        .await?;
+    initialize_experimental(&mut mcp).await?;
+    let ThreadStartResponse { thread, .. } = mcp
+        .request(|request_id| ClientRequest::ThreadStart {
+            request_id,
+            params: ThreadStartParams {
+                history_mode: Some(ThreadHistoryMode::Paginated),
+                model: Some("gpt-5.5".to_string()),
+                approvals_reviewer: Some(ApprovalsReviewer::User),
+                cwd: Some(initial_cwd.as_path().to_string_lossy().into_owned()),
+                runtime_workspace_roots: Some(vec![initial_cwd]),
+                ..Default::default()
+            },
+        })
+        .await?;
+    let path = thread.path.clone().expect("thread rollout path");
+    let mut turn_ids = Vec::new();
+    for (text, update_settings) in [("first", false), ("second", true)] {
+        let completed = mcp
+            .start_turn_and_wait_for_completion(TurnStartParams {
+                thread_id: thread.id.clone(),
+                cwd: update_settings.then(|| saved_cwd.as_path().to_path_buf()),
+                runtime_workspace_roots: update_settings.then(|| saved_roots.clone()),
+                input: vec![UserInput::Text {
+                    text: text.to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            })
+            .await?;
+        assert_eq!(completed.turn.status, TurnStatus::Completed);
+        turn_ids.push(completed.turn.id);
+    }
+
+    // A warm paginated resume with turns flushes the accepted settings before the edit.
+    let baseline: ThreadResumeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                exclude_turns: false,
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(baseline.model, "gpt-5.5");
+    assert_eq!(baseline.approvals_reviewer, ApprovalsReviewer::User);
+    assert_eq!(baseline.cwd, saved_cwd);
+    assert_eq!(baseline.runtime_workspace_roots, saved_roots);
+    assert_eq!(
+        baseline
+            .thread
+            .turns
+            .iter()
+            .map(|turn| &turn.id)
+            .collect::<Vec<_>>(),
+        turn_ids.iter().collect::<Vec<_>>()
+    );
+
+    let thread_id = ThreadId::from_string(&thread.id)?;
+    let owned_settings = |items: Vec<RolloutItem>| {
+        items
+            .into_iter()
+            .filter_map(|item| match item {
+                RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
+                    if event.thread_id == Some(thread_id) =>
+                {
+                    Some(event.thread_settings)
+                }
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let (items, _, parse_errors) = RolloutRecorder::load_rollout_items(&path).await?;
+    assert_eq!(parse_errors, 0);
+    let before = owned_settings(items);
+    let accepted = before.last().expect("accepted settings checkpoint");
+    assert_eq!(accepted.cwd, saved_cwd);
+    assert_eq!(
+        accepted.runtime_workspace_roots.as_ref(),
+        Some(&saved_roots)
+    );
+
+    let request_id = mcp
+        .send_raw_request(
+            "thread/revert",
+            Some(serde_json::to_value(ThreadRevertParams {
+                thread_id: thread.id.clone(),
+                before_turn_id: "missing-turn".to_string(),
+            })?),
+        )
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    assert_eq!(error.error.message, "turn not found: missing-turn");
+
+    // Inspect durable state before a follow-up operation can publish another snapshot.
+    let (items, _, parse_errors) = RolloutRecorder::load_rollout_items(&path).await?;
+    assert_eq!(parse_errors, 0);
+    assert_eq!(owned_settings(items), before);
+    assert_eq!(
+        turn_ids_from_cursor(&mut mcp, &thread.id, None, Some(SortDirection::Asc)).await?,
+        turn_ids
+    );
+    let reattached: ThreadResumeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                exclude_turns: true,
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(reattached.cwd, saved_cwd);
+    assert_eq!(reattached.runtime_workspace_roots, saved_roots);
+
+    assert!(mcp.shutdown_gracefully().await?.success());
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_auto_env()
+        .build()
+        .await?;
+    initialize_experimental(&mut mcp).await?;
+    let cold: ThreadResumeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(cold.cwd, saved_cwd);
+    assert_eq!(cold.runtime_workspace_roots, saved_roots);
+    assert_eq!(
+        cold.thread
+            .turns
+            .iter()
+            .map(|turn| &turn.id)
+            .collect::<Vec<_>>(),
+        turn_ids.iter().collect::<Vec<_>>()
+    );
     Ok(())
 }
 

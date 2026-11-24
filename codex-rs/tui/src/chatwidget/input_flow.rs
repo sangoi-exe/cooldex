@@ -12,6 +12,133 @@ use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 
 impl ChatWidget {
+    pub(crate) fn picker_input_uses_app_events(&self) -> bool {
+        matches!(self.codex_op_target, CodexOpTarget::AppEvent)
+    }
+
+    // Merge-safety anchor: picker-held input remains in its thread state until its confirmed origin dispatches it.
+    pub(crate) fn hold_picker_input(&mut self, origin: PickerInputOrigin, release_initial: bool) {
+        if !matches!(self.codex_op_target, CodexOpTarget::AppEvent)
+            || self.thread_id != Some(origin.thread_id)
+        {
+            return;
+        }
+        let initial = release_initial && self.initial_user_message.is_some();
+        let rejected = self.input_queue.rejected_steers_queue.len();
+        self.input_queue.picker_input_release = super::user_messages::hold_picker_input(
+            origin,
+            initial,
+            rejected,
+            &mut self.input_queue.queued_user_messages,
+        );
+    }
+
+    pub(super) fn retain_picker_release_for_requeue(&mut self, origin: &PickerInputOrigin) {
+        if self.input_queue.picker_input_release.is_none() {
+            self.input_queue.picker_input_release =
+                Some(super::user_messages::PickerInputRelease {
+                    origin: origin.clone(),
+                    initial: false,
+                    rejected: 0,
+                });
+        }
+    }
+
+    pub(crate) fn picker_input_matches(&self, origin: &PickerInputOrigin) -> bool {
+        self.picker_origin_matches(origin)
+            && self
+                .input_queue
+                .picker_input_release
+                .as_ref()
+                .is_some_and(|release| &release.origin == origin)
+    }
+
+    pub(crate) fn picker_origin_matches(&self, origin: &PickerInputOrigin) -> bool {
+        let mode = self.effective_collaboration_mode();
+        self.thread_id == Some(origin.thread_id)
+            && mode.mode == origin.mode
+            && mode.model() == origin.model
+            && mode.reasoning_effort() == origin.effort
+    }
+
+    pub(crate) fn prepare_picker_input(
+        &mut self,
+        origin: PickerInputOrigin,
+        kind: PickerInputKind,
+    ) -> ReadyPickerInput {
+        let mut ready = ReadyPickerInput {
+            origin,
+            effects: Vec::new(),
+            op: None,
+        };
+        match kind {
+            PickerInputKind::Initial => {
+                self.submit_initial_user_message_for_picker(Some(&mut ready))
+            }
+            PickerInputKind::Queued => {
+                self.maybe_send_next_queued_input_for_picker(Some(&mut ready));
+            }
+        }
+        ready
+    }
+
+    fn next_picker_held_queue_turn(&self) -> bool {
+        let Some(release) = self.input_queue.picker_input_release.as_ref() else {
+            return false;
+        };
+        if let Some(message) = self.input_queue.rejected_steers_queue.front() {
+            return release.rejected > 0 && !message.text.starts_with('!');
+        }
+        self.input_queue
+            .queued_user_messages
+            .front()
+            .is_some_and(|message| {
+                message.picker_held
+                    && match message.action {
+                        QueuedInputAction::Plain | QueuedInputAction::RunShell => {
+                            !message.text.starts_with('!')
+                        }
+                        QueuedInputAction::Literal => true,
+                        QueuedInputAction::ParseSlash => {
+                            self.queued_slash_submits_user_turn(&message.text)
+                        }
+                    }
+            })
+    }
+
+    pub(super) fn request_picker_input_release(&mut self, kind: PickerInputKind) -> bool {
+        let held_queue_turn = self.next_picker_held_queue_turn();
+        let Some(release) = self.input_queue.picker_input_release.as_mut() else {
+            return false;
+        };
+        if self.initial_user_message.is_none() {
+            release.initial = false;
+        }
+        release.rejected = release
+            .rejected
+            .min(self.input_queue.rejected_steers_queue.len());
+        let queued = self
+            .input_queue
+            .queued_user_messages
+            .iter()
+            .any(|message| message.picker_held);
+        if !release.initial && release.rejected == 0 && !queued {
+            self.input_queue.picker_input_release = None;
+            return false;
+        }
+        let held = match kind {
+            PickerInputKind::Initial => release.initial,
+            PickerInputKind::Queued => held_queue_turn,
+        };
+        if held {
+            self.app_event_tx.send(AppEvent::ReleasePickerInput {
+                origin: release.origin.clone(),
+                kind,
+            });
+        }
+        held
+    }
+
     pub(crate) fn set_parent_owned_thread(&mut self) {
         self.cancel_image_submission();
         self.blocks_direct_input = true;
@@ -218,6 +345,7 @@ impl ChatWidget {
                     delivery: MessageDelivery::Unsent,
                     pending_pastes,
                     source,
+                    picker_held: false,
                 });
             self.input_queue
                 .queued_user_message_history_records
@@ -243,6 +371,13 @@ impl ChatWidget {
 
     /// If idle and there are queued inputs, submit exactly one to start the next turn.
     pub(crate) fn maybe_send_next_queued_input(&mut self) -> bool {
+        self.maybe_send_next_queued_input_for_picker(None)
+    }
+
+    fn maybe_send_next_queued_input_for_picker(
+        &mut self,
+        mut ready: Option<&mut ReadyPickerInput>,
+    ) -> bool {
         if !self.is_session_configured()
             || self.fork_in_progress
             || self.has_misalignment_policy_violation()
@@ -261,18 +396,34 @@ impl ChatWidget {
         }
         let mut submitted_follow_up = false;
         while !self.is_user_turn_pending_or_running() {
-            let Some((queued_message, history_record)) = self.pop_next_queued_user_message() else {
+            if ready.is_none() && self.request_picker_input_release(PickerInputKind::Queued) {
+                break;
+            }
+            let held_rejected = self
+                .input_queue
+                .picker_input_release
+                .as_ref()
+                .map_or(0, |release| release.rejected);
+            if ready.is_some() && !self.next_picker_held_queue_turn() {
+                break;
+            }
+            let limit = (ready.is_some() && held_rejected > 0).then_some(held_rejected);
+            let Some((queued_message, history_record)) =
+                self.pop_next_queued_user_message_with_limit(limit)
+            else {
                 break;
             };
             match queued_message.action {
                 QueuedInputAction::Plain => {
                     let source = queued_message.source;
                     submitted_follow_up = self
-                        .submit_user_message_with_history_and_shell_escape_policy(
+                        .submit_user_message_for_picker(
                             queued_message.into_user_message(),
                             history_record,
                             ShellEscapePolicy::Allow,
                             source,
+                            None,
+                            ready.as_deref_mut(),
                         )
                         .0;
                     break;
@@ -309,12 +460,13 @@ impl ChatWidget {
                             );
                     }
                     submitted_follow_up = self
-                        .submit_user_message_with_prepared_images(
+                        .submit_user_message_for_picker(
                             user_message,
                             history_record,
                             ShellEscapePolicy::Disallow,
                             source,
                             prepared_images,
+                            ready.as_deref_mut(),
                         )
                         .0;
                     if !submitted_follow_up {
@@ -325,14 +477,20 @@ impl ChatWidget {
                     break;
                 }
                 QueuedInputAction::ParseSlash => {
-                    let drain = self.submit_queued_slash_prompt(queued_message);
+                    let drain = self.submit_queued_slash_prompt_for_picker(
+                        queued_message,
+                        ready.as_deref_mut(),
+                    );
                     if drain == QueueDrain::Stop {
                         submitted_follow_up = self.is_user_turn_pending_or_running();
                         break;
                     }
                 }
                 QueuedInputAction::RunShell => {
-                    let drain = self.submit_queued_shell_prompt(queued_message.into_user_message());
+                    let drain = self.submit_queued_shell_prompt(
+                        queued_message.into_user_message(),
+                        ready.as_deref_mut(),
+                    );
                     if drain == QueueDrain::Stop {
                         submitted_follow_up = self.is_user_turn_pending_or_running();
                         break;

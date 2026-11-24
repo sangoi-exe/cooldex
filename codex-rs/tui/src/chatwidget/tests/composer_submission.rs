@@ -41,6 +41,114 @@ async fn composer_submission_sends_once_and_requests_latest() {
     assert_eq!(chat.composer_text_with_pending(), "");
 }
 
+#[tokio::test]
+async fn picker_choice_without_held_input_does_not_claim_future_input() {
+    let (mut chat, mut events, _operations) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    chat.codex_op_target = CodexOpTarget::AppEvent;
+    let mode = chat.effective_collaboration_mode();
+    let origin = PickerInputOrigin {
+        backend_id: crate::backend_id::BackendId::new(),
+        thread_id,
+        model: mode.model().to_string(),
+        mode: mode.mode,
+        effort: mode.reasoning_effort(),
+    };
+    chat.hold_picker_input(origin.clone(), /*release_initial*/ true);
+    assert!(chat.input_queue.picker_input_release.is_none());
+    while events.try_recv().is_ok() {}
+    chat.apply_external_edit("later input".to_string());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        emitted
+            .iter()
+            .any(|event| matches!(event, AppEvent::CodexOp(Op::UserTurn { .. })))
+    );
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event, AppEvent::ReleasePickerInput { .. }))
+    );
+}
+
+#[tokio::test]
+async fn picker_release_cannot_match_a_newer_effective_model() {
+    let (mut chat, mut events, _operations) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    chat.codex_op_target = CodexOpTarget::AppEvent;
+    chat.set_queue_autosend_suppressed(/*suppressed*/ true);
+    chat.restore_user_message_to_composer("held input".into());
+    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+    let mode = chat.effective_collaboration_mode();
+    let origin = PickerInputOrigin {
+        backend_id: crate::backend_id::BackendId::new(),
+        thread_id,
+        model: mode.model().to_string(),
+        mode: mode.mode,
+        effort: mode.reasoning_effort(),
+    };
+    chat.hold_picker_input(origin.clone(), /*release_initial*/ true);
+    chat.set_model("a-newer-model");
+    assert!(!chat.picker_input_matches(&origin));
+    while events.try_recv().is_ok() {}
+    chat.set_queue_autosend_suppressed(/*suppressed*/ false);
+    chat.maybe_send_next_queued_input();
+    assert_eq!(chat.queued_user_message_texts(), vec!["held input"]);
+    let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        emitted
+            .iter()
+            .any(|event| matches!(event, AppEvent::ReleasePickerInput { .. }))
+    );
+    assert!(
+        !emitted
+            .iter()
+            .any(|event| matches!(event, AppEvent::CodexOp(Op::UserTurn { .. })))
+    );
+}
+
+#[tokio::test]
+async fn picker_held_non_user_slash_keeps_the_ordinary_drain() {
+    let (mut chat, mut events, _operations) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    chat.codex_op_target = CodexOpTarget::AppEvent;
+    chat.set_queue_autosend_suppressed(/*suppressed*/ true);
+    assert!(chat.queue_user_message_with_options(
+        "/not-a-real-command".into(),
+        QueuedInputAction::ParseSlash,
+        Vec::new(),
+    ));
+    let mode = chat.effective_collaboration_mode();
+    chat.hold_picker_input(
+        PickerInputOrigin {
+            backend_id: crate::backend_id::BackendId::new(),
+            thread_id,
+            model: mode.model().to_string(),
+            mode: mode.mode,
+            effort: mode.reasoning_effort(),
+        },
+        /*release_initial*/ true,
+    );
+    while events.try_recv().is_ok() {}
+    chat.set_queue_autosend_suppressed(/*suppressed*/ false);
+    chat.maybe_send_next_queued_input();
+    assert!(chat.queued_user_message_texts().is_empty());
+    let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        emitted
+            .iter()
+            .any(|event| matches!(event, AppEvent::InsertHistoryCell(_)))
+    );
+    assert!(!emitted.iter().any(|event| matches!(
+        event,
+        AppEvent::ReleasePickerInput { .. } | AppEvent::CodexOp(Op::UserTurn { .. })
+    )));
+}
+
 fn paste_hidden_shell_payload(chat: &mut ChatWidget) -> String {
     let payload = format!("!echo {}", "x".repeat(1000));
     chat.handle_paste(payload.clone());
@@ -466,6 +574,7 @@ async fn parent_owned_thread_preserves_queued_input_before_draining() {
         delivery: MessageDelivery::Unsent,
         pending_pastes: vec![("[Image 1]".to_string(), "pasted contents".to_string())],
         source: UserMessageSource::Prompt,
+        picker_held: false,
     };
     let history_record = UserMessageHistoryRecord::UserMessageText;
     chat.input_queue
@@ -1985,6 +2094,7 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         questions: None,
         pending_thread_settings: None,
         initial_user_message: None,
+        picker_input_release: None,
         startup_submission: None,
         composer: Some(ThreadComposerState {
             text: "composer draft".to_string(),

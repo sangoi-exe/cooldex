@@ -23,6 +23,7 @@ use crate::runtime_auth::RuntimeAuthSlot;
 use crate::shell_snapshot::ShellSnapshot;
 use crate::shell_snapshot::SnapshotCredentialBrokerState;
 use crate::state::ActiveTurn;
+use crate::thread_manager::RevertReplacement;
 use crate::turn_metadata::ExecutionMetadata;
 use codex_analytics::ThreadProductUpdate;
 use codex_attachment_store::AttachmentStore;
@@ -1404,7 +1405,9 @@ impl Session {
                     Arc::default()
                 }
             });
-        let mcp_thread_init = thread_extension_init.clone();
+        // Merge-safety anchor: the revert-only marker belongs to history initialization, not the MCP startup attachments.
+        let mut mcp_thread_init = thread_extension_init.clone();
+        mcp_thread_init.remove::<RevertReplacement>();
         let thread_extension_data = codex_extension_api::ExtensionData::new_with_init(
             thread_id.to_string(),
             thread_extension_init,

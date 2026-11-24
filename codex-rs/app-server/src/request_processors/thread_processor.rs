@@ -2570,7 +2570,7 @@ impl ThreadRequestProcessor {
         let reviewer = settings.approvals_reviewer.ok_or_else(|| {
             internal_error("captured revert settings are missing an approvals reviewer")
         })?;
-        // Merge-safety anchor: the replacement starts with the captured model and reviewer before publishing resume-time settings.
+        // Merge-safety anchor: the replacement starts with the captured model and reviewer before restoring the remaining settings.
         config.model = Some(collaboration_mode.model().to_string());
         config.approvals_reviewer = reviewer;
         if let Some(service_tier) = settings.service_tier.as_ref() {
@@ -2600,13 +2600,16 @@ impl ThreadRequestProcessor {
             ..
         } = self
             .thread_manager
-            .start_thread(StartThreadOptions {
-                initial_history: thread_history,
-                parent_trace: self.request_trace_context(request_id).await,
-                client_mcp_extensions,
-                user_instructions_provider: Some(user_instructions_provider),
-                ..StartThreadOptions::new(config)
-            })
+            .start_thread(
+                StartThreadOptions {
+                    initial_history: thread_history,
+                    parent_trace: self.request_trace_context(request_id).await,
+                    client_mcp_extensions,
+                    user_instructions_provider: Some(user_instructions_provider),
+                    ..StartThreadOptions::new(config)
+                }
+                .for_revert_replacement(),
+            )
             .await
             .map_err(|err| internal_error(format!("error reloading thread after revert: {err}")))?;
         if resumed_thread_id != thread_id {

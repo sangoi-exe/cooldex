@@ -414,11 +414,29 @@ use self::user_messages::MessageDelivery;
 use self::user_messages::PendingSteer;
 #[cfg(test)]
 use self::user_messages::PendingSteerCompareKey;
+pub(crate) use self::user_messages::PickerInputKind;
+pub(crate) use self::user_messages::PickerInputOrigin;
 use self::user_messages::QueueDrain;
 use self::user_messages::QueuedUserMessage;
 use self::user_messages::ShellEscapePolicy;
 use self::user_messages::ThreadComposerState;
 pub(crate) use self::user_messages::ThreadInputState;
+
+pub(crate) enum PickerHistoryEffect {
+    Cell(Box<dyn HistoryCell>),
+    CommitPendingUsage,
+}
+
+pub(crate) enum PickerReadyEffect {
+    History(PickerHistoryEffect),
+    SettingsUpdate { thread_id: ThreadId, op: AppCommand },
+}
+
+pub(crate) struct ReadyPickerInput {
+    pub(crate) origin: PickerInputOrigin,
+    pub(crate) effects: Vec<PickerReadyEffect>,
+    pub(crate) op: Option<AppCommand>,
+}
 pub(crate) use self::user_messages::ThreadInputStateRestoreMode;
 pub(crate) use self::user_messages::UserMessage;
 use self::user_messages::UserMessageDisplay;
@@ -1249,14 +1267,36 @@ impl ChatWidget {
     }
 
     fn add_boxed_history(&mut self, cell: Box<dyn HistoryCell>) {
+        let effects = self.prepare_boxed_history(cell);
+        self.send_history_effects(effects);
+    }
+
+    fn prepare_boxed_history(&mut self, cell: Box<dyn HistoryCell>) -> Vec<PickerHistoryEffect> {
         let Err(cell) = self.absorb_activity_detail(cell) else {
-            return;
+            return Vec::new();
         };
+        let mut effects = Vec::new();
         if let Some(active) = self.take_history_insertion_prefix(cell.as_ref()) {
-            self.app_event_tx.send(AppEvent::InsertHistoryCell(active));
-            self.request_pending_usage_output_insertion();
+            effects.push(PickerHistoryEffect::Cell(active));
+            if self.pending_rate_limit_reset_hint().is_some() {
+                effects.push(PickerHistoryEffect::CommitPendingUsage);
+            }
         }
-        self.app_event_tx.send(AppEvent::InsertHistoryCell(cell));
+        effects.push(PickerHistoryEffect::Cell(cell));
+        effects
+    }
+
+    fn send_history_effects(&self, effects: Vec<PickerHistoryEffect>) {
+        for effect in effects {
+            match effect {
+                PickerHistoryEffect::Cell(cell) => {
+                    self.app_event_tx.send(AppEvent::InsertHistoryCell(cell))
+                }
+                PickerHistoryEffect::CommitPendingUsage => {
+                    self.app_event_tx.send(AppEvent::CommitPendingUsageOutput)
+                }
+            }
+        }
     }
 
     fn take_history_insertion_prefix(
@@ -1412,15 +1452,25 @@ impl ChatWidget {
         display: UserMessageDisplay,
         source: Option<(&str, &str)>,
     ) {
+        let effects = self.prepare_user_message_display(display, source);
+        self.send_history_effects(effects);
+    }
+
+    fn prepare_user_message_display(
+        &mut self,
+        display: UserMessageDisplay,
+        source: Option<(&str, &str)>,
+    ) -> Vec<PickerHistoryEffect> {
         self.transcript.last_status_copy_targets = None;
         self.last_rendered_user_message_display = Some(display.clone());
         self.last_rendered_user_message_client_id = None;
+        let mut effects = Vec::new();
         if !display.message.trim().is_empty()
             || !display.text_elements.is_empty()
             || !display.local_images.is_empty()
             || !display.remote_image_urls.is_empty()
         {
-            self.add_to_history(
+            let cell: Box<dyn HistoryCell> = Box::new(
                 history_cell::new_user_prompt(
                     display.message,
                     display.text_elements,
@@ -1430,7 +1480,9 @@ impl ChatWidget {
                 .with_source(source)
                 .with_async_replies(display.replies, self.config.cwd.as_path()),
             );
+            effects.extend(self.prepare_boxed_history(cell));
         }
+        effects
     }
 
     /// Exit the UI immediately without waiting for shutdown.
@@ -1881,26 +1933,8 @@ impl ChatWidget {
         T: Into<AppCommand>,
     {
         let op: AppCommand = op.into();
-        if self.rejects_misalignment_policy_op(&op) {
+        if !self.prepare_op_for_submission(&op) {
             return false;
-        }
-        if self.blocks_direct_input
-            && matches!(
-                &op,
-                AppCommand::UserTurn { .. } | AppCommand::Review { .. } | AppCommand::Compact
-            )
-        {
-            self.add_error_message(if self.external_writer_view {
-                "This thread is open elsewhere. Close it there and retry resume to continue."
-                    .to_string()
-            } else {
-                PARENT_OWNED_INPUT_MESSAGE.to_string()
-            });
-            return false;
-        }
-        self.prepare_local_op_submission(&op);
-        if op.is_review() && !self.bottom_pane.is_task_running() {
-            self.bottom_pane.set_task_running(/*running*/ true);
         }
         match &self.codex_op_target {
             CodexOpTarget::Direct(codex_op_tx) => {
@@ -1917,6 +1951,31 @@ impl ChatWidget {
             CodexOpTarget::AppEvent => {
                 self.app_event_tx.send(AppEvent::CodexOp(op));
             }
+        }
+        true
+    }
+
+    fn prepare_op_for_submission(&mut self, op: &AppCommand) -> bool {
+        if self.rejects_misalignment_policy_op(op) {
+            return false;
+        }
+        if self.blocks_direct_input
+            && matches!(
+                op,
+                AppCommand::UserTurn { .. } | AppCommand::Review { .. } | AppCommand::Compact
+            )
+        {
+            self.add_error_message(if self.external_writer_view {
+                "This thread is open elsewhere. Close it there and retry resume to continue."
+                    .to_string()
+            } else {
+                PARENT_OWNED_INPUT_MESSAGE.to_string()
+            });
+            return false;
+        }
+        self.prepare_local_op_submission(op);
+        if op.is_review() && !self.bottom_pane.is_task_running() {
+            self.bottom_pane.set_task_running(/*running*/ true);
         }
         true
     }

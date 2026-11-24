@@ -3,6 +3,7 @@
 use super::App;
 use crate::app_command::AppCommand;
 use crate::app_server_session::AppServerSession;
+use crate::chatwidget::PickerInputOrigin;
 use crate::session_state::ThreadSessionState;
 use codex_app_server_protocol::ApprovalsReviewer as AppServerApprovalsReviewer;
 use codex_app_server_protocol::ThreadSettings;
@@ -12,6 +13,26 @@ use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::PermissionProfile;
 
 impl App {
+    pub(super) async fn confirm_picker_input_release(
+        &mut self,
+        origin: &PickerInputOrigin,
+        release_initial: bool,
+    ) {
+        if self.chat_widget.thread_id() == Some(origin.thread_id) {
+            self.chat_widget
+                .hold_picker_input(origin.clone(), release_initial);
+        }
+        if let Some(input) = self.agents_overview.input_states.get_mut(&origin.thread_id) {
+            input.hold_picker_input(origin.clone(), release_initial);
+        }
+        if let Some(channel) = self.thread_event_channels.get(&origin.thread_id) {
+            let mut store = channel.store.lock().await;
+            if let Some(input) = store.input_state.as_mut() {
+                input.hold_picker_input(origin.clone(), release_initial);
+            }
+        }
+    }
+
     pub(super) async fn sync_active_thread_model_setting(
         &mut self,
         app_server: &mut AppServerSession,

@@ -6,6 +6,8 @@
 use super::App;
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::ThreadSettingsOwner;
+use crate::backend_id::BackendId;
+use crate::chatwidget::PickerInputOrigin;
 use crate::service_tier_resolution;
 use codex_app_server_client::AppServerRequestHandle;
 use codex_app_server_protocol::ConfigEdit;
@@ -25,6 +27,8 @@ pub(super) struct PendingModelDefaultSelection {
     mode: ModeKind,
     offer_sparkle: bool,
     request_handle: AppServerRequestHandle,
+    backend_id: BackendId,
+    picker_input_uses_app_events: bool,
 }
 
 enum ModelSelectionChoice {
@@ -122,6 +126,8 @@ impl App {
                     mode: effective.mode,
                     offer_sparkle,
                     request_handle: app_server.request_handle(),
+                    backend_id: app_server.backend_id(),
+                    picker_input_uses_app_events: self.chat_widget.picker_input_uses_app_events(),
                 };
                 if unchanged {
                     self.finish_default_model_selection(
@@ -222,6 +228,15 @@ impl App {
     ) {
         let displayed = self.active_thread_id == Some(selection.thread_id)
             && self.chat_widget.thread_id() == Some(selection.thread_id);
+        let input_origin = selection
+            .picker_input_uses_app_events
+            .then(|| PickerInputOrigin {
+                backend_id: selection.backend_id,
+                thread_id: selection.thread_id,
+                model: selection.model.clone(),
+                mode: selection.mode,
+                effort: selection.choice.effort(),
+            });
         let all_modes = matches!(&selection.choice, ModelSelectionChoice::AllModes(_));
         match selection.choice {
             ModelSelectionChoice::Default(effort) | ModelSelectionChoice::AllModes(effort) => {
@@ -280,6 +295,10 @@ impl App {
                 )
                 .await;
             }
+        }
+        if let Some(input_origin) = input_origin {
+            self.confirm_picker_input_release(&input_origin, live_confirmation)
+                .await;
         }
         if displayed
             && live_confirmation

@@ -162,6 +162,13 @@ impl ChatWidget {
     }
 
     pub(crate) fn submit_initial_user_message_if_pending(&mut self) {
+        self.submit_initial_user_message_for_picker(None);
+    }
+
+    pub(super) fn submit_initial_user_message_for_picker(
+        &mut self,
+        ready: Option<&mut ReadyPickerInput>,
+    ) {
         if self.suppress_initial_user_message_submit || self.input_queue.rate_limit_recovery_pending
         {
             return;
@@ -196,7 +203,22 @@ impl ChatWidget {
             }
             return;
         }
+        if ready.is_none() && self.request_picker_input_release(PickerInputKind::Initial) {
+            return;
+        }
+        if ready.is_some()
+            && !self
+                .input_queue
+                .picker_input_release
+                .as_ref()
+                .is_some_and(|release| release.initial)
+        {
+            return;
+        }
         if let Some(user_message) = self.initial_user_message.take() {
+            if let Some(release) = self.input_queue.picker_input_release.as_mut() {
+                release.initial = false;
+            }
             // Command-line input bypasses the composer, which normally records local recall.
             let mut entry = HistoryEntry {
                 text: user_message.text.clone(),
@@ -231,10 +253,17 @@ impl ChatWidget {
                     Some(placeholder),
                 ));
             }
-            if self.submit_user_message_with_history_record(
-                user_message,
-                UserMessageHistoryRecord::UserMessageText,
-            ) {
+            if self
+                .submit_user_message_for_picker(
+                    user_message,
+                    UserMessageHistoryRecord::UserMessageText,
+                    ShellEscapePolicy::Allow,
+                    UserMessageSource::Prompt,
+                    None,
+                    ready,
+                )
+                .0
+            {
                 self.bottom_pane.record_local_user_message_history(entry);
             }
         }
@@ -242,6 +271,13 @@ impl ChatWidget {
 
     pub(super) fn pop_next_queued_user_message(
         &mut self,
+    ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
+        self.pop_next_queued_user_message_with_limit(None)
+    }
+
+    pub(super) fn pop_next_queued_user_message_with_limit(
+        &mut self,
+        rejected_limit: Option<usize>,
     ) -> Option<(QueuedUserMessage, UserMessageHistoryRecord)> {
         if self.input_queue.rejected_steers_queue.is_empty() {
             self.input_queue
@@ -264,6 +300,10 @@ impl ChatWidget {
                 .position(|message| crate::async_question_reply::parse(&message.text).is_some())
                 .map(|index| index.max(/*other*/ 1))
                 .unwrap_or(self.input_queue.rejected_steers_queue.len());
+            let count = rejected_limit.map_or(count, |limit| count.min(limit));
+            if let Some(release) = self.input_queue.picker_input_release.as_mut() {
+                release.rejected = release.rejected.saturating_sub(count);
+            }
             let rejected_messages = self
                 .input_queue
                 .rejected_steers_queue
@@ -329,6 +369,11 @@ impl ChatWidget {
             ))
         } else {
             let user_message = self.input_queue.rejected_steers_queue.pop_back()?;
+            if let Some(release) = self.input_queue.picker_input_release.as_mut() {
+                release.rejected = release
+                    .rejected
+                    .min(self.input_queue.rejected_steers_queue.len());
+            }
             self.input_queue.rejected_steer_sources.pop_back();
             self.input_queue.recovered_queue &= self.input_queue.has_queued_follow_up_messages()
                 || !self.input_queue.pending_steers.is_empty();
@@ -485,6 +530,9 @@ impl ChatWidget {
             .rejected_steers_queue
             .drain(..)
             .collect::<Vec<_>>();
+        if let Some(release) = self.input_queue.picker_input_release.as_mut() {
+            release.rejected = 0;
+        }
         self.input_queue.rejected_steer_sources.clear();
         let mut rejected_history_records = self
             .input_queue
@@ -650,6 +698,7 @@ impl ChatWidget {
                 .map(crate::bottom_pane::AsyncQuestions::capture),
             pending_thread_settings: None,
             initial_user_message: self.initial_user_message.clone(),
+            picker_input_release: self.input_queue.picker_input_release.clone(),
             startup_submission: self.input_queue.startup_submission.clone(),
             composer: composer.has_content().then_some(composer),
             safety_buffering_prompt: self.safety_buffering_prompt.clone(),
@@ -693,6 +742,7 @@ impl ChatWidget {
         if let Some(input_state) = input_state {
             self.bottom_pane.restore_questions(input_state.questions);
             self.initial_user_message = input_state.initial_user_message;
+            self.input_queue.picker_input_release = input_state.picker_input_release;
             self.input_queue.startup_submission = input_state.startup_submission;
             if self.input_queue.startup_submission.is_some() {
                 self.bottom_pane.set_footer_hint_override(Some(vec![

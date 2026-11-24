@@ -422,6 +422,7 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
             pending_thread_settings: None,
             questions: None,
             initial_user_message: None,
+            picker_input_release: None,
             startup_submission: None,
             composer: None,
             safety_buffering_prompt: None,

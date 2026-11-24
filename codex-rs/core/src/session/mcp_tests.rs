@@ -148,6 +148,15 @@ async fn mcp_approval_checks_live_requirements_for_bound_and_unbound_issuers() {
     unbound.server_name = "other-server".to_string();
     let mut unbound_declared = declared.clone();
     unbound_declared.server_name = "other-server".to_string();
+    let mut omitted_declared = declared.clone();
+    let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+        meta: Some(meta),
+        ..
+    }) = &mut omitted_declared.elicitation
+    else {
+        unreachable!();
+    };
+    assert_eq!(meta.0.0.remove("callId"), Some(json!("call")));
 
     assert!(session.services.mcp_runtime.current_config().is_none());
     assert_eq!(
@@ -179,7 +188,7 @@ async fn mcp_approval_checks_live_requirements_for_bound_and_unbound_issuers() {
             unavailable
         );
     }
-    for input in [&unbound, &unbound_declared] {
+    for input in [&unbound, &unbound_declared, &omitted_declared] {
         assert_eq!(
             review_mcp_elicitation(Arc::clone(&session), input.clone())
                 .await
@@ -199,8 +208,20 @@ async fn mcp_approval_checks_live_requirements_for_bound_and_unbound_issuers() {
             unavailable
         );
     }
+    refresh_review_requirements(&session, &[&later_model], false).await;
+    session.refresh_mcp_if_dirty().await;
+    for input in [&unbound_declared, &omitted_declared] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    refresh_review_requirements(&session, &["issuing-mcp-model"], false).await;
+    session.refresh_mcp_if_dirty().await;
     session
-        .spawn_task(later_turn, Vec::new(), PendingMcpTestTask)
+        .spawn_task(Arc::clone(&later_turn), Vec::new(), PendingMcpTestTask)
         .await;
     assert_eq!(
         review_mcp_elicitation(Arc::clone(&session), declared.clone())
@@ -209,10 +230,39 @@ async fn mcp_approval_checks_live_requirements_for_bound_and_unbound_issuers() {
         unavailable
     );
 
-    // Neither an unmatched ID nor the retained issuer may inherit a later model.
+    // Neither an omitted or unmatched ID nor the retained issuer may inherit a later model.
     refresh_review_requirements(&session, &[&later_model], false).await;
     session.refresh_mcp_if_dirty().await;
-    for input in [&request, &declared, &unbound, &unbound_declared] {
+    for input in [
+        &request,
+        &declared,
+        &unbound,
+        &unbound_declared,
+        &omitted_declared,
+    ] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    refresh_review_requirements(&session, &[], false).await;
+    for input in [&unbound_declared, &omitted_declared] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+    // Isolate an unrelated turn's reviewer override from the published policy.
+    let mut later_settings = later_turn.next_step_settings.load_full().as_ref().clone();
+    later_settings.mcp_approvals_reviewer_override = Some(ApprovalsReviewer::AutoReview);
+    later_turn
+        .next_step_settings
+        .store(Arc::new(later_settings));
+    for input in [&unbound_declared, &omitted_declared] {
         assert_eq!(
             review_mcp_elicitation(Arc::clone(&session), input.clone())
                 .await
@@ -283,7 +333,13 @@ async fn mcp_approval_checks_live_requirements_for_bound_and_unbound_issuers() {
     }
 
     refresh_review_requirements(&session, &[], true).await;
-    for input in [&request, &declared, &unbound, &unbound_declared] {
+    for input in [
+        &request,
+        &declared,
+        &unbound,
+        &unbound_declared,
+        &omitted_declared,
+    ] {
         assert_eq!(
             review_mcp_elicitation(Arc::clone(&session), input.clone())
                 .await
@@ -301,6 +357,8 @@ async fn declared_approval_uses_registered_account_and_available_app_policy(
     default_reviewer: &str,
     global_reviewer: ApprovalsReviewer,
 ) {
+    let start_full_access =
+        default_reviewer == "user" && global_reviewer == ApprovalsReviewer::User;
     let (session, turn, _events) =
         crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
             CodexAuth::from_api_key("Test API Key"),
@@ -309,11 +367,19 @@ async fn declared_approval_uses_registered_account_and_available_app_policy(
                 config
                     .permissions
                     .approval_policy
-                    .set(AskForApproval::OnRequest)
+                    .set(if start_full_access {
+                        AskForApproval::Never
+                    } else {
+                        AskForApproval::OnRequest
+                    })
                     .unwrap();
                 config
                     .permissions
-                    .set_permission_profile(PermissionProfile::read_only())
+                    .set_permission_profile(if start_full_access {
+                        PermissionProfile::Disabled
+                    } else {
+                        PermissionProfile::read_only()
+                    })
                     .unwrap();
                 config.approvals_reviewer = global_reviewer;
                 config
@@ -355,10 +421,38 @@ approvals_reviewer = "auto_review"
             },
         )
         .await;
+    if start_full_access {
+        assert!(turn.initial_environments.has_full_access(
+            turn.approval_policy(),
+            &turn.config.permissions.effective_permission_profile(),
+        ));
+    }
     session
         .spawn_task(Arc::clone(&turn), Vec::new(), PendingMcpTestTask)
         .await;
+    if start_full_access {
+        session
+            .update_settings(crate::session::SessionSettingsUpdate {
+                step_settings: crate::session::step_settings::StepSettingsUpdate {
+                    approval_policy: Some(AskForApproval::OnRequest),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+    }
     session.refresh_mcp_if_dirty().await;
+    assert_eq!(
+        session
+            .services
+            .mcp_runtime
+            .current_config()
+            .unwrap()
+            .approval_policy
+            .value(),
+        AskForApproval::OnRequest
+    );
     assert!(
         !session
             .services
@@ -423,6 +517,19 @@ approvals_reviewer = "auto_review"
         content: None,
         meta: Some(json!({"message": "automatic approval review is unavailable"})),
     });
+    if start_full_access {
+        let mut empty_linked = request("linked", None);
+        let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+            requested_schema,
+            ..
+        }) = &mut empty_linked.elicitation
+        else {
+            unreachable!();
+        };
+        // Turn-start Full Access must not bypass the current linked-account review.
+        *requested_schema = rmcp::model::ElicitationSchema::builder().build().unwrap();
+        assert_eq!(reviewer.review(empty_linked).await.unwrap(), unavailable);
+    }
     for input in [
         request("linked", None),
         request("linked", Some("automatic")),

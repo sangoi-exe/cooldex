@@ -10788,17 +10788,13 @@ async fn mcp_elicitation_reviewer_uses_latest_runtime_policy() {
             .value(),
         AskForApproval::Never
     );
-    // A sender that already captured OnRequest can reach the callback after this refresh.
+    // An unbound review checks managed requirements; ordinary denial belongs to the sender.
     assert_eq!(
         reviewer
             .review(request.clone())
             .await
             .expect("elicitation review should succeed"),
-        Some(ElicitationResponse {
-            action: ElicitationAction::Decline,
-            content: None,
-            meta: None,
-        })
+        None
     );
 
     session

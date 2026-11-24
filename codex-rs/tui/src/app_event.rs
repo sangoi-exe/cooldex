@@ -56,6 +56,8 @@ use crate::bottom_pane::TerminalTitleItem;
 use crate::chatwidget::AstraModelPickerAction;
 use crate::chatwidget::ConfiguredPetLoadGeneration;
 use crate::chatwidget::ConnectorScopeGeneration;
+use crate::chatwidget::PickerInputKind;
+use crate::chatwidget::PickerInputOrigin;
 use crate::chatwidget::ThreadUsageOutcome;
 use crate::chatwidget::UserMessage;
 use crate::experimental_features::FeatureWriteResult;
@@ -1339,6 +1341,11 @@ pub(crate) enum AppEvent {
     SettingsSelectionClosed,
     /// Run after any nested settings events emitted while handling the close event.
     SettingsSelectionSettled,
+    /// Release only the picker-held input still owned by this confirmed origin.
+    ReleasePickerInput {
+        origin: PickerInputOrigin,
+        kind: PickerInputKind,
+    },
 
     /// Persist the selected model and reasoning effort to the appropriate config.
     PersistModelSelection {

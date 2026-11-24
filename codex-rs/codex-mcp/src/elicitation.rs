@@ -441,14 +441,14 @@ impl ElicitationRequestManager {
             .and_then(|settings| settings.get("userVerification"))
             .is_some_and(Value::is_object);
         let router = self.router.clone();
-        let authority = self.authority.clone();
+        let shared_authority = self.authority.clone();
         Box::new(move |_, elicitation| {
             let router = router.clone();
             let tx_event = tx_event.clone();
             let server_name = server_name.clone();
-            let authority = authority.clone();
+            let shared_authority = shared_authority.clone();
             async move {
-                let authority = authority
+                let authority = shared_authority
                     .lock()
                     .ok()
                     .and_then(|authority| authority.clone());
@@ -666,8 +666,21 @@ impl ElicitationRequestManager {
                         requested_schema,
                     },
                 };
+                // Merge-safety anchor: ordinary declared prompts use published sender policy at display and positive delivery, independently of managed review.
+                if is_mcp_approval_request
+                    && !current_authority_allows_ordinary_elicitation(
+                        &shared_authority,
+                        &server_name,
+                    )
+                {
+                    return Ok(ElicitationResponse {
+                        action: ElicitationAction::Decline,
+                        content: None,
+                        meta: None,
+                    });
+                }
                 let response = router
-                    .request_user_interaction(tx_event, &authority, server_name, request)
+                    .request_user_interaction(tx_event, &authority, server_name.clone(), request)
                     .await?;
                 if response.action == ElicitationAction::Accept
                     && let Some(reviewer) = reviewer
@@ -677,11 +690,41 @@ impl ElicitationRequestManager {
                 {
                     return Ok(policy_response);
                 }
+                if is_mcp_approval_request
+                    && response.action == ElicitationAction::Accept
+                    && !current_authority_allows_ordinary_elicitation(
+                        &shared_authority,
+                        &server_name,
+                    )
+                {
+                    return Ok(ElicitationResponse {
+                        action: ElicitationAction::Decline,
+                        content: None,
+                        meta: None,
+                    });
+                }
                 Ok(response)
             }
             .boxed()
         })
     }
+}
+
+fn current_authority_allows_ordinary_elicitation(
+    shared_authority: &StdMutex<Option<ElicitationAuthority>>,
+    server_name: &str,
+) -> bool {
+    let Ok(authority) = shared_authority.lock() else {
+        return false;
+    };
+    let Some(authority) = authority.as_ref() else {
+        return false;
+    };
+    authority
+        .config
+        .permission_profile_for_server(server_name)
+        .is_some()
+        && !elicitation_is_rejected_by_policy(authority.config.approval_policy.value())
 }
 
 fn strict_auto_review_decline() -> ElicitationResponse {
