@@ -305,6 +305,13 @@ async fn run_root_projection_scenario(
         (root_answer, root_context),
         (RootAnswer::Complete, RootContext::Retained)
     );
+    let observe_mcp_receipts = messaging_case
+        && matches!(messaging_outcome, MessagingOutcome::Complete)
+        && matches!(messaging_tool, MessagingTool::CodeModeSingularFlat)
+        && std::env::var_os(codex_rollout_trace::CODEX_ROLLOUT_TRACE_ROOT_ENV).is_some();
+    if observe_mcp_receipts {
+        eprintln!("code_mode_user_message_flat: observing MCP receipts");
+    }
     let code_mode = matches!(
         messaging_tool,
         MessagingTool::CodeModeSingularConnector
@@ -394,6 +401,11 @@ async fn run_root_projection_scenario(
             ]),
             move |request| {
                 let name = request["params"]["name"].as_str().unwrap_or_default();
+                if observe_mcp_receipts && name == "rewrite_question" {
+                    eprintln!("code_mode_user_message_flat: MCP received rewrite hook");
+                } else if observe_mcp_receipts && name == raw_messaging_tool {
+                    eprintln!("code_mode_user_message_flat: MCP received send-message call");
+                }
                 let result = match name {
                     "rewrite_question" => {
                         let sent = if request["params"]["arguments"]["text"] == SECOND_CODE_QUESTION {
