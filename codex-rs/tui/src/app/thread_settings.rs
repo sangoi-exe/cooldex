@@ -147,11 +147,13 @@ impl App {
         }
     }
 
+    // Merge-safety anchor: confirmed picker baselines must also reach the originating parked input before replay.
     pub(super) async fn sync_confirmed_default_model_to_cached_session(
         &mut self,
         thread_id: ThreadId,
         model: &str,
         effort: &Option<codex_protocol::openai_models::ReasoningEffort>,
+        plan_effort: Option<&codex_protocol::openai_models::ReasoningEffort>,
     ) {
         let update = |session: &mut ThreadSessionState| {
             session.model = model.to_string();
@@ -165,10 +167,16 @@ impl App {
         {
             update(session);
         }
+        if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
+            input.apply_confirmed_model_selection(model, effort, plan_effort);
+        }
         if let Some(channel) = self.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
             if let Some(session) = store.session.as_mut() {
                 update(session);
+            }
+            if let Some(input) = store.input_state.as_mut() {
+                input.apply_confirmed_model_selection(model, effort, plan_effort);
             }
         }
     }

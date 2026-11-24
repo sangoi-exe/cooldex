@@ -437,6 +437,7 @@ async fn combined_model_picker_confirmed_in_plan_mode_keeps_default_baseline() -
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     app.config.model = Some("gpt-5.5".into());
     app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Medium);
+    let config_path = app.config.codex_home.join("config.toml");
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let started = server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
@@ -515,6 +516,7 @@ async fn combined_model_picker_confirmed_in_plan_mode_keeps_default_baseline() -
     app.chat_widget.handle_thread_session(other_session);
     let other_model = app.chat_widget.current_model().to_string();
     let other_effort = app.chat_widget.current_reasoning_effort();
+    while events.try_recv().is_ok() {}
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
     app.enqueue_thread_notification(
         thread_id,
@@ -537,9 +539,21 @@ async fn combined_model_picker_confirmed_in_plan_mode_keeps_default_baseline() -
     assert_eq!(cached.model, "gpt-5.5");
     assert_eq!(cached.reasoning_effort, Some(ReasoningEffortConfig::Low));
     drop(store);
-    assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
-        AppEvent::InsertHistoryCell(cell) if lines_to_single_string(&cell.transcript_lines(/*width*/ 200)).contains("Model changed to gpt-5.5")
-    )));
+    let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+    assert_eq!(persisted["model"].as_str(), Some("gpt-5.5"));
+    assert_eq!(persisted["model_reasoning_effort"].as_str(), Some("low"));
+    while let Ok(event) = events.try_recv() {
+        match event {
+            AppEvent::FollowTranscript => {
+                panic!("offscreen selection must not follow another thread")
+            }
+            AppEvent::InsertHistoryCell(cell) => assert!(
+                !lines_to_single_string(&cell.transcript_lines(/*width*/ 200))
+                    .contains("Model changed to gpt-5.5")
+            ),
+            _ => {}
+        }
+    }
     server.shutdown().await?;
     Ok(())
 }

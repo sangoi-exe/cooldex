@@ -194,6 +194,7 @@ impl App {
                         selection.thread_id,
                         &selection.model,
                         &effort,
+                        /*plan_effort*/ None,
                     )
                     .await;
                 }
@@ -223,6 +224,7 @@ impl App {
                     selection.thread_id,
                     &selection.model,
                     &Some(effort.clone()),
+                    Some(&effort),
                 )
                 .await;
                 self.finish_advanced_model_selection(

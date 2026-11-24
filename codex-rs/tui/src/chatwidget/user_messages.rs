@@ -853,6 +853,23 @@ impl ChatWidget {
 }
 
 impl ThreadInputState {
+    // Merge-safety anchor: a confirmed picker baseline must survive parked input restoration.
+    pub(crate) fn apply_confirmed_model_selection(
+        &mut self,
+        model: &str,
+        effort: &Option<ReasoningEffortConfig>,
+        plan_effort: Option<&ReasoningEffortConfig>,
+    ) {
+        self.current_collaboration_mode = self.current_collaboration_mode.with_updates(
+            Some(model.to_string()),
+            Some(effort.clone()),
+            /*developer_instructions*/ None,
+        );
+        if let Some(plan_effort) = plan_effort {
+            self.plan_mode_reasoning_effort = Some(plan_effort.clone());
+        }
+    }
+
     pub(crate) fn has_unconfirmed_messages(&self) -> bool {
         self.queued_user_messages
             .iter()
