@@ -7,6 +7,7 @@ use crate::app_event::ConsolidationScrollbackReflow;
 use crate::chatwidget::tests::helpers::normalize_snapshot_paths;
 use crate::history_cell::HistoryCell;
 use crate::history_cell::UserHistoryCell;
+use crate::pets::EnvVarGuard;
 use crate::session_state::ThreadSessionState;
 use crate::test_support::test_path_buf;
 use codex_app_server_protocol::AskForApproval;
@@ -501,7 +502,10 @@ async fn owned_drag_stops_when_focus_or_input_ownership_is_lost() -> Result<()> 
 }
 
 #[tokio::test]
+#[serial_test::serial]
 async fn owned_details_keep_the_composer_cursor_and_screen() -> Result<()> {
+    let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+    let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
     let mut app = crate::app::test_support::make_test_app().await;
     attach_thread(&mut app, ThreadId::new());
     app.transcript_cells = vec![user_cell("First prompt"), user_cell("Second prompt")];

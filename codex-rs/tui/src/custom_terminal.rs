@@ -868,6 +868,7 @@ mod tests {
     use super::*;
     use std::num::NonZeroU16;
 
+    use crate::pets::EnvVarGuard;
     use crate::test_backend::VT100Backend;
     use insta::assert_snapshot;
     use pretty_assertions::assert_eq;
@@ -919,6 +920,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn transcript_images_survive_unrelated_redraws_and_are_removed_for_overlays() {
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("viewed.png");
         image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 110, 200, 255]))
@@ -991,19 +994,7 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn transcript_kitty_draw_and_cleanup_emit_no_graphics_in_tmux() {
-        struct RestoreEnv(Option<std::ffi::OsString>);
-
-        impl Drop for RestoreEnv {
-            fn drop(&mut self) {
-                match self.0.take() {
-                    Some(value) => unsafe { std::env::set_var("TMUX_PANE", value) },
-                    None => unsafe { std::env::remove_var("TMUX_PANE") },
-                }
-            }
-        }
-
-        let _pane = RestoreEnv(std::env::var_os("TMUX_PANE"));
-        unsafe { std::env::set_var("TMUX_PANE", "") };
+        let _pane = EnvVarGuard::new("TMUX_PANE", Some(""));
         let image = std::sync::Arc::new(crate::transcript_image::TranscriptImage {
             protocol: crate::pets::ImageProtocol::KittyLocalFile,
             columns: 1,

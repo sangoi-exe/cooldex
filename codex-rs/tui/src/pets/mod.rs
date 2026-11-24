@@ -40,6 +40,8 @@ pub(crate) use ambient::test_ambient_pet;
 pub(crate) use asset_pack::builtin_spritesheet_path;
 #[cfg(test)]
 pub(crate) use asset_pack::write_test_pack;
+#[cfg(test)]
+pub(crate) use image_protocol::EnvVarGuard;
 pub(crate) use image_protocol::ImageProtocol;
 pub(crate) use image_protocol::PetImageSupport;
 #[cfg(test)]
@@ -298,6 +300,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn ambient_pet_image_restores_cursor_after_drawing() {
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();
         let frame = dir.path().join("frame.png");
         std::fs::write(&frame, b"png").unwrap();
@@ -330,6 +334,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn kitty_pet_image_clear_deletes_without_moving_cursor() {
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();
         let frame = dir.path().join("frame.png");
         std::fs::write(&frame, b"png").unwrap();
@@ -361,6 +367,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn kitty_local_file_pet_image_uses_file_reference_without_inline_payload() {
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();
         let frame = dir.path().join("frame.png");
         std::fs::write(&frame, b"png").unwrap();
@@ -457,6 +465,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn missing_frame_is_an_asset_error() {
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
         let dir = tempfile::tempdir().unwrap();
         for protocol in [ImageProtocol::Kitty, ImageProtocol::KittyLocalFile] {
             let request = AmbientPetDraw {
@@ -485,6 +495,8 @@ mod tests {
     #[test]
     #[serial_test::serial]
     fn writer_failure_is_a_terminal_error() {
+        let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
+        let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
         struct FailingWriter;
 
         impl io::Write for FailingWriter {

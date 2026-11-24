@@ -52,9 +52,6 @@ Run `codex` and select **Sign in with ChatGPT**. We recommend signing into your 
 
 You can also use Codex with an API key, but this requires [additional setup](https://developers.openai.com/codex/auth#sign-in-with-an-api-key).
 
-## TODO
-
-
 ## Docs
 
 - [**Codex Documentation**](https://developers.openai.com/codex)

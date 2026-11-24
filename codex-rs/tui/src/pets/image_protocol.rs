@@ -319,35 +319,38 @@ pub fn sixel_frame(frame_path: &Path, cache_dir: &Path, height_px: u16) -> Resul
 }
 
 #[cfg(test)]
+pub(crate) struct EnvVarGuard {
+    name: &'static str,
+    previous: Option<std::ffi::OsString>,
+}
+
+#[cfg(test)]
+impl EnvVarGuard {
+    pub(crate) fn new(name: &'static str, value: Option<&str>) -> Self {
+        let previous = env::var_os(name);
+        match value {
+            Some(value) => unsafe { env::set_var(name, value) },
+            None => unsafe { env::remove_var(name) },
+        }
+        Self { name, previous }
+    }
+}
+
+#[cfg(test)]
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        match self.previous.take() {
+            Some(value) => unsafe { env::set_var(self.name, value) },
+            None => unsafe { env::remove_var(self.name) },
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use serial_test::serial;
 
     use super::*;
-
-    struct EnvVarGuard {
-        name: &'static str,
-        previous: Option<std::ffi::OsString>,
-    }
-
-    impl EnvVarGuard {
-        fn new(name: &'static str, value: Option<&str>) -> Self {
-            let previous = env::var_os(name);
-            match value {
-                Some(value) => unsafe { env::set_var(name, value) },
-                None => unsafe { env::remove_var(name) },
-            }
-            Self { name, previous }
-        }
-    }
-
-    impl Drop for EnvVarGuard {
-        fn drop(&mut self) {
-            match self.previous.take() {
-                Some(value) => unsafe { env::set_var(self.name, value) },
-                None => unsafe { env::remove_var(self.name) },
-            }
-        }
-    }
 
     #[test]
     #[serial]
