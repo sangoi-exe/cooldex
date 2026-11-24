@@ -423,7 +423,7 @@ async fn all_modes_picker_refusal_preserves_input_active_settings_and_config() -
             /*failed_thread_name*/ None,
             crate::app_server_session::ThreadParamsMode::Embedded,
             LoaderOverrides {
-                system_requirements_path: Some(requirements),
+                system_requirements_path: Some(requirements.to_path_buf()),
                 ..LoaderOverrides::without_managed_config_for_tests()
             },
         )
