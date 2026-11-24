@@ -48,9 +48,15 @@ async fn picker_release_stays_with_origin(
         .await?;
     let started = server.start_thread(&origin_config).await?;
     let thread_id = started.session.thread_id;
-    let other = server.start_thread(&other_config).await?.session.thread_id;
+    let other_started = server.start_thread(&other_config).await?;
+    let other = other_started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
+    app.ensure_thread_channel(other)
+        .store
+        .lock()
+        .await
+        .set_session(other_started.session, other_started.turns);
     app.chat_widget.set_collaboration_mask(
         collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
     );
