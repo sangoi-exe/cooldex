@@ -26,6 +26,7 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::Op;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
@@ -726,6 +727,51 @@ async fn run_root_projection_scenario(
             }
             _ => false,
         }));
+    } else if observe_mcp_receipts {
+        test.codex
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: INITIAL_PROMPT.into(),
+                text_elements: Vec::new(),
+            }]))
+            .await?;
+        wait_for_event(&test.codex, |event| {
+            match event {
+                EventMsg::HookStarted(started)
+                    if started.run.event_name == HookEventName::PreToolUse =>
+                {
+                    eprintln!("code_mode_user_message_flat: event HookStarted PreToolUse");
+                }
+                EventMsg::HookCompleted(completed)
+                    if completed.run.event_name == HookEventName::PreToolUse =>
+                {
+                    eprintln!(
+                        "code_mode_user_message_flat: event HookCompleted PreToolUse status={:?}",
+                        completed.run.status
+                    );
+                }
+                EventMsg::McpToolCallEnd(_) => {
+                    eprintln!("code_mode_user_message_flat: event McpToolCallEnd");
+                }
+                EventMsg::ElicitationRequest(_) => {
+                    eprintln!("code_mode_user_message_flat: event ElicitationRequest");
+                }
+                EventMsg::ExecApprovalRequest(_) => {
+                    eprintln!("code_mode_user_message_flat: event ExecApprovalRequest");
+                }
+                EventMsg::RequestPermissions(_) => {
+                    eprintln!("code_mode_user_message_flat: event RequestPermissions");
+                }
+                EventMsg::RequestUserInput(_) => {
+                    eprintln!("code_mode_user_message_flat: event RequestUserInput");
+                }
+                EventMsg::Error(_) => {
+                    eprintln!("code_mode_user_message_flat: event Error");
+                }
+                _ => {}
+            }
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
     } else {
         test.submit_text_turn(INITIAL_PROMPT).await?;
     }
