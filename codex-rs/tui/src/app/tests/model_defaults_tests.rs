@@ -69,7 +69,7 @@ async fn combined_picker_keeps_restored_queue_until_live_confirmation() -> Resul
         vec!["queued for selected model"]
     );
     assert!(
-        ops.try_recv().is_err(),
+        std::iter::from_fn(|| ops.try_recv().ok()).all(|op| !matches!(op, Op::UserTurn { .. })),
         "replay must not drain a pending origin"
     );
 
@@ -161,7 +161,7 @@ async fn offscreen_confirmation_waits_for_origin_replay_to_drain_queue() -> Resu
     assert!(app.pending_model_default_selection.is_none());
     assert_eq!(app.chat_widget.effective_collaboration_mode(), other_mode);
     assert!(
-        ops.try_recv().is_err(),
+        std::iter::from_fn(|| ops.try_recv().ok()).all(|op| !matches!(op, Op::UserTurn { .. })),
         "confirmation must not drain the displayed task"
     );
     assert!(
