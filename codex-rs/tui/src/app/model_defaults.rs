@@ -29,13 +29,14 @@ pub(super) struct PendingModelDefaultSelection {
 
 enum ModelSelectionChoice {
     Default(Option<ReasoningEffort>),
+    AllModes(Option<ReasoningEffort>),
     Advanced(ReasoningEffort),
 }
 
 impl ModelSelectionChoice {
     fn effort(&self) -> Option<ReasoningEffort> {
         match self {
-            Self::Default(effort) => effort.clone(),
+            Self::Default(effort) | Self::AllModes(effort) => effort.clone(),
             Self::Advanced(effort) => Some(effort.clone()),
         }
     }
@@ -75,6 +76,22 @@ impl App {
         .await;
     }
 
+    pub(super) async fn apply_all_modes_model_selection(
+        &mut self,
+        app_server: &mut AppServerSession,
+        model: String,
+        effort: Option<ReasoningEffort>,
+        offer_sparkle: bool,
+    ) {
+        self.apply_model_selection(
+            app_server,
+            model,
+            ModelSelectionChoice::AllModes(effort),
+            offer_sparkle,
+        )
+        .await;
+    }
+
     async fn apply_model_selection(
         &mut self,
         app_server: &mut AppServerSession,
@@ -107,20 +124,26 @@ impl App {
                     request_handle: app_server.request_handle(),
                 };
                 if unchanged {
-                    self.finish_default_model_selection(selection).await;
+                    self.finish_default_model_selection(
+                        selection, /*live_confirmation*/ false,
+                    )
+                    .await;
                 } else {
                     self.pending_model_default_selection = Some(selection);
                 }
                 return;
             }
             if app_server.thread_settings_update_supported {
+                self.chat_widget
+                    .retain_input_after_failed_permission_selection();
                 return;
             }
         }
 
         // A legacy server without the settings API, or no active thread, keeps the local path.
+        let all_modes = matches!(&choice, ModelSelectionChoice::AllModes(_));
         match choice {
-            ModelSelectionChoice::Default(effort) => {
+            ModelSelectionChoice::Default(effort) | ModelSelectionChoice::AllModes(effort) => {
                 let model_changed = self.chat_widget.current_model() != model
                     || self.chat_widget.current_collaboration_mode().model() != model;
                 if model_changed {
@@ -129,10 +152,15 @@ impl App {
                         .await;
                 }
                 self.on_update_reasoning_effort(effort.clone());
-                self.persist_default_model_selection(
+                if all_modes {
+                    self.config.model = Some(model.clone());
+                    self.on_update_plan_mode_reasoning_effort(effort.clone());
+                }
+                self.persist_model_selection(
                     app_server.request_handle(),
                     model,
-                    effort,
+                    effort.clone(),
+                    all_modes.then_some(&effort),
                     /*displayed*/ true,
                 )
                 .await;
@@ -181,23 +209,29 @@ impl App {
         }
     }
 
+    pub(super) fn model_selection_pending_for_thread(&self, thread_id: Option<ThreadId>) -> bool {
+        self.pending_model_default_selection
+            .as_ref()
+            .is_some_and(|pending| Some(pending.thread_id) == thread_id)
+    }
+
     pub(super) async fn finish_default_model_selection(
         &mut self,
         selection: PendingModelDefaultSelection,
+        live_confirmation: bool,
     ) {
         let displayed = self.active_thread_id == Some(selection.thread_id)
             && self.chat_widget.thread_id() == Some(selection.thread_id);
+        let all_modes = matches!(&selection.choice, ModelSelectionChoice::AllModes(_));
         match selection.choice {
-            ModelSelectionChoice::Default(effort) => {
-                if selection.mode == ModeKind::Plan {
-                    self.sync_confirmed_default_model_to_cached_session(
-                        selection.thread_id,
-                        &selection.model,
-                        &effort,
-                        /*plan_effort*/ None,
-                    )
-                    .await;
-                }
+            ModelSelectionChoice::Default(effort) | ModelSelectionChoice::AllModes(effort) => {
+                self.sync_confirmed_default_model_to_cached_session(
+                    selection.thread_id,
+                    &selection.model,
+                    &effort,
+                    all_modes.then_some(&effort),
+                )
+                .await;
                 if displayed {
                     if selection.mode == ModeKind::Plan {
                         // The server snapshot owns the active Plan settings; keep the separate default mode in sync too.
@@ -207,24 +241,34 @@ impl App {
                 } else {
                     self.config.model_reasoning_effort = effort.clone();
                 }
+                if all_modes {
+                    self.config.model = Some(selection.model.clone());
+                    if displayed {
+                        self.on_update_plan_mode_reasoning_effort(effort.clone());
+                    } else {
+                        self.config.plan_mode_reasoning_effort = effort.clone();
+                    }
+                }
                 if displayed && selection.offer_sparkle {
                     self.chat_widget
                         .on_sparkle_model_selected_from_picker(&selection.model);
                 }
-                self.persist_default_model_selection(
+                self.persist_model_selection(
                     selection.request_handle,
                     selection.model,
-                    effort,
+                    effort.clone(),
+                    all_modes.then_some(&effort),
                     displayed,
                 )
                 .await;
             }
             ModelSelectionChoice::Advanced(effort) => {
+                let plan_effort = Some(effort.clone());
                 self.sync_confirmed_default_model_to_cached_session(
                     selection.thread_id,
                     &selection.model,
                     &Some(effort.clone()),
-                    Some(&effort),
+                    Some(&plan_effort),
                 )
                 .await;
                 self.finish_advanced_model_selection(
@@ -236,6 +280,13 @@ impl App {
                 )
                 .await;
             }
+        }
+        if displayed
+            && live_confirmation
+            && !self.settle_settings_selection(/*release_model_initial*/ true)
+            && let Some(initial) = self.chat_widget.initial_user_message.take()
+        {
+            self.chat_widget.restore_user_message_to_composer(initial);
         }
     }
 
@@ -299,15 +350,50 @@ impl App {
         effort: Option<ReasoningEffort>,
         displayed: bool,
     ) {
+        self.persist_model_selection(
+            request_handle,
+            model,
+            effort,
+            /*plan_effort*/ None,
+            displayed,
+        )
+        .await;
+    }
+
+    async fn persist_model_selection(
+        &mut self,
+        request_handle: AppServerRequestHandle,
+        model: String,
+        effort: Option<ReasoningEffort>,
+        plan_effort: Option<&Option<ReasoningEffort>>,
+        displayed: bool,
+    ) {
         if displayed {
             self.app_event_tx
                 .send(crate::app_event::AppEvent::FollowTranscript);
         }
+        let mut edits =
+            crate::config_update::build_model_selection_edits(model.as_str(), effort.as_ref());
+        if let Some(plan_effort) = plan_effort {
+            edits.push(plan_effort.as_ref().map_or_else(
+                || crate::config_update::clear_config_value("plan_mode_reasoning_effort"),
+                |effort| {
+                    crate::config_update::replace_config_value(
+                        "plan_mode_reasoning_effort",
+                        serde_json::json!(effort.to_string()),
+                    )
+                },
+            ));
+        }
         match self
             .persist_model_defaults_with_feedback(
                 request_handle,
-                crate::config_update::build_model_selection_edits(model.as_str(), effort.as_ref()),
-                "default model and reasoning effort",
+                edits,
+                if plan_effort.is_some() {
+                    "default model, reasoning effort, and Plan reasoning effort"
+                } else {
+                    "default model and reasoning effort"
+                },
                 displayed,
             )
             .await
@@ -375,6 +461,8 @@ impl App {
             };
             if !self.send_model_settings_update(app_server, params).await {
                 if app_server.thread_settings_update_supported {
+                    self.chat_widget
+                        .retain_input_after_failed_permission_selection();
                     return;
                 }
                 if app_server.thread_params_mode().settings_owner() == ThreadSettingsOwner::Server {
@@ -382,6 +470,8 @@ impl App {
                         "This cloud conversation does not support changing its model from the TUI."
                             .into(),
                     );
+                    self.chat_widget
+                        .retain_input_after_failed_permission_selection();
                     return;
                 }
                 if service_tier
@@ -392,6 +482,8 @@ impl App {
                         "Model selection requires an app server with thread/settings/update support."
                             .into(),
                     );
+                    self.chat_widget
+                        .retain_input_after_failed_permission_selection();
                     return;
                 }
             }

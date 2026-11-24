@@ -23,6 +23,8 @@ use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
 use codex_sandboxing::policy_transforms::effective_permission_profile;
 use codex_sandboxing::policy_transforms::merge_permission_profiles;
+use codex_utils_path_uri::LegacyAppPathString;
+use serde::Serialize;
 
 #[derive(Clone, Copy)]
 pub(crate) enum TerminalSandboxSource {
@@ -289,6 +291,48 @@ impl ProcessEntry {
 
 fn approval_error(reason: impl std::fmt::Display) -> UnifiedExecError {
     UnifiedExecError::StdinApproval(ToolError::Rejected(reason.to_string()))
+}
+
+// Merge-safety anchor: size the stdin approval fields without restoring the retired scorer action JSON or counting launch context.
+#[derive(Serialize)]
+struct StdinApprovalSizeFields<'a> {
+    tool: &'static str,
+    session_id: i32,
+    chars: &'a str,
+    cwd: LegacyAppPathString,
+    sandbox_permissions: SandboxPermissions,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    additional_permissions: Option<&'a AdditionalPermissionProfile>,
+    tty: bool,
+    environment_id: &'a str,
+}
+
+pub(super) fn stdin_approval_size(action: &ApprovalAction) -> serde_json::Result<usize> {
+    let ApprovalAction::WriteStdin {
+        environment_id,
+        process_id,
+        input,
+        cwd,
+        tty,
+        sandbox_permissions,
+        additional_permissions,
+        ..
+    } = action
+    else {
+        unreachable!("stdin_approval only returns WriteStdin actions");
+    };
+    let fields = StdinApprovalSizeFields {
+        tool: "write_stdin",
+        session_id: *process_id,
+        chars: input,
+        cwd: cwd.clone().into(),
+        sandbox_permissions: *sandbox_permissions,
+        additional_permissions: additional_permissions.as_ref(),
+        tty: *tty,
+        environment_id,
+    };
+    let value = serde_json::to_value(fields)?;
+    serde_json::to_string_pretty(&value).map(|json| json.len())
 }
 
 #[cfg(test)]

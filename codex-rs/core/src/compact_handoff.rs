@@ -6,6 +6,7 @@ use std::sync::Arc;
 use crate::ResponseStream;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
+use crate::compact::validate_compaction_request;
 use crate::context::PostCompactRecoveryContext;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::session::session::Session;
@@ -154,7 +155,7 @@ pub(crate) enum PreCompactHandoffFailure {
 pub(crate) enum PreCompactHandoffOutcome {
     Available(String),
     Unavailable(PreCompactHandoffFailure),
-    UnsupportedNoLiveThread,
+    NotAttempted,
 }
 
 impl PreCompactHandoffOutcome {
@@ -170,7 +171,7 @@ impl PreCompactHandoffOutcome {
                 PreCompactHandoffFailure::EmptyOutput => HandoffPreparation::EmptyOutput,
                 PreCompactHandoffFailure::StreamEnded => HandoffPreparation::StreamEnded,
             },
-            Self::UnsupportedNoLiveThread => HandoffPreparation::NotAttempted,
+            Self::NotAttempted => HandoffPreparation::NotAttempted,
         }
     }
 }
@@ -203,8 +204,9 @@ impl PreparedPreCompactHandoff {
     pub(crate) fn handoff_text(&self) -> Option<&str> {
         match &self.outcome {
             PreCompactHandoffOutcome::Available(text) => Some(text),
-            PreCompactHandoffOutcome::Unavailable(_)
-            | PreCompactHandoffOutcome::UnsupportedNoLiveThread => None,
+            PreCompactHandoffOutcome::Unavailable(_) | PreCompactHandoffOutcome::NotAttempted => {
+                None
+            }
         }
     }
 }
@@ -236,7 +238,7 @@ pub(crate) async fn prepare_pre_compact_handoff(
     if sess.live_thread().is_none() {
         return Ok(PreparedPreCompactHandoff {
             source,
-            outcome: PreCompactHandoffOutcome::UnsupportedNoLiveThread,
+            outcome: PreCompactHandoffOutcome::NotAttempted,
             recovery_instructions,
         });
     }
@@ -245,6 +247,19 @@ pub(crate) async fn prepare_pre_compact_handoff(
     let responses_metadata = sess
         .responses_metadata(step_context, CodexResponsesRequestKind::PreCompactHandoff)
         .await;
+    let admission = tokio::select! {
+        biased;
+        _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
+        result = validate_compaction_request(sess, &step_context.settings) => result,
+    };
+    if let Err(error) = admission {
+        warn!(%error, "pre-compaction handoff synthesis refused; continuing with boundary-only recovery");
+        return Ok(PreparedPreCompactHandoff {
+            source,
+            outcome: PreCompactHandoffOutcome::NotAttempted,
+            recovery_instructions,
+        });
+    }
     let outcome = match synthesize_pre_compact_handoff(
         sess,
         &source,
@@ -323,8 +338,7 @@ fn boundary_result_from_error(
 ) -> CodexResult<Result<String, PreCompactHandoffFailure>> {
     boundary_outcome_from_error(error).map(|outcome| match outcome {
         PreCompactHandoffOutcome::Unavailable(failure) => Err(failure),
-        PreCompactHandoffOutcome::Available(_)
-        | PreCompactHandoffOutcome::UnsupportedNoLiveThread => {
+        PreCompactHandoffOutcome::Available(_) | PreCompactHandoffOutcome::NotAttempted => {
             unreachable!("request failures can only produce boundary-only degradation")
         }
     })

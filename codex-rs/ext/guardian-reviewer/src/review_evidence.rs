@@ -11,7 +11,6 @@ use codex_extension_api::ConversationHistorySnapshot;
 use codex_guardian_context::GuardianRootMessage;
 use codex_guardian_context::MAX_PREVIOUS_REVIEWS;
 use codex_guardian_context::PreparedRootContext;
-use codex_guardian_context::RootConversationInput;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::GuardianAssessmentEvent;
 use serde_json::json;
@@ -31,7 +30,8 @@ pub struct GuardianAuthorizationVersion {
     pub retained_context_complete: bool,
 }
 
-/// Root authorization state, selected messages and request-local originals from one snapshot.
+// Merge-safety anchor: retain bounded root evidence without exposing the retired scorer's raw request candidates.
+/// Root authorization state and selected messages from one snapshot.
 #[derive(Debug, PartialEq)]
 pub struct GuardianRootSnapshot {
     /// Authoritative root from which this evidence was captured.
@@ -42,8 +42,6 @@ pub struct GuardianRootSnapshot {
     /// Confirmed assistant context is relevant to review but cannot authorize an action.
     pub review_context_revision: u64,
     pub messages: Vec<GuardianRootMessage>,
-    /// Request-local originals retained before the bounded compatibility projection.
-    pub request_candidates: Option<codex_guardian_context::RootConversationInput>,
     pub trusted_skill_paths: Vec<String>,
 }
 
@@ -78,7 +76,6 @@ impl GuardianReviewEvidence {
         history_reset_version: u64,
         history: &dyn ConversationHistorySnapshot,
         prepared: PreparedRootContext,
-        request_candidates: RootConversationInput,
     ) -> GuardianRootSnapshot {
         let mut authorization_version = self.authorization_version(history);
         if prepared.missing_root_instructions {
@@ -103,7 +100,6 @@ impl GuardianReviewEvidence {
             review_context_revision,
             messages: prepared.messages,
             trusted_skill_paths,
-            request_candidates: Some(request_candidates),
         }
     }
 

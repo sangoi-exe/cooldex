@@ -52,6 +52,7 @@ use codex_otel::TURN_NETWORK_PROXY_METRIC;
 use codex_otel::TURN_TOOL_CALL_METRIC;
 use codex_otel::TURN_UNIFIED_EXEC_RUNNING_PROCESSES_METRIC;
 use codex_otel::auth_storage::AuthStorageOriginator;
+use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
@@ -197,6 +198,11 @@ pub(crate) trait SessionTask: Send + Sync + 'static {
     /// next-turn path, which owns mailbox delivery and its start options.
     fn consumes_mailbox_input(&self) -> bool {
         true
+    }
+
+    /// Returns an item to publish when the task's registration is admitted.
+    fn registration_item(&self) -> Option<TurnItem> {
+        None
     }
 
     /// Returns the tracing name for a spawned task span.
@@ -386,6 +392,7 @@ impl Session {
         turn_context
             .turn_metadata_state
             .set_root_turn_id(turn_context.sub_id.clone());
+        let registration_item = task.registration_item();
         let task: Arc<dyn AnySessionTask> = Arc::new(task);
         let task_kind = task.kind();
         let span_name = task.span_name();
@@ -432,6 +439,11 @@ impl Session {
             (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
         )
         .await;
+        // Merge-safety anchor: a review entry follows the final reservation check and precedes task execution or interruption under the same registration lock.
+        if let Some(item) = registration_item {
+            self.emit_turn_item_started(&turn_context, &item).await;
+            self.emit_turn_item_completed(&turn_context, item).await;
+        }
         let host_admission = self.host_turn_admission();
         let (agent_execution_guard, task_input, pending_admission_input) = match &host_admission {
             Some(_) => (None, Vec::new(), Some(input)),

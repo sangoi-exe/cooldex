@@ -111,6 +111,7 @@ pub(crate) async fn run_codex_thread_interactive(
             .model_client
             .prompt_cache_key_policy(),
         allow_provider_model_fallback: false,
+        validate_resume_approval_review: false,
         instructions,
         installation_id: parent_session.installation_id.clone(),
         auth_manager,

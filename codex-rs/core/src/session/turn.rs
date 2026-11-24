@@ -2757,14 +2757,25 @@ async fn try_run_sampling_request(
     {
         run_model_request_hooks(&sess, &step_context, &hooks, PreModelRequest).await;
     }
-    // Merge-safety anchor: every sampling attempt rechecks the captured step against live requirements after pre-request hooks.
+    // Merge-safety anchor: sampling rechecks live requirements after pre-request hooks, and reports refusal to the post observer as failed without streaming.
     let current_config = sess.get_config().await;
-    validate_live_approval_review(
+    if let Err(error) = validate_live_approval_review(
         current_config.config_layer_stack.requirements(),
         &step_context.settings.model_info.slug,
         step_context.settings.approvals_reviewer(),
     )
-    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))?;
+    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))
+    {
+        if let Some(finish_post_request) = finish_post_request {
+            finish_post_request(PostModelRequest {
+                status: ModelRequestStatus::Failed,
+                error: Some(error.to_string()),
+                token_usage: None,
+            })
+            .await;
+        }
+        return Err(error);
+    }
     let sampling_timing_guard = turn_context.turn_timing_state.begin_sampling();
     let mut response_completed = false;
     let mut request_token_usage = None;

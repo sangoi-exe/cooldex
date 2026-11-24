@@ -782,6 +782,7 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
     );
     state.set_responses_api_metadata(BTreeMap::from([
         ("codex_security_surface".to_string(), "sdk".to_string()),
+        ("guardian_recorded_items".to_string(), "true".to_string()),
         (ANALYTICS_ENABLED_KEY.to_string(), "false".to_string()),
         ("source".to_string(), " Configured_Source ".to_string()),
         (
@@ -802,6 +803,7 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
             "client-supplied".to_string(),
         ),
         ("fiber_run_id".to_string(), "fiber-123".to_string()),
+        ("guardian_recorded_items".to_string(), "true".to_string()),
         (ANALYTICS_ENABLED_KEY.to_string(), "true".to_string()),
         ("origin".to_string(), "東京".to_string()),
         ("workspace_kind".to_string(), "projectless".to_string()),
@@ -877,6 +879,7 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
     let json: Value = serde_json::from_str(&header).expect("json");
 
     assert_eq!(json["fiber_run_id"].as_str(), Some("fiber-123"));
+    assert!(json.get("guardian_recorded_items").is_none());
     assert!(json.get(ANALYTICS_ENABLED_KEY).is_none());
     assert_eq!(json["origin"].as_str(), Some("東京"));
     assert_eq!(json["workspace_kind"].as_str(), Some("projectless"));
@@ -916,6 +919,21 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
     let model_request_header = test_turn_responses_metadata_json(&state, "thread-a:1");
     let model_request_json: Value =
         serde_json::from_str(&model_request_header).expect("model request json");
+    assert!(model_request_json.get("guardian_recorded_items").is_none());
+    let model_client_metadata = test_turn_responses_metadata(&state, "thread-a:1")
+        .client_metadata(/*include_internal*/ true);
+    assert!(!model_client_metadata.contains_key("guardian_recorded_items"));
+    let model_client_turn_metadata: Value = serde_json::from_str(
+        model_client_metadata
+            .get("x-codex-turn-metadata")
+            .expect("model client turn metadata"),
+    )
+    .expect("model client turn metadata json");
+    assert!(
+        model_client_turn_metadata
+            .get("guardian_recorded_items")
+            .is_none()
+    );
     assert_eq!(model_request_json["request_kind"].as_str(), Some("turn"));
     assert_eq!(
         model_request_json[ROOT_TURN_ID_KEY].as_str(),
@@ -948,6 +966,11 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
             .expect("valid compatibility header"),
     )
     .expect("compatibility metadata json");
+    assert!(
+        compatibility_metadata
+            .get("guardian_recorded_items")
+            .is_none()
+    );
     assert!(
         compatibility_metadata
             .get(LEGACY_CODE_MODE_TOOL_NAMES_KEY)
@@ -1170,6 +1193,7 @@ fn responses_api_metadata_rejects_reserved_keys() {
 #[test]
 fn responses_api_metadata_accepts_previously_valid_reserved_keys() {
     for legacy_key in [
+        "guardian_recorded_items",
         WINDOW_NUMBER_KEY,
         FORKED_FROM_ORDINAL_EXCLUSIVE_KEY,
         ANALYTICS_ENABLED_KEY,

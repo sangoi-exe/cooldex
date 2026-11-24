@@ -10,6 +10,7 @@ use crate::session::turn_context::TurnEnvironment;
 use crate::tools::approvals::ApprovalAction;
 use crate::tools::approvals::ApprovalContext;
 use crate::tools::approvals::ApprovalResolution;
+use crate::tools::approvals::ApprovalResolutionSource;
 use crate::tools::events::truncate_rejection_message;
 use crate::tools::sandboxing::ToolError;
 use codex_features::Feature;
@@ -330,7 +331,7 @@ impl<'a> PendingHostApprovalOwner<'a> {
     async fn review_user_prompt(
         &mut self,
         session: &Session,
-        turn: &TurnContext,
+        approval_context: &ApprovalContext,
         timing_call_id: Option<&str>,
         policy_denial: &str,
         prompt: impl Future<Output = ApprovalResolution>,
@@ -351,7 +352,10 @@ impl<'a> PendingHostApprovalOwner<'a> {
             } else {
                 Some((
                     Arc::clone(queue),
-                    session.hold_queued_network_approval(turn, timing_call_id),
+                    session.hold_queued_network_approval(
+                        approval_context.review_context.turn(),
+                        timing_call_id,
+                    ),
                 ))
             }
         };
@@ -373,7 +377,25 @@ impl<'a> PendingHostApprovalOwner<'a> {
             Some(NetworkDecision::Deny { .. }) => {
                 ApprovalResolution::user(ReviewDecision::denied(policy_denial))
             }
-            None => prompt.await,
+            None => {
+                let review_context = &approval_context.review_context;
+                // Merge-safety anchor: queued prompts recheck their captured action against current requirements before display.
+                if let Err(error) = session
+                    .check_action_approval_review(
+                        Some(&review_context.model_info.slug),
+                        review_context.approval_policy,
+                        review_context.approvals_reviewer,
+                    )
+                    .await
+                {
+                    return ApprovalResolution {
+                        decision: ReviewDecision::denied(error.to_string()),
+                        source: ApprovalResolutionSource::Config,
+                        cancellation_reason: None,
+                    };
+                }
+                prompt.await
+            }
         }
     }
 
@@ -910,7 +932,7 @@ impl NetworkApprovalService {
         };
         let user_prompt = pending_owner.review_user_prompt(
             &session,
-            &turn_context,
+            &approval_context,
             owner_call
                 .as_ref()
                 .map(|call| call.trigger.call_id.as_str()),

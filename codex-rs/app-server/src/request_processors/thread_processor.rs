@@ -2324,6 +2324,25 @@ impl ThreadRequestProcessor {
             settings: thread.restorable_thread_settings().await,
             client_mcp_extensions: thread.client_mcp_extensions(),
         };
+        let collaboration_mode = runtime_snapshot
+            .settings
+            .collaboration_mode
+            .as_ref()
+            .ok_or_else(|| {
+                internal_error("captured revert settings are missing a collaboration mode")
+            })?;
+        let reviewer = runtime_snapshot
+            .settings
+            .approvals_reviewer
+            .ok_or_else(|| {
+                internal_error("captured revert settings are missing an approvals reviewer")
+            })?;
+        let current_selection_available = validate_live_approval_review(
+            runtime_snapshot.config.config_layer_stack.requirements(),
+            collaboration_mode.model(),
+            reviewer,
+        )
+        .is_ok();
 
         // Subscribe before shutdown so a pending idle unload either rejects this request or can
         // no longer race the replacement runtime. The same listener then drains Core's shutdown
@@ -2381,8 +2400,7 @@ impl ThreadRequestProcessor {
                 "thread {thread_id} listener stopped before draining shutdown events"
             ))
         })?;
-        // The listener is drained: even an interrupted turn is durable now. Inspect only the
-        // suffix being reverted and remember the revision, not a collection of turn IDs.
+        // The listener is drained: even an interrupted turn is durable now. For receipt retirement, inspect only the suffix and remember the revision, not turn IDs.
         let receipt_to_retire = async {
             let Some(db) = self.state_db.as_ref() else {
                 return anyhow::Ok(None);
@@ -2429,6 +2447,23 @@ impl ThreadRequestProcessor {
             }
         }
         .await;
+        // An unavailable runtime default is not a saved choice. Read complete pre-revert history only for this case, before truncation can remove the evidence.
+        let can_checkpoint_captured_settings = if current_selection_available {
+            Ok(true)
+        } else {
+            self.thread_store
+                .load_history(StoreLoadThreadHistoryParams {
+                    thread_id,
+                    include_archived: true,
+                })
+                .await
+                .map_err(thread_store_resume_read_error)
+                .map(|history| {
+                    PersistedResumeSettings::from_history(&history.items, thread_id)
+                        .and_then(|settings| settings.approvals_reviewer)
+                        == Some(reviewer)
+                })
+        };
         if self
             .thread_manager
             .remove_thread(&thread_id)
@@ -2445,15 +2480,22 @@ impl ThreadRequestProcessor {
             .cancel_requests_for_thread(thread_id, /*error*/ None)
             .await;
 
-        let revert_result = self
-            .thread_store
-            .revert_thread(codex_thread_store::RevertThreadParams {
-                thread_id,
-                before_turn_id,
-                multi_agent_version: thread.multi_agent_version(),
-            })
-            .await
-            .map_err(|err| thread_store_mutation_error("revert", err));
+        let (revert_result, checkpoint_captured_settings) = match can_checkpoint_captured_settings {
+            Ok(can_checkpoint) => {
+                let result = self
+                    .thread_store
+                    .revert_thread(codex_thread_store::RevertThreadParams {
+                        thread_id,
+                        before_turn_id,
+                        multi_agent_version: thread.multi_agent_version(),
+                    })
+                    .await
+                    .map_err(|err| thread_store_mutation_error("revert", err));
+                let checkpoint = result.is_ok() && can_checkpoint;
+                (result, checkpoint)
+            }
+            Err(err) => (Err(err), false),
+        };
         // Merge-safety anchor: a successful revert replaces the source before a new listener can attach.
         if revert_result.is_ok() {
             thread_state
@@ -2499,6 +2541,7 @@ impl ThreadRequestProcessor {
                 request_id,
                 thread_id,
                 runtime_snapshot,
+                checkpoint_captured_settings,
                 app_server_client_name,
                 app_server_client_version,
             )
@@ -2512,6 +2555,7 @@ impl ThreadRequestProcessor {
         request_id: &ConnectionRequestId,
         thread_id: ThreadId,
         runtime_snapshot: ThreadRevertRuntimeSnapshot,
+        checkpoint_captured_settings: bool,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
     ) -> Result<ThreadRevertResponse, JSONRPCErrorError> {
@@ -2578,15 +2622,17 @@ impl ThreadRequestProcessor {
                     "failed to restore thread settings after revert: {err}"
                 ))
             })?;
-        // Record the definite captured settings after restoring the complete projection.
-        codex_thread
-            .checkpoint_thread_settings()
-            .await
-            .map_err(|err| {
-                internal_error(format!(
-                    "failed to persist restored thread settings after revert: {err}"
-                ))
-            })?;
+        // Merge-safety anchor: only a successful revert can preserve a known captured selection beyond its cutoff.
+        if checkpoint_captured_settings {
+            codex_thread
+                .checkpoint_thread_settings()
+                .await
+                .map_err(|err| {
+                    internal_error(format!(
+                        "failed to persist restored thread settings after revert: {err}"
+                    ))
+                })?;
+        }
         Self::set_app_server_client_info(
             codex_thread.as_ref(),
             app_server_client_name,
@@ -4368,6 +4414,9 @@ impl ThreadRequestProcessor {
             }
         }
         // Merge-safety anchor: explicit stored-resume selections are validated without reinterpreting omitted historical settings.
+        let validate_resume_approval_review = matches!(&thread_history, InitialHistory::Resumed(_))
+            && has_explicit_review_selection
+            && config.model.is_none();
         if matches!(&thread_history, InitialHistory::Resumed(_)) && has_explicit_review_selection {
             let requirements = config.config_layer_stack.requirements();
             match config.model.as_deref() {
@@ -4420,6 +4469,7 @@ impl ThreadRequestProcessor {
                 },
                 client_mcp_extensions,
                 user_instructions_provider: Some(user_instructions_provider),
+                validate_resume_approval_review,
                 ..StartThreadOptions::new(config)
             })
             .await
@@ -4844,15 +4894,26 @@ impl ThreadRequestProcessor {
             permit.check_id(source_thread.thread_id)?;
             let (config_snapshot, selected_service_tier) =
                 existing_thread.resume_config_snapshot().await;
+            let config_model = params
+                .config
+                .as_ref()
+                .and_then(|config| config.get("model"));
+            // A null is not a model name; preserve existing conversion for other nonstrings.
             let requested_model = params.model.clone().or_else(|| {
-                params
-                    .config
-                    .as_ref()
-                    .and_then(|config| config.get("model"))
-                    .and_then(|model| json_to_toml(model.clone()).as_str().map(str::to_owned))
+                config_model
+                    .filter(|model| !model.is_null())
+                    .and_then(|model| {
+                        model
+                            .as_str()
+                            .map(str::to_owned)
+                            .or_else(|| json_to_toml(model.clone()).as_str().map(str::to_owned))
+                    })
             });
             // Merge-safety anchor: validate requested settings before a warm resume can ignore them or rebuild the thread.
-            if requested_model.is_some() || explicit_reviewer.is_some() {
+            if requested_model.is_some()
+                || config_model.is_some_and(serde_json::Value::is_null)
+                || explicit_reviewer.is_some()
+            {
                 let config = existing_thread.config().await;
                 validate_live_approval_review(
                     config.config_layer_stack.requirements(),

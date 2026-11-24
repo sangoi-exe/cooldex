@@ -19,6 +19,7 @@ use codex_app_server_protocol::TextElement as AppServerTextElement;
 use codex_app_server_protocol::UserInput;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::CollaborationModeMask;
+use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::local_image_label_text;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
 use codex_protocol::user_input::ByteRange;
@@ -858,15 +859,34 @@ impl ThreadInputState {
         &mut self,
         model: &str,
         effort: &Option<ReasoningEffortConfig>,
-        plan_effort: Option<&ReasoningEffortConfig>,
+        plan_effort: Option<&Option<ReasoningEffortConfig>>,
+        configured_plan_effort: Option<&ReasoningEffortConfig>,
+        plan_mask: Option<&CollaborationModeMask>,
     ) {
+        let clear_ephemeral_plan_effort = effort != &Some(ReasoningEffortConfig::Ultra)
+            && self.plan_mode_reasoning_effort == Some(ReasoningEffortConfig::Ultra)
+            && configured_plan_effort != Some(&ReasoningEffortConfig::Ultra);
+        let plan_effort = plan_effort.or_else(|| clear_ephemeral_plan_effort.then_some(effort));
         self.current_collaboration_mode = self.current_collaboration_mode.with_updates(
             Some(model.to_string()),
             Some(effort.clone()),
             /*developer_instructions*/ None,
         );
+        if let Some(mask) = self.active_collaboration_mask.as_mut() {
+            mask.model = Some(model.to_string());
+            mask.reasoning_effort = Some(effort.clone());
+        }
         if let Some(plan_effort) = plan_effort {
-            self.plan_mode_reasoning_effort = Some(plan_effort.clone());
+            self.plan_mode_reasoning_effort = plan_effort.clone();
+            if let Some(mask) = self.active_collaboration_mask.as_mut()
+                && mask.mode == Some(ModeKind::Plan)
+            {
+                if let Some(effort) = plan_effort {
+                    mask.reasoning_effort = Some(Some(effort.clone()));
+                } else if let Some(plan_mask) = plan_mask {
+                    mask.reasoning_effort = plan_mask.reasoning_effort.clone();
+                }
+            }
         }
     }
 

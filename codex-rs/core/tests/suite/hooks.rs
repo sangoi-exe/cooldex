@@ -5953,7 +5953,11 @@ pub(super) fn write_lifecycle_hooks(home: &Path, events: &[&str]) -> Result<()> 
     Ok(())
 }
 
-async fn wait_for_hook_inputs(home: &Path, event: &str, count: usize) -> Result<Vec<Value>> {
+pub(super) async fn wait_for_hook_inputs(
+    home: &Path,
+    event: &str,
+    count: usize,
+) -> Result<Vec<Value>> {
     timeout(Duration::from_secs(10), async {
         loop {
             if let Ok(inputs) = read_hook_inputs_from_log(&home.join(format!("{event}.jsonl")))

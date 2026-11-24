@@ -2307,6 +2307,18 @@ impl App {
                         .await;
                 }
             }
+            AppEvent::ApplyAllModesModelSelection { model, effort } => {
+                if app_server.thread_params_mode().settings_owner()
+                    == ThreadSettingsOwner::Server
+                {
+                    self.select_session_model(app_server, model, effort, /*service_tier*/ None)
+                        .await;
+                } else {
+                    let offer_sparkle = sparkle_model.as_deref() == Some(model.as_str());
+                    self.apply_all_modes_model_selection(app_server, model, effort, offer_sparkle)
+                        .await;
+                }
+            }
             AppEvent::AstraSelectedFromModelPicker { .. } => unreachable!("picker event unwrapped"),
             AppEvent::BackgroundVoiceError { thread_id, message } => {
                 if self.chat_widget.thread_id() == Some(thread_id) {
@@ -2377,54 +2389,7 @@ impl App {
                 self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
             }
             AppEvent::SettingsSelectionSettled => {
-                if !self.chat_widget.permission_popup_pending
-                    && self.chat_widget.no_modal_or_popup_active()
-                    && !self
-                        .chat_widget
-                        .inline_permission_profile_selection_pending()
-                    && !self
-                        .chat_widget
-                        .thread_id()
-                        .is_some_and(|thread_id| {
-                            self.agents_overview
-                                .requested_permission_profiles
-                                .get(&thread_id)
-                                .is_some_and(|selection| {
-                                    let config = self.chat_widget.config_ref();
-                                    config
-                                        .permissions
-                                        .active_permission_profile()
-                                        .is_none_or(|active| {
-                                            active.id != selection.profile_id
-                                        })
-                                        || selection.approval_policy.is_some_and(|policy| {
-                                            config.permissions.approval_policy.value()
-                                                != policy.to_core()
-                                        })
-                                        || selection
-                                            .approvals_reviewer
-                                            .is_some_and(|reviewer| {
-                                                config.approvals_reviewer != reviewer
-                                            })
-                                })
-                        })
-                {
-                    let config = self.chat_widget.config_ref();
-                    let permissions_override = Self::turn_permissions_override_from_config(
-                        config,
-                        config.permissions.active_permission_profile().as_ref(),
-                        self.runtime_permission_profile_override
-                            .as_ref()
-                            .and_then(RuntimePermissionProfileOverride::turn_permission_profile),
-                    );
-                    if turn_permissions_overrides(permissions_override, config.cwd.as_path())
-                        .is_ok()
-                    {
-                        self.chat_widget
-                            .set_queue_autosend_suppressed(/*suppressed*/ false);
-                        self.chat_widget.maybe_send_next_queued_input();
-                    }
-                }
+                self.settle_settings_selection(/*release_model_initial*/ false);
             }
             AppEvent::FetchPermissionProfiles { request_id, thread_cwd } => {
                 if self.chat_widget.permission_popup_request_is_current(request_id) {
@@ -4071,5 +4036,54 @@ impl App {
         }
         self.pending_update_action = Some(UpdateAction::Daemon(source));
         true
+    }
+
+    // Merge-safety anchor: model confirmation settles synchronously on its displayed origin using the shared permission gates.
+    pub(super) fn settle_settings_selection(&mut self, release_model_initial: bool) -> bool {
+        if self.chat_widget.permission_popup_pending
+            || !self.chat_widget.no_modal_or_popup_active()
+            || self.model_selection_pending_for_thread(self.chat_widget.thread_id())
+            || self
+                .chat_widget
+                .inline_permission_profile_selection_pending()
+            || self.chat_widget.thread_id().is_some_and(|thread_id| {
+                self.agents_overview
+                    .requested_permission_profiles
+                    .get(&thread_id)
+                    .is_some_and(|selection| {
+                        let config = self.chat_widget.config_ref();
+                        config
+                            .permissions
+                            .active_permission_profile()
+                            .is_none_or(|active| active.id != selection.profile_id)
+                            || selection.approval_policy.is_some_and(|policy| {
+                                config.permissions.approval_policy.value() != policy.to_core()
+                            })
+                            || selection
+                                .approvals_reviewer
+                                .is_some_and(|reviewer| config.approvals_reviewer != reviewer)
+                    })
+            })
+        {
+            return false;
+        }
+        let config = self.chat_widget.config_ref();
+        let permissions_override = Self::turn_permissions_override_from_config(
+            config,
+            config.permissions.active_permission_profile().as_ref(),
+            self.runtime_permission_profile_override
+                .as_ref()
+                .and_then(RuntimePermissionProfileOverride::turn_permission_profile),
+        );
+        if turn_permissions_overrides(permissions_override, config.cwd.as_path()).is_ok() {
+            self.chat_widget
+                .set_queue_autosend_suppressed(/*suppressed*/ false);
+            if release_model_initial {
+                self.chat_widget.submit_initial_user_message_if_pending();
+            }
+            self.chat_widget.maybe_send_next_queued_input();
+            return true;
+        }
+        false
     }
 }

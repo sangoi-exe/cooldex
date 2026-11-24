@@ -12,6 +12,7 @@ use crate::compact::CompactedHistoryMetadata;
 use crate::compact::CompactionAnalyticsAttempt;
 use crate::compact::CompactionAnalyticsDetails;
 use crate::compact::compaction_status_from_result;
+use crate::compact::validate_compaction_request;
 use crate::compact_model_fallback::record_model_fallback;
 use crate::compact_model_fallback::should_retry_with_current_model;
 use crate::compact_remote_history::HistoryItemGroup;
@@ -316,6 +317,11 @@ async fn run_remote_compaction_request_v2(
             // Replay the routing token without letting this request change foreground routing.
             let turn_state = Arc::new(turn_state.map(OnceLock::from).unwrap_or_default());
             let http_executor = ResponsesHttpExecutor::new(&sess.services.model_client);
+            tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
+                result = validate_compaction_request(sess, settings) => result?,
+            }
             let stream = tokio::select! {
                 biased;
                 _ = cancellation.cancelled() => return Err(CodexErr::TurnAborted),
@@ -343,13 +349,16 @@ async fn run_remote_compaction_request_v2(
         .min(MAX_REMOTE_COMPACTION_V2_STREAM_RETRIES);
     let mut retry_state = ResponsesStreamRetryState::default();
     loop {
+        let effort = sess
+            .reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
+            .await;
+        validate_compaction_request(sess, settings).await?;
         let result = match client_session
             .stream(
                 prompt,
                 &settings.model_info,
                 &turn_context.session_telemetry,
-                sess.reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
-                    .await,
+                effort,
                 settings.reasoning_summary,
                 step_context.settings.service_tier.clone(),
                 responses_metadata,

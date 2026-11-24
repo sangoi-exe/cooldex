@@ -5,6 +5,7 @@ use crate::session::tests::make_session_and_context;
 use codex_network_proxy::NetworkMode;
 use codex_network_proxy::NetworkProxyConfig;
 use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::models::NetworkPermissions;
 use codex_protocol::models::PermissionProfileSnapshot;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
@@ -33,6 +34,64 @@ fn terminal_permissions(profile: &PermissionProfile) -> TerminalPermissions {
         additional_permissions: None,
         internal_permissions: None,
     }
+}
+
+#[test]
+fn stdin_approval_size_counts_escaped_fields_and_optional_grants() -> serde_json::Result<()> {
+    let mut action = ApprovalAction::WriteStdin {
+        id: "uncounted launch id".repeat(100),
+        approval_id: "uncounted approval id".repeat(100),
+        environment_id: "windows-\"☃".to_string(),
+        process_id: 42,
+        original_command: "uncounted launch command".repeat(100),
+        input: "\"\\\n café".to_string(),
+        cwd: PathUri::parse("file:///C:/workspace").expect("valid executor cwd"),
+        tty: true,
+        sandbox_permissions: SandboxPermissions::WithAdditionalPermissions,
+        additional_permissions: None,
+        additional_permissions_preapproved: false,
+    };
+    let without_grants = r#"{
+  "tool": "write_stdin",
+  "session_id": 42,
+  "chars": "\"\\\n café",
+  "cwd": "C:\\workspace",
+  "sandbox_permissions": "with_additional_permissions",
+  "tty": true,
+  "environment_id": "windows-\"☃"
+}"#;
+    assert_eq!(stdin_approval_size(&action)?, without_grants.len());
+
+    let ApprovalAction::WriteStdin {
+        additional_permissions,
+        ..
+    } = &mut action
+    else {
+        unreachable!();
+    };
+    *additional_permissions = Some(AdditionalPermissionProfile {
+        network: Some(NetworkPermissions {
+            enabled: Some(true),
+        }),
+        file_system: None,
+    });
+    let with_grants = r#"{
+  "tool": "write_stdin",
+  "session_id": 42,
+  "chars": "\"\\\n café",
+  "cwd": "C:\\workspace",
+  "sandbox_permissions": "with_additional_permissions",
+  "additional_permissions": {
+    "network": {
+      "enabled": true
+    },
+    "file_system": null
+  },
+  "tty": true,
+  "environment_id": "windows-\"☃"
+}"#;
+    assert_eq!(stdin_approval_size(&action)?, with_grants.len());
+    Ok(())
 }
 
 #[test]

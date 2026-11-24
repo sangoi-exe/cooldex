@@ -1,5 +1,5 @@
 //! Guardian history projections, transcript collection, and bounded evidence helpers.
-// Merge-safety anchor: retain history and root projections without restoring the retired Guardian evaluator registry.
+// Merge-safety anchor: retain history, root projections, and REPL rendering without restoring the retired scorer's evidence wrapper or evaluator registry.
 
 use codex_protocol::models::ResponseItem;
 
@@ -94,7 +94,6 @@ mod images;
 pub use node_repl::NodeReplContext;
 pub use node_repl::NodeReplResponse;
 pub use node_repl::NodeReplReviewEvidenceMode;
-pub use node_repl::RenderedNodeReplEvidence;
 use preparation::repl as node_repl;
 mod permissions;
 pub use images::TranscriptImageInput;

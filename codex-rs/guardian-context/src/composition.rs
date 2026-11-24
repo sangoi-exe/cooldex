@@ -160,24 +160,12 @@ pub struct ComposedContext {
 
 const PERMISSIONS_SECTION_ORDER: usize = 5;
 
+// Merge-safety anchor: compose transcript images without the retired scorer's separate Node REPL evidence section.
 impl CollectedContext {
     /// Reports captured images without preparing or copying their payloads.
     pub fn has_images(&self) -> bool {
-        let has_inline_image = |item: &UserInput| {
-            matches!(
-                item,
-                UserInput::Image {
-                    image: ImageReference::Inline { .. },
-                    ..
-                }
-            )
-        };
         self.sections.iter().any(|section| match section {
             ContextSection::TranscriptImages(images) => !images.images.is_empty(),
-            ContextSection::NodeReplEvidence(evidence) => evidence
-                .items
-                .iter()
-                .any(|item| has_inline_image(&item.content)),
             ContextSection::ConversationTranscript { .. }
             | ContextSection::RootConversation { .. }
             | ContextSection::TrustedUserAnswers { .. }
@@ -473,50 +461,6 @@ impl CollectedContext {
                                 .map(|image| Budgeted::optional(image, BudgetPriority::Image))
                                 .collect(),
                         ),
-                    )
-                }
-                ContextSection::NodeReplEvidence(evidence) => {
-                    let items = evidence
-                        .items
-                        .into_iter()
-                        .filter_map(|item| {
-                            let Budgeted {
-                                content,
-                                protected,
-                                source,
-                                retention,
-                            } = item;
-                            let content = match content {
-                                UserInput::Text { text, .. } => ContentItem::InputText { text },
-                                UserInput::Image {
-                                    image: ImageReference::Inline { image_url },
-                                    detail,
-                                } => ContentItem::InputImage {
-                                    image: ImageReference::Inline { image_url },
-                                    detail,
-                                },
-                                UserInput::Image {
-                                    image: ImageReference::File { .. },
-                                    ..
-                                } => return None,
-                                _ => {
-                                    return Some(Err(SectionError::UnsupportedDelivery {
-                                        section: "node_repl_evidence",
-                                    }));
-                                }
-                            };
-                            Some(Ok(Budgeted {
-                                content,
-                                protected,
-                                source,
-                                retention,
-                            }))
-                        })
-                        .collect::<Result<Vec<_>, _>>()?;
-                    (
-                        10,
-                        "node_repl_evidence",
-                        SectionDelivery::user_content(items),
                     )
                 }
                 ContextSection::PlannedAction(planned) => {

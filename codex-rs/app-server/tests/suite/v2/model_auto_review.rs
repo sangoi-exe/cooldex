@@ -2,7 +2,9 @@ use anyhow::Context;
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
+use app_test_support::create_fake_rollout;
 use app_test_support::create_mock_responses_server_repeating_assistant;
+use app_test_support::rollout_path;
 use codex_app_server_protocol::ApprovalsReviewer::AutoReview;
 use codex_app_server_protocol::ApprovalsReviewer::User;
 use codex_app_server_protocol::AskForApproval;
@@ -15,6 +17,8 @@ use codex_app_server_protocol::SandboxMode;
 use codex_app_server_protocol::ThreadForkParams as ForkParams;
 use codex_app_server_protocol::ThreadLoadedListParams;
 use codex_app_server_protocol::ThreadLoadedListResponse;
+use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadResumeHistoryWindow;
 use codex_app_server_protocol::ThreadResumeParams as ResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse as ResumeResponse;
@@ -26,6 +30,8 @@ use codex_app_server_protocol::TurnStartParams as TurnParams;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_features::Feature;
+use codex_models_manager::bundled_models_response;
+use codex_protocol::openai_models::ModelsResponse;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::time::Duration;
@@ -524,7 +530,23 @@ async fn fork_refuses_protected_work_but_resume_keeps_legacy_settings() -> Resul
         let id = server.send_thread_resume_request(params).await?;
         assert_error(&mut server, id, &protected_error(model)).await?;
     }
+    for approvals_reviewer in [None, Some(User)] {
+        let id = server
+            .send_thread_resume_request(params!(
+                ResumeParams,
+                thread_id = thread_id.clone(),
+                approvals_reviewer,
+                config = Some([("model".to_string(), json!(null))].into_iter().collect())
+            ))
+            .await?;
+        assert_error(&mut server, id, &protected_error(MODEL)).await?;
+    }
     assert_eq!(request_count(&responses).await?, requests_before_refusals);
+    assert_loaded_threads(&mut server, std::slice::from_ref(&thread_id)).await?;
+    assert_no_notifications(
+        &server,
+        &["thread/started", "thread/settings/updated", "turn/started"],
+    );
     for params in [
         params!(
             ResumeParams,
@@ -570,6 +592,17 @@ async fn fork_refuses_protected_work_but_resume_keeps_legacy_settings() -> Resul
                 .into_iter()
                 .collect()
             )
+        ))
+        .await?;
+    let rejoined: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(rejoined.model, MODEL);
+    let id = server
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            model = Some(ORDINARY_MODEL.to_string()),
+            approvals_reviewer = Some(User),
+            config = Some([("model".to_string(), json!(null))].into_iter().collect())
         ))
         .await?;
     let rejoined: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
@@ -627,6 +660,122 @@ async fn fork_refuses_protected_work_but_resume_keeps_legacy_settings() -> Resul
         .await?;
     assert_error(&mut reviewer_managed_server, id, UNAVAILABLE).await?;
     assert_eq!(request_count(&responses).await?, requests_before_refusal);
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_cold_resume_validates_the_selected_catalog_default() -> Result<()> {
+    let responses = create_mock_responses_server_repeating_assistant("Done").await;
+    let home = TempDir::new()?;
+    let mut model = bundled_models_response()?
+        .models
+        .into_iter()
+        .find(|model| model.slug == "gpt-5.5")
+        .context("bundled catalog should include gpt-5.5")?;
+    model.slug = MODEL.to_string();
+    model.supported_in_api = true;
+    let catalog_path = home.path().join("models.json");
+    std::fs::write(
+        &catalog_path,
+        serde_json::to_vec(&ModelsResponse {
+            models: vec![model],
+        })?,
+    )?;
+    MockResponsesConfig::new(&responses.uri())
+        .disable_feature(Feature::ComputerUse)
+        .with_provider_config("supports_websockets = false")
+        .with_root_config(&format!(
+            "model_catalog_json = {}",
+            serde_json::to_string(&catalog_path)?
+        ))
+        .write(home.path())?;
+    let config_path = home.path().join("config.toml");
+    let config = std::fs::read_to_string(&config_path)?;
+    let (before, after) = config
+        .split_once("model = \"mock-model\"\n")
+        .context("mock configuration should contain its default model")?;
+    std::fs::write(&config_path, format!("{before}{after}"))?;
+    let config: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
+    assert_eq!(config.get("model"), None);
+    std::fs::write(home.path().join("requirements.toml"), REQUIREMENTS)?;
+
+    let timestamp = "2025-01-05T12-00-00";
+    let mut thread_ids = Vec::new();
+    for _ in 0..3 {
+        let thread_id = create_fake_rollout(
+            home.path(),
+            timestamp,
+            "2025-01-05T12:00:00Z",
+            "Legacy history without model metadata",
+            Some("mock_provider"),
+            /*git_info*/ None,
+        )?;
+        let path = rollout_path(home.path(), timestamp, &thread_id);
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&path)?
+            .lines()
+            .map(serde_json::from_str)
+            .collect::<std::result::Result<_, _>>()?;
+        assert_eq!(lines.len(), 3);
+        assert_eq!(lines[0]["type"], "session_meta");
+        assert_eq!(lines[0]["payload"].get("model"), None);
+        assert_eq!(lines[1]["type"], "response_item");
+        assert_eq!(lines[2]["type"], "event_msg");
+        assert_eq!(lines[2]["payload"]["type"], "user_message");
+        thread_ids.push(thread_id);
+    }
+
+    let rejected_path = rollout_path(home.path(), timestamp, &thread_ids[0]);
+    let rejected_history = std::fs::read(&rejected_path)?;
+    let mut server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(TIMEOUT)
+        .await?;
+    let id = server
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: thread_ids[0].clone(),
+            include_turns: false,
+        })
+        .await?;
+    let saved: ThreadReadResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(saved.thread.model, None);
+    assert_loaded_threads(&mut server, &[]).await?;
+    let requests_before_refusal = request_count(&responses).await?;
+    let id = server
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id = thread_ids[0].clone(),
+            approvals_reviewer = Some(User)
+        ))
+        .await?;
+    assert_error(&mut server, id, &protected_error(MODEL)).await?;
+    assert_loaded_threads(&mut server, &[]).await?;
+    assert_no_notifications(&server, &["thread/started"]);
+    assert_eq!(std::fs::read(&rejected_path)?, rejected_history);
+    assert_eq!(request_count(&responses).await?, requests_before_refusal);
+
+    let id = server
+        .send_thread_resume_request(params!(ResumeParams, thread_id = thread_ids[1].clone()))
+        .await?;
+    let resumed: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(
+        (resumed.model.as_str(), resumed.approvals_reviewer),
+        (MODEL, User)
+    );
+
+    let id = server
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id = thread_ids[2].clone(),
+            model = Some(ORDINARY_MODEL.to_string()),
+            approvals_reviewer = Some(User)
+        ))
+        .await?;
+    let ordinary: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(
+        (ordinary.model.as_str(), ordinary.approvals_reviewer),
+        (ORDINARY_MODEL, User)
+    );
+    assert_eq!(response_request_count(&responses).await?, 0);
     Ok(())
 }
 

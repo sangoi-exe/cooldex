@@ -555,6 +555,7 @@ pub(crate) struct SessionSpawnArgs {
     pub(crate) config: Config,
     pub(crate) prompt_cache_key: PromptCacheKey,
     pub(crate) allow_provider_model_fallback: bool,
+    pub(crate) validate_resume_approval_review: bool,
     pub(crate) instructions: SessionInstructions,
     pub(crate) installation_id: String,
     pub(crate) auth_manager: Arc<AuthManager>,
@@ -677,6 +678,7 @@ impl Session {
             config,
             prompt_cache_key,
             allow_provider_model_fallback,
+            validate_resume_approval_review,
             instructions,
             installation_id,
             auth_manager,
@@ -801,8 +803,10 @@ impl Session {
                 "No models are available. Set `model` explicitly or check your model catalog configuration.".to_string(),
             ));
         }
-        // Merge-safety anchor: resumed history remains inspectable, while fresh and forked sessions refuse before policy migration or publication.
-        if !matches!(conversation_history, InitialHistory::Resumed(_)) {
+        // Merge-safety anchor: omitted resumed settings remain inspectable; explicit selections and new work are validated before policy migration or publication.
+        if validate_resume_approval_review
+            || !matches!(conversation_history, InitialHistory::Resumed(_))
+        {
             validate_live_approval_review(
                 config.config_layer_stack.requirements(),
                 &model,

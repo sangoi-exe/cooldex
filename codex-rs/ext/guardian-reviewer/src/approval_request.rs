@@ -9,8 +9,8 @@ use codex_utils_path_uri::LegacyAppPathString;
 use codex_utils_path_uri::PathUri;
 use serde::Serialize;
 use serde_json::Value;
-use std::sync::Arc;
 
+// Merge-safety anchor: request types remain for bound-action validation, not evaluator-only action mappings.
 #[derive(Clone, PartialEq)]
 pub enum GuardianApprovalRequest {
     NativeToolCall {
@@ -71,9 +71,6 @@ pub enum GuardianApprovalRequest {
         tool_title: Option<String>,
         tool_description: Option<String>,
         annotations: Option<GuardianMcpAnnotations>,
-        /// Only direct calls to environment-owned servers supply their prepared rules.
-        /// Thread-owned calls and server-initiated approvals use the issuing context.
-        prompt_permissions: Option<(String, Arc<codex_file_system::FileSystemSandboxContext>)>,
     },
     RequestPermissions {
         id: String,
@@ -133,8 +130,3 @@ pub struct GuardianMcpAnnotations {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub read_only_hint: Option<bool>,
 }
-
-// Merge-safety anchor: request types remain for bound-action validation and stdin bounds, not evaluator-only action mappings.
-#[cfg(test)]
-#[path = "approval_request_tests.rs"]
-mod tests;

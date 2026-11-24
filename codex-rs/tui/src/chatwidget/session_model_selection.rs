@@ -13,6 +13,10 @@ pub(crate) enum AstraModelPickerAction {
     ApplyModelSelection {
         effort: Option<ReasoningEffortConfig>,
     },
+    // Merge-safety anchor: carry All modes as one picker action, including Astra provenance.
+    ApplyAllModesModelSelection {
+        effort: Option<ReasoningEffortConfig>,
+    },
     ApplyAdvancedReasoning {
         effort: ReasoningEffortConfig,
     },
@@ -38,6 +42,9 @@ impl AstraModelPickerAction {
         match self {
             Self::UpdateModel => AppEvent::UpdateModel(model),
             Self::ApplyModelSelection { effort } => AppEvent::ApplyModelSelection { model, effort },
+            Self::ApplyAllModesModelSelection { effort } => {
+                AppEvent::ApplyAllModesModelSelection { model, effort }
+            }
             Self::ApplyAdvancedReasoning { effort } => {
                 AppEvent::ApplyAdvancedReasoning { model, effort }
             }

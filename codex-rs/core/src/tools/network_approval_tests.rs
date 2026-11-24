@@ -1,5 +1,6 @@
 use super::*;
 use crate::sandboxing::SandboxPermissions;
+use crate::tasks::SessionTask;
 use codex_direct_tool_timing::ToolBatchTiming;
 use codex_network_proxy::BlockedRequestArgs;
 use codex_protocol::models::PermissionProfile;
@@ -40,6 +41,32 @@ impl Wake for WakeCount {
     }
 }
 
+struct PendingTask(CancellationToken);
+
+impl SessionTask for PendingTask {
+    fn kind(&self) -> crate::state::TaskKind {
+        crate::state::TaskKind::Regular
+    }
+
+    fn span_name(&self) -> &'static str {
+        "network_approval_test"
+    }
+
+    async fn run(
+        self: Arc<Self>,
+        _session: Arc<Session>,
+        _ctx: Arc<crate::session::turn_context::TurnContext>,
+        _input: Vec<crate::session::TurnInput>,
+        cancellation_token: CancellationToken,
+    ) -> crate::tasks::SessionTaskResult {
+        tokio::select! {
+            () = self.0.cancelled() => {}
+            () = cancellation_token.cancelled() => {}
+        }
+        Ok(None)
+    }
+}
+
 #[test_case(ExecutionCancellationTiming::PendingReview; "pending_review")]
 #[test_case(ExecutionCancellationTiming::AcceptedReview; "accepted_review")]
 #[test_case(ExecutionCancellationTiming::TurnFinished; "turn_finishes_during_review")]
@@ -52,32 +79,6 @@ async fn execution_cancellation_respects_network_approval_boundary(
     timing: ExecutionCancellationTiming,
 ) {
     use crate::session::tests::make_session_and_context_with_rx;
-    use crate::tasks::SessionTask;
-
-    struct PendingTask(CancellationToken);
-    impl SessionTask for PendingTask {
-        fn kind(&self) -> crate::state::TaskKind {
-            crate::state::TaskKind::Regular
-        }
-
-        fn span_name(&self) -> &'static str {
-            "network_approval_test"
-        }
-
-        async fn run(
-            self: Arc<Self>,
-            _session: Arc<Session>,
-            _ctx: Arc<crate::session::turn_context::TurnContext>,
-            _input: Vec<crate::session::TurnInput>,
-            cancellation_token: CancellationToken,
-        ) -> crate::tasks::SessionTaskResult {
-            tokio::select! {
-                () = self.0.cancelled() => {}
-                () = cancellation_token.cancelled() => {}
-            }
-            Ok(None)
-        }
-    }
 
     let (session, _, events) = make_session_and_context_with_rx().await;
     let (mut turn, _) = session
@@ -301,6 +302,193 @@ async fn execution_cancellation_respects_network_approval_boundary(
         .await;
 }
 
+#[tokio::test]
+async fn queued_prompt_rechecks_captured_model_after_requirements_refresh() {
+    use crate::session::tests::make_session_and_context_with_rx;
+    use crate::session::tests::update_selected_settings_for_test;
+    use crate::session::tests::update_turn_settings_for_test;
+    use codex_config::ConfigLayerStack;
+    use codex_config::RequirementSource;
+    use codex_config::Sourced;
+
+    let (session, _, events) = make_session_and_context_with_rx().await;
+    let (mut turn, _) = session
+        .new_turn_with_sub_id(
+            "active-turn".to_string(),
+            crate::session::SessionSettingsUpdate {
+                step_settings: crate::session::step_settings::StepSettingsUpdate {
+                    approval_policy: Some(AskForApproval::OnRequest),
+                    approvals_reviewer: Some(codex_config::types::ApprovalsReviewer::User),
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            crate::session::turn_context::NewTurnContextOptions::default(),
+        )
+        .await
+        .unwrap();
+    let model = "network-issuing-model";
+    let turn_context = Arc::get_mut(&mut turn).expect("unique test turn");
+    let initial_settings = Arc::clone(&turn_context.initial_settings);
+    update_turn_settings_for_test(turn_context, |settings| {
+        Arc::make_mut(&mut settings.model_info).slug = model.to_string();
+        update_selected_settings_for_test(settings, |selected| {
+            selected.collaboration_mode.settings.model = model.to_string();
+        });
+    });
+    // Give the issuing step a different model from the immutable initial turn.
+    turn_context.initial_settings = initial_settings;
+    assert_ne!(turn.model_info().slug, model);
+    session
+        .spawn_task(
+            Arc::clone(&turn),
+            Vec::new(),
+            PendingTask(CancellationToken::new()),
+        )
+        .await;
+    let (_, captured_settings, _) = session.active_turn_context_and_settings().await.unwrap();
+    assert_eq!(captured_settings.model_info.slug, model);
+
+    let service = &session.services.network_approval;
+    register_call_with_default_shell_trigger(service, "execution-1").await;
+    let request = NetworkPolicyRequest {
+        protocol: NetworkProtocol::Http,
+        host: "example.com".to_string(),
+        port: 80,
+        environment_id: Some("local".to_string()),
+        execution_id: Some("execution-1".to_string()),
+        client_addr: None,
+        method: None,
+        command: None,
+        exec_policy_hint: None,
+        disconnect: None,
+        cancellation: None,
+    };
+    let first = service.handle_inline_policy_request(Arc::clone(&session), request.clone());
+    tokio::pin!(first);
+    let approval = timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut first => panic!("expected pending approval, got {result:?}"),
+                event = events.recv() => {
+                    if let EventMsg::ExecApprovalRequest(approval) = event.unwrap().msg {
+                        break approval;
+                    }
+                }
+            }
+        }
+    })
+    .await
+    .expect("first execution opens the prompt");
+
+    let key =
+        HostApprovalKey::from_request(&request, NetworkApprovalProtocol::Http, "local".to_string());
+    register_call_with_default_shell_trigger(service, "execution-2").await;
+    let mut second = Box::pin(service.handle_inline_policy_request(
+        Arc::clone(&session),
+        NetworkPolicyRequest {
+            execution_id: Some("execution-2".to_string()),
+            ..request
+        },
+    ));
+    let queue = Arc::downgrade(
+        &service
+            .pending_host_approvals
+            .lock()
+            .unwrap()
+            .manual_prompts[&key],
+    );
+    let initial_owners = queue.strong_count();
+    timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| {
+            assert!(second.as_mut().poll(cx).is_pending());
+            if queue.strong_count() > initial_owners {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("second execution joins the prompt queue");
+
+    let original = session.get_config().await;
+    assert!(
+        !original
+            .config_layer_stack
+            .requirements()
+            .auto_review_required_for_model(model)
+    );
+    let mut next_config = original.as_ref().clone();
+    let mut requirements = next_config.config_layer_stack.requirements().clone();
+    requirements.auto_review_required_models = Some(Sourced::new(
+        [model.to_string()].into_iter().collect(),
+        RequirementSource::Unknown,
+    ));
+    let mut requirements_toml = next_config.config_layer_stack.requirements_toml().clone();
+    requirements_toml.auto_review = Some(codex_config::AutoReviewRequirementsToml {
+        required_on_models: Some(vec![model.to_string()]),
+        ..Default::default()
+    });
+    next_config.config_layer_stack = ConfigLayerStack::new(
+        next_config
+            .config_layer_stack
+            .all_layers_low_to_high()
+            .cloned()
+            .collect(),
+        requirements,
+        requirements_toml,
+    )
+    .unwrap();
+    assert_eq!(
+        session.refresh_mcp_config(original, next_config).await,
+        crate::ConfigRefreshOutcome::Published
+    );
+    assert!(
+        session
+            .get_config()
+            .await
+            .config_layer_stack
+            .requirements()
+            .auto_review_required_for_model(&captured_settings.model_info.slug)
+    );
+
+    session
+        .notify_approval(
+            &approval.effective_approval_id(),
+            ReviewDecision::denied("first execution denied"),
+        )
+        .await;
+    assert_eq!(
+        timeout(Duration::from_secs(5), first).await.unwrap(),
+        NetworkDecision::deny(REASON_NOT_ALLOWED)
+    );
+    let reason = ConstraintError::AutomaticReviewUnavailable.to_string();
+    assert_eq!(
+        timeout(Duration::from_secs(5), second).await.unwrap(),
+        NetworkDecision::deny(reason.clone())
+    );
+    assert_eq!(service.take_call_outcome("execution-2").await, Some(reason));
+    assert!(!service.session_approved_hosts.lock().await.contains(&key));
+    assert!(!service.session_denied_hosts.lock().await.contains(&key));
+    {
+        let pending = service.pending_host_approvals.lock().unwrap();
+        assert!(pending.executions.is_empty());
+        assert!(pending.manual_prompts.is_empty());
+    }
+    assert!(!*session.subscribe_elicitation_pause_state().borrow());
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(event.msg, EventMsg::ExecApprovalRequest(_)),
+            "the queued execution must not open another prompt"
+        );
+    }
+    session
+        .abort_all_tasks(codex_protocol::protocol::TurnAbortReason::Interrupted)
+        .await;
+}
+
 fn pending_key(host: HostApprovalKey, turn_id: &str, execution_id: &str) -> PendingHostApprovalKey {
     PendingHostApprovalKey {
         host,
@@ -438,6 +626,16 @@ async fn session_approved_hosts_are_scoped_by_environment() {
 async fn manual_prompt_wakeups(decision: PendingApprovalDecision, expected: usize) {
     let (session, turn, _events) = crate::session::tests::make_session_and_context_with_rx().await;
     let service = &session.services.network_approval;
+    let approval_context = ApprovalContext {
+        exec_requirement: None,
+        review_context: GuardianReviewContext::from(&turn),
+        cancellation_token: None,
+        call_id: String::new(),
+        tool_name: ToolName::plain("network_access"),
+        approval_reason: None,
+        retry_reason: None,
+        network_approval_context: None,
+    };
     let owner = |id: &str| {
         let host = HostApprovalKey {
             environment_id: "local".to_string(),
@@ -453,7 +651,7 @@ async fn manual_prompt_wakeups(decision: PendingApprovalDecision, expected: usiz
     first
         .review_user_prompt(
             &session,
-            &turn,
+            &approval_context,
             /*timing_call_id*/ None,
             "denied",
             std::future::ready(ApprovalResolution::user(ReviewDecision::Approved)),
@@ -463,7 +661,7 @@ async fn manual_prompt_wakeups(decision: PendingApprovalDecision, expected: usiz
     let mut waiters = owners.each_mut().map(|owner| {
         Box::pin(owner.review_user_prompt(
             &session,
-            &turn,
+            &approval_context,
             /*timing_call_id*/ None,
             "denied",
             std::future::pending(),

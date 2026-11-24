@@ -952,6 +952,11 @@ impl App {
         if let Some(settings) = pending_settings {
             self.chat_widget.on_thread_settings_updated(settings);
         }
+        // Merge-safety anchor: restoring a pending origin must not submit its stale model tuple.
+        if self.model_selection_pending_for_thread(Some(thread_id)) {
+            self.chat_widget
+                .set_queue_autosend_suppressed(/*suppressed*/ true);
+        }
         if !preserve_in_flight_turn {
             self.chat_widget.maybe_send_next_queued_input();
         }

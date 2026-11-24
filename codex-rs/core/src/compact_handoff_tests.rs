@@ -311,7 +311,7 @@ fn handoff_outcomes_expose_content_free_persisted_preparation() {
         PreCompactHandoffOutcome::Unavailable(PreCompactHandoffFailure::UnexpectedOutput),
         PreCompactHandoffOutcome::Unavailable(PreCompactHandoffFailure::EmptyOutput),
         PreCompactHandoffOutcome::Unavailable(PreCompactHandoffFailure::StreamEnded),
-        PreCompactHandoffOutcome::UnsupportedNoLiveThread,
+        PreCompactHandoffOutcome::NotAttempted,
     ]
     .iter()
     .map(super::PreCompactHandoffOutcome::handoff_preparation)
@@ -588,6 +588,10 @@ async fn no_live_thread_prepares_without_inference_or_history_occupancy_change()
         .expect("persistence-disabled session must retain upstream behavior");
 
     assert_eq!(prepared.handoff_text(), None);
+    assert_eq!(
+        prepared.handoff_preparation(),
+        HandoffPreparation::NotAttempted
+    );
     assert_eq!(
         session
             .clone_history()

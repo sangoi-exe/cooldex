@@ -6,7 +6,12 @@ use pretty_assertions::assert_eq;
 #[tokio::test]
 async fn bare_builtin_selection_does_not_make_effective_reviewer_explicit() -> Result<()> {
     let (mut app, _events, _ops) = make_test_app_with_channels().await;
-    let mut server = start_config_write_test_app_server(&app).await?;
+    let (mut server, requests, proxy) = session_lifecycle_requests::start_recording_app_server(
+        &app.config,
+        /*blocked_thread_list*/ None,
+        /*failed_thread_name*/ None,
+    )
+    .await?;
     let started = server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
@@ -61,12 +66,24 @@ async fn bare_builtin_selection_does_not_make_effective_reviewer_explicit() -> R
             .approvals_reviewer
     );
 
-    // A deliberate same-value preset has no notification, but is still an explicit choice.
+    // A bare re-selection is a local no-op and does not invent a preference.
+    app.select_permission_profile(&mut server, selection.clone())
+        .await;
+    assert_eq!(
+        app.agents_overview.selected_permission_profiles[&thread_id].approvals_reviewer,
+        None
+    );
+    assert_eq!(
+        session_lifecycle_requests::recorded_params(&requests, "thread/settings/update").len(),
+        1
+    );
+
+    // A deliberate same-value preset must be previewed even if no notification follows.
     app.select_permission_profile(
         &mut server,
         PermissionProfileSelection {
             approvals_reviewer: Some(ApprovalsReviewer::User),
-            ..selection
+            ..selection.clone()
         },
     )
     .await;
@@ -79,7 +96,297 @@ async fn bare_builtin_selection_does_not_make_effective_reviewer_explicit() -> R
         app.resume_permission_overrides(&app.config)
             .approvals_reviewer
     );
+
+    // A later bare no-op retains that established choice without another request.
+    app.select_permission_profile(&mut server, selection.clone())
+        .await;
+    assert_eq!(
+        app.agents_overview.selected_permission_profiles[&thread_id].approvals_reviewer,
+        Some(ApprovalsReviewer::User)
+    );
+    assert_eq!(
+        session_lifecycle_requests::recorded_params(&requests, "thread/settings/update").len(),
+        2
+    );
+
+    // The confirmed per-thread selection must survive without a global override.
+    app.runtime_approvals_reviewer_override = None;
+    let next_profile = if profile_id == ":workspace" {
+        ":read-only"
+    } else {
+        ":workspace"
+    };
+    app.select_permission_profile(
+        &mut server,
+        PermissionProfileSelection {
+            profile_id: next_profile.into(),
+            display_label: next_profile.into(),
+            ..selection
+        },
+    )
+    .await;
+    assert_eq!(
+        app.agents_overview.requested_permission_profiles[&thread_id].approvals_reviewer,
+        Some(ApprovalsReviewer::User)
+    );
+    assert_eq!(
+        app.agents_overview.selected_permission_profiles[&thread_id].approvals_reviewer, None,
+        "the pending choice is not confirmed yet"
+    );
+    let updates = session_lifecycle_requests::recorded_params(&requests, "thread/settings/update");
+    assert_eq!(updates.len(), 3);
+    let explicit: ThreadSettingsUpdateParams = serde_json::from_value(updates[1].clone())?;
+    let omitted: ThreadSettingsUpdateParams = serde_json::from_value(updates[2].clone())?;
+    assert_eq!(
+        explicit.approvals_reviewer,
+        Some(ApprovalsReviewer::User.into())
+    );
+    assert_eq!(omitted.approvals_reviewer, None);
+    assert_eq!(omitted.permissions.as_deref(), Some(next_profile));
+
+    loop {
+        let settings = next_thread_settings_updated(&mut server, thread_id).await;
+        let matches = settings
+            .thread_settings
+            .active_permission_profile
+            .as_ref()
+            .is_some_and(|active| active.id == next_profile);
+        app.enqueue_thread_notification(
+            thread_id,
+            ServerNotification::ThreadSettingsUpdated(settings),
+        )
+        .await?;
+        if matches {
+            break;
+        }
+    }
+    assert!(app.agents_overview.requested_permission_profiles.is_empty());
+    assert_eq!(
+        app.agents_overview.selected_permission_profiles[&thread_id].approvals_reviewer,
+        Some(ApprovalsReviewer::User)
+    );
+    assert_eq!(
+        app.agents_overview.selected_permission_profiles[&thread_id].profile_id,
+        next_profile
+    );
+    assert_eq!(
+        app.runtime_approvals_reviewer_override,
+        Some(ApprovalsReviewer::User)
+    );
     server.shutdown().await?;
+    proxy.await??;
+    Ok(())
+}
+
+#[tokio::test]
+async fn omitted_reviewer_does_not_inherit_inapplicable_selection() -> Result<()> {
+    for source in ["profile", "reviewer", "other-thread", "global"] {
+        let (mut app, _events, _ops) = make_test_app_with_channels().await;
+        let mut server = start_config_write_test_app_server(&app).await?;
+        let started = server.start_thread(&app.config).await?;
+        let thread_id = started.session.thread_id;
+        app.enqueue_primary_thread_session(started.session, started.turns)
+            .await?;
+        let config = app.chat_widget.config_ref();
+        let active_profile = config.permissions.active_permission_profile().unwrap().id;
+        assert_eq!(config.approvals_reviewer, ApprovalsReviewer::User);
+        let next_profile = if active_profile == ":workspace" {
+            ":read-only"
+        } else {
+            ":workspace"
+        };
+        let stale = PermissionProfileSelection {
+            profile_id: if source == "profile" {
+                next_profile.into()
+            } else {
+                active_profile
+            },
+            approval_policy: None,
+            approvals_reviewer: Some(if source == "reviewer" {
+                ApprovalsReviewer::AutoReview
+            } else {
+                ApprovalsReviewer::User
+            }),
+            display_label: "stale".into(),
+        };
+        if source != "global" {
+            app.agents_overview.selected_permission_profiles.insert(
+                if source == "other-thread" {
+                    ThreadId::new()
+                } else {
+                    thread_id
+                },
+                stale,
+            );
+        }
+        app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::User);
+        app.select_permission_profile(
+            &mut server,
+            PermissionProfileSelection {
+                profile_id: next_profile.into(),
+                approval_policy: None,
+                approvals_reviewer: None,
+                display_label: next_profile.into(),
+            },
+        )
+        .await;
+        assert_eq!(
+            app.agents_overview.requested_permission_profiles[&thread_id].approvals_reviewer, None,
+            "{source} must not supply reviewer provenance"
+        );
+        server.shutdown().await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_same_builtin_reviewer_is_rejected_for_protected_saved_model() -> Result<()> {
+    const MODEL: &str = "protected-model";
+    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+    app.config.ephemeral = false;
+    app.config.model = Some(MODEL.into());
+    let mut legacy = start_config_write_test_app_server(&app).await?;
+    let started = legacy.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    assert_eq!(started.session.model, MODEL);
+    let saved_profile = if started
+        .session
+        .active_permission_profile
+        .as_ref()
+        .is_some_and(|profile| profile.id == ":workspace")
+    {
+        ":read-only"
+    } else {
+        ":workspace"
+    };
+    assert!(
+        legacy
+            .thread_settings_update(ThreadSettingsUpdateParams {
+                thread_id: thread_id.to_string(),
+                permissions: Some(saved_profile.into()),
+                ..Default::default()
+            })
+            .await?
+    );
+    let settings = next_thread_settings_updated(&mut legacy, thread_id).await;
+    assert_eq!(
+        settings
+            .thread_settings
+            .active_permission_profile
+            .as_ref()
+            .map(|profile| profile.id.as_str()),
+        Some(saved_profile)
+    );
+    legacy.thread_inject_items(thread_id, vec![serde_json::from_value(serde_json::json!({
+        "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "saved history"}]
+    }))?]).await?;
+    legacy.shutdown().await?;
+
+    let requirements = app.config.codex_home.join("requirements.toml");
+    std::fs::write(
+        &requirements,
+        "[auto_review]\nrequired_on_models = [\"protected-model\"]\n",
+    )?;
+    let (mut server, requests, proxy) =
+        session_lifecycle_requests::start_recording_app_server_with_history(
+            &app.config,
+            session_lifecycle_requests::HistoryCapabilities::Current,
+            /*blocked_thread_list*/ None,
+            /*failed_thread_name*/ None,
+            crate::app_server_session::ThreadParamsMode::Embedded,
+            LoaderOverrides {
+                system_requirements_path: Some(requirements.to_path_buf()),
+                ..LoaderOverrides::without_managed_config_for_tests()
+            },
+        )
+        .await?;
+    let resumed = server
+        .resume_thread(
+            &app.local_settings,
+            app.config.clone(),
+            thread_id,
+            crate::app_server_session::ResumeModelSettings::RestoreFromThread,
+        )
+        .await?;
+    assert_eq!(resumed.session.model, MODEL);
+    assert_eq!(resumed.session.approvals_reviewer, ApprovalsReviewer::User);
+    app.enqueue_primary_thread_session(resumed.session, resumed.turns)
+        .await?;
+    let config = app.chat_widget.config_ref();
+    let profile_id = config.permissions.active_permission_profile().unwrap().id;
+    assert_eq!(profile_id, saved_profile);
+    let selection = PermissionProfileSelection {
+        profile_id,
+        approval_policy: Some(config.permissions.approval_policy.value().into()),
+        approvals_reviewer: None,
+        display_label: "Current permissions".into(),
+    };
+    app.select_permission_profile(&mut server, selection.clone())
+        .await;
+    assert!(
+        session_lifecycle_requests::recorded_params(&requests, "thread/settings/update").is_empty()
+    );
+    let before_config = app.config.clone();
+    let before_profile = app.agents_overview.selected_permission_profiles[&thread_id].clone();
+    let before_override = app.runtime_approvals_reviewer_override;
+    assert_eq!(before_profile.approvals_reviewer, None);
+    assert_eq!(before_override, None);
+    app.chat_widget.initial_user_message =
+        create_initial_user_message(Some("keep this draft".into()), Vec::new(), Vec::new());
+    while events.try_recv().is_ok() {}
+    while ops.try_recv().is_ok() {}
+    app.select_permission_profile(
+        &mut server,
+        PermissionProfileSelection {
+            approvals_reviewer: Some(ApprovalsReviewer::User),
+            ..selection.clone()
+        },
+    )
+    .await;
+    let updates = session_lifecycle_requests::recorded_params(&requests, "thread/settings/update");
+    assert_eq!(updates.len(), 1);
+    let update: ThreadSettingsUpdateParams = serde_json::from_value(updates[0].clone())?;
+    assert_eq!(update.thread_id, thread_id.to_string());
+    assert_eq!(update.permissions, Some(selection.profile_id));
+    assert_eq!(
+        update.approvals_reviewer,
+        Some(ApprovalsReviewer::User.into())
+    );
+    let error = next_history_message(&mut events)
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    assert!(error.contains("protected-model"), "{error}");
+    assert!(
+        error.contains("requires automatic approval review"),
+        "{error}"
+    );
+    assert_eq!(app.config, before_config);
+    assert_eq!(app.chat_widget.current_model(), MODEL);
+    let after_profile = &app.agents_overview.selected_permission_profiles[&thread_id];
+    assert_eq!(
+        (
+            &after_profile.profile_id,
+            after_profile.approval_policy,
+            after_profile.approvals_reviewer,
+            &after_profile.display_label,
+        ),
+        (
+            &before_profile.profile_id,
+            before_profile.approval_policy,
+            before_profile.approvals_reviewer,
+            &before_profile.display_label,
+        )
+    );
+    assert!(app.agents_overview.requested_permission_profiles.is_empty());
+    assert_eq!(app.runtime_approvals_reviewer_override, before_override);
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "keep this draft"
+    );
+    assert!(ops.try_recv().is_err());
+    server.shutdown().await?;
+    proxy.await??;
     Ok(())
 }
 

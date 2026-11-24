@@ -1199,8 +1199,19 @@ impl App {
                 }
                 _ => false,
             };
+            let confirmed_settings_folded =
+                confirmed_model_selection.is_some() && guard.session.is_some();
+            if confirmed_settings_folded {
+                // Merge-safety anchor: the folded live snapshot supersedes older settings replay without replacing the parked picker projection.
+                guard.buffer.retain(|event| {
+                    !matches!(event, ThreadBufferedEvent::Notification(notification)
+                        if matches!(notification.as_ref(), ServerNotification::ThreadSettingsUpdated(_)))
+                });
+            }
             let notification = if guard.active {
-                guard.push_notification_ref(&notification);
+                if !confirmed_settings_folded {
+                    guard.push_notification_ref(&notification);
+                }
                 Some(notification)
             } else {
                 if self
@@ -1232,7 +1243,9 @@ impl App {
                         | ServerNotification::RawResponseItemCompleted(_)
                         | ServerNotification::RawResponseCompleted(_)
                 );
-                guard.push_notification(notification);
+                if !confirmed_settings_folded {
+                    guard.push_notification(notification);
+                }
                 None
             };
             (
@@ -1283,7 +1296,8 @@ impl App {
             notification = None;
         }
         if let Some(selection) = confirmed_model_selection {
-            self.finish_default_model_selection(selection).await;
+            self.finish_default_model_selection(selection, /*live_confirmation*/ true)
+                .await;
         }
         if confirmed_profile {
             self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
@@ -1841,6 +1855,8 @@ impl App {
             replay_filter::snapshot_has_pending_interactive_request(&snapshot);
         self.chat_widget
             .set_queue_autosend_suppressed(/*suppressed*/ true);
+        self.chat_widget
+            .set_initial_user_message_submit_suppressed(/*suppressed*/ true);
         let has_resumed_collaboration_mode = snapshot
             .session
             .as_ref()
@@ -1937,11 +1953,15 @@ impl App {
             retained_assistant_captions,
         );
         self.restore_voice_owner_after_replay();
+        let model_selection_pending =
+            self.model_selection_pending_for_thread(self.chat_widget.thread_id());
         self.chat_widget
-            .set_queue_autosend_suppressed(/*suppressed*/ false);
+            .set_queue_autosend_suppressed(model_selection_pending);
         self.chat_widget
             .set_initial_user_message_submit_suppressed(/*suppressed*/ false);
-        self.chat_widget.submit_initial_user_message_if_pending();
+        if !model_selection_pending {
+            self.chat_widget.submit_initial_user_message_if_pending();
+        }
         if resume_restored_queue {
             self.chat_widget.maybe_send_next_queued_input();
         }

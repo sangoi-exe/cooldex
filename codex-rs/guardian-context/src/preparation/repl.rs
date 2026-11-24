@@ -40,6 +40,7 @@ impl std::fmt::Debug for NodeReplResponse {
     }
 }
 
+// Merge-safety anchor: keep REPL rendering without restoring the retired scorer's evidence wrapper.
 /// Request-local view of an existing host snapshot, never a second retained store.
 /// Hosts supply responses oldest first and preserve their existing storage bounds.
 pub struct NodeReplContext<'a> {
@@ -48,21 +49,6 @@ pub struct NodeReplContext<'a> {
     pub mode: NodeReplReviewEvidenceMode,
     /// Controls request selection only; host storage and delivery cursors stay unchanged.
     pub budgeting: crate::ContextBudgeting,
-}
-
-/// Request-local REPL evidence snapshot.
-#[derive(Clone, PartialEq)]
-pub struct RenderedNodeReplEvidence {
-    pub(crate) items: Vec<crate::Budgeted<UserInput>>,
-}
-
-impl std::fmt::Debug for RenderedNodeReplEvidence {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_struct("RenderedNodeReplEvidence")
-            .field("count", &self.items.len())
-            .finish_non_exhaustive()
-    }
 }
 
 fn text_input(text: String) -> UserInput {

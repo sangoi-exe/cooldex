@@ -293,6 +293,258 @@ async fn mcp_approval_checks_live_requirements_for_bound_and_unbound_issuers() {
     }
 }
 
+#[test_case::test_case("user", ApprovalsReviewer::User; "app reviewer")]
+#[test_case::test_case("auto_review", ApprovalsReviewer::User; "default reviewer")]
+#[test_case::test_case("user", ApprovalsReviewer::AutoReview; "global reviewer")]
+#[tokio::test]
+async fn declared_approval_uses_registered_account_and_available_app_policy(
+    default_reviewer: &str,
+    global_reviewer: ApprovalsReviewer,
+) {
+    let (session, turn, _events) =
+        crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            |config| {
+                config
+                    .permissions
+                    .approval_policy
+                    .set(AskForApproval::OnRequest)
+                    .unwrap();
+                config
+                    .permissions
+                    .set_permission_profile(PermissionProfile::read_only())
+                    .unwrap();
+                config.approvals_reviewer = global_reviewer;
+                config
+                    .features
+                    .disable(codex_features::Feature::Apps)
+                    .unwrap();
+                config
+                    .features
+                    .disable(codex_features::Feature::Plugins)
+                    .unwrap();
+                config.mcp_servers.set(Default::default()).unwrap();
+                let apps_config = toml::from_str(&format!(
+                    r#"
+[features]
+apps = false
+plugins = false
+
+[apps._default]
+approvals_reviewer = "{default_reviewer}"
+
+[apps.calendar]
+approvals_reviewer = "user"
+
+[apps.calendar.links.account]
+approvals_reviewer = "auto_review"
+
+[apps.automatic]
+approvals_reviewer = "auto_review"
+"#
+                ))
+                .unwrap();
+                config.config_layer_stack = config
+                    .config_layer_stack
+                    .with_user_config(
+                        &config.codex_home.join(codex_config::CONFIG_TOML_FILE),
+                        apps_config,
+                    )
+                    .unwrap();
+            },
+        )
+        .await;
+    session
+        .spawn_task(Arc::clone(&turn), Vec::new(), PendingMcpTestTask)
+        .await;
+    session.refresh_mcp_if_dirty().await;
+    assert!(
+        !session
+            .services
+            .mcp_runtime
+            .current_config()
+            .unwrap()
+            .apps_enabled
+    );
+
+    let mut review_context = crate::guardian::GuardianReviewContext::from(&turn);
+    Arc::make_mut(&mut review_context.model_info).slug = "issuing-mcp-model".to_string();
+    let mut registrations = Vec::new();
+    for (call_id, connector_id, link_id) in [
+        ("linked", Some("calendar"), Some("account")),
+        ("ordinary", Some("calendar"), None),
+        ("unpaired", None, Some("account")),
+    ] {
+        let mut metadata = crate::mcp_tool_call::McpToolApprovalMetadata::default();
+        metadata.connector_id = connector_id.map(str::to_string);
+        metadata.link_id = link_id.map(str::to_string);
+        let context = Arc::new(crate::mcp_tool_call::McpToolApprovalContext {
+            metadata,
+            review_context: review_context.clone(),
+            mcp_approvals_reviewer_override: None,
+        });
+        session.mcp_tool_approval_metadata.lock().unwrap().insert(
+            (CODEX_APPS_MCP_SERVER_NAME.to_string(), call_id.to_string()),
+            Arc::downgrade(&context),
+        );
+        registrations.push(context);
+    }
+
+    let request = |call_id: &str, connector_id: Option<&str>| {
+        let mut meta = serde_json::Map::from_iter([
+            ("codex_request_type".to_string(), json!("approval_request")),
+            (
+                MCP_TOOL_CODEX_APPS_META_KEY.to_string(),
+                json!({"call_id": call_id}),
+            ),
+        ]);
+        if let Some(connector_id) = connector_id {
+            meta.insert("connector_id".to_string(), json!(connector_id));
+        }
+        ElicitationReviewRequest {
+            server_name: CODEX_APPS_MCP_SERVER_NAME.to_string(),
+            elicitation: Elicitation::Mcp(
+                rmcp::model::ElicitRequestParams::FormElicitationParams {
+                    meta: Some(rmcp::model::RequestMetaObject::from(meta)),
+                    message: "Continue?".to_string(),
+                    requested_schema: serde_json::from_value(
+                        json!({"type": "object", "properties": {"answer": {"type": "string"}}}),
+                    )
+                    .unwrap(),
+                },
+            ),
+            auto_accept_without_approval: false,
+        }
+    };
+    let reviewer = session.mcp_elicitation_reviewer();
+    let unavailable = Some(ElicitationResponse {
+        action: ElicitationAction::Decline,
+        content: None,
+        meta: Some(json!({"message": "automatic approval review is unavailable"})),
+    });
+    for input in [
+        request("linked", None),
+        request("linked", Some("automatic")),
+        request("missing", Some("automatic")),
+    ] {
+        assert_eq!(reviewer.review(input).await.unwrap(), unavailable);
+    }
+    for input in [
+        request("ordinary", Some("automatic")),
+        request("unpaired", Some("calendar")),
+        request("missing", Some("calendar")),
+    ] {
+        assert_eq!(reviewer.review(input).await.unwrap(), None);
+    }
+    assert_eq!(
+        reviewer.review(request("missing", None)).await.unwrap(),
+        if default_reviewer == "auto_review" {
+            unavailable.clone()
+        } else {
+            None
+        }
+    );
+    let mut custom_server = request("missing", None);
+    custom_server.server_name = "custom".to_string();
+    let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+        meta: Some(meta),
+        ..
+    }) = &mut custom_server.elicitation
+    else {
+        unreachable!();
+    };
+    meta.0.0.insert("callId".to_string(), json!("missing"));
+    assert_eq!(
+        reviewer.review(custom_server).await.unwrap(),
+        if global_reviewer == ApprovalsReviewer::AutoReview {
+            unavailable.clone()
+        } else {
+            None
+        }
+    );
+    let mut independent = request("linked", Some("automatic"));
+    independent.auto_accept_without_approval = true;
+    assert_eq!(reviewer.review(independent).await.unwrap(), None);
+    let mut input = request("linked", Some("automatic"));
+    let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+        meta: Some(meta),
+        ..
+    }) = &mut input.elicitation
+    else {
+        unreachable!();
+    };
+    assert_eq!(
+        meta.0.0.remove("codex_request_type"),
+        Some(json!("approval_request"))
+    );
+    assert_eq!(reviewer.review(input).await.unwrap(), None);
+
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    if global_reviewer == ApprovalsReviewer::AutoReview {
+        return;
+    }
+    let later_turn = session
+        .new_turn_with_default_settings("later-turn".to_string(), Default::default())
+        .await
+        .unwrap();
+    let later_model = later_turn.model_info().slug.clone();
+    session
+        .spawn_task(later_turn, Vec::new(), PendingMcpTestTask)
+        .await;
+    refresh_review_requirements(&session, &[&later_model], false).await;
+    session.refresh_mcp_if_dirty().await;
+    assert_eq!(
+        reviewer.review(request("linked", None)).await.unwrap(),
+        unavailable
+    );
+    for input in [
+        request("ordinary", Some("automatic")),
+        request("missing", Some("calendar")),
+    ] {
+        assert_eq!(reviewer.review(input).await.unwrap(), None);
+    }
+
+    refresh_review_requirements(&session, &[], false).await;
+    for approval_policy in [
+        AskForApproval::Never,
+        AskForApproval::Granular(codex_protocol::protocol::GranularApprovalConfig {
+            sandbox_approval: true,
+            rules: true,
+            skill_approval: true,
+            request_permissions: true,
+            mcp_elicitations: false,
+        }),
+    ] {
+        session
+            .update_settings(crate::session::SessionSettingsUpdate {
+                step_settings: crate::session::step_settings::StepSettingsUpdate {
+                    approval_policy: Some(approval_policy),
+                    ..Default::default()
+                },
+                ..Default::default()
+            })
+            .await
+            .unwrap();
+        session.refresh_mcp_if_dirty().await;
+        for input in [
+            request("linked", None),
+            request("missing", Some("automatic")),
+        ] {
+            assert_eq!(reviewer.review(input).await.unwrap(), None);
+        }
+    }
+    refresh_review_requirements(&session, &[], true).await;
+    assert_eq!(
+        reviewer
+            .review(request("missing", Some("automatic")))
+            .await
+            .unwrap(),
+        unavailable
+    );
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
 #[tokio::test]
 async fn declared_approval_routes_by_reviewer_without_validating_the_form_for_a_retired_evaluator()
 {

@@ -68,6 +68,7 @@ use crate::unified_exec::process::OutputBuffers;
 use crate::unified_exec::process::OutputHandles;
 use crate::unified_exec::process::UnifiedExecProcess;
 use crate::unified_exec::shell_snapshot::shell_snapshot_request;
+use crate::unified_exec::stdin_approval::stdin_approval_size;
 use crate::unified_exec::take_plugin_metrics_sidecar;
 use crate::unified_exec::trace_id;
 use codex_core_plugins::PLUGIN_METRICS_OUTPUT_ENV_VAR;
@@ -932,25 +933,13 @@ impl UnifiedExecProcessManager {
                     "terminal input and permission details are too large to review safely; use a smaller input or start a new terminal with fewer grants".to_string(),
                 ))
             };
-            let mut reviewed = codex_guardian_reviewer::guardian_approval_request_to_json(
-                &approval
-                    .clone()
-                    .into_guardian_request(/*exec_command_cwd_convention*/ None)
-                    .map_err(|err| {
-                        UnifiedExecError::StdinApproval(ToolError::Rejected(err.to_string()))
-                    })?,
-            )
-            .map_err(|_| unreviewable_input_error())?;
-            // Launch context uses Guardian's normal request budget, not the stdin limit.
-            if let Some(fields) = reviewed.as_object_mut() {
-                fields.remove("original_command");
-            }
-            let reviewed =
-                serde_json::to_string_pretty(&reviewed).map_err(|_| unreviewable_input_error())?;
+            // Merge-safety anchor: bound complete stdin and permissions before approval without restoring scorer action serialization.
+            let reviewed_bytes =
+                stdin_approval_size(&approval).map_err(|_| unreviewable_input_error())?;
             // Bound the input and permission details plus their reason, including
             // JSON escaping. Reject, never execute an unreviewed tail.
             let oversized =
-                reviewed.len().saturating_add(approval_reason.len()) > MAX_STDIN_APPROVAL_BYTES;
+                reviewed_bytes.saturating_add(approval_reason.len()) > MAX_STDIN_APPROVAL_BYTES;
             let size_check_result = if oversized {
                 "over_limit"
             } else {

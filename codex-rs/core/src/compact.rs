@@ -24,6 +24,8 @@ use crate::responses_metadata::CompactionTurnMetadata;
 use crate::session::RequestEffortUsage;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
+use crate::session::step_settings::ResolvedStepSettings;
+use crate::session::step_settings::validate_live_approval_review;
 use crate::session::turn::get_last_assistant_message_from_turn;
 use crate::session::turn_context::TurnContext;
 use crate::state::AutoCompactWindowIds;
@@ -66,6 +68,20 @@ use tracing::error;
 pub use codex_prompts::SUMMARIZATION_PROMPT;
 pub use codex_prompts::SUMMARY_PREFIX;
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
+
+// Merge-safety anchor: each compaction request checks current requirements against its captured model and reviewer without changing the request's settings.
+pub(crate) async fn validate_compaction_request(
+    sess: &Session,
+    settings: &ResolvedStepSettings,
+) -> CodexResult<()> {
+    let current_config = sess.get_config().await;
+    validate_live_approval_review(
+        current_config.config_layer_stack.requirements(),
+        &settings.model_info.slug,
+        settings.approvals_reviewer(),
+    )
+    .map_err(|error| CodexErr::InvalidRequest(error.to_string()))
+}
 
 /// Thread-local policy that preserves inherited context without changing model or skill budgets.
 /// Insert into `StartThreadOptions::thread_extension_init` to disable automatic compaction.
@@ -916,16 +932,16 @@ async fn drain_to_completed(
 ) -> CodexResult<CompactionResponse> {
     let turn_context = step_context.turn.as_ref();
     let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
+    let effort = sess
+        .reasoning_effort_for_request(&step_context.settings, RequestEffortUsage::Compaction)
+        .await;
+    validate_compaction_request(sess, &step_context.settings).await?;
     let mut stream = client_session
         .stream(
             prompt,
             &step_context.settings.model_info,
             &step_context.session_telemetry,
-            sess.reasoning_effort_for_request(
-                &step_context.settings,
-                RequestEffortUsage::Compaction,
-            )
-            .await,
+            effort,
             step_context.settings.reasoning_summary,
             step_context.settings.service_tier.clone(),
             responses_metadata,

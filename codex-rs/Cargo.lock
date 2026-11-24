@@ -3525,13 +3525,10 @@ dependencies = [
 name = "codex-guardian-reviewer"
 version = "0.166.0"
 dependencies = [
- "codex-analytics",
  "codex-extension-api",
- "codex-file-system",
  "codex-guardian-context",
  "codex-history",
  "codex-protocol",
- "codex-shell-command",
  "codex-utils-output-truncation",
  "codex-utils-path-uri",
  "pretty_assertions",
@@ -4298,7 +4295,6 @@ dependencies = [
  "codex-context-fragments",
  "codex-execpolicy",
  "codex-git-utils",
- "codex-guardian-context",
  "codex-protocol",
  "codex-protocol-test-support",
  "codex-utils-absolute-path",

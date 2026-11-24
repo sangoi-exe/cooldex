@@ -14125,6 +14125,107 @@ async fn replacement_during_before_task_registration_preserves_terminal_error_ma
     session.abort_all_tasks(TurnAbortReason::Replaced).await;
 }
 
+#[tokio::test]
+async fn review_rejected_during_registration_does_not_announce_entry() {
+    struct BeforeRegistrationGate {
+        entered: Notify,
+        release: Notify,
+    }
+
+    impl codex_extension_api::TurnLifecycleContributor for BeforeRegistrationGate {
+        fn on_turn_start<'a>(
+            &'a self,
+            input: codex_extension_api::TurnStartInput<'a>,
+        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+            Box::pin(async move {
+                if input.turn_id == "review-registration" {
+                    self.entered.notify_one();
+                    self.release.notified().await;
+                }
+            })
+        }
+    }
+
+    let (mut session, turn, events) = make_session_and_context_with_rx().await;
+    let gate = Arc::new(BeforeRegistrationGate {
+        entered: Notify::new(),
+        release: Notify::new(),
+    });
+    let mut builder = codex_extension_api::ExtensionRegistryBuilder::<crate::config::Config>::new();
+    builder.turn_lifecycle_contributor(gate.clone());
+    let session_mut = Arc::get_mut(&mut session).expect("session should be uniquely owned");
+    session_mut.services.extensions = Arc::new(builder.build());
+    session_mut.services.models_manager =
+        Arc::new(codex_models_manager::manager::StaticModelsManager::new(
+            None,
+            codex_protocol::openai_models::ModelsResponse {
+                models: vec![turn.model_info().model.as_ref().clone()],
+            },
+            codex_models_manager::ModelOrigin::ExplicitConfig,
+        ));
+    let config = session.get_config().await;
+    let (reply, response) = tokio::sync::oneshot::channel();
+    let review = tokio::spawn({
+        let session = Arc::clone(&session);
+        async move {
+            handlers::review(
+                &session,
+                &config,
+                "review-registration".to_string(),
+                codex_protocol::protocol::ReviewRequest {
+                    target: codex_protocol::protocol::ReviewTarget::UncommittedChanges,
+                    user_facing_hint: None,
+                },
+                Some(reply),
+            )
+            .await;
+        }
+    });
+    timeout(Duration::from_secs(10), gate.entered.notified())
+        .await
+        .expect("review reached the before-registration callback");
+    assert!(!review.is_finished());
+
+    session.abort_all_tasks(TurnAbortReason::Replaced).await;
+    let replacement = session
+        .reserve_turn_start("replacement")
+        .await
+        .expect("replacement turn should reserve the retired slot");
+    gate.release.notify_one();
+    timeout(Duration::from_secs(10), review)
+        .await
+        .expect("review finished after registration resumed")
+        .expect("review task did not panic");
+    let error = response
+        .await
+        .expect("review reply was sent")
+        .expect_err("review without a registered task must not be acknowledged");
+    assert!(matches!(
+        error.details(),
+        CodexErrorDetails::InvalidRequest(message)
+            if message.contains("task slot is no longer available")
+    ));
+    {
+        let active = session.active_turn.lock().await;
+        let active = active.as_ref().expect("replacement remains reserved");
+        assert!(Arc::ptr_eq(&active.turn_state, &replacement));
+        assert!(active.task.is_none());
+    }
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(!events.iter().any(|event| {
+        if event.id != "review-registration" {
+            return false;
+        }
+        match &event.msg {
+            EventMsg::ItemStarted(item) => matches!(&item.item, TurnItem::EnteredReviewMode(_)),
+            EventMsg::ItemCompleted(item) => matches!(&item.item, TurnItem::EnteredReviewMode(_)),
+            EventMsg::EnteredReviewMode(_) => true,
+            _ => false,
+        }
+    }));
+    session.cancel_reserved_turn_start("replacement").await;
+}
+
 #[test_case(TerminalEventKind::TurnComplete; "completion")]
 #[test_case(TerminalEventKind::TurnAborted; "interruption")]
 #[tokio::test]
@@ -15588,14 +15689,23 @@ async fn abort_review_task_emits_exited_then_aborted_and_records_history() {
         }],
         client_id: None,
     }];
-    sess.spawn_task(Arc::clone(&tc), input, ReviewTask::new())
-        .await;
+    sess.spawn_task(
+        Arc::clone(&tc),
+        input,
+        ReviewTask::new(EnteredReviewModeItem {
+            id: "review-entry-for-test".to_string(),
+            target: codex_protocol::protocol::ReviewTarget::UncommittedChanges,
+            user_facing_hint: "Review changes".to_string(),
+        }),
+    )
+    .await;
 
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
 
-    // Aborting a review task should exit review mode before surfacing the abort to the client.
+    // Review entry precedes exit, and exit precedes the abort delivered to the client.
     // We scan for these events (rather than relying on fixed ordering) since unrelated events
     // may interleave.
+    let mut entered_review_mode_idx = None;
     let mut exited_review_mode_idx = None;
     let mut turn_aborted_idx = None;
     let mut idx = 0usize;
@@ -15609,6 +15719,16 @@ async fn abort_review_task_emits_exited_then_aborted_and_records_history() {
         let event_idx = idx;
         idx = idx.saturating_add(1);
         match evt.msg {
+            EventMsg::EnteredReviewMode(event) => {
+                assert_eq!(
+                    event.target,
+                    codex_protocol::protocol::ReviewTarget::UncommittedChanges
+                );
+                assert_eq!(event.user_facing_hint.as_deref(), Some("Review changes"));
+                assert_eq!(event.turn_id.as_deref(), Some(tc.sub_id.as_str()));
+                assert_eq!(event.item_id.as_deref(), Some("review-entry-for-test"));
+                entered_review_mode_idx = Some(event_idx);
+            }
             EventMsg::ExitedReviewMode(ev) => {
                 assert!(ev.review_output.is_none());
                 exited_review_mode_idx = Some(event_idx);
@@ -15622,12 +15742,20 @@ async fn abort_review_task_emits_exited_then_aborted_and_records_history() {
         }
     }
     assert!(
+        entered_review_mode_idx.is_some(),
+        "expected EnteredReviewMode"
+    );
+    assert!(
         exited_review_mode_idx.is_some(),
         "expected ExitedReviewMode after abort"
     );
     assert!(
         turn_aborted_idx.is_some(),
         "expected TurnAborted after abort"
+    );
+    assert!(
+        entered_review_mode_idx.unwrap() < exited_review_mode_idx.unwrap(),
+        "expected EnteredReviewMode before ExitedReviewMode"
     );
     assert!(
         exited_review_mode_idx.unwrap() < turn_aborted_idx.unwrap(),

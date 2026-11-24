@@ -4,6 +4,7 @@ use codex_prompts::render_review_exit_interrupted;
 use codex_prompts::render_review_exit_success;
 use codex_protocol::ResponseItemId;
 use codex_protocol::config_types::WebSearchMode;
+use codex_protocol::items::EnteredReviewModeItem;
 use codex_protocol::items::ExitedReviewModeItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::BaseInstructionsProvenance;
@@ -33,18 +34,23 @@ use codex_thread_store::PersistContext;
 use super::SessionTask;
 use super::SessionTaskResult;
 
-#[derive(Clone, Copy)]
-pub(crate) struct ReviewTask;
+pub(crate) struct ReviewTask {
+    entry: EnteredReviewModeItem,
+}
 
 impl ReviewTask {
-    pub(crate) fn new() -> Self {
-        Self
+    pub(crate) fn new(entry: EnteredReviewModeItem) -> Self {
+        Self { entry }
     }
 }
 
 impl SessionTask for ReviewTask {
     fn kind(&self) -> TaskKind {
         TaskKind::Review
+    }
+
+    fn registration_item(&self) -> Option<TurnItem> {
+        Some(TurnItem::EnteredReviewMode(self.entry.clone()))
     }
 
     fn span_name(&self) -> &'static str {

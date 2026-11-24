@@ -1,8 +1,7 @@
 //! Guardian session identity, historical evidence, and bound-action data.
 
+// Merge-safety anchor: retained request data must not restore the retired review action envelope or evaluator mappings.
 mod approval_request;
-mod approval_request_json;
-// Merge-safety anchor: retained request data and rendering must not restore the retired review action envelope or evaluator mappings.
 mod context_mode;
 mod prompt;
 mod review_evidence;
@@ -13,7 +12,6 @@ mod settings;
 pub use approval_request::GuardianApprovalRequest;
 pub use approval_request::GuardianMcpAnnotations;
 pub use approval_request::GuardianNetworkAccessTrigger;
-pub use approval_request_json::guardian_approval_request_to_json;
 pub use context_mode::GuardianContextMode;
 pub use prompt::guardian_truncate_text;
 pub use review_evidence::GuardianAuthorizationVersion;

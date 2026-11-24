@@ -126,7 +126,7 @@ impl<'a> ResolvedModelMessages<'a> {
         )
     }
 
-    /// Resolves auto-review policy messages and rejection/timeout instructions.
+    /// Resolves auto-review timeout instructions.
     pub fn auto_review(&self) -> ResolvedAutoReviewMessages<'a> {
         ResolvedAutoReviewMessages::new(
             self.catalog_messages

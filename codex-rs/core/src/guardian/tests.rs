@@ -132,18 +132,6 @@ async fn guardian_exec_command_uses_executor_cwd_convention(
     let action = from_approval_action(action, &context);
     let request = runtime::validate(action, &context).expect("executor should be selected");
 
-    assert_eq!(
-        codex_guardian_reviewer::guardian_approval_request_to_json(&request)
-            .expect("approval action should render"),
-        serde_json::json!({
-            "tool": "exec_command",
-            "environment_id": codex_exec_server::REMOTE_ENVIRONMENT_ID,
-            "command": ["git", "status"],
-            "cwd": expected_cwd,
-            "sandbox_permissions": "use_default",
-            "tty": false,
-        }),
-    );
     assert!(matches!(
         request,
         GuardianApprovalRequest::ExecCommand { cwd: request_cwd, guardian_cwd, .. }

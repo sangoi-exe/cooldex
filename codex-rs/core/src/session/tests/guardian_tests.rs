@@ -912,6 +912,7 @@ async fn guardian_subagent_does_not_inherit_parent_exec_policy_rules() {
         config,
         prompt_cache_key: PromptCacheKey::default(),
         allow_provider_model_fallback: false,
+        validate_resume_approval_review: false,
         instructions: Default::default(),
         installation_id: "11111111-1111-4111-8111-111111111111".to_string(),
         auth_manager,

@@ -920,7 +920,7 @@ impl Session {
     }
 }
 
-// Merge-safety anchor: MCP elicitations refuse required unavailable review without replacing independent policy or human routing.
+// Merge-safety anchor: MCP elicitations retain registered account policy and refuse required unavailable review without replacing independent policy or human routing.
 async fn review_mcp_elicitation(
     session: Arc<Session>,
     request: ElicitationReviewRequest,
@@ -961,24 +961,14 @@ async fn review_mcp_elicitation(
         active_turn.as_ref()
     };
     let step_settings = active_for_flow.map(|(turn, _)| turn.next_step_settings.load_full());
-    let issuing_turn = approval_context
-        .as_ref()
-        .map(|context| context.review_context.turn())
-        .or_else(|| active_for_flow.map(|(turn, _)| turn));
     let model = bound_model.or_else(|| {
         step_settings
             .as_ref()
             .map(|settings| settings.model_info.slug.as_str())
     });
-    let Some((issuing_turn, model)) = issuing_turn.zip(model) else {
-        if declared_approval {
-            return Ok(mcp_mandatory_approval_unavailable(&session, model).await);
-        }
-        return Ok(None);
-    };
     let Some(mcp_config) = session.services.mcp_runtime.current_config() else {
         if declared_approval {
-            return Ok(mcp_mandatory_approval_unavailable(&session, Some(model)).await);
+            return Ok(mcp_mandatory_approval_unavailable(&session, model).await);
         }
         return Ok(None);
     };
@@ -991,33 +981,42 @@ async fn review_mcp_elicitation(
                 .as_ref()
                 .and_then(|settings| settings.mcp_approvals_reviewer_override)
         });
+    // A link belongs to its registered connector; an elicitation can provide only an app hint.
+    let (connector_id, link_id) = match approval_context.as_ref().filter(|_| declared_approval) {
+        Some(context) if context.metadata.connector_id.is_some() => (
+            context.metadata.connector_id.as_deref(),
+            context.metadata.link_id.as_deref(),
+        ),
+        _ => (elicitation_connector_id(&request.elicitation), None),
+    };
     let approvals_reviewer = crate::connectors::mcp_approvals_reviewer_from_layers(
         &mcp_config.config_layer_stack,
         reviewer_override.unwrap_or(mcp_config.approvals_reviewer),
-        Some(model),
+        model,
         request.server_name.as_str(),
-        elicitation_connector_id(&request.elicitation),
-        /*link_id*/ None,
+        connector_id,
+        link_id,
     );
-    let Some((_, cancellation_token)) = active_for_flow else {
+    let Some((active_turn, cancellation_token)) = active_for_flow else {
         if !declared_approval {
             return Ok(None);
         }
         return Ok(match approval_policy {
-            AskForApproval::Never => {
-                mcp_mandatory_approval_unavailable(&session, Some(model)).await
-            }
+            AskForApproval::Never => mcp_mandatory_approval_unavailable(&session, model).await,
             AskForApproval::Granular(config) if !config.allows_mcp_elicitations() => {
-                mcp_mandatory_approval_unavailable(&session, Some(model)).await
+                mcp_mandatory_approval_unavailable(&session, model).await
             }
             AskForApproval::OnRequest
             | AskForApproval::UnlessTrusted
             | AskForApproval::Granular(_) => {
-                mcp_approval_unavailable(&session, Some(model), approval_policy, approvals_reviewer)
-                    .await
+                mcp_approval_unavailable(&session, model, approval_policy, approvals_reviewer).await
             }
         });
     };
+    let issuing_turn = approval_context
+        .as_ref()
+        .map(|context| context.review_context.turn())
+        .unwrap_or(active_turn);
     let cancellation_token =
         (approval_context.is_none() || active_issuer.is_some()).then_some(cancellation_token);
     let empty_form = matches!(
@@ -1056,7 +1055,7 @@ async fn review_mcp_elicitation(
             if approval_context.is_none() && call_id.is_some() {
                 None
             } else {
-                Some(model)
+                model
             },
             approval_policy,
             ApprovalsReviewer::User,
@@ -1098,7 +1097,7 @@ async fn review_mcp_elicitation(
         )));
     }
 
-    Ok(mcp_approval_unavailable(&session, Some(model), approval_policy, approvals_reviewer).await)
+    Ok(mcp_approval_unavailable(&session, model, approval_policy, approvals_reviewer).await)
 }
 
 async fn mcp_mandatory_approval_unavailable(

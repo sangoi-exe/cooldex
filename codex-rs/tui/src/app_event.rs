@@ -1302,6 +1302,12 @@ pub(crate) enum AppEvent {
         effort: Option<ReasoningEffort>,
     },
 
+    /// Merge-safety anchor: All modes is one confirmed model choice, not separate eager saves.
+    ApplyAllModesModelSelection {
+        model: String,
+        effort: Option<ReasoningEffort>,
+    },
+
     /// Apply an explicit Astra selection and offer the flourish only if it changed the model on
     /// its original task. Automatic model updates do not use this event.
     AstraSelectedFromModelPicker {

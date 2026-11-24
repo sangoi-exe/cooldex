@@ -298,6 +298,7 @@ impl LocalAgentControl {
         };
         let history = root_history.conversation_history_snapshot();
         let history_reset_version = root_history.reset_version;
+        // Merge-safety anchor: prepare fixed-budget root evidence without returning scorer-only raw candidates.
         let request_candidates = RootConversationInput::new(CapturedRootConversation {
             history: root_history,
             handoff_boundaries,
@@ -313,7 +314,6 @@ impl LocalAgentControl {
             history_reset_version,
             history.as_ref(),
             prepared,
-            request_candidates,
         ))
     }
 }

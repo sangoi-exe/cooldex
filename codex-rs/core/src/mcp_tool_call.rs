@@ -1308,7 +1308,7 @@ impl McpToolApprovalPolicy {
 pub(crate) struct McpToolApprovalMetadata {
     annotations: Option<ToolAnnotations>,
     pub(crate) connector_id: Option<String>,
-    link_id: Option<String>,
+    pub(crate) link_id: Option<String>,
     connector_name: Option<String>,
     connector_description: Option<String>,
     connected_account_email: Option<String>,
@@ -1720,13 +1720,6 @@ async fn maybe_request_mcp_tool_approval(
         approval_mode: policy.mode,
         allow_session_remember: session_approval_key.is_some(),
         allow_persistent_approval: persistent_approval_key.is_some(),
-        prompt_permissions: match permission_source {
-            McpPermissionSource::Environment {
-                environment_id,
-                sandbox,
-            } => Some((environment_id.to_owned(), Arc::clone(sandbox))),
-            McpPermissionSource::Thread { .. } => None,
-        },
     };
     let approval_context = ApprovalContext {
         exec_requirement: None,

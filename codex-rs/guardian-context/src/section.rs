@@ -3,12 +3,12 @@
 use crate::ConversationTranscriptEntry;
 use crate::PlannedAction;
 use crate::PreviousReviews;
-use crate::RenderedNodeReplEvidence;
 use crate::RetainedInstructionItem;
 use crate::TranscriptImages;
 use crate::TrustedSkills;
 use crate::TrustedTool;
 
+// Merge-safety anchor: retain transcript image sections without reviving the scorer-only Node REPL evidence wrapper.
 /// Ordered evidence with a stable section identity and source-specific content.
 ///
 /// Variants preserve provenance: transcript entries carry their original roles,
@@ -38,7 +38,6 @@ pub enum ContextSection<T = ConversationTranscriptEntry> {
     TrustedTool(TrustedTool),
     TrustedSkills(TrustedSkills),
     TranscriptImages(TranscriptImages),
-    NodeReplEvidence(RenderedNodeReplEvidence),
     PermissionContext {
         items: Vec<String>,
     },

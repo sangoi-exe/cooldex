@@ -1,14 +1,22 @@
 use anyhow::Result;
 use anyhow::anyhow;
+use codex_config::LoaderOverrides;
 use codex_config::test_support::CloudConfigBundleFixture;
+use codex_core::ConfigRefreshOutcome;
 use codex_core::TurnInputRequest;
 use codex_core::compact::SUMMARIZATION_PROMPT;
 use codex_core::compact::SUMMARY_PREFIX;
 use codex_core::config::Config;
+use codex_core::config::ConfigBuilder;
+use codex_core::config::TokenBudgetConfig;
 use codex_features::Feature;
+use codex_history::HandoffPreparation;
+use codex_history::PostCompactRecoveryPayloadKind;
 use codex_history::RolloutItem;
 use codex_login::CodexAuth;
+use codex_model_provider_info::ModelProviderCapabilities;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_model_provider_info::RemoteCompactionSupport;
 use codex_model_provider_info::built_in_model_providers;
 use codex_models_manager::bundled_models_response;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
@@ -48,6 +56,9 @@ use core_test_support::responses::ev_reasoning_item;
 use core_test_support::responses::mount_models_once;
 use core_test_support::responses::strip_response_item_ids_from_json;
 use core_test_support::skip_if_no_network;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
+use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
@@ -162,6 +173,40 @@ fn summary_with_prefix(summary: &str) -> String {
 
 fn set_test_compact_prompt(config: &mut Config) {
     config.compact_prompt = Some(SUMMARIZATION_PROMPT.to_string());
+}
+
+async fn set_live_model_review_requirement(
+    test: &TestCodex,
+    model: &str,
+    required: bool,
+) -> Result<()> {
+    let current = test.codex.config().await;
+    let mut builder = ConfigBuilder::default()
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+        .codex_home(test.codex_home_path().to_path_buf())
+        .fallback_cwd(Some(test.config.cwd.to_path_buf()));
+    if required {
+        builder = builder.cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(format!(
+                "[auto_review]\nrequired_on_models = [\"{model}\"]\n"
+            )),
+        );
+    }
+    let refreshed = builder.build().await?;
+    assert_eq!(
+        test.codex.refresh_mcp_config(current, refreshed).await,
+        ConfigRefreshOutcome::Published
+    );
+    assert_eq!(
+        test.codex
+            .config()
+            .await
+            .config_layer_stack
+            .requirements()
+            .auto_review_required_for_model(model),
+        required
+    );
+    Ok(())
 }
 
 fn ev_completed_with_usage(id: &str, input_tokens: i64, output_tokens: i64) -> Value {
@@ -2237,6 +2282,267 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
 
     // test 3: the number of requests should be 7
     assert_eq!(requests_payloads.len(), 7);
+}
+
+// Merge-safety anchor: a completed answer survives refusal of a later local or V2 compaction request under refreshed requirements.
+#[test_case(RemoteCompactionSupport::Unsupported; "local")]
+#[test_case(RemoteCompactionSupport::V2; "remote_v2")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_turn_compaction_rechecks_review_after_handoff_started(
+    compaction: RemoteCompactionSupport,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const MODEL: &str = "gpt-5.5";
+    let (release_handoff, handoff_gate) = tokio::sync::oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_assistant_message("completed-answer", "completed answer"),
+                ev_completed_with_tokens("completed-answer", /*total_tokens*/ 10_000),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: Some(handoff_gate),
+            body: sse(vec![
+                ev_assistant_message("allowed-handoff", "continue after compaction"),
+                ev_completed("allowed-handoff"),
+            ]),
+        }],
+    ])
+    .await;
+    let test = test_codex()
+        .with_model(MODEL)
+        .with_config(move |config| {
+            config.model_provider.name = "OpenAI-compatible test provider".to_string();
+            config.model_provider.supports_websockets = false;
+            config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                remote_compaction: Some(compaction),
+                ..Default::default()
+            });
+            config.model_context_window = Some(10_000);
+            config.model_post_turn_compact_threshold_percent = 100;
+            config.model_provider.stream_max_retries = Some(0);
+            config.features.disable(Feature::AsyncCompaction).unwrap();
+            config.features.disable(Feature::TokenBudget).unwrap();
+            set_test_compact_prompt(config);
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "start before requirements change".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        server.wait_for_request_count(2),
+    )
+    .await?;
+    let requests = server.requests().await;
+    let initial: Value = serde_json::from_slice(&requests[0])?;
+    let handoff: Value = serde_json::from_slice(&requests[1])?;
+    assert_eq!(initial["model"], MODEL);
+    assert_eq!(handoff["model"], MODEL);
+    assert!(
+        handoff
+            .to_string()
+            .contains("Prepare a concise, execution-ready prompt-to-self")
+    );
+
+    set_live_model_review_requirement(&test, MODEL, true).await?;
+    release_handoff.send(()).expect("release admitted handoff");
+    let (started, completed) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut started = false;
+        loop {
+            match test.codex.next_event().await.expect("turn event").msg {
+                EventMsg::ItemStarted(ItemStartedEvent {
+                    item: TurnItem::ContextCompaction(_),
+                    ..
+                }) => started = true,
+                EventMsg::TurnComplete(completed) => break (started, completed),
+                _ => {}
+            }
+        }
+    })
+    .await?;
+    assert!(started, "the post-turn compaction path must have started");
+    assert_eq!(
+        completed.last_agent_message.as_deref(),
+        Some("completed answer")
+    );
+    assert!(completed.error.is_none());
+    assert_eq!(
+        server.requests().await.len(),
+        2,
+        "the later compaction request must not be sent"
+    );
+    server.shutdown().await;
+    Ok(())
+}
+
+// Merge-safety anchor: a denied hidden handoff records an unattempted boundary and does not prevent a requestless token-budget rollover.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshed_review_denies_handoff_but_preserves_token_budget_recovery() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    const MODEL: &str = "gpt-5.5";
+    let (release_initial, initial_gate) = tokio::sync::oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: Some(initial_gate),
+            body: sse(vec![
+                ev_function_call("remaining-call", "get_context_remaining", "{}"),
+                ev_completed_with_tokens("before-refresh", /*total_tokens*/ 9_500),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_assistant_message("after-refresh", "continued"),
+                ev_completed("after-refresh"),
+            ]),
+        }],
+    ])
+    .await;
+    let test = test_codex()
+        .with_model(MODEL)
+        .with_config(|config| {
+            config.model_provider.name = "OpenAI-compatible test provider".to_string();
+            config.model_provider.supports_websockets = false;
+            config.model_context_window = Some(10_000);
+            config.token_budget = Some(TokenBudgetConfig {
+                reminder_threshold_tokens: Some(16_384),
+                reminder_message_template: "Bridge reminder: {n_remaining} tokens remain."
+                    .to_string(),
+                ..TokenBudgetConfig::default()
+            });
+            config.features.enable(Feature::TokenBudget).unwrap();
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+    let rollout_path = test
+        .codex
+        .rollout_path()
+        .expect("persistent thread rollout");
+
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "trigger rollover".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        server.wait_for_request_count(1),
+    )
+    .await?;
+    let first: Value = serde_json::from_slice(&server.requests().await[0])?;
+    assert_eq!(first["model"], MODEL);
+    set_live_model_review_requirement(&test, MODEL, true).await?;
+    release_initial.send(()).expect("release admitted response");
+
+    let (started, finished, denied) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut started = false;
+            let mut finished = false;
+            loop {
+                match test.codex.next_event().await.expect("turn event").msg {
+                    EventMsg::ItemStarted(ItemStartedEvent {
+                        item: TurnItem::ContextCompaction(_),
+                        ..
+                    }) => started = true,
+                    EventMsg::ItemCompleted(ItemCompletedEvent {
+                        item: TurnItem::ContextCompaction(_),
+                        ..
+                    }) => finished = true,
+                    EventMsg::TurnComplete(completed) => break (started, finished, completed),
+                    _ => {}
+                }
+            }
+        })
+        .await?;
+    assert!(started && finished, "requestless rollover must complete");
+    assert!(
+        denied
+            .error
+            .expect("next sampling is refused")
+            .message
+            .contains("automatic approval review")
+    );
+    assert_eq!(
+        server.requests().await.len(),
+        1,
+        "denied handoff must send nothing"
+    );
+
+    set_live_model_review_requirement(&test, MODEL, false).await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "continue after policy change".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let EventMsg::TurnComplete(completed) = tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::TurnComplete(_))
+        }),
+    )
+    .await?
+    else {
+        unreachable!("predicate guarantees turn completion");
+    };
+    assert!(completed.error.is_none());
+    assert_eq!(completed.last_agent_message.as_deref(), Some("continued"));
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 2);
+    let continuation: Value = serde_json::from_slice(&requests[1])?;
+    assert_eq!(continuation["model"], MODEL);
+    assert!(continuation.to_string().contains("<post_compact_recovery>"));
+    assert!(!continuation.to_string().contains("<post_compact_handoff>"));
+
+    test.codex.shutdown_and_wait().await?;
+    let rollout = fs::read_to_string(rollout_path)?
+        .lines()
+        .map(codex_rollout::parse_rollout_line)
+        .collect::<std::result::Result<Vec<_>, _>>()?
+        .into_iter()
+        .map(|line| line.item)
+        .collect::<Vec<_>>();
+    let markers = rollout
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::Compacted(compacted) => compacted.post_compact_recovery.as_ref(),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(markers.len(), 1);
+    assert_eq!(
+        markers[0].handoff_preparation,
+        HandoffPreparation::NotAttempted
+    );
+    let applications = rollout
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::PostCompactRecoveryApplied(applied) => Some(applied),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(applications.len(), 1);
+    assert_eq!(
+        applications[0].boundary_item_id,
+        markers[0].boundary_item_id
+    );
+    assert_eq!(
+        applications[0].payload_kind,
+        PostCompactRecoveryPayloadKind::RecoveryOnly
+    );
+    server.shutdown().await;
+    Ok(())
 }
 
 // Windows CI only: bump to 4 workers to prevent SSE/event starvation and test timeouts.

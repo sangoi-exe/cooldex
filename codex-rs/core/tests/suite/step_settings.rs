@@ -87,6 +87,8 @@ use codex_utils_output_truncation::TruncationPolicy;
 use codex_utils_output_truncation::truncate_text;
 use core_test_support::apps_test_server::AppsTestServer;
 use core_test_support::apps_test_server::recorded_apps_tool_calls;
+#[cfg(not(target_os = "windows"))]
+use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::ev_apply_patch_custom_tool_call;
 use core_test_support::responses::ev_completed;
@@ -108,6 +110,7 @@ use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
+use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
@@ -122,6 +125,10 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use test_case::test_case;
 
+#[cfg(not(target_os = "windows"))]
+use super::hooks::wait_for_hook_inputs;
+#[cfg(not(target_os = "windows"))]
+use super::hooks::write_lifecycle_hooks;
 use super::rmcp_client::remote_aware_environment_id;
 use super::rmcp_client::remote_aware_stdio_server_bin;
 
@@ -324,26 +331,7 @@ fn request_turn_metadata(request: &ResponsesRequest) -> Value {
     .expect("valid turn metadata")
 }
 
-// Merge-safety anchor: a newly required automatic reviewer refuses both auxiliary shell and later sampling on the existing turn.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn refreshed_managed_review_refuses_auxiliary_shell_and_next_sample() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-    let responses = mount_sse_once(&server, paused_response("before-refresh", "pause-turn")).await;
-    let test = direct_tool_settings_test().build(&server).await?;
-    let paused = start_paused_turn(&test.codex).await?;
-    assert_eq!(paused.call_id, "pause-turn");
-    assert_eq!(test.session_configured.model, MODEL_A);
-    let first_request = responses.single_request();
-    assert_eq!(first_request.body_json()["model"], json!(MODEL_A));
-    assert_eq!(request_turn_id(&first_request), paused.turn_id);
-    assert_eq!(
-        first_request.header("thread-id"),
-        Some(test.session_configured.thread_id.to_string())
-    );
-    assert_eq!(received_responses_requests(&server).await.len(), 1);
-
+async fn require_managed_auto_review(test: &TestCodex) -> Result<()> {
     let current_config = test.codex.config().await;
     assert!(
         !current_config
@@ -376,6 +364,29 @@ async fn refreshed_managed_review_refuses_auxiliary_shell_and_next_sample() -> R
             .requirements()
             .auto_review_required_for_model(MODEL_A)
     );
+    Ok(())
+}
+
+// Merge-safety anchor: a newly required automatic reviewer warns on auxiliary refusal and fails later sampling on the existing turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshed_managed_review_refuses_auxiliary_shell_and_next_sample() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let responses = mount_sse_once(&server, paused_response("before-refresh", "pause-turn")).await;
+    let test = direct_tool_settings_test().build(&server).await?;
+    let paused = start_paused_turn(&test.codex).await?;
+    assert_eq!(paused.call_id, "pause-turn");
+    assert_eq!(test.session_configured.model, MODEL_A);
+    let first_request = responses.single_request();
+    assert_eq!(first_request.body_json()["model"], json!(MODEL_A));
+    assert_eq!(request_turn_id(&first_request), paused.turn_id);
+    assert_eq!(
+        first_request.header("thread-id"),
+        Some(test.session_configured.thread_id.to_string())
+    );
+    assert_eq!(received_responses_requests(&server).await.len(), 1);
+    require_managed_auto_review(&test).await?;
 
     let marker = test.cwd_path().join("denied-auxiliary-shell-marker");
     assert!(!marker.exists());
@@ -385,25 +396,28 @@ async fn refreshed_managed_review_refuses_auxiliary_shell_and_next_sample() -> R
             timeout_ms: None,
         })
         .await?;
-    let EventMsg::Error(shell_error) = wait_for_event(&test.codex, |event| match event {
+    let EventMsg::Warning(shell_warning) = wait_for_event(&test.codex, |event| match event {
         EventMsg::ExecCommandBegin(begin) if begin.source == ExecCommandSource::UserShell => {
             panic!("the refused auxiliary shell must not start")
         }
         EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_) => {
             panic!("the auxiliary shell must not end the paused turn")
         }
-        EventMsg::Error(_) => true,
+        EventMsg::Error(error) => {
+            panic!("the auxiliary shell must not report a turn error: {error:?}")
+        }
+        EventMsg::Warning(_) => true,
         _ => false,
     })
     .await
     else {
-        unreachable!("waited for the auxiliary shell error")
+        unreachable!("waited for the auxiliary shell warning")
     };
     let expected_error =
         format!("model `{MODEL_A}` requires automatic approval review, which is unavailable");
-    assert_eq!(shell_error.message, expected_error);
-    assert_eq!(shell_error.codex_error_info, None);
+    assert_eq!(shell_warning.message, expected_error);
     assert!(!marker.exists());
+    assert_eq!(received_responses_requests(&server).await.len(), 1);
 
     answer_paused_turn(&test.codex, &paused.turn_id).await?;
     let mut saw_sampling_error = false;
@@ -412,6 +426,10 @@ async fn refreshed_managed_review_refuses_auxiliary_shell_and_next_sample() -> R
             panic!("the refused auxiliary shell must not start")
         }
         EventMsg::Error(error) => {
+            assert!(
+                !saw_sampling_error,
+                "only the later sampling refusal should fail the turn"
+            );
             assert_eq!(error.message, expected_error);
             assert_eq!(error.codex_error_info, Some(CodexErrorInfo::Other));
             saw_sampling_error = true;
@@ -434,6 +452,64 @@ async fn refreshed_managed_review_refuses_auxiliary_shell_and_next_sample() -> R
         Some(CodexErrorInfo::Other)
     );
     assert!(!marker.exists());
+    assert_eq!(received_responses_requests(&server).await.len(), 1);
+
+    Ok(())
+}
+
+// Merge-safety anchor: a live-review refusal fails its post-request observer without opening a second stream.
+#[cfg(not(target_os = "windows"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshed_managed_review_reports_failed_post_model_request() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let responses = mount_sse_once(&server, paused_response("before-refresh", "pause-turn")).await;
+    let test = direct_tool_settings_test()
+        .with_pre_build_hook(|home| {
+            write_lifecycle_hooks(home, &["PreModelRequest", "PostModelRequest"])
+                .expect("write model request hooks");
+        })
+        .with_config(trust_discovered_hooks)
+        .build(&server)
+        .await?;
+    let paused = start_paused_turn(&test.codex).await?;
+    assert_eq!(
+        responses.single_request().body_json()["model"],
+        json!(MODEL_A)
+    );
+    assert_eq!(received_responses_requests(&server).await.len(), 1);
+    require_managed_auto_review(&test).await?;
+
+    answer_paused_turn(&test.codex, &paused.turn_id).await?;
+    let expected_error =
+        format!("model `{MODEL_A}` requires automatic approval review, which is unavailable");
+    let EventMsg::TurnComplete(completed) = wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await
+    else {
+        unreachable!("waited for the resumed turn to complete")
+    };
+    assert_eq!(completed.turn_id, paused.turn_id);
+    assert_eq!(
+        completed.error.expect("turn should fail").message,
+        expected_error
+    );
+
+    let pre = wait_for_hook_inputs(test.codex_home_path(), "PreModelRequest", /*count*/ 2).await?;
+    let post =
+        wait_for_hook_inputs(test.codex_home_path(), "PostModelRequest", /*count*/ 2).await?;
+    assert_eq!(pre.len(), 2);
+    assert_eq!(post.len(), 2);
+    assert_eq!(pre[1]["model"], MODEL_A);
+    assert_eq!(pre[1]["turn_id"], paused.turn_id);
+    assert_eq!(post[1]["model"], MODEL_A);
+    assert_eq!(post[1]["turn_id"], paused.turn_id);
+    assert_eq!(post[0]["status"], "completed");
+    assert_eq!(post[1]["status"], "failed");
+    assert_eq!(post[1]["error"], expected_error);
+    assert_eq!(post[1]["token_usage"], Value::Null);
     assert_eq!(received_responses_requests(&server).await.len(), 1);
 
     Ok(())

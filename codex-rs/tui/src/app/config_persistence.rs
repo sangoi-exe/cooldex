@@ -284,6 +284,27 @@ impl App {
             return;
         };
         let config = self.chat_widget.config_ref();
+        // Merge-safety anchor: reviewer provenance is thread-local; only bare built-in no-ops skip server preview.
+        let fresh_explicit_reviewer = selection.approvals_reviewer;
+        let previous = self
+            .agents_overview
+            .requested_permission_profiles
+            .get(&thread_id);
+        let reviewer_provenance = fresh_explicit_reviewer
+            .or_else(|| previous.and_then(|profile| profile.approvals_reviewer))
+            .or_else(|| {
+                self.agents_overview
+                    .selected_permission_profiles
+                    .get(&thread_id)
+                    .filter(|profile| {
+                        config
+                            .permissions
+                            .active_permission_profile()
+                            .is_some_and(|active| active.id == profile.profile_id)
+                    })
+                    .and_then(|profile| profile.approvals_reviewer)
+                    .filter(|reviewer| *reviewer == config.approvals_reviewer)
+            });
         let already_selected = !self
             .agents_overview
             .requested_permission_profiles
@@ -298,7 +319,11 @@ impl App {
             && selection
                 .approvals_reviewer
                 .is_none_or(|reviewer| config.approvals_reviewer == reviewer);
-        if already_selected && selection.profile_id.starts_with(':') {
+        if already_selected
+            && selection.profile_id.starts_with(':')
+            && fresh_explicit_reviewer.is_none()
+        {
+            selection.approvals_reviewer = reviewer_provenance;
             self.adopt_server_reviewer(selection.approvals_reviewer);
             self.agents_overview
                 .selected_permission_profiles
@@ -310,7 +335,7 @@ impl App {
             thread_id: thread_id.to_string(),
             permissions: Some(selection.profile_id.clone()),
             approval_policy: selection.approval_policy,
-            approvals_reviewer: selection.approvals_reviewer.map(Into::into),
+            approvals_reviewer: fresh_explicit_reviewer.map(Into::into),
             ..Default::default()
         };
         match app_server.thread_settings_update(params).await {
@@ -325,9 +350,7 @@ impl App {
                     .approval_policy
                     .or_else(|| previous.and_then(|profile| profile.approval_policy))
                     .or(Some(config.permissions.approval_policy.value().into()));
-                selection.approvals_reviewer = selection
-                    .approvals_reviewer
-                    .or_else(|| previous.and_then(|profile| profile.approvals_reviewer));
+                selection.approvals_reviewer = reviewer_provenance;
                 // Custom profiles still go to the server so edited definitions are reloaded.
                 // An unchanged selection may not emit a settings notification.
                 let mut selected = selection.clone();

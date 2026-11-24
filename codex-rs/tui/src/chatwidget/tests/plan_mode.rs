@@ -464,7 +464,7 @@ async fn reasoning_selection_in_plan_mode_model_switch_does_not_open_scope_promp
 }
 
 #[tokio::test]
-async fn plan_reasoning_scope_popup_all_modes_persists_global_and_plan_override() {
+async fn plan_reasoning_scope_popup_all_modes_emits_one_combined_selection() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
     chat.open_plan_reasoning_scope_prompt("gpt-5.5".to_string(), Some(ReasoningEffortConfig::High));
 
@@ -472,27 +472,22 @@ async fn plan_reasoning_scope_popup_all_modes_persists_global_and_plan_override(
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
 
     let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+    let selections = events.iter().filter(|event| matches!(
+        event,
+        AppEvent::ApplyAllModesModelSelection { model, effort: Some(ReasoningEffortConfig::High) }
+            if model == "gpt-5.5"
+    )).count();
+    assert_eq!(selections, 1, "events: {events:?}");
     assert!(
-        events.iter().any(|event| matches!(
+        events.iter().all(|event| !matches!(
             event,
-            AppEvent::UpdatePlanModeReasoningEffort(Some(ReasoningEffortConfig::High))
+            AppEvent::UpdateModel(_)
+                | AppEvent::UpdateReasoningEffort(_)
+                | AppEvent::UpdatePlanModeReasoningEffort(_)
+                | AppEvent::PersistPlanModeReasoningEffort(_)
+                | AppEvent::PersistModelSelection { .. }
         )),
-        "expected plan override to be updated; events: {events:?}"
-    );
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            AppEvent::PersistPlanModeReasoningEffort(Some(ReasoningEffortConfig::High))
-        )),
-        "expected updated plan override to be persisted; events: {events:?}"
-    );
-    assert!(
-        events.iter().any(|event| matches!(
-            event,
-            AppEvent::PersistModelSelection { model, effort: Some(ReasoningEffortConfig::High) }
-                if model == "gpt-5.5"
-        )),
-        "expected global model reasoning selection persistence; events: {events:?}"
+        "unexpected eager update or save: {events:?}"
     );
 }
 

@@ -2257,7 +2257,6 @@ async fn dispatched_mcp_approval_with_closed_response_is_classified_as_approval(
         approval_mode: AppToolApproval::Auto,
         allow_session_remember: true,
         allow_persistent_approval: true,
-        prompt_permissions: None,
     };
     let approval = tokio::spawn({
         let session = Arc::clone(&session);

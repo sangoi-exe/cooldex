@@ -423,18 +423,14 @@ impl ChatWidget {
                 }
             }
         })];
+        // Merge-safety anchor: All modes must reach the combined confirmation owner before either preference is saved.
         let all_modes_actions: Vec<SelectionAction> = vec![Box::new(move |tx| {
             tx.send(
-                AstraModelPickerAction::UpdateModel
-                    .into_picker_event(sparkle_thread, model.clone()),
+                AstraModelPickerAction::ApplyAllModesModelSelection {
+                    effort: effort.clone(),
+                }
+                .into_picker_event(sparkle_thread, model.clone()),
             );
-            tx.send(AppEvent::UpdateReasoningEffort(effort.clone()));
-            tx.send(AppEvent::UpdatePlanModeReasoningEffort(effort.clone()));
-            tx.send(AppEvent::PersistPlanModeReasoningEffort(effort.clone()));
-            tx.send(AppEvent::PersistModelSelection {
-                model: model.clone(),
-                effort: effort.clone(),
-            });
             if let Some(warning) = warning.clone() {
                 tx.send(AppEvent::InsertHistoryCell(Box::new(
                     history_cell::new_warning_event(warning),

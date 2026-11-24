@@ -36,6 +36,7 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
+use codex_protocol::protocol::WarningEvent;
 use codex_sandboxing::SandboxType;
 use codex_shell_command::parse_command::parse_command;
 use codex_thread_store::PersistContext;
@@ -111,7 +112,7 @@ pub(crate) async fn execute_user_shell_command(
     cancellation_token: CancellationToken,
     mode: UserShellCommandMode,
 ) {
-    // Merge-safety anchor: active auxiliary shells retain the initial turn environment and must recheck its settings against live requirements.
+    // Merge-safety anchor: active auxiliary shells retain the initial turn environment and report live-requirement refusals as nonterminal warnings.
     if mode == UserShellCommandMode::ActiveTurnAuxiliary {
         let current_config = session.get_config().await;
         if let Err(error) = validate_live_approval_review(
@@ -119,7 +120,14 @@ pub(crate) async fn execute_user_shell_command(
             &turn_context.initial_settings.model_info.slug,
             turn_context.initial_settings.approvals_reviewer(),
         ) {
-            send_user_shell_error(&session, turn_context.as_ref(), &error.to_string()).await;
+            session
+                .send_event(
+                    turn_context.as_ref(),
+                    EventMsg::Warning(WarningEvent {
+                        message: error.to_string(),
+                    }),
+                )
+                .await;
             return;
         }
     }

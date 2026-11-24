@@ -314,6 +314,8 @@ pub struct StartThreadOptions {
     /// boundaries load its latest instructions.
     pub thread_instructions_provider: Option<Arc<dyn ThreadInstructionsProvider>>,
     pub allow_provider_model_fallback: bool,
+    /// Validate an explicit stored-resume review selection after resolving an unset model.
+    pub validate_resume_approval_review: bool,
     pub initial_history: InitialHistory,
     /// Store-owned state prepared while loading the resumed history.
     pub resume_preparation: Option<ThreadStoreResumePreparation>,
@@ -385,6 +387,7 @@ impl StartThreadOptions {
             prompt_cache_key: PromptCacheKey::default(),
             thread_instructions_provider: None,
             allow_provider_model_fallback: false,
+            validate_resume_approval_review: false,
             initial_history: InitialHistory::New,
             resume_preparation: None,
             internal_parent: None,
@@ -2344,6 +2347,7 @@ impl ThreadManagerState {
             prompt_cache_key,
             thread_instructions_provider,
             allow_provider_model_fallback,
+            validate_resume_approval_review,
             initial_history,
             resume_preparation,
             internal_parent: _,
@@ -2649,6 +2653,7 @@ impl ThreadManagerState {
             config,
             prompt_cache_key,
             allow_provider_model_fallback,
+            validate_resume_approval_review,
             instructions: startup_context.instructions,
             installation_id: self.installation_id.clone(),
             auth_manager,
