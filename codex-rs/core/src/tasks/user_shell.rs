@@ -18,6 +18,7 @@ use crate::exec_env::inject_apply_patch_env;
 use crate::exec_env::inject_session_env;
 use crate::sandboxing::ExecRequest;
 use crate::session::TurnInput;
+use crate::session::step_settings::validate_live_approval_review;
 use crate::session::turn_context::TurnContext;
 use crate::shell::Shell;
 use crate::state::TaskKind;
@@ -110,6 +111,18 @@ pub(crate) async fn execute_user_shell_command(
     cancellation_token: CancellationToken,
     mode: UserShellCommandMode,
 ) {
+    // Merge-safety anchor: active auxiliary shells retain the initial turn environment and must recheck its settings against live requirements.
+    if mode == UserShellCommandMode::ActiveTurnAuxiliary {
+        let current_config = session.get_config().await;
+        if let Err(error) = validate_live_approval_review(
+            current_config.config_layer_stack.requirements(),
+            &turn_context.initial_settings.model_info.slug,
+            turn_context.initial_settings.approvals_reviewer(),
+        ) {
+            send_user_shell_error(&session, turn_context.as_ref(), &error.to_string()).await;
+            return;
+        }
+    }
     if mode == UserShellCommandMode::StandaloneTurn {
         session
             .emit_turn_started(turn_context.as_ref(), TaskKind::Regular)

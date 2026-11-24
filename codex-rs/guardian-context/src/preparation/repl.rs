@@ -3,11 +3,6 @@
 //! Capture, storage eviction and the sync delivery cursor stay in core. Rendering
 //! preserves the existing text/multimodal layouts, omission markers and image order.
 
-use crate::ContextSection;
-use crate::SectionContributor;
-use crate::SectionError;
-use crate::SectionInput;
-use crate::SectionScope;
 use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
@@ -55,53 +50,18 @@ pub struct NodeReplContext<'a> {
     pub budgeting: crate::ContextBudgeting,
 }
 
-/// Request-local snapshot, selected and rendered only during sync preparation.
+/// Request-local REPL evidence snapshot.
 #[derive(Clone, PartialEq)]
 pub struct RenderedNodeReplEvidence {
-    pub(crate) content: NodeReplEvidenceContent,
-}
-
-#[derive(Clone, PartialEq)]
-pub(crate) enum NodeReplEvidenceContent {
-    Collected {
-        responses: Vec<Arc<NodeReplResponse>>,
-        omitted_responses: u64,
-        mode: NodeReplReviewEvidenceMode,
-    },
-    Prepared(Vec<crate::Budgeted<UserInput>>),
+    pub(crate) items: Vec<crate::Budgeted<UserInput>>,
 }
 
 impl std::fmt::Debug for RenderedNodeReplEvidence {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let count = match &self.content {
-            NodeReplEvidenceContent::Collected { responses, .. } => responses.len(),
-            NodeReplEvidenceContent::Prepared(items) => items.len(),
-        };
         formatter
             .debug_struct("RenderedNodeReplEvidence")
-            .field("count", &count)
+            .field("count", &self.items.len())
             .finish_non_exhaustive()
-    }
-}
-
-pub(crate) struct NodeReplEvidenceSection;
-impl SectionContributor for NodeReplEvidenceSection {
-    fn scope(&self) -> SectionScope {
-        SectionScope::SyncOnly
-    }
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        Ok(input
-            .node_repl
-            .filter(|evidence| evidence.mode != NodeReplReviewEvidenceMode::Disabled)
-            .map(|evidence| {
-                ContextSection::NodeReplEvidence(RenderedNodeReplEvidence {
-                    content: NodeReplEvidenceContent::Collected {
-                        responses: evidence.responses.to_vec(),
-                        omitted_responses: evidence.omitted_responses,
-                        mode: evidence.mode,
-                    },
-                })
-            }))
     }
 }
 

@@ -453,6 +453,7 @@ async fn copy_file_uses_each_environments_permissions(use_grants: bool) -> Resul
             };
             test.codex
                 .submit(Op::RequestPermissionsResponse {
+                    reply: None,
                     id: request.call_id,
                     response: RequestPermissionsResponse {
                         permissions: request.permissions,

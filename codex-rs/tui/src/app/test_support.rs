@@ -65,7 +65,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         runtime_approval_policy_override: None,
         runtime_approvals_reviewer_override: None,
         runtime_permission_profile_override: None,
-        pending_server_profiles: HashMap::new(),
+        pending_model_default_selection: None,
         file_search,
         transcript_cells: Vec::new(),
         native_history: Default::default(),

@@ -302,6 +302,7 @@ async fn denied_review_exits_review_mode() -> Result<()> {
     let (test, mut attempts) = root_with_admission(&server, test_codex()).await?;
     test.codex
         .submit(Op::Review {
+            reply: None,
             review_request: ReviewRequest {
                 target: ReviewTarget::Custom {
                     instructions: "Review this change.".into(),

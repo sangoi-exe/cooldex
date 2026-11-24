@@ -91,7 +91,6 @@ impl ComposedContext {
         Ok(PreparedElasticContext {
             context: self,
             config,
-            delivered_omissions: None,
         })
     }
 }

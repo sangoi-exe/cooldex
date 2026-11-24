@@ -8,10 +8,7 @@ use serde_json::json;
 
 use crate::CollectedContext;
 use crate::ContextSection;
-use crate::SectionContributor;
 use crate::SectionError;
-use crate::SectionInput;
-use crate::SectionScope;
 use crate::TruncationObservation;
 use crate::truncate_text as truncate_entry;
 use codex_history::CodexHarnessMetadata;
@@ -129,22 +126,6 @@ impl CollectedContext {
             });
             !reviews.fragments.is_empty()
         });
-    }
-}
-
-pub(crate) struct PreviousReviewsSection;
-
-impl SectionContributor for PreviousReviewsSection {
-    fn scope(&self) -> SectionScope {
-        SectionScope::AsyncOnly
-    }
-
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        Ok(input
-            .previous_reviews
-            .filter(|reviews| !reviews.fragments.is_empty())
-            .cloned()
-            .map(ContextSection::PreviousReviews))
     }
 }
 

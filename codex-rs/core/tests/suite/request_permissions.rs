@@ -1064,6 +1064,7 @@ async fn request_permissions_grants_apply_to_later_exec_command_calls() -> Resul
     );
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: RequestPermissionsResponse {
                 permissions: normalized_requested_permissions.clone(),
@@ -1182,6 +1183,7 @@ async fn request_permissions_preapprove_explicit_exec_permissions_outside_on_req
     );
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: RequestPermissionsResponse {
                 permissions: normalized_requested_permissions,
@@ -1293,6 +1295,7 @@ async fn granular_write_grant_still_requires_dangerous_command_approval(
     assert_eq!(granted_permissions, permissions);
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "grant".to_string(),
             response: RequestPermissionsResponse {
                 permissions: granted_permissions,
@@ -1397,6 +1400,7 @@ async fn request_permissions_grants_apply_to_later_exec_command_calls_without_in
     );
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: RequestPermissionsResponse {
                 permissions: normalized_requested_permissions.clone(),
@@ -1529,6 +1533,7 @@ async fn partial_request_permissions_grants_do_not_preapprove_new_permissions() 
     assert_eq!(initial_request, normalized_requested_permissions);
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: RequestPermissionsResponse {
                 permissions: granted_permissions.clone(),
@@ -1660,6 +1665,7 @@ async fn request_permissions_grants_do_not_carry_across_turns() -> Result<()> {
     );
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: RequestPermissionsResponse {
                 permissions: normalized_requested_permissions,
@@ -1781,6 +1787,7 @@ async fn request_permissions_session_grants_carry_across_turns() -> Result<()> {
     );
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: RequestPermissionsResponse {
                 permissions: normalized_requested_permissions,
@@ -1979,6 +1986,7 @@ async fn denied_child_permissions_require_fresh_approval(
     );
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: PERMISSIONS_CALL_ID.to_string(),
             response: approved_response.clone(),
         })

@@ -1741,6 +1741,7 @@ async fn executor_skill_tool_reads_references_under_current_permissions(
         thread
             .thread
             .submit(Op::RequestPermissionsResponse {
+                reply: None,
                 id: request.call_id,
                 response: RequestPermissionsResponse {
                     permissions: requested_permissions,

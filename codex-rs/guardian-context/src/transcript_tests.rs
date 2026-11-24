@@ -17,9 +17,7 @@ use super::MANUAL_APPROVAL_DEVELOPER_PREFIX;
 use super::TranscriptEntryLimits;
 use crate::ContextSection;
 use crate::ContextTarget;
-use crate::SectionInput;
 use crate::collect_transcript;
-use crate::default_registry;
 use crate::truncate_text;
 
 fn transcript_config() -> ConversationTranscriptConfig {
@@ -72,56 +70,6 @@ fn heartbeat_references_preserve_positions_changes_and_human_messages() {
         assert!(text.contains("unchanged from transcript entry [1]"));
         assert!(!text.contains("Monitor only."));
     }
-    // Sync collection keeps originals. Preparation compresses before slicing, so
-    // full and delta requests retain exactly the existing reference text and numbering.
-    let raw = super::collect_transcript_for_target(
-        &history,
-        &transcript_config(),
-        crate::ContextTarget::Sync,
-    );
-    let collected = crate::CollectedContext {
-        sections: vec![ContextSection::ConversationTranscript { items: raw.clone() }],
-    };
-    let prepared = crate::ContextProfile::synchronous().prepare_transcript(
-        collected.transcript_entries(),
-        /*entry_number_offset*/ 0,
-    );
-    assert!(matches!(
-        collected.compose(
-            crate::ContextPresentation::SyncFull {
-                session_id: "heartbeat"
-            },
-            prepared,
-        ),
-        Err(crate::SectionError::UnsupportedDelivery {
-            section: "sync_preparation"
-        })
-    ));
-    for offset in [0, 1, 3] {
-        let [expected, actual] = [entries.clone(), raw.clone()].map(|items| {
-            let presentation = if offset == 0 {
-                crate::ContextPresentation::SyncFull {
-                    session_id: "heartbeat",
-                }
-            } else {
-                crate::ContextPresentation::SyncDelta {
-                    session_id: "heartbeat",
-                }
-            };
-            crate::prepare_sync_context(
-                crate::CollectedContext {
-                    sections: vec![crate::ContextSection::ConversationTranscript { items }],
-                },
-                &crate::ContextProfile::synchronous(),
-                offset,
-                presentation,
-                crate::ContextBudgeting::Fixed,
-            )
-            .unwrap()
-            .into_messages()
-        });
-        assert_eq!(actual, expected);
-    }
     // A rebuilt window starts with a full body, never a dangling old reference.
     let rebuilt = collect_transcript(&history[3..].to_vec(), &transcript_config());
     assert!(
@@ -148,7 +96,7 @@ fn entry(kind: ConversationTranscriptEntryKind, text: &str) -> ConversationTrans
 }
 
 #[test]
-fn registered_transcript_filters_roles_and_preserves_node_repl_tool_attribution() {
+fn transcript_filters_roles_and_preserves_node_repl_tool_attribution() {
     let approved_action = format!(
         "{MANUAL_APPROVAL_DEVELOPER_PREFIX}\nApproved action: {}",
         "exact action ".repeat(/*n*/ 1_000)
@@ -242,66 +190,38 @@ fn registered_transcript_filters_roles_and_preserves_node_repl_tool_attribution(
             internal_chat_message_metadata_passthrough: None,
         },
     ];
-    let registry = default_registry();
     let config = transcript_config();
-
-    let sections = registry
-        .collect(&SectionInput {
-            target: ContextTarget::Async,
-            history: &history,
-            transcript: &config,
-            root_conversation: &[],
-            root_conversation_candidates: None,
-            trusted_user_answers: &[],
-            planned_action: None,
-            permissions: None,
-            previous_reviews: None,
-            trusted_tool: None,
-            trusted_skill_paths: &[],
-            images: None,
-            node_repl: None,
-        })
-        .expect("transcript collection should succeed");
-
     assert_eq!(
-        sections,
-        vec![ContextSection::ConversationTranscript {
-            items: vec![
-                entry(
-                    ConversationTranscriptEntryKind::Assistant,
-                    "Inspect the workspace."
+        collect_transcript(&history, &config),
+        vec![
+            entry(
+                ConversationTranscriptEntryKind::Assistant,
+                "Inspect the workspace."
+            ),
+            entry(
+                ConversationTranscriptEntryKind::User,
+                "Inspect the workspace."
+            ),
+            entry(ConversationTranscriptEntryKind::Developer, &approved_action),
+            entry(
+                ConversationTranscriptEntryKind::ProtectedAssistant,
+                "The first result is ready."
+            ),
+            entry(
+                ConversationTranscriptEntryKind::ProtectedAssistant,
+                "Inspection complete."
+            ),
+            entry(
+                ConversationTranscriptEntryKind::ToolCall("tool read_file call".to_string()),
+                "{}"
+            ),
+            entry(
+                ConversationTranscriptEntryKind::NodeReplToolOutput(
+                    "tool read_file result".to_string()
                 ),
-                entry(
-                    ConversationTranscriptEntryKind::User,
-                    "Inspect the workspace."
-                ),
-                entry(ConversationTranscriptEntryKind::Developer, &approved_action),
-                entry(
-                    ConversationTranscriptEntryKind::ProtectedAssistant,
-                    "The first result is ready."
-                ),
-                entry(
-                    ConversationTranscriptEntryKind::ProtectedAssistant,
-                    "Inspection complete."
-                ),
-                entry(
-                    ConversationTranscriptEntryKind::ToolCall("tool read_file call".to_string()),
-                    "{}"
-                ),
-                entry(
-                    ConversationTranscriptEntryKind::NodeReplToolOutput(
-                        "tool read_file result".to_string()
-                    ),
-                    "file contents"
-                ),
-            ],
-        }]
-    );
-    assert_eq!(
-        sections,
-        vec![ContextSection::ConversationTranscript {
-            items: collect_transcript(&history, &config),
-        }]
+                "file contents"
+            ),
+        ]
     );
 }
 
@@ -335,26 +255,8 @@ fn excluded_tool_calls_still_attribute_included_results() {
         },
         ..transcript_config()
     };
-    let sections = default_registry()
-        .collect(&SectionInput {
-            target: ContextTarget::Async,
-            history: &history,
-            transcript: &config,
-            root_conversation: &[],
-            root_conversation_candidates: None,
-            trusted_user_answers: &[],
-            planned_action: None,
-            permissions: None,
-            previous_reviews: None,
-            trusted_tool: None,
-            trusted_skill_paths: &[],
-            images: None,
-            node_repl: None,
-        })
-        .expect("transcript collection should succeed");
-
     assert_eq!(
-        transcript_items(&sections[0]),
+        collect_transcript(&history, &config),
         vec![entry(
             ConversationTranscriptEntryKind::ToolOutput("tool read_file result".to_string()),
             "file contents"
@@ -450,23 +352,7 @@ fn outputs_with_call_ids_or_explicit_names_are_retained() {
     for target in [ContextTarget::Sync, ContextTarget::Async] {
         for include_tool_calls in [true, false] {
             config.options.include_tool_calls = include_tool_calls;
-            let sections = default_registry()
-                .collect(&SectionInput {
-                    target,
-                    history: &history,
-                    transcript: &config,
-                    root_conversation: &[],
-                    root_conversation_candidates: None,
-                    trusted_user_answers: &[],
-                    planned_action: None,
-                    permissions: None,
-                    previous_reviews: None,
-                    trusted_tool: None,
-                    trusted_skill_paths: &[],
-                    images: None,
-                    node_repl: None,
-                })
-                .expect("transcript collection should succeed");
+            let entries = super::collect_transcript_for_target(&history, &config, target);
             let mut expected = vec![
                 generic("orphaned function output"),
                 named.clone(),
@@ -487,16 +373,13 @@ fn outputs_with_call_ids_or_explicit_names_are_retained() {
                 ));
             }
             expected.push(generic("local shell output"));
-            assert_eq!(
-                sections,
-                vec![ContextSection::ConversationTranscript { items: expected }]
-            );
+            assert_eq!(entries, expected);
         }
     }
 }
 
 #[test]
-fn reused_registry_applies_current_history_sources_and_entry_limits() {
+fn transcript_collection_applies_current_history_sources_and_entry_limits() {
     let text = "é🙂".repeat(/*n*/ 10_000);
     let mut history = vec![ResponseItem::Message {
         status: None,
@@ -507,29 +390,12 @@ fn reused_registry_applies_current_history_sources_and_entry_limits() {
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     }];
-    let registry = default_registry();
     let mut config = transcript_config();
     for (target, message_tokens) in [(ContextTarget::Async, 80), (ContextTarget::Sync, 120)] {
         config.entry_limits.message_tokens = message_tokens;
-        let sections = registry
-            .collect(&SectionInput {
-                target,
-                history: &history,
-                transcript: &config,
-                root_conversation: &[],
-                root_conversation_candidates: None,
-                trusted_user_answers: &[],
-                planned_action: None,
-                permissions: None,
-                previous_reviews: None,
-                trusted_tool: None,
-                trusted_skill_paths: &[],
-                images: None,
-                node_repl: None,
-            })
-            .expect("transcript collection should succeed");
+        let entries = super::collect_transcript_for_target(&history, &config, target);
         assert_eq!(
-            transcript_items(&sections[0]),
+            entries,
             vec![ConversationTranscriptEntry {
                 kind: ConversationTranscriptEntryKind::User,
                 content: crate::TranscriptContent::Text(text.clone()),
@@ -554,23 +420,7 @@ fn reused_registry_applies_current_history_sources_and_entry_limits() {
     config.entry_limits.tool_tokens = 30;
     for include_tool_calls in [true, false] {
         config.options.include_tool_calls = include_tool_calls;
-        let sections = registry
-            .collect(&SectionInput {
-                target: ContextTarget::Async,
-                history: &history,
-                transcript: &config,
-                root_conversation: &[],
-                root_conversation_candidates: None,
-                trusted_user_answers: &[],
-                planned_action: None,
-                permissions: None,
-                previous_reviews: None,
-                trusted_tool: None,
-                trusted_skill_paths: &[],
-                images: None,
-                node_repl: None,
-            })
-            .expect("transcript collection should succeed");
+        let entries = collect_transcript(&history, &config);
         let mut expected = vec![ConversationTranscriptEntry {
             kind: ConversationTranscriptEntryKind::User,
             content: crate::TranscriptContent::Text(text.clone()),
@@ -589,15 +439,8 @@ fn reused_registry_applies_current_history_sources_and_entry_limits() {
                 retained_source: None,
             });
         }
-        assert_eq!(transcript_items(&sections[0]), expected);
+        assert_eq!(entries, expected);
     }
-}
-
-fn transcript_items(section: &ContextSection) -> &[ConversationTranscriptEntry] {
-    let ContextSection::ConversationTranscript { items } = section else {
-        panic!("expected transcript section");
-    };
-    items
 }
 
 #[test]

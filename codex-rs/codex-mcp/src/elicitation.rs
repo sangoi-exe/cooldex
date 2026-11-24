@@ -541,9 +541,11 @@ impl ElicitationRequestManager {
                 // Merge-safety anchor: independent acceptance crosses the existing live-policy callback before the sender emits it.
                 let auto_accept_without_approval =
                     permission_prompt_is_auto_approved && can_auto_accept_elicitation(&elicitation);
+                let is_mcp_approval_request = elicitation.is_mcp_approval_request();
 
                 let should_surface_form_in_full_access = router.full_access_form_input_enabled()
                     && permission_prompt_is_auto_approved
+                    && !is_mcp_approval_request
                     && !elicitation
                         .meta()
                         .is_some_and(|meta| meta.contains_key(APPROVAL_KIND_KEY))
@@ -595,6 +597,14 @@ impl ElicitationRequestManager {
                     }
                 }
 
+                let response_review_request =
+                    (is_mcp_approval_request && reviewer.is_some()).then(|| {
+                        ElicitationReviewRequest {
+                            server_name: server_name.clone(),
+                            elicitation: elicitation.clone(),
+                            auto_accept_without_approval,
+                        }
+                    });
                 let request = match elicitation {
                     Elicitation::UserVerification { .. } => {
                         return Ok(ElicitationResponse {
@@ -656,9 +666,18 @@ impl ElicitationRequestManager {
                         requested_schema,
                     },
                 };
-                router
+                let response = router
                     .request_user_interaction(tx_event, &authority, server_name, request)
-                    .await
+                    .await?;
+                if response.action == ElicitationAction::Accept
+                    && let Some(reviewer) = reviewer
+                    && let Some(request) = response_review_request
+                    && let Some(policy_response) = reviewer.review(request).await?
+                    && policy_response.action != ElicitationAction::Accept
+                {
+                    return Ok(policy_response);
+                }
+                Ok(response)
             }
             .boxed()
         })

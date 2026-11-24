@@ -113,11 +113,10 @@ pub(super) async fn try_submit_user_turn(
         }
     };
     let config = app.chat_widget.config_ref();
-    let selected_profile = app.pending_server_profiles.get(&thread_id).or_else(|| {
-        app.agents_overview
-            .requested_permission_profiles
-            .get(&thread_id)
-    });
+    let selected_profile = app
+        .agents_overview
+        .requested_permission_profiles
+        .get(&thread_id);
     let selected_active =
         selected_profile.map(|profile| ActivePermissionProfile::new(profile.profile_id.clone()));
     let (turn_approval_policy, turn_approvals_reviewer) = if let Some(profile) = selected_profile {

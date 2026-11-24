@@ -134,11 +134,6 @@ impl<'a> ResolvedModelMessages<'a> {
         )
     }
 
-    /// Resolves classifier instructions from catalog text or the bundled default.
-    pub fn guardian_classifier_instructions(&self) -> &'a str {
-        guardian::classifier_instructions(self.catalog_messages)
-    }
-
     /// Resolves reminder text without selecting or validating runtime budget settings.
     pub fn token_budget_reminder_template(&self) -> &'a str {
         self.catalog_messages

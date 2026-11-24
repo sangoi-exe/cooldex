@@ -41,6 +41,24 @@ fn type_into(chat: &mut ChatWidget, text: &str) {
     }
 }
 
+async fn deliver_pending_model_selection(
+    app: &mut App,
+    server: &mut AppServerSession,
+) -> Result<()> {
+    if app.pending_model_default_selection.is_some() {
+        let thread_id = app
+            .active_thread_id
+            .expect("pending choice has an active thread");
+        let settings = next_thread_settings_updated(server, thread_id).await;
+        app.enqueue_thread_notification(
+            thread_id,
+            ServerNotification::ThreadSettingsUpdated(settings),
+        )
+        .await?;
+    }
+    Ok(())
+}
+
 async fn choose_model(
     app: &mut App,
     tui: &mut crate::tui::Tui,
@@ -75,6 +93,11 @@ async fn choose_model(
             let changes_model = matches!(&event, AppEvent::AstraSelectedFromModelPicker { model, .. }
                 if app.chat_widget.current_model() != model);
             app.handle_event(tui, server, event).await?;
+            if changes_model && app.pending_model_default_selection.is_some() {
+                assert_ne!(app.chat_widget.current_model(), model);
+                assert!(!visible(&app.chat_widget));
+            }
+            Box::pin(deliver_pending_model_selection(app, server)).await?;
             if changes_model && app.chat_widget.current_model() == model {
                 sparkle_offers += 1;
             }
@@ -200,11 +223,13 @@ async fn commands_can_precede_the_sparkle_but_inserted_or_typed_drafts_cannot() 
         app.local_settings.tui.animations = true;
         app.local_settings.tui.effects.starfield = true;
         app.local_settings.tui.disable_paste_burst = Some(true);
+        app.config.model = Some("gpt-5.5".into());
         let mut server = start_config_write_test_app_server(&app).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
+        let thread = server.start_thread(&app.config).await?;
         app.replace_chat_widget_with_app_server_thread(
             &mut tui,
-            started("gpt-5.5"),
+            thread,
             ThreadAttachPresentation::Fresh,
             /*initial_user_message*/ None,
         )
@@ -381,9 +406,10 @@ async fn only_confirmed_picker_model_changes_can_arm_the_sparkle() -> Result<()>
         app.local_settings.tui.animations = true;
         app.local_settings.tui.effects.starfield = true;
         app.local_settings.tui.disable_paste_burst = Some(true);
+        app.config.model = Some("gpt-5.5".into());
         let mut server = start_config_write_test_app_server(&app).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
-        let thread = started("gpt-5.5");
+        let thread = server.start_thread(&app.config).await?;
         let original_id = thread.session.thread_id;
         app.replace_chat_widget_with_app_server_thread(
             &mut tui,
@@ -554,6 +580,12 @@ async fn astra_picker_confirms_the_model_at_application_after_an_automatic_updat
                 app.handle_event(&mut tui, &mut server, event).await?;
             }
         }
+        if picker == "advanced changes model" {
+            assert!(app.pending_model_default_selection.is_some());
+            assert_eq!(app.chat_widget.current_model(), "gpt-5.5");
+            assert!(!visible(&app.chat_widget));
+        }
+        Box::pin(deliver_pending_model_selection(&mut app, &mut server)).await?;
         assert!(!app.chat_widget.has_active_view(), "{picker}");
         assert_eq!(app.chat_widget.current_model(), "gpt-6-astra", "{picker}");
         assert_eq!(visible(&app.chat_widget), switches_away, "{picker}");
@@ -630,6 +662,7 @@ fn astra_picker_xhigh_applies_on_a_bounded_stack() -> Result<()> {
                         Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
                     }
                 }
+                Box::pin(deliver_pending_model_selection(&mut app, &mut server)).await?;
                 assert!(confirmed);
                 assert_eq!(
                     (

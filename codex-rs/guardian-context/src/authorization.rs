@@ -1,13 +1,7 @@
-//! Shared root-conversation and host-verified answer sections.
+//! Root-conversation and host-verified answer evidence.
 //!
-//! Hosts resolve source provenance; sync preparation applies request limits. Source roles remain
-//! line-labeled evidence, not instructions or a change to the delivery role.
+//! Hosts resolve source provenance; source roles remain line-labeled evidence, not instructions or a change to the delivery role.
 
-use crate::ContextSection;
-use crate::SectionContributor;
-use crate::SectionError;
-use crate::SectionInput;
-use crate::SectionScope;
 use codex_protocol::models::ContentItem;
 
 /// A root conversation message or host notice exposed only to a worker's Guardian reviewers.
@@ -74,33 +68,7 @@ pub enum RootConversationContent {
     Prepared(Vec<crate::Budgeted<ContentItem>>),
 }
 
-pub(crate) struct RootConversationSection;
-pub(crate) struct TrustedUserAnswersSection;
 pub(crate) const TRUSTED_ANSWERS_START: &str = ">>> TRUSTED USER ANSWERS START\n";
-
-impl SectionContributor for RootConversationSection {
-    fn scope(&self) -> SectionScope {
-        SectionScope::Shared
-    }
-
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        if input.target == crate::ContextTarget::Sync
-            && let Some(candidates) = input.root_conversation_candidates
-        {
-            return Ok(Some(ContextSection::RootConversation {
-                content: RootConversationContent::Collected(candidates.clone()),
-            }));
-        }
-        if input.root_conversation.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(ContextSection::RootConversation {
-            content: RootConversationContent::Prepared(root_conversation_items(
-                input.root_conversation.iter().cloned(),
-            )),
-        }))
-    }
-}
 
 pub(crate) fn root_conversation_items(
     messages: impl IntoIterator<Item = GuardianRootMessage>,
@@ -133,20 +101,4 @@ pub(crate) fn root_conversation_items(
         text: ">>> ROOT CONVERSATION END\n".to_owned(),
     }));
     items
-}
-
-impl SectionContributor for TrustedUserAnswersSection {
-    fn scope(&self) -> SectionScope {
-        SectionScope::Shared
-    }
-
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        if input.trusted_user_answers.is_empty() {
-            return Ok(None);
-        }
-        let mut items = vec![crate::TrustedUserAnswer::from(TRUSTED_ANSWERS_START)];
-        items.extend_from_slice(input.trusted_user_answers);
-        items.push(">>> TRUSTED USER ANSWERS END\n".into());
-        Ok(Some(ContextSection::TrustedUserAnswers { items }))
-    }
 }

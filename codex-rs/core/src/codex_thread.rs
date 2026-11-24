@@ -69,6 +69,7 @@ use codex_protocol::protocol::TurnEnvironmentRequests;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnEnvironmentSelections;
 use codex_protocol::protocol::W3cTraceContext;
+use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::turn_input::RecoverTurnRequest;
 use codex_protocol::turn_input::StartIfIdleSubmission;
 use codex_protocol::turn_input::SteerSubmission;
@@ -1071,6 +1072,23 @@ impl CodexThread {
         result.await.unwrap_or(Err(CodexErr::InternalAgentDied))
     }
 
+    /// Queues a permissions response and reports the response Core actually accepted.
+    pub async fn respond_to_request_permissions(
+        &self,
+        id: String,
+        response: RequestPermissionsResponse,
+    ) -> CodexResult<Option<RequestPermissionsResponse>> {
+        let (reply, result) = oneshot::channel();
+        self.io
+            .submit(Op::RequestPermissionsResponse {
+                id,
+                response,
+                reply: Some(reply),
+            })
+            .await?;
+        result.await.map_err(|_| CodexErr::InternalAgentDied)
+    }
+
     /// Restores thread-owned mutable settings captured from another loaded runtime.
     ///
     /// Runtime replacement uses this after resume so clients keep their current thread settings
@@ -1081,6 +1099,21 @@ impl CodexThread {
     ) -> ConstraintResult<()> {
         let updates = self.thread_settings_update(settings);
         self.session.update_settings(updates).await.map(|_| ())
+    }
+
+    /// Restores a paginated revert's captured settings onto its preseeded replacement runtime.
+    ///
+    /// The captured model and reviewer must match the replacement's startup selection; this is
+    /// not a route for selecting new values.
+    pub async fn restore_reverted_thread_settings(
+        &self,
+        settings: CodexThreadSettingsOverrides,
+    ) -> ConstraintResult<()> {
+        let updates = self.thread_settings_update(settings);
+        self.session
+            .restore_reverted_settings(updates)
+            .await
+            .map(|_| ())
     }
 
     /// Replaces tools for subsequent model steps and future turns, preserving in-flight calls.

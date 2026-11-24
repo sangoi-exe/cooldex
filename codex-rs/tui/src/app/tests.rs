@@ -1011,15 +1011,6 @@ async fn reset_thread_event_state_aborts_listener_tasks() {
     );
     app.pending_app_server_requests
         .note_buffered_request(&buffered);
-    app.pending_server_profiles.insert(
-        thread_id,
-        PermissionProfileSelection {
-            profile_id: "server-only".into(),
-            approval_policy: None,
-            approvals_reviewer: None,
-            display_label: "server-only".into(),
-        },
-    );
     started_rx
         .await
         .expect("listener task should report it started");
@@ -1039,7 +1030,6 @@ async fn reset_thread_event_state_aborts_listener_tasks() {
         app.pending_app_server_requests
             .contains_server_request(&side_request)
     );
-    assert!(app.pending_server_profiles.is_empty());
     time::timeout(Duration::from_millis(50), dropped_rx)
         .await
         .expect("timed out waiting for listener task abort")
@@ -3418,7 +3408,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         approvals_reviewer: Some(ApprovalsReviewer::User),
         display_label: "Read Only".into(),
     };
-    app.select_permission_profile(&mut app_server, read_only.clone())
+    app.select_permission_profile(&mut app_server, read_only)
         .await;
 
     let control = Box::pin(app.handle_start_side(
@@ -3508,8 +3498,14 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
     read_side_history(&mut app, &mut tui, "parent")?;
     app.chat_widget.insert_str("parent draft");
+    assert!(
+        app.agents_overview
+            .requested_permission_profiles
+            .contains_key(&parent_thread_id)
+    );
     app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
         .await?;
+    assert_eq!(app.active_thread_id, Some(side_thread_id));
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
     let settings = next_thread_settings_updated(&mut app_server, parent_thread_id).await;
     app.enqueue_thread_notification(
@@ -3664,20 +3660,6 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         format!("Inactive\n{inactive}\n\nFocused\n{focused}")
     );
 
-    // The pending permission change refuses a parent switch even though selection returns Ok.
-    app.pending_server_profiles
-        .insert(side_thread_id, read_only.clone());
-    keys!(leader, minus, repeat, release);
-    assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
-    assert_eq!(app.chat_widget.composer_text_with_pending(), "child draft!");
-    assert!(!app.chat_widget.is_in_paste_burst());
-    let refused = side_frame(&mut app, &mut tui, size)?;
-    assert!(
-        refused.contains(parent_row) && refused.contains(child_row) && refused.contains('│'),
-        "{refused}"
-    );
-    app.pending_server_profiles.remove(&side_thread_id);
-
     let channel = Arc::clone(&app.thread_event_channels[&side_thread_id].store);
     let mut frames = Vec::new();
     for width in [100, 99] {
@@ -3698,19 +3680,6 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
         side_frame(&mut app, &mut tui, size)?;
         assert!(app.transcript_view.begin_select_mode(&app.transcript_cells));
-        if width == 100 {
-            app.pending_server_profiles
-                .insert(side_thread_id, read_only.clone());
-            keys!(prefix, main);
-            assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
-            assert!(app.transcript_view.is_select_mode());
-            assert!(
-                app.side_companions[&parent_thread_id]
-                    .view
-                    .is_search_editing()
-            );
-            app.pending_server_profiles.remove(&side_thread_id);
-        }
         keys!(prefix, if width == 100 { minus } else { side });
         assert_eq!(app.current_displayed_thread_id(), Some(parent_thread_id));
         assert!(!app.transcript_view.has_active_interaction());
@@ -3786,12 +3755,6 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         "{restored}"
     );
     assert!(app.transcript_view.begin_select_mode(&app.transcript_cells));
-    app.pending_server_profiles
-        .insert(parent_thread_id, read_only);
-    keys!(prefix, side);
-    assert_eq!(app.current_displayed_thread_id(), Some(parent_thread_id));
-    assert!(app.transcript_view.is_select_mode());
-    app.pending_server_profiles.remove(&parent_thread_id);
     keys!(prefix, side);
     assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
     assert!(app.transcript_view.is_select_mode());
@@ -4089,13 +4052,12 @@ async fn server_only_profile_selection_keeps_turns_on_the_selected_profile() -> 
         ServerNotification::ThreadSettingsUpdated(settings),
     )
     .await?;
-    assert!(!app.pending_server_profiles.contains_key(&thread_id));
     assert_eq!(
         (
             app.runtime_approvals_reviewer_override,
             app.chat_widget.config_ref().approvals_reviewer
         ),
-        (None, ApprovalsReviewer::User),
+        (Some(ApprovalsReviewer::User), ApprovalsReviewer::User),
     );
     app.runtime_approvals_reviewer_override = Some(ApprovalsReviewer::User);
     app.select_permission_profile(
@@ -6779,6 +6741,7 @@ async fn make_test_app() -> Box<App> {
         runtime_approval_policy_override: None,
         runtime_approvals_reviewer_override: None,
         runtime_permission_profile_override: None,
+        pending_model_default_selection: None,
         file_search,
         transcript_cells: Vec::new(),
         native_history: Default::default(),
@@ -6834,7 +6797,6 @@ async fn make_test_app() -> Box<App> {
         pending_thread_titles: HashMap::new(),
         thread_event_listener_tasks: HashMap::new(),
         agent_navigation: AgentNavigationState::default(),
-        pending_server_profiles: HashMap::new(),
         agents_overview: Default::default(),
         side_threads: HashMap::new(),
         side_companions: HashMap::new(),
@@ -6912,6 +6874,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             runtime_approval_policy_override: None,
             runtime_approvals_reviewer_override: None,
             runtime_permission_profile_override: None,
+            pending_model_default_selection: None,
             file_search,
             transcript_cells: Vec::new(),
             native_history: Default::default(),
@@ -6967,7 +6930,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             pending_thread_titles: HashMap::new(),
             thread_event_listener_tasks: HashMap::new(),
             agent_navigation: AgentNavigationState::default(),
-            pending_server_profiles: HashMap::new(),
             agents_overview: Default::default(),
             side_threads: HashMap::new(),
             side_companions: HashMap::new(),

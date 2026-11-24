@@ -1,7 +1,6 @@
 use super::thread_input::ensure_direct_input_allowed;
 use super::*;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
-use codex_app_server_protocol::ThreadGuardianReviewParams;
 use codex_app_server_protocol::ThreadItem;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
@@ -183,11 +182,8 @@ impl TurnRequestProcessor {
     }
 
     // Merge-safety anchor: this retired RPC must refuse before thread lookup or review.
-    pub(crate) async fn thread_guardian_review(
+    pub(crate) fn thread_guardian_review(
         &self,
-        _request_id: &ConnectionRequestId,
-        _params: ThreadGuardianReviewParams,
-        _cancellation: &CancellationToken,
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         Err(invalid_request(
             "automatic approval review is unavailable in Cooldex",
@@ -355,10 +351,26 @@ impl TurnRequestProcessor {
             .await
             .map_err(|error| config_load_error(&error))?;
         let (review_request, display_text) = Self::review_request_from_target(params.target)?;
+        // Merge-safety anchor: review/start reports Core admission, not just submission queue acceptance.
+        let (reply, outcome) = oneshot::channel();
         let turn_id = self
-            .submit_core_op(request_id, thread.as_ref(), Op::Review { review_request })
+            .submit_core_op(
+                request_id,
+                thread.as_ref(),
+                Op::Review {
+                    review_request,
+                    reply: Some(reply),
+                },
+            )
             .await
             .map_err(|err| internal_error(format!("failed to start review: {err}")))?;
+        outcome
+            .await
+            .map_err(|_| internal_error("review operation ended before replying"))?
+            .map_err(|err| match err.details() {
+                CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+                _ => internal_error(format!("failed to start review: {err}")),
+            })?;
         Ok(Some(
             ReviewStartResponse {
                 turn: Self::build_review_turn(turn_id, display_text),

@@ -35,9 +35,12 @@ use codex_protocol::mcp_approval_meta::McpApprovalCancellationReason;
 use codex_protocol::models::AdditionalPermissionProfile;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::Event;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::FileChange;
 use codex_protocol::protocol::NetworkPolicyRuleAction;
 use codex_protocol::protocol::ReviewDecision;
+use codex_protocol::protocol::WarningEvent;
 use codex_tools::ToolName;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathConvention;
@@ -71,14 +74,12 @@ impl ApprovalContext {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, serde::Serialize)]
-#[serde(tag = "tool", rename_all = "snake_case")]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ApprovalAction {
     ExecCommand {
         id: String,
         environment_id: String,
         command: Vec<String>,
-        #[serde(skip_serializing)]
         hook_command: String,
         cwd: PathUri,
         sandbox_permissions: SandboxPermissions,
@@ -98,7 +99,6 @@ pub(crate) enum ApprovalAction {
         tty: bool,
         sandbox_permissions: SandboxPermissions,
         additional_permissions: Option<AdditionalPermissionProfile>,
-        #[serde(skip)]
         additional_permissions_preapproved: bool,
     },
     ApplyPatch {
@@ -107,7 +107,6 @@ pub(crate) enum ApprovalAction {
         cwd: PathUri,
         files: Vec<PathUri>,
         patch: String,
-        #[serde(skip_serializing)]
         changes: Arc<HashMap<PathBuf, FileChange>>,
         permissions_preapproved: bool,
     },
@@ -124,14 +123,12 @@ pub(crate) enum ApprovalAction {
         tool_title: Option<String>,
         tool_description: Option<String>,
         annotations: Option<crate::guardian::GuardianMcpAnnotations>,
-        #[serde(skip_serializing)]
         hook_tool_name: HookToolName,
         approval_policy: AskForApproval,
         reviewer: ApprovalsReviewer,
         approval_mode: AppToolApproval,
         allow_session_remember: bool,
         allow_persistent_approval: bool,
-        #[serde(skip_serializing)]
         prompt_permissions: Option<(String, Arc<codex_file_system::FileSystemSandboxContext>)>,
     },
     NetworkAccess {
@@ -143,9 +140,7 @@ pub(crate) enum ApprovalAction {
         protocol: NetworkApprovalProtocol,
         port: u16,
         trigger: Option<GuardianNetworkAccessTrigger>,
-        #[serde(skip_serializing)]
         hook_command: String,
-        #[serde(skip_serializing)]
         hook_run_id: String,
         command: Vec<String>,
         cwd: AbsolutePathBuf,
@@ -506,17 +501,35 @@ pub(crate) fn routes_approval_policy_to_automatic_review(
 impl Session {
     // Merge-safety anchor: action shortcuts cannot substitute for required unavailable review.
     // Merge-safety anchor: mandatory automatic review must be refused before the independent Full Access shortcut.
-    pub(crate) async fn check_action_approval_review(
+    pub(crate) async fn check_mandatory_approval_review(
         &self,
-        model: &str,
-        approval_policy: AskForApproval,
-        approvals_reviewer: ApprovalsReviewer,
+        model: Option<&str>,
     ) -> ConstraintResult<()> {
         let config = self.get_config().await;
         let requirements = config.config_layer_stack.requirements();
-        if validate_live_approval_review(requirements, model, ApprovalsReviewer::User).is_err()
-            || routes_approval_policy_to_automatic_review(approval_policy, approvals_reviewer)
-        {
+        let unavailable = match model {
+            Some(model) => {
+                validate_live_approval_review(requirements, model, ApprovalsReviewer::User).is_err()
+            }
+            None => requirements
+                .approvals_reviewer
+                .can_set(&ApprovalsReviewer::User)
+                .is_err(),
+        };
+        if unavailable {
+            return Err(ConstraintError::AutomaticReviewUnavailable);
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn check_action_approval_review(
+        &self,
+        model: Option<&str>,
+        approval_policy: AskForApproval,
+        approvals_reviewer: ApprovalsReviewer,
+    ) -> ConstraintResult<()> {
+        self.check_mandatory_approval_review(model).await?;
+        if routes_approval_policy_to_automatic_review(approval_policy, approvals_reviewer) {
             return Err(ConstraintError::AutomaticReviewUnavailable);
         }
         Ok(())
@@ -547,12 +560,22 @@ impl Session {
             approvals_reviewer = *reviewer;
         }
         self.check_action_approval_review(
-            &ctx.review_context.model_info.slug,
+            Some(&ctx.review_context.model_info.slug),
             approval_policy,
             approvals_reviewer,
         )
         .await
         .map_err(|error| ToolError::Rejected(error.to_string()))
+    }
+
+    async fn can_cache_user_approval(&self, ctx: &ApprovalContext) -> bool {
+        self.check_mandatory_approval_review(Some(&ctx.review_context.model_info.slug))
+            .await
+            .is_ok()
+            && ctx
+                .cancellation_token
+                .as_ref()
+                .is_none_or(|token| !token.is_cancelled())
     }
 
     pub(crate) async fn request_approval(
@@ -658,6 +681,34 @@ impl Session {
                 resolution.decision = ReviewDecision::Abort;
             }
         }
+        // Merge-safety anchor: persist a command approval only after the issuing step's live review checks.
+        if let ReviewDecision::ApprovedExecpolicyAmendment {
+            proposed_execpolicy_amendment,
+        } = &resolution.decision
+            && resolution.source == ApprovalResolutionSource::User
+            && matches!(
+                action,
+                ApprovalAction::ExecCommand { .. }
+                    | ApprovalAction::WriteStdin { .. }
+                    | ApprovalAction::NetworkAccess { .. }
+            )
+            && ctx
+                .cancellation_token
+                .as_ref()
+                .is_none_or(|token| !token.is_cancelled())
+            && let Err(err) = self
+                .persist_execpolicy_amendment(proposed_execpolicy_amendment)
+                .await
+        {
+            let message = format!("Failed to apply execpolicy amendment: {err}");
+            tracing::warn!("{message}");
+            self.send_event_raw(Event {
+                id: ctx.review_context.turn().sub_id.clone(),
+                rollout_origin: None,
+                msg: EventMsg::Warning(WarningEvent { message }),
+            })
+            .await;
+        }
         // Network approvals record their final telemetry after validation and persistence.
         if !is_network_approval {
             record_resolution(ctx, &resolution);
@@ -718,12 +769,11 @@ impl Session {
         {
             context.approval_policy = *approval_policy;
         }
-        let action = crate::guardian::from_approval_action(action.clone(), &context);
         // Merge-safety anchor: network approvals share the ordinary independent decision and cancellation path.
         if let Some(decision) = independent_approval_decision(
             self.as_ref(),
             &context,
-            &action,
+            || crate::guardian::from_approval_action(action.clone(), &context),
             ctx.cancellation_token.as_ref(),
         )
         .await
@@ -816,7 +866,14 @@ impl Session {
                         .into_iter()
                         .map(|key| (key, &policy_fingerprint))
                         .collect();
-                    with_cached_approval(&self.services, tool_name, cache_keys, request).await
+                    with_cached_approval(
+                        &self.services,
+                        tool_name,
+                        cache_keys,
+                        request,
+                        self.can_cache_user_approval(ctx),
+                    )
+                    .await
                 }
             }
             ApprovalAction::WriteStdin {
@@ -888,6 +945,7 @@ impl Session {
                             )
                             .await
                         },
+                        self.can_cache_user_approval(ctx),
                     )
                     .await
                 }

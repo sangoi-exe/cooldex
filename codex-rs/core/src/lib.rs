@@ -66,6 +66,9 @@ pub use codex_thread::GuardianRootMessage;
 pub use codex_thread::GuardianRootSnapshot;
 pub use codex_thread::ThreadConfigSnapshot;
 pub use codex_thread::ThreadHistoryCapture;
+// Merge-safety anchor: app-server shares Core's live-review validation for explicit stored-resume selections.
+pub use session::step_settings::validate_live_approval_review;
+pub use session::step_settings::validate_live_approval_reviewer;
 pub use session::turn_context::TurnContext;
 pub use thread_startup_metadata::ThreadStartupMetadata;
 mod agent;

@@ -1,8 +1,7 @@
-//! Resolves Guardian policy, feedback, and classifier text from catalog values or bundled defaults.
+//! Resolves Guardian policy and feedback text from catalog values or bundled defaults.
 //! Configuration overlays and prompt composition remain with consumers.
 
 use codex_protocol::openai_models::AutoReviewMessages;
-use codex_protocol::openai_models::ModelMessages;
 
 const POLICY: &str = include_str!("../../templates/guardian/policy.md");
 const POLICY_TEMPLATE: &str = include_str!("../../templates/guardian/policy_template.md");
@@ -19,8 +18,8 @@ const TIMEOUT_INSTRUCTIONS: &str = concat!(
     "Do not assume the action is unsafe based on the timeout alone. ",
     "You may retry once, or ask the user for guidance or explicit approval.",
 );
-const CLASSIFIER_INSTRUCTIONS: &str =
-    include_str!("../../templates/guardian/classifier_instructions.md");
+
+// Merge-safety anchor: auto-review policy and feedback remain; the classifier prompt resolver is retired.
 
 /// Auto-review policy and feedback text before runtime configuration overlays and rendering.
 #[derive(Debug, Clone, Copy)]
@@ -52,11 +51,4 @@ impl<'a> ResolvedAutoReviewMessages<'a> {
                 .unwrap_or(TIMEOUT_INSTRUCTIONS),
         }
     }
-}
-
-pub(crate) fn classifier_instructions(messages: Option<&ModelMessages>) -> &str {
-    messages
-        .and_then(|messages| messages.guardian_v2.as_ref())
-        .and_then(|messages| messages.classifier_instructions.as_deref())
-        .unwrap_or(CLASSIFIER_INSTRUCTIONS)
 }

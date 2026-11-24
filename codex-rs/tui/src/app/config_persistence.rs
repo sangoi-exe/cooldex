@@ -151,14 +151,11 @@ impl App {
         &mut self,
         selection: PermissionProfileSelection,
     ) -> bool {
-        if self.reject_pending_permission_change() {
-            return false;
-        }
         let PermissionProfileSelection {
-            profile_id,
+            ref profile_id,
             approval_policy,
             approvals_reviewer,
-            display_label,
+            ref display_label,
         } = selection;
         let selected_config = match self
             .rebuild_config_for_permission_profile(profile_id.as_str())
@@ -243,7 +240,7 @@ impl App {
         if let Some(thread_id) = self.chat_widget.thread_id() {
             self.agents_overview
                 .selected_permission_profiles
-                .insert(thread_id, profile_id.clone());
+                .insert(thread_id, selection.clone());
         }
         self.runtime_approvals_reviewer_override =
             approvals_reviewer.or(self.runtime_approvals_reviewer_override);
@@ -278,11 +275,6 @@ impl App {
         app_server: &mut AppServerSession,
         mut selection: PermissionProfileSelection,
     ) {
-        if self.reject_pending_permission_change() {
-            self.chat_widget
-                .retain_input_after_failed_permission_selection();
-            return;
-        }
         let Some(thread_id) = self.chat_widget.thread_id() else {
             self.chat_widget
                 .retain_input_after_failed_permission_selection();
@@ -307,9 +299,10 @@ impl App {
                 .approvals_reviewer
                 .is_none_or(|reviewer| config.approvals_reviewer == reviewer);
         if already_selected && selection.profile_id.starts_with(':') {
+            self.adopt_server_reviewer(selection.approvals_reviewer);
             self.agents_overview
                 .selected_permission_profiles
-                .insert(thread_id, selection.profile_id);
+                .insert(thread_id, selection);
             self.chat_widget.submit_initial_user_message_if_pending();
             return;
         }
@@ -322,8 +315,8 @@ impl App {
         };
         match app_server.thread_settings_update(params).await {
             Ok(true) => {
-                // Omission preserves the active value on update, but uses defaults on start.
-                // Retain effective intent across consecutive requests before confirmation.
+                // Omission preserves active values on update, but uses defaults on start.
+                // Retain the effective policy and any prior explicit reviewer while pending.
                 let previous = self
                     .agents_overview
                     .requested_permission_profiles
@@ -334,18 +327,21 @@ impl App {
                     .or(Some(config.permissions.approval_policy.value().into()));
                 selection.approvals_reviewer = selection
                     .approvals_reviewer
-                    .or_else(|| previous.and_then(|profile| profile.approvals_reviewer))
-                    .or(Some(config.approvals_reviewer));
-                self.agents_overview
-                    .selected_permission_profiles
-                    .insert(thread_id, selection.profile_id.clone());
+                    .or_else(|| previous.and_then(|profile| profile.approvals_reviewer));
                 // Custom profiles still go to the server so edited definitions are reloaded.
                 // An unchanged selection may not emit a settings notification.
+                let mut selected = selection.clone();
                 if !already_selected {
+                    selected.approvals_reviewer = None;
                     self.agents_overview
                         .requested_permission_profiles
                         .insert(thread_id, selection.clone());
+                } else {
+                    self.adopt_server_reviewer(selection.approvals_reviewer);
                 }
+                self.agents_overview
+                    .selected_permission_profiles
+                    .insert(thread_id, selected);
                 self.chat_widget.add_info_message(
                     format!(
                         "Permission selection requested: {}",
@@ -370,33 +366,6 @@ impl App {
         }
     }
 
-    pub(super) fn reject_pending_permission_change(&mut self) -> bool {
-        if self
-            .chat_widget
-            .thread_id()
-            .is_some_and(|thread_id| self.pending_server_profiles.contains_key(&thread_id))
-        {
-            self.chat_widget.add_error_message(
-                "Wait for permissions to update before changing permissions.".into(),
-            );
-            return true;
-        }
-        false
-    }
-
-    pub(super) fn reject_pending_permission_root_switch(&mut self) -> bool {
-        if !self
-            .pending_server_profiles
-            .keys()
-            .any(|thread_id| !self.thread_unavailable(*thread_id))
-        {
-            return false;
-        }
-        self.chat_widget
-            .add_error_message("Wait for permissions to update before switching tasks.".into());
-        true
-    }
-
     pub(super) fn selected_server_profile(
         &self,
         thread_id: ThreadId,
@@ -418,12 +387,13 @@ impl App {
         }
         let config = self.chat_widget.config_ref();
         let active = config.permissions.active_permission_profile()?;
+        let selected = self
+            .agents_overview
+            .selected_permission_profiles
+            .get(&thread_id)
+            .filter(|selection| selection.profile_id == active.id);
         if active.id.starts_with(':')
-            || (self
-                .agents_overview
-                .selected_permission_profiles
-                .get(&thread_id)
-                != Some(&active.id)
+            || (selected.is_none()
                 && self
                     .config
                     .custom_permission_profiles
@@ -435,35 +405,63 @@ impl App {
         Some(PermissionProfileSelection {
             profile_id: active.id.clone(),
             approval_policy: Some(config.permissions.approval_policy.value().into()),
-            approvals_reviewer: Some(config.approvals_reviewer),
+            approvals_reviewer: selected
+                .and_then(|selection| selection.approvals_reviewer)
+                .filter(|reviewer| *reviewer == config.approvals_reviewer),
             display_label: active.id,
         })
     }
 
+    // Merge-safety anchor: an effective server reviewer is not an explicit reviewer choice.
+    pub(super) fn adopt_server_reviewer(&mut self, explicit_reviewer: Option<ApprovalsReviewer>) {
+        let effective_reviewer = self.chat_widget.config_ref().approvals_reviewer;
+        self.runtime_approvals_reviewer_override = explicit_reviewer
+            .filter(|reviewer| *reviewer == effective_reviewer)
+            .or_else(|| {
+                self.runtime_approvals_reviewer_override
+                    .filter(|reviewer| *reviewer == effective_reviewer)
+            });
+    }
+
     /// Adopt authoritative widget settings before deriving overrides for subsequent turns.
-    pub(super) fn adopt_server_permissions(&mut self) {
+    pub(super) fn adopt_server_permissions(
+        &mut self,
+        explicit_reviewer: Option<ApprovalsReviewer>,
+    ) {
         self.chat_widget.set_permission_network(/*network*/ None);
         self.config.permissions = self.chat_widget.config_ref().permissions.clone();
         self.config.approvals_reviewer = self.chat_widget.config_ref().approvals_reviewer;
         self.runtime_approval_policy_override = Some(RuntimeApprovalPolicyOverride::Explicit(
             self.config.permissions.approval_policy.value().into(),
         ));
-        self.runtime_approvals_reviewer_override = if self
-            .config
-            .permissions
-            .active_permission_profile()
-            .is_some_and(|profile| profile.id.starts_with(':'))
-        {
-            Some(self.config.approvals_reviewer)
-        } else {
-            self.runtime_approvals_reviewer_override
-                .filter(|reviewer| *reviewer == self.config.approvals_reviewer)
-        };
+        self.adopt_server_reviewer(explicit_reviewer);
         self.runtime_permission_profile_override =
             Some(RuntimePermissionProfileOverride::from_config(&self.config));
     }
 
-    pub(super) fn adopt_inherited_server_selection(&mut self) {
+    // The outer option identifies a matching selection; the inner option retains omission.
+    pub(super) fn selected_server_reviewer(&mut self) -> Option<Option<ApprovalsReviewer>> {
+        let thread_id = self.chat_widget.thread_id()?;
+        let config = self.chat_widget.config_ref();
+        let active = config.permissions.active_permission_profile();
+        let selection = self
+            .agents_overview
+            .selected_permission_profiles
+            .get_mut(&thread_id)?;
+        let matches_profile = active
+            .as_ref()
+            .is_some_and(|active| active.id == selection.profile_id);
+        selection.approvals_reviewer = selection
+            .approvals_reviewer
+            .filter(|reviewer| matches_profile && *reviewer == config.approvals_reviewer);
+        matches_profile.then_some(selection.approvals_reviewer)
+    }
+
+    pub(super) fn adopt_inherited_server_selection(
+        &mut self,
+        selection: &PermissionProfileSelection,
+    ) {
+        let mut explicit_reviewer = None;
         if let Some(thread_id) = self.chat_widget.thread_id()
             && let Some(active) = self
                 .chat_widget
@@ -471,11 +469,18 @@ impl App {
                 .permissions
                 .active_permission_profile()
         {
+            let mut selected = selection.clone();
+            selected.approvals_reviewer = selected.approvals_reviewer.filter(|reviewer| {
+                selected.profile_id == active.id
+                    && *reviewer == self.chat_widget.config_ref().approvals_reviewer
+            });
+            selected.profile_id = active.id;
+            explicit_reviewer = selected.approvals_reviewer;
             self.agents_overview
                 .selected_permission_profiles
-                .insert(thread_id, active.id);
+                .insert(thread_id, selected);
         }
-        self.adopt_server_permissions();
+        self.adopt_server_permissions(explicit_reviewer);
     }
 
     pub(super) async fn refresh_in_memory_config_from_disk(&mut self) -> Result<()> {
@@ -655,6 +660,7 @@ impl App {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn set_approvals_reviewer_in_app_and_widget(&mut self, reviewer: ApprovalsReviewer) {
         self.config.approvals_reviewer = reviewer;
         self.chat_widget.set_approvals_reviewer(reviewer);
@@ -966,15 +972,23 @@ impl App {
         model: &str,
         effort: ReasoningEffortConfig,
     ) -> Option<ReasoningEffortConfig> {
+        let default_effort = self.apply_advanced_reasoning_default(model);
+        self.chat_widget.set_model(model);
+        self.chat_widget.set_reasoning_effort(Some(effort.clone()));
+        self.chat_widget
+            .set_plan_mode_reasoning_effort(Some(effort));
+        default_effort
+    }
+
+    pub(super) fn apply_advanced_reasoning_default(
+        &mut self,
+        model: &str,
+    ) -> Option<ReasoningEffortConfig> {
         let default_effort = self.default_reasoning_effort_for_conversation_model(model);
         if let Some(default_effort) = default_effort.as_ref() {
             self.config.model = Some(model.to_string());
             self.config.model_reasoning_effort = Some(default_effort.clone());
         }
-        self.chat_widget.set_model(model);
-        self.chat_widget.set_reasoning_effort(Some(effort.clone()));
-        self.chat_widget
-            .set_plan_mode_reasoning_effort(Some(effort));
         default_effort
     }
 
@@ -1081,6 +1095,7 @@ impl App {
         }
     }
 
+    // Merge-safety anchor: overridden feature writes refresh only edited features, not the live reviewer or approval policy.
     fn sync_feature_state_from_effective_config(
         &mut self,
         effective_config: &ConfigReadResponse,
@@ -1097,32 +1112,6 @@ impl App {
                 continue;
             }
             self.chat_widget.set_feature_enabled(*feature, enabled);
-        }
-
-        if let Some(reviewer) = effective_config
-            .config
-            .approvals_reviewer
-            .map(codex_app_server_protocol::ApprovalsReviewer::to_core)
-        {
-            self.set_approvals_reviewer_in_app_and_widget(reviewer);
-        }
-        if let Some(policy) = effective_config.config.approval_policy {
-            if let Err(err) = self
-                .config
-                .permissions
-                .approval_policy
-                .set(policy.to_core())
-            {
-                tracing::warn!(
-                    error = %err,
-                    "failed to sync effective approval policy after an overridden write"
-                );
-                self.chat_widget.add_error_message(format!(
-                    "Failed to refresh overridden permission settings: {err}"
-                ));
-            } else {
-                self.chat_widget.set_approval_policy(policy);
-            }
         }
     }
 
@@ -1779,13 +1768,27 @@ theme = "dracula"
     }
 
     #[tokio::test]
-    async fn overridden_feature_sync_reads_effective_permission_state() -> Result<()> {
+    async fn overridden_feature_sync_preserves_live_permission_state() -> Result<()> {
         let mut app = make_test_app().await;
         app.set_approvals_reviewer_in_app_and_widget(ApprovalsReviewer::User);
         app.config
             .permissions
             .approval_policy
             .set(AskForApproval::UnlessTrusted.to_core())?;
+        app.chat_widget
+            .set_approval_policy(AskForApproval::UnlessTrusted);
+        app.config
+            .features
+            .set_enabled(Feature::PreventIdleSleep, false)?;
+        app.chat_widget
+            .set_feature_enabled(Feature::PreventIdleSleep, false);
+        assert!(!app.config.features.enabled(Feature::PreventIdleSleep));
+        assert!(
+            !app.chat_widget
+                .config_ref()
+                .features
+                .enabled(Feature::PreventIdleSleep)
+        );
         let effective_config: ConfigReadResponse = serde_json::from_value(serde_json::json!({
             "config": {
                 "approval_policy": AskForApproval::OnRequest,
@@ -1802,14 +1805,28 @@ theme = "dracula"
         );
 
         assert!(app.config.features.enabled(Feature::PreventIdleSleep));
-        assert_eq!(app.config.approvals_reviewer, ApprovalsReviewer::AutoReview);
+        assert!(
+            app.chat_widget
+                .config_ref()
+                .features
+                .enabled(Feature::PreventIdleSleep)
+        );
+        assert_eq!(app.config.approvals_reviewer, ApprovalsReviewer::User);
         assert_eq!(
             app.chat_widget.config_ref().approvals_reviewer,
-            ApprovalsReviewer::AutoReview
+            ApprovalsReviewer::User
         );
         assert_eq!(
             app.config.permissions.approval_policy.value(),
-            AskForApproval::OnRequest.to_core()
+            AskForApproval::UnlessTrusted.to_core()
+        );
+        assert_eq!(
+            app.chat_widget
+                .config_ref()
+                .permissions
+                .approval_policy
+                .value(),
+            AskForApproval::UnlessTrusted.to_core()
         );
         Ok(())
     }

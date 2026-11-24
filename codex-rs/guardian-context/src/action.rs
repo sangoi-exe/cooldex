@@ -1,14 +1,9 @@
-//! Planned-action prompt framing shared by the two production reviewers.
+//! Planned-action review projection and prompt framing.
 //! Hosts serialize complete actions; whole-request admission bounds the input.
 //! This module frames JSON or native calls before composition prepares their transport.
 
 use crate::Budgeted;
-use crate::ContextSection;
 use crate::GuardianToolDescriptions;
-use crate::SectionContributor;
-use crate::SectionError;
-use crate::SectionInput;
-use crate::SectionScope;
 use crate::composition::SectionContent;
 use codex_protocol::models::ContentItem;
 
@@ -168,37 +163,6 @@ impl PlannedAction {
     }
 }
 
-pub(crate) struct PlannedActionSection(pub(crate) SectionScope);
-
 #[cfg(test)]
 #[path = "action_tests.rs"]
 mod tests;
-
-impl SectionContributor for PlannedActionSection {
-    fn scope(&self) -> SectionScope {
-        self.0
-    }
-
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        let Some(action) = input.planned_action else {
-            return Ok(None);
-        };
-        // The same action section is registered for shared JSON and sync-only native calls.
-        if matches!(action.kind, PlannedActionKind::ToolCall(_))
-            != (self.0 == SectionScope::SyncOnly)
-        {
-            return Ok(None);
-        }
-        if let PlannedActionKind::ToolCall(call) = &action.kind
-            && !matches!(
-                call.as_ref(),
-                codex_protocol::models::ResponseItem::FunctionCall { .. }
-            )
-        {
-            return Err(SectionError::UnsupportedDelivery {
-                section: "planned_action",
-            });
-        }
-        Ok(Some(ContextSection::PlannedAction(action.clone())))
-    }
-}

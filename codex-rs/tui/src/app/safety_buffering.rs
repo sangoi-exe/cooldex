@@ -80,15 +80,6 @@ impl App {
 
         let retry_config = self.chat_widget.config_ref().clone();
         let input_state = self.chat_widget.capture_thread_input_state();
-        if self.pending_server_profiles.contains_key(&thread_id) {
-            self.fail_safety_buffered_branch(
-                input_state,
-                prompt,
-                color_eyre::eyre::eyre!("Wait for permissions to update before forking."),
-            );
-            return;
-        }
-
         let AppCommand::UserTurn {
             items,
             cwd,
@@ -267,8 +258,8 @@ impl App {
             return;
         }
 
-        if selected_profile.is_some() {
-            self.adopt_inherited_server_selection();
+        if let Some(selection) = &selected_profile {
+            self.adopt_inherited_server_selection(selection);
         }
         let failure_input_state = input_state.clone();
         self.chat_widget.restore_thread_input_state(

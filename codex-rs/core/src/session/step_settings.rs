@@ -218,7 +218,7 @@ pub(crate) struct StepSettingsUpdate {
 
 // Merge-safety anchor: protected models and reviewer requirements refuse live use instead of silently enabling automatic review.
 /// Refuses settings that require the unavailable automatic approval reviewer.
-pub(crate) fn validate_live_approval_review(
+pub fn validate_live_approval_review(
     requirements: &ConfigRequirements,
     model: &str,
     approvals_reviewer: ApprovalsReviewer,
@@ -229,6 +229,14 @@ pub(crate) fn validate_live_approval_review(
         });
     }
 
+    validate_live_approval_reviewer(requirements, approvals_reviewer)
+}
+
+/// Refuses an unavailable reviewer without requiring a selected model.
+pub fn validate_live_approval_reviewer(
+    requirements: &ConfigRequirements,
+    approvals_reviewer: ApprovalsReviewer,
+) -> ConstraintResult<()> {
     if requirements
         .approvals_reviewer
         .can_set(&ApprovalsReviewer::User)
@@ -260,6 +268,13 @@ impl StepSettings {
         update: &StepSettingsUpdate,
         requirements: &ConfigRequirements,
     ) -> ConstraintResult<Self> {
+        let mut next = self.project_update(update)?;
+        next.normalize_and_validate_live_update(update, requirements)?;
+        Ok(next)
+    }
+
+    /// Projects sparse fields while preserving approval-policy constraints; live admission is separate.
+    pub(super) fn project_update(&self, update: &StepSettingsUpdate) -> ConstraintResult<Self> {
         let mut next = self.clone();
         next.collaboration_mode = update.collaboration_mode.clone().unwrap_or_else(|| {
             self.collaboration_mode.with_updates(
@@ -271,16 +286,8 @@ impl StepSettings {
         if let Some(summary) = update.reasoning_summary {
             next.reasoning_summary = Some(summary);
         }
-        if let Some(service_tier) = update.service_tier.clone() {
-            // TODO(aibrahim): Remove once v2 clients no longer send the legacy
-            // "fast" service tier value.
-            next.service_tier = Some(match service_tier {
-                Some(service_tier) => ServiceTier::from_request_value(&service_tier)
-                    .map_or(service_tier, |service_tier| {
-                        service_tier.request_value().to_string()
-                    }),
-                None => SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string(),
-            });
+        if let Some(service_tier) = &update.service_tier {
+            next.service_tier.clone_from(service_tier);
         }
         if let Some(personality) = update.personality {
             next.personality = Some(personality);
@@ -291,8 +298,26 @@ impl StepSettings {
         if let Some(approvals_reviewer) = update.approvals_reviewer {
             next.approvals_reviewer = approvals_reviewer;
         }
-        next.validate(requirements)?;
         Ok(next)
+    }
+
+    pub(super) fn normalize_and_validate_live_update(
+        &mut self,
+        update: &StepSettingsUpdate,
+        requirements: &ConfigRequirements,
+    ) -> ConstraintResult<()> {
+        if let Some(service_tier) = update.service_tier.clone() {
+            // TODO(aibrahim): Remove once v2 clients no longer send the legacy
+            // "fast" service tier value.
+            self.service_tier = Some(match service_tier {
+                Some(service_tier) => ServiceTier::from_request_value(&service_tier)
+                    .map_or(service_tier, |service_tier| {
+                        service_tier.request_value().to_string()
+                    }),
+                None => SERVICE_TIER_DEFAULT_REQUEST_VALUE.to_string(),
+            });
+        }
+        self.validate(requirements)
     }
 
     /// Checks directly constructed settings or rechecks changed constraints.

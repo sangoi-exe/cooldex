@@ -177,12 +177,28 @@ impl Session {
         current: &SessionConfiguration,
         updates: &SessionSettingsUpdate,
     ) -> ConstraintResult<SessionConfiguration> {
+        Self::check_session_settings_environment_owner(current, updates)?;
+        current.apply(updates, &current.environments)
+    }
+
+    pub(super) fn project_reverted_session_settings(
+        &self,
+        current: &SessionConfiguration,
+        updates: &SessionSettingsUpdate,
+    ) -> ConstraintResult<SessionConfiguration> {
+        Self::check_session_settings_environment_owner(current, updates)?;
+        current.project_update(updates, &current.environments)
+    }
+
+    fn check_session_settings_environment_owner(
+        current: &SessionConfiguration,
+        updates: &SessionSettingsUpdate,
+    ) -> ConstraintResult<()> {
         let current_environments = &current.environments;
         if let Some(environments) = &updates.environments {
             ensure_configs_stay_owner_provided(current_environments, &environments.environments)?;
         }
-
-        current.apply(updates, current_environments)
+        Ok(())
     }
 
     /// Activates the environments accepted for a new task. Configuration may have arrived for

@@ -142,15 +142,17 @@ impl App {
             }
             let source = self.chat_widget.config_ref();
             let active = source.permissions.active_permission_profile()?;
-            (self
+            let selection = self
                 .agents_overview
                 .selected_permission_profiles
                 .get(&thread_id)
-                == Some(&active.id))
-            .then(|| PermissionProfileSelection {
+                .filter(|selection| selection.profile_id == active.id)?;
+            Some(PermissionProfileSelection {
                 profile_id: active.id.clone(),
                 approval_policy: Some(source.permissions.approval_policy.value().into()),
-                approvals_reviewer: Some(source.approvals_reviewer),
+                approvals_reviewer: selection
+                    .approvals_reviewer
+                    .filter(|reviewer| *reviewer == source.approvals_reviewer),
                 display_label: active.id,
             })
         });
@@ -201,10 +203,18 @@ impl App {
             }
         };
         let thread_id = started.session.thread_id;
-        if let Some(selected) = selected_profile {
+        if let Some(mut selected) = selected_profile {
+            selected.approvals_reviewer = selected.approvals_reviewer.filter(|reviewer| {
+                started
+                    .session
+                    .active_permission_profile
+                    .as_ref()
+                    .is_some_and(|active| active.id == selected.profile_id)
+                    && *reviewer == started.session.approvals_reviewer
+            });
             self.agents_overview
                 .selected_permission_profiles
-                .insert(thread_id, selected.profile_id);
+                .insert(thread_id, selected);
         }
         if let Some((manager, checkout)) = &managed_worktree {
             let result =

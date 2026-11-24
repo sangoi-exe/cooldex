@@ -1956,20 +1956,16 @@ async fn on_request_permissions_response(
             return;
         }
     };
-    // Merge-safety anchor: a strict response is not an effective grant; Core refuses it at the pending grant boundary.
-    if !response.strict_auto_review {
-        outgoing
-            .track_effective_permissions_approval_response(pending_request_id, response.clone());
-    }
-
-    if let Err(err) = conversation
-        .submit(Op::RequestPermissionsResponse {
-            id: call_id,
-            response,
-        })
+    // Merge-safety anchor: only Core's accepted response is an effective permission decision.
+    match conversation
+        .respond_to_request_permissions(call_id, response)
         .await
     {
-        error!("failed to submit RequestPermissionsResponse: {err}");
+        Ok(Some(response)) => {
+            outgoing.track_effective_permissions_approval_response(pending_request_id, response);
+        }
+        Ok(None) => {}
+        Err(err) => error!("failed to submit RequestPermissionsResponse: {err}"),
     }
 }
 

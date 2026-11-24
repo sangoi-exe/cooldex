@@ -420,8 +420,9 @@ pub enum Feature {
     SendMessageToUserAsync,
     /// Gate retained verified-answer history for ordinary user-input responses.
     GuardianApproval,
-    /// Reuse encrypted parent compaction when restarting Guardian review sessions.
-    /// When disabled, retain an independent review transcript across parent compaction.
+    // Merge-safety anchor: retain the Guardian history selection without reviving automatic review sessions.
+    /// Use thread-owned history for retained review context when enabled.
+    /// When disabled, retain an independent review history across thread compaction.
     GuardianReuseParentCompaction,
     /// Limit worker Guardian root evidence to preceding root communication windows.
     GuardianRootHandoffContext,

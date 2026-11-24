@@ -1,6 +1,4 @@
 //! Coordinates tool approval, sandbox selection, and retries after sandbox denial.
-//! Guardian approval applies to the reviewed authority; escalating a sandboxed
-//! attempt requires a fresh review of the retry.
 use crate::config::NetworkProxySpec;
 use crate::guardian::GuardianReviewContext;
 use crate::network_policy_decision::network_approval_context_from_payload;
@@ -169,6 +167,14 @@ impl ToolOrchestrator {
         );
         match &requirement {
             ExecApprovalRequirement::Skip { .. } => {
+                // Merge-safety anchor: skipped approval must still honor current mandatory review requirements.
+                tool_ctx
+                    .session
+                    .check_mandatory_approval_review(Some(
+                        &tool_ctx.step_context.settings.model_info.slug,
+                    ))
+                    .await
+                    .map_err(|error| ToolError::Rejected(error.to_string()))?;
                 otel.tool_decision(
                     &tool_ctx.tool_name,
                     otel_ci,
@@ -461,8 +467,6 @@ impl ToolOrchestrator {
                         build_denial_reason_from_output(output.as_ref())
                     };
 
-                // Human and policy approvals keep their existing retry scope. A
-                // Guardian verdict only covers the authority of the reviewed action.
                 let retry_preapproved = !human_once
                     && matches!(
                         initial_approval_source,
@@ -471,7 +475,16 @@ impl ToolOrchestrator {
                 let bypass_retry_approval = !human_once
                     && tool.should_bypass_approval(approval_policy, retry_preapproved)
                     && network_approval_context.is_none();
-                if !bypass_retry_approval {
+                if bypass_retry_approval {
+                    // Merge-safety anchor: retry approval reuse must still honor current mandatory review requirements.
+                    tool_ctx
+                        .session
+                        .check_mandatory_approval_review(Some(
+                            &tool_ctx.step_context.settings.model_info.slug,
+                        ))
+                        .await
+                        .map_err(|error| ToolError::Rejected(error.to_string()))?;
+                } else {
                     let approval_reason = match &requirement {
                         ExecApprovalRequirement::NeedsApproval { reason, .. }
                         | ExecApprovalRequirement::NeedsHumanApproval { reason } => reason.clone(),

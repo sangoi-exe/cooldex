@@ -492,13 +492,7 @@ impl Session {
                     .await
             }.await;
             loop {
-                // Private reviewers save their transcript together with the terminal event.
-                // Errors and cancellation retain their existing save path.
-                if (!session.is_private_guardian_reviewer().await
-                    || task_cancellation_token.is_cancelled()
-                    || task_result.is_err())
-                    && let Err(err) = session.flush_rollout().await
-                {
+                if let Err(err) = session.flush_rollout().await {
                     warn!("failed to flush rollout before completing turn: {err}");
                     session.send_event(
                         ctx_for_finish.as_ref(),
@@ -880,8 +874,7 @@ impl Session {
                 .as_ref()
                 .map(|_| Arc::clone(&task.task));
             // Merge-safety anchor: terminal work retains the active slot through terminal
-            // event delivery, except the established private-guardian handoff below;
-            // cancellation stays reserved for genuine abort paths.
+            // event delivery; cancellation stays reserved for genuine abort paths.
             active_turn.finishing = Some(finishing);
             (
                 Arc::clone(&active_turn.turn_state),
@@ -1120,11 +1113,7 @@ impl Session {
                 time_to_first_token_ms,
             })
         };
-        let saved_guardian_completion =
-            matches!(event, EventMsg::TurnComplete(_)) && self.is_private_guardian_reviewer().await;
-        if !saved_guardian_completion {
-            self.send_event(turn_context.as_ref(), event.clone()).await;
-        }
+        self.send_event(turn_context.as_ref(), event).await;
 
         let cleared_active_turn = {
             let mut active = self.active_turn.lock().await;
@@ -1156,17 +1145,11 @@ impl Session {
                 false
             }
         };
-        if saved_guardian_completion {
-            // Established private-guardian exception: retirement precedes delivery so the parent
-            // can request another review as soon as it receives this event.
-            self.send_event(turn_context.as_ref(), event).await;
-        }
         if cleared_active_turn {
             self.emit_thread_idle_lifecycle_if_idle(idle_cause).await;
         }
-        // Private reviewers already flushed the terminal event before delivering it.
-        // Other buffering writers still need a barrier for the terminal event.
-        if !saved_guardian_completion && let Err(err) = self.flush_rollout().await {
+        // Buffering writers need a barrier for the terminal event.
+        if let Err(err) = self.flush_rollout().await {
             warn!("failed to flush rollout after emitting terminal turn event: {err}");
         }
         if cleared_active_turn {

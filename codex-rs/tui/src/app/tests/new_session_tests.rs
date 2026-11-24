@@ -44,7 +44,7 @@ async fn new_sessions_preserve_yolo_launch_and_later_permission_choices() -> Res
                     PermissionProfile::read_only(),
                     ActivePermissionProfile::new(":read-only"),
                 ))?;
-            app.adopt_server_permissions();
+            app.adopt_server_permissions(/*explicit_reviewer*/ None);
         }
         app.start_fresh_session(
             &mut tui,

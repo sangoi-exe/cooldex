@@ -20,14 +20,8 @@ use codex_history::RetainedContextEntry;
 use codex_history::RetainedContextOrder;
 use codex_history::RetainedUserMessage;
 use codex_protocol::models::ContentItem;
-use codex_protocol::protocol::TruncationPolicy;
 
-use crate::ContextSection;
 use crate::GuardianRootMessage;
-use crate::SectionContributor;
-use crate::SectionError;
-use crate::SectionInput;
-use crate::SectionScope;
 
 /// A retained fragment with its semantic kind and original source, before budgeting.
 #[derive(Clone, PartialEq)]
@@ -91,149 +85,12 @@ pub(crate) fn source_order_labels(
         })
 }
 
-/// Renders bounded originals even when transcript selection also includes their source messages.
-/// Presence in parent history alone cannot prove complete delivery to a reviewer.
-fn render_retained_instructions(
-    context: &RetainedContext,
-    render_assistant: impl Fn(&RetainedUserMessage) -> Option<GuardianRootMessage>,
-    target: crate::ContextTarget,
-) -> Vec<RetainedInstructionItem> {
-    // Legacy positional labels can shift after eviction. Keep resending their full
-    // section instead of treating a previously delivered label as stable evidence.
-    let stable_order = !has_legacy_order(context);
-    let mut complete = context.user_messages_complete();
-    let mut assistant_omitted = context.has_omitted_assistant_messages();
-    let mut fragments = Vec::new();
-    for (order, entry) in source_order_labels(context) {
-        let source = stable_order.then(|| context.source(entry)).flatten();
-        let message = match entry {
-            RetainedContextEntry::UserMessage(message) => message,
-            RetainedContextEntry::VerifiedAnswer(_) => continue,
-            RetainedContextEntry::AssistantMessage(message) => {
-                if message.complete && message.text.is_empty() {
-                    continue;
-                }
-                if let Some(text) = render_assistant(message)
-                    .map(|message| format!("Retained source order: {order}\n{}", message.render()))
-                    .filter(|text| {
-                        target == crate::ContextTarget::Sync
-                            || text.len()
-                                <= TruncationPolicy::Tokens(MAX_INSTRUCTION_TOKENS).byte_budget()
-                    })
-                {
-                    fragments.push(RetainedInstructionItem {
-                        original_assistant_bytes: GuardianRootMessage::Assistant(
-                            message.text.clone(),
-                        )
-                        .render()
-                        .len(),
-                        content: text,
-                        kind: RetainedInstructionKind::AssistantContext,
-                        source,
-                    });
-                } else {
-                    assistant_omitted = true;
-                }
-                continue;
-            }
-        };
-        let text = format!(
-            "Retained source order: {order}\n{}",
-            GuardianRootMessage::User(message.text.clone()).render()
-        );
-        if message.complete
-            && (target == crate::ContextTarget::Sync
-                || text.len() <= TruncationPolicy::Tokens(MAX_INSTRUCTION_TOKENS).byte_budget())
-        {
-            fragments.push(RetainedInstructionItem {
-                original_assistant_bytes: 0,
-                content: text,
-                kind: RetainedInstructionKind::UserInstruction,
-                source,
-            });
-        } else {
-            complete = false;
-        }
-    }
-    if !complete {
-        fragments.insert(
-            /*index*/ 0,
-            RetainedInstructionItem {
-                original_assistant_bytes: 0,
-                content: USER_OMISSION.to_owned(),
-                kind: RetainedInstructionKind::HostNotice,
-                source: None,
-            },
-        );
-    }
-    if assistant_omitted {
-        fragments.insert(
-            /*index*/ 0,
-            RetainedInstructionItem {
-                original_assistant_bytes: 0,
-                content: GuardianRootMessage::IncompleteAssistantContext.render(),
-                kind: RetainedInstructionKind::HostNotice,
-                source: None,
-            },
-        );
-    }
-    fragments
-}
-
 /// Selects a whole assistant message within the same per-record rendering budget.
 /// Missing context is reported separately; a partial question must not narrow its original scope.
 pub fn retained_assistant_message(message: &RetainedUserMessage) -> Option<GuardianRootMessage> {
     let rendered = GuardianRootMessage::Assistant(message.text.clone());
     (message.complete && assistant_fits(rendered.clone().render().len(), /*rendered_bytes*/ 0))
         .then_some(rendered)
-}
-
-pub(crate) struct RetainedUserInstructionsSection;
-
-impl SectionContributor for RetainedUserInstructionsSection {
-    fn scope(&self) -> SectionScope {
-        SectionScope::Shared
-    }
-
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        let Some(context) = input.history.retained_context() else {
-            return Ok(None);
-        };
-        let rendered = render_retained_instructions(
-            context,
-            |message| match input.target {
-                crate::ContextTarget::Sync => input.history.render_original_assistant(message),
-                crate::ContextTarget::Async => input.history.render_retained_assistant(message),
-            },
-            input.target,
-        );
-        if rendered.is_empty() {
-            // Preserve known-empty availability for history-based recovery below.
-            // Empty delivery emits no message unless an earlier omission needs clearing.
-            return Ok(Some(ContextSection::RetainedUserInstructions {
-                items: Vec::new(),
-            }));
-        }
-        let start = if has_legacy_order(context) {
-            LEGACY_START
-        } else {
-            START
-        };
-        let mut items = vec![RetainedInstructionItem {
-            original_assistant_bytes: 0,
-            content: start.to_owned(),
-            kind: RetainedInstructionKind::Framing,
-            source: None,
-        }];
-        items.extend(rendered);
-        items.push(RetainedInstructionItem {
-            original_assistant_bytes: 0,
-            content: END.to_owned(),
-            kind: RetainedInstructionKind::Framing,
-            source: None,
-        });
-        Ok(Some(ContextSection::RetainedUserInstructions { items }))
-    }
 }
 
 impl ComposedContext {
@@ -269,16 +126,12 @@ impl ComposedContext {
         self.prune_omission_notices(previous);
     }
 
-    pub(crate) fn retain_selected_instructions(
-        &mut self,
-        previous: Option<GuardianRetainedOmissions>,
-    ) {
+    pub(crate) fn retain_selected_instructions(&mut self) {
         let transcript_sources = self.required_transcript_sources();
         self.remove_delivered_instructions(
             transcript_sources.iter(),
             crate::ContextBudgeting::Elastic,
         );
-        self.prune_omission_notices(previous);
     }
 
     fn prune_omission_notices(&mut self, previous: Option<GuardianRetainedOmissions>) {

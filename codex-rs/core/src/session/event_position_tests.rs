@@ -250,17 +250,11 @@ async fn empty_capture_and_nonmaterializing_publications_preserve_lazy_rollout()
 }
 
 #[tokio::test]
-async fn capture_waits_until_guardian_publication_finishes() {
+async fn capture_waits_until_publication_finishes() {
     let (mut session, turn_context) = make_session_and_context().await;
-    let (tx_event, rx_event) = async_channel::unbounded();
+    let (tx_event, rx_event) = async_channel::bounded(1);
     session.tx_event = tx_event;
-    let store = attach_gated_in_memory_thread_store(&mut session).await;
-    session
-        .state
-        .lock()
-        .await
-        .session_configuration
-        .trusted_guardian_reviewer = true;
+    attach_in_memory_thread_store(&mut session).await;
     let session = Arc::new(session);
     let (thread, _submissions) = make_thread_for_session(
         Arc::clone(&session),
@@ -269,35 +263,29 @@ async fn capture_waits_until_guardian_publication_finishes() {
         SessionSource::Exec,
     )
     .await;
-    let gate = store.gate_next_flush();
-    let publication = tokio::spawn(async move {
-        session
-            .send_event_raw(Event {
-                id: "turn".to_string(),
-                msg: EventMsg::TurnComplete(TurnCompleteEvent {
-                    root_turn_id: None,
-                    turn_id: "turn".to_string(),
-                    last_agent_message: None,
-                    error: None,
-                    started_at: None,
-                    completed_at: None,
-                    duration_ms: None,
-                    time_to_first_token_ms: None,
-                }),
-                rollout_origin: None,
-            })
-            .await;
-    });
-    timeout(Duration::from_secs(10), gate.wait_until_flushed())
-        .await
-        .expect("publication reaches Guardian flush");
+    session.send_event_raw(warning("first")).await;
+    let mut publication = Box::pin(session.send_event_raw(Event {
+        id: "turn".to_string(),
+        msg: EventMsg::TurnComplete(TurnCompleteEvent {
+            root_turn_id: None,
+            turn_id: "turn".to_string(),
+            last_agent_message: None,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+        }),
+        rollout_origin: None,
+    }));
+    assert!(futures::poll!(publication.as_mut()).is_pending());
+    assert!(session.event_publication.try_lock().is_err());
     let mut capture = Box::pin(thread.capture_thread_history());
     assert!(futures::poll!(capture.as_mut()).is_pending());
-    gate.release().await;
+    assert_eq!(thread.next_event().await.expect("first event").id, "first");
     timeout(Duration::from_secs(10), publication)
         .await
-        .expect("publication finishes")
-        .expect("publication task");
+        .expect("publication finishes");
     let captured = timeout(Duration::from_secs(10), capture)
         .await
         .expect("capture finishes")

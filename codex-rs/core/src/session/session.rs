@@ -162,8 +162,6 @@ pub(crate) struct SessionConfiguration {
     pub(super) metrics_service_name: Option<String>,
     pub(super) app_server_client_name: Option<String>,
     pub(super) app_server_client_version: Option<String>,
-    /// Guardian reviewer identity is trusted only when established during an in-memory spawn.
-    pub(super) trusted_guardian_reviewer: bool,
     /// Source of the session (cli, vscode, exec, mcp, ...)
     pub(super) session_source: SessionSource,
     /// Whether native lineage or the trusted host restricts this session's root-only capabilities.
@@ -468,6 +466,21 @@ impl SessionConfiguration {
         updates: &SessionSettingsUpdate,
         current_environments: &[TurnEnvironmentSelection],
     ) -> ConstraintResult<Self> {
+        let mut next = self.project_update(updates, current_environments)?;
+        Arc::make_mut(&mut next.step_settings).normalize_and_validate_live_update(
+            &updates.step_settings,
+            next.original_config_do_not_use
+                .config_layer_stack
+                .requirements(),
+        )?;
+        Ok(next)
+    }
+
+    pub(super) fn project_update(
+        &self,
+        updates: &SessionSettingsUpdate,
+        current_environments: &[TurnEnvironmentSelection],
+    ) -> ConstraintResult<Self> {
         let mut next_configuration = self.clone();
         if let Some(turn_extension_init) = &updates.turn_extension_init {
             next_configuration.turn_extension_init = turn_extension_init.clone();
@@ -612,15 +625,8 @@ impl SessionConfiguration {
             &next_configuration.original_config_do_not_use.features,
         )?;
         // Apply step settings last, after validating permissions and environments.
-        next_configuration.step_settings = Arc::new(
-            self.step_settings.apply(
-                &updates.step_settings,
-                next_configuration
-                    .original_config_do_not_use
-                    .config_layer_stack
-                    .requirements(),
-            )?,
-        );
+        next_configuration.step_settings =
+            Arc::new(self.step_settings.project_update(&updates.step_settings)?);
         Ok(next_configuration)
     }
 

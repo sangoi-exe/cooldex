@@ -1,13 +1,11 @@
-//! Covers policy substitution, terminal output contracts, truncation, and rejection-text overrides.
+//! Covers policy substitution, terminal output contracts, and rejection-text overrides.
 
 use codex_context_fragments::ContextualUserFragment;
 use codex_guardian_context::TRANSCRIPT_JSON_INSTRUCTIONS;
-use codex_guardian_context::truncate_text;
 use codex_protocol::TranscriptFormat;
 use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
 
-use super::GuardianClassifierInstructions;
 use super::GuardianPolicyInstructions;
 use super::render_guardian_rejection;
 
@@ -96,46 +94,6 @@ fn reviewer_policy_substitution_keeps_inserted_policy_text_literal() {
             "{TRANSCRIPT_JSON_INSTRUCTIONS}\n\nTenant: Tenant says {{{{ tenant_policy_config }}}} and {{{{ extra_policy }}}}.\nAdditional: Additional says {{{{ tenant_policy_config }}}} and {{{{ extra_policy }}}}.\n\nReview contract.\n"
         ),
     );
-}
-
-#[test]
-fn classifier_policy_substitution_and_legacy_append_keep_one_terminal_contract_before_truncation() {
-    for (instructions, policy, expected) in [
-        (
-            "Classify: {{ tenant_policy_config }}",
-            " Tenant policy.\n",
-            "Classify:  Tenant policy.\n\n\nClassifier contract.",
-        ),
-        (
-            "Classify: {{ tenant_policy_config }}\n\nClassifier contract.\n \t",
-            "Tenant policy.",
-            "Classify: Tenant policy.\n\nClassifier contract.\n \t",
-        ),
-        (
-            "Legacy classifier.",
-            "Tenant policy.",
-            "Legacy classifier.\n\n# Security Policy\nTenant policy.\n\nClassifier contract.",
-        ),
-    ] {
-        for max_tokens in [None, Some(20)] {
-            let expected = match max_tokens {
-                Some(max_tokens) => truncate_text(expected, max_tokens),
-                None => expected.to_owned(),
-            };
-            assert_eq!(
-                GuardianClassifierInstructions::new(
-                    TranscriptFormat::Json,
-                    instructions,
-                    policy,
-                    "Classifier contract.",
-                    max_tokens,
-                )
-                .render()
-                .expect_text(),
-                format!("{TRANSCRIPT_JSON_INSTRUCTIONS}\n\n{expected}"),
-            );
-        }
-    }
 }
 
 #[test]

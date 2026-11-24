@@ -110,6 +110,7 @@ async fn stdin_reviews_retained_grants_after_turn_permissions_expire() -> Result
     .await;
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: request.call_id,
             response: RequestPermissionsResponse {
                 permissions: request.permissions,
@@ -478,6 +479,7 @@ async fn stdin_reviews_current_grants_with_sandbox_prompts_disabled(
             EventMsg::RequestPermissions(request) => {
                 test.codex
                     .submit(Op::RequestPermissionsResponse {
+                        reply: None,
                         id: request.call_id,
                         response: RequestPermissionsResponse {
                             permissions: request.permissions,

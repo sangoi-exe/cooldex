@@ -4,6 +4,86 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn bare_builtin_selection_does_not_make_effective_reviewer_explicit() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    let started = server.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    assert_eq!(
+        app.chat_widget.config_ref().approvals_reviewer,
+        ApprovalsReviewer::User
+    );
+    let profile_id = if app
+        .chat_widget
+        .config_ref()
+        .permissions
+        .active_permission_profile()
+        .is_some_and(|profile| profile.id == ":workspace")
+    {
+        ":read-only"
+    } else {
+        ":workspace"
+    };
+    let selection = PermissionProfileSelection {
+        profile_id: profile_id.into(),
+        approval_policy: None,
+        approvals_reviewer: None,
+        display_label: profile_id.into(),
+    };
+    app.select_permission_profile(&mut server, selection.clone())
+        .await;
+    assert_eq!(
+        app.agents_overview.requested_permission_profiles[&thread_id].approvals_reviewer,
+        None
+    );
+    let settings = next_thread_settings_updated(&mut server, thread_id).await;
+    assert_eq!(
+        settings.thread_settings.approvals_reviewer.to_core(),
+        ApprovalsReviewer::User
+    );
+    app.enqueue_thread_notification(
+        thread_id,
+        ServerNotification::ThreadSettingsUpdated(settings),
+    )
+    .await?;
+    assert_eq!(
+        app.chat_widget.config_ref().approvals_reviewer,
+        ApprovalsReviewer::User
+    );
+    assert_eq!(
+        app.agents_overview.selected_permission_profiles[&thread_id].approvals_reviewer,
+        None
+    );
+    assert!(
+        !app.resume_permission_overrides(&app.config)
+            .approvals_reviewer
+    );
+
+    // A deliberate same-value preset has no notification, but is still an explicit choice.
+    app.select_permission_profile(
+        &mut server,
+        PermissionProfileSelection {
+            approvals_reviewer: Some(ApprovalsReviewer::User),
+            ..selection
+        },
+    )
+    .await;
+    assert!(app.agents_overview.requested_permission_profiles.is_empty());
+    assert_eq!(
+        app.agents_overview.selected_permission_profiles[&thread_id].approvals_reviewer,
+        Some(ApprovalsReviewer::User)
+    );
+    assert!(
+        app.resume_permission_overrides(&app.config)
+            .approvals_reviewer
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn builtin_permission_selection_adopts_server_settings() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut server = start_config_write_test_app_server(&app).await?;
@@ -93,7 +173,6 @@ proxy_url = "http://127.0.0.1:43128"
         ServerNotification::ThreadSettingsUpdated(settings),
     )
     .await?;
-    assert!(!app.pending_server_profiles.contains_key(&thread_id));
     assert_eq!(
         (
             app.chat_widget
@@ -150,7 +229,6 @@ async fn matching_builtin_permission_selection_submits_pending_prompt() -> Resul
     while events.try_recv().is_ok() {}
     app.select_permission_profile(&mut server, selection).await;
     assert!(app.chat_widget.initial_user_message.is_none());
-    assert!(app.pending_server_profiles.is_empty());
     let Op::UserTurn { items, .. } = next_user_turn_op(&mut ops) else {
         panic!("expected initial user turn");
     };
@@ -356,10 +434,19 @@ async fn custom_permission_selection_scenario() -> Result<()> {
         /*replay_kind*/ None,
     );
     // Unchanged re-selection is accepted without requiring a notification.
-    app.select_permission_profile(&mut server, selection.clone())
-        .await;
-    assert!(!app.reject_pending_permission_change());
+    app.select_permission_profile(
+        &mut server,
+        PermissionProfileSelection {
+            approvals_reviewer: Some(ApprovalsReviewer::User),
+            ..selection.clone()
+        },
+    )
+    .await;
     assert!(app.agents_overview.requested_permission_profiles.is_empty());
+    assert_eq!(
+        app.runtime_approvals_reviewer_override,
+        Some(ApprovalsReviewer::User)
+    );
     // Another client's policy change must not leave a no-op request's old policy behind.
     server
         .thread_settings_update(ThreadSettingsUpdateParams {
@@ -409,13 +496,12 @@ async fn custom_permission_selection_scenario() -> Result<()> {
         RuntimePermissionProfileOverride::from_config(app.chat_widget.config_ref()),
         confirmed
     );
-    assert!(!app.pending_server_profiles.contains_key(&thread_id));
     assert_eq!(app.config, confirmed_config);
     assert_eq!(
         app.agents_overview
             .selected_permission_profiles
             .get(&thread_id)
-            .map(String::as_str),
+            .map(|selection| selection.profile_id.as_str()),
         Some("other")
     );
     // Materialize the task so /fork exercises persisted history with the confirmed profile.

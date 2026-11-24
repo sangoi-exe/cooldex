@@ -4,7 +4,6 @@
 use codex_context_fragments::ContextualUserFragment;
 use codex_guardian_context::TRANSCRIPT_JSON_INSTRUCTIONS;
 use codex_guardian_context::TranscriptFormat;
-use codex_guardian_context::truncate_text;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::input_text;
@@ -82,83 +81,7 @@ impl ContextualUserFragment for GuardianPolicyInstructions<'_> {
     }
 }
 
-/// Classifier instructions composed from selected text, policy, and the caller-owned output contract.
-/// A supplied token limit applies before the fixed transcript provenance instructions.
-#[derive(Debug, Clone, Copy)]
-pub struct GuardianClassifierInstructions<'a> {
-    transcript_format: TranscriptFormat,
-    classifier_instructions: &'a str,
-    policy: &'a str,
-    output_contract: &'a str,
-    max_tokens: Option<usize>,
-}
-
-impl<'a> GuardianClassifierInstructions<'a> {
-    pub fn new(
-        transcript_format: TranscriptFormat,
-        classifier_instructions: &'a str,
-        policy: &'a str,
-        output_contract: &'a str,
-        max_tokens: Option<usize>,
-    ) -> Self {
-        Self {
-            transcript_format,
-            classifier_instructions,
-            policy,
-            output_contract,
-            max_tokens,
-        }
-    }
-}
-
-impl ContextualUserFragment for GuardianClassifierInstructions<'_> {
-    fn role(&self) -> &'static str {
-        "developer"
-    }
-
-    fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("guardian.classifier_instructions".to_owned())
-    }
-
-    fn markers(&self) -> (&'static str, &'static str) {
-        Self::type_markers()
-    }
-
-    fn type_markers() -> (&'static str, &'static str) {
-        ("", "")
-    }
-
-    fn body(&self) -> ContentItem {
-        let Self {
-            transcript_format,
-            classifier_instructions,
-            policy,
-            output_contract,
-            max_tokens,
-        } = *self;
-        let instructions = if classifier_instructions.contains(TENANT_POLICY_CONFIG_PLACEHOLDER) {
-            classifier_instructions.replace(TENANT_POLICY_CONFIG_PLACEHOLDER, policy)
-        } else {
-            format!("{classifier_instructions}\n\n# Security Policy\n{policy}")
-        };
-        let instructions = if instructions.trim_end().ends_with(output_contract) {
-            instructions
-        } else {
-            format!("{instructions}\n\n{output_contract}")
-        };
-        let instructions = match max_tokens {
-            Some(max_tokens) => truncate_text(&instructions, max_tokens),
-            None => instructions,
-        };
-        // Fixed host provenance must survive even the smallest configured prompt cap.
-        input_text(match transcript_format {
-            TranscriptFormat::Line => instructions,
-            TranscriptFormat::Json => {
-                format!("{TRANSCRIPT_JSON_INSTRUCTIONS}\n\n{instructions}")
-            }
-        })
-    }
-}
+// Merge-safety anchor: classifier prompt composition is retired; retain only approval-reviewer policy and rejection composition.
 
 /// Renders feedback for an action the caller has already decided to reject.
 pub fn render_guardian_rejection(rationale: &str, rejection_instructions: &str) -> String {

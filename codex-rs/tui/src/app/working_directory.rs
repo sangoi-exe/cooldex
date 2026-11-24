@@ -161,11 +161,6 @@ impl App {
         let Some(thread_id) = self.chat_widget.thread_id() else {
             return;
         };
-        if self.pending_server_profiles.contains_key(&thread_id) {
-            return self.working_directory_error(
-                "Wait for permissions to update before changing directories.",
-            );
-        }
         if self.app_server_target.thread_params_mode()
             == crate::app_server_session::ThreadParamsMode::Remote
             && self
@@ -649,8 +644,8 @@ impl App {
         // Merge-safety anchor: a destination notice is published only after its widget replaces the source.
         self.deliver_project_trust_observation(app_server, trust, &trust_cwd)
             .await;
-        if selected_profile.is_some() {
-            self.adopt_inherited_server_selection();
+        if let Some(selection) = &selected_profile {
+            self.adopt_inherited_server_selection(selection);
         }
         if matches!(
             self.runtime_approval_policy_override,

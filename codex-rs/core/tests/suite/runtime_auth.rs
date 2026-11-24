@@ -452,6 +452,7 @@ async fn exercise_harness(server_uri: String) -> Result<()> {
     parent
         .thread
         .submit(Op::Review {
+            reply: None,
             review_request: ReviewRequest {
                 target: ReviewTarget::Custom {
                     instructions: "Review this change".into(),

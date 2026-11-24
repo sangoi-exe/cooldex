@@ -1,6 +1,5 @@
-//! Prepares synchronous request evidence before final aggregate admission.
-//! Collection keeps captured sources intact. This owner applies text and image policy;
-//! delivery checks repeat against current reviewer history after compaction.
+//! Shared request-selection and retained-root preparation helpers.
+// Merge-safety anchor: keep retained root preparation without restoring the retired synchronous Guardian request recipe.
 
 mod elastic;
 pub(crate) mod repl;
@@ -11,21 +10,13 @@ pub(crate) use transcript::HeartbeatInstruction;
 pub(crate) use transcript::HeartbeatReferences;
 
 use crate::CollectedContext;
-use crate::ComposedContext;
-use crate::ContextPresentation;
 use crate::ContextSection;
 use crate::GuardianRootMessage;
 use crate::RetainedInstructionItem;
 use crate::SectionError;
 use crate::retained_instructions::RetainedInstructionKind;
 use crate::retained_instructions::USER_OMISSION;
-use codex_history::ResponseItemEnvelope;
-use codex_protocol::models::ImageDetail;
-use codex_protocol::models::ImageReference;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::TruncationPolicy;
-use std::borrow::Cow;
-use std::future::Future;
 
 pub(crate) const MAX_INSTRUCTION_TOKENS: usize = 900;
 
@@ -45,52 +36,6 @@ pub enum ContextBudgeting {
 #[cfg(test)]
 #[path = "source_tests.rs"]
 mod source_tests;
-
-/// Prepares the host-selected transcript suffix and all synchronous context sections.
-/// Cursor selection remains with the host; its offset addresses the collected entries.
-/// No storage, reviewer history or cursor state is changed by this operation.
-/// Elastic callers apply entry caps, then deduplicate delivery and enforce
-/// the global request budget through `PreparedElasticContext`.
-pub fn prepare_sync_context(
-    mut context: CollectedContext,
-    profile: &ContextProfile,
-    entry_number_offset: usize,
-    presentation: ContextPresentation<'_>,
-    budgeting: ContextBudgeting,
-) -> Result<ComposedContext, SectionError> {
-    if budgeting == ContextBudgeting::Elastic && profile.target != crate::ContextTarget::Sync {
-        return Err(SectionError::UnsupportedDelivery {
-            section: "sync_preparation",
-        });
-    }
-    let placeholder = match &presentation {
-        ContextPresentation::SyncFull { .. } => "<no retained transcript entries>",
-        ContextPresentation::SyncDelta { .. } => "<no retained transcript delta entries>",
-        ContextPresentation::Async | ContextPresentation::AsyncDelta => {
-            return Err(SectionError::UnsupportedDelivery {
-                section: "sync_preparation",
-            });
-        }
-    };
-    transcript::prepare_sync_heartbeats(&mut context);
-    let entries = context
-        .transcript_entries()
-        .get(entry_number_offset..)
-        .ok_or(SectionError::UnsupportedDelivery {
-            section: "conversation_transcript",
-        })?;
-    let mut transcript =
-        profile.prepare_transcript_for_budgeting(entries, entry_number_offset, budgeting);
-    if entries.is_empty() {
-        transcript
-            .items
-            .push(crate::Budgeted::required(crate::TranscriptContent::Text(
-                placeholder.to_owned(),
-            )));
-    }
-    prepare_sync_sections(&mut context, budgeting)?;
-    context.compose_prepared(presentation, transcript)
-}
 
 /// Applies synchronous section policy to the already bounded collection snapshot.
 /// The host prepares its borrowed transcript selection before consuming the collection.
@@ -206,24 +151,6 @@ pub(crate) fn prepare_sync_sections(
         }
     }
     for section in &mut context.sections {
-        if let ContextSection::NodeReplEvidence(evidence) = section
-            && let crate::node_repl::NodeReplEvidenceContent::Collected {
-                responses,
-                omitted_responses,
-                mode,
-            } = &evidence.content
-        {
-            let snapshot = crate::NodeReplContext {
-                responses,
-                omitted_responses: *omitted_responses,
-                mode: *mode,
-                budgeting,
-            };
-            let items = snapshot.render_inputs();
-            evidence.content = crate::node_repl::NodeReplEvidenceContent::Prepared(items);
-        }
-    }
-    for section in &mut context.sections {
         if let ContextSection::PlannedAction(action) = section {
             if budgeting == ContextBudgeting::Fixed {
                 action.reason = action.reason.take().map(|reason| {
@@ -265,119 +192,4 @@ const MAX_ANSWER_TOKENS: usize = 900;
 
 pub(crate) fn answer_fits(bytes: usize) -> bool {
     bytes != 0 && bytes <= TruncationPolicy::Tokens(MAX_ANSWER_TOKENS).byte_budget()
-}
-
-const GUARDIAN_MAX_IMAGE_ITEM_TOKENS: i64 = 10_000;
-
-/// Prepares new images and applies the existing prompt cap and remaining model headroom.
-pub async fn prepare_sync_images<'a, HistoryCost>(
-    context: &mut ComposedContext,
-    history: impl IntoIterator<Item = &'a ResponseItem>,
-    context_window: Option<i64>,
-    prepare_image: impl for<'image> FnMut(
-        &'image ImageReference,
-        &mut Option<ImageDetail>,
-    ) -> Option<Cow<'image, ImageReference>>,
-    estimate_tokens: impl FnMut(&ResponseItem) -> i64,
-    measure_history_tokens: impl FnOnce() -> HistoryCost + Send,
-    budgeting: ContextBudgeting,
-) where
-    HistoryCost: Future<Output = i64> + Send,
-{
-    if budgeting == ContextBudgeting::Elastic {
-        context.retain_new_images(history, prepare_image);
-        return;
-    }
-    let admit_images = if let Some(context_window) = context_window {
-        context.retain_new_images(history, prepare_image);
-        let prompt_tokens = context
-            .clone()
-            .into_messages()
-            .iter()
-            .map(estimate_tokens)
-            .fold(0i64, i64::saturating_add);
-        let history_tokens = measure_history_tokens().await;
-        prompt_tokens <= GUARDIAN_MAX_IMAGE_ITEM_TOKENS
-            && prompt_tokens.saturating_add(history_tokens) <= context_window
-    } else {
-        false
-    };
-    if !admit_images {
-        context.retain_images(|_, _| false);
-    }
-}
-
-/// Applies existing instruction and native-message delivery checks in their original order.
-pub fn prepare_sync_delivery(
-    context: &mut ComposedContext,
-    reviewer_history: &[ResponseItemEnvelope],
-) -> Result<(), SectionError> {
-    context.retain_new_instructions(reviewer_history);
-    context.retain_new_native_messages(reviewer_history)
-}
-
-/// Host policy for preparing an image for the review model.
-/// Implementations borrow unchanged images, own resized images, and omit rejected images.
-pub trait SyncImagePreparer: Sync {
-    fn prepare<'image>(
-        &self,
-        image: &'image ImageReference,
-        detail: &mut Option<ImageDetail>,
-    ) -> Option<Cow<'image, ImageReference>>;
-}
-
-/// Model and reviewer facts resolved before preparing any synchronous request.
-/// Image capability is independent of the model context window used for all evidence.
-pub struct SyncPreparation<'a> {
-    /// Fixed remains the production default until elastic rollout is enabled.
-    pub budgeting: ContextBudgeting,
-    pub reviewer_history: &'a [ResponseItemEnvelope],
-    pub context_window: Option<i64>,
-    pub history_tokens: i64,
-    pub supports_images: bool,
-    pub image_preparer: &'a dyn SyncImagePreparer,
-    pub estimate_tokens: fn(&ResponseItem) -> i64,
-}
-
-/// Prepares every synchronous request with host facts available before selection.
-/// Existing entrypoints and prepare-then-compose ordering stay unchanged.
-/// Fixed image admission uses the existing framed-cost checks. Elastic images stay
-/// whole for configured group allocation and final request admission.
-pub async fn prepare_sync_context_with_facts(
-    context: CollectedContext,
-    profile: &ContextProfile,
-    entry_number_offset: usize,
-    presentation: ContextPresentation<'_>,
-    preparation: SyncPreparation<'_>,
-) -> Result<ComposedContext, SectionError> {
-    let mut context = prepare_sync_context(
-        context,
-        profile,
-        entry_number_offset,
-        presentation,
-        preparation.budgeting,
-    )?;
-    if preparation.budgeting == ContextBudgeting::Elastic && !preparation.supports_images {
-        context.retain_images(|_, _| false);
-    } else if context
-        .section_costs()
-        .any(|(_, cost)| cost.image_count > 0)
-    {
-        prepare_sync_images(
-            &mut context,
-            preparation
-                .reviewer_history
-                .iter()
-                .map(|envelope| &envelope.item),
-            preparation
-                .context_window
-                .filter(|_| preparation.supports_images),
-            |image, detail| preparation.image_preparer.prepare(image, detail),
-            preparation.estimate_tokens,
-            || std::future::ready(preparation.history_tokens),
-            preparation.budgeting,
-        )
-        .await;
-    }
-    Ok(context)
 }

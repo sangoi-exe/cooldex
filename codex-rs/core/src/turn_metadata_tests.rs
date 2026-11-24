@@ -609,47 +609,6 @@ async fn execution_metadata_applies_captured_settings_to_responses_metadata() {
 }
 
 #[test]
-fn transport_affinity_stays_out_of_metadata() {
-    let uri = "wss://metadata-affinity.chatgpt.com/backend-api/codex/responses"
-        .parse()
-        .unwrap();
-    let mut headers = http::HeaderMap::new();
-    headers.insert(
-        http::header::SET_COOKIE,
-        http::HeaderValue::from_static("__oailb=private-parent-pin; Path=/; Secure; Max-Age=3600"),
-    );
-    let affinity =
-        codex_http_client::ChatGptRoutingAffinity::from_response(&uri, &headers).unwrap();
-    let mut metadata = CodexResponsesMetadata::new(
-        "installation".to_owned(),
-        "session".to_owned(),
-        "thread".to_owned(),
-        "window".to_owned(),
-    );
-    metadata.request_kind = Some(CodexResponsesRequestKind::Turn);
-    metadata.parent_routing_affinity = Some(affinity);
-    assert_eq!(
-        metadata
-            .parent_routing_affinity
-            .as_ref()
-            .and_then(|pin| pin.cookie_header(&uri)),
-        Some(http::HeaderValue::from_static("__oailb=private-parent-pin"))
-    );
-    assert!(
-        !metadata
-            .turn_metadata_json()
-            .unwrap()
-            .contains("private-parent-pin")
-    );
-    assert!(
-        !serde_json::to_string(&metadata.client_metadata(/*include_internal*/ true))
-            .unwrap()
-            .contains("private-parent-pin")
-    );
-    assert!(!format!("{:?}", metadata.compatibility_headers()).contains("private-parent-pin"));
-}
-
-#[test]
 fn turn_metadata_state_marks_user_input_requested_during_turn_only_for_mcp_request_meta() {
     let temp_dir = TempDir::new().expect("temp dir");
     let cwd = temp_dir.path().abs();

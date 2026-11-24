@@ -1247,7 +1247,7 @@ impl Session {
                     Ok(candidate) => candidate,
                     Err(error) => {
                         drop(state);
-                        return Err(self.reject_session_settings_update(sub_id, error).await);
+                        return Err(Self::reject_session_settings_update(error));
                     }
                 };
             if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
@@ -1306,7 +1306,7 @@ impl Session {
                 )
             {
                 drop(state);
-                return Err(self.reject_session_settings_update(sub_id, error).await);
+                return Err(Self::reject_session_settings_update(error));
             }
             let config = self.build_effective_session_config(&candidate);
             let program = cyber_access_program::for_recipient_role(
@@ -1344,23 +1344,10 @@ impl Session {
         Ok(Some((Arc::new(turn_context), commit.snapshot)))
     }
 
-    async fn reject_session_settings_update(
-        &self,
-        sub_id: String,
-        error: ConstraintError,
-    ) -> CodexErr {
+    // The caller replies to this admission failure; an error event would incorrectly mark the thread as having a system error.
+    fn reject_session_settings_update(error: ConstraintError) -> CodexErr {
         warn!("rejected session settings update: {error}");
         let message = CodexErr::InvalidRequest(error.to_string()).to_string();
-        self.send_event_raw(Event {
-            id: sub_id,
-            rollout_origin: None,
-            msg: EventMsg::Error(ErrorEvent {
-                misalignment: None,
-                message: message.clone(),
-                codex_error_info: Some(CodexErrorInfo::BadRequest),
-            }),
-        })
-        .await;
         CodexErr::InvalidRequest(message)
     }
 

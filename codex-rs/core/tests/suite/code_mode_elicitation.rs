@@ -251,6 +251,7 @@ await tools.request_permissions({
         .test
         .codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: request.call_id,
             response: RequestPermissionsResponse {
                 permissions: Default::default(),

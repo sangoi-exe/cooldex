@@ -323,7 +323,8 @@ struct RecordingReviewer {
     calls: AtomicUsize,
     auto_accept_without_approval: AtomicBool,
     active_elicitations: Arc<AtomicUsize>,
-    response: ReviewerResponse,
+    elicitations: StdMutex<Vec<Elicitation>>,
+    response: StdMutex<ReviewerResponse>,
 }
 
 impl RecordingReviewer {
@@ -332,7 +333,8 @@ impl RecordingReviewer {
             calls: AtomicUsize::default(),
             auto_accept_without_approval: AtomicBool::default(),
             active_elicitations: Arc::default(),
-            response,
+            elicitations: StdMutex::default(),
+            response: StdMutex::new(response),
         })
     }
 }
@@ -346,6 +348,10 @@ impl ElicitationReviewer for RecordingReviewer {
         self.calls.fetch_add(/*val*/ 1, Relaxed);
         self.auto_accept_without_approval
             .store(request.auto_accept_without_approval, Relaxed);
+        self.elicitations
+            .lock()
+            .unwrap()
+            .push(request.elicitation.clone());
         let active_elicitations = self.active_elicitations.clone();
         let active_during_review = usize::from(
             request
@@ -353,7 +359,7 @@ impl ElicitationReviewer for RecordingReviewer {
                 .meta()
                 .is_some_and(|meta| meta.get(STRICT_AUTO_REVIEW_KEY) == Some(&Value::Bool(true))),
         );
-        let response = self.response.clone();
+        let response = self.response.lock().unwrap().clone();
         async move {
             assert_eq!(active_elicitations.load(Relaxed), active_during_review);
             tokio::task::yield_now().await;
@@ -532,6 +538,144 @@ async fn full_access_positive_can_be_declined_by_the_existing_policy_callback() 
         assert_eq!(reviewer.calls.load(Relaxed), 1);
         assert!(reviewer.auto_accept_without_approval.load(Relaxed));
         assert!(events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn declared_nonempty_form_in_full_access_is_refused_by_sender_policy() {
+    let reviewer = RecordingReviewer::new(Ok(None));
+    let (manager, events, sender) = elicitation_fixture(
+        AskForApproval::Never,
+        PermissionProfile::Disabled,
+        Some(reviewer.clone()),
+    );
+    manager.router.enable_full_access_form_input();
+    let [elicitation, _, _] = form_elicitations(
+        Some(json!({"codex_request_type": "approval_request"})),
+        json!({"answer": {"type": "string"}}),
+    );
+
+    let response = tokio::select! {
+        event = events.recv() => panic!("declared approval unexpectedly reached the user: {event:?}"),
+        response = sender(RequestId::Number(7), elicitation) => response.unwrap(),
+    };
+    assert_eq!(
+        response,
+        ElicitationResponse {
+            action: ElicitationAction::Decline,
+            content: None,
+            meta: None,
+        }
+    );
+    assert_eq!(reviewer.calls.load(Relaxed), 0);
+    assert!(events.is_empty());
+}
+
+#[tokio::test]
+async fn accepted_declared_approval_is_rechecked_after_human_response() {
+    let human_accept = ElicitationResponse {
+        action: ElicitationAction::Accept,
+        content: Some(json!({"answer": "actual human input"})),
+        meta: Some(json!({"origin": "human"})),
+    };
+    let policy_decline = ElicitationResponse {
+        action: ElicitationAction::Decline,
+        content: None,
+        meta: Some(json!({"message": "review is unavailable"})),
+    };
+    let policy_cancel = ElicitationResponse {
+        action: ElicitationAction::Cancel,
+        content: None,
+        meta: Some(json!({"message": "turn cancelled"})),
+    };
+    let human_decline = ElicitationResponse {
+        action: ElicitationAction::Decline,
+        content: None,
+        meta: Some(json!({"origin": "human"})),
+    };
+    let human_cancel = ElicitationResponse {
+        action: ElicitationAction::Cancel,
+        content: None,
+        meta: Some(json!({"origin": "human"})),
+    };
+
+    for (human_response, policy_response, expected, expected_calls) in [
+        (
+            human_accept.clone(),
+            Some(policy_decline.clone()),
+            policy_decline.clone(),
+            2,
+        ),
+        (
+            human_accept.clone(),
+            Some(policy_cancel.clone()),
+            policy_cancel,
+            2,
+        ),
+        (
+            human_accept.clone(),
+            Some(approved_response()),
+            human_accept.clone(),
+            2,
+        ),
+        (human_accept.clone(), None, human_accept.clone(), 2),
+        (
+            human_decline.clone(),
+            Some(policy_decline.clone()),
+            human_decline,
+            1,
+        ),
+        (
+            human_cancel.clone(),
+            Some(policy_decline.clone()),
+            human_cancel,
+            1,
+        ),
+    ] {
+        let reviewer = RecordingReviewer::new(Ok(None));
+        let (manager, events, sender) = elicitation_fixture(
+            AskForApproval::OnRequest,
+            PermissionProfile::read_only(),
+            Some(reviewer.clone()),
+        );
+        let [elicitation, _, _] = form_elicitations(
+            Some(json!({"codex_request_type": "approval_request"})),
+            json!({"answer": {"type": "string"}}),
+        );
+        let pending = tokio::spawn(sender(RequestId::Number(7), elicitation.clone()));
+        let event = tokio::time::timeout(std::time::Duration::from_secs(1), events.recv())
+            .await
+            .expect("declared approval should prompt")
+            .expect("event channel should remain open");
+        let EventMsg::ElicitationRequest(request) = event.msg else {
+            panic!("expected MCP elicitation");
+        };
+        assert_eq!(reviewer.calls.load(Relaxed), 1);
+        assert!(!reviewer.auto_accept_without_approval.load(Relaxed));
+        *reviewer.response.lock().unwrap() = Ok(policy_response);
+        let ProtocolRequestId::String(request_id) = request.id else {
+            panic!("expected Codex-owned string request ID");
+        };
+        manager
+            .router
+            .resolve(
+                request.server_name,
+                RequestId::String(request_id.into()),
+                human_response,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(pending.await.unwrap().unwrap(), expected);
+        assert_eq!(reviewer.calls.load(Relaxed), expected_calls);
+        assert!(!reviewer.auto_accept_without_approval.load(Relaxed));
+        assert_eq!(
+            *reviewer.elicitations.lock().unwrap(),
+            vec![elicitation; expected_calls]
+        );
+        assert_eq!(reviewer.active_elicitations.load(Relaxed), 0);
+        assert!(events.is_empty());
+        assert!(manager.router.requests.lock().unwrap().pending.is_empty());
     }
 }
 

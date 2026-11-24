@@ -1,11 +1,6 @@
 //! Bounded rendering of host-verified invoked skill paths for async review.
 //! Ownership checks, turn storage and delegated evidence selection stay in the host.
 
-use crate::ContextSection;
-use crate::SectionContributor;
-use crate::SectionError;
-use crate::SectionInput;
-use crate::SectionScope;
 use codex_context_fragments::ContextualUserFragment;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
@@ -75,21 +70,6 @@ impl std::fmt::Debug for TrustedSkills {
             .debug_struct("TrustedSkills")
             .field("count", &self.paths.len())
             .finish_non_exhaustive()
-    }
-}
-
-pub(crate) struct TrustedSkillsSection;
-
-impl SectionContributor for TrustedSkillsSection {
-    fn scope(&self) -> SectionScope {
-        SectionScope::AsyncOnly
-    }
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        Ok((!input.trusted_skill_paths.is_empty()).then(|| {
-            ContextSection::TrustedSkills(TrustedSkills {
-                paths: input.trusted_skill_paths.to_vec(),
-            })
-        }))
     }
 }
 

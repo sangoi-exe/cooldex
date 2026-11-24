@@ -23,11 +23,10 @@ async fn confirm_permission_selection(
             ServerNotification::ThreadSettingsUpdated(settings),
         )
         .await?;
-        if !app.pending_server_profiles.contains_key(&thread_id)
-            && !app
-                .agents_overview
-                .requested_permission_profiles
-                .contains_key(&thread_id)
+        if !app
+            .agents_overview
+            .requested_permission_profiles
+            .contains_key(&thread_id)
         {
             return Ok(());
         }
@@ -795,7 +794,7 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
     .await;
     // Drain without applying it: confirmation is still pending in the TUI, but
     // the server cannot coalesce both updates into one latest snapshot.
-    let _ = next_thread_settings_updated(&mut server, thread_id).await;
+    let earlier_settings = next_thread_settings_updated(&mut server, thread_id).await;
     app.select_permission_profile(
         &mut server,
         PermissionProfileSelection {
@@ -805,6 +804,17 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         },
     )
     .await;
+    assert_eq!(
+        app.agents_overview
+            .requested_permission_profiles
+            .get(&thread_id)
+            .map(|profile| profile.profile_id.as_str()),
+        Some("server-only")
+    );
+    assert_eq!(
+        app.agents_overview.requested_permission_profiles[&thread_id].approvals_reviewer,
+        Some(ApprovalsReviewer::User)
+    );
     let view = app.agents_overview_view(Vec::new(), /*selected_thread_id*/ None);
     app.chat_widget.show_bottom_pane_view(Box::new(view));
     app.new_agents_overview_session(&mut tui, &mut server, /*cwd*/ None)
@@ -832,12 +842,30 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
         (AskForApproval::OnRequest.to_core(), ApprovalsReviewer::User)
     );
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
-    app.enqueue_thread_notification(
-        thread_id,
-        ServerNotification::ThreadSettingsUpdated(settings),
+    assert!(!app.thread_event_channels.contains_key(&thread_id));
+    app.handle_app_server_event(
+        &server,
+        codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+            ServerNotification::ThreadSettingsUpdated(settings),
+        )),
     )
-    .await?;
+    .await;
+    app.replay_agents_overview_notification(&ServerNotification::ThreadSettingsUpdated(
+        earlier_settings,
+    ));
+    assert_eq!(
+        (
+            app.agents_overview.selected_permission_profiles[&thread_id]
+                .profile_id
+                .as_str(),
+            app.agents_overview.selected_permission_profiles[&thread_id].approvals_reviewer,
+        ),
+        ("server-only", Some(ApprovalsReviewer::User))
+    );
     for target in [other, thread_id] {
+        if target == thread_id {
+            app.runtime_approvals_reviewer_override = None;
+        }
         app.select_agents_overview_thread(&mut tui, &mut server, target)
             .await?;
         assert_eq!(
@@ -849,6 +877,12 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
                 /*width*/ 120
             )
         );
+        if target == thread_id {
+            assert_eq!(
+                app.runtime_approvals_reviewer_override,
+                Some(ApprovalsReviewer::User)
+            );
+        }
     }
     for attempt in 0..3 {
         let previous_thread_id = app.chat_widget.thread_id();
@@ -877,7 +911,6 @@ async fn command_center_new_preserves_only_selected_server_profiles() -> Result<
                 .remove(&app.chat_widget.thread_id().unwrap());
             app.select_permission_profile(&mut server, selection.clone())
                 .await;
-            assert!(!app.reject_pending_permission_change());
         }
     }
     server.shutdown().await?;

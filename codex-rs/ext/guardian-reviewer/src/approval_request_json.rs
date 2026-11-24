@@ -1,5 +1,4 @@
-//! Serializes Guardian approval requests and formats their model-visible action JSON.
-//! Field names, optional-field omission, and review formatting match the existing wire shapes.
+//! Serializes Guardian approval requests with the existing action JSON shapes.
 
 use crate::GuardianApprovalRequest;
 use crate::GuardianMcpAnnotations;
@@ -238,15 +237,7 @@ pub fn guardian_approval_request_to_json(
     Ok(value)
 }
 
-pub fn format_guardian_action_pretty(
-    action: &GuardianApprovalRequest,
-) -> serde_json::Result<String> {
-    let mut value =
-        codex_guardian_context::action_for_review(guardian_approval_request_to_json(action)?);
-    value.sort_all_objects();
-    serde_json::to_string_pretty(&value)
-}
-
+// Merge-safety anchor: retain action JSON for the stdin bound without restoring evaluator-only formatting.
 #[cfg(test)]
 #[path = "approval_request_json_tests.rs"]
 mod tests;

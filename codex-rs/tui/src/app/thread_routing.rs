@@ -1038,10 +1038,56 @@ impl App {
         }
     }
 
+    // Merge-safety anchor: only a matching live settings snapshot confirms a requested reviewer choice.
+    pub(super) fn confirm_requested_permission_profile(
+        &mut self,
+        thread_id: ThreadId,
+        settings: &codex_app_server_protocol::ThreadSettings,
+    ) -> bool {
+        if !self
+            .agents_overview
+            .requested_permission_profiles
+            .get(&thread_id)
+            .is_some_and(|selected| {
+                settings
+                    .active_permission_profile
+                    .as_ref()
+                    .is_some_and(|active| active.id == selected.profile_id)
+                    && selected
+                        .approval_policy
+                        .is_none_or(|policy| settings.approval_policy == policy)
+                    && selected
+                        .approvals_reviewer
+                        .is_none_or(|reviewer| settings.approvals_reviewer.to_core() == reviewer)
+            })
+        {
+            return false;
+        }
+        let selection = self
+            .agents_overview
+            .requested_permission_profiles
+            .remove(&thread_id)
+            .expect("matched requested permission profile");
+        self.agents_overview
+            .selected_permission_profiles
+            .insert(thread_id, selection);
+        true
+    }
+
     pub(super) async fn enqueue_thread_notification(
         &mut self,
         thread_id: ThreadId,
         notification: ServerNotification,
+    ) -> Result<()> {
+        self.enqueue_thread_notification_inner(thread_id, notification, /*live*/ true)
+            .await
+    }
+
+    pub(super) async fn enqueue_thread_notification_inner(
+        &mut self,
+        thread_id: ThreadId,
+        notification: ServerNotification,
+        live: bool,
     ) -> Result<()> {
         self.deliver_background_voice_notification(thread_id, &notification);
         if self.abandoned_side_threads.contains(&thread_id) {
@@ -1074,50 +1120,33 @@ impl App {
             }
             self.chat_widget.on_misalignment_policy_violation();
         }
-        if matches!(
+        let ignored_untracked_notification = matches!(
             notification,
             ServerNotification::ThreadSettingsUpdated(_)
                 | ServerNotification::ThreadArchived(_)
                 | ServerNotification::ThreadAttachmentUpdated(_)
         ) && self.primary_thread_id.is_some()
             && self.primary_thread_id != Some(thread_id)
-            && !self.thread_event_channels.contains_key(&thread_id)
-        {
-            return Ok(());
-        }
-        let mut confirmed_profile = None;
+            && !self.thread_event_channels.contains_key(&thread_id);
+        let mut confirmed_profile = false;
         if let ServerNotification::ThreadSettingsUpdated(notification) = &notification {
             self.apply_thread_settings_to_cached_session(thread_id, &notification.thread_settings)
                 .await;
-            if self
-                .pending_server_profiles
-                .get(&thread_id)
-                .or_else(|| {
-                    self.agents_overview
-                        .requested_permission_profiles
-                        .get(&thread_id)
-                })
-                .is_some_and(|selected| {
-                    notification
-                        .thread_settings
-                        .active_permission_profile
-                        .as_ref()
-                        .is_some_and(|active| active.id == selected.profile_id)
-                        && selected.approval_policy.is_none_or(|policy| {
-                            notification.thread_settings.approval_policy == policy
-                        })
-                        && selected.approvals_reviewer.is_none_or(|reviewer| {
-                            notification.thread_settings.approvals_reviewer.to_core() == reviewer
-                        })
-                })
-            {
-                confirmed_profile = self.pending_server_profiles.remove(&thread_id).or_else(|| {
-                    self.agents_overview
-                        .requested_permission_profiles
-                        .remove(&thread_id)
-                });
-            }
+            confirmed_profile =
+                self.confirm_requested_permission_profile(thread_id, &notification.thread_settings);
         }
+        if ignored_untracked_notification {
+            return Ok(());
+        }
+        // Merge-safety anchor: an admission-queue acknowledgment or buffered replay cannot confirm a model default.
+        let confirmed_model_selection = if live
+            && let ServerNotification::ThreadSettingsUpdated(settings) = &notification
+            && settings.thread_id == thread_id.to_string()
+        {
+            self.take_confirmed_default_model_selection(thread_id, &settings.thread_settings)
+        } else {
+            None
+        };
         let inferred_session = if let ServerNotification::ThreadStarted(started) = &notification
             && self.primary_session_configured.is_some()
         {
@@ -1216,6 +1245,9 @@ impl App {
         if is_turn_started {
             self.agent_navigation.mark_running(thread_id);
         } else if is_thread_closed {
+            if live {
+                self.clear_pending_model_default_for_thread(Some(thread_id));
+            }
             self.mark_agent_picker_thread_closed(thread_id);
         } else if turn_stopped {
             self.agent_navigation.mark_stopped(thread_id);
@@ -1228,25 +1260,32 @@ impl App {
         {
             self.chat_widget
                 .on_thread_settings_updated(settings.clone());
-            if confirmed_profile.is_some()
-                || settings
-                    .thread_settings
-                    .active_permission_profile
-                    .as_ref()
-                    .is_some_and(|profile| {
-                        self.agents_overview
-                            .selected_permission_profiles
-                            .get(&thread_id)
-                            == Some(&profile.id)
-                    })
+            self.runtime_approvals_reviewer_override = self
+                .runtime_approvals_reviewer_override
+                .filter(|reviewer| *reviewer == self.chat_widget.config_ref().approvals_reviewer);
+            if let Some(explicit_reviewer) = self
+                .agents_overview
+                .selected_permission_profiles
+                .get(&thread_id)
+                .filter(|selection| {
+                    settings
+                        .thread_settings
+                        .active_permission_profile
+                        .as_ref()
+                        .is_some_and(|profile| profile.id == selection.profile_id)
+                })
+                .map(|selection| selection.approvals_reviewer)
             {
                 // Also adopt changed custom definitions and settings from another client
                 // after a no-op re-selection that needed no pending request.
-                self.adopt_server_permissions();
+                self.adopt_server_permissions(explicit_reviewer);
             }
             notification = None;
         }
-        if confirmed_profile.is_some() {
+        if let Some(selection) = confirmed_model_selection {
+            self.finish_default_model_selection(selection).await;
+        }
+        if confirmed_profile {
             self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
         }
 
@@ -1489,7 +1528,6 @@ impl App {
         }
 
         let thread_id = session.thread_id;
-        self.pending_server_profiles.remove(&thread_id);
         self.agents_overview
             .requested_permission_profiles
             .remove(&thread_id);
@@ -1524,6 +1562,10 @@ impl App {
                 self.chat_widget.handle_thread_session(session);
             }
         }
+        self.adopt_server_reviewer(/*explicit_reviewer*/ None);
+        if let Some(explicit_reviewer) = self.selected_server_reviewer() {
+            self.adopt_server_reviewer(explicit_reviewer);
+        }
         let should_buffer_initial_replay = !turns.is_empty();
         let replayed_final_items = realtime_delivery::completed_agent_items_from_turns(&turns);
         let replayed_voice_texts = realtime_delivery::replayed_voice_texts_from_turns(&turns);
@@ -1553,8 +1595,12 @@ impl App {
         for pending_event in pending {
             match pending_event {
                 ThreadBufferedEvent::Notification(notification) => {
-                    self.enqueue_thread_notification(thread_id, *notification)
-                        .await?;
+                    self.enqueue_thread_notification_inner(
+                        thread_id,
+                        *notification,
+                        /*live*/ false,
+                    )
+                    .await?;
                 }
                 ThreadBufferedEvent::Request(request) => {
                     self.enqueue_thread_request(thread_id, *request).await?;

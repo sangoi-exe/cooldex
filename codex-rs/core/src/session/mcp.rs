@@ -10,7 +10,6 @@ use codex_exec_server::ExecutorCapabilityDiscoveryV2Snapshot;
 use codex_exec_server::MAX_SELECTED_CAPABILITY_ROOTS;
 use codex_exec_server::ResolvedSelectedCapabilityRoot;
 use codex_exec_server::supports_capability_discovery_v2;
-use codex_guardian_reviewer::is_mcp_approval_request;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
 use codex_mcp::ElicitationReviewRequest;
 use codex_mcp::ElicitationReviewer;
@@ -936,57 +935,91 @@ async fn review_mcp_elicitation(
         .and_then(Value::as_str);
     let approval_context = call_id
         .and_then(|call_id| session.mcp_tool_approval_metadata(&request.server_name, call_id));
-    let active_turn = session.active_turn_context_and_cancellation_token().await;
+    let bound_model = approval_context
+        .as_ref()
+        .map(|context| context.review_context.model_info.slug.as_str());
 
     // The sender owns this decision and its exact configuration snapshot.
     // Check only live managed authority here; the sender emits its original response.
     if request.auto_accept_without_approval {
-        let (model, policy) = if let Some(context) = approval_context.as_ref() {
-            (
-                Arc::clone(&context.review_context.model_info),
-                context.review_context.approval_policy,
-            )
-        } else if let Some((turn, _)) = active_turn.as_ref() {
-            (
-                Arc::clone(&turn.next_step_settings.load().model_info),
-                turn.approval_policy(),
-            )
-        } else {
-            return Ok(None);
-        };
-        return Ok(mcp_approval_unavailable(
-            &session,
-            &model.slug,
-            policy,
-            ApprovalsReviewer::User,
-        )
-        .await);
+        return Ok(mcp_mandatory_approval_unavailable(&session, bound_model).await);
     }
 
-    let Some((turn_context, cancellation_token)) = active_turn else {
+    let declared_approval = request.elicitation.is_mcp_approval_request();
+    let active_turn = session.active_turn_context_and_cancellation_token().await;
+    let active_issuer = active_turn.as_ref().filter(|(turn, _)| {
+        approval_context
+            .as_ref()
+            .map_or(call_id.is_none(), |context| {
+                Arc::ptr_eq(turn, context.review_context.turn())
+            })
+    });
+    // Independent elicitations retain their existing active-turn shortcut behavior.
+    let active_for_flow = if declared_approval {
+        active_issuer
+    } else {
+        active_turn.as_ref()
+    };
+    let step_settings = active_for_flow.map(|(turn, _)| turn.next_step_settings.load_full());
+    let issuing_turn = approval_context
+        .as_ref()
+        .map(|context| context.review_context.turn())
+        .or_else(|| active_for_flow.map(|(turn, _)| turn));
+    let model = bound_model.or_else(|| {
+        step_settings
+            .as_ref()
+            .map(|settings| settings.model_info.slug.as_str())
+    });
+    let Some((issuing_turn, model)) = issuing_turn.zip(model) else {
+        if declared_approval {
+            return Ok(mcp_mandatory_approval_unavailable(&session, model).await);
+        }
         return Ok(None);
     };
-    let step_settings = turn_context.next_step_settings.load_full();
-    let model = approval_context
-        .as_ref()
-        .map(|context| &context.review_context.model_info)
-        .unwrap_or(&step_settings.model_info);
     let Some(mcp_config) = session.services.mcp_runtime.current_config() else {
+        if declared_approval {
+            return Ok(mcp_mandatory_approval_unavailable(&session, Some(model)).await);
+        }
         return Ok(None);
     };
     let approval_policy = mcp_config.approval_policy.value();
     let reviewer_override = approval_context
         .as_ref()
         .map(|context| context.mcp_approvals_reviewer_override)
-        .unwrap_or(step_settings.mcp_approvals_reviewer_override);
+        .unwrap_or_else(|| {
+            step_settings
+                .as_ref()
+                .and_then(|settings| settings.mcp_approvals_reviewer_override)
+        });
     let approvals_reviewer = crate::connectors::mcp_approvals_reviewer_from_layers(
         &mcp_config.config_layer_stack,
         reviewer_override.unwrap_or(mcp_config.approvals_reviewer),
-        Some(model.slug.as_str()),
+        Some(model),
         request.server_name.as_str(),
         elicitation_connector_id(&request.elicitation),
         /*link_id*/ None,
     );
+    let Some((_, cancellation_token)) = active_for_flow else {
+        if !declared_approval {
+            return Ok(None);
+        }
+        return Ok(match approval_policy {
+            AskForApproval::Never => {
+                mcp_mandatory_approval_unavailable(&session, Some(model)).await
+            }
+            AskForApproval::Granular(config) if !config.allows_mcp_elicitations() => {
+                mcp_mandatory_approval_unavailable(&session, Some(model)).await
+            }
+            AskForApproval::OnRequest
+            | AskForApproval::UnlessTrusted
+            | AskForApproval::Granular(_) => {
+                mcp_approval_unavailable(&session, Some(model), approval_policy, approvals_reviewer)
+                    .await
+            }
+        });
+    };
+    let cancellation_token =
+        (approval_context.is_none() || active_issuer.is_some()).then_some(cancellation_token);
     let empty_form = matches!(
         &request.elicitation,
         Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
@@ -1004,10 +1037,6 @@ async fn review_mcp_elicitation(
                 && meta.get(MCP_ELICITATION_SENSITIVE_ACTION_KEY) != Some(&Value::Bool(true))
                 && meta.get("codex_requires_user_input") != Some(&Value::Bool(true))
         });
-    let issuing_turn = approval_context
-        .as_ref()
-        .map(|context| context.review_context.turn())
-        .unwrap_or(&turn_context);
     let initial_full_access = issuing_turn.initial_environments.has_full_access(
         issuing_turn.approval_policy(),
         &issuing_turn
@@ -1016,7 +1045,7 @@ async fn review_mcp_elicitation(
             .effective_permission_profile(),
     );
     if empty_form && (user_cua_execution || initial_full_access) {
-        if cancellation_token.is_cancelled() {
+        if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
             return Ok(Some(mcp_elicitation_response(
                 ElicitationAction::Cancel,
                 None,
@@ -1024,7 +1053,11 @@ async fn review_mcp_elicitation(
         }
         if let Some(response) = mcp_approval_unavailable(
             &session,
-            &model.slug,
+            if approval_context.is_none() && call_id.is_some() {
+                None
+            } else {
+                Some(model)
+            },
             approval_policy,
             ApprovalsReviewer::User,
         )
@@ -1055,22 +1088,33 @@ async fn review_mcp_elicitation(
         }
     }
 
-    if !is_mcp_approval_request(&request.elicitation) {
+    if !declared_approval {
         return Ok(None);
     }
-    if cancellation_token.is_cancelled() {
+    if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
         return Ok(Some(mcp_elicitation_response(
             ElicitationAction::Cancel,
             None,
         )));
     }
 
-    Ok(mcp_approval_unavailable(&session, &model.slug, approval_policy, approvals_reviewer).await)
+    Ok(mcp_approval_unavailable(&session, Some(model), approval_policy, approvals_reviewer).await)
+}
+
+async fn mcp_mandatory_approval_unavailable(
+    session: &Session,
+    model: Option<&str>,
+) -> Option<ElicitationResponse> {
+    session
+        .check_mandatory_approval_review(model)
+        .await
+        .err()
+        .map(|error| mcp_elicitation_response(ElicitationAction::Decline, Some(error.to_string())))
 }
 
 async fn mcp_approval_unavailable(
     session: &Session,
-    model: &str,
+    model: Option<&str>,
     approval_policy: AskForApproval,
     approvals_reviewer: ApprovalsReviewer,
 ) -> Option<ElicitationResponse> {

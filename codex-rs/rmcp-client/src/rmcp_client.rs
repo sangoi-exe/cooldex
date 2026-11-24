@@ -24,6 +24,8 @@ use codex_config::types::McpServerEnvVar;
 use codex_exec_server::HttpClient;
 use codex_keyring_store::DefaultKeyringStore;
 use codex_otel::auth_storage::AuthStorageOriginator;
+use codex_protocol::mcp_approval_meta::REQUEST_TYPE_APPROVAL_REQUEST;
+use codex_protocol::mcp_approval_meta::REQUEST_TYPE_KEY;
 use futures::FutureExt;
 use futures::future::BoxFuture;
 use http::HeaderMap;
@@ -352,6 +354,16 @@ impl Elicitation {
                 meta.as_ref().and_then(serde_json::Value::as_object)
             }
         }
+    }
+
+    // Merge-safety anchor: declared MCP approvals share one classification across the sender and live policy owner.
+    pub fn is_mcp_approval_request(&self) -> bool {
+        matches!(self, Self::Mcp(_))
+            && self
+                .meta()
+                .and_then(|meta| meta.get(REQUEST_TYPE_KEY))
+                .and_then(Value::as_str)
+                == Some(REQUEST_TYPE_APPROVAL_REQUEST)
     }
 }
 

@@ -607,8 +607,6 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) -> Result<()> {
-        let pending_profile_on_unavailable_thread = self.thread_unavailable(thread_id)
-            && self.pending_server_profiles.contains_key(&thread_id);
         let cached_session = if self.thread_unavailable(thread_id) {
             self.thread_event_channels[&thread_id]
                 .store
@@ -620,9 +618,6 @@ impl App {
             None
         };
         if self.active_thread_id == Some(thread_id) && !self.thread_unavailable(thread_id) {
-            return Ok(());
-        }
-        if self.reject_pending_permission_root_switch() {
             return Ok(());
         }
         if self.windows_sandbox_blocks_thread_switch() {
@@ -719,9 +714,6 @@ impl App {
             is_replay_only = true;
             attached_replay_only = true;
         }
-        if pending_profile_on_unavailable_thread && !is_replay_only && session_verified {
-            self.pending_server_profiles.remove(&thread_id);
-        }
         // Refreshing can merge restored turns into the store, so recap progress must be read only
         // after the refresh while the activated thread channel is still retained.
         let Some(channel) = self.thread_event_channels.get(&thread_id) else {
@@ -735,9 +727,7 @@ impl App {
             if let (Some(cached), Some(session)) =
                 (cached_session.as_ref(), snapshot.session.as_mut())
             {
-                if !pending_profile_on_unavailable_thread {
-                    self.restore_runtime_permissions(session, cached);
-                }
+                self.restore_runtime_permissions(session, cached);
                 store.session = Some(session.clone());
                 if !is_replay_only && self.primary_thread_id == Some(thread_id) {
                     self.primary_session_configured = Some(session.clone());
@@ -862,19 +852,9 @@ impl App {
             AppEvent::ResetTranscriptForThreadSwitch
         });
         self.replay_thread_snapshot(snapshot, resume_restored_queue);
-        if let Some(thread_id) = self.chat_widget.thread_id()
-            && let Some(active) = self
-                .chat_widget
-                .config_ref()
-                .permissions
-                .active_permission_profile()
-            && self
-                .agents_overview
-                .selected_permission_profiles
-                .get(&thread_id)
-                == Some(&active.id)
-        {
-            self.adopt_server_permissions();
+        self.adopt_server_reviewer(/*explicit_reviewer*/ None);
+        if let Some(explicit_reviewer) = self.selected_server_reviewer() {
+            self.adopt_server_permissions(explicit_reviewer);
         }
         if external_writer {
             self.chat_widget.show_external_writer_thread();
@@ -907,6 +887,7 @@ impl App {
     }
 
     pub(super) async fn reset_thread_event_state(&mut self) {
+        self.pending_model_default_selection = None;
         let voice_owner = self.voice_owner_thread_id();
         let mut previous_pending = std::mem::take(&mut self.pending_app_server_requests);
         // Move retained tasks' approvals to background routing before clearing request bookkeeping.
@@ -956,7 +937,6 @@ impl App {
         self.pending_realtime_speech_replay.clear();
         self.pending_realtime_transcript_replay.clear();
         self.realtime_replay_order.clear();
-        self.pending_server_profiles.clear();
         self.agents_overview.activity.clear();
         self.agent_navigation.clear();
         self.active_thread_id = None;
@@ -1131,12 +1111,6 @@ impl App {
         initial_user_message: Option<crate::chatwidget::UserMessage>,
         new_thread_name: Option<String>,
     ) {
-        if self.reject_pending_permission_root_switch() {
-            if let Some(message) = initial_user_message {
-                self.chat_widget.restore_user_message_to_composer(message);
-            }
-            return;
-        }
         // Dismissing the initial agents overview can expose /new before any folder consent.
         // Resolve trust before loading defaults and applying explicit permission choices.
         let mut trust = crate::config_update::ProjectTrustObservation::Deferred;
@@ -1567,9 +1541,6 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
 
-        if self.reject_pending_permission_root_switch() {
-            return Ok(AppRunControl::Continue);
-        }
         let prepared = match self
             .prepare_target_session(
                 tui,

@@ -738,21 +738,27 @@ impl NetworkApprovalService {
 
         if let Some(decision) = self.session_host_decision(&key).await {
             // Merge-safety anchor: a remembered host grant cannot replace required review.
-            if matches!(&decision, NetworkDecision::Allow)
-                && let Some((_, settings, _)) = &active_turn
-                && let Err(error) = session
-                    .check_action_approval_review(
-                        &settings.model_info.slug,
-                        settings.approval_policy(),
-                        settings.approvals_reviewer(),
-                    )
-                    .await
-            {
-                let reason = error.to_string();
-                if let Some(owner_call) = owner_call.as_ref() {
-                    self.record_call_outcome(&owner_call.registration_id, reason.clone());
+            if matches!(&decision, NetworkDecision::Allow) {
+                let review = if let Some((_, settings, _)) = &active_turn {
+                    session
+                        .check_action_approval_review(
+                            Some(&settings.model_info.slug),
+                            settings.approval_policy(),
+                            settings.approvals_reviewer(),
+                        )
+                        .await
+                } else if owner_call.is_some() {
+                    session.check_mandatory_approval_review(None).await
+                } else {
+                    Ok(())
+                };
+                if let Err(error) = review {
+                    let reason = error.to_string();
+                    if let Some(owner_call) = owner_call.as_ref() {
+                        self.record_call_outcome(&owner_call.registration_id, reason.clone());
+                    }
+                    return NetworkDecision::deny(reason);
                 }
-                return NetworkDecision::deny(reason);
             }
             return decision;
         }
@@ -783,7 +789,7 @@ impl NetworkApprovalService {
             if !matches!(decision, PendingApprovalDecision::Deny)
                 && let Err(error) = session
                     .check_action_approval_review(
-                        &settings.model_info.slug,
+                        Some(&settings.model_info.slug),
                         settings.approval_policy(),
                         settings.approvals_reviewer(),
                     )

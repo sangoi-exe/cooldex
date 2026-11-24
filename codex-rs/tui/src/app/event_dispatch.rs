@@ -505,9 +505,6 @@ impl App {
                 self.chat_widget.show_copy_result(&label, result);
             }
             AppEvent::ClearUi { name } => {
-                if self.reject_pending_permission_root_switch() {
-                    return Ok(AppRunControl::Continue);
-                }
                 self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
                 self.reset_app_ui_state_after_clear();
 
@@ -524,10 +521,6 @@ impl App {
                 self.apply_raw_output_mode(tui, enabled, /*notify*/ false);
             }
             AppEvent::ClearUiAndSubmitUserMessage { text } => {
-                if self.reject_pending_permission_root_switch() {
-                    self.chat_widget.restore_user_message_to_composer(text.into());
-                    return Ok(AppRunControl::Continue);
-                }
                 self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
                 self.reset_app_ui_state_after_clear();
 
@@ -602,12 +595,6 @@ impl App {
                 self.chat_widget
                     .add_plain_history_lines(vec!["/fork".magenta().into()]);
                 if let Some(thread_id) = self.chat_widget.thread_id() {
-                    if self.pending_server_profiles.contains_key(&thread_id) {
-                        self.chat_widget.add_error_message(
-                            "Wait for permissions to update before forking.".into(),
-                        );
-                        return Ok(AppRunControl::Continue);
-                    }
                     self.chat_widget.fork_in_progress = true;
                     // This handler awaits the fork outside the draw loop. Paint before waiting.
                     let screen_size = tui.terminal.last_known_screen_size;
@@ -672,8 +659,8 @@ impl App {
                                     if let Some(trust) = fork_trust {
                                         self.deliver_project_trust_observation(app_server, trust, &trust_cwd).await;
                                     }
-                                    if selected_profile.is_some() {
-                                        self.adopt_inherited_server_selection();
+                                    if let Some(selection) = &selected_profile {
+                                        self.adopt_inherited_server_selection(selection);
                                     }
                                     // Keep local input without replacing the fork's running state.
                                     self.chat_widget.restore_reconnected_input(retained_input, &[]);
@@ -732,14 +719,6 @@ impl App {
                 {
                     self.chat_widget.add_error_message(
                         "This remote prompt contains local image paths or command syntax that cannot be restored safely. Write a new message and reattach any images.".into(),
-                    );
-                    tui.frame_requester().schedule_frame();
-                    return Ok(AppRunControl::Continue);
-                }
-                if self.pending_server_profiles.contains_key(&thread_id) {
-                    self.chat_widget.restore_user_message_to_composer(prompt);
-                    self.chat_widget.add_error_message(
-                        "Wait for permissions to update before editing this prompt.".into(),
                     );
                     tui.frame_requester().schedule_frame();
                     return Ok(AppRunControl::Continue);
@@ -1243,23 +1222,6 @@ impl App {
                 }
             }
             AppEvent::CodexOp(mut op) => {
-                if let AppCommand::OverrideTurnContext {
-                    cwd,
-                    approval_policy,
-                    approvals_reviewer,
-                    permission_profile,
-                    active_permission_profile,
-                    ..
-                } = &op
-                    && (cwd.is_some()
-                        || approval_policy.is_some()
-                        || approvals_reviewer.is_some()
-                        || permission_profile.is_some()
-                        || active_permission_profile.is_some())
-                    && self.reject_pending_permission_change()
-                {
-                    return Ok(AppRunControl::Continue);
-                }
                 if self.active_thread_id == self.chat_widget.thread_id() {
                     if matches!(&op, AppCommand::UserTurn { .. })
                         && self.chat_widget.defer_pending_turn_for_luna_reserve()
@@ -2306,22 +2268,18 @@ impl App {
                 }
             }
             AppEvent::UpdateReasoningEffort(effort) => {
+                self.clear_pending_model_default_for_thread(self.active_thread_id);
                 self.on_update_reasoning_effort(effort.clone());
                 self.sync_active_thread_reasoning_setting(app_server, effort)
                     .await;
             }
             AppEvent::UpdateLunaReserveReasoning { thread_id, effort } => {
+                self.clear_pending_model_default_for_thread(Some(thread_id));
                 self.update_luna_reserve_reasoning(app_server, thread_id, effort)
                     .await;
             }
             AppEvent::UpdateModel(model) => {
-                if self
-                    .active_thread_model_setting_update_params(model.clone())
-                    .is_some_and(|params| params.permissions.is_some())
-                    && self.reject_pending_permission_change()
-                {
-                    return Ok(AppRunControl::Continue);
-                }
+                self.clear_pending_model_default_for_thread(self.active_thread_id);
                 let model_changed = self.chat_widget.current_model() != model
                     || self.chat_widget.current_collaboration_mode().model() != model;
                 if model_changed {
@@ -2344,7 +2302,8 @@ impl App {
                     )
                     .await;
                 } else {
-                    self.apply_default_model_selection(app_server, model, effort)
+                    let offer_sparkle = sparkle_model.as_deref() == Some(model.as_str());
+                    self.apply_default_model_selection(app_server, model, effort, offer_sparkle)
                         .await;
                 }
             }
@@ -2427,29 +2386,27 @@ impl App {
                         .chat_widget
                         .thread_id()
                         .is_some_and(|thread_id| {
-                            self.pending_server_profiles.contains_key(&thread_id)
-                                || self
-                                    .agents_overview
-                                    .requested_permission_profiles
-                                    .get(&thread_id)
-                                    .is_some_and(|selection| {
-                                        let config = self.chat_widget.config_ref();
-                                        config
-                                            .permissions
-                                            .active_permission_profile()
-                                            .is_none_or(|active| {
-                                                active.id != selection.profile_id
+                            self.agents_overview
+                                .requested_permission_profiles
+                                .get(&thread_id)
+                                .is_some_and(|selection| {
+                                    let config = self.chat_widget.config_ref();
+                                    config
+                                        .permissions
+                                        .active_permission_profile()
+                                        .is_none_or(|active| {
+                                            active.id != selection.profile_id
+                                        })
+                                        || selection.approval_policy.is_some_and(|policy| {
+                                            config.permissions.approval_policy.value()
+                                                != policy.to_core()
+                                        })
+                                        || selection
+                                            .approvals_reviewer
+                                            .is_some_and(|reviewer| {
+                                                config.approvals_reviewer != reviewer
                                             })
-                                            || selection.approval_policy.is_some_and(|policy| {
-                                                config.permissions.approval_policy.value()
-                                                    != policy.to_core()
-                                            })
-                                            || selection
-                                                .approvals_reviewer
-                                                .is_some_and(|reviewer| {
-                                                    config.approvals_reviewer != reviewer
-                                                })
-                                    })
+                                })
                         })
                 {
                     let config = self.chat_widget.config_ref();
@@ -2520,10 +2477,10 @@ impl App {
                 self.chat_widget.open_advanced_reasoning_popup(model);
             }
             AppEvent::ApplyAdvancedReasoning { model, effort } => {
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 if app_server.thread_params_mode().settings_owner()
                     == ThreadSettingsOwner::Server
                 {
+                    self.app_event_tx.send(AppEvent::FollowTranscript);
                     self.select_session_model(
                         app_server,
                         model,
@@ -2537,55 +2494,9 @@ impl App {
                     }
                     return Ok(AppRunControl::Continue);
                 }
-                if self
-                    .active_thread_model_setting_update_params(model.clone())
-                    .is_some_and(|params| params.permissions.is_some())
-                    && self.reject_pending_permission_change()
-                {
-                    return Ok(AppRunControl::Continue);
-                }
-                let model_changed = self.chat_widget.current_model() != model
-                    || self.chat_widget.current_collaboration_mode().model() != model;
-                let default_effort =
-                    self.on_apply_advanced_reasoning(model.as_str(), effort.clone());
-                if model_changed {
-                    self.sync_active_thread_model_setting(
-                        app_server,
-                        model.clone(),
-                        Some(effort.clone()),
-                    )
+                let offer_sparkle = sparkle_model.as_deref() == Some(model.as_str());
+                self.apply_advanced_model_selection(app_server, model, effort, offer_sparkle)
                     .await;
-                } else if let Some(mut params) =
-                    self.active_thread_reasoning_setting_update_params(Some(effort.clone()))
-                {
-                    params.collaboration_mode =
-                        Some(self.chat_widget.effective_collaboration_mode());
-                    self.send_thread_settings_update(app_server, params).await;
-                }
-                self.sync_active_thread_service_tier_to_cached_session()
-                    .await;
-
-                if let Some(default_effort) = default_effort.as_ref()
-                    && let Err(err) = self.persist_model_defaults(
-                        app_server.request_handle(),
-                        crate::config_update::build_model_selection_edits(
-                            model.as_str(),
-                            Some(default_effort),
-                        ),
-                        "default model and reasoning effort",
-                    )
-                    .await
-                {
-                    let error = format_config_error(&err);
-                    tracing::error!(error = %error, "failed to persist conversation model");
-                    self.chat_widget
-                        .add_error_message(format!("Failed to save default model: {error}"));
-                } else {
-                    self.chat_widget.add_info_message(
-                        format!("Model changed to {model} {effort} for this conversation"),
-                        /*hint*/ None,
-                    );
-                }
             }
             AppEvent::OpenPlanReasoningScopePrompt { model, effort } => {
                 self.chat_widget
@@ -2792,7 +2703,7 @@ impl App {
                 }
             }
             AppEvent::PersistModelSelection { model, effort } => {
-                self.persist_default_model_selection(app_server.request_handle(), model, effort)
+                self.persist_default_model_selection(app_server.request_handle(), model, effort, /*displayed*/ true)
                     .await;
             }
             AppEvent::PersistDaybreakSelection { thread_id, enabled } => {
@@ -2900,9 +2811,6 @@ impl App {
                 }
             }
             AppEvent::UpdateAskForApprovalPolicy(policy) => {
-                if self.reject_pending_permission_change() {
-                    return Ok(AppRunControl::Continue);
-                }
                 let mut config = self.config.clone();
                 if !self.try_set_approval_policy_on_config(
                     &mut config,
@@ -2922,9 +2830,6 @@ impl App {
                     .await;
             }
             AppEvent::UpdateActivePermissionProfile(active_permission_profile) => {
-                if self.reject_pending_permission_change() {
-                    return Ok(AppRunControl::Continue);
-                }
                 let mut config = self.config.clone();
                 let Some(permission_profile) = self
                     .try_set_builtin_active_permission_profile_on_config(
@@ -2970,9 +2875,6 @@ impl App {
                 }
             }
             AppEvent::UpdateApprovalsReviewer(policy) => {
-                if self.reject_pending_permission_change() {
-                    return Ok(AppRunControl::Continue);
-                }
                 self.runtime_approvals_reviewer_override = Some(policy);
                 self.config.approvals_reviewer = policy;
                 self.chat_widget.set_approvals_reviewer(policy);
@@ -3028,6 +2930,7 @@ impl App {
                 self.chat_widget.set_rate_limit_switch_prompt_hidden(hidden);
             }
             AppEvent::UpdatePlanModeReasoningEffort(effort) => {
+                self.clear_pending_model_default_for_thread(self.active_thread_id);
                 self.on_update_plan_mode_reasoning_effort(effort);
                 self.sync_active_thread_plan_mode_reasoning_setting(app_server)
                     .await;
@@ -3391,12 +3294,6 @@ impl App {
                 }
             }
             AppEvent::ResolvePermissionProfile { profile_id } => {
-                if self.reject_pending_permission_change() {
-                    self.chat_widget
-                        .retain_input_after_failed_permission_selection();
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
-                    return Ok(AppRunControl::Continue);
-                }
                 #[cfg(any(target_os = "windows", test))]
                 if self.chat_widget.windows_sandbox_local_server
                     && self.windows_sandbox_host() != WindowsSandboxHost::Remote
@@ -3411,10 +3308,6 @@ impl App {
             }
             AppEvent::OpenPermissionsPopup | AppEvent::OpenApprovalsPopup => {
                 self.chat_widget.permission_popup_pending = false;
-                if self.reject_pending_permission_change() {
-                    self.app_event_tx.send(AppEvent::SettingsSelectionClosed);
-                    return Ok(AppRunControl::Continue);
-                }
                 #[cfg(any(target_os = "windows", test))]
                 if self.chat_widget.windows_sandbox_local_server
                     && self.windows_sandbox_host() != WindowsSandboxHost::Remote

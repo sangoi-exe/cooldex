@@ -6,12 +6,11 @@ use codex_utils_path_uri::PathConvention;
 use super::GuardianApprovalRequest;
 use super::GuardianReviewContext;
 use crate::tools::sandboxing::ApprovalAction;
-pub(crate) use codex_guardian_reviewer::ReviewAction;
 
 pub(crate) fn from_approval_action(
     action: ApprovalAction,
     context: &GuardianReviewContext,
-) -> ReviewAction {
+) -> std::io::Result<GuardianApprovalRequest> {
     let exec_command_cwd_convention = match &action {
         ApprovalAction::ExecCommand {
             environment_id,
@@ -35,29 +34,16 @@ pub(crate) fn from_approval_action(
         ),
         _ => None,
     };
-    let category = action.guardian_scope();
-    let original = serde_json::to_value(&action).map_err(|error| error.to_string());
-    match action.into_guardian_request(exec_command_cwd_convention) {
-        Ok(request) => ReviewAction {
-            category,
-            ..ReviewAction::from(request)
-        },
-        Err(error) => ReviewAction {
-            action: original,
-            category,
-            tool_call_id: None,
-            request: Err(error.to_string()),
-        },
-    }
+    action.into_guardian_request(exec_command_cwd_convention)
 }
 
 // Merge-safety anchor: independent Full Access still validates bound actions without a reviewer host.
 /// Preserve the checks previously made before entering Guardian from tool approvals.
-pub(super) fn validate<'a>(
-    action: &'a ReviewAction,
+pub(super) fn validate(
+    request: std::io::Result<GuardianApprovalRequest>,
     context: &GuardianReviewContext,
-) -> Result<&'a GuardianApprovalRequest, ReviewDecision> {
-    let request = action.request.as_ref().map_err(|error| {
+) -> Result<GuardianApprovalRequest, ReviewDecision> {
+    let request = request.map_err(|error| {
         tracing::error!(%error, "failed to build automatic approval action");
         ReviewDecision::denied("automatic approval review could not prepare the action")
     })?;
@@ -67,7 +53,7 @@ pub(super) fn validate<'a>(
             .turn_environments()
             .any(|environment| environment.selection.environment_id == environment_id)
     {
-        let message = if matches!(request, GuardianApprovalRequest::WriteStdin { .. }) {
+        let message = if matches!(&request, GuardianApprovalRequest::WriteStdin { .. }) {
             "automatic approval review cannot access the terminal's environment; select it before retrying"
         } else {
             "automatic approval review cannot access the request's environment"

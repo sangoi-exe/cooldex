@@ -2,10 +2,8 @@
 //! Automatic Guardian review is unavailable; mandatory review is refused.
 
 mod approval_request;
-mod coverage;
 mod decision;
-mod permissions;
-pub(crate) use permissions::for_tool as tool_permission_context;
+// Merge-safety anchor: the retired cached-review permissions projection must not return as a Core Guardian producer.
 // Merge-safety anchor: retired direct-call review must not return as a Core producer behind legacy RPCs.
 // Merge-safety anchor: retained approval helpers must not restore the retired synchronous evaluator.
 mod runtime;

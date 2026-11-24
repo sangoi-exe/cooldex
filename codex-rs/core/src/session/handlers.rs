@@ -13,7 +13,9 @@ use tracing::debug_span;
 use tracing::info_span;
 
 use crate::session::session::Session;
+use crate::session::step_settings::validate_live_approval_review;
 use crate::session::thread_settings;
+use crate::session::turn_context::TurnContextBuildError;
 use crate::session::turn_input;
 
 use crate::config::Config;
@@ -27,6 +29,7 @@ use crate::thread_manager::AgentTreeShutdownFailure;
 use crate::thread_manager::thread_store_error_kind;
 use codex_protocol::approvals::ExecApprovalKind;
 use codex_protocol::error::CodexErr;
+use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
@@ -38,7 +41,6 @@ use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::ReviewRequest;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnAbortReason;
-use codex_protocol::protocol::WarningEvent;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
 use codex_protocol::request_user_input::RequestUserInputResponse;
 use codex_thread_store::PersistContext;
@@ -50,6 +52,7 @@ use codex_rmcp_client::ElicitationAction;
 use codex_rmcp_client::ElicitationResponse;
 use serde_json::Value;
 use std::sync::Arc;
+use tokio::sync::oneshot;
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
@@ -214,21 +217,6 @@ impl Session {
                 )
                 .await;
             }
-        } else if let ReviewDecision::ApprovedExecpolicyAmendment {
-            proposed_execpolicy_amendment,
-        } = &decision
-            && let Err(err) = self
-                .persist_execpolicy_amendment(proposed_execpolicy_amendment)
-                .await
-        {
-            let message = format!("Failed to apply execpolicy amendment: {err}");
-            tracing::warn!("{message}");
-            self.send_event_raw(Event {
-                id: turn_id.unwrap_or(approval_id),
-                rollout_origin: None,
-                msg: EventMsg::Warning(WarningEvent { message }),
-            })
-            .await;
         }
         let _ = pending.sender.send(decision);
     }
@@ -255,9 +243,9 @@ pub async fn request_permissions_response(
     sess: &Arc<Session>,
     id: String,
     response: RequestPermissionsResponse,
-) {
+) -> Option<RequestPermissionsResponse> {
     sess.notify_request_permissions_response(&id, response)
-        .await;
+        .await
 }
 
 pub async fn dynamic_tool_response(sess: &Arc<Session>, id: String, response: DynamicToolResponse) {
@@ -460,43 +448,100 @@ pub async fn review(
     config: &Arc<Config>,
     sub_id: String,
     review_request: ReviewRequest,
+    reply: Option<oneshot::Sender<CodexResult<()>>>,
 ) {
+    // Merge-safety anchor: the configured alternate review model is admitted before parent turn preparation.
+    if let Some(model) = config.review_model.as_deref() {
+        let result = {
+            let state = sess.state.lock().await;
+            let current = &state.session_configuration;
+            validate_live_approval_review(
+                current
+                    .original_config_do_not_use
+                    .config_layer_stack
+                    .requirements(),
+                model,
+                current.step_settings.approvals_reviewer,
+            )
+            .map_err(|error| CodexErr::InvalidRequest(error.to_string()))
+        };
+        if let Err(error) = result {
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error));
+            } else {
+                sess.send_event_raw(Event {
+                    id: sub_id,
+                    rollout_origin: None,
+                    msg: EventMsg::Error(error.to_error_event(None)),
+                })
+                .await;
+            }
+            return;
+        }
+    }
     let turn_context = match sess
         .new_turn_with_default_settings(sub_id.clone(), Default::default())
         .await
     {
         Ok(turn_context) => turn_context,
         Err(error) => {
-            sess.report_turn_context_build_error(sub_id, error).await;
+            if let TurnContextBuildError::RecipientPolicy { turn_context, .. } = &error {
+                turn_context
+                    .turn_metadata_state
+                    .cancel_git_enrichment_task();
+            }
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(error.into()));
+            } else {
+                sess.report_turn_context_build_error(sub_id, error).await;
+            }
             return;
         }
     };
     sess.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
         .await;
     #[allow(deprecated)]
-    match resolve_review_request(review_request, &turn_context.cwd) {
-        Ok(resolved) => {
-            spawn_review_thread(
-                Arc::clone(sess),
-                Arc::clone(config),
-                turn_context.clone(),
-                sub_id,
-                resolved,
-            )
-            .await;
-        }
+    let resolved = match resolve_review_request(review_request, &turn_context.cwd) {
+        Ok(resolved) => resolved,
         Err(err) => {
-            let event = Event {
-                id: sub_id,
-                rollout_origin: None,
-                msg: EventMsg::Error(ErrorEvent {
-                    misalignment: None,
-                    message: err.to_string(),
-                    codex_error_info: Some(CodexErrorInfo::Other),
-                }),
-            };
-            sess.send_event(&turn_context, event.msg).await;
+            turn_context
+                .turn_metadata_state
+                .cancel_git_enrichment_task();
+            if let Some(reply) = reply {
+                let _ = reply.send(Err(CodexErr::Fatal(err.to_string())));
+            } else {
+                sess.send_event(
+                    &turn_context,
+                    EventMsg::Error(ErrorEvent {
+                        misalignment: None,
+                        message: err.to_string(),
+                        codex_error_info: Some(CodexErrorInfo::Other),
+                    }),
+                )
+                .await;
+            }
+            return;
         }
+    };
+    let result = spawn_review_thread(
+        Arc::clone(sess),
+        Arc::clone(config),
+        Arc::clone(&turn_context),
+        sub_id,
+        resolved,
+    )
+    .await;
+    if let Err(error) = &result {
+        turn_context
+            .turn_metadata_state
+            .cancel_git_enrichment_task();
+        if reply.is_none() {
+            sess.send_event(&turn_context, EventMsg::Error(error.to_error_event(None)))
+                .await;
+        }
+    }
+    if let Some(reply) = reply {
+        let _ = reply.send(result);
     }
 }
 
@@ -779,8 +824,15 @@ pub(super) async fn submission_loop(
                     request_user_input_response(&sess, id, response).await;
                     false
                 }
-                Op::RequestPermissionsResponse { id, response } => {
-                    request_permissions_response(&sess, id, response).await;
+                Op::RequestPermissionsResponse {
+                    id,
+                    response,
+                    reply,
+                } => {
+                    let response = request_permissions_response(&sess, id, response).await;
+                    if let Some(reply) = reply {
+                        let _ = reply.send(response);
+                    }
                     false
                 }
                 Op::DynamicToolResponse { id, response } => {
@@ -822,8 +874,11 @@ pub(super) async fn submission_loop(
                     false
                 }
                 Op::Shutdown => shutdown(&sess, sub.id.clone()).await,
-                Op::Review { review_request } => {
-                    review(&sess, &config, sub.id.clone(), review_request).await;
+                Op::Review {
+                    review_request,
+                    reply,
+                } => {
+                    review(&sess, &config, sub.id.clone(), review_request, reply).await;
                     false
                 }
                 // Merge-safety anchor: retired Guardian denial retries must refuse without injecting approved-action context.

@@ -49,6 +49,8 @@ use codex_app_server_protocol::ThreadSectionChangedNotification;
 use codex_app_server_protocol::ThreadSectionMoveParams;
 use codex_app_server_protocol::ThreadSectionMoveResponse;
 use codex_config::types::WindowsSandboxModeToml;
+use codex_core::validate_live_approval_review;
+use codex_core::validate_live_approval_reviewer;
 use codex_extension_api::ExtensionDataInit;
 use codex_extension_api::ThreadIdleCause;
 use codex_extension_api::UserInstructionsProvider;
@@ -62,6 +64,7 @@ use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::LocalHistoryAccount;
 use codex_thread_store::PersistContext;
+use codex_utils_json_to_toml::json_to_toml;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 
@@ -2517,9 +2520,15 @@ impl ThreadRequestProcessor {
             settings,
             client_mcp_extensions,
         } = runtime_snapshot;
-        if let Some(collaboration_mode) = settings.collaboration_mode.as_ref() {
-            config.model = Some(collaboration_mode.model().to_string());
-        }
+        let collaboration_mode = settings.collaboration_mode.as_ref().ok_or_else(|| {
+            internal_error("captured revert settings are missing a collaboration mode")
+        })?;
+        let reviewer = settings.approvals_reviewer.ok_or_else(|| {
+            internal_error("captured revert settings are missing an approvals reviewer")
+        })?;
+        // Merge-safety anchor: the replacement starts with the captured model and reviewer before publishing resume-time settings.
+        config.model = Some(collaboration_mode.model().to_string());
+        config.approvals_reviewer = reviewer;
         if let Some(service_tier) = settings.service_tier.as_ref() {
             config.service_tier.clone_from(service_tier);
         }
@@ -2562,14 +2571,14 @@ impl ThreadRequestProcessor {
             )));
         }
         codex_thread
-            .restore_thread_settings(settings)
+            .restore_reverted_thread_settings(settings)
             .await
             .map_err(|err| {
                 internal_error(format!(
                     "failed to restore thread settings after revert: {err}"
                 ))
             })?;
-        // Replace the resume-time checkpoint written from the original config.
+        // Record the definite captured settings after restoring the complete projection.
         codex_thread
             .checkpoint_thread_settings()
             .await
@@ -3927,6 +3936,11 @@ impl ThreadRequestProcessor {
                 "automatic approval review is unavailable in Cooldex",
             ));
         }
+        let has_explicit_review_selection = params.model.is_some()
+            || params.approvals_reviewer.is_some()
+            || params.config.as_ref().is_some_and(|config| {
+                config.contains_key("model") || config.contains_key("approvals_reviewer")
+            });
         let redact_resume_payloads =
             should_redact_thread_resume_payloads(app_server_client_name.as_deref());
 
@@ -3944,6 +3958,7 @@ impl ThreadRequestProcessor {
                     &mut permit,
                     app_server_client_name.clone(),
                     app_server_client_version.clone(),
+                    explicit_reviewer,
                     /*cold_resume_history*/ None,
                     /*cold_source_path*/ None,
                 )
@@ -4140,6 +4155,7 @@ impl ThreadRequestProcessor {
                     &mut permit,
                     app_server_client_name,
                     app_server_client_version,
+                    /*explicit_reviewer*/ None,
                     cold_resume_history,
                     /*cold_source_path*/ None,
                 )
@@ -4351,6 +4367,17 @@ impl ThreadRequestProcessor {
                 config.personality = settings.personality;
             }
         }
+        // Merge-safety anchor: explicit stored-resume selections are validated without reinterpreting omitted historical settings.
+        if matches!(&thread_history, InitialHistory::Resumed(_)) && has_explicit_review_selection {
+            let requirements = config.config_layer_stack.requirements();
+            match config.model.as_deref() {
+                Some(model) => {
+                    validate_live_approval_review(requirements, model, config.approvals_reviewer)
+                }
+                None => validate_live_approval_reviewer(requirements, config.approvals_reviewer),
+            }
+            .map_err(|err| invalid_request(err.to_string()))?;
+        }
         // Merge-safety anchor: cold child resume restores its captured role policy from owned history before startup can publish new settings.
         if let InitialHistory::Resumed(resumed) = &thread_history
             && matches!(
@@ -4457,6 +4484,7 @@ impl ThreadRequestProcessor {
                             &mut permit,
                             app_server_client_name,
                             app_server_client_version,
+                            /*explicit_reviewer*/ None,
                             Some(response_history.get_rollout_items()),
                             session_configured.rollout_path.as_ref(),
                         )
@@ -4734,6 +4762,7 @@ impl ThreadRequestProcessor {
         clippy::await_holding_invalid_type,
         reason = "listener state creation must be serialized against terminal listener cleanup"
     )]
+    #[allow(clippy::too_many_arguments)]
     #[tracing::instrument(level = "trace", skip_all)]
     async fn resume_running_thread(
         &self,
@@ -4742,6 +4771,7 @@ impl ThreadRequestProcessor {
         permit: &mut ResumePermit<'_>,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
+        explicit_reviewer: Option<codex_config::types::ApprovalsReviewer>,
         cold_resume_history: Option<&[RolloutItem]>,
         cold_source_path: Option<&PathBuf>,
     ) -> Result<RunningThreadResumeResult, JSONRPCErrorError> {
@@ -4814,6 +4844,23 @@ impl ThreadRequestProcessor {
             permit.check_id(source_thread.thread_id)?;
             let (config_snapshot, selected_service_tier) =
                 existing_thread.resume_config_snapshot().await;
+            let requested_model = params.model.clone().or_else(|| {
+                params
+                    .config
+                    .as_ref()
+                    .and_then(|config| config.get("model"))
+                    .and_then(|model| json_to_toml(model.clone()).as_str().map(str::to_owned))
+            });
+            // Merge-safety anchor: validate requested settings before a warm resume can ignore them or rebuild the thread.
+            if requested_model.is_some() || explicit_reviewer.is_some() {
+                let config = existing_thread.config().await;
+                validate_live_approval_review(
+                    config.config_layer_stack.requirements(),
+                    requested_model.as_deref().unwrap_or(&config_snapshot.model),
+                    explicit_reviewer.unwrap_or(config_snapshot.approvals_reviewer),
+                )
+                .map_err(|err| invalid_request(err.to_string()))?;
+            }
             if permit.is_shared()
                 && !permit.is_verified_cold_source(existing_thread_id)
                 && (config_snapshot.session_source != source_thread.source

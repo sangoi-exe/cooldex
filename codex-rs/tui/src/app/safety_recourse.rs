@@ -34,10 +34,6 @@ pub(super) async fn continue_with_rewrite(
     }
     let mut attached_fork = None;
     let result = async {
-        ensure!(
-            !app.pending_server_profiles.contains_key(&thread_id),
-            "permissions are still updating"
-        );
         let source = app_server
             .thread_read(thread_id, /*include_turns*/ false)
             .await?;
@@ -97,8 +93,8 @@ pub(super) async fn continue_with_rewrite(
             /*initial_user_message*/ None,
         )
         .await?;
-        if selected_profile.is_some() {
-            app.adopt_inherited_server_selection();
+        if let Some(selection) = &selected_profile {
+            app.adopt_inherited_server_selection(selection);
         }
         ensure!(!app.thread_unavailable(fork_id), "the fork is unavailable");
         let turn = app

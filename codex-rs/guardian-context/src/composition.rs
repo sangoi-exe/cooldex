@@ -174,19 +174,10 @@ impl CollectedContext {
         };
         self.sections.iter().any(|section| match section {
             ContextSection::TranscriptImages(images) => !images.images.is_empty(),
-            ContextSection::NodeReplEvidence(evidence) => match &evidence.content {
-                crate::node_repl::NodeReplEvidenceContent::Collected {
-                    responses, mode, ..
-                } => {
-                    *mode == crate::NodeReplReviewEvidenceMode::Multimodal
-                        && responses
-                            .iter()
-                            .any(|response| response.items.iter().any(has_inline_image))
-                }
-                crate::node_repl::NodeReplEvidenceContent::Prepared(items) => {
-                    items.iter().any(|item| has_inline_image(&item.content))
-                }
-            },
+            ContextSection::NodeReplEvidence(evidence) => evidence
+                .items
+                .iter()
+                .any(|item| has_inline_image(&item.content)),
             ContextSection::ConversationTranscript { .. }
             | ContextSection::RootConversation { .. }
             | ContextSection::TrustedUserAnswers { .. }
@@ -211,8 +202,7 @@ impl CollectedContext {
             .unwrap_or_default()
     }
 
-    /// Compatibility entrypoint for callers without unprepared scheduled messages.
-    /// Synchronous scheduler evidence requires `prepare_sync_context` before slicing.
+    /// Compose sections without unprepared scheduled messages.
     pub fn compose(
         mut self,
         presentation: ContextPresentation<'_>,
@@ -486,14 +476,8 @@ impl CollectedContext {
                     )
                 }
                 ContextSection::NodeReplEvidence(evidence) => {
-                    let crate::node_repl::NodeReplEvidenceContent::Prepared(items) =
-                        evidence.content
-                    else {
-                        return Err(SectionError::UnsupportedDelivery {
-                            section: "node_repl_evidence",
-                        });
-                    };
-                    let items = items
+                    let items = evidence
+                        .items
                         .into_iter()
                         .filter_map(|item| {
                             let Budgeted {

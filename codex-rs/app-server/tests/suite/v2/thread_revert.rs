@@ -6,6 +6,7 @@ use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::create_mock_responses_server_sequence;
 use app_test_support::create_request_user_input_sse_response;
 use app_test_support::write_models_cache_with_models;
+use codex_app_server_protocol::ApprovalsReviewer;
 use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ClientRequest;
@@ -25,6 +26,8 @@ use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadRevertParams;
 use codex_app_server_protocol::ThreadRevertResponse;
 use codex_app_server_protocol::ThreadRevertedNotification;
+use codex_app_server_protocol::ThreadSettingsUpdateParams;
+use codex_app_server_protocol::ThreadSettingsUpdateResponse;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::ThreadTurnsListParams;
@@ -39,16 +42,21 @@ use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::Settings;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
+use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_rollout::RolloutItem;
+use codex_rollout::RolloutRecorder;
+use codex_rollout::append_rollout_item_to_path;
 use codex_rollout::read_session_meta_line;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use core_test_support::load_default_config_for_test;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
@@ -605,6 +613,213 @@ async fn thread_revert_replaces_paginated_history_before_turn() -> Result<()> {
         )
         .await?,
         vec![turn_ids[0].clone(), third_turn.turn.id]
+    );
+    Ok(())
+}
+
+// Merge-safety anchor: reverting a readable historical model preserves its captured settings without admitting new work.
+#[test_case::test_case(false, false; "protected_human_reviewer")]
+#[test_case::test_case(true, false; "protected_historical_automatic_reviewer")]
+#[test_case::test_case(true, true; "changed_reviewer_is_preseeded")]
+#[tokio::test]
+async fn thread_revert_preserves_now_protected_model_and_listener(
+    historical_automatic_reviewer: bool,
+    change_reviewer: bool,
+) -> Result<()> {
+    const MODEL: &str = "protected-model";
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_model(MODEL)
+        .write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build()
+        .await?;
+    initialize_experimental(&mut mcp).await?;
+    let ThreadStartResponse { thread, .. } = mcp
+        .start_thread(ThreadStartParams {
+            history_mode: Some(ThreadHistoryMode::Paginated),
+            ..Default::default()
+        })
+        .await?;
+    let mut turn_ids = Vec::new();
+    for text in ["keep this turn", "remove this turn"] {
+        let completed = mcp
+            .start_turn_and_wait_for_completion(TurnStartParams {
+                thread_id: thread.id.clone(),
+                input: vec![UserInput::Text {
+                    text: text.to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            })
+            .await?;
+        turn_ids.push(completed.turn.id);
+    }
+    mcp.shutdown_gracefully().await?;
+    if historical_automatic_reviewer {
+        // Append a saved legacy reviewer to the test-owned rollout, not a new live selection.
+        let path = thread.path.as_ref().expect("test rollout path");
+        assert!(path.starts_with(codex_home.path()));
+        let settings: ThreadSettingsAppliedEvent = serde_json::from_value(json!({
+            "thread_id": thread.id,
+            "thread_settings": {
+                "model": MODEL,
+                "model_provider_id": "mock_provider",
+                "cwd": thread.cwd,
+                "approval_policy": "never",
+                "approvals_reviewer": "auto_review",
+                "permission_profile": PermissionProfile::read_only(),
+                "collaboration_mode": { "mode": "default", "settings": { "model": MODEL } },
+            },
+        }))?;
+        append_rollout_item_to_path(
+            path,
+            &RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(settings)),
+        )
+        .await?;
+    }
+    let initial_reviewer = if historical_automatic_reviewer {
+        ApprovalsReviewer::AutoReview
+    } else {
+        ApprovalsReviewer::User
+    };
+
+    MockResponsesConfig::new(&server.uri())
+        .with_approval_policy("on-request")
+        .write(codex_home.path())?;
+    if !change_reviewer {
+        std::fs::write(
+            codex_home.path().join("requirements.toml"),
+            "[auto_review]\nrequired_on_models = [\"protected-model\"]\n",
+        )?;
+    }
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build()
+        .await?;
+    initialize_experimental(&mut mcp).await?;
+    let resumed: ThreadResumeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(resumed.model, MODEL);
+    assert_eq!(resumed.approvals_reviewer, initial_reviewer);
+    let expected_reviewer = if change_reviewer {
+        let request_id = mcp
+            .send_thread_settings_update_request(ThreadSettingsUpdateParams {
+                thread_id: thread.id.clone(),
+                approvals_reviewer: Some(ApprovalsReviewer::User),
+                ..Default::default()
+            })
+            .await?;
+        let _: ThreadSettingsUpdateResponse =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(request_id)).await??;
+        ApprovalsReviewer::User
+    } else {
+        initial_reviewer
+    };
+
+    let ThreadRevertResponse {
+        thread: reverted_thread,
+        turns_backwards_cursor,
+        items_backwards_cursor,
+    } = mcp
+        .request(|request_id| ClientRequest::ThreadRevert {
+            request_id,
+            params: ThreadRevertParams {
+                thread_id: thread.id.clone(),
+                before_turn_id: turn_ids[1].clone(),
+            },
+        })
+        .await?;
+    let reverted: ThreadRevertedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("thread/reverted"),
+    )
+    .await??;
+    assert_eq!(reverted.thread_id, thread.id);
+    assert_eq!(reverted_thread.id, thread.id);
+    assert_eq!(
+        turn_ids_from_cursor(&mut mcp, &thread.id, turns_backwards_cursor, None).await?,
+        turn_ids[..1]
+    );
+    let items: ThreadItemsListResponse = mcp
+        .request(|request_id| ClientRequest::ThreadItemsList {
+            request_id,
+            params: ThreadItemsListParams {
+                thread_id: thread.id.clone(),
+                turn_id: None,
+                cursor: items_backwards_cursor.map(ThreadItemsListCursor::Opaque),
+                limit: None,
+                sort_direction: None,
+                history_window: None,
+            },
+        })
+        .await?;
+    assert!(!items.data.is_empty());
+    assert!(items.data.iter().all(|item| item.turn_id == turn_ids[0]));
+
+    let (items, _, _) = RolloutRecorder::load_rollout_items(
+        reverted_thread.path.as_ref().expect("reverted rollout"),
+    )
+    .await?;
+    let settings = items.iter().rev().find_map(|item| match item {
+        RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => {
+            Some(&event.thread_settings)
+        }
+        _ => None,
+    });
+    let settings = settings.expect("captured settings checkpoint");
+    assert_eq!(settings.model, MODEL);
+    assert_eq!(settings.approvals_reviewer, expected_reviewer.to_core());
+    assert_eq!(settings.service_tier, resumed.service_tier);
+
+    let reattached: ThreadResumeResponse = mcp
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread.id.clone(),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(reattached.model, MODEL);
+    assert_eq!(reattached.approvals_reviewer, expected_reviewer);
+    let request_id = mcp
+        .send_turn_start_request(TurnStartParams {
+            thread_id: thread.id,
+            approvals_reviewer: change_reviewer.then_some(ApprovalsReviewer::AutoReview),
+            input: vec![UserInput::Text {
+                text: "must not run".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    assert!(error.error.message.contains(if change_reviewer {
+        "automatic approval review is unavailable"
+    } else {
+        "requires automatic approval review"
+    }));
+    let requests = server.received_requests().await.expect("response requests");
+    assert_eq!(
+        requests
+            .iter()
+            .filter(|request| request.url.path().ends_with("/responses"))
+            .count(),
+        2
     );
     Ok(())
 }

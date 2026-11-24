@@ -1,12 +1,16 @@
 use anyhow::Result;
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use codex_config::LoaderOverrides;
 use codex_config::McpServerConfig;
+use codex_config::test_support::CloudConfigBundleFixture;
 use codex_core::CodexThread;
+use codex_core::ConfigRefreshOutcome;
 use codex_core::ForkSnapshot;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_core::config::Config;
+use codex_core::config::ConfigBuilder;
 use codex_core::config::Constrained;
 use codex_core::config::TokenBudgetConfig;
 use codex_extension_api::ContentItemKind;
@@ -57,7 +61,9 @@ use codex_protocol::openai_models::TruncationPolicyConfig;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CONTEXT_WINDOW_GUIDANCE_CLOSE_TAG;
 use codex_protocol::protocol::CONTEXT_WINDOW_GUIDANCE_OPEN_TAG;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SafetyBufferingEvent;
 use codex_protocol::protocol::ThreadHistoryMode;
@@ -94,6 +100,7 @@ use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::namespace_child_tool;
+use core_test_support::responses::received_responses_requests;
 use core_test_support::responses::sse;
 use core_test_support::responses::sse_completed;
 use core_test_support::responses::sse_response;
@@ -315,6 +322,121 @@ fn request_turn_metadata(request: &ResponsesRequest) -> Value {
             .expect("request should include turn metadata"),
     )
     .expect("valid turn metadata")
+}
+
+// Merge-safety anchor: a newly required automatic reviewer refuses both auxiliary shell and later sampling on the existing turn.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn refreshed_managed_review_refuses_auxiliary_shell_and_next_sample() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_mock_server().await;
+    let responses = mount_sse_once(&server, paused_response("before-refresh", "pause-turn")).await;
+    let test = direct_tool_settings_test().build(&server).await?;
+    let paused = start_paused_turn(&test.codex).await?;
+    assert_eq!(paused.call_id, "pause-turn");
+    assert_eq!(test.session_configured.model, MODEL_A);
+    let first_request = responses.single_request();
+    assert_eq!(first_request.body_json()["model"], json!(MODEL_A));
+    assert_eq!(request_turn_id(&first_request), paused.turn_id);
+    assert_eq!(
+        first_request.header("thread-id"),
+        Some(test.session_configured.thread_id.to_string())
+    );
+    assert_eq!(received_responses_requests(&server).await.len(), 1);
+
+    let current_config = test.codex.config().await;
+    assert!(
+        !current_config
+            .config_layer_stack
+            .requirements()
+            .auto_review_required_for_model(MODEL_A)
+    );
+    let refreshed = ConfigBuilder::default()
+        .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+        .codex_home(test.codex_home_path().to_path_buf())
+        .fallback_cwd(Some(test.config.cwd.to_path_buf()))
+        .cloud_config_bundle(
+            CloudConfigBundleFixture::loader_with_enterprise_requirement(format!(
+                "[auto_review]\nrequired_on_models = [\"{MODEL_A}\"]\n"
+            )),
+        )
+        .build()
+        .await?;
+    assert_eq!(
+        test.codex
+            .refresh_mcp_config(current_config, refreshed)
+            .await,
+        ConfigRefreshOutcome::Published
+    );
+    assert!(
+        test.codex
+            .config()
+            .await
+            .config_layer_stack
+            .requirements()
+            .auto_review_required_for_model(MODEL_A)
+    );
+
+    let marker = test.cwd_path().join("denied-auxiliary-shell-marker");
+    assert!(!marker.exists());
+    test.codex
+        .submit(Op::RunUserShellCommand {
+            command: "echo denied > denied-auxiliary-shell-marker".to_string(),
+            timeout_ms: None,
+        })
+        .await?;
+    let EventMsg::Error(shell_error) = wait_for_event(&test.codex, |event| match event {
+        EventMsg::ExecCommandBegin(begin) if begin.source == ExecCommandSource::UserShell => {
+            panic!("the refused auxiliary shell must not start")
+        }
+        EventMsg::TurnComplete(_) | EventMsg::TurnAborted(_) => {
+            panic!("the auxiliary shell must not end the paused turn")
+        }
+        EventMsg::Error(_) => true,
+        _ => false,
+    })
+    .await
+    else {
+        unreachable!("waited for the auxiliary shell error")
+    };
+    let expected_error =
+        format!("model `{MODEL_A}` requires automatic approval review, which is unavailable");
+    assert_eq!(shell_error.message, expected_error);
+    assert_eq!(shell_error.codex_error_info, None);
+    assert!(!marker.exists());
+
+    answer_paused_turn(&test.codex, &paused.turn_id).await?;
+    let mut saw_sampling_error = false;
+    let EventMsg::TurnComplete(completed) = wait_for_event(&test.codex, |event| match event {
+        EventMsg::ExecCommandBegin(begin) if begin.source == ExecCommandSource::UserShell => {
+            panic!("the refused auxiliary shell must not start")
+        }
+        EventMsg::Error(error) => {
+            assert_eq!(error.message, expected_error);
+            assert_eq!(error.codex_error_info, Some(CodexErrorInfo::Other));
+            saw_sampling_error = true;
+            false
+        }
+        EventMsg::TurnAborted(_) => panic!("the resumed turn should terminate with the error"),
+        EventMsg::TurnComplete(_) => true,
+        _ => false,
+    })
+    .await
+    else {
+        unreachable!("waited for the resumed turn to complete")
+    };
+    assert!(saw_sampling_error);
+    assert_eq!(completed.turn_id, paused.turn_id);
+    let completed_error = completed.error.expect("turn should fail after the refresh");
+    assert_eq!(completed_error.message, expected_error);
+    assert_eq!(
+        completed_error.codex_error_info,
+        Some(CodexErrorInfo::Other)
+    );
+    assert!(!marker.exists());
+    assert_eq!(received_responses_requests(&server).await.len(), 1);
+
+    Ok(())
 }
 
 // Dynamic tools return the original payload, so handler truncation cannot hide a recorder bug.

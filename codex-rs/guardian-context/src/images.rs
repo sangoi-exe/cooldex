@@ -6,11 +6,6 @@
 //! Sync admission also applies prompt and model-window budgets.
 
 use crate::ComposedContext;
-use crate::ContextSection;
-use crate::SectionContributor;
-use crate::SectionError;
-use crate::SectionInput;
-use crate::SectionScope;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputContentItem;
 use codex_protocol::models::ImageDetail;
@@ -189,21 +184,6 @@ impl TranscriptImages {
             images: images.into_iter().collect(),
             omitted_bytes,
         }
-    }
-}
-
-pub(crate) struct TranscriptImagesSection;
-impl SectionContributor for TranscriptImagesSection {
-    fn scope(&self) -> SectionScope {
-        SectionScope::Shared
-    }
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        Ok(input.images.map(|images| {
-            ContextSection::TranscriptImages(TranscriptImages::collect(
-                input.history.items(),
-                images,
-            ))
-        }))
     }
 }
 

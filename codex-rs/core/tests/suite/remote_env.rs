@@ -4090,6 +4090,7 @@ async fn remote_request_permissions_grant_unblocks_later_remote_exec() -> Result
 
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: approved_response.clone(),
         })

@@ -151,6 +151,118 @@ async fn review_start_runs_review_turn_and_emits_code_review_item(
     Ok(())
 }
 
+// Merge-safety anchor: review/start reports Core admission without reviving automatic approval review.
+#[tokio::test]
+async fn review_start_refuses_protected_review_model_and_allows_ordinary_review() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Review complete").await;
+    let requirements = "[auto_review]\nrequired_on_models = [\"protected-review\"]\n";
+    let protected_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config("review_model = \"provider/protected-review\"")
+        .disable_feature(Feature::ShellSnapshot)
+        .disable_feature(Feature::ComputerUse)
+        .write(protected_home.path())?;
+    std::fs::write(
+        protected_home.path().join("requirements.toml"),
+        requirements,
+    )?;
+    let mut protected = TestAppServer::builder()
+        .with_codex_home(protected_home.path())
+        .build_initialized()
+        .await?;
+    let thread_id = start_default_thread(&mut protected).await?;
+    protected.clear_message_buffer();
+    let request_id = protected
+        .send_review_start_request(ReviewStartParams {
+            thread_id,
+            delivery: Some(ReviewDelivery::Inline),
+            target: ReviewTarget::Custom {
+                instructions: "Review the changes".to_string(),
+            },
+        })
+        .await?;
+    let error: JSONRPCError = timeout(
+        DEFAULT_READ_TIMEOUT,
+        protected.read_stream_until_error_message(RequestId::Integer(request_id)),
+    )
+    .await??;
+    assert_eq!(error.error.code, INVALID_REQUEST_ERROR_CODE);
+    assert!(error.error.message.contains("provider/protected-review"));
+    assert!(error.error.message.contains("unavailable"));
+    let pending = protected.pending_notification_methods();
+    for method in [
+        "error",
+        "thread/status/changed",
+        "turn/started",
+        "turn/completed",
+        "item/started",
+        "item/completed",
+    ] {
+        assert!(
+            !pending.iter().any(|pending| pending.as_str() == method),
+            "{pending:?}"
+        );
+    }
+    assert!(
+        server
+            .received_requests()
+            .await
+            .expect("mock server records requests")
+            .iter()
+            .all(|request| !request.url.path().ends_with("/responses"))
+    );
+
+    let ordinary_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config("review_model = \"ordinary-review\"")
+        .disable_feature(Feature::ShellSnapshot)
+        .disable_feature(Feature::ComputerUse)
+        .write(ordinary_home.path())?;
+    std::fs::write(ordinary_home.path().join("requirements.toml"), requirements)?;
+    let mut ordinary = TestAppServer::builder()
+        .with_codex_home(ordinary_home.path())
+        .build_initialized()
+        .await?;
+    let thread_id = start_default_thread(&mut ordinary).await?;
+    let request_id = ordinary
+        .send_review_start_request(ReviewStartParams {
+            thread_id: thread_id.clone(),
+            delivery: Some(ReviewDelivery::Inline),
+            target: ReviewTarget::Custom {
+                instructions: "Review the changes".to_string(),
+            },
+        })
+        .await?;
+    let response: ReviewStartResponse =
+        timeout(DEFAULT_READ_TIMEOUT, ordinary.read_response(request_id)).await??;
+    assert_eq!(response.review_thread_id, thread_id);
+    assert_eq!(response.turn.status, TurnStatus::InProgress);
+    loop {
+        let completed: ItemCompletedNotification = timeout(
+            DEFAULT_READ_TIMEOUT,
+            ordinary.read_notification("item/completed"),
+        )
+        .await??;
+        if let ThreadItemPayload::ExitedReviewMode { review, .. } = completed.item.payload {
+            assert_eq!(completed.turn_id, response.turn.id);
+            assert!(review.contains("Review complete"));
+            break;
+        }
+    }
+    let requests = server
+        .received_requests()
+        .await
+        .expect("mock server records requests");
+    let responses: Vec<_> = requests
+        .iter()
+        .filter(|request| request.url.path().ends_with("/responses"))
+        .collect();
+    assert_eq!(responses.len(), 1);
+    let body: serde_json::Value = serde_json::from_slice(&responses[0].body)?;
+    assert_eq!(body["model"], "ordinary-review");
+    Ok(())
+}
+
 #[tokio::test]
 #[ignore = "TODO(owenlin0): flaky"]
 async fn review_start_exec_approval_item_id_matches_command_execution_item() -> Result<()> {

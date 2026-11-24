@@ -97,7 +97,7 @@ fn native_agent_admission_uses_current_history_and_preserves_identity() {
         Budgeted::required(Box::new(exact.clone().into())),
         Budgeted::protected(Box::new(exact.clone().into())),
     ] {
-        let pending = ComposedContext {
+        let mut pending = ComposedContext {
             sections: vec![
                 SectionOutput {
                     id: "conversation_transcript",
@@ -116,9 +116,9 @@ fn native_agent_admission_uses_current_history_and_preserves_identity() {
         let exact_budget = section_tokens(&pending.sections[1]);
         let mut expected = pending.clone();
         expected.sections.remove(/*index*/ 0);
-        let mut fixed = pending.clone();
-        crate::prepare_sync_delivery(&mut fixed, &[]).unwrap();
-        let fixed = fixed
+        pending.retain_new_native_messages(&[]).unwrap();
+        let fixed = pending
+            .clone()
             .enforce_budget(
                 RequestBudget {
                     max_input_tokens: exact_budget,
@@ -133,8 +133,6 @@ fn native_agent_admission_uses_current_history_and_preserves_identity() {
             crate::budget::tests::complete_minimum_budget(crate::ElasticBudgetConfig::default());
         let admitted = pending
             .prepare_elastic_entries(&config)
-            .unwrap()
-            .prepare_sync_delivery(&[])
             .unwrap()
             .enforce_budget(
                 RequestBudget {

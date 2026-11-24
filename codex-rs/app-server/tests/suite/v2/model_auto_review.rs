@@ -15,6 +15,7 @@ use codex_app_server_protocol::SandboxMode;
 use codex_app_server_protocol::ThreadForkParams as ForkParams;
 use codex_app_server_protocol::ThreadLoadedListParams;
 use codex_app_server_protocol::ThreadLoadedListResponse;
+use codex_app_server_protocol::ThreadResumeHistoryWindow;
 use codex_app_server_protocol::ThreadResumeParams as ResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse as ResumeResponse;
 use codex_app_server_protocol::ThreadSettingsUpdateParams as UpdateParams;
@@ -125,6 +126,14 @@ async fn response_request_count(server: &MockServer) -> Result<usize> {
         .iter()
         .filter(|request| request.url.path().ends_with("/responses"))
         .count())
+}
+
+async fn request_count(server: &MockServer) -> Result<usize> {
+    Ok(server
+        .received_requests()
+        .await
+        .context("mock server did not record requests")?
+        .len())
 }
 
 fn input(text: &str) -> Vec<UserInput> {
@@ -414,6 +423,56 @@ async fn fork_refuses_protected_work_but_resume_keeps_legacy_settings() -> Resul
     assert_no_notifications(&server, &["thread/started"]);
     assert_eq!(response_request_count(&responses).await?, 1);
 
+    let protected_resume_requests = || {
+        [
+            (
+                params!(
+                    ResumeParams,
+                    thread_id = thread_id.clone(),
+                    model = Some(MODEL.to_string())
+                ),
+                MODEL,
+            ),
+            (
+                params!(
+                    ResumeParams,
+                    thread_id = thread_id.clone(),
+                    config = Some(
+                        [("model".to_string(), json!(MODEL_ALIAS))]
+                            .into_iter()
+                            .collect()
+                    )
+                ),
+                MODEL_ALIAS,
+            ),
+            (
+                params!(
+                    ResumeParams,
+                    thread_id = thread_id.clone(),
+                    approvals_reviewer = Some(User)
+                ),
+                MODEL,
+            ),
+            (
+                params!(
+                    ResumeParams,
+                    thread_id = thread_id.clone(),
+                    config = Some(
+                        [("approvals_reviewer".to_string(), json!("user"))]
+                            .into_iter()
+                            .collect()
+                    )
+                ),
+                MODEL,
+            ),
+        ]
+    };
+    let requests_before_refusals = request_count(&responses).await?;
+    for (params, model) in protected_resume_requests() {
+        let id = server.send_thread_resume_request(params).await?;
+        assert_error(&mut server, id, &protected_error(model)).await?;
+    }
+    assert_eq!(request_count(&responses).await?, requests_before_refusals);
     for params in [
         params!(
             ResumeParams,
@@ -435,9 +494,14 @@ async fn fork_refuses_protected_work_but_resume_keeps_legacy_settings() -> Resul
     }
     assert_loaded_threads(&mut server, &[]).await?;
     let id = server
-        .send_thread_resume_request(params!(ResumeParams, thread_id = thread_id.clone()))
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            history_window = Some(ThreadResumeHistoryWindow::LatestCompaction)
+        ))
         .await?;
     let resumed: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert!(resumed.history_window.is_some());
     assert_eq!(
         (
             resumed.model.as_str(),
@@ -455,6 +519,12 @@ async fn fork_refuses_protected_work_but_resume_keeps_legacy_settings() -> Resul
         ))
         .await?;
     assert_error(&mut server, id, &protected_error(MODEL)).await?;
+    let requests_before_refusals = request_count(&responses).await?;
+    for (params, model) in protected_resume_requests() {
+        let id = server.send_thread_resume_request(params).await?;
+        assert_error(&mut server, id, &protected_error(model)).await?;
+    }
+    assert_eq!(request_count(&responses).await?, requests_before_refusals);
     for params in [
         params!(
             ResumeParams,
@@ -486,8 +556,77 @@ async fn fork_refuses_protected_work_but_resume_keeps_legacy_settings() -> Resul
         ),
         (MODEL, Never, User)
     );
+    let id = server
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            model = Some(ORDINARY_MODEL.to_string()),
+            approvals_reviewer = Some(User),
+            config = Some(
+                [
+                    ("model".to_string(), json!(MODEL)),
+                    ("approvals_reviewer".to_string(), json!("auto_review")),
+                ]
+                .into_iter()
+                .collect()
+            )
+        ))
+        .await?;
+    let rejoined: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(rejoined.model, MODEL);
+    let id = server
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            model_provider = Some("mock_provider".to_string()),
+            config = Some(
+                [("model_reasoning_effort".to_string(), json!("high"))]
+                    .into_iter()
+                    .collect()
+            )
+        ))
+        .await?;
+    let rejoined: ResumeResponse = timeout(TIMEOUT, server.read_response(id)).await??;
+    assert_eq!(rejoined.model, MODEL);
     assert_no_notifications(&server, &["thread/settings/updated", "turn/started"]);
     assert_eq!(response_request_count(&responses).await?, 1);
+
+    server.shutdown_gracefully().await?;
+    std::fs::write(
+        home.path().join("requirements.toml"),
+        "allowed_approvals_reviewers = [\"auto_review\"]\n",
+    )?;
+    let mut reviewer_managed_server = TestAppServer::builder()
+        .with_codex_home(home.path())
+        .build_initialized_with_timeout(TIMEOUT)
+        .await?;
+    let requests_before_refusal = request_count(&responses).await?;
+    let id = reviewer_managed_server
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            approvals_reviewer = Some(User),
+        ))
+        .await?;
+    assert_error(&mut reviewer_managed_server, id, UNAVAILABLE).await?;
+    assert_loaded_threads(&mut reviewer_managed_server, &[]).await?;
+    assert_eq!(request_count(&responses).await?, requests_before_refusal);
+    let id = reviewer_managed_server
+        .send_thread_resume_request(params!(ResumeParams, thread_id = thread_id.clone()))
+        .await?;
+    let resumed: ResumeResponse =
+        timeout(TIMEOUT, reviewer_managed_server.read_response(id)).await??;
+    assert_eq!(resumed.model, MODEL);
+    let requests_before_refusal = request_count(&responses).await?;
+    let id = reviewer_managed_server
+        .send_thread_resume_request(params!(
+            ResumeParams,
+            thread_id = thread_id.clone(),
+            config = Some([("model".to_string(), json!(null))].into_iter().collect())
+        ))
+        .await?;
+    assert_error(&mut reviewer_managed_server, id, UNAVAILABLE).await?;
+    assert_eq!(request_count(&responses).await?, requests_before_refusal);
     Ok(())
 }
 

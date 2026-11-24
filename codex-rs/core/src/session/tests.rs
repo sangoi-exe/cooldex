@@ -4897,7 +4897,6 @@ async fn set_rate_limits_retains_previous_credits() {
         metrics_service_name: None,
         app_server_client_name: None,
         app_server_client_version: None,
-        trusted_guardian_reviewer: false,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
         history_mode: Default::default(),
@@ -5021,7 +5020,6 @@ async fn set_rate_limits_updates_plan_type_when_present() {
         metrics_service_name: None,
         app_server_client_name: None,
         app_server_client_version: None,
-        trusted_guardian_reviewer: false,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
         history_mode: Default::default(),
@@ -5655,7 +5653,6 @@ pub(crate) async fn make_session_configuration_for_tests() -> SessionConfigurati
         metrics_service_name: None,
         app_server_client_name: None,
         app_server_client_version: None,
-        trusted_guardian_reviewer: false,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
         history_mode: Default::default(),
@@ -7520,7 +7517,6 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         metrics_service_name: None,
         app_server_client_name: None,
         app_server_client_version: None,
-        trusted_guardian_reviewer: false,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
         history_mode: Default::default(),
@@ -7849,7 +7845,6 @@ async fn make_session_with_config_and_rx(
         metrics_service_name: None,
         app_server_client_name: None,
         app_server_client_version: None,
-        trusted_guardian_reviewer: false,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
         history_mode: Default::default(),
@@ -7988,7 +7983,6 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
         metrics_service_name: None,
         app_server_client_name: None,
         app_server_client_version: None,
-        trusted_guardian_reviewer: false,
         session_source: session_source.clone(),
         root_capabilities_restricted: session_source.is_non_root_agent(),
         history_mode: Default::default(),
@@ -8196,7 +8190,7 @@ async fn notify_request_permissions_response_ignores_unmatched_call_id() {
     let active_turn = ActiveTurn::default();
     *session.active_turn.lock().await = Some(active_turn);
 
-    session
+    let _ = session
         .notify_request_permissions_response(
             "missing",
             codex_protocol::request_permissions::RequestPermissionsResponse {
@@ -8385,9 +8379,10 @@ async fn request_permissions_emits_event_when_granular_policy_allows_requests() 
     let turn_cwd = turn_context.cwd.clone();
     assert_eq!(request.cwd, Some(turn_cwd.into()));
 
-    session
+    let effective_response = session
         .notify_request_permissions_response(&request.call_id, expected_response.clone())
         .await;
+    assert_eq!(effective_response, Some(expected_response.clone()));
 
     let response = tokio::time::timeout(StdDuration::from_secs(1), handle)
         .await
@@ -8431,6 +8426,39 @@ async fn request_permissions_refuses_new_live_review_requirement_for_bound_step(
     let model = step_context.settings.model_info.slug.clone();
     let environment_id = test_environment_id(&turn_context).to_string();
 
+    let pending = tokio::spawn({
+        let session = Arc::clone(&session);
+        let step_context = Arc::clone(&step_context);
+        let environment_id = environment_id.clone();
+        async move {
+            session
+                .request_permissions_for_environment(
+                    &step_context,
+                    "pending-before-refresh".to_string(),
+                    PreparedPermissionRequest {
+                        environment_id,
+                        reason: None,
+                        permissions: RequestPermissionProfile {
+                            network: Some(codex_protocol::models::NetworkPermissions {
+                                enabled: Some(true),
+                            }),
+                            ..Default::default()
+                        },
+                    },
+                    CancellationToken::new(),
+                )
+                .await
+        }
+    });
+    let request_event = tokio::time::timeout(StdDuration::from_secs(1), rx.recv())
+        .await
+        .expect("request_permissions event timed out")
+        .expect("request_permissions event missing");
+    let EventMsg::RequestPermissions(request) = request_event.msg else {
+        panic!("expected request_permissions event");
+    };
+    assert_eq!(request.call_id, "pending-before-refresh");
+
     let original = session.get_config().await;
     assert!(
         !original
@@ -8471,6 +8499,26 @@ async fn request_permissions_refuses_new_live_review_requirement_for_bound_step(
             .requirements()
             .auto_review_required_for_model(&model)
     );
+
+    let effective_response = session
+        .notify_request_permissions_response(
+            &request.call_id,
+            codex_protocol::request_permissions::RequestPermissionsResponse {
+                permissions: request.permissions,
+                scope: PermissionGrantScope::Session,
+                strict_auto_review: false,
+            },
+        )
+        .await;
+    assert_eq!(effective_response, None);
+    let pending_result = tokio::time::timeout(StdDuration::from_secs(1), pending)
+        .await
+        .expect("pending request_permissions timed out")
+        .expect("pending request_permissions join error");
+    let Err(FunctionCallError::RespondToModel(message)) = pending_result else {
+        panic!("expected pending request_permissions to fail");
+    };
+    assert_eq!(message, "automatic approval review is unavailable");
 
     let cancelled = CancellationToken::new();
     cancelled.cancel();
@@ -8616,7 +8664,7 @@ async fn request_permissions_tool_refuses_strict_grants_and_preserves_cancellati
     };
     let environment_id = request.environment_id.expect("request environment");
     let expected_error = if let Some(scope) = scope {
-        session
+        let effective_response = session
             .notify_request_permissions_response(
                 &request.call_id,
                 codex_protocol::request_permissions::RequestPermissionsResponse {
@@ -8626,6 +8674,7 @@ async fn request_permissions_tool_refuses_strict_grants_and_preserves_cancellati
                 },
             )
             .await;
+        assert_eq!(effective_response, None);
         "strict automatic review is unavailable; permission grant was not applied"
     } else {
         if close_sender {
@@ -8778,7 +8827,7 @@ async fn request_permissions_tool_resolves_legacy_paths_against_selected_environ
     assert_eq!(request.reason.as_deref(), Some("need write"));
     assert_eq!(request.permissions, expected_permissions);
 
-    session
+    let _ = session
         .notify_request_permissions_response(
             &request.call_id,
             codex_protocol::request_permissions::RequestPermissionsResponse {
@@ -8921,7 +8970,7 @@ async fn request_permissions_response_materializes_session_cwd_grants_before_rec
     let request_cwd =
         PathUri::try_from(request.cwd.clone().expect("request cwd")).expect("request cwd URI");
 
-    session
+    let effective_response = session
         .notify_request_permissions_response(
             &request.call_id,
             codex_protocol::request_permissions::RequestPermissionsResponse {
@@ -8944,6 +8993,7 @@ async fn request_permissions_response_materializes_session_cwd_grants_before_rec
         scope: PermissionGrantScope::Session,
         strict_auto_review: false,
     };
+    assert_eq!(effective_response, Some(expected_response.clone()));
 
     let response = tokio::time::timeout(StdDuration::from_secs(1), handle)
         .await
@@ -10064,7 +10114,6 @@ where
         metrics_service_name: None,
         app_server_client_name: None,
         app_server_client_version: None,
-        trusted_guardian_reviewer: false,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
         history_mode: Default::default(),
@@ -13643,40 +13692,6 @@ async fn recovery_application_retains_live_recovery_until_durable_proof_returns(
     );
 }
 
-#[derive(Clone, Copy)]
-struct ExtensionInterruptedTask;
-
-impl SessionTask for ExtensionInterruptedTask {
-    fn kind(&self) -> TaskKind {
-        TaskKind::Regular
-    }
-
-    fn span_name(&self) -> &'static str {
-        "session_task.extension_interrupted"
-    }
-
-    async fn run(
-        self: Arc<Self>,
-        session: Arc<Session>,
-        ctx: Arc<TurnContext>,
-        _input: Vec<TurnInput>,
-        cancellation_token: CancellationToken,
-    ) -> SessionTaskResult {
-        session
-            .interrupt_turn_with_warning(
-                &ctx.sub_id,
-                EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                    message: "extension interrupted this turn".into(),
-                }),
-                /*error*/ None,
-            )
-            .await;
-
-        cancellation_token.cancelled().await;
-        Ok(None)
-    }
-}
-
 pub(super) struct HeldStepTask {
     pub(super) kind: TaskKind,
     pub(super) finish: Arc<Notify>,
@@ -14396,97 +14411,6 @@ async fn interrupting_compaction_fallback_retains_last_known_step_context() {
     );
     drop(release_fallback);
     server.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extension_interrupt_emits_thread_idle() {
-    struct ThreadIdleRecorder(async_channel::Sender<()>);
-
-    impl codex_extension_api::ThreadLifecycleContributor<crate::config::Config> for ThreadIdleRecorder {
-        fn on_thread_idle<'a>(
-            &'a self,
-            _input: codex_extension_api::ThreadIdleInput<'a>,
-        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
-            Box::pin(async move {
-                self.0.send(()).await.expect("idle receiver open");
-            })
-        }
-    }
-
-    let (mut session, turn_context) = make_session_and_context().await;
-    let (idle_tx, idle_rx) = async_channel::bounded(1);
-    let mut builder = codex_extension_api::ExtensionRegistryBuilder::<crate::config::Config>::new();
-    builder.thread_lifecycle_contributor(Arc::new(ThreadIdleRecorder(idle_tx)));
-    session.services.extensions = Arc::new(builder.build());
-
-    Arc::new(session)
-        .spawn_task(Arc::new(turn_context), Vec::new(), ExtensionInterruptedTask)
-        .await;
-
-    timeout(StdDuration::from_secs(5), idle_rx.recv())
-        .await
-        .expect("extension interrupt should emit thread idle lifecycle")
-        .expect("idle receiver open");
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn extension_interrupt_survives_the_calling_runtime() {
-    let (sess, tc, rx) = make_session_and_context_with_rx().await;
-    let input = vec![TurnInput::UserInput {
-        metadata: Default::default(),
-        content: vec![UserInput::Text {
-            text: "keep turn active for extension interruption".to_string(),
-            text_elements: Vec::new(),
-        }],
-        client_id: None,
-    }];
-    sess.spawn_task(
-        Arc::clone(&tc),
-        input,
-        NeverEndingTask {
-            kind: TaskKind::Regular,
-            listen_to_cancellation_token: true,
-        },
-    )
-    .await;
-
-    let session_for_review = Arc::clone(&sess);
-    let review_thread = std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .expect("helper review runtime");
-        runtime.block_on(async move {
-            session_for_review
-                .interrupt_turn_with_warning(
-                    &tc.sub_id,
-                    EventMsg::Warning(codex_protocol::protocol::WarningEvent {
-                        message: "extension interrupted this turn".into(),
-                    }),
-                    /*error*/ None,
-                )
-                .await;
-        });
-    });
-    review_thread.join().expect("helper review thread");
-
-    let mut observed = Vec::new();
-    let aborted = timeout(StdDuration::from_secs(5), async {
-        loop {
-            let event = rx.recv().await.expect("event");
-            if let EventMsg::TurnAborted(event) = &event.msg {
-                let event = event.clone();
-                observed.push(EventMsg::TurnAborted(event.clone()));
-                break event;
-            }
-            observed.push(event.msg);
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!("extension should interrupt the turn; observed events: {observed:?}")
-    });
-    assert_eq!(aborted.reason, TurnAbortReason::Interrupted);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -1542,6 +1542,99 @@ async fn cold_resume_workspace_roots_validate_foreign_startup_paths() -> Result<
     Ok(())
 }
 
+// Merge-safety anchor: reading legacy history must not checkpoint unavailable local defaults as saved selections.
+#[test_case(false, false; "allowed_default_checkpoints")]
+#[test_case(false, true; "automatic_reviewer_not_checkpointed")]
+#[test_case(true, false; "protected_model_not_checkpointed")]
+#[tokio::test]
+async fn legacy_resume_checkpoints_only_available_startup_settings(
+    protected_model: bool,
+    automatic_reviewer: bool,
+) -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    let model = if protected_model {
+        "protected-model"
+    } else {
+        "gpt-5.4"
+    };
+    let mut config = mock_responses_config(&server.uri()).with_model(model);
+    if automatic_reviewer {
+        config = config.with_root_config("approvals_reviewer = \"auto_review\"");
+    }
+    config.write(codex_home.path())?;
+    if protected_model {
+        std::fs::write(
+            codex_home.path().join("requirements.toml"),
+            "[auto_review]\nrequired_on_models = [\"protected-model\"]\n",
+        )?;
+    }
+    let thread_id = create_fake_rollout(
+        codex_home.path(),
+        "2025-01-05T12-00-00",
+        "2025-01-05T12:00:00Z",
+        "Saved history with no reviewer",
+        Some("mock_provider"),
+        /*git_info*/ None,
+    )?;
+    let path = rollout_path(codex_home.path(), "2025-01-05T12-00-00", &thread_id);
+    let before = std::fs::read_to_string(&path)?;
+    assert!(!before.contains("approvals_reviewer"));
+    assert!(!before.contains("thread_settings_applied"));
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let resume_id = mcp
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let resumed: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+    assert_eq!(resumed.thread.id, thread_id);
+    assert_eq!(resumed.model, model);
+    assert_eq!(
+        resumed.approvals_reviewer,
+        if automatic_reviewer {
+            ApprovalsReviewer::AutoReview
+        } else {
+            ApprovalsReviewer::User
+        }
+    );
+    if protected_model || automatic_reviewer {
+        let turn_id = mcp
+            .send_turn_start_request(TurnStartParams {
+                thread_id: thread_id.clone(),
+                input: vec![UserInput::Text {
+                    text: "must not run".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            })
+            .await?;
+        let error = timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.read_stream_until_error_message(RequestId::Integer(turn_id)),
+        )
+        .await??;
+        assert!(error.error.message.contains(if protected_model {
+            "requires automatic approval review"
+        } else {
+            "automatic approval review is unavailable"
+        }));
+    }
+    mcp.shutdown_gracefully().await?;
+    let after = std::fs::read_to_string(&path)?;
+    assert!(after.starts_with(&before));
+    assert_eq!(
+        after.matches("thread_settings_applied").count(),
+        usize::from(!protected_model && !automatic_reviewer)
+    );
+    Ok(())
+}
+
 // Merge-safety anchor: fixed-window resume retains a stored automatic reviewer without admitting unavailable live review.
 #[tokio::test]
 async fn windowed_resume_preserves_historical_reviewer_and_refuses_work() -> Result<()> {

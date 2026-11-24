@@ -172,14 +172,13 @@ impl fmt::Display for ProfileV2Name {
     }
 }
 
+// Merge-safety anchor: retained reviewer spellings do not restore a local automatic reviewer.
 #[derive(Deserialize, Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Display, TS)]
 #[strum(serialize_all = "snake_case")]
 #[ts(type = r#""user" | "auto_review" | "guardian_subagent""#)]
-/// Configures who approval requests are routed to for review. Examples
-/// include sandbox escapes, blocked network access, MCP approval prompts, and
-/// ARC escalations. Defaults to `user`. `auto_review` uses a carefully
-/// prompted subagent to gather relevant context and apply a risk-based
-/// decision framework before approving or denying the request.
+/// Selects the reviewer for escalated approval requests, including sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. The default is `user`.
+///
+/// `auto_review` and its legacy alias `guardian_subagent` remain recognized for historical and wire compatibility, but neither enables a local automatic reviewer. Attempts to use either for live review are rejected.
 pub enum ApprovalsReviewer {
     #[default]
     #[serde(rename = "user")]
@@ -197,7 +196,7 @@ impl JsonSchema for ApprovalsReviewer {
     fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
         string_enum_schema_with_description(
             &["user", "auto_review", "guardian_subagent"],
-            "Configures who approval requests are routed to for review. Examples include sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. Defaults to `user`. `auto_review` uses a carefully prompted subagent to gather relevant context and apply a risk-based decision framework before approving or denying the request. The legacy value `guardian_subagent` is accepted for compatibility.",
+            "Selects the reviewer for escalated approval requests, including sandbox escapes, blocked network access, MCP approval prompts, and ARC escalations. The default is `user`. `auto_review` and its legacy alias `guardian_subagent` remain recognized for historical and wire compatibility, but neither enables a local automatic reviewer. Attempts to use either for live review are rejected.",
         )
     }
 }

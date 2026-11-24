@@ -235,6 +235,7 @@ use crate::codex_thread::ThreadConfigSnapshot;
 #[cfg(test)]
 use crate::compact::collect_user_messages;
 use crate::config::Config;
+use crate::config::ConstraintError;
 use crate::config::ConstraintResult;
 use crate::config::PermissionProfileSnapshot;
 use crate::config::PermissionProfileState;
@@ -449,6 +450,12 @@ struct SessionSettingsEffects {
     windows_sandbox_changed: bool,
     mcp_inputs_changed: bool,
     credential_masking_warning: Option<&'static str>,
+}
+
+#[derive(Clone, Copy)]
+enum SettingsUpdateKind {
+    Live,
+    Reverted,
 }
 
 /// Whether reported usage updates the installed context baseline or only spending.
@@ -794,8 +801,6 @@ impl Session {
                 "No models are available. Set `model` explicitly or check your model catalog configuration.".to_string(),
             ));
         }
-        let trusted_guardian_reviewer = crate::guardian::is_basic_session_source(&session_source)
-            && !matches!(conversation_history, InitialHistory::Resumed(_));
         // Merge-safety anchor: resumed history remains inspectable, while fresh and forked sessions refuse before policy migration or publication.
         if !matches!(conversation_history, InitialHistory::Resumed(_)) {
             validate_live_approval_review(
@@ -1014,7 +1019,6 @@ impl Session {
             metrics_service_name,
             app_server_client_name: None,
             app_server_client_version: None,
-            trusted_guardian_reviewer,
             session_source,
             root_capabilities_restricted,
             history_mode,
@@ -1893,7 +1897,18 @@ impl Session {
                     Self::last_token_usage_record_from_rollout(&rollout_items);
 
                 let thread_id = self.thread_id();
-                let current_settings = self.thread_settings_snapshot().await;
+                let (current_settings, can_checkpoint) = {
+                    let state = self.state.lock().await;
+                    let configuration = &state.session_configuration;
+                    let requirements = configuration
+                        .original_config_do_not_use
+                        .config_layer_stack
+                        .requirements();
+                    (
+                        configuration.thread_settings_snapshot(&configuration.environments),
+                        configuration.step_settings.validate(requirements).is_ok(),
+                    )
+                };
                 let persisted_settings = rollout_items.iter().rev().find_map(|item| match item {
                     RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
                         if event.thread_id == Some(thread_id) =>
@@ -1902,8 +1917,8 @@ impl Session {
                     }
                     _ => None,
                 });
-                // Persist changed effective settings even when no turn follows the resume.
-                if persisted_settings != Some(&current_settings) {
+                // Merge-safety anchor: a metadata-only resume must not turn an unavailable startup default into historical fact.
+                if can_checkpoint && persisted_settings != Some(&current_settings) {
                     let _ = self
                         .persist_rollout_items(&[RolloutItem::EventMsg(
                             EventMsg::ThreadSettingsApplied(ThreadSettingsAppliedEvent {
@@ -2179,6 +2194,19 @@ impl Session {
         Ok(commit)
     }
 
+    pub(crate) async fn restore_reverted_settings(
+        &self,
+        updates: SessionSettingsUpdate,
+    ) -> ConstraintResult<SessionSettingsCommit> {
+        let Some(commit) = self
+            .update_settings_if_with_kind(updates, |_, _| true, SettingsUpdateKind::Reverted)
+            .await?
+        else {
+            unreachable!("unconditional reverted settings must commit");
+        };
+        Ok(commit)
+    }
+
     /// Evaluates the caller's synchronous predicate against the current configuration
     /// and validated candidate under the same state lock used for publication.
     /// This prevents a stale admission decision. Rejection has no settings or runtime
@@ -2191,13 +2219,32 @@ impl Session {
         updates: SessionSettingsUpdate,
         should_commit: impl FnOnce(&SessionConfiguration, &SessionConfiguration) -> bool + Send,
     ) -> ConstraintResult<Option<SessionSettingsCommit>> {
+        self.update_settings_if_with_kind(updates, should_commit, SettingsUpdateKind::Live)
+            .await
+    }
+
+    async fn update_settings_if_with_kind(
+        &self,
+        updates: SessionSettingsUpdate,
+        should_commit: impl FnOnce(&SessionConfiguration, &SessionConfiguration) -> bool + Send,
+        kind: SettingsUpdateKind,
+    ) -> ConstraintResult<Option<SessionSettingsCommit>> {
         // Merge-safety anchor: admission and fork-owned settings publication share the state lock; completion effects run only after acceptance.
         let effects = {
             let mut state = self.state.lock().await;
-            let mut updated = self
-                .apply_session_settings(&state.session_configuration, &updates)
-                .inspect_err(|err| warn!("rejected session settings update: {err}"))?;
-            if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
+            let mut updated = match kind {
+                SettingsUpdateKind::Live => {
+                    self.apply_session_settings(&state.session_configuration, &updates)
+                }
+                SettingsUpdateKind::Reverted => {
+                    Self::check_reverted_selection(&state.session_configuration, &updates)?;
+                    self.project_reverted_session_settings(&state.session_configuration, &updates)
+                }
+            }
+            .inspect_err(|err| warn!("rejected session settings update: {err}"))?;
+            if matches!(kind, SettingsUpdateKind::Live)
+                && let Some(catalog) = self.services.models_manager.refreshed_model_catalog()
+            {
                 model_catalog_settings::normalize(&mut updated.step_settings, &catalog);
             }
             if !should_commit(&state.session_configuration, &updated) {
@@ -2206,6 +2253,36 @@ impl Session {
             self.publish_settings(&mut state, updated)
         };
         Ok(Some(self.finish_settings_commit(effects).await))
+    }
+
+    fn check_reverted_selection(
+        current: &SessionConfiguration,
+        updates: &SessionSettingsUpdate,
+    ) -> ConstraintResult<()> {
+        let model = current.step_settings.collaboration_mode.model();
+        let captured_model = updates
+            .step_settings
+            .collaboration_mode
+            .as_ref()
+            .map(|mode| mode.model());
+        if captured_model != Some(model) {
+            return Err(ConstraintError::InvalidValue {
+                field_name: "reverted_model",
+                candidate: captured_model.unwrap_or("<missing>").to_string(),
+                allowed: format!("the preseeded model `{model}`"),
+                requirement_source: codex_config::RequirementSource::Unknown,
+            });
+        }
+        let reviewer = current.step_settings.approvals_reviewer;
+        if updates.step_settings.approvals_reviewer != Some(reviewer) {
+            return Err(ConstraintError::InvalidValue {
+                field_name: "reverted_approvals_reviewer",
+                candidate: format!("{:?}", updates.step_settings.approvals_reviewer),
+                allowed: format!("the preseeded reviewer `{reviewer:?}`"),
+                requirement_source: codex_config::RequirementSource::Unknown,
+            });
+        }
+        Ok(())
     }
 
     /// Publishes a validated candidate while the caller holds the session state lock.
@@ -2787,14 +2864,6 @@ impl Session {
             ));
     }
 
-    pub(crate) async fn is_private_guardian_reviewer(&self) -> bool {
-        self.state
-            .lock()
-            .await
-            .session_configuration
-            .trusted_guardian_reviewer
-    }
-
     pub(crate) async fn emit_turn_started(&self, turn_context: &TurnContext, task_kind: TaskKind) {
         if turn_context
             .extension_data
@@ -2850,24 +2919,6 @@ impl Session {
             id: turn_context.sub_id.clone(),
             msg,
         };
-        // Private reviewers have no app-server listener; publicly resumed Guardian threads do.
-        if matches!(
-            &turn_context.session_source,
-            SessionSource::SubAgent(SubAgentSource::Other(name))
-                if name == crate::guardian::GUARDIAN_REVIEWER_NAME
-        ) && self.services.analytics_events_client.is_enabled()
-            && turn_context.parent_thread_id.is_some()
-            && self
-                .state
-                .lock()
-                .await
-                .session_configuration
-                .trusted_guardian_reviewer
-        {
-            self.services
-                .analytics_events_client
-                .track_guardian_session_event(self.thread_id, &event);
-        }
         self.send_event_raw(event).await;
         self.maybe_notify_parent_of_terminal_turn(turn_context, &legacy_source)
             .await;
@@ -3051,9 +3102,6 @@ impl Session {
     }
 
     async fn send_event_raw_with_persistence(&self, mut event: Event, persist: bool) {
-        let flush_guardian_completion = persist
-            && matches!(event.msg, EventMsg::TurnComplete(_))
-            && self.is_private_guardian_reviewer().await;
         // Merge-safety anchor: source binding and final enqueue share the capture fence, including realtime effects. Producers can hold settings, SessionState, or ActiveTurn locks, so those locks must not be acquired beneath this fence.
         let _publication = self.event_publication.lock().await;
         let mut realtime_history = match &self.realtime_history {
@@ -3112,11 +3160,6 @@ impl Session {
             && let Err(error) = self.send_realtime_history_effects(&event.id, effects).await
         {
             warn!("failed to persist realtime history: {error}");
-        }
-        // Save the completed review and its terminal event together before the parent sees
-        // the decision. Turn completion skips its separate before/after barriers for this case.
-        if flush_guardian_completion && let Err(err) = self.flush_rollout().await {
-            warn!("failed to flush completed Guardian review: {err}");
         }
         self.deliver_event_raw(event).await;
     }
@@ -3651,7 +3694,7 @@ impl Session {
             biased;
             _ = cancellation_token.cancelled() => return Ok(None),
             result = self.check_action_approval_review(
-                &step_context.settings.model_info.slug,
+                Some(&step_context.settings.model_info.slug),
                 approval_policy,
                 step_context.settings.approvals_reviewer(),
             ) => result.map_err(|error| FunctionCallError::RespondToModel(error.to_string()))?,
@@ -3672,6 +3715,8 @@ impl Session {
                             tx_response,
                             requested_permissions: requested_permissions.clone(),
                             environment: environment.clone(),
+                            settings: Arc::clone(&step_context.settings),
+                            cancellation_token: cancellation_token.clone(),
                             turn_context: Arc::clone(turn_context),
                         },
                     )
@@ -3794,7 +3839,7 @@ impl Session {
         &self,
         call_id: &str,
         response: RequestPermissionsResponse,
-    ) {
+    ) -> Option<RequestPermissionsResponse> {
         let entry = {
             let mut active = self.active_turn.lock().await;
             match active.as_mut() {
@@ -3816,7 +3861,7 @@ impl Session {
                                 .to_string(),
                         )))
                         .ok();
-                    return;
+                    return None;
                 }
                 let sandbox_context = entry
                     .environment
@@ -3826,15 +3871,37 @@ impl Session {
                     response,
                     &sandbox_context.policy_context(),
                 );
+                // Merge-safety anchor: revalidate nonempty grants against live requirements using the issuing step before recording.
+                let review = if response.permissions.is_empty() {
+                    Ok(())
+                } else {
+                    self.check_action_approval_review(
+                        Some(&entry.settings.model_info.slug),
+                        entry.settings.approval_policy(),
+                        entry.settings.approvals_reviewer(),
+                    )
+                    .await
+                };
+                if entry.cancellation_token.is_cancelled() || entry.tx_response.is_closed() {
+                    return None;
+                }
+                if let Err(error) = review {
+                    let _ = entry
+                        .tx_response
+                        .send(Err(FunctionCallError::RespondToModel(error.to_string())));
+                    return None;
+                }
                 self.record_granted_request_permissions_for_turn(
                     &response,
                     &entry.environment.selection.environment_id,
                     &entry.turn_context,
                 );
-                entry.tx_response.send(Ok(response)).ok();
+                entry.tx_response.send(Ok(response.clone())).ok()?;
+                Some(response)
             }
             None => {
                 warn!("No pending request_permissions found for call_id: {call_id}");
+                None
             }
         }
     }

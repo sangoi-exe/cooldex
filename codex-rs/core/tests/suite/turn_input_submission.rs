@@ -384,6 +384,7 @@ async fn host_drain_allows_running_review_to_finish_its_delegate() -> anyhow::Re
     // The host already admitted the parent review; only its child start hits Core admission.
     test.codex
         .submit(Op::Review {
+            reply: None,
             review_request: ReviewRequest {
                 target: ReviewTarget::Custom {
                     instructions: "review these changes".to_string(),

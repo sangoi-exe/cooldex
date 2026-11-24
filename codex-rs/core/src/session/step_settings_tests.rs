@@ -154,7 +154,6 @@ async fn model_review_requirement_rejects_all_permission_profiles() {
         .features
         .enable(Feature::GuardianApproval)
         .unwrap();
-    configuration.trusted_guardian_reviewer = true;
     let mut requirements = configuration
         .original_config_do_not_use
         .config_layer_stack

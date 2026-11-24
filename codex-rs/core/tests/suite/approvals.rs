@@ -2259,6 +2259,214 @@ async fn approving_apply_patch_for_session_skips_future_prompts_for_same_file() 
 }
 
 #[cfg(unix)]
+#[test_case("exec_amendment"; "exec_amendment")]
+#[test_case("exec_session"; "exec_session")]
+#[test_case("patch_session"; "patch_session")]
+#[tokio::test(flavor = "current_thread")]
+async fn refreshed_review_requirement_prevents_pending_approval_effects(
+    scenario: &str,
+) -> Result<()> {
+    use codex_config::LoaderOverrides;
+    use codex_core::ConfigRefreshOutcome;
+    use codex_core::config::ConfigBuilder;
+
+    async fn refresh_review_requirement(test: &TestCodex, required: bool) -> Result<()> {
+        let model = &test.session_configured.model;
+        let requirements = if required {
+            format!("[auto_review]\nrequired_on_models = [\"{model}\"]\n")
+        } else {
+            String::new()
+        };
+        let current = test.codex.config().await;
+        let refreshed = ConfigBuilder::default()
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .codex_home(test.codex_home_path().to_path_buf())
+            .fallback_cwd(Some(test.config.cwd.to_path_buf()))
+            .cloud_config_bundle(
+                CloudConfigBundleFixture::loader_with_enterprise_requirement(requirements),
+            )
+            .build()
+            .await?;
+        assert_eq!(
+            test.codex.refresh_mcp_config(current, refreshed).await,
+            ConfigRefreshOutcome::Published
+        );
+        assert_eq!(
+            test.codex
+                .config()
+                .await
+                .config_layer_stack
+                .requirements()
+                .auto_review_required_for_model(model),
+            required
+        );
+        Ok(())
+    }
+
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let approval_policy = AskForApproval::UnlessTrusted;
+    let is_patch = scenario == "patch_session";
+    let sandbox_policy = if is_patch {
+        SandboxPolicy::DangerFullAccess
+    } else {
+        SandboxPolicy::new_workspace_write_policy()
+    };
+    let sandbox_policy_for_config = sandbox_policy.clone();
+    let mut builder = test_codex()
+        .with_model("gpt-5.5")
+        .with_config(move |config| {
+            config.permissions.approval_policy = Constrained::allow_any(approval_policy);
+            config
+                .set_legacy_sandbox_policy(sandbox_policy_for_config)
+                .expect("set sandbox policy");
+            config.approvals_reviewer = ApprovalsReviewer::User;
+        });
+    let test = builder.build(&server).await?;
+    let command = "touch pending-live-review.txt";
+    let exec_marker = test.cwd.path().join("pending-live-review.txt");
+    let (patch_marker, patch_path) =
+        TargetPath::OutsideWorkspace("pending-live-review-patch.txt").resolve_for_patch(&test);
+    let patch = build_add_file_patch(&patch_path, "not approved");
+    let make_event = |call_id| -> Result<Value> {
+        if is_patch {
+            Ok(ev_apply_patch_custom_tool_call(call_id, &patch))
+        } else {
+            shell_event(call_id, command, 30_000, SandboxPermissions::UseDefault)
+        }
+    };
+
+    let _ = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-pending-review-1"),
+            make_event("pending-review-1")?,
+            ev_completed("resp-pending-review-1"),
+        ]),
+    )
+    .await;
+    submit_turn(
+        &test,
+        "pending approval",
+        approval_policy,
+        sandbox_policy.clone(),
+    )
+    .await?;
+    let approval_id = if is_patch {
+        expect_patch_approval(&test, "pending-review-1")
+            .await
+            .call_id
+    } else {
+        let approval = expect_exec_approval(&test, command).await;
+        if scenario == "exec_amendment" {
+            assert_eq!(
+                approval.proposed_execpolicy_amendment,
+                Some(ExecPolicyAmendment::new(vec![
+                    "touch".to_string(),
+                    "pending-live-review.txt".to_string(),
+                ]))
+            );
+        }
+        approval.effective_approval_id()
+    };
+    refresh_review_requirement(&test, true).await?;
+    let decision = if scenario == "exec_amendment" {
+        ReviewDecision::ApprovedExecpolicyAmendment {
+            proposed_execpolicy_amendment: ExecPolicyAmendment::new(vec![
+                "touch".to_string(),
+                "pending-live-review.txt".to_string(),
+            ]),
+        }
+    } else {
+        ReviewDecision::ApprovedForSession
+    };
+    test.codex
+        .submit(if is_patch {
+            Op::PatchApproval {
+                id: approval_id,
+                decision,
+            }
+        } else {
+            Op::ExecApproval {
+                id: approval_id,
+                turn_id: None,
+                decision,
+            }
+        })
+        .await?;
+    let EventMsg::TurnComplete(completed) = wait_for_event_with_timeout(
+        &test.codex,
+        |event| matches!(event, EventMsg::TurnComplete(_)),
+        Duration::from_secs(15),
+    )
+    .await
+    else {
+        unreachable!("waited for turn completion")
+    };
+    assert!(
+        completed
+            .error
+            .expect("refreshed review must stop sampling")
+            .message
+            .contains("requires automatic approval review")
+    );
+    assert!(!exec_marker.exists());
+    assert!(!patch_marker.exists());
+    let policy_path = test.home.path().join("rules").join("default.rules");
+    if policy_path.exists() {
+        assert!(!fs::read_to_string(policy_path)?.contains("pending-live-review.txt"));
+    }
+
+    // Remove the restriction so a repeated action tests the actual persisted authority.
+    refresh_review_requirement(&test, false).await?;
+    let _ = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_response_created("resp-pending-review-2"),
+            make_event("pending-review-2")?,
+            ev_completed("resp-pending-review-2"),
+        ]),
+    )
+    .await;
+    let _ = mount_sse_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("msg-pending-review", "done"),
+            ev_completed("resp-pending-review-3"),
+        ]),
+    )
+    .await;
+    submit_turn(&test, "repeat approval", approval_policy, sandbox_policy).await?;
+    let approval_id = if is_patch {
+        expect_patch_approval(&test, "pending-review-2")
+            .await
+            .call_id
+    } else {
+        expect_exec_approval(&test, command)
+            .await
+            .effective_approval_id()
+    };
+    test.codex
+        .submit(if is_patch {
+            Op::PatchApproval {
+                id: approval_id,
+                decision: ReviewDecision::denied("test denial"),
+            }
+        } else {
+            Op::ExecApproval {
+                id: approval_id,
+                turn_id: None,
+                decision: ReviewDecision::denied("test denial"),
+            }
+        })
+        .await?;
+    wait_for_completion(&test).await;
+    assert!(!exec_marker.exists());
+    assert!(!patch_marker.exists());
+    Ok(())
+}
+
+#[cfg(unix)]
 #[test_case(true, None; "absent_heading_preserves_original_notice")]
 #[test_case(true, Some("Permission rule remembered"); "catalog_notice_with_full_permissions")]
 #[test_case(false, Some("Permission rule remembered"); "catalog_notice_with_permissions_omitted")]

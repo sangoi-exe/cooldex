@@ -8,11 +8,6 @@ use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::input_text;
 use serde_json::json;
 
-use crate::ContextSection;
-use crate::SectionContributor;
-use crate::SectionError;
-use crate::SectionInput;
-use crate::SectionScope;
 use crate::truncate_text as truncate_entry;
 
 const MAX_TRUSTED_TOOL_CONTEXT_TOKENS: usize = 512;
@@ -92,18 +87,6 @@ impl std::fmt::Debug for TrustedTool {
         formatter
             .debug_struct("TrustedTool")
             .finish_non_exhaustive()
-    }
-}
-
-pub(crate) struct TrustedToolSection;
-
-impl SectionContributor for TrustedToolSection {
-    fn scope(&self) -> SectionScope {
-        SectionScope::AsyncOnly
-    }
-
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError> {
-        Ok(input.trusted_tool.cloned().map(ContextSection::TrustedTool))
     }
 }
 

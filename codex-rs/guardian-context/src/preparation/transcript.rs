@@ -437,25 +437,6 @@ impl HeartbeatReferences {
     }
 }
 
-/// Runs over the complete collected transcript so delta references keep their old targets.
-pub(super) fn prepare_sync_heartbeats(context: &mut crate::CollectedContext) {
-    for section in &mut context.sections {
-        let crate::ContextSection::ConversationTranscript { items } = section else {
-            continue;
-        };
-        let mut references = HeartbeatReferences::default();
-        for (index, entry) in items.iter_mut().enumerate() {
-            let crate::TranscriptContent::ScheduledMessage(message) = &mut entry.content else {
-                continue;
-            };
-            if references.prepare(message.heartbeat.as_ref(), &mut message.text, index + 1) {
-                entry.retained_source = None;
-            }
-            entry.content = crate::TranscriptContent::Text(std::mem::take(&mut message.text));
-        }
-    }
-}
-
 #[cfg(test)]
 #[path = "transcript_tests.rs"]
 mod tests;

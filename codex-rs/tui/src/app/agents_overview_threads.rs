@@ -81,6 +81,21 @@ impl App {
     }
 
     pub(super) fn track_agents_overview_notification(&mut self, notification: &ServerNotification) {
+        self.track_agents_overview_notification_inner(notification, /*replay*/ false);
+    }
+
+    pub(super) fn replay_agents_overview_notification(
+        &mut self,
+        notification: &ServerNotification,
+    ) {
+        self.track_agents_overview_notification_inner(notification, /*replay*/ true);
+    }
+
+    fn track_agents_overview_notification_inner(
+        &mut self,
+        notification: &ServerNotification,
+        replay: bool,
+    ) {
         let ServerNotificationThreadTarget::Thread(thread_id) =
             server_notification_thread_target(notification)
         else {
@@ -94,6 +109,16 @@ impl App {
                 | ServerNotification::ThreadDeleted(_)
         ) {
             self.agents_overview.blank_sessions.remove(&thread_id);
+        }
+        // Refresh replay must not confirm or invalidate a newer live selection.
+        if !replay
+            && !self.thread_event_channels.contains_key(&thread_id)
+            && self.primary_thread_id.is_some()
+            && self.primary_thread_id != Some(thread_id)
+            && !self.abandoned_side_threads.contains(&thread_id)
+            && let ServerNotification::ThreadSettingsUpdated(settings) = notification
+        {
+            self.confirm_requested_permission_profile(thread_id, &settings.thread_settings);
         }
         self.track_agents_overview_activity(thread_id, notification);
         let thread = self
@@ -176,24 +201,35 @@ impl App {
                 }
             }
             ServerNotification::ThreadSettingsUpdated(settings) => {
-                if !self.pending_server_profiles.contains_key(&thread_id)
+                if !replay
                     && !self
                         .agents_overview
                         .requested_permission_profiles
                         .contains_key(&thread_id)
-                    && self
+                {
+                    if let Some(selection) = self
                         .agents_overview
                         .selected_permission_profiles
-                        .get(&thread_id)
-                        != settings
-                            .thread_settings
-                            .active_permission_profile
-                            .as_ref()
-                            .map(|profile| &profile.id)
-                {
-                    self.agents_overview
-                        .selected_permission_profiles
-                        .remove(&thread_id);
+                        .get_mut(&thread_id)
+                    {
+                        if Some(&selection.profile_id)
+                            != settings
+                                .thread_settings
+                                .active_permission_profile
+                                .as_ref()
+                                .map(|profile| &profile.id)
+                        {
+                            self.agents_overview
+                                .selected_permission_profiles
+                                .remove(&thread_id);
+                        } else {
+                            selection.approvals_reviewer =
+                                selection.approvals_reviewer.filter(|reviewer| {
+                                    *reviewer
+                                        == settings.thread_settings.approvals_reviewer.to_core()
+                                });
+                        }
+                    }
                 }
                 if let Some(thread) = thread {
                     thread.cwd.clone_from(&settings.thread_settings.cwd);

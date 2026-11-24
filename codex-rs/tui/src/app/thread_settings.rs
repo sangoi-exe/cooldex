@@ -147,6 +147,32 @@ impl App {
         }
     }
 
+    pub(super) async fn sync_confirmed_default_model_to_cached_session(
+        &mut self,
+        thread_id: ThreadId,
+        model: &str,
+        effort: &Option<codex_protocol::openai_models::ReasoningEffort>,
+    ) {
+        let update = |session: &mut ThreadSessionState| {
+            session.model = model.to_string();
+            session.reasoning_effort = effort.clone();
+        };
+        if let Some(blank) = self.agents_overview.blank_sessions.get_mut(&thread_id) {
+            update(&mut blank.session);
+        }
+        if self.primary_thread_id == Some(thread_id)
+            && let Some(session) = self.primary_session_configured.as_mut()
+        {
+            update(session);
+        }
+        if let Some(channel) = self.thread_event_channels.get(&thread_id) {
+            let mut store = channel.store.lock().await;
+            if let Some(session) = store.session.as_mut() {
+                update(session);
+            }
+        }
+    }
+
     pub(super) async fn send_thread_settings_update(
         &mut self,
         app_server: &mut AppServerSession,
@@ -161,11 +187,6 @@ impl App {
             || params.approvals_reviewer.is_some()
             || params.sandbox_policy.is_some()
             || params.permissions.is_some();
-        if changes_permissions
-            && thread_id.is_some_and(|id| self.pending_server_profiles.contains_key(&id))
-        {
-            return false;
-        }
         match app_server.thread_settings_update(params).await {
             Ok(settings_updated) => {
                 if settings_updated

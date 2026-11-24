@@ -1,27 +1,7 @@
-//! Shared context sections for synchronous Guardian review and asynchronous scoring.
-//!
-//! Transcript collection and bounded host-owned history are also available directly,
-//! without section composition.
-//! Contributor failures abort collection without returning partial context.
-//! Sections preserve source-specific evidence and share prompt framing, while
-//! profiles retain the consumer-specific transcript policy. Shared full/delta selection
-//! proposes cursors; hosts own their admission, compaction and request lifecycles.
-//! JSON records cache their rendering and shared-estimator cost through admission.
-//! Line mode admits rendered text to preserve its existing whole-entry truncation.
-//! Registered contributors declare their scope once and are collected only for
-//! matching context consumers. History and collection settings are borrowed for
-//! each request so the default registry can be reused without retaining state.
-
-use std::sync::Arc;
-use std::sync::LazyLock;
+//! Guardian history projections, transcript collection, and bounded evidence helpers.
+// Merge-safety anchor: retain history and root projections without restoring the retired Guardian evaluator registry.
 
 use codex_protocol::models::ResponseItem;
-
-use authorization::RootConversationSection;
-use authorization::TrustedUserAnswersSection;
-use retained_instructions::RetainedUserInstructionsSection;
-use sender_user_messages::SenderUserMessagesSection;
-use transcript::ConversationTranscriptSection;
 
 mod native_tool_call;
 
@@ -64,7 +44,6 @@ pub use verified_answers::render_verified_answer;
 pub use verified_answers::render_verified_answers;
 
 mod retained_instructions;
-mod sender_user_messages;
 pub use retained_instructions::RetainedInstructionItem;
 pub use retained_instructions::retained_assistant_message;
 
@@ -106,12 +85,6 @@ pub use composition::MAX_TEXT_PART_ESTIMATED_TOKENS;
 pub use composition::PreparedTranscript;
 pub use preparation::ContextBudgeting;
 pub use preparation::ContextProfile;
-pub use preparation::SyncImagePreparer;
-pub use preparation::SyncPreparation;
-pub use preparation::prepare_sync_context;
-pub use preparation::prepare_sync_context_with_facts;
-pub use preparation::prepare_sync_delivery;
-pub use preparation::prepare_sync_images;
 pub use preparation::root::PreparedRootContext;
 pub use preparation::root::prepare_root_context;
 mod authorization;
@@ -158,64 +131,9 @@ pub enum ContextTarget {
     Async,
 }
 
-/// Consumers to which a context section contributes.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SectionScope {
-    /// Include the section in both synchronous review and asynchronous scoring.
-    Shared,
-    /// Include the section only in synchronous review.
-    SyncOnly,
-    /// Include the section only in asynchronous scoring.
-    AsyncOnly,
-}
-
-impl SectionScope {
-    /// Whether this section is included for the requested context consumer.
-    pub fn includes(self, target: ContextTarget) -> bool {
-        match self {
-            Self::Shared => true,
-            Self::SyncOnly => matches!(target, ContextTarget::Sync),
-            Self::AsyncOnly => matches!(target, ContextTarget::Async),
-        }
-    }
-}
-
-/// Borrowed host inputs available while one Guardian context section is built.
-#[derive(Clone, Copy)]
-pub struct SectionInput<'a> {
-    /// Consumer for which the host is collecting context sections.
-    pub target: ContextTarget,
-    /// Parent conversation history available to this contribution.
-    pub history: &'a dyn SectionHistory,
-    /// Evidence sources and per-entry limits for this collection.
-    pub transcript: &'a ConversationTranscriptConfig,
-    /// Bounded root evidence resolved by the host; empty when not applicable.
-    pub root_conversation: &'a [GuardianRootMessage],
-    /// Sync originals retained until request preparation; preferred over the bounded view.
-    pub root_conversation_candidates: Option<&'a RootConversationInput>,
-    /// Role-labeled sync answer candidates or already-bounded answers from other consumers.
-    pub trusted_user_answers: &'a [TrustedUserAnswer],
-    /// Exact action JSON; sync composition bounds the reason and descriptions.
-    pub planned_action: Option<&'a PlannedAction>,
-    /// Sync-only restrictions resolved from the parent execution environment.
-    pub permissions: Option<&'a PermissionContext>,
-    /// Size-validated, host-attested reviews selected against the action's authorization snapshot.
-    pub previous_reviews: Option<&'a PreviousReviews>,
-    /// Metadata verified by the host for the exact action being classified.
-    pub trusted_tool: Option<&'a TrustedTool>,
-    /// Current-turn and delegated skill paths verified and bounded by the host.
-    pub trusted_skill_paths: &'a [String],
-    /// Optional consumer image policy; no history images are added implicitly.
-    pub images: Option<TranscriptImageInput<'a>>,
-    /// Sync-only frozen REPL snapshot selected by the host's delivery cursor.
-    pub node_repl: Option<&'a NodeReplContext<'a>>,
-}
-
 /// Supplies repeatable, zero-copy access to a host-owned conversation snapshot.
 ///
-/// Implementations return a fresh iterator for every call so independently
-/// registered contributors can inspect the same history without cloning its
-/// response items or taking ownership away from the host.
+/// Implementations return a fresh iterator for every call without cloning response items or taking ownership away from the host.
 pub trait SectionHistory: Send + Sync {
     /// Returns borrowed response items in their original conversation order.
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_>;
@@ -233,27 +151,6 @@ pub trait SectionHistory: Send + Sync {
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
         None
     }
-
-    /// Renders an original complete assistant message without request-size selection.
-    /// Sync preparation applies admission after collection; hosts preserve their fragment boundary.
-    fn render_original_assistant(
-        &self,
-        message: &codex_history::RetainedUserMessage,
-    ) -> Option<GuardianRootMessage> {
-        message
-            .complete
-            .then(|| GuardianRootMessage::Assistant(message.text.clone()))
-    }
-
-    /// Renders one bounded retained assistant message through the host's
-    /// contextual-fragment boundary. Hosts with no fragment layer use the
-    /// shared role-labeled rendering while preserving the same size limit.
-    fn render_retained_assistant(
-        &self,
-        message: &codex_history::RetainedUserMessage,
-    ) -> Option<GuardianRootMessage> {
-        retained_assistant_message(message)
-    }
 }
 
 impl SectionHistory for Vec<ResponseItem> {
@@ -268,26 +165,6 @@ impl<const LENGTH: usize> SectionHistory for [ResponseItem; LENGTH] {
     }
 }
 
-/// Supplies one independently scoped section to Guardian context assembly.
-///
-/// Implementations declare whether they apply to synchronous review,
-/// asynchronous scoring, or both. The registry filters contributors by scope
-/// before invoking them. Contributors distinguish sections that do not apply
-/// from required evidence that could not be collected.
-/// Keep request-specific settings and history in [`SectionInput`] so the same
-/// contributor can serve concurrent reviews without retaining stale state.
-pub trait SectionContributor: Send + Sync {
-    /// Guardian consumers that should receive this contribution.
-    fn scope(&self) -> SectionScope;
-
-    /// Builds this section using the host's current conversation snapshot.
-    ///
-    /// Return `Ok(None)` only when this section is optional or does not apply.
-    /// Missing required evidence must return `Err`; callers must not review a
-    /// partial context as though collection succeeded.
-    fn contribute(&self, input: &SectionInput<'_>) -> Result<Option<ContextSection>, SectionError>;
-}
-
 /// A section could not provide the evidence needed for a valid review context.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SectionError {
@@ -295,8 +172,6 @@ pub enum SectionError {
     ConflictingNativeMessage,
     /// Configured reservations must neither overcommit nor underfill the nominal budget.
     SectionMinimumTotalMismatch { total: u128 },
-    /// Evidence required by this contributor for the current input is missing.
-    MissingRequiredEvidence { section: &'static str },
     /// A section cannot be delivered by the requested consumer.
     UnsupportedDelivery { section: &'static str },
     /// Supplied evidence exceeds the section's count or rendered-size limit.
@@ -313,9 +188,6 @@ impl std::fmt::Display for SectionError {
             Self::ConflictingNativeMessage => {
                 formatter.write_str("conflicting native messages or tool calls share an ID")
             }
-            Self::MissingRequiredEvidence { section } => {
-                write!(formatter, "missing required evidence for section {section}")
-            }
             Self::UnsupportedDelivery { section } => {
                 write!(formatter, "unsupported delivery for section {section}")
             }
@@ -327,65 +199,3 @@ impl std::fmt::Display for SectionError {
 }
 
 impl std::error::Error for SectionError {}
-
-/// Ordered collection of independently scoped Guardian section contributors.
-#[derive(Clone, Default)]
-pub struct SectionRegistry {
-    contributors: Vec<Arc<dyn SectionContributor>>,
-}
-
-/// Shared, process-lifetime registry of built-in Guardian sections.
-///
-/// Contributors store no conversation or configuration state. Each collection
-/// borrows the current history and settings from [`SectionInput`], so callers
-/// can reuse this registry across threads, model changes, and review targets.
-pub fn default_registry() -> &'static SectionRegistry {
-    static REGISTRY: LazyLock<SectionRegistry> = LazyLock::new(|| {
-        let mut registry = SectionRegistry::default();
-        registry.register(reviews::PreviousReviewsSection);
-        registry.register(trusted_tool::TrustedToolSection);
-        registry.register(trusted_skills::TrustedSkillsSection);
-        registry.register(RootConversationSection);
-        registry.register(SenderUserMessagesSection);
-        registry.register(RetainedUserInstructionsSection);
-        registry.register(TrustedUserAnswersSection);
-        registry.register(ConversationTranscriptSection);
-        registry.register(images::TranscriptImagesSection);
-        registry.register(node_repl::NodeReplEvidenceSection);
-        registry.register(permissions::PermissionContextSection);
-        registry.register(action::PlannedActionSection(SectionScope::Shared));
-        registry.register(action::PlannedActionSection(SectionScope::SyncOnly));
-        registry
-    });
-    &REGISTRY
-}
-
-impl SectionRegistry {
-    /// Adds a contributor to the end of the section collection order.
-    pub fn register(&mut self, contributor: impl SectionContributor + 'static) {
-        self.contributors.push(Arc::new(contributor));
-    }
-
-    /// Collects evidence for host transcript selection and shared composition.
-    pub fn prepare(&self, input: &SectionInput<'_>) -> Result<CollectedContext, SectionError> {
-        Ok(CollectedContext {
-            sections: self.collect(input)?,
-        })
-    }
-
-    /// Collects applicable sections in their original registration order.
-    ///
-    /// Stops at the first error without returning any partial context. The host
-    /// decides whether to fall back to synchronous review or deny approval.
-    pub fn collect(&self, input: &SectionInput<'_>) -> Result<Vec<ContextSection>, SectionError> {
-        self.contributors
-            .iter()
-            .filter(|contributor| contributor.scope().includes(input.target))
-            .filter_map(|contributor| contributor.contribute(input).transpose())
-            .collect()
-    }
-}
-
-#[cfg(test)]
-#[path = "registry_tests.rs"]
-mod registry_tests;

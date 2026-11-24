@@ -151,7 +151,6 @@ impl App {
                 tracing::warn!("failed to unsubscribe thread {thread_id}: {err}");
             }
             self.abort_thread_event_listener(thread_id);
-            self.pending_server_profiles.remove(&thread_id);
         }
     }
 }

@@ -419,6 +419,7 @@ async fn background_network_approval_uses_current_turn_and_original_execution(
     }
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: permission_call_id.to_string(),
             response: RequestPermissionsResponse {
                 permissions: request.permissions,

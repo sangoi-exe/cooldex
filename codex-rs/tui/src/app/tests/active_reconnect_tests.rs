@@ -369,7 +369,6 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                     .is_none()
             );
         }
-        assert!(app.pending_server_profiles.is_empty());
         assert!(app.agents_overview.requested_permission_profiles.is_empty());
         if pending_profile {
             assert_eq!(
@@ -560,8 +559,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
 }
 
 #[tokio::test]
-async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permissions() -> Result<()>
-{
+async fn reconnect_restores_offscreen_profile_before_submitting_turn() -> Result<()> {
     let (mut app, mut events, _) = make_test_app_with_channels().await;
     let primary = ThreadId::new();
     let displayed = ThreadId::new();
@@ -601,16 +599,6 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
             app.chat_widget.handle_thread_session(session);
         }
     }
-    app.pending_server_profiles.insert(
-        primary,
-        PermissionProfileSelection {
-            profile_id: "server-only".into(),
-            approval_policy: None,
-            approvals_reviewer: None,
-            display_label: "server-only".into(),
-        },
-    );
-
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     app.app_server_target = AppServerTarget::Remote {
         endpoint: crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?,
@@ -690,13 +678,10 @@ async fn reconnect_reconciles_offscreen_pending_profile_before_restoring_permiss
         CODEX_CLI_VERSION,
     )
     .await?;
-    assert!(app.pending_server_profiles.contains_key(&primary));
-
     app.select_agent_thread(&mut tui, &mut session, primary)
         .await?;
     assert_eq!(session.thread_history_window(primary), Some(window));
     assert!(!app.thread_unavailable(primary));
-    assert!(!app.pending_server_profiles.contains_key(&primary));
     assert_eq!(
         app.chat_widget
             .config_ref()

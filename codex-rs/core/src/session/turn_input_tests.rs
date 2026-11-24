@@ -1384,20 +1384,12 @@ async fn admission_revalidates_constraints_before_committing(kind: TurnStartKind
         panic!("unexpected commit-time error: {error}");
     };
     assert_eq!(message, &expected_message);
-    let errors: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
         .filter(|event| event.id == submission_id)
-        .map(|event| match event.msg {
-            EventMsg::Error(error) => error,
-            other => panic!("unexpected rejected-turn event: {other:?}"),
-        })
         .collect();
-    assert_eq!(
-        errors,
-        vec![ErrorEvent {
-            misalignment: None,
-            message: expected_message,
-            codex_error_info: Some(CodexErrorInfo::BadRequest),
-        }]
+    assert!(
+        events.is_empty(),
+        "unexpected rejected-turn events: {events:?}"
     );
     assert_eq!(session.thread_settings_snapshot().await, desired_settings);
     assert!(session.active_turn.lock().await.is_none());
@@ -1436,11 +1428,10 @@ async fn live_admission_rejects_retained_automatic_reviewer(kind: TurnStartKind)
         .await
         .err()
         .expect("live work must reject the retained automatic reviewer");
-    assert!(
-        error
-            .to_string()
-            .contains("automatic approval review is unavailable")
-    );
+    let CodexErrorDetails::InvalidRequest(message) = error.details() else {
+        panic!("unexpected live-admission error: {error}");
+    };
+    assert!(message.contains("automatic approval review is unavailable"));
     assert_eq!(session.thread_settings_snapshot().await, settings);
     assert_eq!(
         session.services.turn_environments.selections(),
@@ -1451,8 +1442,8 @@ async fn live_admission_rejects_retained_automatic_reviewer(kind: TurnStartKind)
         .filter(|event| event.id == "unavailable-live-review")
         .collect();
     assert!(
-        matches!(events.as_slice(), [Event { msg: EventMsg::Error(error), .. }]
-        if error.message.contains("automatic approval review is unavailable"))
+        events.is_empty(),
+        "unexpected rejected-turn events: {events:?}"
     );
 }
 
@@ -1601,6 +1592,7 @@ async fn unavailable_shell_review_and_idle_injection_report_without_starting_wor
             target: codex_protocol::protocol::ReviewTarget::UncommittedChanges,
             user_facing_hint: None,
         },
+        /*reply*/ None,
     )
     .await;
     let input = vec![TurnInput::ResponseItem(

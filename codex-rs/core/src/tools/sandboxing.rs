@@ -67,14 +67,15 @@ impl ApprovalStore {
 /// There will be one key in most cases, but apply_patch can modify multiple files at once.
 ///
 /// - If all keys are already approved for session, we skip prompting.
-/// - If the user approves for session, we store the decision for each key individually
-///   so future requests touching any subset can also skip prompting.
+/// - If the user approves for session and caching is still allowed, we store the decision
+///   for each key individually so future requests touching any subset can also skip prompting.
 pub(crate) async fn with_cached_approval<K, F, Fut>(
     services: &SessionServices,
     // Name of the tool, used for metrics collection.
     tool_name: &str,
     keys: Vec<K>,
     fetch: F,
+    can_cache: impl Future<Output = bool>,
 ) -> ReviewDecision
 where
     K: Serialize,
@@ -107,7 +108,8 @@ where
         ],
     );
 
-    if matches!(decision, ReviewDecision::ApprovedForSession) {
+    // Merge-safety anchor: a fetched approval cannot populate the cache after live review requirements revoke it.
+    if matches!(decision, ReviewDecision::ApprovedForSession) && can_cache.await {
         let mut store = services.tool_approvals.lock().await;
         for key in keys {
             store.put(key, ReviewDecision::ApprovedForSession);

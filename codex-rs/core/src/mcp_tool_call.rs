@@ -1659,7 +1659,7 @@ async fn maybe_request_mcp_tool_approval(
     // Merge-safety anchor: even a no-checkpoint MCP shortcut honors live managed model requirements.
     if let Err(error) = sess
         .check_action_approval_review(
-            &step_context.settings.model_info.slug,
+            Some(&step_context.settings.model_info.slug),
             config.approval_policy.value(),
             reviewer,
         )

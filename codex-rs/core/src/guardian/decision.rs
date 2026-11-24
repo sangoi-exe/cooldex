@@ -3,16 +3,17 @@
 use codex_protocol::protocol::ReviewDecision;
 use tokio_util::sync::CancellationToken;
 
+use super::GuardianApprovalRequest;
 use super::GuardianReviewContext;
-use super::runtime::ReviewAction;
 use super::runtime::validate;
 use crate::session::session::Session;
 
+// Merge-safety anchor: Full Access alone prepares and validates the bound action; ordinary user routing must not restore the retired evaluator.
 /// `None` requests the existing user flow; it is never an implicit approval here.
 pub(crate) async fn independent_approval_decision(
     session: &Session,
     context: &GuardianReviewContext,
-    request: &ReviewAction,
+    request: impl FnOnce() -> std::io::Result<GuardianApprovalRequest>,
     external_cancel: Option<&CancellationToken>,
 ) -> Option<ReviewDecision> {
     let (_, history_reset) = session.history_reset().await;
@@ -21,15 +22,10 @@ pub(crate) async fn independent_approval_decision(
         context.approval_policy,
         &turn.config.permissions.effective_permission_profile(),
     ) {
-        Some(match validate(request, context) {
+        Some(match validate(request(), context) {
             Ok(_) => ReviewDecision::Approved,
             Err(decision) => decision,
         })
-    } else if request.action.is_err() {
-        // An unrenderable action was already refused; do not replace that refusal with a prompt.
-        Some(ReviewDecision::denied(
-            "automatic approval review could not prepare the action",
-        ))
     } else {
         None
     };

@@ -26,6 +26,7 @@ use crate::function_tool::FunctionCallError;
 use crate::session::TurnInput;
 use crate::session::TurnInputQueue;
 use crate::session::step_context::StepContext;
+use crate::session::step_settings::ResolvedStepSettings;
 use crate::session::turn_context::TurnContext;
 use crate::session::turn_context::TurnEnvironment;
 use crate::tasks::AnySessionTask;
@@ -159,6 +160,9 @@ pub(crate) struct PendingRequestPermissions {
     pub(crate) tx_response: oneshot::Sender<Result<RequestPermissionsResponse, FunctionCallError>>,
     pub(crate) requested_permissions: RequestPermissionProfile,
     pub(crate) environment: TurnEnvironment,
+    /// Merge-safety anchor: pending grants retain their issuing step and waiter cancellation.
+    pub(crate) settings: Arc<ResolvedStepSettings>,
+    pub(crate) cancellation_token: CancellationToken,
     /// Background cells can request permissions after a different turn becomes active.
     pub(crate) turn_context: Arc<TurnContext>,
 }

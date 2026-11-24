@@ -20,6 +20,7 @@ use codex_extension_api::ModelResponseStream;
 use codex_extension_api::ResponseEvent;
 use codex_features::Feature;
 use codex_otel::auth_storage::AuthStorageOriginator;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::ResponseItem;
@@ -246,7 +247,11 @@ impl SampleTask {
             }),
         ))
         .await
-        .map_err(|error| internal_error(format!("sample fork failed: {error}")))?;
+        // Merge-safety anchor: a refused sample fork remains a client-visible invalid request.
+        .map_err(|error| match error.details() {
+            CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
+            _ => internal_error(format!("sample fork failed: {error}")),
+        })?;
         let (sender, mut receiver) = oneshot::channel();
         samples
             .captures

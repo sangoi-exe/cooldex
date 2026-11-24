@@ -267,6 +267,7 @@ async fn approved_folder_write_request_permissions_unblocks_later_exec_without_s
     );
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: RequestPermissionsResponse {
                 permissions: normalized_requested_permissions,
@@ -389,6 +390,7 @@ async fn approved_folder_write_request_permissions_unblocks_later_apply_patch() 
     );
     test.codex
         .submit(Op::RequestPermissionsResponse {
+            reply: None,
             id: "permissions-call".to_string(),
             response: RequestPermissionsResponse {
                 permissions: normalized_requested_permissions,

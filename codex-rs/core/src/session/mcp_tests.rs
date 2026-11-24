@@ -25,13 +25,81 @@ impl crate::tasks::SessionTask for PendingMcpTestTask {
     }
 }
 
-#[tokio::test]
-async fn sender_positive_checks_live_managed_requirement_for_issuing_model() {
+async fn refresh_review_requirements(
+    session: &Session,
+    protected_models: &[&str],
+    require_automatic_reviewer: bool,
+) {
     use codex_config::ConfigLayerStack;
+    use codex_config::Constrained;
+    use codex_config::ConstrainedWithSource;
     use codex_config::RequirementSource;
     use codex_config::Sourced;
 
-    let (session, turn, _events) = crate::session::tests::make_session_and_context_with_rx().await;
+    let original = session.get_config().await;
+    let mut next_config = original.as_ref().clone();
+    let mut requirements = next_config.config_layer_stack.requirements().clone();
+    let protected_models: Vec<String> = protected_models
+        .iter()
+        .map(|model| (*model).to_string())
+        .collect();
+    requirements.auto_review_required_models = Some(Sourced::new(
+        protected_models.iter().cloned().collect(),
+        RequirementSource::Unknown,
+    ));
+    let mut requirements_toml = next_config.config_layer_stack.requirements_toml().clone();
+    requirements_toml.auto_review = Some(codex_config::AutoReviewRequirementsToml {
+        required_on_models: Some(protected_models),
+        ..Default::default()
+    });
+    if require_automatic_reviewer {
+        requirements.approvals_reviewer = ConstrainedWithSource::new(
+            Constrained::allow_only(ApprovalsReviewer::AutoReview),
+            Some(RequirementSource::Unknown),
+        );
+        requirements_toml.allowed_approvals_reviewers = Some(vec![ApprovalsReviewer::AutoReview]);
+    }
+    next_config.config_layer_stack = ConfigLayerStack::new(
+        next_config
+            .config_layer_stack
+            .all_layers_low_to_high()
+            .cloned()
+            .collect(),
+        requirements,
+        requirements_toml,
+    )
+    .unwrap();
+    assert_eq!(
+        session.refresh_mcp_config(original, next_config).await,
+        crate::ConfigRefreshOutcome::Published
+    );
+}
+
+#[tokio::test]
+async fn mcp_approval_checks_live_requirements_for_bound_and_unbound_issuers() {
+    let (session, turn, _events) =
+        crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            |config| {
+                config
+                    .permissions
+                    .approval_policy
+                    .set(AskForApproval::OnRequest)
+                    .unwrap();
+                config
+                    .permissions
+                    .set_permission_profile(PermissionProfile::read_only())
+                    .unwrap();
+                config.approvals_reviewer = ApprovalsReviewer::User;
+            },
+        )
+        .await;
+    let later_turn = session
+        .new_turn_with_default_settings("later-turn".to_string(), Default::default())
+        .await
+        .unwrap();
+    let later_model = later_turn.model_info().slug.clone();
     session
         .spawn_task(Arc::clone(&turn), Vec::new(), PendingMcpTestTask)
         .await;
@@ -59,69 +127,170 @@ async fn sender_positive_checks_live_managed_requirement_for_issuing_model() {
         }),
         auto_accept_without_approval: true,
     };
-    assert_eq!(
-        review_mcp_elicitation(Arc::clone(&session), request.clone())
-            .await
-            .unwrap(),
-        None
-    );
-
-    let original = session.get_config().await;
-    let mut next_config = original.as_ref().clone();
-    let mut requirements = next_config.config_layer_stack.requirements().clone();
-    requirements.auto_review_required_models = Some(Sourced::new(
-        std::collections::BTreeSet::from(["issuing-mcp-model".to_string()]),
-        RequirementSource::Unknown,
-    ));
-    let mut requirements_toml = next_config.config_layer_stack.requirements_toml().clone();
-    requirements_toml.auto_review = Some(codex_config::AutoReviewRequirementsToml {
-        required_on_models: Some(vec!["issuing-mcp-model".to_string()]),
-        ..Default::default()
-    });
-    next_config.config_layer_stack = ConfigLayerStack::new(
-        next_config
-            .config_layer_stack
-            .all_layers_low_to_high()
-            .cloned()
-            .collect(),
-        requirements,
-        requirements_toml,
+    let mut declared = request.clone();
+    declared.auto_accept_without_approval = false;
+    let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+        meta: Some(meta),
+        requested_schema,
+        ..
+    }) = &mut declared.elicitation
+    else {
+        unreachable!();
+    };
+    meta.0
+        .0
+        .insert("codex_request_type".to_string(), json!("approval_request"));
+    *requested_schema = serde_json::from_value(
+        json!({"type": "object", "properties": {"answer": {"type": "string"}}}),
     )
     .unwrap();
-    assert_eq!(
-        session.refresh_mcp_config(original, next_config).await,
-        crate::ConfigRefreshOutcome::Published
-    );
-
     let mut unbound = request.clone();
     unbound.server_name = "other-server".to_string();
+    let mut unbound_declared = declared.clone();
+    unbound_declared.server_name = "other-server".to_string();
+
+    assert!(session.services.mcp_runtime.current_config().is_none());
     assert_eq!(
-        review_mcp_elicitation(Arc::clone(&session), unbound)
+        review_mcp_elicitation(Arc::clone(&session), request.clone())
             .await
             .unwrap(),
         None
     );
     assert_eq!(
-        review_mcp_elicitation(Arc::clone(&session), request.clone())
+        review_mcp_elicitation(Arc::clone(&session), declared.clone())
             .await
             .unwrap(),
-        Some(ElicitationResponse {
-            action: ElicitationAction::Decline,
-            content: None,
-            meta: Some(json!({"message": "automatic approval review is unavailable"})),
-        })
+        None
+    );
+
+    let unavailable = Some(ElicitationResponse {
+        action: ElicitationAction::Decline,
+        content: None,
+        meta: Some(json!({"message": "automatic approval review is unavailable"})),
+    });
+    refresh_review_requirements(&session, &["issuing-mcp-model"], false).await;
+    // The live managed requirements apply even before an MCP config is installed.
+    assert!(session.services.mcp_runtime.current_config().is_none());
+    for input in [&request, &declared] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            unavailable
+        );
+    }
+    for input in [&unbound, &unbound_declared] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    session.refresh_mcp_if_dirty().await;
+    assert!(session.services.mcp_runtime.current_config().is_some());
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    for input in [&request, &declared] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            unavailable
+        );
+    }
+    session
+        .spawn_task(later_turn, Vec::new(), PendingMcpTestTask)
+        .await;
+    assert_eq!(
+        review_mcp_elicitation(Arc::clone(&session), declared.clone())
+            .await
+            .unwrap(),
+        unavailable
+    );
+
+    // Neither an unmatched ID nor the retained issuer may inherit a later model.
+    refresh_review_requirements(&session, &[&later_model], false).await;
+    session.refresh_mcp_if_dirty().await;
+    for input in [&request, &declared, &unbound, &unbound_declared] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    let automatic_context = Arc::new(crate::mcp_tool_call::McpToolApprovalContext {
+        metadata: Default::default(),
+        review_context: context.review_context.clone(),
+        mcp_approvals_reviewer_override: Some(ApprovalsReviewer::AutoReview),
+    });
+    session.mcp_tool_approval_metadata.lock().unwrap().insert(
+        ("server".to_string(), "automatic-call".to_string()),
+        Arc::downgrade(&automatic_context),
+    );
+    let mut automatic_declared = declared.clone();
+    let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+        meta: Some(meta),
+        ..
+    }) = &mut automatic_declared.elicitation
+    else {
+        unreachable!();
+    };
+    meta.0
+        .0
+        .insert("callId".to_string(), json!("automatic-call"));
+    assert_eq!(
+        review_mcp_elicitation(Arc::clone(&session), automatic_declared.clone())
+            .await
+            .unwrap(),
+        unavailable
     );
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
     assert_eq!(
-        review_mcp_elicitation(Arc::clone(&session), request)
+        review_mcp_elicitation(Arc::clone(&session), automatic_declared.clone())
             .await
             .unwrap(),
-        Some(ElicitationResponse {
-            action: ElicitationAction::Decline,
-            content: None,
-            meta: Some(json!({"message": "automatic approval review is unavailable"})),
-        })
+        unavailable
     );
+    assert_eq!(
+        review_mcp_elicitation(Arc::clone(&session), declared.clone())
+            .await
+            .unwrap(),
+        None
+    );
+
+    refresh_review_requirements(&session, &[], false).await;
+    session
+        .update_settings(crate::session::SessionSettingsUpdate {
+            step_settings: crate::session::step_settings::StepSettingsUpdate {
+                approval_policy: Some(AskForApproval::Never),
+                ..Default::default()
+            },
+            ..Default::default()
+        })
+        .await
+        .unwrap();
+    session.refresh_mcp_if_dirty().await;
+    for input in [&declared, &automatic_declared] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    refresh_review_requirements(&session, &[], true).await;
+    for input in [&request, &declared, &unbound, &unbound_declared] {
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), input.clone())
+                .await
+                .unwrap(),
+            unavailable
+        );
+    }
 }
 
 #[tokio::test]
@@ -238,6 +407,23 @@ async fn declared_approval_routes_by_reviewer_without_validating_the_form_for_a_
                 .unwrap(),
             expected
         );
+        let mut unbound_cua = cua.clone();
+        let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
+            meta: Some(meta),
+            ..
+        }) = &mut unbound_cua.elicitation
+        else {
+            unreachable!();
+        };
+        meta.0
+            .0
+            .insert("callId".to_string(), json!("unmatched-call"));
+        assert_eq!(
+            review_mcp_elicitation(Arc::clone(&session), unbound_cua.clone())
+                .await
+                .unwrap(),
+            expected
+        );
         for key in ["codex_sensitive_action", "codex_requires_user_input"] {
             let mut request = cua.clone();
             let Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
@@ -272,6 +458,19 @@ async fn declared_approval_routes_by_reviewer_without_validating_the_form_for_a_
                 .unwrap(),
             None
         );
+        if reviewer == ApprovalsReviewer::User {
+            refresh_review_requirements(&session, &[], true).await;
+            assert_eq!(
+                review_mcp_elicitation(Arc::clone(&session), unbound_cua)
+                    .await
+                    .unwrap(),
+                Some(ElicitationResponse {
+                    action: ElicitationAction::Decline,
+                    content: None,
+                    meta: Some(json!({"message": "automatic approval review is unavailable"})),
+                })
+            );
+        }
         session.abort_all_tasks(TurnAbortReason::Interrupted).await;
     }
 }

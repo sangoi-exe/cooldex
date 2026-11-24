@@ -69,8 +69,8 @@ pub(super) struct AgentsOverviewState {
     pub(super) selection_after_removal: Option<ThreadId>,
     pub(super) view_state:
         Arc<std::sync::Mutex<super::agents_overview_view::AgentsOverviewViewState>>,
-    /// Explicit permission-profile choices for new-session carryover, retained across navigation.
-    pub(super) selected_permission_profiles: HashMap<ThreadId, String>,
+    /// Merge-safety anchor: retain reviewer choice provenance with the selected profile across navigation.
+    pub(super) selected_permission_profiles: HashMap<ThreadId, PermissionProfileSelection>,
     /// Accepted menu requests; unchanged settings may never produce a notification.
     pub(super) requested_permission_profiles: HashMap<ThreadId, PermissionProfileSelection>,
     /// Keep new tasks subscribed and reusable until a first turn makes them resumable.
@@ -230,7 +230,7 @@ impl App {
                     }
                     continue;
                 }
-                self.track_agents_overview_notification(&notification);
+                self.replay_agents_overview_notification(&notification);
             }
         }
         if std::mem::take(&mut self.agents_overview.refresh_pending)
@@ -438,9 +438,6 @@ impl App {
                 state.completion = Some(crate::bottom_pane::ViewCompletion::Accepted);
             }
             self.chat_widget.pre_draw_tick();
-            return Ok((AppRunControl::Continue, None));
-        }
-        if self.reject_pending_permission_root_switch() {
             return Ok((AppRunControl::Continue, None));
         }
         if startup_draft.is_none() {
@@ -987,16 +984,6 @@ impl App {
         Option<PathBuf>,
         crate::config_update::ProjectTrustObservation,
     )> {
-        if self
-            .chat_widget
-            .thread_id()
-            .is_some_and(|thread_id| self.pending_server_profiles.contains_key(&thread_id))
-        {
-            self.add_agents_overview_error(
-                "Wait for permissions to update before starting a session.".into(),
-            );
-            return None;
-        }
         let remote = app_server.uses_remote_workspace();
         let remote_cwd = cwd
             .as_ref()
@@ -1055,6 +1042,7 @@ impl App {
                 self.agents_overview
                     .selected_permission_profiles
                     .get(&thread_id)
+                    .map(|selection| &selection.profile_id)
                     != profile
                         .active_permission_profile
                         .as_ref()

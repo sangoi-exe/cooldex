@@ -600,7 +600,6 @@ impl App {
             });
         self.abort_thread_event_listener(thread_id);
         self.thread_event_channels.remove(&thread_id);
-        self.pending_server_profiles.remove(&thread_id);
         self.agents_overview.activity.remove(&thread_id);
         self.side_threads.remove(&thread_id);
         self.side_companions.remove(&thread_id);
@@ -787,14 +786,6 @@ impl App {
             self.chat_widget.add_error_message(message.to_string());
             return Ok(AppRunControl::Continue);
         }
-        if self.pending_server_profiles.contains_key(&parent_thread_id) {
-            self.restore_side_user_message(user_message.take());
-            self.sync_side_thread_ui();
-            self.chat_widget
-                .add_error_message("Wait for permissions to update before forking.".into());
-            return Ok(AppRunControl::Continue);
-        }
-
         if let Some(side_thread_id) = self.side_thread_for_parent(parent_thread_id) {
             self.select_agent_thread(tui, app_server, side_thread_id)
                 .await?;
@@ -883,8 +874,8 @@ impl App {
                     return Ok(AppRunControl::Continue);
                 }
                 if self.active_thread_id == Some(child_thread_id) {
-                    if selected_profile.is_some() {
-                        self.adopt_inherited_server_selection();
+                    if let Some(selection) = &selected_profile {
+                        self.adopt_inherited_server_selection(selection);
                     }
                     if let Some(user_message) = user_message.take() {
                         let _ = self

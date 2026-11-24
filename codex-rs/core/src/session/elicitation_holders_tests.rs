@@ -195,7 +195,7 @@ async fn permission_request_holds_an_elicitation_until_response(capture: bool) {
 
     events.recv().await.expect("permission request event");
     wait_until_held(&mut pause_state).await;
-    session
+    let _ = session
         .notify_request_permissions_response(
             "call-1",
             RequestPermissionsResponse {

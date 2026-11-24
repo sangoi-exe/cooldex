@@ -1051,7 +1051,7 @@ See the Codex keymap documentation for supported actions and examples."
             runtime_approval_policy_override: None,
             runtime_approvals_reviewer_override: None,
             runtime_permission_profile_override: None,
-            pending_server_profiles: HashMap::new(),
+            pending_model_default_selection: None,
             file_search,
             enhanced_keys_supported,
             keymap: runtime_keymap,

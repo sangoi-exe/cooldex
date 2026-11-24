@@ -871,6 +871,8 @@ pub enum Op {
         id: String,
         /// User-granted permissions.
         response: RequestPermissionsResponse,
+        /// Merge-safety anchor: the internal receipt reports Core's accepted response, not raw input.
+        reply: Option<oneshot::Sender<Option<RequestPermissionsResponse>>>,
     },
 
     /// Resolve a dynamic tool call request.
@@ -913,7 +915,11 @@ pub enum Op {
             ReviewTarget::Custom { .. } => "custom",
         },
     )]
-    Review { review_request: ReviewRequest },
+    Review {
+        review_request: ReviewRequest,
+        /// Merge-safety anchor: the optional in-process reply reports admission errors instead of an error event.
+        reply: Option<oneshot::Sender<CodexResult<()>>>,
+    },
 
     /// Record that the user approved one retry of a concrete Guardian-denied action.
     // Assessment events are transient; retain the review identity when approving a retry.
