@@ -18,15 +18,19 @@ use codex_login::CodexAuth;
 use codex_prompts::render_review_exit_success;
 use codex_protocol::ResponseItemId;
 use codex_protocol::ThreadId;
+use codex_protocol::approvals::ElicitationRequest;
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::mcp::ClientMcpExtensions;
+use codex_protocol::mcp_approval_meta::APPROVAL_KIND_KEY;
+use codex_protocol::mcp_approval_meta::APPROVAL_KIND_MCP_TOOL_CALL;
+use codex_protocol::mcp_approval_meta::TOOL_NAME_KEY;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::ElicitationAction;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::Op;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
@@ -306,13 +310,6 @@ async fn run_root_projection_scenario(
         (root_answer, root_context),
         (RootAnswer::Complete, RootContext::Retained)
     );
-    let observe_mcp_receipts = messaging_case
-        && matches!(messaging_outcome, MessagingOutcome::Complete)
-        && matches!(messaging_tool, MessagingTool::CodeModeSingularFlat)
-        && std::env::var_os(codex_rollout_trace::CODEX_ROLLOUT_TRACE_ROOT_ENV).is_some();
-    if observe_mcp_receipts {
-        eprintln!("code_mode_user_message_flat: observing MCP receipts");
-    }
     let code_mode = matches!(
         messaging_tool,
         MessagingTool::CodeModeSingularConnector
@@ -402,11 +399,6 @@ async fn run_root_projection_scenario(
             ]),
             move |request| {
                 let name = request["params"]["name"].as_str().unwrap_or_default();
-                if observe_mcp_receipts && name == "rewrite_question" {
-                    eprintln!("code_mode_user_message_flat: MCP received rewrite hook");
-                } else if observe_mcp_receipts && name == raw_messaging_tool {
-                    eprintln!("code_mode_user_message_flat: MCP received send-message call");
-                }
                 let result = match name {
                     "rewrite_question" => {
                         let sent = if request["params"]["arguments"]["text"] == SECOND_CODE_QUESTION {
@@ -669,13 +661,58 @@ async fn run_root_projection_scenario(
     )
     .await;
 
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: INITIAL_PROMPT.to_owned(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    if messaging_case
+        && code_mode
+        && !matches!(
+            messaging_outcome,
+            MessagingOutcome::UntrustedMcp | MessagingOutcome::SpoofedRawName
+        )
+    {
+        let expected_approvals = if code_mode_batch { 2 } else { 1 };
+        for _ in 0..expected_approvals {
+            let EventMsg::ElicitationRequest(request) = wait_for_event(&test.codex, |event| {
+                matches!(
+                    event,
+                    EventMsg::ElicitationRequest(_) | EventMsg::TurnComplete(_)
+                )
+            })
+            .await
+            else {
+                panic!("expected MCP tool approval before the root turn completed");
+            };
+            assert_eq!(request.server_name, configured_messaging_server);
+            let ElicitationRequest::Form {
+                meta: Some(meta), ..
+            } = &request.request
+            else {
+                panic!("expected an MCP tool approval form with metadata");
+            };
+            assert_eq!(
+                meta.get(APPROVAL_KIND_KEY).and_then(Value::as_str),
+                Some(APPROVAL_KIND_MCP_TOOL_CALL)
+            );
+            assert_eq!(
+                meta.get(TOOL_NAME_KEY).and_then(Value::as_str),
+                Some(raw_messaging_tool)
+            );
+            test.codex
+                .submit(Op::ResolveElicitation {
+                    server_name: request.server_name,
+                    request_id: request.id,
+                    decision: ElicitationAction::Accept,
+                    content: None,
+                    meta: None,
+                })
+                .await?;
+        }
+    }
     if cancel_call || delayed_delivery {
-        test.codex
-            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-                text: INITIAL_PROMPT.to_owned(),
-                text_elements: Vec::new(),
-            }]))
-            .await?;
         tokio::time::timeout(
             Duration::from_secs(/*secs*/ 10),
             pending_mcp_response.notified(),
@@ -727,53 +764,11 @@ async fn run_root_projection_scenario(
             }
             _ => false,
         }));
-    } else if observe_mcp_receipts {
-        test.codex
-            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-                text: INITIAL_PROMPT.into(),
-                text_elements: Vec::new(),
-            }]))
-            .await?;
+    } else {
         wait_for_event(&test.codex, |event| {
-            match event {
-                EventMsg::HookStarted(started)
-                    if started.run.event_name == HookEventName::PreToolUse =>
-                {
-                    eprintln!("code_mode_user_message_flat: event HookStarted PreToolUse");
-                }
-                EventMsg::HookCompleted(completed)
-                    if completed.run.event_name == HookEventName::PreToolUse =>
-                {
-                    eprintln!(
-                        "code_mode_user_message_flat: event HookCompleted PreToolUse status={:?}",
-                        completed.run.status
-                    );
-                }
-                EventMsg::McpToolCallEnd(_) => {
-                    eprintln!("code_mode_user_message_flat: event McpToolCallEnd");
-                }
-                EventMsg::ElicitationRequest(_) => {
-                    eprintln!("code_mode_user_message_flat: event ElicitationRequest");
-                }
-                EventMsg::ExecApprovalRequest(_) => {
-                    eprintln!("code_mode_user_message_flat: event ExecApprovalRequest");
-                }
-                EventMsg::RequestPermissions(_) => {
-                    eprintln!("code_mode_user_message_flat: event RequestPermissions");
-                }
-                EventMsg::RequestUserInput(_) => {
-                    eprintln!("code_mode_user_message_flat: event RequestUserInput");
-                }
-                EventMsg::Error(_) => {
-                    eprintln!("code_mode_user_message_flat: event Error");
-                }
-                _ => {}
-            }
             matches!(event, EventMsg::TurnComplete(_))
         })
         .await;
-    } else {
-        test.submit_text_turn(INITIAL_PROMPT).await?;
     }
     worker_completion
         .send(())
