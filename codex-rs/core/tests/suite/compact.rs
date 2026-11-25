@@ -5483,7 +5483,7 @@ async fn auto_compact_allows_multiple_attempts_when_interleaved_with_other_turn_
     );
 }
 
-// Merge-safety anchor: frozen Default-mode settings survive an in-flight effort update and cold resume.
+// Merge-safety anchor: compaction persists frozen Default-mode turn settings separately from later live settings.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -5529,6 +5529,10 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         .with_config(move |config| {
             config
                 .features
+                .enable(Feature::DefaultModeRequestUserInput)
+                .expect("enable request_user_input in Default mode");
+            config
+                .features
                 .disable(Feature::MultiAgentV2)
                 .expect("disable override");
             config.agents_enabled = true;
@@ -5540,28 +5544,28 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         })
         .build_with_auto_env(&server)
         .await?;
+    let frozen_collaboration_mode = CollaborationMode {
+        mode: ModeKind::Default,
+        settings: Settings {
+            model: test.session_configured.model.clone(),
+            reasoning_effort: Some(ReasoningEffort::Low),
+            developer_instructions: Some("Preserve the compaction's current instructions.".into()),
+        },
+    };
     core_test_support::submit_thread_settings(
         &test.codex,
         ThreadSettingsOverrides {
-            collaboration_mode: Some(CollaborationMode {
-                mode: ModeKind::Default,
-                settings: Settings {
-                    model: test.session_configured.model.clone(),
-                    reasoning_effort: Some(ReasoningEffort::Low),
-                    developer_instructions: Some(
-                        "Preserve the compaction's current instructions.".into(),
-                    ),
-                },
-            }),
+            collaboration_mode: Some(frozen_collaboration_mode.clone()),
             ..Default::default()
         },
     )
     .await?;
-    // The resumed turn retains its frozen settings, even after an in-flight update.
-    let expected_settings = test.codex.thread_settings_snapshot().await;
+    let frozen_settings = test.codex.thread_settings_snapshot().await;
+    assert_eq!(frozen_settings.reasoning_effort, Some(ReasoningEffort::Low));
+    assert_eq!(frozen_settings.model, test.session_configured.model);
     assert_eq!(
-        expected_settings.reasoning_effort,
-        Some(ReasoningEffort::Low)
+        frozen_settings.collaboration_mode,
+        frozen_collaboration_mode
     );
     let codex_core::TurnInputSubmission::Started { turn_id, .. } = test
         .codex
@@ -5586,10 +5590,14 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         },
     )
     .await?;
-    assert_eq!(
-        test.codex.thread_settings_snapshot().await.reasoning_effort,
-        Some(ReasoningEffort::High)
-    );
+    let updated_settings = test.codex.thread_settings_snapshot().await;
+    let mut expected_updated_settings = frozen_settings.clone();
+    expected_updated_settings.reasoning_effort = Some(ReasoningEffort::High);
+    expected_updated_settings
+        .collaboration_mode
+        .settings
+        .reasoning_effort = Some(ReasoningEffort::High);
+    assert_eq!(updated_settings, expected_updated_settings);
     test.codex.checkpoint_thread_settings().await?;
     test.codex
         .submit(Op::UserInputAnswer {
@@ -5625,13 +5633,28 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
     let [
         RolloutItem::SessionMeta(meta),
         RolloutItem::Compacted(compacted),
+        RolloutItem::WorldState(_),
+        RolloutItem::TurnContext(saved_turn),
+        RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(saved_settings)),
         ..,
     ] = context.items.as_slice()
     else {
-        panic!("bounded resume should start with session metadata and the compaction");
+        panic!("bounded resume should include the compaction and its companion records");
     };
     assert_eq!(meta.meta.multi_agent_version, None);
     assert!(compacted.resume_metadata.is_some());
+    assert_eq!(saved_turn.turn_id.as_deref(), Some(turn_id.as_str()));
+    assert_eq!(saved_turn.model, frozen_settings.model);
+    assert_eq!(saved_turn.effort, Some(ReasoningEffort::Low));
+    assert_eq!(
+        saved_turn.collaboration_mode.as_ref(),
+        Some(&frozen_collaboration_mode)
+    );
+    assert_eq!(
+        saved_settings.thread_id,
+        Some(test.session_configured.thread_id)
+    );
+    assert_eq!(saved_settings.thread_settings, updated_settings);
     let replacement_len = compacted
         .replacement_history
         .as_ref()
@@ -5642,6 +5665,16 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         CodexAuth::from_api_key("test"),
         test.config.codex_home.to_path_buf(),
     );
+    let resume_model = test.config.model.clone().expect("resume model");
+    let resume_effort = test.config.model_reasoning_effort.clone();
+    let mut expected_resume_settings = updated_settings.clone();
+    expected_resume_settings.model = resume_model.clone();
+    expected_resume_settings.reasoning_effort = resume_effort.clone();
+    expected_resume_settings.collaboration_mode.settings.model = resume_model;
+    expected_resume_settings
+        .collaboration_mode
+        .settings
+        .reasoning_effort = resume_effort;
     let resumed = test
         .thread_manager
         .resume_thread_with_history(
@@ -5659,7 +5692,7 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         .await?;
     assert_eq!(
         resumed.thread.thread_settings_snapshot().await,
-        expected_settings
+        expected_resume_settings
     );
     assert_eq!(
         resumed.thread.multi_agent_version(),

@@ -1526,6 +1526,8 @@ async fn astra_omits_disabled_executor_and_plugin_skills_from_model_context(
     }
 
     let server = start_mock_server().await;
+    let home = Arc::new(TempDir::new()?);
+    codex_config::set_user_plugin_enabled(home.path(), "plugin-skills".to_string(), true).await?;
     let skill_files_dir = TempDir::new()?;
     let skill_files = fs::canonicalize(skill_files_dir.path())?;
     let skill_root = skill_files.join("skills");
@@ -1619,11 +1621,13 @@ async fn astra_omits_disabled_executor_and_plugin_skills_from_model_context(
     .await;
     let test = test_codex()
         .with_model("gpt-6-astra")
+        .with_home(home)
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_extensions(Arc::new(extensions.build()))
         .with_config(configure_scenario_catalog)
         .build(&server)
         .await?;
+    assert!(test.config.plugins.allows_plugin("plugin-skills"));
     let skill_root = PathUri::from_host_native_path(skill_root)?;
     let other_skill_root = PathUri::from_host_native_path(other_skill_root)?;
     let skill_files = PathUri::from_host_native_path(skill_files)?
@@ -1692,7 +1696,7 @@ async fn astra_omits_disabled_executor_and_plugin_skills_from_model_context(
         let mut next_config = (*current_config).clone();
         next_config.config_layer_stack = next_config.config_layer_stack.with_user_config(
             &next_config.codex_home.join("config.toml"),
-            toml::from_str("[plugins._default]\nenabled = false")?,
+            toml::from_str("[plugins.\"plugin-skills\"]\nenabled = false")?,
         )?;
         assert_eq!(
             thread
@@ -1700,6 +1704,7 @@ async fn astra_omits_disabled_executor_and_plugin_skills_from_model_context(
                 .await,
             codex_core::ConfigRefreshOutcome::Published
         );
+        assert!(!thread.config().await.plugins.allows_plugin("plugin-skills"));
     }
     // Refresh shared MCP for the new roots (there is no Apps server in this test), then
     // replace its plugin list before the next step captures it or needs another refresh.
@@ -2908,7 +2913,7 @@ name = "notes:summarize"
 enabled = true
 "#
     );
-    fs::write(home.path().join("config.toml"), &config)?;
+    fs::write(home.path().join("config.toml"), config)?;
     let lookup = r#"text(ALL_TOOLS.filter(({ name }) => name === "mcp__notes__echo").map(({ name }) => name));"#;
     let mock = mount_sse_sequence(
         &server,
@@ -2984,10 +2989,7 @@ enabled = true
         "Summarize team notes",
         "State the owner and date from the notes.",
     )?;
-    fs::write(
-        home.path().join("config.toml"),
-        format!("{config}\n[plugins.\"notes@test\"]\nenabled = true\n"),
-    )?;
+    codex_config::set_user_plugin_enabled(home.path(), "notes@test".to_string(), true).await?;
     test.codex.submit(Op::ReloadUserConfig).await?;
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![
@@ -3004,6 +3006,34 @@ enabled = true
     test.submit_text_turn("Use the Notes tool again to check that the kickoff is Friday.")
         .await?;
 
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 7);
+    for (request_index, call_id, expected) in [
+        (1, "before-lookup", "[]"),
+        (3, "after-lookup", "[\"mcp__notes__echo\"]"),
+        (4, "first-echo-call", "ECHOING: Mira owns the kickoff"),
+        (6, "second-echo-call", "ECHOING: The kickoff is Friday"),
+    ] {
+        let output = super::code_mode::custom_tool_output_last_non_empty_text(
+            &requests[request_index],
+            call_id,
+        );
+        assert_eq!(output.as_deref(), Some(expected), "output for {call_id}");
+    }
+    assert!(
+        requests[2]
+            .message_input_texts("developer")
+            .iter()
+            .any(|text| {
+                text.contains("notes:summarize") && text.contains("Summarize team notes")
+            })
+    );
+    assert!(requests[2].message_input_texts("user").iter().any(|text| {
+        text.contains("<skill>")
+            && text.contains("<name>notes:summarize</name>")
+            && text.contains("State the owner and date from the notes.")
+    }));
+
     let snapshot_name = if simplified_selection_hints {
         "astra_plugin_refresh_simplified_selection_hints_on"
     } else {
@@ -3013,7 +3043,7 @@ enabled = true
         snapshot_name,
         context_snapshot::format_request_history_snapshot(
             "Astra checks for Notes, refreshes its installed plugin without restarting, and uses the new skill and Code Mode MCP tool across turns.",
-            &mock.requests(),
+            &requests,
             &ContextSnapshotOptions::default().include_request_settings(),
         )
     );
