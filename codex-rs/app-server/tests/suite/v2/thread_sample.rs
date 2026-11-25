@@ -129,6 +129,76 @@ fn comparable_request(body: Value) -> Value {
     body
 }
 
+fn assert_sample_shares_parent_request(sample: Value, mut parent: Value, compact_parent: bool) {
+    let sample_items = sample["input"].as_array().expect("sample input");
+    let parent_items = parent["input"].as_array_mut().expect("parent input");
+    let has_kind = |item: &Value, kind: &str| {
+        item.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds")
+            .and_then(Value::as_array)
+            .is_some_and(|kinds| kinds.iter().any(|value| value.as_str() == Some(kind)))
+    };
+    let harness_message = |role: &str, content_type: &str, kind: &str, text: &str| {
+        json!({
+            "type": "message",
+            "role": role,
+            "content": [{"type": content_type, "text": text}],
+            "internal_chat_message_metadata_passthrough": {
+                "content_item_kinds": [kind],
+                "content_item_metadata": [{"provenance": {"type": "harness", "hook": false}}],
+            },
+        })
+    };
+
+    // Merge-safety anchor: this fixture's ephemeral sample lacks recall, and only its live compacted parent carries the synthesized handoff.
+    if compact_parent {
+        let recovery_index = parent_items
+            .iter()
+            .position(|item| has_kind(item, "compaction.post_compact_recovery"))
+            .expect("parent recovery");
+        let handoff_index = recovery_index
+            .checked_sub(1)
+            .expect("handoff before recovery");
+        assert_eq!(
+            parent_items[handoff_index],
+            harness_message(
+                "assistant",
+                "output_text",
+                "compaction.post_compact_handoff",
+                "<post_compact_handoff>\nresume from the compacted state\n</post_compact_handoff>",
+            )
+        );
+        parent_items.remove(handoff_index);
+    }
+    assert!(
+        !sample_items
+            .iter()
+            .any(|item| has_kind(item, "compaction.post_compact_handoff"))
+    );
+    assert!(
+        !parent_items
+            .iter()
+            .any(|item| has_kind(item, "compaction.post_compact_handoff"))
+    );
+
+    let recall_notice = harness_message(
+        "developer",
+        "input_text",
+        "tools.removed_definition",
+        "The following tools are no longer available. Do not call them:\n- functions.recall",
+    );
+    assert!(!parent_items.contains(&recall_notice));
+    let continuation_index = parent_items
+        .iter()
+        .rposition(|item| item["type"] == "message" && item["role"] == "user")
+        .expect("continuation");
+    assert_eq!(
+        parent_items[continuation_index]["content"],
+        json!([{"type": "input_text", "text": "Continue identically"}])
+    );
+    parent_items.insert(continuation_index, recall_notice);
+    assert_eq!(sample, parent);
+}
+
 async fn sample(
     client: &mut TestAppServer,
     params: ThreadSampleParams,
@@ -359,16 +429,6 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
     }
     let requests = mock.requests();
     assert_eq!(requests.len(), sample_index + 3);
-    if history_mode == ThreadHistoryMode::Legacy && parent_status == TurnStatus::Completed {
-        insta::assert_snapshot!(
-            "sample_inherits_parent_context",
-            context_snapshot::format_request_history_snapshot(
-                "A parent uses high effort with custom instructions, client tools, permission tools, and priority service. A medium-effort sample, prediction fork, and subsequent parent turn preserve the same request context and high request-effort baseline.",
-                &requests,
-                &ContextSnapshotOptions::default().include_request_settings(),
-            )
-        );
-    }
     if compact_parent {
         assert_eq!(
             requests[sample_index].inputs_of_type("compaction")[0]["encrypted_content"],
@@ -376,13 +436,15 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
         );
     }
     let prediction = &requests[sample_index];
+    let sample_request = comparable_request(prediction.body_json());
     assert_eq!(
-        comparable_request(prediction.body_json()),
+        sample_request,
         comparable_request(requests[sample_index + 1].body_json())
     );
-    assert_eq!(
-        comparable_request(prediction.body_json()),
-        comparable_request(requests[sample_index + 2].body_json())
+    assert_sample_shares_parent_request(
+        sample_request,
+        comparable_request(requests[sample_index + 2].body_json()),
+        compact_parent,
     );
     assert_eq!(prediction.body_json()["service_tier"], "priority");
     assert!(prediction.body_json().to_string().contains("parent_tool"));
@@ -412,6 +474,16 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
             .expect("parent turn metadata"),
     )?;
     assert!(parent_metadata.get("generation_trigger").is_none());
+    if history_mode == ThreadHistoryMode::Legacy && parent_status == TurnStatus::Completed {
+        insta::assert_snapshot!(
+            "sample_inherits_parent_context",
+            context_snapshot::format_request_history_snapshot(
+                "A parent uses high effort with custom instructions, client tools, permission tools, and priority service. A medium-effort sample and prediction fork share temporary context, while the subsequent persistent parent shares the remaining context and high request-effort baseline.",
+                &requests,
+                &ContextSnapshotOptions::default().include_request_settings(),
+            )
+        );
+    }
     Ok(())
 }
 
