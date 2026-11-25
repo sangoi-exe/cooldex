@@ -123,6 +123,8 @@ impl CodeModeService {
         })
     }
 
+    // Merge-safety anchor: the retired review delegate no longer needs this getter in production; the provider stays live.
+    #[cfg(test)]
     pub(crate) fn session_provider(&self) -> Arc<dyn CodeModeSessionProvider> {
         Arc::clone(&self.session_provider)
     }

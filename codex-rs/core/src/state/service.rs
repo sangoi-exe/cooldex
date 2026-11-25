@@ -5,7 +5,6 @@ use std::sync::Mutex as StdMutex;
 use crate::agent::api::AgentControl;
 use crate::agent::control::LocalAgentRuntime;
 use crate::agents_md_manager::AgentsMdManager;
-use crate::attestation::AttestationProvider;
 use crate::client::ModelClient;
 use crate::config::NetworkProxyAuditMetadata;
 use crate::config::StartedNetworkProxy;
@@ -97,7 +96,7 @@ pub(crate) struct SessionServices {
     pub(crate) live_thread: Option<LiveThread>,
     pub(crate) image_store: Arc<dyn AttachmentStore>,
     pub(crate) thread_store: Arc<dyn ThreadStore>,
-    pub(crate) attestation_provider: Option<Arc<dyn AttestationProvider>>,
+    // Merge-safety anchor: the retired review delegate does not own an attestation provider; the model client retains it.
     pub(crate) time_provider: Arc<dyn TimeProvider>,
     /// Session-scoped model client shared across turns.
     pub(crate) model_client: ModelClient,

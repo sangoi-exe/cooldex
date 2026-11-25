@@ -2237,7 +2237,6 @@ impl Session {
                 live_thread: live_thread.clone(),
                 image_store,
                 thread_store: Arc::clone(&thread_store),
-                attestation_provider: attestation_provider.clone(),
                 time_provider,
                 model_client,
                 executed_tool_calls: executed_tool_calls.clone(),
