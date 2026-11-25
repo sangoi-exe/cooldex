@@ -499,6 +499,13 @@ packages = ["codex-cloud-config"]
 surfaces = ["cli"]
 flags = ["runtime"]
 
+# Bundled templates are compiled by their package and consumed by prompts.
+[[path_rules]]
+patterns = ["codex-rs/collaboration-mode-templates/**"]
+packages = ["codex-collaboration-mode-templates", "codex-prompts"]
+surfaces = ["cli"]
+flags = ["runtime"]
+
 [[path_rules]]
 patterns = ["codex-rs/sandboxing/**"]
 packages = ["codex-sandboxing"]

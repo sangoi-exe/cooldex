@@ -61,6 +61,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-chatgpt": "chatgpt",
             "codex-cli": "cli",
             "codex-cloud-config": "cloud-config",
+            "codex-collaboration-mode-templates": "collaboration-mode-templates",
             "codex-config": "config",
             "codex-config-schema": "config-schema",
             "codex-core": "core",
@@ -105,6 +106,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-mxc-sandbox": "mxc-sandbox",
             "codex-otel-trace-websocket": "otel-trace-websocket",
             "codex-plugin-host": "plugin-host",
+            "codex-prompts": "prompts",
             "codex-protocol": "protocol",
             "codex-queue-extension": "ext/queue",
             "codex-realtime-webrtc": "realtime-webrtc",
@@ -169,6 +171,7 @@ class CargoValidateTests(unittest.TestCase):
                                 "codex-file-watcher",
                                 "codex-git-attribution",
                                 "codex-message-board",
+                                "codex-prompts",
                                 "codex-responses-api-proxy",
                                 "codex-runtime-agent-instance",
                                 "codex-utils-critical-path",
@@ -201,6 +204,7 @@ class CargoValidateTests(unittest.TestCase):
                     {"kind": ["test"], "test": True, "doctest": False},
                 ]
             elif package_name in {
+                "codex-collaboration-mode-templates",
                 "codex-guardian-v3",
                 "codex-test-binary-support",
                 "codex-utils-redacted-string",
@@ -2795,10 +2799,16 @@ class CargoValidateTests(unittest.TestCase):
         )
 
     def test_known_cli_fallback_roots_have_explicit_strict_rule(self) -> None:
+        template_path = "codex-rs/collaboration-mode-templates/templates/default.md"
+        template = self.repo_root / template_path
+        template.parent.mkdir(parents=True)
+        template.write_text("Default collaboration template\n")
         cases = (
             ("codex-attachment-store", "codex-rs/attachment-store/Cargo.toml"),
             ("codex-aws-auth", "codex-rs/aws-auth/Cargo.toml"),
             ("codex-build-info", "codex-rs/build-info/Cargo.toml"),
+            ("codex-collaboration-mode-templates", template_path),
+            ("codex-prompts", template_path),
             ("codex-code-mode-protocol", "codex-rs/code-mode-protocol/Cargo.toml"),
             (
                 "codex-exec-server-protocol",
@@ -2886,6 +2896,26 @@ class CargoValidateTests(unittest.TestCase):
                 self.assertEqual([], plan["warnings"])
                 self.assertIn(package, plan["selected_packages"])
                 self.assertIn("cli", plan["selected_surfaces"])
+                if file_path == template_path:
+                    self.assertEqual(
+                        ["codex-collaboration-mode-templates", "codex-prompts"],
+                        plan["selected_packages"],
+                    )
+                    windows_commands = [
+                        command
+                        for command in plan["commands"]  # type: ignore[index]
+                        if command["kind"] == "windows-nextest-packages"
+                    ]
+                    self.assertEqual(1, len(windows_commands))
+                    self.assertEqual(
+                        [
+                            "-p",
+                            "codex-collaboration-mode-templates",
+                            "-p",
+                            "codex-prompts",
+                        ],
+                        windows_commands[0]["argv"][-4:],
+                    )
                 self.assertIn(
                     [
                         "./scripts/cargo-guard.sh",
