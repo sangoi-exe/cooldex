@@ -7,13 +7,8 @@ pub fn without_update_plan_instructions(instructions: &str) -> String {
     let mut index = 0;
     while index < lines.len() {
         let line = lines[index].trim_end();
-        if matches!(
-            line,
-            "## Planning"
-                | "## `update_plan`"
-                | "## Plan tool"
-                | "## Plan Mode vs update_plan tool"
-        ) {
+        // Merge-safety anchor: filter ordinary checklist guidance, not retired Plan-mode text.
+        if matches!(line, "## Planning" | "## `update_plan`" | "## Plan tool") {
             let end = (index + 1..lines.len())
                 .find(|&next| lines[next].starts_with("# ") || lines[next].starts_with("## "))
                 .unwrap_or(lines.len());

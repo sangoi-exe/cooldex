@@ -69,11 +69,7 @@ fn call_output_content_and_success(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn request_user_input_round_trip_resolves_pending() -> anyhow::Result<()> {
-    request_user_input_round_trip_for_mode(ModeKind::Plan).await
-}
-
-async fn request_user_input_round_trip_for_mode(mode: ModeKind) -> anyhow::Result<()> {
+async fn request_user_input_round_trip_in_default_mode_with_feature() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -85,19 +81,16 @@ async fn request_user_input_round_trip_for_mode(mode: ModeKind) -> anyhow::Resul
         session_configured,
         ..
     } = builder
-        .with_config(move |config| {
-            if mode == ModeKind::Default {
-                config
-                    .features
-                    .enable(Feature::DefaultModeRequestUserInput)
-                    .expect("test config should allow feature update");
-            }
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::DefaultModeRequestUserInput)
+                .expect("test config should allow feature update");
         })
         .build(&server)
         .await?;
 
     let call_id = "user-input-call";
-    let expected_is_blocking = mode == ModeKind::Plan;
     let request_args = json!({
         "questions": [{
             "id": "confirm_path",
@@ -143,7 +136,7 @@ async fn request_user_input_round_trip_for_mode(mode: ModeKind) -> anyhow::Resul
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
                 collaboration_mode: Some(CollaborationMode {
-                    mode,
+                    mode: ModeKind::Default,
                     settings: Settings {
                         model: session_configured.model.clone(),
                         reasoning_effort: None,
@@ -162,7 +155,7 @@ async fn request_user_input_round_trip_for_mode(mode: ModeKind) -> anyhow::Resul
     .await;
     assert_eq!(request.call_id, call_id);
     assert_eq!(request.questions.len(), 1);
-    assert_eq!(request.is_blocking, expected_is_blocking);
+    assert!(!request.is_blocking);
     assert_eq!(request.auto_resolution_ms, None);
     assert_eq!(request.questions[0].is_other, true);
     assert!(
@@ -244,12 +237,15 @@ async fn request_user_input_interrupt_emits_deferred_token_count(
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
-    let TestCodex {
-        codex,
-        cwd,
-        session_configured,
-        ..
-    } = test_codex().build(&server).await?;
+    let TestCodex { codex, cwd, .. } = test_codex()
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::DefaultModeRequestUserInput)
+                .expect("test config should allow feature update");
+        })
+        .build(&server)
+        .await?;
 
     let call_id = "user-input-interrupt";
     let request_args = json!({
@@ -291,14 +287,6 @@ async fn request_user_input_interrupt_emits_deferred_token_count(
                 approval_policy: Some(AskForApproval::Never),
                 sandbox_policy: Some(sandbox_policy),
                 permission_profile,
-                collaboration_mode: Some(CollaborationMode {
-                    mode: ModeKind::Plan,
-                    settings: Settings {
-                        model: session_configured.model,
-                        reasoning_effort: None,
-                        developer_instructions: None,
-                    },
-                }),
                 ..Default::default()
             }),
         )
@@ -422,9 +410,4 @@ async fn request_user_input_rejected_in_default_mode_by_default() -> anyhow::Res
         },
     })
     .await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn request_user_input_round_trip_in_default_mode_with_feature() -> anyhow::Result<()> {
-    request_user_input_round_trip_for_mode(ModeKind::Default).await
 }

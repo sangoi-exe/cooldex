@@ -150,7 +150,7 @@ impl ChatWidget {
                 self.current_goal_status = None;
                 self.turn_lifecycle.goal_status_active_turn_started_at = None;
                 self.turn_lifecycle.budget_limited_turn_ids.clear();
-                self.update_collaboration_mode_indicator();
+                self.update_goal_status_indicator();
             }
         }
         if feature == Feature::MentionsV2 {
@@ -167,44 +167,14 @@ impl ChatWidget {
         self.refresh_status_surfaces();
     }
 
-    /// Override the reasoning effort used when Plan mode is active.
-    ///
-    /// When the active mask is already Plan, the override is applied immediately
-    /// so the footer reflects it without waiting for the next mode switch.
-    /// Passing `None` resets to the Plan-mode preset default.
-    pub(crate) fn set_plan_mode_reasoning_effort(&mut self, effort: Option<ReasoningEffortConfig>) {
-        self.config.plan_mode_reasoning_effort = effort.clone();
-        if self.collaboration_modes_enabled()
-            && let Some(mask) = self.active_collaboration_mask.as_mut()
-            && mask.mode == Some(ModeKind::Plan)
-        {
-            if let Some(effort) = effort {
-                mask.reasoning_effort = Some(Some(effort));
-            } else if let Some(plan_mask) =
-                collaboration_modes::plan_mask(self.model_catalog.as_ref())
-            {
-                mask.reasoning_effort = plan_mask.reasoning_effort;
-            }
-        }
-        self.refresh_model_dependent_surfaces();
-    }
-
-    /// Set the reasoning effort for the non-Plan collaboration mode.
-    ///
-    /// Does not touch the active Plan mask — Plan reasoning is controlled
-    /// exclusively by the Plan preset and `set_plan_mode_reasoning_effort`.
+    /// Set the reasoning effort for the current collaboration mode.
     pub(crate) fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffortConfig>) {
         self.current_collaboration_mode = self.current_collaboration_mode.with_updates(
             /*model*/ None,
             Some(effort.clone()),
             /*developer_instructions*/ None,
         );
-        if self.collaboration_modes_enabled()
-            && let Some(mask) = self.active_collaboration_mask.as_mut()
-            && mask.mode != Some(ModeKind::Plan)
-        {
-            // Generic "global default" updates should not mutate the active Plan mask.
-            // Plan reasoning is controlled by the Plan preset and Plan-only override updates.
+        if let Some(mask) = self.active_collaboration_mask.as_mut() {
             mask.reasoning_effort = Some(effort);
         }
         self.refresh_model_dependent_surfaces();
@@ -323,9 +293,7 @@ impl ChatWidget {
             /*effort*/ None,
             /*developer_instructions*/ None,
         );
-        if self.collaboration_modes_enabled()
-            && let Some(mask) = self.active_collaboration_mask.as_mut()
-        {
+        if let Some(mask) = self.active_collaboration_mask.as_mut() {
             mask.model = Some(model.to_string());
         }
         self.refresh_effective_service_tier();
@@ -333,9 +301,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn current_model(&self) -> &str {
-        if !self.collaboration_modes_enabled() {
-            return self.current_collaboration_mode.model();
-        }
         self.active_collaboration_mask
             .as_ref()
             .and_then(|mask| mask.model.as_deref())
@@ -432,10 +397,6 @@ impl ChatWidget {
         self.thread_id.is_some()
     }
 
-    pub(super) fn collaboration_modes_enabled(&self) -> bool {
-        true
-    }
-
     pub(super) fn initial_collaboration_mask(
         _config: &Config,
         model_catalog: &ModelCatalog,
@@ -456,9 +417,6 @@ impl ChatWidget {
     }
 
     pub(super) fn effective_reasoning_effort(&self) -> Option<ReasoningEffortConfig> {
-        if !self.collaboration_modes_enabled() {
-            return self.current_collaboration_mode.reasoning_effort();
-        }
         let current_effort = self.current_collaboration_mode.reasoning_effort();
         self.active_collaboration_mask
             .as_ref()
@@ -467,9 +425,6 @@ impl ChatWidget {
     }
 
     pub(crate) fn effective_collaboration_mode(&self) -> CollaborationMode {
-        if !self.collaboration_modes_enabled() {
-            return self.current_collaboration_mode.clone();
-        }
         self.active_collaboration_mask.as_ref().map_or_else(
             || self.current_collaboration_mode.clone(),
             |mask| self.current_collaboration_mode.apply_mask(mask),
@@ -493,8 +448,8 @@ impl ChatWidget {
     /// Refresh every UI surface that depends on the effective model, reasoning
     /// effort, or collaboration mode.
     ///
-    /// Call this at the end of any setter that mutates `current_collaboration_mode`,
-    /// `active_collaboration_mask`, or per-mode reasoning-effort overrides.
+    /// Call this at the end of any setter that mutates `current_collaboration_mode`
+    /// or `active_collaboration_mask`.
     /// Consolidating both refreshes here prevents the bug where callers update the
     /// header/title (`refresh_model_display`) but forget the footer status line
     /// (`refresh_status_line`).
@@ -601,12 +556,10 @@ impl ChatWidget {
     pub(crate) fn set_effective_collaboration_mode(&mut self, mode: CollaborationMode) {
         let mode_kind = mode.mode;
         let settings = mode.settings;
-        if mode_kind == ModeKind::Default {
-            self.current_collaboration_mode = CollaborationMode {
-                mode: ModeKind::Default,
-                settings: settings.clone(),
-            };
-        }
+        self.current_collaboration_mode = CollaborationMode {
+            mode: mode_kind,
+            settings: settings.clone(),
+        };
         self.active_collaboration_mask = Some(CollaborationModeMask {
             name: mode_kind.display_name().to_string(),
             mode: Some(mode_kind),
@@ -614,7 +567,7 @@ impl ChatWidget {
             reasoning_effort: Some(settings.reasoning_effort.clone()),
             developer_instructions: Some(settings.developer_instructions),
         });
-        self.update_collaboration_mode_indicator();
+        self.update_goal_status_indicator();
         self.refresh_model_dependent_surfaces();
     }
 
@@ -629,41 +582,19 @@ impl ChatWidget {
 
     /// Get the label for the current collaboration mode.
     pub(super) fn collaboration_mode_label(&self) -> Option<&'static str> {
-        if !self.collaboration_modes_enabled() {
-            return None;
-        }
         let active_mode = self.active_mode_kind();
         active_mode
             .is_tui_visible()
             .then_some(active_mode.display_name())
     }
 
-    fn collaboration_mode_indicator(&self) -> Option<CollaborationModeIndicator> {
-        if !self.collaboration_modes_enabled() {
-            return None;
-        }
-        match self.active_mode_kind() {
-            ModeKind::Plan => Some(CollaborationModeIndicator::Plan),
-            ModeKind::Default => None,
-        }
-    }
-
-    pub(super) fn update_collaboration_mode_indicator(&mut self) {
-        let indicator = self.collaboration_mode_indicator();
-        let goal_indicator = if indicator.is_none() {
-            self.goal_status_indicator(Instant::now())
-        } else {
-            None
-        };
+    pub(super) fn update_goal_status_indicator(&mut self) {
+        let goal_indicator = self.goal_status_indicator(Instant::now());
         self.current_goal_status_indicator = goal_indicator.clone();
-        self.bottom_pane.set_collaboration_mode_indicator(indicator);
         self.bottom_pane.set_goal_status_indicator(goal_indicator);
     }
 
     pub(crate) fn refresh_goal_status_indicator_for_time_tick(&mut self) {
-        if self.collaboration_mode_indicator().is_some() {
-            return;
-        }
         let goal_indicator = self.goal_status_indicator(Instant::now());
         if goal_indicator != self.current_goal_status_indicator {
             self.current_goal_status_indicator = goal_indicator.clone();
@@ -689,7 +620,7 @@ impl ChatWidget {
         if !self.config.features.enabled(Feature::Goals) {
             self.current_goal_status_indicator = None;
             self.current_goal_status = None;
-            self.update_collaboration_mode_indicator();
+            self.update_goal_status_indicator();
             return;
         }
         if goal.status == AppThreadGoalStatus::BudgetLimited
@@ -698,121 +629,13 @@ impl ChatWidget {
             self.turn_lifecycle.mark_budget_limited(turn_id);
         }
         self.current_goal_status = Some(GoalStatusState::new(goal, Instant::now()));
-        self.update_collaboration_mode_indicator();
+        self.update_goal_status_indicator();
     }
 
-    /// Cycle to the next collaboration mode variant (Plan -> Default -> Plan).
-    pub(super) fn cycle_collaboration_mode(&mut self) {
-        if !self.collaboration_modes_enabled() {
-            return;
-        }
-
-        if let Some(next_mask) = collaboration_modes::next_mask(
-            self.model_catalog.as_ref(),
-            self.active_collaboration_mask.as_ref(),
-        ) {
-            self.set_collaboration_mask_from_user_action(next_mask);
-        }
-    }
-
-    pub(crate) fn set_collaboration_mask_from_user_action(&mut self, mask: CollaborationModeMask) {
-        self.set_collaboration_mask_from_user_action_for_picker(mask, None);
-    }
-
-    // Merge-safety anchor: a picker-released Plan turn keeps its mode update ahead of the turn.
-    pub(super) fn set_collaboration_mask_from_user_action_for_picker(
-        &mut self,
-        mask: CollaborationModeMask,
-        mut ready: Option<&mut ReadyPickerInput>,
-    ) {
-        self.set_collaboration_mask_for_picker(mask, ready.as_deref_mut());
-        if let Some((thread_id, op)) = self.collaboration_mode_settings_update() {
-            if let Some(ready) = ready {
-                ready
-                    .effects
-                    .push(PickerReadyEffect::SettingsUpdate { thread_id, op });
-            } else {
-                self.app_event_tx
-                    .send(AppEvent::SubmitThreadOp { thread_id, op });
-            }
-        }
-    }
-
-    /// Update the active collaboration mask.
-    ///
-    /// When collaboration modes are enabled and a preset is selected,
-    /// the current mode is attached to submissions as `Op::UserTurn { collaboration_mode: Some(...) }`.
+    #[cfg(test)]
     pub(crate) fn set_collaboration_mask(&mut self, mask: CollaborationModeMask) {
-        self.set_collaboration_mask_for_picker(mask, None);
-    }
-
-    fn set_collaboration_mask_for_picker(
-        &mut self,
-        mut mask: CollaborationModeMask,
-        ready: Option<&mut ReadyPickerInput>,
-    ) {
-        if !self.collaboration_modes_enabled() {
-            return;
-        }
-        let previous_mode = self.active_mode_kind();
-        let previous_model = self.current_model().to_string();
-        let previous_effort = self.effective_reasoning_effort();
-        if mask.mode == Some(ModeKind::Plan)
-            && let Some(effort) = self.config.plan_mode_reasoning_effort.clone()
-        {
-            mask.reasoning_effort = Some(Some(effort));
-        }
         self.active_collaboration_mask = Some(mask);
-        self.update_collaboration_mode_indicator();
         self.refresh_model_dependent_surfaces();
-        let next_mode = self.active_mode_kind();
-        let next_model = self.current_model();
-        let next_effort = self.effective_reasoning_effort();
-        if previous_mode != next_mode
-            && (previous_model != next_model || previous_effort != next_effort)
-        {
-            let mut message = format!("Model changed to {next_model}");
-            if !next_model.starts_with("codex-auto-") {
-                let reasoning_label = match next_effort.as_ref() {
-                    None | Some(ReasoningEffortConfig::None) => "default",
-                    Some(effort) => effort.as_str(),
-                };
-                message.push(' ');
-                message.push_str(reasoning_label);
-            }
-            message.push_str(" for ");
-            message.push_str(next_mode.display_name());
-            message.push_str(" mode.");
-            if let Some(ready) = ready {
-                let cell = Box::new(history_cell::new_info_event(message, /*hint*/ None));
-                ready.effects.extend(
-                    self.prepare_boxed_history(cell)
-                        .into_iter()
-                        .map(PickerReadyEffect::History),
-                );
-                self.request_redraw();
-            } else {
-                self.add_info_message(message, /*hint*/ None);
-            }
-        }
         self.request_redraw();
-    }
-
-    fn collaboration_mode_settings_update(&self) -> Option<(ThreadId, AppCommand)> {
-        Some((
-            self.thread_id?,
-            AppCommand::override_turn_context(
-                /*cwd*/ None,
-                /*approval_policy*/ None,
-                /*approvals_reviewer*/ None,
-                /*permission_profile*/ None,
-                /*active_permission_profile*/ None,
-                /*model*/ None,
-                /*effort*/ None,
-                /*summary*/ None,
-                /*service_tier*/ None,
-                Some(self.effective_collaboration_mode()),
-            ),
-        ))
     }
 }

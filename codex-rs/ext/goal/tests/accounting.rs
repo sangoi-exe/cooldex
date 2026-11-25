@@ -7,7 +7,6 @@ use accounting::BudgetLimitedGoalDisposition;
 use accounting::GoalAccountingState;
 use codex_extension_api::ToolCallOutcome;
 use codex_extension_api::ToolName;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::TurnItem;
@@ -21,7 +20,6 @@ fn goal_accounting_uses_turn_start_baseline_for_exact_deltas() {
     let state = GoalAccountingState::default();
     state.start_turn(
         "turn-1",
-        ModeKind::Default,
         &token_usage(
             /*input_tokens*/ 100, /*cached_input_tokens*/ 10, /*output_tokens*/ 30,
             /*reasoning_output_tokens*/ 5, /*total_tokens*/ 135,
@@ -41,22 +39,6 @@ fn goal_accounting_uses_turn_start_baseline_for_exact_deltas() {
 
     assert_eq!(28, recorded.turn_delta);
     assert_eq!(28, recorded.thread_unflushed_delta);
-}
-
-#[test]
-fn goal_accounting_ignores_plan_mode_turns() {
-    let state = GoalAccountingState::default();
-    state.start_turn("turn-1", ModeKind::Plan, &TokenUsage::default());
-
-    let recorded = state.record_token_usage(
-        "turn-1",
-        &token_usage(
-            /*input_tokens*/ 20, /*cached_input_tokens*/ 5, /*output_tokens*/ 8,
-            /*reasoning_output_tokens*/ 2, /*total_tokens*/ 30,
-        ),
-    );
-
-    assert_eq!(None, recorded);
 }
 
 #[test]
@@ -90,7 +72,7 @@ fn empty_continuations_require_three_turns_without_activity_or_goal_changes() {
             } else {
                 "goal"
             };
-            state.start_turn(&id, ModeKind::Default, &TokenUsage::default());
+            state.start_turn(&id, &TokenUsage::default());
             state.mark_turn_goal_active(&id, goal_id);
             let aborted = matches!(
                 interruption,
@@ -143,7 +125,7 @@ fn execution_failures_do_not_transfer_to_a_replacement_goal() {
         (4, "second-goal", None),
     ] {
         let turn_id = format!("turn-{turn}");
-        state.start_turn(&turn_id, ModeKind::Default, &TokenUsage::default());
+        state.start_turn(&turn_id, &TokenUsage::default());
         state.mark_turn_goal_active(&turn_id, goal_id);
         state.record_tool_outcome(
             &turn_id,
@@ -178,7 +160,7 @@ fn script_errors_and_failures_before_execution_do_not_block_goals() {
         let state = GoalAccountingState::default();
         for turn in 1..=3 {
             let turn_id = format!("turn-{turn}");
-            state.start_turn(&turn_id, ModeKind::Default, &TokenUsage::default());
+            state.start_turn(&turn_id, &TokenUsage::default());
             state.mark_turn_goal_active(&turn_id, "goal");
             state.record_tool_outcome(&turn_id, &ToolName::plain("exec"), outcome);
 
@@ -217,7 +199,7 @@ fn successful_tool_resets_failures_before_an_interrupted_turn_ends() {
         ),
     ] {
         let turn_id = format!("turn-{turn}");
-        state.start_turn(&turn_id, ModeKind::Default, &TokenUsage::default());
+        state.start_turn(&turn_id, &TokenUsage::default());
         state.mark_turn_goal_active(&turn_id, "goal");
         state.record_tool_outcome(&turn_id, &ToolName::plain(tool_name), outcome);
         if turn != 3 {
@@ -230,7 +212,7 @@ fn successful_tool_resets_failures_before_an_interrupted_turn_ends() {
 #[test]
 fn goal_accounting_preserves_concurrent_descendant_usage_across_checkpoints() {
     let state = GoalAccountingState::default();
-    state.start_turn("turn-1", ModeKind::Default, &TokenUsage::default());
+    state.start_turn("turn-1", &TokenUsage::default());
     state.mark_current_turn_goal_active("goal-1");
     let first_usage = token_usage(
         /*input_tokens*/ 20, /*cached_input_tokens*/ 5, /*output_tokens*/ 8,

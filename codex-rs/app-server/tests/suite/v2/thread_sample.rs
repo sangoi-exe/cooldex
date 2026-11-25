@@ -236,6 +236,10 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
                 defer_loading: false,
             })]),
             config: Some(std::collections::HashMap::from([
+                (
+                    "features.default_mode_request_user_input".to_string(),
+                    json!(true),
+                ),
                 ("features.request_permissions_tool".to_string(), json!(true)),
                 ("model_auto_compact_token_limit".to_string(), json!(200_000)),
                 (
@@ -253,7 +257,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
             turn_trigger: Some("parent-trigger".to_string()),
             service_tier: Some(Some("priority".to_string())),
             collaboration_mode: Some(CollaborationMode {
-                mode: ModeKind::Plan,
+                mode: ModeKind::Default,
                 settings: Settings {
                     model: "gpt-5.4".to_string(),
                     reasoning_effort: Some(ReasoningEffort::High),

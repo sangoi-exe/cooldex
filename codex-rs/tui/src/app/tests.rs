@@ -217,7 +217,6 @@ use codex_models_manager::test_support::get_model_offline_for_tests;
 use codex_otel::SessionTelemetry;
 use codex_protocol::ThreadId;
 use codex_protocol::config_types::CollaborationMode;
-use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::ServiceTier;
@@ -1405,7 +1404,7 @@ async fn replay_thread_snapshot_renders_only_retained_agent_message_deltas() {
 
 #[tokio::test]
 async fn replay_thread_snapshot_restores_draft_and_queued_input() {
-    let mut app = make_test_app().await;
+    let (mut app, _app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
     let session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
     app.thread_event_channels.insert(
@@ -1420,17 +1419,13 @@ async fn replay_thread_snapshot_restores_draft_and_queued_input() {
     app.chat_widget.handle_thread_session(session.clone());
 
     app.chat_widget
+        .apply_external_edit("queued follow-up".to_string());
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_matches!(next_user_turn_op(&mut op_rx), Op::UserTurn { items, .. }
+        if items == vec![UserInput::Text { text: "queued follow-up".to_string(), text_elements: Vec::new() }]);
+    app.chat_widget
         .apply_external_edit("draft prompt".to_string());
-    app.chat_widget.submit_user_message_with_mode(
-        "queued follow-up".to_string(),
-        CollaborationModeMask {
-            name: "Default".to_string(),
-            mode: None,
-            model: None,
-            reasoning_effort: None,
-            developer_instructions: None,
-        },
-    );
     let expected_input_state = app
         .chat_widget
         .capture_thread_input_state()
@@ -1487,7 +1482,7 @@ async fn replay_thread_snapshot_restores_draft_and_queued_input() {
 
 #[tokio::test]
 async fn replay_thread_snapshot_restores_the_matching_safety_buffer_prompt() {
-    let (mut app, _app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    let (mut app, _app_event_rx, mut op_rx) = make_test_app_with_channels().await;
     let thread_id = ThreadId::new();
     let session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
     app.thread_event_channels.insert(
@@ -1500,15 +1495,12 @@ async fn replay_thread_snapshot_restores_the_matching_safety_buffer_prompt() {
     );
     app.activate_thread_channel(thread_id).await;
     app.chat_widget.handle_thread_session(session);
-    let default_mode = CollaborationModeMask {
-        name: "Default".to_string(),
-        mode: None,
-        model: None,
-        reasoning_effort: None,
-        developer_instructions: None,
-    };
     app.chat_widget
-        .submit_user_message_with_mode("buffered prompt A".to_string(), default_mode.clone());
+        .apply_external_edit("buffered prompt A".to_string());
+    app.chat_widget
+        .handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_matches!(next_user_turn_op(&mut op_rx), Op::UserTurn { items, .. }
+        if items == vec![UserInput::Text { text: "buffered prompt A".to_string(), text_elements: Vec::new() }]);
     let expected_input_state = app
         .chat_widget
         .capture_thread_input_state()
@@ -1525,13 +1517,16 @@ async fn replay_thread_snapshot_restores_the_matching_safety_buffer_prompt() {
         store.snapshot()
     };
 
-    let (mut chat_widget, _app_event_tx, _rx, _op_rx) =
+    let (mut chat_widget, _app_event_tx, _rx, mut new_op_rx) =
         boxed_future!(make_chatwidget_manual_with_sender()).await;
     chat_widget.handle_thread_session(test_thread_session(
         ThreadId::new(),
         test_path_buf("/tmp/other-project"),
     ));
-    chat_widget.submit_user_message_with_mode("buffered prompt B".to_string(), default_mode);
+    chat_widget.apply_external_edit("buffered prompt B".to_string());
+    chat_widget.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+    assert_matches!(next_user_turn_op(&mut new_op_rx), Op::UserTurn { items, .. }
+        if items == vec![UserInput::Text { text: "buffered prompt B".to_string(), text_elements: Vec::new() }]);
     app.chat_widget = chat_widget;
     app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
 
@@ -1973,16 +1968,9 @@ async fn replay_thread_snapshot_restores_collaboration_mode_for_draft_submit() {
     let thread_id = ThreadId::new();
     let session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
     app.chat_widget.handle_thread_session(session.clone());
+    app.chat_widget.set_model("gpt-restored");
     app.chat_widget
         .set_reasoning_effort(Some(ReasoningEffortConfig::High));
-    app.chat_widget
-        .set_collaboration_mask(CollaborationModeMask {
-            name: "Plan".to_string(),
-            mode: Some(ModeKind::Plan),
-            model: Some("gpt-restored".to_string()),
-            reasoning_effort: Some(Some(ReasoningEffortConfig::High)),
-            developer_instructions: None,
-        });
     app.chat_widget
         .apply_external_edit("draft prompt".to_string());
     let input_state = app
@@ -1994,16 +1982,9 @@ async fn replay_thread_snapshot_restores_collaboration_mode_for_draft_submit() {
         make_chatwidget_manual_with_sender().await;
     app.chat_widget = chat_widget;
     app.chat_widget.handle_thread_session(session.clone());
+    app.chat_widget.set_model("gpt-replacement");
     app.chat_widget
         .set_reasoning_effort(Some(ReasoningEffortConfig::Low));
-    app.chat_widget
-        .set_collaboration_mask(CollaborationModeMask {
-            name: "Default".to_string(),
-            mode: Some(ModeKind::Default),
-            model: Some("gpt-replacement".to_string()),
-            reasoning_effort: Some(Some(ReasoningEffortConfig::Low)),
-            developer_instructions: None,
-        });
     while new_op_rx.try_recv().is_ok() {}
 
     app.replay_thread_snapshot(
@@ -2040,7 +2021,7 @@ async fn replay_thread_snapshot_restores_collaboration_mode_for_draft_submit() {
             assert_eq!(
                 collaboration_mode,
                 Some(CollaborationMode {
-                    mode: ModeKind::Plan,
+                    mode: ModeKind::Default,
                     settings: Settings {
                         model: "gpt-restored".to_string(),
                         reasoning_effort: Some(ReasoningEffortConfig::High),
@@ -2059,18 +2040,9 @@ async fn replay_thread_snapshot_restores_collaboration_mode_without_input() {
     let thread_id = ThreadId::new();
     let session = test_thread_session(thread_id, test_path_buf("/tmp/project"));
     app.chat_widget.handle_thread_session(session.clone());
+    app.chat_widget.set_model("gpt-restored");
     app.chat_widget
         .set_reasoning_effort(Some(ReasoningEffortConfig::High));
-    app.chat_widget
-        .set_collaboration_mask(CollaborationModeMask {
-            name: "Plan".to_string(),
-            mode: Some(ModeKind::Plan),
-            model: Some("gpt-restored".to_string()),
-            reasoning_effort: Some(Some(ReasoningEffortConfig::High)),
-            developer_instructions: None,
-        });
-    app.chat_widget
-        .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::High));
     let input_state = app
         .chat_widget
         .capture_thread_input_state()
@@ -2079,19 +2051,10 @@ async fn replay_thread_snapshot_restores_collaboration_mode_without_input() {
     let (chat_widget, _app_event_tx, _rx, _new_op_rx) =
         boxed_future!(make_chatwidget_manual_with_sender()).await;
     app.chat_widget = chat_widget;
-    app.chat_widget
-        .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::Low));
     app.chat_widget.handle_thread_session(session.clone());
+    app.chat_widget.set_model("gpt-replacement");
     app.chat_widget
         .set_reasoning_effort(Some(ReasoningEffortConfig::Low));
-    app.chat_widget
-        .set_collaboration_mask(CollaborationModeMask {
-            name: "Default".to_string(),
-            mode: Some(ModeKind::Default),
-            model: Some("gpt-replacement".to_string()),
-            reasoning_effort: Some(Some(ReasoningEffortConfig::Low)),
-            developer_instructions: None,
-        });
 
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
@@ -2106,18 +2069,10 @@ async fn replay_thread_snapshot_restores_collaboration_mode_without_input() {
     );
 
     assert_eq!(
-        app.chat_widget.active_collaboration_mode_kind(),
-        ModeKind::Plan
+        app.chat_widget.effective_collaboration_mode().mode,
+        ModeKind::Default
     );
     assert_eq!(app.chat_widget.current_model(), "gpt-restored");
-    assert_eq!(
-        app.chat_widget.current_reasoning_effort(),
-        Some(ReasoningEffortConfig::High)
-    );
-    for _ in 0..2 {
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::BackTab));
-    }
     assert_eq!(
         app.chat_widget.current_reasoning_effort(),
         Some(ReasoningEffortConfig::High)
@@ -7223,102 +7178,76 @@ fn plain_line_cell(text: impl Into<String>) -> Arc<dyn HistoryCell> {
 #[tokio::test]
 async fn owned_stream_reflows_at_allocated_width_without_reporting_activity() -> Result<()> {
     let table = "| Left | Right |\n| --- | --- |\n| one two three four five six seven | red blue green white orange |\n";
-    for kind in ["answer", "plan"] {
-        let mut app = make_test_app().await;
-        let id = ThreadId::new();
-        super::owned_transcript::tests::attach_thread(&mut app, id);
-        app.transcript_cells = (0..40)
-            .map(|i| plain_line_cell(format!("history-{i}")))
-            .collect();
-        if kind == "plan" {
-            app.chat_widget
-                .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-            app.chat_widget.set_collaboration_mask(
-                crate::collaboration_modes::plan_mask(&app.model_catalog).unwrap(),
-            );
-        }
-        let delta = |text: &str| match kind {
-            "plan" => {
-                ServerNotification::PlanDelta(codex_app_server_protocol::PlanDeltaNotification {
-                    thread_id: id.to_string(),
-                    turn_id: kind.into(),
-                    item_id: kind.into(),
-                    delta: text.into(),
-                })
-            }
-            _ => agent_message_delta_notification(id, kind, kind, text),
-        };
-        let mut tui = crate::tui::test_support::make_test_tui()?;
-        tui.set_owned_screen(/*owned*/ true)?;
-        let mut draw = |app: &mut App, width| -> Result<String> {
-            let screen = tui.terminal.last_known_screen_size;
-            app.handle_draw_pre_render(&mut tui, screen)?;
-            let frames = tui.frame_requester();
-            let mut painted = Default::default();
-            tui.draw(screen.height, |frame| {
-                let area = Rect {
-                    width,
-                    ..frame.area()
-                };
-                let prepared = app.prepare_conversation(frame.area(), Some(area), &frames);
-                painted = app.paint_conversation(frame, &prepared);
-            })?;
-            app.finish_conversation(&mut tui, painted)?;
-            Ok(super::owned_transcript::tests::buffer_text(
-                tui.terminal.previous_buffer(),
-            ))
-        };
-        app.chat_widget
-            .handle_server_notification(delta(table), /*replay_kind*/ None);
-        for width in [80, 44, 80] {
-            let frame = draw(&mut app, width)?;
-            let mut expected = Vec::new();
-            let reserved = if kind == "plan" { 4 } else { 2 };
-            crate::markdown::append_markdown_agent(
-                table,
-                Some(usize::from(width) - reserved),
-                &mut expected,
-            );
-            let separator = expected
-                .iter()
-                .map(ToString::to_string)
-                .find(|line| line.contains('━'))
-                .unwrap();
-            assert!(
-                frame.lines().any(|line| line.trim() == separator.trim()),
-                "{kind} at {width}: {frame}"
-            );
-            if kind == "answer" && width == 44 {
-                insta::assert_snapshot!(
-                    "allocated_stream_table",
-                    normalize_snapshot_paths(frame.as_str())
-                );
-            }
-        }
-        app.transcript_view
-            .jump_to_entry(&app.transcript_cells, /*index*/ 8);
-        for width in [80, 44, 80] {
-            let held = draw(&mut app, width)?;
-            assert!(
-                held.contains("history-8")
-                    && held.contains("Back to bottom")
-                    && !held.contains("New activity"),
-                "{kind}: {held}"
-            );
-        }
-        // Deliver output without painting it. The next resize must preserve that unseen revision.
-        app.chat_widget.handle_server_notification(
-            delta("| new row | arrived |\n"),
-            /*replay_kind*/ None,
-        );
-        let changed = draw(&mut app, 44)?;
+    let mut app = make_test_app().await;
+    let id = ThreadId::new();
+    super::owned_transcript::tests::attach_thread(&mut app, id);
+    app.transcript_cells = (0..40)
+        .map(|i| plain_line_cell(format!("history-{i}")))
+        .collect();
+    let delta = |text: &str| agent_message_delta_notification(id, "answer", "answer", text);
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    tui.set_owned_screen(/*owned*/ true)?;
+    let mut draw = |app: &mut App, width| -> Result<String> {
+        let screen = tui.terminal.last_known_screen_size;
+        app.handle_draw_pre_render(&mut tui, screen)?;
+        let frames = tui.frame_requester();
+        let mut painted = Default::default();
+        tui.draw(screen.height, |frame| {
+            let area = Rect {
+                width,
+                ..frame.area()
+            };
+            let prepared = app.prepare_conversation(frame.area(), Some(area), &frames);
+            painted = app.paint_conversation(frame, &prepared);
+        })?;
+        app.finish_conversation(&mut tui, painted)?;
+        Ok(super::owned_transcript::tests::buffer_text(
+            tui.terminal.previous_buffer(),
+        ))
+    };
+    app.chat_widget
+        .handle_server_notification(delta(table), /*replay_kind*/ None);
+    for width in [80, 44, 80] {
+        let frame = draw(&mut app, width)?;
+        let mut expected = Vec::new();
+        crate::markdown::append_markdown_agent(table, Some(usize::from(width) - 2), &mut expected);
+        let separator = expected
+            .iter()
+            .map(ToString::to_string)
+            .find(|line| line.contains('━'))
+            .unwrap();
         assert!(
-            changed.contains("history-8") && changed.contains("New activity"),
-            "{kind}: {changed}"
+            frame.lines().any(|line| line.trim() == separator.trim()),
+            "at {width}: {frame}"
         );
-        app.transcript_view.jump_to_latest();
-        assert_eq!(draw(&mut app, 80)?.matches("new row").count(), 1, "{kind}");
+        if width == 44 {
+            insta::assert_snapshot!(
+                "allocated_stream_table",
+                normalize_snapshot_paths(frame.as_str())
+            );
+        }
     }
+    app.transcript_view
+        .jump_to_entry(&app.transcript_cells, /*index*/ 8);
+    for width in [80, 44, 80] {
+        let held = draw(&mut app, width)?;
+        assert!(
+            held.contains("history-8")
+                && held.contains("Back to bottom")
+                && !held.contains("New activity"),
+            "{held}"
+        );
+    }
+    // Deliver output without painting it. The next resize must preserve that unseen revision.
+    app.chat_widget
+        .handle_server_notification(delta("| new row | arrived |\n"), /*replay_kind*/ None);
+    let changed = draw(&mut app, 44)?;
+    assert!(
+        changed.contains("history-8") && changed.contains("New activity"),
+        "{changed}"
+    );
+    app.transcript_view.jump_to_latest();
+    assert_eq!(draw(&mut app, 80)?.matches("new row").count(), 1);
     Ok(())
 }
 
@@ -7654,7 +7583,6 @@ async fn copy_picker_opening_preserves_terminal_scrollback_without_reflow() {
             !matches!(
                 event,
                 AppEvent::ClearUi { .. }
-                    | AppEvent::ClearUiAndSubmitUserMessage { .. }
                     | AppEvent::InsertHistoryCell(_)
                     | AppEvent::ConsolidateAgentMessage { .. }
             ),
@@ -8297,9 +8225,9 @@ fn test_session_telemetry(config: &Config, model: &str) -> SessionTelemetry {
 fn active_turn_not_steerable_turn_error_extracts_structured_server_error() {
     let turn_error = AppServerTurnError {
         misalignment: None,
-        message: "cannot steer a review turn".to_string(),
+        message: "cannot steer a compact turn".to_string(),
         codex_error_info: Some(AppServerCodexErrorInfo::ActiveTurnNotSteerable {
-            turn_kind: AppServerNonSteerableTurnKind::Review,
+            turn_kind: AppServerNonSteerableTurnKind::Compact,
         }),
         additional_details: None,
     };
@@ -9516,7 +9444,7 @@ async fn override_turn_context_sends_thread_settings_update() {
             .expect("primary thread should be registered");
         let service_tier = ServiceTier::Fast.request_value();
         let collaboration_mode = CollaborationMode {
-            mode: ModeKind::Plan,
+            mode: ModeKind::Default,
             settings: Settings {
                 model: "gpt-5.4".to_string(),
                 reasoning_effort: Some(ReasoningEffortConfig::High),
@@ -9698,18 +9626,7 @@ async fn changing_cyber_model_reasoning_preserves_selected_permissions() {
         ] {
             app.chat_widget.set_model(&model_name);
             if session_only {
-                app.chat_widget.set_model("different-base-model");
                 let default_mode = app.chat_widget.current_collaboration_mode().clone();
-                app.chat_widget
-                    .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-                app.chat_widget
-                    .set_collaboration_mask(CollaborationModeMask {
-                        name: "Plan".to_string(),
-                        mode: Some(ModeKind::Plan),
-                        model: Some(model_name.clone()),
-                        reasoning_effort: Some(Some(effort.clone())),
-                        developer_instructions: None,
-                    });
                 app.handle_event(
                     &mut tui,
                     &mut app_server,
@@ -9723,16 +9640,6 @@ async fn changing_cyber_model_reasoning_preserves_selected_permissions() {
                 .expect("session-only reasoning selection should succeed");
                 assert_eq!(app.chat_widget.current_collaboration_mode(), &default_mode);
             } else if effort == ReasoningEffortConfig::Ultra {
-                app.chat_widget
-                    .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-                app.chat_widget
-                    .set_collaboration_mask(CollaborationModeMask {
-                        name: "Plan".to_string(),
-                        mode: Some(ModeKind::Plan),
-                        model: Some(model_name.clone()),
-                        reasoning_effort: Some(Some(effort.clone())),
-                        developer_instructions: None,
-                    });
                 app.handle_event(
                     &mut tui,
                     &mut app_server,
@@ -9811,14 +9718,6 @@ async fn thread_setting_update_params_sync_model_and_default_reasoning() {
 
     app.chat_widget
         .set_reasoning_effort(Some(ReasoningEffortConfig::Low));
-    app.chat_widget
-        .set_collaboration_mask(CollaborationModeMask {
-            name: "Plan".to_string(),
-            mode: Some(ModeKind::Plan),
-            model: Some("gpt-plan".to_string()),
-            reasoning_effort: Some(Some(ReasoningEffortConfig::Medium)),
-            developer_instructions: None,
-        });
     app.on_update_reasoning_effort(Some(ReasoningEffortConfig::High));
 
     let params = app
@@ -9845,11 +9744,11 @@ async fn inactive_thread_settings_notification_updates_cached_collaboration_mode
     let primary_session = test_thread_session(primary_thread_id, test_path_buf("/tmp/main"));
     let inactive_session = test_thread_session(inactive_thread_id, test_path_buf("/tmp/inactive"));
     let collaboration_mode = CollaborationMode {
-        mode: ModeKind::Plan,
+        mode: ModeKind::Default,
         settings: Settings {
-            model: "gpt-plan".to_string(),
+            model: "gpt-updated".to_string(),
             reasoning_effort: Some(ReasoningEffortConfig::High),
-            developer_instructions: Some("draft a plan first".to_string()),
+            developer_instructions: Some("updated thread instructions".to_string()),
         },
     };
 
@@ -9886,7 +9785,7 @@ async fn inactive_thread_settings_notification_updates_cached_collaboration_mode
             active_permission_profile: Some(
                 codex_app_server_protocol::ActivePermissionProfile::read_only(),
             ),
-            model: "gpt-plan".to_string(),
+            model: "gpt-updated".to_string(),
             model_provider: "openai".to_string(),
             service_tier: None,
             effort: collaboration_mode.settings.reasoning_effort.clone(),
@@ -9921,13 +9820,13 @@ async fn inactive_thread_settings_notification_updates_cached_collaboration_mode
 
     app.chat_widget.handle_thread_session(cached_session);
     assert_eq!(
-        app.chat_widget.active_collaboration_mode_kind(),
-        ModeKind::Plan
+        app.chat_widget.effective_collaboration_mode().mode,
+        ModeKind::Default
     );
-    assert_eq!(app.chat_widget.current_model(), "gpt-plan");
+    assert_eq!(app.chat_widget.current_model(), "gpt-updated");
     assert_eq!(
         app.chat_widget.current_collaboration_mode().model(),
-        "gpt-test"
+        "gpt-updated"
     );
     assert_eq!(
         app.chat_widget.current_reasoning_effort(),

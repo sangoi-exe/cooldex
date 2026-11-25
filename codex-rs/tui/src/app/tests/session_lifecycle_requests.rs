@@ -23,12 +23,9 @@ use codex_app_server_protocol::ThreadStatus;
 use codex_protocol::AgentPath;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::AgentMessageItem;
-use codex_protocol::items::EnteredReviewModeItem;
-use codex_protocol::items::ExitedReviewModeItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::protocol::ItemCompletedEvent;
-use codex_protocol::protocol::ReviewTarget;
 use codex_protocol::user_input::UserInput as CoreUserInput;
 use codex_state::SqliteConfig;
 use futures::SinkExt;
@@ -2798,9 +2795,9 @@ async fn check_dynamic_tool_requests(
 }
 
 #[tokio::test]
-async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> Result<()> {
+async fn older_pagination_preserves_prompt_selection_across_page_boundaries() -> Result<()> {
     let (mut app, codex_home) = make_history_test_app().await?;
-    // The inline scrollback row cap fixes the page boundary around the review marker.
+    // The inline scrollback row cap fixes the page boundary between ordinary messages.
     app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(100);
@@ -2833,37 +2830,31 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
             }],
         })
     };
-    let mut items = vec![
-        user_item("older-visible-prompt", "older visible prompt"),
-        TurnItem::EnteredReviewMode(EnteredReviewModeItem {
-            id: "cross-page-review-start".to_string(),
-            target: ReviewTarget::UncommittedChanges,
-            user_facing_hint: "review started".to_string(),
-        }),
-        user_item("hidden-review-prompt", "hidden cross-page review prompt"),
-    ];
-    items.extend((0..97).map(|index| {
+    let agent_item = |id: String, text: String| {
         TurnItem::AgentMessage(AgentMessageItem {
-            id: format!("review-output-{index}"),
-            content: vec![AgentMessageContent::Text {
-                text: format!("review output {index}"),
-            }],
+            id,
+            content: vec![AgentMessageContent::Text { text }],
             phase: None,
             memory_citation: None,
             delivery: None,
             questions: None,
         })
+    };
+    let mut items = vec![
+        user_item("older-visible-prompt", "older visible prompt"),
+        agent_item("boundary-output".into(), "boundary output".into()),
+        user_item("middle-visible-prompt", "middle visible prompt"),
+    ];
+    items.extend((0..98).map(|index| {
+        agent_item(
+            format!("history-output-{index}"),
+            format!("history output {index}"),
+        )
     }));
-    items.extend([
-        TurnItem::ExitedReviewMode(ExitedReviewModeItem {
-            id: "cross-page-review-end".to_string(),
-            review_output: None,
-        }),
-        user_item("newer-visible-prompt", "newer visible prompt"),
-    ]);
+    items.push(user_item("newer-visible-prompt", "newer visible prompt"));
     let events = std::iter::once(EventMsg::TurnStarted(TurnStartedEvent {
         turn_attribution: None,
-        turn_id: "cross-page-review-turn".to_string(),
+        turn_id: "cross-page-turn".to_string(),
         root_turn_id: None,
         trace_id: None,
         started_at: None,
@@ -2874,7 +2865,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
         EventMsg::ItemCompleted(ItemCompletedEvent {
             content_token_count: None,
             thread_id,
-            turn_id: "cross-page-review-turn".to_string(),
+            turn_id: "cross-page-turn".to_string(),
             item,
             started_at_ms: None,
             completed_at_ms: 0,
@@ -2925,14 +2916,8 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
             .map(|cell| cell.source.clone())
             .collect::<Vec<_>>(),
         vec![
-            Some((
-                "cross-page-review-turn".into(),
-                "hidden-review-prompt".into()
-            )),
-            Some((
-                "cross-page-review-turn".into(),
-                "newer-visible-prompt".into()
-            )),
+            Some(("cross-page-turn".into(), "middle-visible-prompt".into())),
+            Some(("cross-page-turn".into(), "newer-visible-prompt".into())),
         ]
     );
     app.enqueue_primary_thread_session(started.session, started.turns)
@@ -2944,7 +2929,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
             .filter_map(|cell| cell.as_any().downcast_ref::<UserHistoryCell>())
             .map(|user| user.message.as_str())
             .collect::<Vec<_>>(),
-        vec!["hidden cross-page review prompt", "newer visible prompt"]
+        vec!["middle visible prompt", "newer visible prompt"]
     );
     app.backtrack.overlay_preview_active = true;
     app.backtrack.nth_user_message = 1;
@@ -2953,7 +2938,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
     app.apply_backtrack_selection_internal(app.backtrack.nth_user_message);
     let cursor = app_server
         .begin_older_history_page(thread_id)
-        .expect("review-mode marker should remain on an older page");
+        .expect("older messages should remain on an older page");
     let request_id = app_server.next_request_id();
     let page: ThreadItemsListResponse = app_server
         .request_handle()
@@ -2980,9 +2965,13 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
         .collect::<Vec<_>>();
     assert_eq!(
         visible_user_messages,
-        vec!["older visible prompt", "newer visible prompt"]
+        vec![
+            "older visible prompt",
+            "middle visible prompt",
+            "newer visible prompt"
+        ]
     );
-    assert_eq!(app.backtrack.nth_user_message, 1);
+    assert_eq!(app.backtrack.nth_user_message, 2);
     let area = ratatui::layout::Rect::new(
         /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 12,
     );
@@ -3012,6 +3001,7 @@ async fn older_pagination_reconciles_review_prompts_across_page_boundaries() -> 
         ),
         @r"
     older visible prompt
+    middle visible prompt
     newer visible prompt
     highlighted: newer visible prompt
     ");

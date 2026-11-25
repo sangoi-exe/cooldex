@@ -774,7 +774,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example `/review` or manual `/compact`.",
+          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example during manual `/compact`.",
           "properties": {
             "activeTurnNotSteerable": {
               "properties": {
@@ -2966,7 +2966,6 @@
     "ModeKind": {
       "description": "Initial collaboration mode to use when the TUI starts.",
       "enum": [
-        "plan",
         "default"
       ],
       "type": "string"
@@ -3118,7 +3117,6 @@
     },
     "NonSteerableTurnKind": {
       "enum": [
-        "review",
         "compact"
       ],
       "type": "string"
@@ -3198,30 +3196,6 @@
         "pragmatic"
       ],
       "type": "string"
-    },
-    "PlanDeltaNotification": {
-      "description": "EXPERIMENTAL - proposed plan streaming deltas for plan items. Clients should not assume concatenated deltas match the completed plan item content.",
-      "properties": {
-        "delta": {
-          "type": "string"
-        },
-        "itemId": {
-          "type": "string"
-        },
-        "threadId": {
-          "type": "string"
-        },
-        "turnId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "delta",
-        "itemId",
-        "threadId",
-        "turnId"
-      ],
-      "type": "object"
     },
     "PlanType": {
       "enum": [
@@ -3925,7 +3899,6 @@
       "oneOf": [
         {
           "enum": [
-            "review",
             "compact",
             "memory_consolidation"
           ],
@@ -4669,31 +4642,6 @@
           "type": "object"
         },
         {
-          "description": "EXPERIMENTAL - proposed plan item content. The completed plan item is authoritative and may not match the concatenation of `PlanDelta` text.",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "text": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "plan"
-              ],
-              "title": "PlanThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "text",
-            "type"
-          ],
-          "title": "PlanThreadItem",
-          "type": "object"
-        },
-        {
           "properties": {
             "content": {
               "default": [],
@@ -5346,54 +5294,6 @@
             "type"
           ],
           "title": "ImageGenerationThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "review": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "enteredReviewMode"
-              ],
-              "title": "EnteredReviewModeThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "review",
-            "type"
-          ],
-          "title": "EnteredReviewModeThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "review": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "exitedReviewMode"
-              ],
-              "title": "ExitedReviewModeThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "review",
-            "type"
-          ],
-          "title": "ExitedReviewModeThreadItem",
           "type": "object"
         },
         {
@@ -6465,7 +6365,7 @@
           "description": "Describes how much of `items` has been loaded for this turn."
         },
         "rootTurnId": {
-          "description": "ID of the first turn in the chain of work that led to this turn. Pass this as `rootTurnId` when starting work on behalf of this turn. May be null in older history or a `review/start` response.",
+          "description": "ID of the first turn in the chain of work that led to this turn. Pass this as `rootTurnId` when starting work on behalf of this turn. May be null in older history.",
           "type": [
             "string",
             "null"
@@ -7782,27 +7682,6 @@
         "params"
       ],
       "title": "Item/agentMessage/deltaNotification",
-      "type": "object"
-    },
-    {
-      "description": "EXPERIMENTAL - proposed plan streaming deltas for plan items.",
-      "properties": {
-        "method": {
-          "enum": [
-            "item/plan/delta"
-          ],
-          "title": "Item/plan/deltaNotificationMethod",
-          "type": "string"
-        },
-        "params": {
-          "$ref": "#/definitions/PlanDeltaNotification"
-        }
-      },
-      "required": [
-        "method",
-        "params"
-      ],
-      "title": "Item/plan/deltaNotification",
       "type": "object"
     },
     {

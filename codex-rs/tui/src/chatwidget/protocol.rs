@@ -141,10 +141,6 @@ impl ChatWidget {
                     self.on_agent_message_delta(notification.delta);
                 }
             }
-            ServerNotification::PlanDelta(notification) => {
-                self.restore_realtime_transcripts_before_turn(&notification.turn_id);
-                self.on_plan_delta(notification.delta);
-            }
             ServerNotification::ReasoningSummaryTextDelta(notification) => {
                 if !self.is_realtime_delegated_reasoning_item(
                     &notification.turn_id,
@@ -655,9 +651,6 @@ impl ChatWidget {
                 reasoning_effort,
                 agents_states,
             }),
-            ThreadItemPayload::EnteredReviewMode { review, .. } if replay_kind.is_none() => {
-                self.enter_review_mode_with_hint(review, /*from_replay*/ false);
-            }
             _ => {}
         }
     }

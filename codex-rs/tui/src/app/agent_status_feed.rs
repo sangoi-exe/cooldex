@@ -136,8 +136,9 @@ impl AgentStatusThreadPreview {
 }
 
 fn activity_summary(item: &ThreadItemPayload) -> Option<String> {
+    // Merge-safety anchor: sub-agent previews do not consume retired native Review or Plan items.
     let summary = match item {
-        ThreadItemPayload::AgentMessage { text, .. } | ThreadItemPayload::Plan { text, .. } => text,
+        ThreadItemPayload::AgentMessage { text, .. } => text,
         ThreadItemPayload::Reasoning { summary, .. } => summary.last()?,
         ThreadItemPayload::CommandExecution { command, .. } => {
             let command = truncate_text(
@@ -194,12 +195,6 @@ fn activity_summary(item: &ThreadItemPayload) -> Option<String> {
             return bounded_summary(&format!("Viewed {path}"));
         }
         ThreadItemPayload::ImageGeneration(_) => return Some("Generated an image".to_string()),
-        ThreadItemPayload::EnteredReviewMode { .. } => {
-            return Some("Entered review mode".to_string());
-        }
-        ThreadItemPayload::ExitedReviewMode { .. } => {
-            return Some("Exited review mode".to_string());
-        }
         ThreadItemPayload::ContextCompaction { .. } => {
             return Some("Compacted context".to_string());
         }

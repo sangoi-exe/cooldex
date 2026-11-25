@@ -66,12 +66,8 @@ use wiremock::matchers::path_regex;
 const SERVICE_VERSION: &str = "0.0.0-test";
 
 // Completion metadata follows its source message without entering later model requests.
-#[test_case::test_case(ModeKind::Default; "normal")]
-#[test_case::test_case(ModeKind::Plan; "plan")]
 #[tokio::test]
-async fn native_counts_follow_completed_messages_without_request_replay(
-    mode: ModeKind,
-) -> Result<()> {
+async fn native_counts_follow_completed_messages_without_request_replay() -> Result<()> {
     #[cfg(windows)]
     const READ_TIMEOUT: Duration = Duration::from_secs(25);
     #[cfg(not(windows))]
@@ -129,7 +125,7 @@ async fn native_counts_follow_completed_messages_without_request_replay(
                         text_elements: Vec::new(),
                     }],
                     collaboration_mode: Some(CollaborationMode {
-                        mode,
+                        mode: ModeKind::Default,
                         settings: Settings {
                             model: "mock-model".into(),
                             reasoning_effort: None,

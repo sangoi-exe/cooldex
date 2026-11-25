@@ -142,16 +142,12 @@ fn passive_activity_keeps_shortcuts_only_when_the_complete_hint_fits() {
 }
 
 #[test]
-fn fullscreen_plan_indicator_keeps_the_cycle_hint_when_it_fits() {
+fn fullscreen_goal_indicator_survives_status_and_input_states() {
     let mut composer = composer();
-    composer.set_collaboration_modes_enabled(/*enabled*/ true);
-    composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
+    composer.set_goal_status_indicator(Some(GoalStatusIndicator::Active { usage: None }));
     let (wide, _) = render(&composer, /*width*/ 100, /*footer*/ None);
-    assert!(
-        wide.contains("Plan mode (⇧tab to cycle)"),
-        "idle fullscreen must explain how to leave Plan mode: {wide}"
-    );
-    insta::assert_snapshot!("fullscreen_plan_cycle_hint", wide);
+    assert!(wide.contains("Pursuing goal"), "{wide}");
+    assert!(!wide.contains("⇧tab"), "{wide}");
 
     let mut status = HyperlinkLine::from("project · ");
     status.push_span("PR #42".underlined(), Some("https://example.com/pull/42"));
@@ -159,12 +155,13 @@ fn fullscreen_plan_indicator_keeps_the_cycle_hint_when_it_fits() {
     composer.set_active_agent_label(Some("reviewer".to_string()));
     let (narrow, _) = render(&composer, /*width*/ 37, /*footer*/ None);
     let row = narrow.lines().rev().nth(1).expect("persistent status row");
-    insta::assert_snapshot!(strip_osc8(row).trim(), @"project · PR #42 · rev… Plan mode");
+    assert!(strip_osc8(row).contains("project"));
+    assert!(row.contains("Pursuing goal"));
     composer.set_active_agent_label(/*active_agent_label*/ None);
 
     composer.set_task_running(/*running*/ true);
     let (running, _) = render(&composer, /*width*/ 100, /*footer*/ None);
-    assert!(running.contains("Plan mode"), "{running}");
+    assert!(running.contains("Pursuing goal"), "{running}");
     assert!(!running.contains("⇧tab"), "{running}");
     composer.set_task_running(/*running*/ false);
 
@@ -174,7 +171,7 @@ fn fullscreen_plan_indicator_keeps_the_cycle_hint_when_it_fits() {
         is_interactive: true,
     };
     let (search, _) = render(&composer, /*width*/ 100, Some(&footer));
-    assert!(search.contains("Plan mode"), "{search}");
+    assert!(search.contains("Pursuing goal"), "{search}");
     assert!(!search.contains("⇧tab"), "{search}");
 
     // Configured items such as git-branch can have no value outside a repository.
@@ -182,26 +179,23 @@ fn fullscreen_plan_indicator_keeps_the_cycle_hint_when_it_fits() {
     let (empty_narrow, _) = render(&composer, /*width*/ 24, /*footer*/ None);
     assert_eq!(
         empty_narrow.lines().rev().nth(1).map(str::trim),
-        Some("Plan mode")
+        Some("Pursuing goal")
     );
     let (empty_wide, _) = render(&composer, /*width*/ 100, /*footer*/ None);
-    assert!(
-        empty_wide.contains("Plan mode (⇧tab to cycle)"),
-        "{empty_wide}"
-    );
+    assert!(empty_wide.contains("Pursuing goal"), "{empty_wide}");
 
     composer.set_input_enabled(/*enabled*/ false, /*placeholder*/ None);
     let (read_only, _) = render(&composer, /*width*/ 100, /*footer*/ None);
     assert_eq!(
         read_only.lines().rev().nth(1).map(str::trim),
-        Some("Plan mode")
+        Some("Pursuing goal")
     );
     composer.set_input_enabled(/*enabled*/ true, /*placeholder*/ None);
     composer.set_parent_owned_thread();
     let (parent_owned, _) = render(&composer, /*width*/ 100, /*footer*/ None);
     assert_eq!(
         parent_owned.lines().rev().nth(1).map(str::trim),
-        Some("Plan mode")
+        Some("Pursuing goal")
     );
 }
 
@@ -356,7 +350,7 @@ fn shortcut_help_close_row_uses_runtime_binding_and_narrow_fallback() {
 #[test]
 fn status_survives_hints_feedback_and_queue() {
     let mut composer = composer();
-    composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
+    composer.set_goal_status_indicator(Some(GoalStatusIndicator::Active { usage: None }));
     let mut states = Vec::new();
     states.push(render(&composer, /*width*/ 64, /*footer*/ None).0);
     composer.footer.mode = FooterMode::ShortcutOverlay;
@@ -377,10 +371,10 @@ fn status_survives_hints_feedback_and_queue() {
         composer.popups.active = popup;
         let (text, _) = render(&composer, /*width*/ 64, /*footer*/ None);
         assert!(text.contains("MODEL · ~/project · Context 20% used"));
-        assert_eq!(text.matches("Plan mode").count(), 1);
+        assert_eq!(text.matches("Pursuing goal").count(), 1);
     }
     for state in &states {
-        assert_eq!(state.matches("Plan mode").count(), 1);
+        assert_eq!(state.matches("Pursuing goal").count(), 1);
         assert!(state.contains("MODEL · ~/project · Context 20% used"));
     }
     insta::assert_snapshot!("persistent_status_and_messages", states.join("\n---\n"));

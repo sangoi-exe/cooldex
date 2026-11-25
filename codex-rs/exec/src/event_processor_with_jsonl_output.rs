@@ -388,19 +388,10 @@ impl EventProcessorWithJsonOutput {
     fn final_message_from_turn_items(
         items: &[impl std::borrow::Borrow<ThreadItemPayload>],
     ) -> Option<String> {
-        items
-            .iter()
-            .rev()
-            .find_map(|item| match item.borrow() {
-                ThreadItemPayload::AgentMessage { text, .. } => Some(text.clone()),
-                _ => None,
-            })
-            .or_else(|| {
-                items.iter().rev().find_map(|item| match item.borrow() {
-                    ThreadItemPayload::Plan { text, .. } => Some(text.clone()),
-                    _ => None,
-                })
-            })
+        items.iter().rev().find_map(|item| match item.borrow() {
+            ThreadItemPayload::AgentMessage { text, .. } => Some(text.clone()),
+            _ => None,
+        })
     }
 
     pub fn thread_started_event(session_configured: &SessionConfiguredEvent) -> ThreadEvent {

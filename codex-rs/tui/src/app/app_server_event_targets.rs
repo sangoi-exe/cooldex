@@ -88,6 +88,7 @@ pub(super) fn server_notification_thread_target(
         ServerNotification::TurnCompleted(notification) => Some(notification.thread_id.as_str()),
         ServerNotification::HookCompleted(notification) => Some(notification.thread_id.as_str()),
         ServerNotification::TurnDiffUpdated(notification) => Some(notification.thread_id.as_str()),
+        // Merge-safety anchor: shared turn-plan updates remain routable without a retired Plan item delta.
         ServerNotification::TurnPlanUpdated(notification) => Some(notification.thread_id.as_str()),
         ServerNotification::ItemStarted(notification) => Some(notification.thread_id.as_str()),
         ServerNotification::ItemGuardianApprovalReviewStarted(notification) => {
@@ -109,7 +110,6 @@ pub(super) fn server_notification_thread_target(
         ServerNotification::AgentMessageDelta(notification) => {
             Some(notification.thread_id.as_str())
         }
-        ServerNotification::PlanDelta(notification) => Some(notification.thread_id.as_str()),
         ServerNotification::CommandExecutionOutputDelta(notification) => {
             Some(notification.thread_id.as_str())
         }
@@ -249,6 +249,7 @@ mod tests {
     use codex_app_server_protocol::ThreadAttachmentUpdatedNotification;
     use codex_app_server_protocol::ThreadSettings;
     use codex_app_server_protocol::ThreadSettingsUpdatedNotification;
+    use codex_app_server_protocol::TurnPlanUpdatedNotification;
     use codex_app_server_protocol::WarningNotification;
     use codex_protocol::ThreadId;
     use codex_protocol::config_types::CollaborationMode;
@@ -295,6 +296,22 @@ mod tests {
         let target = server_notification_thread_target(&notification);
 
         assert_eq!(target, ServerNotificationThreadTarget::Global);
+    }
+
+    #[test]
+    fn turn_plan_updates_route_to_their_thread() {
+        let thread_id = ThreadId::new();
+        let notification = ServerNotification::TurnPlanUpdated(TurnPlanUpdatedNotification {
+            thread_id: thread_id.to_string(),
+            turn_id: "turn".to_string(),
+            explanation: None,
+            plan: Vec::new(),
+        });
+
+        assert_eq!(
+            server_notification_thread_target(&notification),
+            ServerNotificationThreadTarget::Thread(thread_id)
+        );
     }
 
     #[test]

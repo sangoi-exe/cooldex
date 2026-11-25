@@ -370,7 +370,7 @@ fn collaboration_replacement_wins_and_effort_clear_remains_sparse() {
     let requirements = ConfigRequirements::default();
     let initial = configured_settings();
     let replacement = CollaborationMode {
-        mode: ModeKind::Plan,
+        mode: ModeKind::Default,
         settings: Settings {
             model: "model-b".to_string(),
             reasoning_effort: Some(ReasoningEffort::Medium),

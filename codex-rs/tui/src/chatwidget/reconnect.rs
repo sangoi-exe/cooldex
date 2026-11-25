@@ -149,7 +149,6 @@ impl ChatWidget {
         self.turn_lifecycle
             .restore_running(/*running*/ false, Instant::now());
         // Cached activity must not keep recovery commands blocked on an unavailable thread.
-        self.review.is_review_mode = false;
         self.mcp_startup_status = None;
         if self.input_queue.user_turn_pending_start
             && let Some(prompt) = self.safety_buffering_prompt.take()

@@ -132,37 +132,6 @@ async fn slash_side_is_rejected_for_side_threads() {
 }
 
 #[tokio::test]
-async fn side_aliases_are_rejected_during_review_mode() {
-    for (command, name) in [(SlashCommand::Side, "side"), (SlashCommand::Btw, "btw")] {
-        let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-        chat.review.is_review_mode = true;
-
-        chat.dispatch_command(command);
-
-        let event = rx
-            .try_recv()
-            .expect("expected review-mode side conversation error");
-        match event {
-            AppEvent::InsertHistoryCell(cell) => {
-                let rendered = lines_to_single_string(&cell.display_lines(/*width*/ 80));
-                assert!(
-                    rendered.contains(&format!(
-                        "'/{name}' is unavailable while code review is running."
-                    )),
-                    "expected review-mode side conversation error, got {rendered:?}"
-                );
-            }
-            other => panic!("expected InsertHistoryCell error, got {other:?}"),
-        }
-        assert!(rx.try_recv().is_err(), "expected no follow-up events");
-        assert!(
-            op_rx.try_recv().is_err(),
-            "expected no side conversation op"
-        );
-    }
-}
-
-#[tokio::test]
 async fn slash_btw_is_rejected_before_the_session_starts() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
 

@@ -24,14 +24,12 @@ fn snapshots() {
     let default = collaboration_mode_state(ModeKind::Default, "pair with the user");
     let old_default = collaboration_mode_state(ModeKind::Default, "old instructions");
     let new_default = collaboration_mode_state(ModeKind::Default, "new instructions");
-    let plan = collaboration_mode_state(ModeKind::Plan, "make a plan");
 
     insta::assert_snapshot!(render_section_cases(&[
         (Absent, Absent),
         (Absent, Known(&default)),
         (Known(&default), Known(&default)),
         (Known(&old_default), Known(&new_default)),
-        (Known(&default), Known(&plan)),
         (Unknown, Known(&default)),
     ]));
 }
@@ -83,43 +81,36 @@ fn instruction_updates_are_applied_once_in_retained_history() {
 }
 
 #[test]
-fn catalog_collaboration_messages_select_mode_variant() {
+fn catalog_default_collaboration_message_overrides_settings() {
     let bundled = ResolvedModelMessages::bundled().collaboration_modes();
-    for (default, plan) in [
-        ("catalog default instructions", "catalog plan instructions"),
-        (bundled.default.text(), bundled.plan.text()),
-    ] {
+    for default in ["catalog default instructions", bundled.default.text()] {
         let mut model = model_info_from_slug("test-model");
         model.model_messages = Some(ModelMessages {
             collaboration_modes: Some(CollaborationModeMessages {
                 default: Some(default.to_string()),
-                plan: Some(plan.to_string()),
             }),
             ..Default::default()
         });
         let messages = ResolvedModelMessages::from_model(&model).collaboration_modes();
 
-        for (mode, expected) in [(ModeKind::Default, default), (ModeKind::Plan, plan)] {
-            let state = CollaborationModeState::from_collaboration_mode(
-                &collaboration_mode(mode, Some("legacy instructions")),
-                messages,
-                /*update_plan_enabled*/ true,
-                /*custom_model_catalog*/ false,
-            );
+        let state = CollaborationModeState::from_collaboration_mode(
+            &collaboration_mode(ModeKind::Default, Some("legacy instructions")),
+            messages,
+            /*update_plan_enabled*/ true,
+            /*custom_model_catalog*/ false,
+        );
 
-            assert_eq!(state.instructions.as_deref(), Some(expected));
-        }
+        assert_eq!(state.instructions.as_deref(), Some(default));
     }
 }
 
 #[test]
 fn empty_catalog_collaboration_message_suppresses_legacy_instructions() {
     let messages = ResolvedCollaborationModeMessages {
-        plan: ResolvedMessage::Catalog(""),
-        ..ResolvedModelMessages::bundled().collaboration_modes()
+        default: ResolvedMessage::Catalog(""),
     };
     let state = CollaborationModeState::from_collaboration_mode(
-        &collaboration_mode(ModeKind::Plan, Some("legacy plan instructions")),
+        &collaboration_mode(ModeKind::Default, Some("legacy instructions")),
         messages,
         /*update_plan_enabled*/ true,
         /*custom_model_catalog*/ false,
@@ -138,13 +129,15 @@ fn empty_catalog_collaboration_message_suppresses_legacy_instructions() {
 
 #[test]
 fn missing_catalog_collaboration_message_uses_legacy_instructions() {
-    let messages = ResolvedCollaborationModeMessages {
-        default: ResolvedMessage::Catalog("catalog default instructions"),
-        ..ResolvedModelMessages::bundled().collaboration_modes()
-    };
-    for instructions in [Some("legacy plan instructions"), Some(""), None] {
+    let mut model = model_info_from_slug("test-model");
+    model.model_messages = Some(ModelMessages {
+        collaboration_modes: Some(CollaborationModeMessages { default: None }),
+        ..Default::default()
+    });
+    let messages = ResolvedModelMessages::from_model(&model).collaboration_modes();
+    for instructions in [Some("legacy instructions"), Some(""), None] {
         let state = CollaborationModeState::from_collaboration_mode(
-            &collaboration_mode(ModeKind::Plan, instructions),
+            &collaboration_mode(ModeKind::Default, instructions),
             messages,
             /*update_plan_enabled*/ true,
             /*custom_model_catalog*/ false,
@@ -165,7 +158,6 @@ fn legacy_collaboration_mode_snapshots_refresh_catalog_messages_once() {
         for instructions in ["catalog instructions", ""] {
             let messages = ResolvedCollaborationModeMessages {
                 default: ResolvedMessage::Catalog(instructions),
-                ..ResolvedModelMessages::bundled().collaboration_modes()
             };
             let state = CollaborationModeState::from_collaboration_mode(
                 &collaboration_mode(ModeKind::Default, Some("stale legacy instructions")),

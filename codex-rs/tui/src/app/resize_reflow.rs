@@ -340,9 +340,7 @@ impl App {
 
     /// Force stream-finalized output through the resize reflow path.
     ///
-    /// Proposed plan consolidation uses this stricter path because a completed plan is inserted or
-    /// replaced as one styled source-backed cell. If this reflow is skipped after a stream-time
-    /// resize, the visible scrollback can keep the pre-consolidation wrapping.
+    /// A finalized source-backed answer can require reflow even without a pending resize.
     pub(super) fn finish_required_stream_reflow(&mut self, tui: &mut tui::Tui) -> Result<()> {
         if tui.is_owned_screen() {
             self.discard_scrollback_render_work(tui);
@@ -762,10 +760,7 @@ impl App {
     /// consolidation event that replaces transient stream cells with source-backed cells.
     pub(super) fn should_mark_reflow_as_stream_time(&self) -> bool {
         self.chat_widget.has_active_agent_stream()
-            || self.chat_widget.has_active_plan_stream()
             || trailing_run_start::<history_cell::AgentMessageCell>(&self.transcript_cells)
-                < self.transcript_cells.len()
-            || trailing_run_start::<history_cell::ProposedPlanStreamCell>(&self.transcript_cells)
                 < self.transcript_cells.len()
     }
 }

@@ -1573,6 +1573,7 @@ pub enum ThreadListCwdFilter {
     Many(Vec<String>),
 }
 
+// Merge-safety anchor: native review is not a subagent source filter.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(rename_all = "camelCase", export_to = "v2/")]
@@ -1584,7 +1585,6 @@ pub enum ThreadSourceKind {
     Exec,
     AppServer,
     SubAgent,
-    SubAgentReview,
     SubAgentCompact,
     SubAgentThreadSpawn,
     SubAgentOther,

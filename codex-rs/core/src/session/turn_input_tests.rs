@@ -635,61 +635,23 @@ async fn recovery_rejects_active_turn_without_injecting_or_applying_settings() {
 }
 
 #[tokio::test]
-async fn start_only_rejects_current_plan_before_validating_settings() {
+async fn start_only_rejects_invalid_settings_without_injecting() {
     let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
-    let default_mode = session.collaboration_mode().await;
     {
         let mut state = session.state.lock().await;
-        let settings = Arc::make_mut(&mut state.session_configuration.step_settings);
-        settings.collaboration_mode.mode = ModeKind::Plan;
-        settings.approval_policy = Constrained::allow_only(AskForApproval::OnRequest);
+        Arc::make_mut(&mut state.session_configuration.step_settings).approval_policy =
+            Constrained::allow_only(AskForApproval::OnRequest);
     }
-    let desired_settings = session.thread_settings_snapshot().await;
-    let invalid_override = ThreadSettingsOverrides {
-        collaboration_mode: Some(default_mode.clone()),
-        approval_policy: Some(AskForApproval::Never),
-        ..Default::default()
-    };
-
-    // Current Plan takes precedence even when the request would leave Plan or
-    // fail settings validation. Nothing has been reserved or applied yet.
-    let submission = handle(
-        &session,
-        TurnInputRequest::new(SubmittedTurnInput::ResponseItem(user_message(
-            "synthetic idle input",
-        )))
-        .with_thread_settings(invalid_override.clone()),
-        TurnInputMode::StartIfIdle,
-        "automatic-plan-submission".to_string(),
-    )
-    .await
-    .expect("current Plan must reject before settings validation");
-    assert_eq!(
-        submission,
-        TurnInputSubmission::NotSubmitted {
-            reason: NotSubmittedReason::PlanMode,
-        }
-    );
-    assert_eq!(session.thread_settings_snapshot().await, desired_settings);
-    assert!(session.active_turn.lock().await.is_none());
-
-    session
-        .update_settings(SessionSettingsUpdate {
-            step_settings: StepSettingsUpdate {
-                collaboration_mode: Some(default_mode),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await
-        .expect("explicit settings may leave Plan mode");
     let desired_settings = session.thread_settings_snapshot().await;
     let result = handle(
         &session,
         TurnInputRequest::new(SubmittedTurnInput::ResponseItem(user_message(
             "invalid automatic input",
         )))
-        .with_thread_settings(invalid_override),
+        .with_thread_settings(ThreadSettingsOverrides {
+            approval_policy: Some(AskForApproval::Never),
+            ..Default::default()
+        }),
         TurnInputMode::StartIfIdle,
         "invalid-automatic-submission".to_string(),
     )
@@ -711,7 +673,7 @@ async fn start_only_rejects_current_plan_before_validating_settings() {
     );
 }
 
-// Merge-safety anchor: admission merges sparse updates with matching model/personality metadata across async preparation, revalidates Plan, constraints, and effective recipient policy, and rejects unsupported policy before settings or runtime effects publish.
+// Merge-safety anchor: admission merges sparse updates with matching model/personality metadata across async preparation, revalidates constraints and effective recipient policy, and rejects unsupported policy before settings or runtime effects publish.
 #[tokio::test]
 async fn prepared_user_updates_merge_with_settings_at_turn_start() {
     for (requested, intervening, gated_model) in [
@@ -772,11 +734,7 @@ async fn prepared_user_updates_merge_with_settings_at_turn_start() {
             .expect("unique test session")
             .services
             .models_manager = models;
-        let starting = prepared.apply_started(
-            &session,
-            "sparse-user-start".to_string(),
-            TurnStartKind::User,
-        );
+        let starting = prepared.apply_started(&session, "sparse-user-start".to_string());
         tokio::pin!(starting);
         tokio::select! {
             _ = &mut starting => panic!("admission must wait for model metadata"),
@@ -793,8 +751,7 @@ async fn prepared_user_updates_merge_with_settings_at_turn_start() {
         let turn_context = tokio::time::timeout(std::time::Duration::from_secs(10), starting)
             .await
             .expect("equivalent permission patches must not repeat preparation indefinitely")
-            .expect("apply prepared settings")
-            .expect("user start is permitted");
+            .expect("apply prepared settings");
         let expected = initial.with_updates(
             Some("gpt-5.2".to_string()),
             Some(Some(ReasoningEffort::High)),
@@ -852,11 +809,7 @@ async fn admission_reprepares_model_metadata_when_personality_changes() {
         .expect("unique test session")
         .services
         .models_manager = models;
-    let starting = prepared.apply_started(
-        &session,
-        "personality-during-lookup".to_string(),
-        TurnStartKind::User,
-    );
+    let starting = prepared.apply_started(&session, "personality-during-lookup".to_string());
     tokio::pin!(starting);
     tokio::select! {
         _ = &mut starting => panic!("admission must wait for model metadata"),
@@ -873,10 +826,7 @@ async fn admission_reprepares_model_metadata_when_personality_changes() {
         .await
         .expect("change personality during admission lookup");
     lookup.release();
-    let turn = starting
-        .await
-        .expect("admission should succeed")
-        .expect("user starts are unconditional");
+    let turn = starting.await.expect("admission should succeed");
     assert_eq!(turn.initial_settings.personality(), Some(Personality::None));
     assert_eq!(
         turn.model_info()
@@ -888,67 +838,8 @@ async fn admission_reprepares_model_metadata_when_personality_changes() {
 }
 
 #[tokio::test]
-async fn automatic_admission_uses_current_candidate_after_plan_preview() {
-    let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
-    let default_mode = session.collaboration_mode().await;
-    let mut plan_mode = default_mode.clone();
-    plan_mode.mode = ModeKind::Plan;
-    session
-        .update_settings(thread_settings::prepare_update(
-            ThreadSettingsOverrides {
-                collaboration_mode: Some(plan_mode),
-                ..Default::default()
-            },
-            &session.services.selected_capability_roots,
-        ))
-        .await
-        .expect("enter Plan after the initial admission check");
-    let prepared = PreparedTurnInputSettings::prepare(
-        &session,
-        ThreadSettingsOverrides {
-            effort: Some(Some(ReasoningEffort::High)),
-            ..Default::default()
-        },
-        TurnStartOptions::default(),
-    )
-    .await
-    .expect("validate the patch while the preview is Plan");
-    session
-        .update_settings(thread_settings::prepare_update(
-            ThreadSettingsOverrides {
-                collaboration_mode: Some(default_mode.clone()),
-                ..Default::default()
-            },
-            &session.services.selected_capability_roots,
-        ))
-        .await
-        .expect("leave Plan before atomic admission");
-
-    let turn_context = prepared
-        .apply_started(
-            &session,
-            "automatic-after-plan-preview".to_string(),
-            TurnStartKind::Automatic,
-        )
-        .await
-        .expect("automatic admission should succeed")
-        .expect("current and proposed modes are both Default");
-    let expected = default_mode.with_updates(
-        /*model*/ None,
-        Some(Some(ReasoningEffort::High)),
-        /*developer_instructions*/ None,
-    );
-    assert_eq!(session.collaboration_mode().await, expected);
-    assert_eq!(turn_context.collaboration_mode(), expected);
-    assert_eq!(
-        turn_context.initial_settings.selected_collaboration_mode(),
-        &expected
-    );
-}
-
-#[tokio::test]
-async fn automatic_admission_rechecks_plan_mode_without_committing_sparse_settings() {
-    let (mut session, _turn_context, rx) = make_session_and_context_with_rx().await;
+async fn settings_update_applies_environment_and_config_effects() {
+    let (mut session, _turn_context, _rx) = make_session_and_context_with_rx().await;
     let records = Arc::new(std::sync::Mutex::new(Vec::new()));
     let mut extensions =
         codex_extension_api::ExtensionRegistryBuilder::<crate::config::Config>::new();
@@ -969,50 +860,14 @@ async fn automatic_admission_rechecks_plan_mode_without_committing_sparse_settin
         AbsolutePathBuf::try_from(workspace.path()).expect("absolute workspace path"),
     );
     assert_ne!(original_environments, proposed_environments.environments);
-    let default_mode = session.collaboration_mode().await;
     let overrides = ThreadSettingsOverrides {
-        model: Some("automatic-model-must-not-be-applied".to_string()),
+        model: Some("updated-model".to_string()),
         service_tier: Some(Some(ServiceTier::Fast.request_value().to_string())),
         environments: Some(proposed_environments.clone().into_requests()),
         approval_policy: Some(AskForApproval::Never),
         approvals_reviewer: Some(ApprovalsReviewer::User),
         ..Default::default()
     };
-    let default_override = ThreadSettingsOverrides {
-        collaboration_mode: Some(default_mode.clone()),
-        ..overrides.clone()
-    };
-    let prepared = PreparedTurnInputSettings::prepare(
-        &session,
-        overrides.clone(),
-        TurnStartOptions::default(),
-    )
-    .await
-    .expect("sparse settings should preview successfully");
-    let prepared_default =
-        PreparedTurnInputSettings::prepare(&session, default_override, TurnStartOptions::default())
-            .await
-            .expect("Default replacement should preview successfully");
-
-    // Another settings writer changes the effective mode after preview. The
-    // sparse patch must not commit in Plan, and a full Default replacement
-    // must not let automatic work escape the now-current Plan configuration.
-    let mut collaboration_mode = default_mode;
-    collaboration_mode.mode = ModeKind::Plan;
-    session
-        .update_settings(SessionSettingsUpdate {
-            step_settings: StepSettingsUpdate {
-                collaboration_mode: Some(collaboration_mode),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await
-        .expect("Plan mode should be allowed for explicit settings updates");
-    let desired_settings = session.thread_settings_snapshot().await;
-    records.lock().expect("config records lock").clear();
-    // Keep the existing refresh worker from consuming invalidation while the
-    // rejection and its positive control inspect MCP's dirty state.
     let _mcp_refresh = session
         .mcp_refresh
         .acquire()
@@ -1021,50 +876,13 @@ async fn automatic_admission_rechecks_plan_mode_without_committing_sparse_settin
     session.mcp_refresh.claim();
     assert!(!session.mcp_refresh.is_pending());
 
-    for (submission_id, prepared) in [
-        ("automatic-after-preview", prepared),
-        ("automatic-default-after-preview", prepared_default),
-    ] {
-        let outcome = prepared
-            .apply_started(
-                &session,
-                submission_id.to_string(),
-                TurnStartKind::Automatic,
-            )
-            .await
-            .expect("automatic admission should return a typed rejection");
-        assert!(outcome.is_none());
-        assert_eq!(session.thread_settings_snapshot().await, desired_settings);
-        assert!(session.active_turn.lock().await.is_none());
-        assert_eq!(
-            session.services.turn_environments.selections(),
-            original_environments
-        );
-        assert!(!session.mcp_refresh.is_pending());
-        assert_eq!(*records.lock().expect("config records lock"), Vec::new());
-        while let Ok(event) = rx.try_recv() {
-            assert_ne!(event.id, submission_id);
-        }
-    }
-
-    assert_eq!(
-        session
-            .input_queue
-            .get_pending_input(&session.active_turn)
-            .await
-            .0,
-        Vec::<TurnInput>::new()
-    );
-
-    // The rejected candidate is valid and would have real runtime effects if
-    // accepted by an ordinary settings update.
     session
         .update_settings(thread_settings::prepare_update(
             overrides,
             &session.services.selected_capability_roots,
         ))
         .await
-        .expect("explicit settings update accepts the same patch");
+        .expect("explicit settings update accepts the patch");
     assert_eq!(
         session.configured_environment_selections().await,
         proposed_environments.environments
@@ -1074,58 +892,6 @@ async fn automatic_admission_rechecks_plan_mode_without_committing_sparse_settin
         *records.lock().expect("config records lock"),
         vec![(AskForApproval::Never, ApprovalsReviewer::User)]
     );
-}
-
-#[tokio::test]
-async fn automatic_admission_rechecks_plan_mode_during_model_lookup() {
-    let (mut session, _turn_context, rx) = make_session_and_context_with_rx().await;
-    let prepared = PreparedTurnInputSettings::prepare(
-        &session,
-        ThreadSettingsOverrides {
-            effort: Some(Some(ReasoningEffort::High)),
-            ..Default::default()
-        },
-        TurnStartOptions::default(),
-    )
-    .await
-    .expect("preview sparse settings");
-    let mut mode = session.collaboration_mode().await;
-    let model = mode.settings.model.clone();
-    let (models, lookup) = GatedModelsManager::new(admission_models(&[&model]), &model);
-    Arc::get_mut(&mut session)
-        .expect("unique test session")
-        .services
-        .models_manager = models;
-    let starting = prepared.apply_started(
-        &session,
-        "automatic-plan-during-lookup".to_string(),
-        TurnStartKind::Automatic,
-    );
-    tokio::pin!(starting);
-    tokio::select! {
-        _ = &mut starting => panic!("admission must wait for model metadata"),
-        () = lookup.wait_until_blocked() => {}
-    }
-    mode.mode = ModeKind::Plan;
-    session
-        .update_settings(SessionSettingsUpdate {
-            step_settings: StepSettingsUpdate {
-                collaboration_mode: Some(mode),
-                ..Default::default()
-            },
-            ..Default::default()
-        })
-        .await
-        .expect("enter Plan during admission lookup");
-    let desired = session.thread_settings_snapshot().await;
-    lookup.release();
-    assert!(starting.await.expect("typed Plan rejection").is_none());
-    assert_eq!(session.thread_settings_snapshot().await, desired);
-    assert!(session.active_turn.lock().await.is_none());
-    assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|event| {
-        event.id != "automatic-plan-during-lookup"
-            || !matches!(event.msg, EventMsg::ThreadSettingsApplied(_))
-    }));
 }
 
 #[tokio::test]
@@ -1310,14 +1076,9 @@ async fn started_input_uses_effective_recipient_program(
     .await
     .expect("preview supported selection");
     let turn = prepared
-        .apply_started(
-            &session,
-            "supported-recipient".to_string(),
-            TurnStartKind::User,
-        )
+        .apply_started(&session, "supported-recipient".to_string())
         .await
-        .expect("recipient policy accepts selection")
-        .expect("user starts are unconditional");
+        .expect("recipient policy accepts selection");
     assert_eq!(turn.model_info().slug, SUPPORTED);
     assert_eq!(turn.cyber_access_program, expected);
     assert_eq!(
@@ -1326,10 +1087,8 @@ async fn started_input_uses_effective_recipient_program(
     );
 }
 
-#[test_case(TurnStartKind::User; "ordinary constructor")]
-#[test_case(TurnStartKind::Automatic; "conditional constructor")]
 #[tokio::test]
-async fn admission_revalidates_constraints_before_committing(kind: TurnStartKind) {
+async fn admission_revalidates_constraints_before_committing() {
     let (mut session, _turn_context, rx) = make_session_and_context_with_rx().await;
     {
         let mut state = session.state.lock().await;
@@ -1354,7 +1113,7 @@ async fn admission_revalidates_constraints_before_committing(kind: TurnStartKind
         .services
         .models_manager = models;
     let submission_id = "constraints-after-preview";
-    let starting = prepared.apply_started(&session, submission_id.to_string(), kind);
+    let starting = prepared.apply_started(&session, submission_id.to_string());
     tokio::pin!(starting);
     tokio::select! {
         _ = &mut starting => panic!("admission must wait for model metadata"),
@@ -1403,11 +1162,8 @@ async fn admission_revalidates_constraints_before_committing(kind: TurnStartKind
     );
 }
 
-#[test_case(TurnStartKind::User; "ordinary")]
-#[test_case(TurnStartKind::Recovery; "recovery")]
-#[test_case(TurnStartKind::Automatic; "automatic")]
 #[tokio::test]
-async fn live_admission_rejects_retained_automatic_reviewer(kind: TurnStartKind) {
+async fn live_admission_rejects_retained_automatic_reviewer() {
     let (session, _turn_context, rx) = make_session_and_context_with_rx().await;
     {
         let mut state = session.state.lock().await;
@@ -1424,7 +1180,7 @@ async fn live_admission_rejects_retained_automatic_reviewer(kind: TurnStartKind)
     .await
     .expect("empty settings have no preview update");
     let error = prepared
-        .apply_started(&session, "unavailable-live-review".to_string(), kind)
+        .apply_started(&session, "unavailable-live-review".to_string())
         .await
         .err()
         .expect("live work must reject the retained automatic reviewer");
@@ -1622,16 +1378,13 @@ async fn unavailable_shell_and_idle_injection_report_without_starting_work() {
 }
 
 #[tokio::test]
-async fn start_only_accepts_user_input_in_plan_mode() {
+async fn start_only_accepts_user_input_and_clears_connector_selection() {
     let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
-    let mut collaboration_mode = session.collaboration_mode().await;
-    collaboration_mode.mode = ModeKind::Plan;
-    {
-        let mut state = session.state.lock().await;
-        Arc::make_mut(&mut state.session_configuration.step_settings).collaboration_mode =
-            collaboration_mode;
-        state.merge_connector_selection(["calendar".to_string()]);
-    }
+    session
+        .state
+        .lock()
+        .await
+        .merge_connector_selection(["calendar".to_string()]);
 
     let submission = submit_start_only(
         &session,
@@ -1658,16 +1411,8 @@ async fn start_only_accepts_user_input_in_plan_mode() {
 }
 
 #[tokio::test]
-async fn start_only_rejects_empty_user_input_in_plan_mode() {
+async fn start_only_accepts_empty_user_input_as_automatic() {
     let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
-    let mut collaboration_mode = session.collaboration_mode().await;
-    collaboration_mode.mode = ModeKind::Plan;
-    {
-        let mut state = session.state.lock().await;
-        Arc::make_mut(&mut state.session_configuration.step_settings).collaboration_mode =
-            collaboration_mode;
-    }
-
     let submission = submit_start_only(
         &session,
         SubmittedTurnInput::UserInput {
@@ -1677,24 +1422,13 @@ async fn start_only_rejects_empty_user_input_in_plan_mode() {
     )
     .await;
 
-    assert_eq!(
-        TurnInputSubmission::NotSubmitted {
-            reason: NotSubmittedReason::PlanMode,
-        },
-        submission
-    );
-    assert!(session.active_turn.lock().await.is_none());
+    assert!(matches!(submission, TurnInputSubmission::Started { .. }));
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
 #[tokio::test]
 async fn start_only_rejects_pending_trigger_turn_without_injecting() {
     let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
-    {
-        let mut state = session.state.lock().await;
-        Arc::make_mut(&mut state.session_configuration.step_settings)
-            .collaboration_mode
-            .mode = ModeKind::Plan;
-    }
     session
         .input_queue
         .enqueue_mailbox_communication(
@@ -1724,24 +1458,31 @@ async fn start_only_rejects_pending_trigger_turn_without_injecting() {
     );
     assert!(session.active_turn.lock().await.is_none());
     assert!(session.input_queue.has_trigger_turn_mailbox_items().await);
-    assert_eq!(session.collaboration_mode().await.mode, ModeKind::Plan);
+}
+
+fn spawned_child_source() -> SessionSource {
+    SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: codex_protocol::ThreadId::new(),
+        depth: 1,
+        agent_path: None,
+        agent_nickname: None,
+        agent_role: None,
+    })
 }
 
 /// Terminal errors bypass only the ordinary message-wake flag, not admission guards.
-#[test_case(SessionSource::Exec, true, ModeKind::Default, true, false, false, false; "interrupted_root")]
-#[test_case(SessionSource::Exec, false, ModeKind::Plan, true, false, false, false; "plan_root")]
-#[test_case(SessionSource::SubAgent(SubAgentSource::Review), false, ModeKind::Default, true, false, false, false; "inherited_child_flag")]
-#[test_case(SessionSource::Exec, false, ModeKind::Default, false, true, false, true; "terminal_error_idle_root")]
-#[test_case(SessionSource::Exec, false, ModeKind::Default, false, false, false, false; "ordinary_completion_wake_disabled")]
-#[test_case(SessionSource::Exec, true, ModeKind::Default, false, true, false, false; "terminal_error_interrupted_root")]
-#[test_case(SessionSource::Exec, false, ModeKind::Plan, false, true, false, false; "terminal_error_plan_root")]
-#[test_case(SessionSource::SubAgent(SubAgentSource::Review), false, ModeKind::Default, false, true, false, false; "terminal_error_child")]
-#[test_case(SessionSource::Exec, false, ModeKind::Default, false, true, true, false; "terminal_error_active_parent")]
+#[test_case(SessionSource::Exec, true, true, false, false, false; "interrupted_root")]
+#[test_case(SessionSource::Exec, false, true, false, false, true; "ordinary_wake_enabled")]
+#[test_case(spawned_child_source(), false, true, false, false, false; "inherited_child_flag")]
+#[test_case(SessionSource::Exec, false, false, true, false, true; "terminal_error_idle_root")]
+#[test_case(SessionSource::Exec, false, false, false, false, false; "ordinary_completion_wake_disabled")]
+#[test_case(SessionSource::Exec, true, false, true, false, false; "terminal_error_interrupted_root")]
+#[test_case(spawned_child_source(), false, false, true, false, false; "terminal_error_child")]
+#[test_case(SessionSource::Exec, false, false, true, true, false; "terminal_error_active_parent")]
 #[tokio::test]
 async fn agent_message_wake_reservation_preserves_existing_boundaries(
     source: SessionSource,
     interrupted: bool,
-    mode: ModeKind,
     wake_on_messages: bool,
     terminal_error_wake: bool,
     active: bool,
@@ -1763,9 +1504,6 @@ async fn agent_message_wake_reservation_preserves_existing_boundaries(
         let mut state = session.state.lock().await;
         state.session_configuration.session_source = source;
         state.turn_attribution = Some(attribution.clone());
-        Arc::make_mut(&mut state.session_configuration.step_settings)
-            .collaboration_mode
-            .mode = mode;
     }
     if interrupted {
         session.mark_interrupted();
@@ -1822,10 +1560,8 @@ async fn agent_message_wake_reservation_preserves_existing_boundaries(
     assert!(!session.input_queue.has_terminal_error_mailbox_items().await);
 }
 
-#[test_case(true; "plan_after_reservation")]
-#[test_case(false; "interrupt_after_reservation")]
 #[tokio::test]
-async fn reserved_terminal_error_wake_revalidates_before_consumption(enter_plan: bool) {
+async fn interrupted_terminal_error_wake_revalidates_before_consumption() {
     let (mut session, _turn_context) = make_session_and_context().await;
     session
         .features
@@ -1851,15 +1587,8 @@ async fn reserved_terminal_error_wake_revalidates_before_consumption(enter_plan:
         .await
         .expect("terminal error should reserve an idle root");
 
-    if enter_plan {
-        let mut state = session.state.lock().await;
-        Arc::make_mut(&mut state.session_configuration.step_settings)
-            .collaboration_mode
-            .mode = ModeKind::Plan;
-    } else {
-        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
-        assert!(session.is_interrupted());
-    }
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+    assert!(session.is_interrupted());
     assert!(
         session
             .pending_work_turn_configuration(&turn_state)

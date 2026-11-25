@@ -34,7 +34,6 @@ use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
 use codex_history::SenderUserMessages;
 use codex_history::UserInputOrigin;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::ResponseItem;
@@ -74,25 +73,6 @@ enum TurnStartKind {
     User,
     Automatic,
     Recovery,
-}
-
-impl TurnStartKind {
-    fn permits_mode(self, mode: ModeKind) -> bool {
-        match self {
-            Self::User | Self::Recovery => true,
-            Self::Automatic => mode != ModeKind::Plan,
-        }
-    }
-
-    /// Automatic work may neither leave an existing Plan mode nor enter it.
-    fn permits_settings(
-        self,
-        current: &SessionConfiguration,
-        proposed: &SessionConfiguration,
-    ) -> bool {
-        self.permits_mode(current.step_settings.collaboration_mode.mode)
-            && self.permits_mode(proposed.step_settings.collaboration_mode.mode)
-    }
 }
 
 /// Thread settings and start-only options prepared before Core knows whether
@@ -140,15 +120,12 @@ impl PreparedTurnInputSettings {
         self.start_options.final_output_json_schema.as_ref()
     }
 
-    /// Applies persistent settings and start-only options before creating a
-    /// new turn context. Returns `None` if admission rejects the candidate,
-    /// without committing its settings.
+    /// Applies persistent settings and start-only options before creating a new turn context.
     async fn apply_started(
         self,
         session: &Arc<Session>,
         submission_id: String,
-        kind: TurnStartKind,
-    ) -> CodexResult<Option<Arc<TurnContext>>> {
+    ) -> CodexResult<Arc<TurnContext>> {
         let TurnStartOptions {
             turn_trigger,
             final_output_json_schema,
@@ -171,26 +148,9 @@ impl PreparedTurnInputSettings {
             final_output_json_schema,
             cyber_access_program,
         };
-        let turn_context = match kind {
-            TurnStartKind::User | TurnStartKind::Recovery => Some(
-                session
-                    .new_turn_with_sub_id(submission_id.clone(), updates, options)
-                    .await?,
-            ),
-            TurnStartKind::Automatic => {
-                session
-                    .new_turn_with_sub_id_if(
-                        submission_id.clone(),
-                        updates,
-                        options,
-                        |current, proposed| kind.permits_settings(current, proposed),
-                    )
-                    .await?
-            }
-        };
-        let Some((turn_context, settings_snapshot)) = turn_context else {
-            return Ok(None);
-        };
+        let (turn_context, settings_snapshot) = session
+            .new_turn_with_sub_id(submission_id.clone(), updates, options)
+            .await?;
         if let Some(turn_trigger) = turn_trigger {
             turn_context
                 .turn_metadata_state
@@ -214,7 +174,7 @@ impl PreparedTurnInputSettings {
                 .turn_metadata_state
                 .set_root_turn_id(root_turn_id);
         }
-        Ok(Some(turn_context))
+        Ok(turn_context)
     }
 
     /// Applies only persistent settings after steering succeeds. The active
@@ -475,12 +435,9 @@ async fn start_or_steer(
                 };
                 Some(admission)
             };
-            let Some(turn_context) = settings
-                .apply_started(session, submission_id.clone(), TurnStartKind::User)
-                .await?
-            else {
-                unreachable!("explicit user input can enter Plan mode");
-            };
+            let turn_context = settings
+                .apply_started(session, submission_id.clone())
+                .await?;
             turn_context
                 .turn_metadata_state
                 .update_responsesapi_client_metadata(responsesapi_client_metadata);
@@ -546,16 +503,6 @@ async fn start_if_idle(
             reason: NotSubmittedReason::PendingTriggerTurn,
         });
     }
-    // Preserve current-Plan rejection before reservation and settings errors.
-    // The commit-time decision also checks the proposed mode.
-    if kind == TurnStartKind::Automatic
-        && !kind.permits_mode(session.collaboration_mode().await.mode)
-    {
-        return Ok(TurnInputSubmission::NotSubmitted {
-            reason: NotSubmittedReason::PlanMode,
-        });
-    }
-
     let sender_messages = capture_sender_user_messages(session, &mut input).await;
     let _admission = session.services.extensions.admit_turn_start();
     if _admission.is_none() {
@@ -610,17 +557,8 @@ async fn start_if_idle(
             return Err(error);
         }
     };
-    let turn_context = match settings
-        .apply_started(session, submission_id.clone(), kind)
-        .await
-    {
-        Ok(Some(turn_context)) => turn_context,
-        Ok(None) => {
-            session.cancel_reserved_turn_start(&submission_id).await;
-            return Ok(TurnInputSubmission::NotSubmitted {
-                reason: NotSubmittedReason::PlanMode,
-            });
-        }
+    let turn_context = match settings.apply_started(session, submission_id.clone()).await {
+        Ok(turn_context) => turn_context,
         Err(error) => {
             session.cancel_reserved_turn_start(&submission_id).await;
             return Err(error);
@@ -817,40 +755,29 @@ impl Session {
         Some((Arc::clone(&active_turn.turn_state), previous_options))
     }
 
-    /// Revalidates a reserved wake and selects its settings before any mail is consumed.
+    /// Validates a reserved wake and selects its settings before any mail is consumed.
     #[expect(
         clippy::await_holding_invalid_type,
-        reason = "capture wake settings and cancel rejected reservations under the admission lock"
+        reason = "capture wake settings under the admission lock"
     )]
     pub(crate) async fn pending_work_turn_configuration(
         &self,
         turn_state: &Arc<tokio::sync::Mutex<TurnState>>,
     ) -> Option<SessionConfiguration> {
-        // Discovery can outlive an interrupt or a settings update. Keep cancellation
-        // atomic with admission so newly arriving mail can retry a rejected wake.
-        let mut active = self.active_turn.lock().await;
+        // Discovery can outlive an interrupt that cancels the reservation.
+        let active = self.active_turn.lock().await;
         if active
             .as_ref()
             .is_none_or(|turn| !Arc::ptr_eq(&turn.turn_state, turn_state))
         {
             return None;
         }
-        let has_trigger_turn = self.input_queue.has_trigger_turn_mailbox_items().await;
         let state = self.state.lock().await;
-        let configuration = &state.session_configuration;
-        if !has_trigger_turn
-            && !self.has_outstanding_durable_sleep()
-            && !TurnStartKind::Automatic
-                .permits_mode(configuration.step_settings.collaboration_mode.mode)
-        {
-            *active = None;
-            return None;
-        }
-        Some(configuration.clone())
+        Some(state.session_configuration.clone())
     }
 
     async fn should_wake_on_agent_messages(&self) -> bool {
-        // Merge-safety anchor: terminal-error mail bypasses only the global message-wake flag, not interruption, root-only, mode, or active-turn admission.
+        // Merge-safety anchor: terminal-error mail bypasses only the global message-wake flag, not interruption, root-only, or active-turn admission.
         if (!self.features.enabled(Feature::WakeOnAgentMessages)
             && !self.input_queue.has_terminal_error_mailbox_items().await)
             || self.is_interrupted()
@@ -862,7 +789,6 @@ impl Session {
         let state = self.state.lock().await;
         let config = &state.session_configuration;
         !config.session_source.is_non_root_agent()
-            && TurnStartKind::Automatic.permits_mode(config.step_settings.collaboration_mode.mode)
     }
 
     pub(crate) async fn route_realtime_text_input(

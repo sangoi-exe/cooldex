@@ -487,7 +487,7 @@ invalid = ["#,
                 ..LoaderOverrides::without_managed_config_for_tests()
             },
             cloud_config_bundle: CloudConfigBundleFixture::loader_with_enterprise_config(
-                r#"review_model = "from-cloud""#,
+                r#"model_provider = "from-cloud""#,
             ),
             ..Default::default()
         },
@@ -505,7 +505,7 @@ invalid = ["#,
         Some(&TomlValue::String("from-session".to_string()))
     );
     assert_eq!(
-        layers.effective_config().get("review_model"),
+        layers.effective_config().get("model_provider"),
         Some(&TomlValue::String("from-cloud".to_string()))
     );
     Ok(())
@@ -3079,7 +3079,7 @@ async fn load_config_layers_inserts_cloud_config_between_system_and_user() -> an
         &system_config_path,
         r#"model = "system"
 model_provider = "system-provider"
-review_model = "system-review"
+model_reasoning_effort = "high"
 "#,
     )
     .await?;
@@ -3114,8 +3114,8 @@ model_provider = "cloud-provider"
         Some(&TomlValue::String("cloud-provider".into()))
     );
     assert_eq!(
-        table.get("review_model"),
-        Some(&TomlValue::String("system-review".into()))
+        table.get("model_reasoning_effort"),
+        Some(&TomlValue::String("high".into()))
     );
     assert_eq!(
         layers

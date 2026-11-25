@@ -111,7 +111,6 @@ mod multi_agent_v2_developer_instructions;
 mod otel;
 mod output_schema;
 mod permission_profile_list;
-mod plan_item;
 mod plugin_install;
 mod plugin_list;
 mod plugin_manifest_cache;

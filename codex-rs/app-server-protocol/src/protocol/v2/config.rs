@@ -281,8 +281,8 @@ impl ForcedChatgptWorkspaceIds {
 #[serde(rename_all = "snake_case")]
 #[ts(export_to = "v2/")]
 pub struct Config {
+    // Merge-safety anchor: native review has no typed model override.
     pub model: Option<String>,
-    pub review_model: Option<String>,
     pub model_context_window: Option<i64>,
     pub model_auto_compact_token_limit: Option<i64>,
     pub model_auto_compact_token_limit_scope: Option<AutoCompactTokenLimitScope>,
@@ -913,8 +913,8 @@ pub struct ConfigBatchWriteParams {
     #[ts(optional = nullable)]
     pub expected_version: Option<String>,
     /// When true, hot-reload updated runtime settings into loaded threads after writing.
-    /// Session-static model, reasoning-effort, Plan-mode reasoning-effort, and service-tier
-    /// defaults are not reloaded. The deprecated personality setting is also not reloaded.
+    /// Session-static model, reasoning-effort, and service-tier defaults are not reloaded.
+    /// The deprecated personality setting is also not reloaded.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub reload_user_config: bool,
 }

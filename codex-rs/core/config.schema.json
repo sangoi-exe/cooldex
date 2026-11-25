@@ -1522,9 +1522,6 @@
           ],
           "description": "Deprecated: `friendly` and `pragmatic` no longer select a style."
         },
-        "plan_mode_reasoning_effort": {
-          "$ref": "#/definitions/ReasoningEffort"
-        },
         "sandbox_mode": {
           "$ref": "#/definitions/SandboxMode"
         },
@@ -8439,9 +8436,6 @@
       ],
       "description": "Deprecated: `friendly` and `pragmatic` no longer select a style."
     },
-    "plan_mode_reasoning_effort": {
-      "$ref": "#/definitions/ReasoningEffort"
-    },
     "plugins": {
       "allOf": [
         {
@@ -8508,10 +8502,6 @@
       },
       "description": "Bounded, product-owned metadata attached to every Responses API request.",
       "type": "object"
-    },
-    "review_model": {
-      "description": "Legacy native review model override, retained for configuration reads. It has no runtime effect.",
-      "type": "string"
     },
     "sandbox_mode": {
       "allOf": [

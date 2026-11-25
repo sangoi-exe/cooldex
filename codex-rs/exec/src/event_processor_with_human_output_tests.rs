@@ -361,9 +361,10 @@ fn final_message_from_turn_items_uses_latest_agent_message() {
             delivery: None,
             questions: None,
         },
-        ThreadItemPayload::Plan {
-            id: "plan-1".to_string(),
-            text: "plan".to_string(),
+        ThreadItemPayload::Reasoning {
+            id: "reasoning-1".to_string(),
+            summary: vec!["inspect".to_string()],
+            content: Vec::new(),
         },
         ThreadItemPayload::AgentMessage {
             id: "msg-2".to_string(),
@@ -379,24 +380,14 @@ fn final_message_from_turn_items_uses_latest_agent_message() {
 }
 
 #[test]
-fn final_message_from_turn_items_falls_back_to_latest_plan() {
-    let message = final_message_from_turn_items(&[
-        ThreadItemPayload::Reasoning {
-            id: "reasoning-1".to_string(),
-            summary: vec!["inspect".to_string()],
-            content: Vec::new(),
-        },
-        ThreadItemPayload::Plan {
-            id: "plan-1".to_string(),
-            text: "first plan".to_string(),
-        },
-        ThreadItemPayload::Plan {
-            id: "plan-2".to_string(),
-            text: "final plan".to_string(),
-        },
-    ]);
+fn final_message_from_turn_items_ignores_non_agent_messages() {
+    let message = final_message_from_turn_items(&[ThreadItemPayload::Reasoning {
+        id: "reasoning-1".to_string(),
+        summary: vec!["inspect".to_string()],
+        content: Vec::new(),
+    }]);
 
-    assert_eq!(message.as_deref(), Some("final plan"));
+    assert_eq!(message, None);
 }
 
 #[test]

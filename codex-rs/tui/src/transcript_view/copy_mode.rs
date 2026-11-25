@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::history_cell::AgentMarkdownCell;
-use crate::history_cell::ProposedPlanCell;
 use crate::history_cell::UserHistoryCell;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
@@ -29,22 +28,17 @@ impl TranscriptView {
         let latest = cells.iter().rposition(is_response);
         self.copy_mode = Some(CopyMode {
             _guard: guard,
-            response: latest.and_then(|index| {
+            response: latest.map(|index| {
                 let cell = &cells[index];
-                let text = if cell.as_any().is::<AgentMarkdownCell>() {
-                    // Raw lines retain this cell's visible Markdown after hidden directives
-                    // were removed during consolidation, independently of the latest cache.
-                    let markdown = cell
-                        .raw_lines()
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join("\n");
-                    crate::markdown_render::followup_labels(&markdown).into_owned()
-                } else {
-                    cell.copy_source()?.to_owned()
-                };
-                Some((EntryKey::cell(cell), Arc::from(text)))
+                // Raw lines retain visible Markdown after hidden directives were removed during consolidation.
+                let markdown = cell
+                    .raw_lines()
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                let text = crate::markdown_render::followup_labels(&markdown).into_owned();
+                (EntryKey::cell(cell), Arc::from(text))
             }),
             whole: true,
             source: None,
@@ -323,7 +317,7 @@ impl TranscriptView {
 }
 
 fn is_response(cell: &Arc<dyn HistoryCell>) -> bool {
-    cell.as_any().is::<AgentMarkdownCell>() || cell.as_any().is::<ProposedPlanCell>()
+    cell.as_any().is::<AgentMarkdownCell>()
 }
 
 fn user_ranges(text: &str, message: &str) -> Vec<(Range<usize>, &'static str, Option<String>)> {

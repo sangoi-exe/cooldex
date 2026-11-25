@@ -1813,7 +1813,7 @@ impl TextArea {
 
     /// Mark an existing text range as an atomic element without changing the text.
     ///
-    /// This is used to convert already-typed tokens (like `/plan`) into elements
+    /// This is used to convert already-typed tokens (like `/rename`) into elements
     /// so they render and edit atomically. Overlapping or duplicate ranges are ignored.
     pub fn add_element_range(&mut self, range: Range<usize>) -> Option<u64> {
         let start = self.clamp_pos_to_char_boundary(range.start.min(self.text.len()));

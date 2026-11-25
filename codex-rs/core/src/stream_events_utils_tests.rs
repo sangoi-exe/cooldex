@@ -169,14 +169,9 @@ async fn handle_non_tool_response_item_strips_citations_from_assistant_message()
         "hello<oai-mem-citation><citation_entries>\nMEMORY.md:1-2|note=[x]\n</citation_entries>\n<rollout_ids>\n019cc2ea-1dff-7902-8d40-c8f6e5d83cc4\n</rollout_ids></oai-mem-citation> world",
     );
 
-    let turn_item = handle_non_tool_response_item(
-        &session,
-        TurnItemContributorPolicy::Skip,
-        &item,
-        /*plan_mode*/ false,
-    )
-    .await
-    .expect("assistant message should parse");
+    let turn_item = handle_non_tool_response_item(&session, TurnItemContributorPolicy::Skip, &item)
+        .await
+        .expect("assistant message should parse");
 
     let TurnItem::AgentMessage(agent_message) = turn_item else {
         panic!("expected agent message");
@@ -256,14 +251,10 @@ async fn handle_non_tool_response_item_runs_turn_item_contributors_only_when_req
         "hello<oai-mem-citation>ignored by memory parser</oai-mem-citation> world",
     );
 
-    let provisional_turn_item = handle_non_tool_response_item(
-        &session,
-        TurnItemContributorPolicy::Skip,
-        &item,
-        /*plan_mode*/ false,
-    )
-    .await
-    .expect("assistant message should parse");
+    let provisional_turn_item =
+        handle_non_tool_response_item(&session, TurnItemContributorPolicy::Skip, &item)
+            .await
+            .expect("assistant message should parse");
 
     assert!(turn_store.get::<TurnItemContributorRan>().is_none());
     let TurnItem::AgentMessage(provisional_agent_message) = provisional_turn_item else {
@@ -271,14 +262,10 @@ async fn handle_non_tool_response_item_runs_turn_item_contributors_only_when_req
     };
     assert_eq!(provisional_agent_message.memory_citation, None);
 
-    let turn_item = handle_non_tool_response_item(
-        &session,
-        TurnItemContributorPolicy::Run(&turn_store),
-        &item,
-        /*plan_mode*/ false,
-    )
-    .await
-    .expect("assistant message should parse");
+    let turn_item =
+        handle_non_tool_response_item(&session, TurnItemContributorPolicy::Run(&turn_store), &item)
+            .await
+            .expect("assistant message should parse");
 
     assert!(turn_store.get::<TurnItemContributorRan>().is_some());
     let TurnItem::AgentMessage(agent_message) = turn_item else {
@@ -466,10 +453,8 @@ async fn direct_results_keep_their_own_records_when_call_ids_repeat() {
     assert!(result.item.executed_tool_call_metadata().is_none());
 }
 
-#[test_case::test_case(false; "default_mode")]
-#[test_case::test_case(true; "plan_mode")]
 #[tokio::test]
-async fn finalized_turn_item_defers_mailbox_for_contributed_visible_text(plan_mode: bool) {
+async fn finalized_turn_item_defers_mailbox_for_contributed_visible_text() {
     let (mut session, turn_context) = make_session_and_context().await;
     let mut builder = codex_extension_api::ExtensionRegistryBuilder::new();
     builder.turn_item_contributor(Arc::new(RewriteAgentMessageContributor));
@@ -491,7 +476,6 @@ async fn finalized_turn_item_defers_mailbox_for_contributed_visible_text(plan_mo
         &session,
         TurnItemContributorPolicy::Run(&turn_store),
         &item,
-        plan_mode,
     )
     .await
     .expect("assistant message should parse");
@@ -519,7 +503,6 @@ async fn finalized_turn_item_keeps_mailbox_open_for_nonterminal_text(phase: Mess
         &session,
         TurnItemContributorPolicy::Run(&turn_store),
         &item,
-        /*plan_mode*/ false,
     )
     .await
     .expect("assistant message should parse");
@@ -532,39 +515,30 @@ async fn finalized_turn_item_keeps_mailbox_open_for_nonterminal_text(phase: Mess
 }
 
 #[test]
-fn last_assistant_message_from_item_strips_citations_and_plan_blocks() {
+fn last_assistant_message_from_item_strips_citations_but_preserves_plan_markup() {
     let item = assistant_output_text(
         "before<oai-mem-citation>doc1</oai-mem-citation>\n<proposed_plan>\n- x\n</proposed_plan>\nafter",
     );
 
-    let message = last_assistant_message_from_item(&item, /*plan_mode*/ true)
+    let message = last_assistant_message_from_item(&item)
         .expect("assistant text should remain after stripping");
 
-    assert_eq!(message, "before\nafter");
+    assert_eq!(
+        message,
+        "before\n<proposed_plan>\n- x\n</proposed_plan>\nafter"
+    );
 }
 
 #[test]
 fn last_assistant_message_from_item_returns_none_for_citation_only_message() {
     let item = assistant_output_text("<oai-mem-citation>doc1</oai-mem-citation>");
 
-    assert_eq!(
-        last_assistant_message_from_item(&item, /*plan_mode*/ false),
-        None
-    );
-}
-
-#[test]
-fn last_assistant_message_from_item_returns_none_for_plan_only_hidden_message() {
-    let item = assistant_output_text("<proposed_plan>\n- x\n</proposed_plan>");
-
-    assert_eq!(
-        last_assistant_message_from_item(&item, /*plan_mode*/ true),
-        None
-    );
+    assert_eq!(last_assistant_message_from_item(&item), None);
 }
 
 #[test_case::test_case(Some(MessagePhase::FinalAnswer), "", true; "explicit_empty_final")]
 #[test_case::test_case(None, "final answer", true; "untagged_visible_answer")]
+#[test_case::test_case(None, "<proposed_plan>\n- x\n</proposed_plan>", true; "untagged_plan_markup_is_visible")]
 #[test_case::test_case(None, "", false; "untagged_empty_message")]
 fn completed_item_defers_mailbox_delivery_for_final_answers(
     phase: Option<MessagePhase>,
@@ -574,7 +548,7 @@ fn completed_item_defers_mailbox_delivery_for_final_answers(
     let item = assistant_output_text_with_phase(text, phase);
 
     assert_eq!(
-        completed_item_defers_mailbox_delivery_to_next_turn(&item, /*plan_mode*/ false),
+        completed_item_defers_mailbox_delivery_to_next_turn(&item),
         expected
     );
 }
@@ -584,7 +558,5 @@ fn completed_item_defers_mailbox_delivery_for_final_answers(
 fn completed_item_keeps_mailbox_delivery_open_for_nonterminal_messages(phase: MessagePhase) {
     let item = assistant_output_text_with_phase("still working", Some(phase));
 
-    assert!(!completed_item_defers_mailbox_delivery_to_next_turn(
-        &item, /*plan_mode*/ false,
-    ));
+    assert!(!completed_item_defers_mailbox_delivery_to_next_turn(&item));
 }

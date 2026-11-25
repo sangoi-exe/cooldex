@@ -1,7 +1,6 @@
 //! Validates that the collaboration mode list endpoint returns the expected default presets.
 //!
-//! The test drives the app server through the MCP harness and asserts that the list response
-//! includes the plan and default modes, which keeps the API contract visible in one place.
+//! The test drives the app server through the MCP harness and asserts the Default-only response.
 
 #![allow(clippy::unwrap_used)]
 
@@ -15,7 +14,7 @@ use codex_app_server_protocol::CollaborationModeListResponse;
 use codex_app_server_protocol::CollaborationModeMask;
 use codex_app_server_protocol::JSONRPCResponse;
 use codex_app_server_protocol::RequestId;
-use codex_core::test_support::builtin_collaboration_mode_presets;
+use codex_protocol::config_types::ModeKind;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -49,15 +48,14 @@ async fn list_collaboration_modes_returns_presets() -> Result<()> {
     let CollaborationModeListResponse { data: items } =
         to_response::<CollaborationModeListResponse>(response)?;
 
-    let expected: Vec<CollaborationModeMask> = builtin_collaboration_mode_presets()
-        .into_iter()
-        .map(|preset| CollaborationModeMask {
-            name: preset.name,
-            mode: preset.mode,
-            model: preset.model,
-            reasoning_effort: preset.reasoning_effort,
-        })
-        .collect();
-    assert_eq!(expected, items);
+    assert_eq!(
+        items,
+        vec![CollaborationModeMask {
+            name: "Default".to_string(),
+            mode: Some(ModeKind::Default),
+            model: None,
+            reasoning_effort: None,
+        }]
+    );
     Ok(())
 }

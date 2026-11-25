@@ -304,10 +304,6 @@ fn source_backed_cells_render_raw_source_without_prefix_or_style() {
         &test_cwd(),
         /*transcript_only*/ false,
     );
-    let plan = new_proposed_plan(
-        "1. Inspect\n\n```sh\ncargo test\n```".to_string(),
-        &test_cwd(),
-    );
 
     let user_lines = user.raw_lines();
     assert_eq!(
@@ -339,66 +335,6 @@ fn source_backed_cells_render_raw_source_without_prefix_or_style() {
         ]
     );
     assert_unstyled_lines(&reasoning_lines);
-
-    let plan_lines = plan.raw_lines();
-    assert_eq!(
-        render_lines(&plan_lines),
-        vec![
-            "1. Inspect".to_string(),
-            String::new(),
-            "```sh".to_string(),
-            "cargo test".to_string(),
-            "```".to_string(),
-        ]
-    );
-    assert_unstyled_lines(&plan_lines);
-}
-
-#[test]
-fn proposed_plan_cell_renders_markdown_table() {
-    crate::terminal_palette::with_test_default_colors(
-        crate::terminal_probe::DefaultColors {
-            fg: (30, 30, 30),
-            bg: (255, 255, 255),
-        },
-        || {
-            let plan = new_proposed_plan(
-                "## Plan\n\n| Step | Owner |\n| --- | --- |\n| Verify | Codex |\n".to_string(),
-                &test_cwd(),
-            );
-
-            let lines = plan.display_lines(/*width*/ 80);
-            insta::assert_debug_snapshot!(lines);
-
-            let raw = render_lines(&plan.raw_lines());
-            assert!(
-                raw.iter().any(|line| line == "| Step | Owner |"),
-                "expected raw mode to preserve table markdown source: {raw:?}"
-            );
-        },
-    );
-}
-
-#[test]
-fn proposed_plan_cell_preserves_wrapped_table_web_links() {
-    let destination = "https://example.com/a/very/long/path/to/a/table/artifact";
-    let plan = new_proposed_plan(
-        format!("| Step | URL |\n| --- | --- |\n| Verify | {destination} |\n"),
-        &test_cwd(),
-    );
-
-    let lines = plan.display_hyperlink_lines(/*width*/ 32);
-    let linked_rows = lines
-        .iter()
-        .filter(|line| !line.hyperlinks.is_empty())
-        .collect::<Vec<_>>();
-
-    assert!(linked_rows.len() > 1);
-    assert!(linked_rows.iter().all(|line| {
-        line.hyperlinks
-            .iter()
-            .all(|link| link.destination == destination)
-    }));
 }
 
 #[test]
@@ -469,26 +405,6 @@ fn empty_mcp_output_preserves_docs_hyperlink() {
         })
         .collect::<String>();
     assert_eq!(linked_text, "MCP docs");
-}
-
-#[test]
-fn proposed_plan_cell_unwraps_markdown_fenced_table() {
-    let plan = new_proposed_plan(
-        "## Plan\n\n```markdown\n| Step | Owner |\n| --- | --- |\n| Verify | Codex |\n```\n"
-            .to_string(),
-        &test_cwd(),
-    );
-
-    let rendered = render_lines(&plan.display_lines(/*width*/ 80));
-
-    assert!(
-        rendered.iter().any(|line| line.contains('━')),
-        "expected separated table for markdown-fenced proposed plan output: {rendered:?}"
-    );
-    assert!(
-        !rendered.iter().any(|line| line.trim() == "```markdown"),
-        "did not expect markdown fence to render as code block: {rendered:?}"
-    );
 }
 
 #[test]

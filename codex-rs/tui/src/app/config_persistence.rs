@@ -958,36 +958,10 @@ impl App {
     }
 
     pub(super) fn on_update_reasoning_effort(&mut self, effort: Option<ReasoningEffortConfig>) {
-        let clear_ephemeral_plan_effort = effort != Some(ReasoningEffortConfig::Ultra)
-            && self.chat_widget.config_ref().plan_mode_reasoning_effort
-                == Some(ReasoningEffortConfig::Ultra)
-            && self.config.plan_mode_reasoning_effort != Some(ReasoningEffortConfig::Ultra);
         // TODO(aibrahim): Remove this and don't use config as a state object.
         // Instead, explicitly pass the stored collaboration mode's effort into new sessions.
         self.config.model_reasoning_effort = effort.clone();
-        self.chat_widget.set_reasoning_effort(effort.clone());
-        if clear_ephemeral_plan_effort {
-            self.chat_widget.set_plan_mode_reasoning_effort(effort);
-        }
-    }
-
-    pub(super) fn on_update_plan_mode_reasoning_effort(
-        &mut self,
-        effort: Option<ReasoningEffortConfig>,
-    ) {
-        let clear_ephemeral_default_effort = effort != Some(ReasoningEffortConfig::Ultra)
-            && self
-                .chat_widget
-                .current_collaboration_mode()
-                .reasoning_effort()
-                == Some(ReasoningEffortConfig::Ultra)
-            && self.config.model_reasoning_effort != Some(ReasoningEffortConfig::Ultra);
-        self.config.plan_mode_reasoning_effort = effort.clone();
-        self.chat_widget
-            .set_plan_mode_reasoning_effort(effort.clone());
-        if clear_ephemeral_default_effort {
-            self.chat_widget.set_reasoning_effort(effort);
-        }
+        self.chat_widget.set_reasoning_effort(effort);
     }
 
     pub(super) fn on_apply_advanced_reasoning(
@@ -997,9 +971,7 @@ impl App {
     ) -> Option<ReasoningEffortConfig> {
         let default_effort = self.apply_advanced_reasoning_default(model);
         self.chat_widget.set_model(model);
-        self.chat_widget.set_reasoning_effort(Some(effort.clone()));
-        self.chat_widget
-            .set_plan_mode_reasoning_effort(Some(effort));
+        self.chat_widget.set_reasoning_effort(Some(effort));
         default_effort
     }
 
@@ -1231,8 +1203,6 @@ mod tests {
     use codex_config::ConfigLayerStack;
     use codex_protocol::models::PermissionProfile;
     use codex_protocol::openai_models::ReasoningEffortPreset;
-    use crossterm::event::KeyCode;
-    use crossterm::event::KeyEvent;
     use pretty_assertions::assert_eq;
     use tempfile::tempdir;
 
@@ -1330,90 +1300,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn conversation_reasoning_updates_active_plan_without_changing_plan_default() {
+    async fn leaving_conversation_ultra_updates_default_effort() {
         let mut app = make_test_app().await;
         app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Low);
-        app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::High);
-        app.chat_widget
-            .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-        app.chat_widget
-            .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::High));
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::BackTab));
-
-        let default_effort =
-            app.on_apply_advanced_reasoning("gpt-5.5", ReasoningEffortConfig::Ultra);
-
-        assert_eq!(default_effort, Some(ReasoningEffortConfig::Low));
-        assert_eq!(
-            app.chat_widget.current_reasoning_effort(),
-            Some(ReasoningEffortConfig::Ultra)
-        );
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::BackTab));
-        assert_eq!(
-            app.chat_widget.current_reasoning_effort(),
-            Some(ReasoningEffortConfig::Ultra)
-        );
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::BackTab));
-        assert_eq!(
-            app.chat_widget.current_reasoning_effort(),
-            Some(ReasoningEffortConfig::Ultra)
-        );
-        assert_eq!(
-            (
-                app.config.model_reasoning_effort.clone(),
-                app.config.plan_mode_reasoning_effort.clone(),
-            ),
-            (
-                Some(ReasoningEffortConfig::Low),
-                Some(ReasoningEffortConfig::High),
-            )
-        );
-    }
-
-    #[tokio::test]
-    async fn leaving_conversation_ultra_in_default_clears_the_ephemeral_plan_effort() {
-        let mut app = make_test_app().await;
-        app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Low);
-        app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::High);
-        app.chat_widget
-            .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-        app.chat_widget
-            .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::High));
 
         app.on_apply_advanced_reasoning("gpt-5.4", ReasoningEffortConfig::Ultra);
         app.on_update_reasoning_effort(Some(ReasoningEffortConfig::Medium));
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::BackTab));
-
-        assert_eq!(
-            app.chat_widget.current_reasoning_effort(),
-            Some(ReasoningEffortConfig::Medium)
-        );
-        assert_eq!(
-            app.config.plan_mode_reasoning_effort,
-            Some(ReasoningEffortConfig::High)
-        );
-    }
-
-    #[tokio::test]
-    async fn leaving_conversation_ultra_in_plan_clears_the_ephemeral_default_effort() {
-        let mut app = make_test_app().await;
-        app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Low);
-        app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::High);
-        app.chat_widget
-            .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-        app.chat_widget
-            .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::High));
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::BackTab));
-
-        app.on_apply_advanced_reasoning("gpt-5.4", ReasoningEffortConfig::Ultra);
-        app.on_update_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::Medium));
-        app.chat_widget
-            .handle_key_event(KeyEvent::from(KeyCode::BackTab));
 
         assert_eq!(
             app.chat_widget.current_reasoning_effort(),
@@ -1421,7 +1313,7 @@ mod tests {
         );
         assert_eq!(
             app.config.model_reasoning_effort,
-            Some(ReasoningEffortConfig::Low)
+            Some(ReasoningEffortConfig::Medium)
         );
     }
 

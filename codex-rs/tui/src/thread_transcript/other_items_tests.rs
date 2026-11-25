@@ -136,10 +136,6 @@ fn tool_and_notice_projection_uses_normal_transcript_presentation() {
         generation_id: None,
     };
     let items = vec![
-        ThreadItemPayload::EnteredReviewMode {
-            id: "review-start".to_string(),
-            review: "current changes".to_string(),
-        },
         ThreadItemPayload::WebSearch(WebSearchItem {
             id: "search-1".to_string(),
             query: "fallback query".to_string(),
@@ -166,10 +162,6 @@ fn tool_and_notice_projection_uses_normal_transcript_presentation() {
             agent_thread_id: "01912345-1234-7123-8123-123456789abc".to_string(),
             agent_path: "/root/reviewer".to_string(),
         },
-        ThreadItemPayload::ExitedReviewMode {
-            id: "review-end".to_string(),
-            review: "No findings".to_string(),
-        },
         ThreadItemPayload::ContextCompaction {
             id: "compact-1".to_string(),
         },
@@ -182,15 +174,8 @@ fn tool_and_notice_projection_uses_normal_transcript_presentation() {
         .collect::<Vec<_>>()
         .join("\n");
 
-    insta::assert_snapshot!(rendered, @"
-    >> Code review started: current changes <<
-    • Searched for 'pagination' in https://example.com
-    • Viewed image diagram.png
-    • Generated Image:
-      └ A diagram of the history pages
-    • Image generation · in_progress
-    • Completed `/root/reviewer`
-    << Code review finished: No findings >>
-    • Context compacted
-    ");
+    assert_eq!(
+        rendered,
+        "• Searched for 'pagination' in https://example.com\n• Viewed image diagram.png\n• Generated Image:\n  └ A diagram of the history pages\n• Image generation · in_progress\n• Completed `/root/reviewer`\n• Context compacted"
+    );
 }

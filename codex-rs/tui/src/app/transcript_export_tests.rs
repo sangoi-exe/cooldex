@@ -1,21 +1,14 @@
-use codex_app_server_protocol::ThreadItem;
 use std::sync::Arc;
 
 use pretty_assertions::assert_eq;
 
 use super::render_markdown_transcript;
-use super::visible_export_items;
 use super::write_transcript;
 use crate::history_cell::AgentMarkdownCell;
 use crate::history_cell::HistoryCell;
 use crate::history_cell::PlainHistoryCell;
 use crate::history_cell::UserHistoryCell;
-use crate::history_cell::new_proposed_plan;
 use codex_app_server_protocol::ThreadItemPayload;
-use codex_app_server_protocol::Turn;
-use codex_app_server_protocol::TurnItemsView;
-use codex_app_server_protocol::TurnStatus;
-use codex_app_server_protocol::UserInput;
 
 #[test]
 fn markdown_transcript_preserves_messages_and_formats_activity() {
@@ -42,10 +35,6 @@ fn markdown_transcript_preserves_messages_and_formats_activity() {
             "```rust\nlet answer = 42;\n```".to_string(),
             std::path::Path::new("."),
         )),
-        Arc::new(new_proposed_plan(
-            "completed plan".to_string(),
-            std::path::Path::new("."),
-        )),
         Arc::new(PlainHistoryCell::new(vec!["$ cargo test".into()])),
         Arc::new(PlainHistoryCell::new(vec![
             "■ Export failed: missing parent".into(),
@@ -60,66 +49,6 @@ fn markdown_transcript_preserves_messages_and_formats_activity() {
     insta::assert_snapshot!(
         "markdown_transcript",
         render_markdown_transcript(&cells).expect("exported transcript")
-    );
-}
-
-#[test]
-fn transcript_export_excludes_hidden_review_prompts_and_nested_duplicates() {
-    let user = |id: &str, text: &str| ThreadItemPayload::UserMessage {
-        id: id.to_string(),
-        client_id: None,
-        content: vec![UserInput::Text {
-            text: text.to_string(),
-            text_elements: Vec::new(),
-        }],
-    };
-    let entered_review = ThreadItemPayload::EnteredReviewMode {
-        id: "review-enter".to_string(),
-        review: "review".to_string(),
-    };
-    let exited_review = ThreadItemPayload::ExitedReviewMode {
-        id: "review-exit".to_string(),
-        review: "review".to_string(),
-    };
-    let duplicate_one = user("duplicate-one", "duplicate review prompt");
-    let duplicate_two = user("duplicate-two", "duplicate review prompt");
-    let turn = |id: &str, items: Vec<ThreadItemPayload>, status| Turn {
-        id: id.to_string(),
-        root_turn_id: None,
-        items: items.into_iter().map(ThreadItem::untimed).collect(),
-        items_view: TurnItemsView::Full,
-        status,
-        error: None,
-        started_at: None,
-        completed_at: None,
-        duration_ms: None,
-    };
-    let review = turn(
-        "review-turn",
-        vec![
-            entered_review.clone(),
-            user("review-prompt", "hidden review prompt"),
-            exited_review.clone(),
-        ],
-        TurnStatus::Completed,
-    );
-    let nested = turn(
-        "nested-turn",
-        vec![duplicate_one.clone(), duplicate_two.clone()],
-        TurnStatus::Interrupted,
-    );
-    assert_eq!(
-        visible_export_items(vec![review.clone(), nested]),
-        vec![entered_review.clone(), exited_review.clone()],
-    );
-    let completed = turn(
-        "completed-turn",
-        vec![duplicate_one.clone(), duplicate_two.clone()],
-        TurnStatus::Completed,
-    );
-    assert_eq!(
-        visible_export_items(vec![review, completed]),
-        vec![entered_review, exited_review, duplicate_one, duplicate_two],
     );
 }
 

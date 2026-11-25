@@ -39,7 +39,7 @@ impl QueuedSlash<'_> {
         matches!(
             self,
             Self::UserText | Self::Bare(SlashCommandItem::Builtin(SlashCommand::Init))
-        ) || matches!(self, Self::Inline { command: SlashCommand::Plan, rest, .. } if !rest.trim().is_empty())
+        )
     }
 }
 
@@ -104,33 +104,6 @@ impl ChatWidget {
         self.bottom_pane.record_pending_slash_command_history();
     }
 
-    fn apply_plan_slash_command(&mut self) -> bool {
-        self.apply_plan_slash_command_for_picker(None)
-    }
-
-    fn apply_plan_slash_command_for_picker(
-        &mut self,
-        ready: Option<&mut ReadyPickerInput>,
-    ) -> bool {
-        if !self.collaboration_modes_enabled() {
-            self.add_info_message(
-                "Collaboration modes are disabled.".to_string(),
-                Some("Enable collaboration modes to use /plan.".to_string()),
-            );
-            return false;
-        }
-        if let Some(mask) = collaboration_modes::plan_mask(self.model_catalog.as_ref()) {
-            self.set_collaboration_mask_from_user_action_for_picker(mask, ready);
-            true
-        } else {
-            self.add_info_message(
-                "Plan mode unavailable right now.".to_string(),
-                /*hint*/ None,
-            );
-            false
-        }
-    }
-
     fn request_side_conversation(
         &mut self,
         parent_thread_id: ThreadId,
@@ -172,7 +145,6 @@ impl ChatWidget {
 
         (!cmd.available_during_task()
             && (self.turn_lifecycle.agent_turn_running
-                || self.review.is_review_mode
                 || (self.bottom_pane.is_task_running()
                     && (self.mcp_startup_status.is_none()
                         || self.input_queue.user_turn_pending_start))))
@@ -204,9 +176,6 @@ impl ChatWidget {
             self.transcript.last_status_copy_targets = None;
         }
         if !self.ensure_slash_command_allowed_in_side_conversation(cmd) {
-            return;
-        }
-        if !self.ensure_side_command_allowed_outside_review(cmd) {
             return;
         }
         if self.slash_command_blocked_by_active_task(cmd, source) {
@@ -415,9 +384,6 @@ impl ChatWidget {
             }
             SlashCommand::Presets => {
                 self.open_quick_dial_menu();
-            }
-            SlashCommand::Plan => {
-                self.apply_plan_slash_command();
             }
             SlashCommand::Goal => {
                 if !self.config.features.enabled(Feature::Goals) {
@@ -704,9 +670,6 @@ impl ChatWidget {
         if !self.ensure_slash_command_allowed_in_side_conversation(cmd) {
             return;
         }
-        if !self.ensure_side_command_allowed_outside_review(cmd) {
-            return;
-        }
         if !cmd.supports_inline_args() {
             self.dispatch_command(cmd);
             return;
@@ -822,7 +785,7 @@ impl ChatWidget {
         &mut self,
         cmd: SlashCommand,
         prepared: PreparedSlashCommandArgs,
-        mut ready: Option<&mut ReadyPickerInput>,
+        ready: Option<&mut ReadyPickerInput>,
     ) {
         if cmd != SlashCommand::Copy {
             self.transcript.last_status_copy_targets = None;
@@ -981,48 +944,6 @@ impl ChatWidget {
                     ManagedWorktreeMode::Fork,
                     Some(trimmed.to_string()),
                 );
-            }
-            SlashCommand::Plan if !trimmed.is_empty() => {
-                let plan_available = self.apply_plan_slash_command_for_picker(ready.as_deref_mut());
-                let mut user_message = self.prepared_inline_user_message(
-                    args,
-                    text_elements,
-                    local_images,
-                    remote_image_urls,
-                    mention_bindings,
-                    source,
-                );
-                if !plan_available
-                    || !self.is_session_configured()
-                    || self.current_model().trim().is_empty()
-                    || (!self.current_model_supports_images()
-                        && (!user_message.local_images.is_empty()
-                            || !user_message.remote_image_urls.is_empty()))
-                {
-                    const PLAN_PREFIX: &str = "/plan ";
-                    user_message.text.insert_str(0, PLAN_PREFIX);
-                    for element in &mut user_message.text_elements {
-                        element.byte_range.start += PLAN_PREFIX.len();
-                        element.byte_range.end += PLAN_PREFIX.len();
-                    }
-                }
-                if !plan_available {
-                    self.restore_user_message_to_composer(user_message);
-                    return;
-                }
-                if self.is_session_configured() {
-                    self.reasoning_buffer.clear();
-                    self.reasoning_header = None;
-                    self.reasoning_summary_parts.clear();
-                    self.set_status_header(String::from("Working"));
-                    self.submit_prompt_for_picker(user_message, ShellEscapePolicy::Disallow, ready);
-                } else {
-                    self.queue_user_message_with_options(
-                        user_message,
-                        QueuedInputAction::ParseSlash,
-                        Vec::new(),
-                    );
-                }
             }
             SlashCommand::Goal if !trimmed.is_empty() => {
                 if !self.config.features.enabled(Feature::Goals) {
@@ -1291,7 +1212,6 @@ impl ChatWidget {
         let allow_elevate_sandbox = false;
 
         BuiltinCommandFlags {
-            collaboration_modes_enabled: self.collaboration_modes_enabled(),
             connectors_enabled: self.connectors_enabled(),
             plugins_command_enabled: self.config.features.enabled(Feature::Plugins),
             token_activity_command_enabled: self.has_codex_backend_auth,
@@ -1367,7 +1287,6 @@ impl ChatWidget {
             | SlashCommand::Compact
             | SlashCommand::Model
             | SlashCommand::Presets
-            | SlashCommand::Plan
             | SlashCommand::Goal
             | SlashCommand::Side
             | SlashCommand::Btw
@@ -1429,19 +1348,6 @@ impl ChatWidget {
         if !cmd.requires_dispatch_validation() {
             self.bottom_pane.drain_pending_submission_state();
         }
-        false
-    }
-
-    fn ensure_side_command_allowed_outside_review(&mut self, cmd: SlashCommand) -> bool {
-        if !matches!(cmd, SlashCommand::Side | SlashCommand::Btw) || !self.review.is_review_mode {
-            return true;
-        }
-
-        let command = cmd.command();
-        self.add_error_message(format!(
-            "'/{command}' is unavailable while code review is running."
-        ));
-        self.bottom_pane.drain_pending_submission_state();
         false
     }
 }

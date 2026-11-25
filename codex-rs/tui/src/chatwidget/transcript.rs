@@ -52,21 +52,10 @@ pub(super) struct TranscriptState {
     pub(super) active_streamed_agent_message: Option<(String, String)>,
     /// Turn/item identity and raw source of the latest interleaved stream flush.
     pub(super) last_flushed_agent_message: Option<((String, String), String)>,
-    /// Raw markdown of the most recently completed proposed plan.
-    pub(super) latest_proposed_plan_markdown: Option<String>,
     /// Whether this turn already produced a copyable response.
     pub(super) saw_copy_source_this_turn: bool,
-    /// Whether the current turn emitted a plan update.
-    pub(super) saw_plan_update_this_turn: bool,
-    /// Whether the current turn emitted a proposed plan item that has not been superseded by a
-    /// later steer.
-    pub(super) saw_plan_item_this_turn: bool,
     /// Latest `update_plan` checklist task counts for terminal-title rendering.
     pub(super) last_plan_progress: Option<(usize, usize)>,
-    /// Incremental buffer for streamed plan content.
-    pub(super) plan_delta_buffer: String,
-    /// True while a plan item is streaming.
-    pub(super) plan_item_active: bool,
 }
 
 impl TranscriptState {
@@ -113,11 +102,6 @@ impl TranscriptState {
         self.last_completed_agent_message = None;
         self.active_streamed_agent_message = None;
         self.last_flushed_agent_message = None;
-        self.saw_plan_update_this_turn = false;
-        self.saw_plan_item_this_turn = false;
-        self.latest_proposed_plan_markdown = None;
-        self.plan_delta_buffer.clear();
-        self.plan_item_active = false;
     }
 }
 

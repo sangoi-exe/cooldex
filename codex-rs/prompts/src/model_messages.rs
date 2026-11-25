@@ -110,7 +110,7 @@ impl<'a> ResolvedModelMessages<'a> {
         )
     }
 
-    /// Resolves mode overrides while retaining bundled alternatives and absent values.
+    /// Resolves Default mode text while retaining its bundled or catalog source.
     pub fn collaboration_modes(&self) -> ResolvedCollaborationModeMessages<'a> {
         ResolvedCollaborationModeMessages::new(
             self.catalog_messages

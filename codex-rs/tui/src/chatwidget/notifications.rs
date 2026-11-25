@@ -61,7 +61,7 @@ impl Notification {
                 format!("Approval requested by {server_name}")
             }
             Notification::PlanModePrompt { title } => {
-                format!("Plan mode prompt: {title}")
+                format!("User input: {title}")
             }
             Notification::AsyncQuestion { title } => {
                 format!("Question: {title}")

@@ -9,7 +9,6 @@ use crate::model_catalog::model_display_name;
 use crate::service_tier_resolution;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::openai_models::ReasoningEffort;
 
 impl App {
@@ -32,14 +31,11 @@ impl App {
         let params = ThreadSettingsUpdateParams {
             thread_id: thread_id.to_string(),
             effort: effort.clone(),
-            collaboration_mode: Some(mode.clone()),
+            collaboration_mode: Some(mode),
             ..ThreadSettingsUpdateParams::default()
         };
         if self.send_thread_settings_update(app_server, params).await {
-            self.chat_widget.set_reasoning_effort(effort.clone());
-            if mode.mode == ModeKind::Plan {
-                self.chat_widget.set_plan_mode_reasoning_effort(effort);
-            }
+            self.chat_widget.set_reasoning_effort(effort);
         }
     }
 

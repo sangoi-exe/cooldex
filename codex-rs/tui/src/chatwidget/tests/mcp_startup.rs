@@ -218,7 +218,7 @@ async fn mcp_startup_complete_does_not_clear_running_task() {
 
 #[tokio::test]
 async fn fork_during_mcp_startup_preserves_drafts_when_foreground_work_is_pending() {
-    for activity in ["turn", "review", "pending", "images"] {
+    for activity in ["turn", "pending", "images"] {
         for draft in ["/fork", "/fork named"] {
             let command = draft.split_whitespace().next().unwrap();
             let (mut chat, mut rx, mut op_rx) =
@@ -227,7 +227,6 @@ async fn fork_during_mcp_startup_preserves_drafts_when_foreground_work_is_pendin
             notify_mcp_status(&mut chat, "slow", McpServerStartupState::Starting);
             match activity {
                 "turn" => handle_turn_started(&mut chat, "turn-1"),
-                "review" => chat.review.is_review_mode = true,
                 "pending" => chat.input_queue.user_turn_pending_start = true,
                 "images" => chat.prepare_image_submission(
                     "image prompt".into(),
@@ -339,47 +338,6 @@ async fn pending_mcp_startup_does_not_reject_queued_compaction() {
         std::iter::from_fn(|| rx.try_recv().ok())
             .any(|event| matches!(event, AppEvent::CodexOp(Op::Compact)))
     );
-}
-
-#[tokio::test]
-async fn pending_mcp_startup_does_not_unblock_external_review() {
-    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_mcp_startup_expected_servers(["slow".to_string()]);
-    notify_mcp_status(&mut chat, "slow", McpServerStartupState::Starting);
-    chat.thread_id = Some(ThreadId::new());
-
-    chat.set_local_worktree_operations(/*enabled*/ false);
-    chat.bottom_pane
-        .set_composer_text("/fork".into(), Vec::new(), Vec::new());
-    chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
-    chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-    assert!(
-        std::iter::from_fn(|| rx.try_recv().ok())
-            .any(|event| matches!(event, AppEvent::ForkCurrentSession { name: None }))
-    );
-    assert_eq!(chat.bottom_pane.composer_text(), "");
-
-    handle_entered_review_mode(&mut chat, "current changes");
-    assert!(chat.bottom_pane.status_indicator_visible());
-    chat.queue_user_message("queued follow-up".into());
-
-    assert!(chat.review.is_review_mode);
-    assert!(!chat.turn_lifecycle.agent_turn_running);
-    assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
-    assert_no_submit_op(&mut op_rx);
-
-    while rx.try_recv().is_ok() {}
-    chat.dispatch_command(crate::slash_command::SlashCommand::Fork);
-    insta::assert_snapshot!(
-        lines_to_single_string(&drain_insert_history(&mut rx).concat()),
-        @"■ '/fork' is disabled while a task is in progress."
-    );
-
-    chat.finish_mcp_startup(Vec::new(), Vec::new());
-    assert!(chat.bottom_pane.is_task_running());
-    assert!(chat.bottom_pane.status_indicator_visible());
-    assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
-    assert_no_submit_op(&mut op_rx);
 }
 
 #[tokio::test]

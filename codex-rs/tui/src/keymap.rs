@@ -2646,6 +2646,7 @@ See the Codex keymap documentation for supported actions and examples."
     Ok(())
 }
 
+// Merge-safety anchor: Shift-Tab is not reserved for the retired collaboration-mode cycle.
 const MAIN_RESERVED_BINDINGS: &[(&str, KeyBinding)] = &[
     (
         "fixed.interrupt_or_quit",
@@ -2654,10 +2655,6 @@ const MAIN_RESERVED_BINDINGS: &[(&str, KeyBinding)] = &[
     ("fixed.quit", key_hint::ctrl(KeyCode::Char('d'))),
     ("fixed.paste_image", key_hint::ctrl(KeyCode::Char('v'))),
     ("fixed.paste_image", key_hint::ctrl_alt(KeyCode::Char('v'))),
-    (
-        "fixed.cycle_collaboration_mode",
-        key_hint::shift(KeyCode::Tab),
-    ),
     ("fixed.backtrack", key_hint::plain(KeyCode::Esc)),
     ("fixed.previous_agent", key_hint::alt(KeyCode::Left)),
     ("fixed.next_agent", key_hint::alt(KeyCode::Right)),
@@ -4021,6 +4018,15 @@ mod tests {
         keymap.composer.submit = Some(one("ctrl-v"));
 
         expect_conflict(&keymap, "composer.submit", "fixed.paste_image");
+    }
+
+    #[test]
+    fn shift_tab_is_available_for_a_composer_binding() {
+        let mut keymap = TuiKeymap::default();
+        keymap.composer.submit = Some(one("shift-tab"));
+
+        let runtime = RuntimeKeymap::from_config(&keymap).expect("shift-tab should be available");
+        assert_eq!(runtime.composer.submit, vec![key_hint::shift(KeyCode::Tab)]);
     }
 
     #[test]

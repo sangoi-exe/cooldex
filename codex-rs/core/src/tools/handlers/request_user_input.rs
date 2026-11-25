@@ -80,7 +80,7 @@ impl RequestUserInputHandler {
             .map_err(FunctionCallError::RespondToModel)?;
         let args = RequestUserInputArgs {
             questions: args.questions,
-            is_blocking: mode == ModeKind::Plan,
+            is_blocking: false,
             auto_resolution_ms: None,
         };
         let questions = args.questions.clone();

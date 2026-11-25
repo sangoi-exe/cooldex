@@ -70,7 +70,6 @@ fn collab_mode_for_model(
 fn model_with_collaboration_messages(
     slug: &str,
     default: Option<&str>,
-    plan: Option<&str>,
 ) -> codex_protocol::openai_models::ModelInfo {
     let mut model = model_info_from_slug(slug);
     let model_messages = model.model_messages.get_or_insert(ModelMessages {
@@ -91,7 +90,6 @@ fn model_with_collaboration_messages(
     });
     model_messages.collaboration_modes = Some(CollaborationModeMessages {
         default: default.map(str::to_string),
-        plan: plan.map(str::to_string),
     });
     model
 }
@@ -155,7 +153,7 @@ async fn no_collaboration_instructions_by_default() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn catalog_collaboration_messages_track_mode_changes() -> Result<()> {
+async fn catalog_collaboration_messages_override_default_settings() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -172,8 +170,7 @@ async fn catalog_collaboration_messages_track_mode_changes() -> Result<()> {
 
     let model_slug = "catalog-collaboration-model";
     let default_text = "## Plan tool\nPreserve the custom default policy.\n";
-    let plan_text = "## `update_plan`\nPreserve the custom Plan Mode policy.\n";
-    let model = model_with_collaboration_messages(model_slug, Some(default_text), Some(plan_text));
+    let model = model_with_collaboration_messages(model_slug, Some(default_text));
     let mut builder = test_codex()
         .with_model(model_slug)
         .with_config(move |config| {
@@ -211,15 +208,15 @@ async fn catalog_collaboration_messages_track_mode_changes() -> Result<()> {
         &test.codex,
         ThreadSettingsOverrides {
             collaboration_mode: Some(collab_mode_for_model(
-                ModeKind::Plan,
+                ModeKind::Default,
                 model_slug,
-                Some("legacy plan instructions"),
+                Some("updated legacy instructions"),
             )),
             ..Default::default()
         },
     )
     .await?;
-    test.submit_text_turn("plan turn").await?;
+    test.submit_text_turn("updated default settings").await?;
 
     let second_dev_texts = developer_texts(&req2.single_request().input());
     assert_eq!(
@@ -227,23 +224,15 @@ async fn catalog_collaboration_messages_track_mode_changes() -> Result<()> {
         1
     );
     assert_eq!(
-        count_messages_containing(&second_dev_texts, &collab_xml(plan_text)),
-        1
-    );
-    assert_eq!(
-        count_messages_containing(&second_dev_texts, "legacy plan instructions"),
+        count_messages_containing(&second_dev_texts, "updated legacy instructions"),
         0
     );
 
     Ok(())
 }
 
-#[test_case(ModeKind::Default; "default")]
-#[test_case(ModeKind::Plan; "plan")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn catalog_collaboration_messages_refresh_without_mode_or_model_change(
-    mode: ModeKind,
-) -> Result<()> {
+async fn catalog_collaboration_messages_refresh_without_mode_or_model_change() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     const ETAG_1: &str = "\"collaboration-models-1\"";
@@ -252,17 +241,8 @@ async fn catalog_collaboration_messages_refresh_without_mode_or_model_change(
     const MODEL: &str = "catalog-collaboration-refresh-model";
     const ORIGINAL: &str = "original catalog collaboration instructions";
     const UPDATED: &str = "updated catalog collaboration instructions";
-    const INACTIVE: &str = "inactive mode instructions";
-
     let catalog = |instructions: &str| ModelsResponse {
-        models: vec![match mode {
-            ModeKind::Default => {
-                model_with_collaboration_messages(MODEL, Some(instructions), Some(INACTIVE))
-            }
-            ModeKind::Plan => {
-                model_with_collaboration_messages(MODEL, Some(INACTIVE), Some(instructions))
-            }
-        }],
+        models: vec![model_with_collaboration_messages(MODEL, Some(instructions))],
     };
     let server = MockServer::start().await;
     let mut models_mocks =
@@ -285,7 +265,7 @@ async fn catalog_collaboration_messages_refresh_without_mode_or_model_change(
         &test.codex,
         ThreadSettingsOverrides {
             collaboration_mode: Some(collab_mode_for_model(
-                mode,
+                ModeKind::Default,
                 MODEL,
                 Some("legacy fallback instructions"),
             )),
@@ -360,28 +340,33 @@ async fn empty_collaboration_guidance_clears_prior_instructions_once(
     let server = start_mock_server().await;
     let model_slug = "catalog-collaboration-clear-model";
     let empty_model_slug = "catalog-collaboration-empty-model";
+    let another_empty_model_slug = "catalog-collaboration-another-empty-model";
     let default_text = "catalog default instructions";
     let fallback_text = "legacy fallback instructions";
     let fallback = empty_instructions.map(|_| fallback_text);
-    let model =
-        model_with_collaboration_messages(model_slug, Some(default_text), empty_instructions);
-    let empty_model =
-        model_with_collaboration_messages(empty_model_slug, empty_instructions, empty_instructions);
+    let model = model_with_collaboration_messages(model_slug, Some(default_text));
+    let empty_model = model_with_collaboration_messages(empty_model_slug, empty_instructions);
+    let another_empty_model =
+        model_with_collaboration_messages(another_empty_model_slug, empty_instructions);
     let mut builder = test_codex()
         .with_model(model_slug)
         .with_config(move |config| {
             config.model_catalog = Some(ModelsResponse {
-                models: vec![model, empty_model],
+                models: vec![model, empty_model, another_empty_model],
             });
         });
     let test = builder.build_with_auto_env(&server).await?;
 
-    for (turn, mode, model, clear_count) in [
-        ("default", ModeKind::Default, model_slug, 0),
-        ("clear", ModeKind::Plan, model_slug, 1),
-        ("still-clear", ModeKind::Plan, model_slug, 1),
-        ("change-model", ModeKind::Plan, empty_model_slug, 1),
-        ("change-mode", ModeKind::Default, empty_model_slug, 1),
+    for (turn, model, clear_count) in [
+        ("default", model_slug, 0),
+        ("clear", empty_model_slug, 1),
+        ("still-clear", empty_model_slug, 1),
+        ("change-model", another_empty_model_slug, 1),
+        (
+            "still-clear-after-model-change",
+            another_empty_model_slug,
+            1,
+        ),
     ] {
         let response = mount_sse_once(
             &server,
@@ -391,7 +376,7 @@ async fn empty_collaboration_guidance_clears_prior_instructions_once(
         core_test_support::submit_thread_settings(
             &test.codex,
             ThreadSettingsOverrides {
-                collaboration_mode: Some(collab_mode_for_model(mode, model, fallback)),
+                collaboration_mode: Some(collab_mode_for_model(ModeKind::Default, model, fallback)),
                 ..Default::default()
             },
         )
@@ -433,9 +418,8 @@ async fn model_change_appends_new_catalog_collaboration_message() -> Result<()> 
     let second_slug = "catalog-collaboration-model-b";
     let first_text = "model A collaboration instructions";
     let second_text = "model B collaboration instructions";
-    let first = model_with_collaboration_messages(first_slug, Some(first_text), /*plan*/ None);
-    let second =
-        model_with_collaboration_messages(second_slug, Some(second_text), /*plan*/ None);
+    let first = model_with_collaboration_messages(first_slug, Some(first_text));
+    let second = model_with_collaboration_messages(second_slug, Some(second_text));
     let mut builder = test_codex()
         .with_model(first_slug)
         .with_config(move |config| {
@@ -800,76 +784,6 @@ async fn collaboration_mode_update_noop_does_not_append() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn collaboration_mode_update_emits_new_instruction_message_when_mode_changes() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-    let _req1 = mount_sse_once(
-        &server,
-        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
-    )
-    .await;
-    let req2 = mount_sse_once(
-        &server,
-        sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
-    )
-    .await;
-
-    let test = test_codex().build(&server).await?;
-    let default_text = "default mode instructions";
-    let plan_text = "plan mode instructions";
-
-    core_test_support::submit_thread_settings(
-        &test.codex,
-        ThreadSettingsOverrides {
-            collaboration_mode: Some(collab_mode_with_mode_and_instructions(
-                ModeKind::Default,
-                Some(default_text),
-            )),
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    test.codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-            text: "hello 1".into(),
-            text_elements: Vec::new(),
-        }]))
-        .await?;
-    wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
-
-    core_test_support::submit_thread_settings(
-        &test.codex,
-        ThreadSettingsOverrides {
-            collaboration_mode: Some(collab_mode_with_mode_and_instructions(
-                ModeKind::Plan,
-                Some(plan_text),
-            )),
-            ..Default::default()
-        },
-    )
-    .await?;
-
-    test.codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-            text: "hello 2".into(),
-            text_elements: Vec::new(),
-        }]))
-        .await?;
-    wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
-
-    let input = req2.single_request().input();
-    let dev_texts = developer_texts(&input);
-    let default_text = collab_xml(default_text);
-    let plan_text = collab_xml(plan_text);
-    assert_eq!(count_messages_containing(&dev_texts, &default_text), 1);
-    assert_eq!(count_messages_containing(&dev_texts, &plan_text), 1);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn collaboration_mode_update_noop_does_not_append_when_mode_is_unchanged() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -956,7 +870,7 @@ async fn resume_replays_collaboration_instructions() -> Result<()> {
     let initial = builder.build_with_auto_env(&server).await?;
 
     let collab_text = "resume instructions";
-    let mode = collab_mode_for_model(ModeKind::Plan, "gpt-5.5", Some(collab_text));
+    let mode = collab_mode_for_model(ModeKind::Default, "gpt-5.5", Some(collab_text));
     core_test_support::submit_thread_settings(
         &initial.codex,
         ThreadSettingsOverrides {
@@ -983,7 +897,7 @@ async fn resume_replays_collaboration_instructions() -> Result<()> {
             .await
             .collaboration_mode
             .mode,
-        ModeKind::Plan
+        ModeKind::Default
     );
     resumed
         .codex
@@ -1014,8 +928,7 @@ async fn cold_resume_refreshes_legacy_collaboration_snapshot_once(
     const ORIGINAL: &str = "original collaboration instructions";
     const CURRENT: &str = "current collaboration instructions";
     let builder_with_instructions = |instructions: &str| {
-        let model =
-            model_with_collaboration_messages(MODEL, Some(instructions), /*plan*/ None);
+        let model = model_with_collaboration_messages(MODEL, Some(instructions));
         test_codex().with_model(MODEL).with_config(move |config| {
             config.model_catalog = Some(ModelsResponse {
                 models: vec![model],

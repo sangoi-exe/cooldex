@@ -29,6 +29,7 @@ pub(crate) fn usage_tags(
         "model_verbosity": config.model_verbosity,
         "model_reasoning_summary": config.model_reasoning_summary,
         "service_tier": service_tier,
+        // Merge-safety anchor: retired native Review has no review_model usage tag.
         "agent_default_subagent_model": config.agent_default_subagent_model,
         "agent_default_subagent_reasoning_effort": config.agent_default_subagent_reasoning_effort,
         "multi_agent_v2.max_concurrent_threads_per_session": config.multi_agent_v2.max_concurrent_threads_per_session,

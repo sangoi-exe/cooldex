@@ -168,7 +168,7 @@ impl App {
                     return Ok(AppRunControl::Continue);
                 }
                 let ready = self.chat_widget.prepare_picker_input(origin, kind);
-                self.apply_picker_effects(tui, app_server, ready.effects).await?;
+                self.apply_picker_effects(tui, ready.effects);
                 let Some(op) = ready.op else { return Ok(AppRunControl::Continue); };
                 AppEvent::CodexOp(op)
             }
@@ -183,7 +183,7 @@ impl App {
                 }
                 let mut ready = crate::chatwidget::ReadyPickerInput { origin, effects: Vec::new(), op: None };
                 self.chat_widget.finish_images_prepared(id, Some(&mut ready));
-                self.apply_picker_effects(tui, app_server, ready.effects).await?;
+                self.apply_picker_effects(tui, ready.effects);
                 let Some(op) = ready.op else { return Ok(AppRunControl::Continue); };
                 AppEvent::CodexOp(op)
             }
@@ -552,23 +552,6 @@ impl App {
             }
             AppEvent::RawOutputModeChanged { enabled } => {
                 self.apply_raw_output_mode(tui, enabled, /*notify*/ false);
-            }
-            AppEvent::ClearUiAndSubmitUserMessage { text } => {
-                self.clear_terminal_ui(tui, /*redraw_header*/ false)?;
-                self.reset_app_ui_state_after_clear();
-
-                self.start_fresh_session(
-                    tui,
-                    app_server,
-                    Some(ThreadStartSource::Clear),
-                    crate::chatwidget::create_initial_user_message(
-                        Some(text),
-                        Vec::new(),
-                        Vec::new(),
-                    ),
-                    /*new_thread_name*/ None,
-                )
-                .await;
             }
             AppEvent::OpenResumePicker => {
                 self.pending_open_resume_picker = true;
@@ -960,9 +943,6 @@ impl App {
                             CapturedSideStream::Answer(cell) => {
                                 (trailing_run_start::<history_cell::AgentMessageCell>(cells), cell)
                             }
-                            CapturedSideStream::Plan(cell) => {
-                                (trailing_run_start::<history_cell::ProposedPlanStreamCell>(cells), cell)
-                            }
                         };
                         let range = start..cells.len();
                         self.transcript_view.replace_group(cells, range.clone(), &replacement);
@@ -1058,44 +1038,6 @@ impl App {
                     scrollback_reflow,
                     deferred_history_cell,
                 )?;
-                self.chat_widget.note_stream_consolidation_completed();
-                self.insert_pending_usage_output_after_stream_shutdown(tui);
-            }
-            AppEvent::ConsolidateProposedPlan(source) => {
-                let end = self.transcript_cells.len();
-                let start = trailing_run_start::<history_cell::ProposedPlanStreamCell>(
-                    &self.transcript_cells,
-                );
-                let consolidated: Arc<dyn HistoryCell> =
-                    Arc::new(history_cell::new_proposed_plan(source, &self.config.cwd));
-
-                if start < end {
-                    self.native_history.consolidate(&self.transcript_cells[start..end], &consolidated);
-                    if tui.is_owned_screen() {
-                        self.transcript_view.replace_group(&self.transcript_cells, start..end, &consolidated);
-                    } else {
-                        self.transcript_view.replace_range(&self.transcript_cells, start..end, &consolidated);
-                    }
-                    self.transcript_cells
-                        .splice(start..end, std::iter::once(consolidated.clone()));
-
-                    if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                        t.regroup_cells(start..end, consolidated.clone());
-                        tui.frame_requester().schedule_frame();
-                    }
-
-                    self.finish_required_stream_reflow(tui)?;
-                } else {
-                    let deferred = tui.is_owned_screen() || self.native_history.insert(&consolidated);
-                    self.transcript_cells.push(consolidated.clone());
-                    if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                        t.insert_cell(consolidated.clone());
-                        tui.frame_requester().schedule_frame();
-                    }
-                    self.render_inserted_history_cell(tui, &consolidated, deferred);
-
-                    self.maybe_finish_stream_reflow(tui)?;
-                }
                 self.chat_widget.note_stream_consolidation_completed();
                 self.insert_pending_usage_output_after_stream_shutdown(tui);
             }
@@ -2341,18 +2283,6 @@ impl App {
                         .await;
                 }
             }
-            AppEvent::ApplyAllModesModelSelection { model, effort } => {
-                if app_server.thread_params_mode().settings_owner()
-                    == ThreadSettingsOwner::Server
-                {
-                    self.select_session_model(app_server, model, effort, /*service_tier*/ None)
-                        .await;
-                } else {
-                    let offer_sparkle = sparkle_model.as_deref() == Some(model.as_str());
-                    self.apply_all_modes_model_selection(app_server, model, effort, offer_sparkle)
-                        .await;
-                }
-            }
             AppEvent::AstraSelectedFromModelPicker { .. } => unreachable!("picker event unwrapped"),
             AppEvent::BackgroundVoiceError { thread_id, message } => {
                 if self.chat_widget.thread_id() == Some(thread_id) {
@@ -2496,10 +2426,6 @@ impl App {
                 let offer_sparkle = sparkle_model.as_deref() == Some(model.as_str());
                 self.apply_advanced_model_selection(app_server, model, effort, offer_sparkle)
                     .await;
-            }
-            AppEvent::OpenPlanReasoningScopePrompt { model, effort } => {
-                self.chat_widget
-                    .open_plan_reasoning_scope_prompt(model, effort);
             }
             AppEvent::OpenAllModelsPopup => {
                 self.chat_widget.open_all_models_popup();
@@ -2928,12 +2854,6 @@ impl App {
             AppEvent::UpdateRateLimitSwitchPromptHidden(hidden) => {
                 self.chat_widget.set_rate_limit_switch_prompt_hidden(hidden);
             }
-            AppEvent::UpdatePlanModeReasoningEffort(effort) => {
-                self.clear_pending_model_default_for_thread(self.active_thread_id);
-                self.on_update_plan_mode_reasoning_effort(effort);
-                self.sync_active_thread_plan_mode_reasoning_setting(app_server)
-                    .await;
-            }
             AppEvent::PersistRateLimitSwitchPromptHidden => {
                 self.local_settings.notices.hide_rate_limit_model_nudge = Some(true);
                 if let Err(err) = ConfigEditsBuilder::for_config_path(self.local_settings.user_config_path.as_path())
@@ -2947,33 +2867,6 @@ impl App {
                     );
                     self.chat_widget.add_error_message(format!(
                         "Failed to save rate limit reminder preference: {err}"
-                    ));
-                }
-            }
-            AppEvent::PersistPlanModeReasoningEffort(effort) => {
-                self.app_event_tx.send(AppEvent::FollowTranscript);
-                let key_path = "plan_mode_reasoning_effort";
-                let edit = if let Some(effort) = effort {
-                    crate::config_update::replace_config_value(
-                        key_path,
-                        serde_json::json!(effort.to_string()),
-                    )
-                } else {
-                    crate::config_update::clear_config_value(key_path)
-                };
-                if let Err(err) = self.persist_model_defaults(
-                    app_server.request_handle(),
-                    vec![edit],
-                    "Plan mode reasoning effort",
-                )
-                .await
-                {
-                    tracing::error!(
-                        error = %err,
-                        "failed to persist plan mode reasoning effort"
-                    );
-                    self.chat_widget.add_error_message(format!(
-                        "Failed to save Plan mode reasoning effort: {err}"
                     ));
                 }
             }
@@ -3321,13 +3214,6 @@ impl App {
                 } else {
                     self.chat_widget.open_approvals_popup();
                 }
-            }
-            AppEvent::SubmitUserMessageWithMode {
-                text,
-                collaboration_mode,
-            } => {
-                self.chat_widget
-                    .submit_user_message_with_mode(text, collaboration_mode);
             }
             AppEvent::ManageSkillsClosed => {
                 self.chat_widget.handle_manage_skills_closed();
@@ -4116,25 +4002,20 @@ impl App {
         turn_permissions_overrides(permissions_override, config.cwd.as_path()).is_ok()
     }
 
-    async fn apply_picker_effects(
+    fn apply_picker_effects(
         &mut self,
         tui: &mut tui::Tui,
-        app_server: &mut AppServerSession,
-        effects: Vec<crate::chatwidget::PickerReadyEffect>,
-    ) -> Result<()> {
+        effects: Vec<crate::chatwidget::PickerHistoryEffect>,
+    ) {
         for effect in effects {
             match effect {
-                crate::chatwidget::PickerReadyEffect::History(
-                    crate::chatwidget::PickerHistoryEffect::Cell(cell),
-                ) => self.insert_history_cell(tui, cell),
-                crate::chatwidget::PickerReadyEffect::History(
-                    crate::chatwidget::PickerHistoryEffect::CommitPendingUsage,
-                ) => self.insert_pending_usage_output_if_ready(tui),
-                crate::chatwidget::PickerReadyEffect::SettingsUpdate { thread_id, op } => {
-                    self.submit_thread_op(app_server, thread_id, op).await?;
+                crate::chatwidget::PickerHistoryEffect::Cell(cell) => {
+                    self.insert_history_cell(tui, cell)
+                }
+                crate::chatwidget::PickerHistoryEffect::CommitPendingUsage => {
+                    self.insert_pending_usage_output_if_ready(tui)
                 }
             }
         }
-        Ok(())
     }
 }

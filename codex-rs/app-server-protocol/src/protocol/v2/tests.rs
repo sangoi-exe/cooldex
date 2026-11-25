@@ -2114,7 +2114,6 @@ fn ask_for_approval_granular_is_marked_experimental() {
 fn config_granular_approval_policy_is_marked_experimental() {
     let reason = crate::experimental_api::ExperimentalApi::experimental_reason(&Config {
         model: None,
-        review_model: None,
         model_context_window: None,
         model_auto_compact_token_limit: None,
         model_auto_compact_token_limit_scope: None,
@@ -2156,7 +2155,6 @@ fn config_granular_approval_policy_is_marked_experimental() {
 fn config_approvals_reviewer_is_marked_experimental() {
     let reason = crate::experimental_api::ExperimentalApi::experimental_reason(&Config {
         model: None,
-        review_model: None,
         model_context_window: None,
         model_auto_compact_token_limit: None,
         model_auto_compact_token_limit_scope: None,
@@ -4940,16 +4938,41 @@ fn codex_error_info_rejects_unsupported_wire_shapes() {
 #[test]
 fn codex_error_info_serializes_active_turn_not_steerable_turn_kind_in_camel_case() {
     let value = CodexErrorInfo::ActiveTurnNotSteerable {
-        turn_kind: NonSteerableTurnKind::Review,
+        turn_kind: NonSteerableTurnKind::Compact,
     };
 
     assert_eq!(
         serde_json::to_value(value).unwrap(),
         json!({
             "activeTurnNotSteerable": {
-                "turnKind": "review"
+                "turnKind": "compact"
             }
         })
+    );
+}
+
+#[test]
+fn retired_mode_items_and_deltas_are_not_wire_variants() {
+    for value in [
+        json!({"type": "plan", "id": "item", "text": "draft"}),
+        json!({"type": "enteredReviewMode", "id": "item", "review": "review"}),
+        json!({"type": "exitedReviewMode", "id": "item", "review": "done"}),
+    ] {
+        assert!(serde_json::from_value::<ThreadItemPayload>(value).is_err());
+    }
+    assert!(
+        serde_json::from_value::<ServerNotification>(json!({
+            "method": "item/plan/delta",
+            "params": {"threadId": "thread", "turnId": "turn", "itemId": "item", "delta": "draft"}
+        }))
+        .is_err()
+    );
+    assert!(
+        serde_json::from_value::<ServerNotification>(json!({
+            "method": "turn/plan/updated",
+            "params": {"threadId": "thread", "turnId": "turn", "explanation": null, "plan": []}
+        }))
+        .is_ok()
     );
 }
 
@@ -5316,7 +5339,7 @@ fn thread_settings_update_params_preserve_field_level_experimental_gates() {
     let collaboration_mode = ThreadSettingsUpdateParams {
         thread_id: "thread_123".to_string(),
         collaboration_mode: Some(codex_protocol::config_types::CollaborationMode {
-            mode: codex_protocol::config_types::ModeKind::Plan,
+            mode: codex_protocol::config_types::ModeKind::Default,
             settings: codex_protocol::config_types::Settings {
                 model: "mock-model".to_string(),
                 reasoning_effort: None,

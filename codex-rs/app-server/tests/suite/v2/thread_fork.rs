@@ -2985,7 +2985,7 @@ async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode
         }],
         service_tier: Some(Some(tier.clone())),
         collaboration_mode: Some(CollaborationMode {
-            mode: ModeKind::Plan,
+            mode: ModeKind::Default,
             settings: Settings {
                 model: model.id.clone(),
                 reasoning_effort: Some(ReasoningEffort::High),

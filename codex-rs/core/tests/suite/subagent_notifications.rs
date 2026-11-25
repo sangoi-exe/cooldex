@@ -125,7 +125,7 @@ const ROLE_MODEL: &str = "gpt-5.5";
 const ROLE_REASONING_EFFORT: ReasoningEffort = ReasoningEffort::High;
 const SUBAGENT_START_CONTEXT: &str = "subagent start context reaches child";
 const SUBAGENT_STOP_CONTINUATION: &str = "continue only the child";
-const INTERNAL_SUBAGENT_PROMPT: &str = "internal subagent: review";
+const INTERNAL_SUBAGENT_PROMPT: &str = "internal subagent: compact";
 const FULL_HISTORY_MULTI_AGENT_MODE_HINT: &str = "Delegate independent work to another agent.";
 const FULL_HISTORY_ROOT_USAGE_HINT: &str = "Root-only delegation guidance.";
 const FULL_HISTORY_SUBAGENT_USAGE_HINT: &str = "Child-only delegation guidance.";
@@ -979,12 +979,11 @@ async fn subagent_stop_replaces_stop_and_skips_internal_subagents() -> Result<()
     );
     let stop_input_count = stop_inputs.len();
 
-    // This matcher would catch the old synthetic "review" SubagentStop target
-    // because the SubagentStop hook above intentionally matches all agent types.
+    // The SubagentStop hook matches every agent type, so a synthetic compact target would expose misclassification of non-spawn subagents.
     let internal_thread = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            session_source: Some(SessionSource::SubAgent(SubAgentSource::Review)),
+            session_source: Some(SessionSource::SubAgent(SubAgentSource::Compact)),
             environments: Some(Vec::new()),
             ..StartThreadOptions::new(test.config.clone())
         })

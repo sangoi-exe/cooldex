@@ -27,7 +27,6 @@ use crate::tests::support::ingest_code_mode_facts;
 use crate::tests::support::ingest_complete_child_turn;
 use crate::tests::support::ingest_completed_command_execution_item;
 use crate::tests::support::ingest_initialize;
-use crate::tests::support::ingest_review_prerequisites;
 use crate::tests::support::sample_command_execution_item;
 use crate::tests::support::sample_initialize_fact;
 use crate::tests::support::sample_thread_resume_response;
@@ -542,11 +541,11 @@ async fn thread_originator_overrides_shared_connection_across_thread_events() {
 }
 
 #[test]
-fn subagent_thread_started_review_serializes_expected_shape() {
+fn subagent_thread_started_compact_serializes_expected_shape() {
     let event = TrackEventRequest::ThreadInitialized(subagent_thread_started_event_request(
         SubAgentThreadStartedInput {
             session_id: "session-root".to_string(),
-            thread_id: "thread-review".to_string(),
+            thread_id: "thread-compact".to_string(),
             parent_thread_id: None,
             forked_from_thread_id: None,
             product_client_id: "codex-tui".to_string(),
@@ -555,13 +554,13 @@ fn subagent_thread_started_review_serializes_expected_shape() {
             model: "gpt-5".to_string(),
             ephemeral: false,
             thread_source: Some(ThreadSource::Subagent),
-            subagent_source: SubAgentSource::Review,
+            subagent_source: SubAgentSource::Compact,
             initialization_mode: ThreadInitializationMode::New,
             created_at: 123,
         },
     ));
 
-    let payload = serde_json::to_value(&event).expect("serialize review subagent event");
+    let payload = serde_json::to_value(&event).expect("serialize compact subagent event");
     assert_eq!(payload["event_params"]["thread_source"], "subagent");
     assert_eq!(
         payload["event_params"]["app_server_client"]["product_client_id"],
@@ -581,7 +580,7 @@ fn subagent_thread_started_review_serializes_expected_shape() {
     );
     assert_eq!(payload["event_params"]["created_at"], 123);
     assert_eq!(payload["event_params"]["initialization_mode"], "new");
-    assert_eq!(payload["event_params"]["subagent_source"], "review");
+    assert_eq!(payload["event_params"]["subagent_source"], "compact");
     assert_eq!(payload["event_params"]["parent_thread_id"], json!(null));
     assert_eq!(
         payload["event_params"]["forked_from_thread_id"],
@@ -734,7 +733,7 @@ async fn subagent_thread_started_publishes_without_initialize() {
             AnalyticsFact::Custom(CustomAnalyticsFact::SubAgentThreadStarted(
                 SubAgentThreadStartedInput {
                     session_id: "session-root".to_string(),
-                    thread_id: "thread-review".to_string(),
+                    thread_id: "thread-compact".to_string(),
                     parent_thread_id: None,
                     forked_from_thread_id: None,
                     product_client_id: "codex-tui".to_string(),
@@ -743,7 +742,7 @@ async fn subagent_thread_started_publishes_without_initialize() {
                     model: "gpt-5".to_string(),
                     ephemeral: false,
                     thread_source: Some(ThreadSource::Subagent),
-                    subagent_source: SubAgentSource::Review,
+                    subagent_source: SubAgentSource::Compact,
                     initialization_mode: ThreadInitializationMode::New,
                     created_at: 127,
                 },
@@ -760,21 +759,26 @@ async fn subagent_thread_started_publishes_without_initialize() {
         "codex-tui"
     );
     assert_eq!(payload[0]["event_params"]["thread_source"], "subagent");
-    assert_eq!(payload[0]["event_params"]["subagent_source"], "review");
+    assert_eq!(payload[0]["event_params"]["subagent_source"], "compact");
 }
 
 #[tokio::test]
 async fn subagent_tool_items_inherit_parent_connection_metadata() {
     let mut reducer = AnalyticsReducer::default();
     let mut events = Vec::new();
+    let parent_thread_id =
+        codex_protocol::ThreadId::from_string("11111111-1111-1111-1111-111111111111")
+            .expect("valid parent thread id");
+    let parent_thread_id_str = parent_thread_id.to_string();
+    let session_id = format!("session-{parent_thread_id}");
 
     reducer
         .ingest(
             AnalyticsFact::Custom(CustomAnalyticsFact::SubAgentThreadStarted(
                 SubAgentThreadStartedInput {
-                    session_id: "session-thread-1".to_string(),
+                    session_id: session_id.clone(),
                     thread_id: "thread-subagent".to_string(),
-                    parent_thread_id: Some("thread-1".to_string()),
+                    parent_thread_id: Some(parent_thread_id_str.clone()),
                     forked_from_thread_id: None,
                     product_client_id: "codex-tui".to_string(),
                     client_name: Some("codex-tui".to_string()),
@@ -782,7 +786,13 @@ async fn subagent_tool_items_inherit_parent_connection_metadata() {
                     model: "gpt-5".to_string(),
                     ephemeral: false,
                     thread_source: Some(ThreadSource::Subagent),
-                    subagent_source: SubAgentSource::Review,
+                    subagent_source: SubAgentSource::ThreadSpawn {
+                        parent_thread_id,
+                        depth: 1,
+                        agent_path: None,
+                        agent_nickname: None,
+                        agent_role: None,
+                    },
                     initialization_mode: ThreadInitializationMode::New,
                     created_at: 128,
                 },
@@ -790,9 +800,31 @@ async fn subagent_tool_items_inherit_parent_connection_metadata() {
             &mut events,
         )
         .await;
-    ingest_review_prerequisites(&mut reducer, &mut events).await;
+    reducer
+        .ingest(sample_initialize_fact(/*connection_id*/ 7), &mut events)
+        .await;
+    reducer
+        .ingest(
+            AnalyticsFact::ClientResponse {
+                connection_id: 7,
+                request_id: RequestId::Integer(1),
+                response: Box::new(sample_thread_start_response(
+                    &parent_thread_id_str,
+                    /*ephemeral*/ false,
+                    "gpt-5",
+                )),
+                thread_originator: None,
+            },
+            &mut events,
+        )
+        .await;
+    events.clear();
     for (thread_id, turn_id, root_turn_id) in [
-        ("thread-1", "turn-parent", "parent-current-root"),
+        (
+            parent_thread_id_str.as_str(),
+            "turn-parent",
+            "parent-current-root",
+        ),
         ("thread-subagent", "turn-subagent", "child-causal-root"),
     ] {
         reducer
@@ -902,14 +934,23 @@ async fn subagent_tool_items_inherit_parent_connection_metadata() {
     );
     assert_eq!(payload[0]["event_type"], "codex_command_execution_event");
     assert_eq!(payload[0]["event_params"]["thread_id"], "thread-subagent");
-    assert_eq!(payload[0]["event_params"]["session_id"], "session-thread-1");
+    assert_eq!(payload[0]["event_params"]["session_id"], session_id);
     assert_eq!(payload[0]["event_params"]["thread_source"], "subagent");
-    assert_eq!(payload[0]["event_params"]["subagent_source"], "review");
-    assert_eq!(payload[0]["event_params"]["parent_thread_id"], "thread-1");
+    assert_eq!(
+        payload[0]["event_params"]["subagent_source"],
+        "thread_spawn"
+    );
+    assert_eq!(
+        payload[0]["event_params"]["parent_thread_id"],
+        parent_thread_id_str
+    );
     assert_eq!(
         payload[0]["event_params"]["app_server_client"]["client_name"],
         "codex-tui"
     );
     assert_eq!(payload[1]["event_type"], "codex_dynamic_tool_call_event");
-    assert_eq!(payload[1]["event_params"]["parent_thread_id"], "thread-1");
+    assert_eq!(
+        payload[1]["event_params"]["parent_thread_id"],
+        parent_thread_id_str
+    );
 }

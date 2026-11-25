@@ -350,14 +350,6 @@ fn item_to_cells(
                 )));
             }
         }
-        ThreadItemPayload::Plan { text, .. } => {
-            if !text.trim().is_empty() {
-                cells.push(Arc::new(crate::history_cell::new_proposed_plan(
-                    text,
-                    cwd.as_path(),
-                )));
-            }
-        }
         ThreadItemPayload::Reasoning {
             id,
             summary,

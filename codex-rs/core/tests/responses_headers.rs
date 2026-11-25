@@ -55,7 +55,7 @@ fn test_turn_responses_metadata(
 }
 
 #[tokio::test]
-async fn responses_stream_includes_subagent_header_on_review() {
+async fn responses_stream_includes_subagent_header_on_compact() {
     core_test_support::skip_if_no_network!();
 
     let server = responses::start_mock_server().await;
@@ -66,7 +66,7 @@ async fn responses_stream_includes_subagent_header_on_review() {
 
     let request_recorder = responses::mount_sse_once_match(
         &server,
-        header("x-openai-subagent", "review"),
+        header("x-openai-subagent", "compact"),
         response_body,
     )
     .await;
@@ -111,7 +111,7 @@ async fn responses_stream_includes_subagent_header_on_review() {
 
     let thread_id = ThreadId::new();
     let auth_mode = TelemetryAuthMode::Chatgpt;
-    let session_source = SessionSource::SubAgent(SubAgentSource::Review);
+    let session_source = SessionSource::SubAgent(SubAgentSource::Compact);
     let model_info =
         codex_core::test_support::construct_model_info_offline(model.as_str(), &config);
     let expected_window_id = format!("{thread_id}:0");
@@ -185,7 +185,7 @@ async fn responses_stream_includes_subagent_header_on_review() {
     let request = request_recorder.single_request();
     assert_eq!(
         request.header("x-openai-subagent").as_deref(),
-        Some("review")
+        Some("compact")
     );
     assert_eq!(
         request.header("x-codex-window-id").as_deref(),

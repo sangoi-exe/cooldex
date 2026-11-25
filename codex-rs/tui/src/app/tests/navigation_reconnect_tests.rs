@@ -60,9 +60,13 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                     vec![test_turn(
                         "cached",
                         TurnStatus::Completed,
-                        vec![ThreadItemPayload::Plan {
-                            id: "cached-plan".into(),
+                        vec![ThreadItemPayload::AgentMessage {
+                            id: "cached-message".into(),
                             text: "Cached previous conversation".into(),
+                            phase: None,
+                            memory_citation: None,
+                            delivery: None,
+                            questions: None,
                         }],
                     )],
                 );

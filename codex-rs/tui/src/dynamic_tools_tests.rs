@@ -326,7 +326,6 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
             {"type": "sleep", "id": "sleep-1", "durationMs": 1000},
             {"type": "imageGeneration", "id": "image-1", "status": "completed",
                 "revisedPrompt": "a cat", "result": "image bytes"},
-            {"type": "enteredReviewMode", "id": "review-1", "review": "review changes"},
             {"type": "functionCallOutput", "id": "delegation-1", "name": "send_message_to_thread",
                 "namespace": "codex_tui", "output": delegated_prompt("source-2", "Follow <up> & report")}
         ]
@@ -359,7 +358,6 @@ fn activity_metadata_is_retained_without_including_outputs() -> color_eyre::Resu
             {"type": "sleep", "id": "sleep-1", "durationMs": 1000},
             {"type": "imageGeneration", "id": "image-1", "status": "completed",
                 "revisedPrompt": "a cat", "savedPath": null},
-            {"type": "enteredReviewMode", "id": "review-1", "review": "review changes"},
             {"type": "functionCallOutput", "id": "delegation-1", "name": "send_message_to_thread",
                 "namespace": "codex_tui", "codexDelegation": {
                     "sourceThreadId": "source-2", "input": "Follow <up> & report"

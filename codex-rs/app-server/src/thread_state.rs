@@ -129,7 +129,6 @@ pub(crate) struct ThreadState {
     // Background commands can emit events after their originating turn finishes.
     pub(crate) command_start_times: HashMap<String, HashMap<String, i64>>,
     pub(crate) last_started_turn_id: Option<String>,
-    pub(crate) forwarded_turn_id: Option<String>,
     pub(crate) last_terminal_turn_id: Option<String>,
     /// Lets an internal runtime replacement wait until the old listener has processed Core's
     /// `ShutdownComplete` event before that listener is superseded.
@@ -195,7 +194,6 @@ impl ThreadState {
         self.command_start_times.clear();
         self.current_turn_history.reset();
         self.last_started_turn_id = None;
-        self.forwarded_turn_id = None;
         self.last_terminal_turn_id = None;
         self.shutdown_drain = Some(shutdown_drain);
         self.listener_generation = self.listener_generation.wrapping_add(1);
@@ -221,7 +219,6 @@ impl ThreadState {
         self.turn_summaries.clear();
         self.command_start_times.clear();
         self.last_started_turn_id = None;
-        self.forwarded_turn_id = None;
         self.listener_shutdown = true;
         self.listener_thread = None;
         self.watch_registration = WatchRegistration::default();
@@ -320,14 +317,6 @@ impl ThreadState {
     ) {
         if let EventMsg::TurnStarted(payload) = event {
             self.note_turn_started(event_turn_id, payload.started_at);
-            self.forwarded_turn_id =
-                (payload.turn_id != event_turn_id).then(|| payload.turn_id.clone());
-        } else if let EventMsg::ItemStarted(payload) = event
-            && matches!(payload.item, CoreTurnItem::EnteredReviewMode(_))
-        {
-            self.turn_summaries
-                .entry(event_turn_id.to_owned())
-                .or_default();
         }
         if let EventMsg::ItemCompleted(payload) = event
             && let CoreTurnItem::AgentMessage(item) = &payload.item

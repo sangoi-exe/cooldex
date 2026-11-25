@@ -347,9 +347,10 @@ fn turn_items_for_thread_returns_matching_turn_items() {
                 id: "turn-2".to_string(),
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
-                items: vec![ThreadItem::untimed(AppServerThreadItemPayload::Plan {
-                    id: "plan-1".to_string(),
-                    text: "ship it".to_string(),
+                items: vec![ThreadItem::untimed(AppServerThreadItemPayload::Reasoning {
+                    id: "reasoning-1".to_string(),
+                    summary: vec!["inspect".to_string()],
+                    content: Vec::new(),
                 })],
                 status: codex_app_server_protocol::TurnStatus::Completed,
                 error: None,

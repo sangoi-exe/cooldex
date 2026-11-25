@@ -137,7 +137,7 @@ async fn unavailable_thread_routes_local_and_recovery_commands() -> Result<()> {
 async fn unavailable_thread_new_and_clear_start_a_writable_session() -> Result<()> {
     for (command, activity) in ["/new", "/clear"]
         .into_iter()
-        .flat_map(|command| ["idle", "review", "mcp"].map(|activity| (command, activity)))
+        .flat_map(|command| ["idle", "mcp"].map(|activity| (command, activity)))
     {
         let (mut app, mut events, _) = make_test_app_with_channels().await;
         let id = ThreadId::new();
@@ -150,17 +150,6 @@ async fn unavailable_thread_new_and_clear_start_a_writable_session() -> Result<(
             .handle_thread_session(test_thread_session(id, app.config.cwd.to_path_buf()));
         app.ensure_thread_channel(id).mark_replay_only();
         match activity {
-            "review" => app.chat_widget.replay_thread_turns(
-                vec![test_turn(
-                    "review",
-                    TurnStatus::InProgress,
-                    vec![ThreadItemPayload::EnteredReviewMode {
-                        id: "review-start".into(),
-                        review: "changes against main".into(),
-                    }],
-                )],
-                ReplayKind::ResumeInitialMessages,
-            ),
             "mcp" => app.chat_widget.handle_server_notification(
                 ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
                     thread_id: Some(id.to_string()),

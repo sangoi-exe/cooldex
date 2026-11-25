@@ -10,8 +10,6 @@ use crate::items::CommandExecutionStatus;
 use crate::items::ContextCompactionItem;
 use crate::items::DynamicToolCallItem;
 use crate::items::DynamicToolCallStatus;
-use crate::items::EnteredReviewModeItem;
-use crate::items::ExitedReviewModeItem;
 use crate::items::FileChangeItem;
 use crate::items::ImageGenerationItem;
 use crate::items::McpToolCallItem;
@@ -40,12 +38,10 @@ use crate::protocol::CollabWaitingBeginEvent;
 use crate::protocol::CollabWaitingEndEvent;
 use crate::protocol::ContextCompactedEvent;
 use crate::protocol::DynamicToolCallResponseEvent;
-use crate::protocol::EnteredReviewModeEvent;
 use crate::protocol::EventMsg;
 use crate::protocol::ExecCommandBeginEvent;
 use crate::protocol::ExecCommandEndEvent;
 use crate::protocol::ExecCommandStatus;
-use crate::protocol::ExitedReviewModeEvent;
 use crate::protocol::ImageGenerationBeginEvent;
 use crate::protocol::ImageGenerationEndEvent;
 use crate::protocol::ItemCompletedEvent;
@@ -138,27 +134,6 @@ impl AgentMessageItem {
                 }),
             })
             .collect()
-    }
-}
-
-impl EnteredReviewModeItem {
-    pub fn as_legacy_event(&self, turn_id: String) -> EventMsg {
-        EventMsg::EnteredReviewMode(EnteredReviewModeEvent {
-            target: self.target.clone(),
-            user_facing_hint: Some(self.user_facing_hint.clone()),
-            turn_id: Some(turn_id),
-            item_id: Some(self.id.clone()),
-        })
-    }
-}
-
-impl ExitedReviewModeItem {
-    pub fn as_legacy_event(&self, turn_id: String) -> EventMsg {
-        EventMsg::ExitedReviewMode(ExitedReviewModeEvent {
-            turn_id: Some(turn_id),
-            item_id: Some(self.id.clone()),
-            review_output: self.review_output.clone(),
-        })
     }
 }
 
@@ -558,7 +533,6 @@ impl TurnItem {
             TurnItem::UserMessage(item) => vec![item.as_legacy_event()],
             TurnItem::FunctionCallOutput(_) | TurnItem::HookPrompt(_) => Vec::new(),
             TurnItem::AgentMessage(item) => item.as_legacy_events(),
-            TurnItem::Plan(_) => Vec::new(),
             TurnItem::CommandExecution(_)
             | TurnItem::DynamicToolCall(_)
             | TurnItem::CollabAgentToolCall(_) => Vec::new(),
@@ -572,7 +546,6 @@ impl TurnItem {
             }
             TurnItem::Extension(_) => Vec::new(),
             TurnItem::ImageGeneration(item) => vec![item.as_legacy_event()],
-            TurnItem::EnteredReviewMode(_) | TurnItem::ExitedReviewMode(_) => Vec::new(),
             TurnItem::FileChange(item) => item
                 .as_legacy_end_event(String::new())
                 .into_iter()
@@ -641,12 +614,6 @@ impl HasLegacyEvent for ItemCompletedEvent {
                 .collect(),
             TurnItem::SubAgentActivity(item) => {
                 vec![item.as_legacy_event(self.completed_at_ms)]
-            }
-            TurnItem::EnteredReviewMode(item) => {
-                vec![item.as_legacy_event(self.turn_id.clone())]
-            }
-            TurnItem::ExitedReviewMode(item) => {
-                vec![item.as_legacy_event(self.turn_id.clone())]
             }
             _ => self.item.as_legacy_events(show_raw_agent_reasoning),
         }

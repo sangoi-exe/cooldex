@@ -8,13 +8,10 @@ use crate::chatwidget::tests::helpers::normalize_snapshot_paths;
 use crate::chatwidget::tests::helpers::render_bottom_popup;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::PlainHistoryCell;
-use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::Turn;
-use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartedNotification;
 use codex_app_server_protocol::UserInput;
-use codex_protocol::config_types::ModeKind;
 use crossterm::event::MouseButton;
 use crossterm::event::MouseEvent;
 use crossterm::event::MouseEventKind;
@@ -177,52 +174,14 @@ fn screen(tui: &tui::Tui) -> String {
     normalize_snapshot_paths(rendered)
 }
 
-fn complete_plan_turn(app: &mut App) {
-    app.chat_widget
-        .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-    app.chat_widget.set_collaboration_mask(
-        crate::collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-    );
-    let thread_id = ThreadId::new().to_string();
-    let turn = Turn {
-        id: "plan-turn".into(),
-        root_turn_id: None,
-        items_view: TurnItemsView::Full,
-        items: Vec::new(),
-        status: TurnStatus::InProgress,
-        error: None,
-        started_at: None,
-        completed_at: None,
-        duration_ms: None,
-    };
-    for notification in [
-        ServerNotification::TurnStarted(TurnStartedNotification {
-            thread_id: thread_id.clone(),
-            turn: turn.clone(),
-        }),
-        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
-            thread_id.clone(),
-            turn.id.clone(),
-            ThreadItemPayload::Plan {
-                id: "plan".into(),
-                text: (1..=40)
-                    .map(|row| format!("- Plan step {row:02}\n"))
-                    .collect(),
-            },
-            /*started_at_ms*/ None,
-            /*completed_at_ms*/ 0,
-        )),
-        ServerNotification::TurnCompleted(TurnCompletedNotification {
-            thread_id,
-            turn: Turn {
-                status: TurnStatus::Completed,
-                ..turn
-            },
-        }),
-    ] {
-        app.chat_widget
-            .handle_server_notification(notification, /*replay_kind*/ None);
-    }
+fn open_transcript_mode_picker(app: &mut App) {
+    app.transcript_cells = vec![Arc::new(PlainHistoryCell::new(
+        (1..=40)
+            .map(|row| format!("History row {row:02}").into())
+            .collect(),
+    ))];
+    app.chat_widget.local_settings.tui.fullscreen_transcript = false;
+    app.chat_widget.show_tui_mode_picker();
     assert!(app.chat_widget.has_active_modal());
 }
 
@@ -236,19 +195,14 @@ fn pointer_event(kind: MouseEventKind, column: u16, row: u16) -> TuiEvent {
 }
 
 #[tokio::test]
-async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownership() -> Result<()> {
+async fn picker_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownership() -> Result<()> {
     for close in [KeyCode::Esc, KeyCode::Enter] {
         let (mut app, mut events, _operations) = make_test_app_with_channels().await;
         let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         tui.set_owned_screen(/*owned*/ true)?;
         let size = tui.terminal.size()?;
-        complete_plan_turn(&mut app);
-        while let Ok(event) = events.try_recv() {
-            if matches!(event, AppEvent::InsertHistoryCell(_)) {
-                app.handle_event(&mut tui, &mut server, event).await?;
-            }
-        }
+        open_transcript_mode_picker(&mut app);
         let bottom = app.render_owned_transcript(&mut tui, size)?;
         let latest = screen(&tui);
         let menu = render_bottom_popup(&app.chat_widget, /*width*/ 80);
@@ -274,10 +228,10 @@ async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownershi
             }
         }
         let scrolled = screen(&tui);
-        if close == KeyCode::Esc {
-            insta::assert_snapshot!("plan_prompt_scrolled", scrolled);
-        }
-        for (key, selected) in [(KeyCode::PageDown, "› 3."), (KeyCode::PageUp, "› 1.")] {
+        for (key, selected) in [
+            (KeyCode::Down, "› 2. Fullscreen"),
+            (KeyCode::Up, "› 1. Scrollback"),
+        ] {
             app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(key.into()))
                 .await?;
             app.render_owned_transcript(&mut tui, size)?;
@@ -298,29 +252,18 @@ async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownershi
             .await?;
         assert!(!app.chat_widget.has_active_modal());
         assert!(!app.transcript_view.is_following());
-        let mut follows = 0;
-        let mut submissions = Vec::new();
+        let mut selections = Vec::new();
         while let Ok(event) = events.try_recv() {
-            match event {
-                AppEvent::FollowTranscript => follows += 1,
-                AppEvent::SubmitUserMessageWithMode {
-                    text,
-                    collaboration_mode,
-                } => {
-                    submissions.push((text, collaboration_mode.mode));
-                }
-                _ => {}
+            if let AppEvent::FullscreenTranscriptSelected { enabled } = event {
+                selections.push(enabled);
             }
         }
         let expected = if close == KeyCode::Enter {
-            (
-                1,
-                vec![("Implement the plan.".to_string(), Some(ModeKind::Default))],
-            )
+            vec![false]
         } else {
-            (0, Vec::new())
+            Vec::new()
         };
-        assert_eq!((follows, submissions), expected);
+        assert_eq!(selections, expected);
         tui.set_owned_screen(/*owned*/ false)?;
         server.shutdown().await?;
     }
@@ -328,19 +271,14 @@ async fn plan_menu_allows_transcript_wheel_scrolling_and_keeps_keyboard_ownershi
 }
 
 #[tokio::test]
-async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bounds() -> Result<()> {
-    let (mut app, mut events, _operations) = make_test_app_with_channels().await;
+async fn picker_allows_transcript_selection_and_copy_but_respects_popup_bounds() -> Result<()> {
+    let (mut app, _events, _operations) = make_test_app_with_channels().await;
     app.local_settings.tui.copy_on_select = codex_config::types::CopyOnSelect::Never;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
     let size = tui.terminal.size()?;
-    complete_plan_turn(&mut app);
-    while let Ok(event) = events.try_recv() {
-        if matches!(event, AppEvent::InsertHistoryCell(_)) {
-            app.handle_event(&mut tui, &mut server, event).await?;
-        }
-    }
+    open_transcript_mode_picker(&mut app);
     let bottom = app.render_owned_transcript(&mut tui, size)?;
     let before = screen(&tui);
     for (kind, column, row) in [
@@ -354,31 +292,31 @@ async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bound
         assert_eq!(screen(&tui), before);
         assert!(!app.transcript_view.has_active_interaction());
     }
-    let (plan_row, plan_column) = before
+    let (history_row, history_column) = before
         .lines()
         .enumerate()
         .find_map(|(row, line)| {
-            line.find("Plan step")
+            line.find("History row")
                 .map(|column| (row as u16, column as u16))
         })
-        .expect("visible plan step");
+        .expect("visible history row");
     for event in [
         pointer_event(
             MouseEventKind::Down(MouseButton::Left),
-            plan_column,
-            plan_row,
+            history_column,
+            history_row,
         ),
         TuiEvent::Draw,
         pointer_event(
             MouseEventKind::Drag(MouseButton::Left),
-            plan_column + 4,
-            plan_row,
+            history_column + 4,
+            history_row,
         ),
         TuiEvent::Draw,
         pointer_event(
             MouseEventKind::Up(MouseButton::Left),
-            plan_column + 4,
-            plan_row,
+            history_column + 4,
+            history_row,
         ),
     ] {
         app.handle_tui_event(&mut tui, &mut server, event).await?;
@@ -386,8 +324,8 @@ async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bound
     let selected = app
         .transcript_view
         .selected_text(&app.transcript_cells)
-        .expect("selected plan text");
-    assert!("Plan step".contains(&selected), "selected {selected:?}");
+        .expect("selected history text");
+    assert!("History row".contains(&selected), "selected {selected:?}");
     app.handle_tui_event(
         &mut tui,
         &mut server,
@@ -400,7 +338,7 @@ async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bound
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
     let selection = (0..size.width)
         .map(|column| {
-            if buffer[(column, plan_row)]
+            if buffer[(column, history_row)]
                 .modifier
                 .contains(ratatui::style::Modifier::REVERSED)
             {
@@ -410,12 +348,9 @@ async fn plan_menu_allows_transcript_selection_and_copy_but_respects_popup_bound
             }
         })
         .collect::<String>();
-    insta::assert_snapshot!(
-        "plan_prompt_selection",
-        format!(
-            "{selection}\n\n{}",
-            render_bottom_popup(&app.chat_widget, /*width*/ 80),
-        )
+    assert!(selection.contains('^'));
+    assert!(
+        render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("TUI mode for next launch")
     );
     app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
         .await?;

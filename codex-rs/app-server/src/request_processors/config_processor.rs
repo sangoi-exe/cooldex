@@ -184,11 +184,7 @@ impl ConfigRequestProcessor {
             && params.edits.iter().all(|edit| {
                 matches!(
                     edit.key_path.as_str(),
-                    "model"
-                        | "model_reasoning_effort"
-                        | "plan_mode_reasoning_effort"
-                        | "service_tier"
-                        | "personality"
+                    "model" | "model_reasoning_effort" | "service_tier" | "personality"
                 )
             });
         let should_reload = params.reload_user_config;
@@ -1195,7 +1191,7 @@ mod tests {
 
         std::fs::write(
             home.path().join("config.toml"),
-            "model = 123\nreview_model = 456\n",
+            "model = 123\nmodel_reasoning_effort = 456\n",
         )?;
         let diagnostic = processor
             .config_manager
@@ -1212,7 +1208,7 @@ mod tests {
             std::error::Error::source(diagnostic)
                 .expect("effective decode error")
                 .to_string()
-                .contains("review_model")
+                .contains("model_reasoning_effort")
         );
         loader.calls.store(0, Ordering::SeqCst);
         let error = processor
@@ -1221,9 +1217,12 @@ mod tests {
                 cwd: None,
             })
             .await
-            .expect_err("the effective invalid review model must be reported");
+            .expect_err("the effective invalid reasoning effort must be reported");
         assert!(error.message.contains("invalid configuration"), "{error:?}");
-        assert!(error.message.contains("review_model"), "{error:?}");
+        assert!(
+            error.message.contains("model_reasoning_effort"),
+            "{error:?}"
+        );
         assert_eq!(loader.calls.load(Ordering::SeqCst), 1);
         Ok(())
     }

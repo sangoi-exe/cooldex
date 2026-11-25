@@ -67,6 +67,9 @@ use codex_app_server_protocol::TokenUsageBreakdown;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnEnvironmentParams;
 use codex_app_server_protocol::TurnItemsView;
+use codex_app_server_protocol::TurnPlanStep;
+use codex_app_server_protocol::TurnPlanStepStatus;
+use codex_app_server_protocol::TurnPlanUpdatedNotification;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStartedNotification;
@@ -1836,6 +1839,7 @@ async fn turn_profile_tracks_blocking_tool_and_follow_up_sampling() -> Result<()
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri())
         .enable_feature(Feature::Goals)
+        .enable_feature(Feature::DefaultModeRequestUserInput)
         .with_root_config(&format!(
             "chatgpt_base_url = \"{}\"\ntools.update_plan.enabled = true",
             server.uri()
@@ -1867,7 +1871,7 @@ async fn turn_profile_tracks_blocking_tool_and_follow_up_sampling() -> Result<()
                     text_elements: Vec::new(),
                 }],
                 collaboration_mode: Some(CollaborationMode {
-                    mode: ModeKind::Plan,
+                    mode: ModeKind::Default,
                     settings: Settings {
                         model: "mock-model".to_string(),
                         reasoning_effort: Some(ReasoningEffort::Medium),
@@ -1949,6 +1953,21 @@ async fn turn_profile_tracks_blocking_tool_and_follow_up_sampling() -> Result<()
             ..Default::default()
         })
         .await?;
+    assert_eq!(second_turn.turn.status, TurnStatus::Completed);
+    let checklist: TurnPlanUpdatedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("turn/plan/updated"),
+    )
+    .await??;
+    assert_eq!(checklist.thread_id, thread.id);
+    assert_eq!(checklist.turn_id, second_turn.turn.id);
+    assert_eq!(
+        checklist.plan,
+        vec![TurnPlanStep {
+            step: "PRIVATE_PLAN".to_string(),
+            status: TurnPlanStepStatus::InProgress,
+        }]
+    );
 
     for (call_id, tool_name, _) in control_tools {
         let event = wait_for_matching_analytics_event(&server, DEFAULT_READ_TIMEOUT, |event| {
@@ -2831,7 +2850,7 @@ async fn turn_start_uses_thread_feature_overrides_for_request_user_input_tool_de
 
     let request = response_mock.single_request();
     let payload_text = request.body_json().to_string();
-    assert!(payload_text.contains("This tool is only available in Default or Plan mode."));
+    assert!(payload_text.contains("This tool is only available in Default mode."));
 
     Ok(())
 }

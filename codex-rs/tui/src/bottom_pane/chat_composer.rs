@@ -162,7 +162,7 @@
 //!
 //! The numeric auto-submit path used by the slash popup performs the same pending-paste expansion
 //! and attachment pruning, and clears pending paste state on success.
-//! Slash commands with arguments (like `/plan` and `/rename`) reuse the same preparation path so
+//! Slash commands with arguments (like `/rename`) reuse the same preparation path so
 //! pasted content and text elements are preserved when extracting args.
 //! Commands requiring dispatch validation retain their draft and defer busy-state checks to
 //! `ChatWidget`, which has the thread state needed to accept or reject the command.
@@ -342,7 +342,6 @@ use super::effort_ignition::IgnitionStyle;
 use super::effort_status_line::EFFORT_STATUS_LINE_FRAME_TICK;
 use super::effort_status_line::EffortStatusLineTransition;
 use super::file_search_popup::FileSearchPopup;
-use super::footer::CollaborationModeIndicator;
 use super::footer::FooterMode;
 use super::footer::FooterProps;
 use super::footer::GoalStatusIndicator;
@@ -661,7 +660,6 @@ pub(crate) struct ChatComposer {
     plugins: Option<Vec<PluginCapabilitySummary>>,
     task_mentions: Option<Vec<crate::task_mentions::TaskMention>>,
     connectors_snapshot: Option<ConnectorsSnapshot>,
-    collaboration_modes_enabled: bool,
     config: ChatComposerConfig,
     connectors_enabled: bool,
     plugins_command_enabled: bool,
@@ -798,7 +796,6 @@ impl ChatComposer {
                 context_window_percent: None,
                 context_window_used_tokens: None,
                 context_window_pending: false,
-                collaboration_mode_indicator: None,
                 goal_status_indicator: None,
                 ide_context_active: false,
                 status_line_value: None,
@@ -853,7 +850,6 @@ impl ChatComposer {
             plugins: None,
             task_mentions: None,
             connectors_snapshot: None,
-            collaboration_modes_enabled: false,
             config,
             connectors_enabled: false,
             plugins_command_enabled: false,
@@ -1070,12 +1066,6 @@ impl ChatComposer {
         ordered
     }
 
-    pub fn set_collaboration_modes_enabled(&mut self, enabled: bool) {
-        self.update_slash_command_catalog(|composer| {
-            composer.collaboration_modes_enabled = enabled
-        });
-    }
-
     pub fn set_connectors_enabled(&mut self, enabled: bool) {
         self.update_slash_command_catalog(|composer| composer.connectors_enabled = enabled);
     }
@@ -1167,13 +1157,6 @@ impl ChatComposer {
         }
         let contexts = self.draft.textarea.keymap_contexts();
         contexts.with(KeymapContext::Composer)
-    }
-
-    pub fn set_collaboration_mode_indicator(
-        &mut self,
-        indicator: Option<CollaborationModeIndicator>,
-    ) {
-        self.footer.collaboration_mode_indicator = indicator;
     }
 
     pub fn set_goal_status_indicator(&mut self, indicator: Option<GoalStatusIndicator>) {
@@ -1496,16 +1479,15 @@ impl ChatComposer {
         self.draft.textarea.vim_mode_indicator_span()
     }
 
-    fn mode_indicator_line(&self, show_cycle_hint: bool) -> Option<Line<'static>> {
+    // Merge-safety anchor: persistent Goal, IDE, and Vim indicators do not restore the retired Plan-mode indicator.
+    fn status_indicators_line(&self) -> Option<Line<'static>> {
         let mut spans: Vec<Span<'static>> = Vec::new();
         if let Some(vim_mode) = self.vim_mode_indicator_span() {
             spans.push(vim_mode);
         }
         if let Some(indicators) = status_line_right_indicator_line(
-            self.footer.collaboration_mode_indicator,
             self.footer.goal_status_indicator.as_ref(),
             self.footer.ide_context_active,
-            show_cycle_hint,
         ) {
             if !spans.is_empty() {
                 spans.push(" | ".dim());
@@ -3491,7 +3473,7 @@ impl ChatComposer {
     /// full-text offsets to command-arg offsets.
     ///
     /// Callers that already staged slash-command history should normally pass `false` for
-    /// `record_history`; otherwise a command such as `/plan investigate` would be entered into
+    /// `record_history`; otherwise a command such as `/rename investigation` would be entered into
     /// local recall through both the slash-command path and the message-submission path.
     pub(crate) fn prepare_inline_args_submission(
         &mut self,
@@ -4135,7 +4117,7 @@ impl ChatComposer {
 
         // If the cursor is currently positioned within an `@token`, prefer the
         // file-search popup over the slash popup so users can insert a file path
-        // as an argument to the command (e.g., "/plan @docs/...").
+        // as an argument to the command (e.g., "/rename @docs/...").
         if Self::current_at_token(&self.draft.textarea).is_some() {
             if matches!(self.popups.active, ActivePopup::Command(_)) {
                 self.popups.active = ActivePopup::None;
@@ -4670,7 +4652,7 @@ impl ChatComposer {
             popup: popup_rect,
             footer: footer_rect,
         } = self.layout_with_options(area, options);
-        self.render_status_surface(status, buf, options);
+        self.render_status_surface(status, buf);
         if self.popups.active.is_above_composer()
             && options.command_popup_placement != CommandPopupPlacement::Hidden
         {
@@ -4729,9 +4711,6 @@ impl ChatComposer {
             }
             None => {
                 let footer_props = self.hint_footer_props(options);
-                let show_cycle_hint = self.status_surface_height(options) == 0
-                    && !footer_props.is_task_running
-                    && self.footer.collaboration_mode_indicator.is_some();
                 let show_shortcuts_hint = match footer_props.mode {
                     FooterMode::ComposerEmpty => !self.is_in_paste_burst(),
                     FooterMode::ComposerHasDraft => false,
@@ -4791,12 +4770,6 @@ impl ChatComposer {
                     } else {
                         combined_status_line
                     };
-                    let left_mode_indicator =
-                        if status_line_active || self.status_surface_height(options) > 0 {
-                            None
-                        } else {
-                            self.footer.collaboration_mode_indicator
-                        };
                     let active_footer_hint_override = self.footer.hint_override.as_ref();
                     let mut left_width = if self.footer.flash_visible() {
                         self.footer
@@ -4811,13 +4784,7 @@ impl ChatComposer {
                             .as_ref()
                             .map_or(/*default*/ 0, FooterContent::width)
                     } else {
-                        footer_line_width(
-                            &footer_props,
-                            left_mode_indicator,
-                            show_cycle_hint,
-                            show_shortcuts_hint,
-                            show_queue_hint,
-                        )
+                        footer_line_width(&footer_props, show_shortcuts_hint, show_queue_hint)
                     };
                     let right_line =
                         if let Some(label) = self.footer.side_conversation_context_label.as_ref() {
@@ -4827,14 +4794,7 @@ impl ChatComposer {
                         } else if self.status_surface_height(options) > 0 || transition_active {
                             None
                         } else if status_line_active {
-                            let full = self.mode_indicator_line(show_cycle_hint);
-                            let compact = self.mode_indicator_line(/*show_cycle_hint*/ false);
-                            let full_width = full.as_ref().map(|l| l.width() as u16).unwrap_or(0);
-                            if can_show_left_with_context(hint_rect, left_width, full_width) {
-                                full
-                            } else {
-                                compact
-                            }
+                            self.status_indicators_line()
                         } else {
                             Some(self.right_footer_line_with_context())
                         };
@@ -4856,13 +4816,10 @@ impl ChatComposer {
                             FooterMode::ComposerEmpty | FooterMode::ComposerHasDraft => {
                                 // Both of these modes render the single-line footer style (with
                                 // either the shortcuts hint or the optional queue hint). We still
-                                // want the single-line collapse rules so the mode label can win over
-                                // the context indicator on narrow widths.
+                                // apply the single-line collapse rules at narrow widths.
                                 Some(single_line_footer_layout(
                                     hint_rect,
                                     right_width,
-                                    left_mode_indicator,
-                                    show_cycle_hint,
                                     show_shortcuts_hint,
                                     show_queue_hint,
                                     footer_props.key_hints,
@@ -4896,8 +4853,6 @@ impl ChatComposer {
                                     hint_rect,
                                     buf,
                                     &footer_props,
-                                    left_mode_indicator,
-                                    show_cycle_hint,
                                     show_shortcuts_hint,
                                     show_queue_hint,
                                 );
@@ -4928,8 +4883,6 @@ impl ChatComposer {
                             hint_rect,
                             buf,
                             &footer_props,
-                            self.footer.collaboration_mode_indicator,
-                            show_cycle_hint,
                             show_shortcuts_hint,
                             show_queue_hint,
                         );
@@ -5925,105 +5878,41 @@ mod tests {
 
     #[test]
     fn footer_collapse_snapshots() {
-        fn setup_collab_footer(
-            composer: &mut ChatComposer,
-            context_percent: i64,
-            indicator: Option<CollaborationModeIndicator>,
-        ) {
-            composer.set_collaboration_modes_enabled(/*enabled*/ true);
-            composer.set_collaboration_mode_indicator(indicator);
+        fn setup_footer(composer: &mut ChatComposer, context_percent: i64) {
             composer.set_context_window(Some(context_percent), /*used_tokens*/ None);
         }
 
-        // Empty textarea, agent idle: shortcuts hint can show, and cycle hint is hidden.
+        // Empty textarea, agent idle: shortcuts hint can show.
         snapshot_composer_state_with_width(
             "footer_collapse_empty_full",
             /*width*/ 120,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 100, /*indicator*/ None,
-                );
+                setup_footer(composer, /*context_percent*/ 100);
             },
         );
         snapshot_composer_state_with_width(
-            "footer_collapse_empty_mode_cycle_with_context",
+            "footer_collapse_empty_width_60",
             /*width*/ 60,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 100, /*indicator*/ None,
-                );
+                setup_footer(composer, /*context_percent*/ 100);
             },
         );
         snapshot_composer_state_with_width(
-            "footer_collapse_empty_mode_cycle_without_context",
+            "footer_collapse_empty_width_44",
             /*width*/ 44,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 100, /*indicator*/ None,
-                );
+                setup_footer(composer, /*context_percent*/ 100);
             },
         );
         snapshot_composer_state_with_width(
-            "footer_collapse_empty_mode_only",
+            "footer_collapse_empty_width_26",
             /*width*/ 26,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 100, /*indicator*/ None,
-                );
-            },
-        );
-
-        // Empty textarea, plan mode idle: shortcuts hint and cycle hint are available.
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_empty_full",
-            /*width*/ 120,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 100,
-                    Some(CollaborationModeIndicator::Plan),
-                );
-            },
-        );
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_empty_mode_cycle_with_context",
-            /*width*/ 60,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 100,
-                    Some(CollaborationModeIndicator::Plan),
-                );
-            },
-        );
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_empty_mode_cycle_without_context",
-            /*width*/ 44,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 100,
-                    Some(CollaborationModeIndicator::Plan),
-                );
-            },
-        );
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_empty_mode_only",
-            /*width*/ 26,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 100,
-                    Some(CollaborationModeIndicator::Plan),
-                );
+                setup_footer(composer, /*context_percent*/ 100);
             },
         );
 
@@ -6033,9 +5922,7 @@ mod tests {
             /*width*/ 120,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 98, /*indicator*/ None,
-                );
+                setup_footer(composer, /*context_percent*/ 98);
                 composer.set_task_running(/*running*/ true);
                 composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
             },
@@ -6045,9 +5932,7 @@ mod tests {
             /*width*/ 50,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 98, /*indicator*/ None,
-                );
+                setup_footer(composer, /*context_percent*/ 98);
                 composer.set_task_running(/*running*/ true);
                 composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
             },
@@ -6057,9 +5942,7 @@ mod tests {
             /*width*/ 40,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 98, /*indicator*/ None,
-                );
+                setup_footer(composer, /*context_percent*/ 98);
                 composer.set_task_running(/*running*/ true);
                 composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
             },
@@ -6069,93 +5952,17 @@ mod tests {
             /*width*/ 30,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 98, /*indicator*/ None,
-                );
+                setup_footer(composer, /*context_percent*/ 98);
                 composer.set_task_running(/*running*/ true);
                 composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
             },
         );
         snapshot_composer_state_with_width(
-            "footer_collapse_queue_mode_only",
+            "footer_collapse_queue_width_20",
             /*width*/ 20,
             /*enhanced_keys_supported*/ true,
             |composer| {
-                setup_collab_footer(
-                    composer, /*context_percent*/ 98, /*indicator*/ None,
-                );
-                composer.set_task_running(/*running*/ true);
-                composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
-            },
-        );
-
-        // Textarea has content, plan mode active, agent running: queue hint + mode.
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_queue_full",
-            /*width*/ 120,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 98,
-                    Some(CollaborationModeIndicator::Plan),
-                );
-                composer.set_task_running(/*running*/ true);
-                composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
-            },
-        );
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_queue_short_with_context",
-            /*width*/ 50,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 98,
-                    Some(CollaborationModeIndicator::Plan),
-                );
-                composer.set_task_running(/*running*/ true);
-                composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
-            },
-        );
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_queue_message_without_context",
-            /*width*/ 40,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 98,
-                    Some(CollaborationModeIndicator::Plan),
-                );
-                composer.set_task_running(/*running*/ true);
-                composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
-            },
-        );
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_queue_short_without_context",
-            /*width*/ 30,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 98,
-                    Some(CollaborationModeIndicator::Plan),
-                );
-                composer.set_task_running(/*running*/ true);
-                composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
-            },
-        );
-        snapshot_composer_state_with_width(
-            "footer_collapse_plan_queue_mode_only",
-            /*width*/ 20,
-            /*enhanced_keys_supported*/ true,
-            |composer| {
-                setup_collab_footer(
-                    composer,
-                    /*context_percent*/ 98,
-                    Some(CollaborationModeIndicator::Plan),
-                );
+                setup_footer(composer, /*context_percent*/ 98);
                 composer.set_task_running(/*running*/ true);
                 composer.set_text_content("Test".to_string(), Vec::new(), Vec::new());
             },
@@ -6336,11 +6143,14 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ true,
         );
-        composer.set_collaboration_modes_enabled(/*enabled*/ true);
         composer.set_vim_enabled(/*enabled*/ true);
 
         composer.handle_key_event(KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE));
-        composer.set_text_content("/plan investigate this".to_string(), Vec::new(), Vec::new());
+        composer.set_text_content(
+            "/rename investigate this".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
         composer.popups.active = ActivePopup::None;
         let (result, needs_redraw) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
@@ -6352,7 +6162,7 @@ mod tests {
         );
         match result {
             InputResult::CommandWithArgs(cmd, args, text_elements) => {
-                assert_eq!(cmd, SlashCommand::Plan);
+                assert_eq!(cmd, SlashCommand::Rename);
                 assert_eq!(args, "investigate this");
                 assert!(text_elements.is_empty());
             }
@@ -10350,15 +10160,13 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ false,
         );
-        composer.set_collaboration_modes_enabled(/*enabled*/ true);
-
-        type_chars_humanlike(&mut composer, &['/', 'p', 'l', 'a', 'n', ' ']);
+        type_chars_humanlike(&mut composer, &['/', 'r', 'e', 'n', 'a', 'm', 'e', ' ']);
 
         let text = composer.draft.textarea.text().to_string();
         let elements = composer.draft.textarea.text_elements();
-        assert_eq!(text, "/plan ");
+        assert_eq!(text, "/rename ");
         assert_eq!(elements.len(), 1);
-        assert_eq!(elements[0].placeholder(&text), Some("/plan"));
+        assert_eq!(elements[0].placeholder(&text), Some("/rename"));
     }
 
     #[test]
@@ -10372,14 +10180,47 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ false,
         );
-        composer.set_collaboration_modes_enabled(/*enabled*/ true);
-
         type_chars_humanlike(&mut composer, &['/', 'U', 's', 'e', 'r', 's', ' ']);
 
         let text = composer.draft.textarea.text().to_string();
         let elements = composer.draft.textarea.text_elements();
         assert_eq!(text, "/Users ");
         assert!(elements.is_empty());
+    }
+
+    #[test]
+    fn retired_slash_names_are_not_elementized() {
+        for input in ["/plan ", "/review "] {
+            let (tx, _rx) = unbounded_channel::<AppEvent>();
+            let sender = AppEventSender::new(tx);
+            let mut composer = ChatComposer::new(
+                /*has_input_focus*/ true,
+                sender,
+                /*enhanced_keys_supported*/ false,
+                "Ask Codex to do anything".to_string(),
+                /*disable_paste_burst*/ false,
+            );
+            type_chars_humanlike(&mut composer, &input.chars().collect::<Vec<_>>());
+            assert_eq!(composer.current_text(), input);
+            assert!(composer.draft.textarea.text_elements().is_empty());
+        }
+    }
+
+    #[test]
+    fn ordinary_plan_and_review_text_submits() {
+        let (tx, _rx) = unbounded_channel::<AppEvent>();
+        let sender = AppEventSender::new(tx);
+        let mut composer = ChatComposer::new(
+            /*has_input_focus*/ true,
+            sender,
+            /*enhanced_keys_supported*/ false,
+            "Ask Codex to do anything".to_string(),
+            /*disable_paste_burst*/ false,
+        );
+        composer.set_text_content("Plan the review".to_string(), Vec::new(), Vec::new());
+        let (result, _) =
+            composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(matches!(result, InputResult::Submitted { text, .. } if text == "Plan the review"));
     }
 
     #[test]
@@ -10545,7 +10386,7 @@ mod tests {
     }
 
     #[test]
-    fn slash_plan_args_preserve_text_elements() {
+    fn slash_rename_args_preserve_text_elements() {
         use crossterm::event::KeyCode;
         use crossterm::event::KeyEvent;
         use crossterm::event::KeyModifiers;
@@ -10559,18 +10400,16 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ false,
         );
-        composer.set_collaboration_modes_enabled(/*enabled*/ true);
-
-        type_chars_humanlike(&mut composer, &['/', 'p', 'l', 'a', 'n', ' ']);
+        type_chars_humanlike(&mut composer, &['/', 'r', 'e', 'n', 'a', 'm', 'e', ' ']);
         let placeholder = local_image_label_text(/*label_number*/ 1);
-        composer.attach_image(PathBuf::from("/tmp/plan.png"));
+        composer.attach_image(PathBuf::from("/tmp/rename.png"));
 
         let (result, _needs_redraw) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         match result {
             InputResult::CommandWithArgs(cmd, args, text_elements) => {
-                assert_eq!(cmd.command(), "plan");
+                assert_eq!(cmd.command(), "rename");
                 assert_eq!(args, placeholder);
                 assert_eq!(text_elements.len(), 1);
                 assert_eq!(
@@ -10578,7 +10417,7 @@ mod tests {
                     Some(placeholder.as_str())
                 );
             }
-            _ => panic!("expected CommandWithArgs for /plan with args"),
+            _ => panic!("expected CommandWithArgs for /rename with args"),
         }
     }
 
@@ -12537,27 +12376,29 @@ mod tests {
             "Ask Codex to do anything".to_string(),
             /*disable_paste_burst*/ false,
         );
-        composer.set_collaboration_modes_enabled(/*enabled*/ true);
-
-        composer.set_text_content("/plan investigate this".to_string(), Vec::new(), Vec::new());
+        composer.set_text_content(
+            "/rename investigate this".to_string(),
+            Vec::new(),
+            Vec::new(),
+        );
         composer.popups.active = ActivePopup::None;
         let (result, _needs_redraw) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
         match result {
             InputResult::CommandWithArgs(cmd, args, text_elements) => {
-                assert_eq!(cmd, SlashCommand::Plan);
+                assert_eq!(cmd, SlashCommand::Rename);
                 assert_eq!(args, "investigate this");
                 assert!(text_elements.is_empty());
             }
-            other => panic!("expected inline /plan command, got {other:?}"),
+            other => panic!("expected inline /rename command, got {other:?}"),
         }
         composer.record_pending_slash_command_history();
 
         let (result, _needs_redraw) =
             composer.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
         assert_eq!(result, InputResult::None);
-        assert_eq!(composer.current_text(), "/plan investigate this");
+        assert_eq!(composer.current_text(), "/rename investigate this");
     }
 
     #[test]

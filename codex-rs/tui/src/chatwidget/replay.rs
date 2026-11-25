@@ -113,12 +113,7 @@ impl ChatWidget {
             self.warning_display_state.startup_complete = true;
         }
         let latest_turn_id = turns.last().map(|turn| turn.id.clone());
-        let hidden_nested_review_turns = std::iter::once(/*value*/ false)
-            .chain(turns.windows(/*size*/ 2).map(|turns| {
-                crate::app_backtrack::is_hidden_nested_review_turn(&turns[0], &turns[1])
-            }))
-            .collect::<Vec<_>>();
-        for (turn, hidden_nested_review_turn) in turns.into_iter().zip(hidden_nested_review_turns) {
+        for turn in turns {
             self.restore_realtime_transcripts_before_turn(&turn.id);
             // Defer completed metadata-only turns until their page loads. Active
             // turns must restore their lifecycle even before any items are available.
@@ -171,11 +166,6 @@ impl ChatWidget {
                 if replaying_delegation && realtime::is_private_realtime_agent_item(&item) {
                     continue;
                 }
-                if hidden_nested_review_turn
-                    && matches!(item, ThreadItemPayload::UserMessage { .. })
-                {
-                    continue;
-                }
                 if trailing_reasoning_id.as_deref() == Some(item.id())
                     && let ThreadItemPayload::Reasoning {
                         id,
@@ -200,11 +190,6 @@ impl ChatWidget {
                     self.replay_thread_item(item, turn_id.clone(), replay_kind);
                 }
             }
-            let status = if hidden_nested_review_turn {
-                TurnStatus::Completed
-            } else {
-                status
-            };
             if status == TurnStatus::InProgress {
                 self.status_state.reasoning_resume_turn_id = Some(turn_id.clone());
             }
@@ -216,11 +201,6 @@ impl ChatWidget {
                 })
             {
                 error = None;
-            }
-            if hidden_nested_review_turn {
-                self.turn_lifecycle
-                    .rendered_completion_turn_ids
-                    .insert(turn_id.clone());
             }
             if matches!(
                 status,
@@ -358,7 +338,6 @@ impl ChatWidget {
                     from_replay,
                 );
             }
-            ThreadItemPayload::Plan { text, .. } => self.on_plan_item_completed(text),
             ThreadItemPayload::Reasoning {
                 id,
                 summary,
@@ -435,14 +414,6 @@ impl ChatWidget {
                     item.revised_prompt,
                     item.saved_path,
                 );
-            }
-            ThreadItemPayload::EnteredReviewMode { review, .. } => {
-                if from_replay {
-                    self.enter_review_mode_with_hint(review, /*from_replay*/ true);
-                }
-            }
-            ThreadItemPayload::ExitedReviewMode { .. } => {
-                self.exit_review_mode_after_item();
             }
             ThreadItemPayload::ContextCompaction { id } => {
                 self.on_context_compaction_completed(&id, from_replay);

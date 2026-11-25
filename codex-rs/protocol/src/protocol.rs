@@ -905,7 +905,7 @@ pub enum Op {
     #[debug("SetThreadMemoryMode {{ mode: {mode:?} }}")]
     SetThreadMemoryMode { mode: ThreadMemoryMode },
 
-    // Merge-safety anchor: manual review has no live submission operation; historical review data remains readable.
+    // Merge-safety anchor: native manual review has no submission operation.
     /// Record that the user approved one retry of a concrete Guardian-denied action.
     // Assessment events are transient; retain the review identity when approving a retry.
     #[debug("ApproveGuardianDeniedAction {{ review_id: {:?}, target_item_id: {:?}, turn_id: {:?}, status: {:?} }}", event.id, event.target_item_id, event.turn_id, event.status)]
@@ -1713,6 +1713,7 @@ pub enum EventMsg {
     /// List of voices supported by realtime conversation streams.
     RealtimeConversationListVoicesResponse(RealtimeConversationListVoicesResponseEvent),
 
+    // Merge-safety anchor: checklist updates remain; proposed-plan and native review events do not.
     PlanUpdate(UpdatePlanArgs),
 
     TurnAborted(TurnAbortedEvent),
@@ -1720,20 +1721,8 @@ pub enum EventMsg {
     /// Notification that the agent is shutting down.
     ShutdownComplete,
 
-    /// Entered review mode.
-    EnteredReviewMode(EnteredReviewModeEvent),
-
-    /// Exited review mode with an optional final result to apply.
-    ExitedReviewMode(ExitedReviewModeEvent),
-
     RawResponseItem(RawResponseItemEvent),
     RawResponseCompleted(RawResponseCompletedEvent),
-
-    /// In-process delivery from a private reviewer through its parent's subscription.
-    #[serde(skip)]
-    #[schemars(skip)]
-    #[ts(skip)]
-    PrivateSessionEvent(PrivateSessionEvent),
 
     ItemStarted(ItemStartedEvent),
     ItemCompleted(ItemCompletedEvent),
@@ -1741,7 +1730,6 @@ pub enum EventMsg {
     HookCompleted(HookCompletedEvent),
 
     AgentMessageContentDelta(AgentMessageContentDeltaEvent),
-    PlanDelta(PlanDeltaEvent),
     ReasoningContentDelta(ReasoningContentDeltaEvent),
     ReasoningRawContentDelta(ReasoningRawContentDeltaEvent),
 
@@ -2067,11 +2055,11 @@ pub enum AgentStatus {
 }
 
 /// Turn kinds that reject same-turn steering.
+// Merge-safety anchor: only compact turns retain the non-steerable turn classification.
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
 pub enum NonSteerableTurnKind {
-    Review,
     Compact,
 }
 
@@ -2159,20 +2147,6 @@ pub struct RawResponseItemEvent {
     pub item: ResponseItem,
 }
 
-/// Observer events that a private session forwards without modifying its parent's history.
-#[derive(Debug, Clone)]
-pub struct PrivateSessionEvent {
-    pub thread_id: ThreadId,
-    pub event: PrivateSessionEventPayload,
-}
-
-/// Recorded state and cancellation needed by observers awaiting response acceptance.
-#[derive(Debug, Clone)]
-pub enum PrivateSessionEventPayload {
-    RecordedItem(RawResponseItemEvent),
-    TurnAborted(TurnAbortedEvent),
-}
-
 /// Exact usage and metadata reported by one upstream Responses API completion.
 ///
 /// Unlike TokenCountEvent, this is not accumulated, estimated, or replayed.
@@ -2204,9 +2178,7 @@ pub struct ItemCompletedEvent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub started_at_ms: Option<i64>,
-    // Old rollout files may contain ItemCompleted events for PlanItem without
-    // this field. Default to 0 so those persisted rollouts still deserialize
-    // after tightening the core event contract.
+    // Older rollout items may omit this field.
     #[serde(default = "default_item_completed_at_ms")]
     pub completed_at_ms: i64,
 }
@@ -2217,14 +2189,6 @@ const fn default_item_completed_at_ms() -> i64 {
 
 #[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
 pub struct AgentMessageContentDeltaEvent {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub item_id: String,
-    pub delta: String,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, TS, JsonSchema)]
-pub struct PlanDeltaEvent {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,
@@ -2251,31 +2215,6 @@ pub struct ReasoningRawContentDeltaEvent {
     // load with default value so it's backward compatible with the old format.
     #[serde(default)]
     pub content_index: i64,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct EnteredReviewModeEvent {
-    pub target: ReviewTarget,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub user_facing_hint: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub item_id: Option<String>,
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, JsonSchema, TS)]
-pub struct ExitedReviewModeEvent {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub turn_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub item_id: Option<String>,
-    pub review_output: Option<ReviewOutputEvent>,
 }
 
 // Individual event payload types matching each `EventMsg` variant.
@@ -3303,11 +3242,11 @@ pub enum InternalSessionSource {
     Guardian,
 }
 
+// Merge-safety anchor: native review is not a subagent source; Compact and ThreadSpawn remain.
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 #[ts(rename_all = "snake_case")]
 pub enum SubAgentSource {
-    Review,
     Compact,
     ThreadSpawn {
         parent_thread_id: ThreadId,
@@ -3430,7 +3369,6 @@ impl SessionSource {
 impl fmt::Display for SubAgentSource {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            SubAgentSource::Review => f.write_str("review"),
             SubAgentSource::Compact => f.write_str("compact"),
             SubAgentSource::MemoryConsolidation => f.write_str("memory_consolidation"),
             SubAgentSource::ThreadSpawn {
@@ -3448,7 +3386,6 @@ impl fmt::Display for SubAgentSource {
 impl SubAgentSource {
     pub fn kind(&self) -> &str {
         match self {
-            SubAgentSource::Review => "review",
             SubAgentSource::Compact => "compact",
             SubAgentSource::ThreadSpawn { .. } => "thread_spawn",
             SubAgentSource::MemoryConsolidation => "memory_consolidation",
@@ -3461,8 +3398,7 @@ impl SubAgentSource {
             SubAgentSource::ThreadSpawn {
                 parent_thread_id, ..
             } => Some(*parent_thread_id),
-            SubAgentSource::Review
-            | SubAgentSource::Compact
+            SubAgentSource::Compact
             | SubAgentSource::MemoryConsolidation
             | SubAgentSource::Other(_) => None,
         }
@@ -3872,77 +3808,6 @@ pub struct GitInfo {
     )]
     #[schemars(with = "Option<String>")]
     pub repository_url: Option<SanitizedGitUrl>,
-}
-
-#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, JsonSchema, TS)]
-#[serde(tag = "type", rename_all = "camelCase")]
-#[ts(tag = "type")]
-pub enum ReviewTarget {
-    /// Review the working tree: staged, unstaged, and untracked files.
-    UncommittedChanges,
-
-    /// Review changes between the current branch and the given base branch.
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    BaseBranch { branch: String },
-
-    /// Review the changes introduced by a specific commit.
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    Commit {
-        sha: String,
-        /// Optional human-readable label (e.g., commit subject) for UIs.
-        title: Option<String>,
-    },
-
-    /// Arbitrary instructions provided by the user.
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    Custom { instructions: String },
-}
-
-/// Structured review result produced by a child review session.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct ReviewOutputEvent {
-    pub findings: Vec<ReviewFinding>,
-    pub overall_correctness: String,
-    pub overall_explanation: String,
-    pub overall_confidence_score: f32,
-}
-
-impl Default for ReviewOutputEvent {
-    fn default() -> Self {
-        Self {
-            findings: Vec::new(),
-            overall_correctness: String::default(),
-            overall_explanation: String::default(),
-            overall_confidence_score: 0.0,
-        }
-    }
-}
-
-/// A single review finding describing an observed issue or recommendation.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct ReviewFinding {
-    pub title: String,
-    pub body: String,
-    pub confidence_score: f32,
-    pub priority: i32,
-    pub code_location: ReviewCodeLocation,
-}
-
-/// Location of the code related to a review finding.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct ReviewCodeLocation {
-    pub absolute_file_path: PathBuf,
-    pub line_range: ReviewLineRange,
-}
-
-/// Inclusive line range in a file associated with the finding.
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-pub struct ReviewLineRange {
-    pub start: u32,
-    pub end: u32,
 }
 
 #[derive(
@@ -4673,12 +4538,12 @@ pub struct TurnAbortedEvent {
     pub duration_ms: Option<i64>,
 }
 
+// Merge-safety anchor: ordinary abort reasons remain without the native review-only reason.
 #[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "snake_case")]
 pub enum TurnAbortReason {
     Interrupted,
     Replaced,
-    ReviewEnded,
     BudgetLimited,
 }
 
@@ -4928,8 +4793,6 @@ mod tests {
     use crate::items::CommandExecutionStatus;
     use crate::items::DynamicToolCallItem;
     use crate::items::DynamicToolCallStatus;
-    use crate::items::EnteredReviewModeItem;
-    use crate::items::ExitedReviewModeItem;
     use crate::items::FileChangeItem;
     use crate::items::ImageGenerationItem;
     use crate::items::McpToolCallItem;
@@ -5366,7 +5229,7 @@ mod tests {
     #[test]
     fn session_source_restriction_product_does_not_guess_subagent_products() {
         assert_eq!(
-            SessionSource::SubAgent(SubAgentSource::Review).restriction_product(),
+            SessionSource::SubAgent(SubAgentSource::Compact).restriction_product(),
             None
         );
         assert_eq!(
@@ -6295,67 +6158,6 @@ mod tests {
     }
 
     #[test]
-    fn review_mode_item_completion_emits_legacy_events_with_ids() {
-        let entered = ItemCompletedEvent {
-            content_token_count: None,
-            thread_id: ThreadId::new(),
-            turn_id: "turn-1".into(),
-            started_at_ms: Some(0),
-            completed_at_ms: 0,
-            item: TurnItem::EnteredReviewMode(EnteredReviewModeItem {
-                id: "entered-review".into(),
-                target: ReviewTarget::Custom {
-                    instructions: "review this".into(),
-                },
-                user_facing_hint: "Review requested.".into(),
-            }),
-        };
-        let exited = ItemCompletedEvent {
-            content_token_count: None,
-            thread_id: ThreadId::new(),
-            turn_id: "turn-1".into(),
-            started_at_ms: Some(0),
-            completed_at_ms: 0,
-            item: TurnItem::ExitedReviewMode(ExitedReviewModeItem {
-                id: "exited-review".into(),
-                review_output: Some(ReviewOutputEvent {
-                    overall_explanation: "Looks good.".into(),
-                    ..Default::default()
-                }),
-            }),
-        };
-
-        assert!(matches!(
-            entered
-                .as_legacy_events(/*show_raw_agent_reasoning*/ false)
-                .as_slice(),
-            [EventMsg::EnteredReviewMode(EnteredReviewModeEvent {
-                target: ReviewTarget::Custom { instructions },
-                user_facing_hint: Some(user_facing_hint),
-                turn_id: Some(turn_id),
-                item_id: Some(item_id),
-            })]
-                if instructions == "review this"
-                    && user_facing_hint == "Review requested."
-                    && turn_id == "turn-1"
-                    && item_id == "entered-review"
-        ));
-        assert!(matches!(
-            exited
-                .as_legacy_events(/*show_raw_agent_reasoning*/ false)
-                .as_slice(),
-            [EventMsg::ExitedReviewMode(ExitedReviewModeEvent {
-                turn_id: Some(turn_id),
-                item_id: Some(item_id),
-                review_output: Some(review_output),
-            })]
-                if turn_id == "turn-1"
-                    && item_id == "exited-review"
-                    && review_output.overall_explanation == "Looks good."
-        ));
-    }
-
-    #[test]
     fn item_started_event_requires_started_at_ms() {
         let mut value = serde_json::to_value(ItemStartedEvent {
             thread_id: ThreadId::new(),
@@ -6388,27 +6190,6 @@ mod tests {
     }
 
     #[test]
-    fn review_mode_events_deserialize_legacy_payloads() {
-        let entered = serde_json::from_value::<EnteredReviewModeEvent>(json!({
-            "target": {
-                "type": "custom",
-                "instructions": "review this"
-            },
-            "user_facing_hint": "hint"
-        }))
-        .unwrap();
-        assert_eq!(entered.turn_id, None);
-        assert_eq!(entered.item_id, None);
-
-        let exited = serde_json::from_value::<ExitedReviewModeEvent>(json!({
-            "review_output": null
-        }))
-        .unwrap();
-        assert_eq!(exited.turn_id, None);
-        assert_eq!(exited.item_id, None);
-    }
-
-    #[test]
     fn rollback_failed_error_does_not_affect_turn_status() {
         let event = ErrorEvent {
             misalignment: None,
@@ -6422,12 +6203,31 @@ mod tests {
     fn active_turn_not_steerable_error_does_not_affect_turn_status() {
         let event = ErrorEvent {
             misalignment: None,
-            message: "cannot steer a review turn".into(),
+            message: "cannot steer a compact turn".into(),
             codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
-                turn_kind: NonSteerableTurnKind::Review,
+                turn_kind: NonSteerableTurnKind::Compact,
             }),
         };
         assert!(!event.affects_turn_status());
+    }
+
+    #[test]
+    fn retired_mode_events_are_absent_but_checklist_updates_remain() {
+        for value in [
+            json!({"type": "plan_delta", "thread_id": "thread", "turn_id": "turn", "item_id": "item", "delta": "draft"}),
+            json!({"type": "entered_review_mode", "target": {"type": "uncommittedChanges"}}),
+            json!({"type": "exited_review_mode", "review_output": null}),
+        ] {
+            assert!(serde_json::from_value::<EventMsg>(value).is_err());
+        }
+        assert!(matches!(
+            serde_json::from_value::<EventMsg>(json!({
+                "type": "plan_update",
+                "explanation": null,
+                "plan": [{"step": "inspect", "status": "pending"}]
+            })),
+            Ok(EventMsg::PlanUpdate(_))
+        ));
     }
 
     #[test]

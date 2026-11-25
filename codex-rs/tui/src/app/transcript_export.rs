@@ -7,7 +7,6 @@ use std::sync::Arc;
 
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ThreadItemPayload;
-use codex_app_server_protocol::Turn;
 use codex_protocol::ThreadId;
 use codex_protocol::models::local_image_label_text;
 
@@ -19,7 +18,6 @@ use crate::app_server_session::is_history_pagination_unsupported;
 use crate::history_cell::AgentMarkdownCell;
 use crate::history_cell::HistoryCell;
 use crate::history_cell::PlainHistoryCell;
-use crate::history_cell::ProposedPlanCell;
 use crate::history_cell::ReasoningSummaryCell;
 use crate::history_cell::SessionInfoCell;
 use crate::history_cell::UserHistoryCell;
@@ -120,7 +118,13 @@ pub(super) async fn load_export_transcript(
         }
     }
     let mut cells: Vec<Arc<dyn HistoryCell>> = Vec::new();
-    for item in visible_export_items(thread.turns) {
+    // Merge-safety anchor: export projects retained items without native Review-only filtering.
+    for item in thread
+        .turns
+        .into_iter()
+        .flat_map(|turn| turn.items)
+        .map(|item| item.payload)
+    {
         if let Some(cell) = export_activity_cell(&item) {
             cells.push(Arc::new(cell));
         } else {
@@ -199,33 +203,6 @@ fn export_activity_cell(item: &ThreadItemPayload) -> Option<PlainHistoryCell> {
     Some(PlainHistoryCell::new(lines))
 }
 
-fn visible_export_items(turns: Vec<Turn>) -> Vec<ThreadItemPayload> {
-    let mut visible = Vec::new();
-    let mut review_mode = false;
-    let mut previous_turn = None;
-
-    for turn in turns {
-        let hidden_nested_review_turn = previous_turn.as_ref().is_some_and(|previous| {
-            crate::app_backtrack::is_hidden_nested_review_turn(previous, &turn)
-        });
-        for item in turn.item_payloads().cloned() {
-            match item {
-                ThreadItemPayload::EnteredReviewMode { .. }
-                | ThreadItemPayload::ExitedReviewMode { .. } => {
-                    review_mode = matches!(item, ThreadItemPayload::EnteredReviewMode { .. });
-                    visible.push(item);
-                }
-                ThreadItemPayload::UserMessage { .. }
-                    if review_mode || hidden_nested_review_turn => {}
-                _ => visible.push(item),
-            }
-        }
-        previous_turn = Some(turn);
-    }
-
-    visible
-}
-
 fn render_markdown_transcript(cells: &[Arc<dyn HistoryCell>]) -> Result<String, String> {
     let mut markdown = String::from("# Codex conversation\n");
     for cell in cells {
@@ -271,8 +248,6 @@ fn render_markdown_transcript(cells: &[Arc<dyn HistoryCell>]) -> Result<String, 
             ("User", false)
         } else if cell.as_any().is::<AgentMarkdownCell>() {
             ("Assistant", false)
-        } else if cell.as_any().is::<ProposedPlanCell>() {
-            ("Plan", false)
         } else if cell.as_any().is::<ReasoningSummaryCell>() {
             ("Reasoning", false)
         } else {

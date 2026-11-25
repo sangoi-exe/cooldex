@@ -144,7 +144,10 @@ async fn settings_picker_save_failures_reveal_their_errors() -> Result<()> {
             model: "gpt-5.5".into(),
             effort: ReasoningEffortConfig::Ultra,
         },
-        AppEvent::PersistPlanModeReasoningEffort(Some(ReasoningEffortConfig::High)),
+        AppEvent::SaveQuickDial {
+            slot: 1,
+            dial: None,
+        },
         AppEvent::UpdateMemorySettings {
             use_memories: true,
             generate_memories: true,

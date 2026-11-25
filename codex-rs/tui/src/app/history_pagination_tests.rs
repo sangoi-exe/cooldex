@@ -1,10 +1,11 @@
-//! Older pages must preserve newer events and identify repeated hidden prompts precisely.
+//! Older pages must preserve newer events and repeated visible prompts precisely.
 
 use super::*;
 use crate::app::test_support::make_test_app;
 use crate::history_cell::ComputerActivityCell;
 use crate::history_cell::FinalMessageSeparator;
 use crate::history_cell::ForkedThreadHistoryCell;
+use crate::history_cell::UserHistoryCell;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::UserInput;
@@ -121,9 +122,8 @@ fn replay_user_cells(
 }
 
 #[tokio::test]
-async fn omitted_review_duplicate_does_not_remove_a_replayed_visible_prompt() -> Result<()> {
+async fn older_page_preserves_replayed_identical_prompts() {
     let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
-    let mut tui = crate::tui::test_support::make_test_tui()?;
     let user = || {
         ThreadItem::untimed(ThreadItemPayload::UserMessage {
             id: "shared".to_string(),
@@ -136,22 +136,13 @@ async fn omitted_review_duplicate_does_not_remove_a_replayed_visible_prompt() ->
     };
     let mut visible = turn("visible", TurnStatus::Completed, &[]);
     visible.items.push(user());
-    let mut review = turn("review", TurnStatus::Completed, &[]);
-    review.items = vec![
-        ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
-            id: "enter".to_string(),
-            review: "review".to_string(),
-        }),
-        user(),
-        ThreadItem::untimed(ThreadItemPayload::ExitedReviewMode {
-            id: "exit".to_string(),
-            review: "review".to_string(),
-        }),
-    ];
-    let mut turns = vec![visible, review];
+    let mut later = turn("later", TurnStatus::Completed, &[]);
+    later.items.push(user());
+    let mut turns = vec![visible, later];
     app.transcript_cells = replay_user_cells(&mut app, &mut events, turns.clone());
-    assert_eq!(app.transcript_cells.len(), 1);
+    assert_eq!(app.transcript_cells.len(), 2);
     let visible_cell = Arc::clone(&app.transcript_cells[0]);
+    let later_cell = Arc::clone(&app.transcript_cells[1]);
     let visible_source = &visible_cell
         .as_any()
         .downcast_ref::<UserHistoryCell>()
@@ -171,64 +162,25 @@ async fn omitted_review_duplicate_does_not_remove_a_replayed_visible_prompt() ->
         }));
     let page = vec![(older.id.clone(), older.items[0].payload.clone())];
     merge_older_turns(&mut turns, vec![older]);
-    let hidden = hidden_review_item_ids(&turns);
-    assert_eq!(hidden, HashSet::from([("review", "shared")]));
-    app.remove_hidden_review_cells(&mut tui, &hidden);
     let older_cells = app.project_older_history_cells(
         page,
         &turns,
-        &hidden,
         ThreadId::new(),
         &app.config.cwd.clone(),
         RawReasoningVisibility::Hidden,
     );
     app.prepend_older_transcript_cells(older_cells);
-    assert_eq!(app.transcript_cells.len(), 2);
+    assert_eq!(app.transcript_cells.len(), 3);
     assert!(Arc::ptr_eq(&app.transcript_cells[1], &visible_cell));
-    Ok(())
-}
-
-#[tokio::test]
-async fn clipped_review_marker_removes_only_its_replayed_cell() -> Result<()> {
-    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    let mut visible = turn("visible", TurnStatus::Completed, &["shared"]);
-    let mut review = turn("review", TurnStatus::Completed, &["shared"]);
-    for turn in [&mut visible, &mut review] {
-        if let ThreadItemPayload::UserMessage { content, .. } = &mut turn.items[0].payload {
-            *content = vec![UserInput::Text {
-                text: "repeat".to_string(),
-                text_elements: Vec::new(),
-            }];
-        }
-    }
-    let mut turns = vec![visible, review];
-    app.transcript_cells = replay_user_cells(&mut app, &mut events, turns.clone());
-    assert_eq!(app.transcript_cells.len(), 2);
-    let visible_cell = Arc::clone(&app.transcript_cells[0]);
-    let review_cell = Arc::clone(&app.transcript_cells[1]);
+    assert!(Arc::ptr_eq(&app.transcript_cells[2], &later_cell));
     assert_eq!(
-        review_cell
+        later_cell
             .as_any()
             .downcast_ref::<UserHistoryCell>()
             .unwrap()
             .source,
-        Some(("review".into(), "shared".into()))
+        Some(("later".into(), "shared".into()))
     );
-    let unowned_cell = user_cell("repeat");
-    app.transcript_cells.push(Arc::clone(&unowned_cell));
-    turns[1].items.insert(
-        0,
-        ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
-            id: "enter".to_string(),
-            review: "review".to_string(),
-        }),
-    );
-    app.remove_hidden_review_cells(&mut tui, &hidden_review_item_ids(&turns));
-    assert_eq!(app.transcript_cells.len(), 2);
-    assert!(Arc::ptr_eq(&app.transcript_cells[0], &visible_cell));
-    assert!(Arc::ptr_eq(&app.transcript_cells[1], &unowned_cell));
-    Ok(())
 }
 
 #[tokio::test]
@@ -304,7 +256,7 @@ async fn paginated_projection_keeps_user_sources_across_grouped_items() {
 }
 
 #[tokio::test]
-async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
+async fn paginated_items_keep_turn_groups_and_completion_boundaries() {
     let computer = |id: &str| {
         serde_json::from_value(serde_json::json!({
             "type": "mcpToolCall", "id": id, "server": "cua_repl", "tool": "js",
@@ -326,16 +278,12 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
         let expected_completions = usize::from(status == TurnStatus::Completed);
         let mut first = turn("first", status, &[]);
         first.items = vec![
-            ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
-                id: "enter-review".to_string(),
-                review: "current changes".to_string(),
-            }),
             computer("older-call"),
             ThreadItem::untimed(ThreadItemPayload::UserMessage {
-                id: "hidden".to_string(),
+                id: "prompt".to_string(),
                 client_id: None,
                 content: vec![UserInput::Text {
-                    text: "internal review prompt".to_string(),
+                    text: "ordinary prompt".to_string(),
                     text_elements: Vec::new(),
                 }],
             }),
@@ -343,10 +291,8 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
         first.completed_at = Some(1_700_000_000);
         first.duration_ms = Some(125_000);
         let mut second = turn("second", TurnStatus::InProgress, &[]);
-        second.items = vec![computer("hidden")];
+        second.items = vec![computer("newer-call")];
         let turns = vec![first, second];
-        let hidden = hidden_review_item_ids(&turns);
-        assert_eq!(hidden, HashSet::from([("first", "hidden")]));
         let items = turns
             .iter()
             .flat_map(|turn| {
@@ -358,7 +304,6 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
         let cells = app.project_older_history_cells(
             items.clone(),
             &turns,
-            &hidden,
             thread_id,
             &cwd,
             RawReasoningVisibility::Hidden,
@@ -379,16 +324,18 @@ async fn hidden_last_item_keeps_turn_groups_and_completion_boundaries() {
         assert_eq!(
             (groups, completions, visible_users),
             (
-                vec![vec!["older-call".to_string()], vec!["hidden".to_string()]],
+                vec![
+                    vec!["older-call".to_string()],
+                    vec!["newer-call".to_string()]
+                ],
                 expected_completions,
-                0,
+                1,
             ),
         );
 
         let repeated = app.project_older_history_cells(
             items,
             &turns,
-            &hidden,
             thread_id,
             &cwd,
             RawReasoningVisibility::Hidden,
@@ -427,7 +374,7 @@ async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Res
     assert!(app.browsing_needs_history());
     let prompts = ["older prompt", "latest prompt"].into_iter().map(|text| {
         (
-            "review".to_string(),
+            "history".to_string(),
             ThreadItemPayload::UserMessage {
                 id: text.to_string(),
                 client_id: None,
@@ -460,35 +407,7 @@ async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Res
     );
     assert!(!app.browsing_needs_history());
     app.apply_backtrack_selection_internal(/*nth_user_message*/ 0);
-    let mut review_turn = turn(
-        "review",
-        TurnStatus::Completed,
-        &["older prompt", "latest prompt"],
-    );
-    for item in &mut review_turn.items {
-        if let ThreadItemPayload::UserMessage { id, content, .. } = &mut item.payload {
-            *content = vec![UserInput::Text {
-                text: id.clone(),
-                text_elements: Vec::new(),
-            }];
-        }
-    }
-    review_turn.items.insert(
-        /*index*/ 0,
-        ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
-            id: "enter".to_string(),
-            review: "review".to_string(),
-        }),
-    );
-    review_turn.items.insert(
-        /*index*/ 2,
-        ThreadItem::untimed(ThreadItemPayload::ExitedReviewMode {
-            id: "exit".to_string(),
-            review: "review".to_string(),
-        }),
-    );
-    let turns = [review_turn];
-    app.remove_hidden_review_cells(&mut tui, &hidden_review_item_ids(&turns));
+    app.cancel_transcript_browsing(&mut tui);
     assert!(!app.backtrack.overlay_preview_active);
     assert_eq!(
         app.transcript_cells
@@ -497,7 +416,7 @@ async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Res
             .filter(|cell| !cell.message.is_empty())
             .map(|cell| cell.message.as_str())
             .collect::<Vec<_>>(),
-        vec!["latest prompt"]
+        vec!["older prompt", "latest prompt"]
     );
     tui.set_owned_screen(/*owned*/ false)?;
     Ok(())

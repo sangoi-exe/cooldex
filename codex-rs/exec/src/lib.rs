@@ -1683,7 +1683,6 @@ fn all_thread_source_kinds() -> Vec<ThreadSourceKind> {
         ThreadSourceKind::Exec,
         ThreadSourceKind::AppServer,
         ThreadSourceKind::SubAgent,
-        ThreadSourceKind::SubAgentReview,
         ThreadSourceKind::SubAgentCompact,
         ThreadSourceKind::SubAgentThreadSpawn,
         ThreadSourceKind::SubAgentOther,

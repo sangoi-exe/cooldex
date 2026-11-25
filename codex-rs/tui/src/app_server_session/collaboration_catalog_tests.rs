@@ -55,7 +55,7 @@ async fn collaboration_catalog_is_optional_and_refetched_on_bootstrap() -> Resul
                             };
                             reply
                         } else {
-                            json!({"result": {"data": [{"name": "Server plan", "mode": "plan", "model": "server-model", "reasoning_effort": "high"}]}})
+                            json!({"result": {"data": [{"name": "Server default", "mode": "default", "model": "server-model", "reasoning_effort": "high"}]}})
                         }
                     }
                     method => panic!("unexpected request: {method}"),
@@ -79,8 +79,8 @@ async fn collaboration_catalog_is_optional_and_refetched_on_bootstrap() -> Resul
         assert_eq!(
             refreshed.collaboration_modes,
             vec![CollaborationModeMask {
-                name: "Server plan".into(),
-                mode: Some(ModeKind::Plan),
+                name: "Server default".into(),
+                mode: Some(ModeKind::Default),
                 model: Some("server-model".into()),
                 reasoning_effort: Some(Some(ReasoningEffort::High)),
                 developer_instructions: Some(None),

@@ -52,7 +52,6 @@ async fn picker_choice_without_held_input_does_not_claim_future_input() {
         backend_id: crate::backend_id::BackendId::new(),
         thread_id,
         model: mode.model().to_string(),
-        mode: mode.mode,
         effort: mode.reasoning_effort(),
     };
     chat.hold_picker_input(origin.clone(), /*release_initial*/ true);
@@ -87,7 +86,6 @@ async fn picker_release_cannot_match_a_newer_effective_model() {
         backend_id: crate::backend_id::BackendId::new(),
         thread_id,
         model: mode.model().to_string(),
-        mode: mode.mode,
         effort: mode.reasoning_effort(),
     };
     chat.hold_picker_input(origin.clone(), /*release_initial*/ true);
@@ -128,7 +126,6 @@ async fn picker_held_non_user_slash_keeps_the_ordinary_drain() {
             backend_id: crate::backend_id::BackendId::new(),
             thread_id,
             model: mode.model().to_string(),
-            mode: mode.mode,
             effort: mode.reasoning_effort(),
         },
         /*release_initial*/ true,
@@ -424,7 +421,6 @@ async fn parent_owned_thread_blocks_all_direct_input_entry_points() {
         make_chatwidget_manual(/*model_override*/ Some("gpt-5")).await;
     chat.thread_id = Some(ThreadId::new());
     drain_insert_history(&mut rx);
-    chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
     chat.set_parent_owned_thread();
     chat.set_side_conversation_active(/*active*/ false);
     chat.bottom_pane
@@ -444,13 +440,6 @@ async fn parent_owned_thread_blocks_all_direct_input_entry_points() {
         .collect::<Vec<_>>()
         .join("\n");
     assert_chatwidget_snapshot!("parent_owned_thread_rejects_input", rendered);
-
-    let collaboration_mode_before = chat.active_collaboration_mask.clone();
-    let plan_mode = collaboration_modes::mask_for_kind(chat.model_catalog.as_ref(), ModeKind::Plan)
-        .expect("expected plan collaboration mode");
-    chat.submit_user_message_with_mode("Implement the plan.".to_string(), plan_mode);
-    assert_eq!(chat.active_collaboration_mask, collaboration_mode_before);
-    assert_no_submit_op(&mut op_rx);
 
     for command in [
         "/init",
@@ -481,7 +470,6 @@ async fn parent_owned_thread_blocks_settings_shortcuts() {
     let (mut chat, mut rx, _op_rx) =
         make_chatwidget_manual(/*model_override*/ Some("gpt-5.4")).await;
     chat.thread_id = Some(ThreadId::new());
-    chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
     chat.set_reasoning_effort(Some(ReasoningEffortConfig::Medium));
     chat.set_parent_owned_thread();
     drain_insert_history(&mut rx);
@@ -490,7 +478,6 @@ async fn parent_owned_thread_blocks_settings_shortcuts() {
     let reasoning_effort_before = chat.current_reasoning_effort();
 
     for key_event in [
-        KeyEvent::from(KeyCode::BackTab),
         KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT),
         KeyEvent::new(KeyCode::Char(','), KeyModifiers::ALT),
     ] {
@@ -506,7 +493,6 @@ async fn parent_owned_thread_blocks_settings_shortcuts() {
             | AppEvent::UpdateModel(_)
             | AppEvent::ApplyModelSelection { .. }
             | AppEvent::UpdateReasoningEffort(_)
-            | AppEvent::UpdatePlanModeReasoningEffort(_)
     )));
 
     let rendered = events
@@ -1747,15 +1733,12 @@ async fn restored_message_preserves_existing_composer_draft_and_attachments() {
 async fn interrupted_turn_restore_keeps_active_mode_for_resubmission() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(Some("gpt-5")).await;
     chat.thread_id = Some(ThreadId::new());
-    chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
 
-    let plan_mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref())
-        .expect("expected plan collaboration mode");
-    let expected_mode = plan_mask
-        .mode
-        .expect("expected mode kind on plan collaboration mode");
+    let default_mask = collaboration_modes::default_mask(chat.model_catalog.as_ref())
+        .expect("expected default collaboration mode");
+    let expected_mode = ModeKind::Default;
 
-    chat.set_collaboration_mask(plan_mask);
+    chat.set_collaboration_mask(default_mask);
     chat.on_task_started();
     chat.input_queue.queued_user_messages.push_back(
         UserMessage {
@@ -2117,7 +2100,6 @@ async fn restore_thread_input_state_applies_running_state_policy() {
         submit_pending_steers_after_interrupt: true,
         current_collaboration_mode: chat.current_collaboration_mode.clone(),
         active_collaboration_mask: chat.active_collaboration_mask.clone(),
-        plan_mode_reasoning_effort: chat.config.plan_mode_reasoning_effort.clone(),
         status_surface_overrides: StatusSurfaceOverrides::default(),
         task_running: true,
         agent_turn_running: true,

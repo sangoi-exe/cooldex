@@ -835,9 +835,8 @@ fn transcript_overlay_consolidation_remaps_highlight_after_range() {
 }
 
 #[test]
-fn completing_agent_and_plan_streams_preserves_reading_in_later_fragments() {
+fn completing_agent_stream_preserves_reading_in_later_fragments() {
     use crate::history_cell::HistoryRenderMode;
-    use crate::streaming::controller::PlanStreamController;
     use crate::streaming::controller::StreamController;
 
     let cwd = std::path::Path::new("/workspace");
@@ -854,73 +853,54 @@ fn completing_agent_and_plan_streams_preserves_reading_in_later_fragments() {
         overlay.render(area, &mut buffer);
         buffer
     };
-    for plan in [false, true] {
-        let mut cells = vec![Arc::new(history_cell::PlainHistoryCell::new(vec![
-            "preceding prompt".into(),
-        ])) as Arc<dyn HistoryCell>];
-        let replacement: Arc<dyn HistoryCell> = if plan {
-            let mut controller = PlanStreamController::new(
-                Some(usize::from(area.width - 4)),
-                cwd,
-                HistoryRenderMode::Rich,
-            );
-            controller.push(&source);
-            while let (Some(cell), _) = controller.on_commit_tick_batch(/*max_lines*/ 1) {
-                cells.push(cell.into());
-            }
-            let (tail, _) = controller.finalize();
-            if let Some(tail) = tail {
-                cells.push(tail.into());
-            }
-            Arc::new(crate::history_cell::new_proposed_plan(source.clone(), cwd))
-        } else {
-            let mut controller = StreamController::new(
-                Some(usize::from(area.width - 2)),
-                cwd,
-                HistoryRenderMode::Rich,
-            );
-            controller.push(&source);
-            while let (Some(cell), _) = controller.on_commit_tick_batch(/*max_lines*/ 1) {
-                cells.push(cell.into());
-            }
-            let (tail, _) = controller.finalize();
-            if let Some(tail) = tail {
-                cells.push(tail.into());
-            }
-            Arc::new(crate::history_cell::AgentMarkdownCell::new(
-                source.clone(),
-                cwd,
-            ))
-        };
-        assert!(
-            cells.len() > 3,
-            "the stream must span multiple committed fragments"
-        );
-        for resize_before_draw in [false, true] {
-            let mut overlay = transcript_overlay(cells.clone());
-            render(&mut overlay, area);
-            overlay.view.jump_to_entry(&overlay.cells, /*index*/ 2);
-            overlay.view.scroll(&overlay.cells, /*rows*/ 1);
-            let before = render(&mut overlay, area);
-            assert!(buffer_to_text(&before, area).contains("Passage"));
-            let end = overlay.cells.len();
-            overlay.consolidate_cells(1..end, Arc::clone(&replacement));
-            if resize_before_draw {
-                render(&mut overlay, Rect { width: 80, ..area });
-            }
-            let completed = render(&mut overlay, area);
-            // Stream completion changes the activity footer, but not the passage being read.
-            let content = Rect {
-                y: 1,
-                height: area.height - 5,
-                ..area
-            };
-            assert_eq!(
-                buffer_to_text(&completed, content),
-                buffer_to_text(&before, content),
-            );
-            assert!(!overlay.is_scrolled_to_bottom());
+    let mut cells = vec![Arc::new(history_cell::PlainHistoryCell::new(vec![
+        "preceding prompt".into(),
+    ])) as Arc<dyn HistoryCell>];
+    let mut controller = StreamController::new(
+        Some(usize::from(area.width - 2)),
+        cwd,
+        HistoryRenderMode::Rich,
+    );
+    controller.push(&source);
+    while let (Some(cell), _) = controller.on_commit_tick_batch(/*max_lines*/ 1) {
+        cells.push(cell.into());
+    }
+    let (tail, _) = controller.finalize();
+    if let Some(tail) = tail {
+        cells.push(tail.into());
+    }
+    let replacement: Arc<dyn HistoryCell> = Arc::new(crate::history_cell::AgentMarkdownCell::new(
+        source.clone(),
+        cwd,
+    ));
+    assert!(
+        cells.len() > 3,
+        "the stream must span multiple committed fragments"
+    );
+    for resize_before_draw in [false, true] {
+        let mut overlay = transcript_overlay(cells.clone());
+        render(&mut overlay, area);
+        overlay.view.jump_to_entry(&overlay.cells, /*index*/ 2);
+        overlay.view.scroll(&overlay.cells, /*rows*/ 1);
+        let before = render(&mut overlay, area);
+        assert!(buffer_to_text(&before, area).contains("Passage"));
+        let end = overlay.cells.len();
+        overlay.consolidate_cells(1..end, Arc::clone(&replacement));
+        if resize_before_draw {
+            render(&mut overlay, Rect { width: 80, ..area });
         }
+        let completed = render(&mut overlay, area);
+        // Stream completion changes the activity footer, but not the passage being read.
+        let content = Rect {
+            y: 1,
+            height: area.height - 5,
+            ..area
+        };
+        assert_eq!(
+            buffer_to_text(&completed, content),
+            buffer_to_text(&before, content),
+        );
+        assert!(!overlay.is_scrolled_to_bottom());
     }
 }
 

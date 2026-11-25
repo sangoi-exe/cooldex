@@ -89,7 +89,6 @@ pub(crate) fn without_notification_media(notification: ServerNotification) -> Se
         | ServerNotification::StrictReviewRequired(_)
         | ServerNotification::RawResponseCompleted(_)
         | ServerNotification::AgentMessageDelta(_)
-        | ServerNotification::PlanDelta(_)
         | ServerNotification::CommandExecOutputDelta(_)
         | ServerNotification::ProcessOutputDelta(_)
         | ServerNotification::ProcessExited(_)
@@ -197,7 +196,6 @@ fn without_thread_item_media(mut item: ThreadItemPayload) -> ThreadItemPayload {
         }
         ThreadItemPayload::HookPrompt { .. }
         | ThreadItemPayload::AgentMessage { .. }
-        | ThreadItemPayload::Plan { .. }
         | ThreadItemPayload::Reasoning { .. }
         | ThreadItemPayload::FunctionCallOutput {
             output: FunctionCallOutputBody::Text(_),
@@ -215,8 +213,6 @@ fn without_thread_item_media(mut item: ThreadItemPayload) -> ThreadItemPayload {
         | ThreadItemPayload::WebSearch(_)
         | ThreadItemPayload::ImageView { .. }
         | ThreadItemPayload::Sleep(_)
-        | ThreadItemPayload::EnteredReviewMode { .. }
-        | ThreadItemPayload::ExitedReviewMode { .. }
         | ThreadItemPayload::ContextCompaction { .. } => {}
     }
     item

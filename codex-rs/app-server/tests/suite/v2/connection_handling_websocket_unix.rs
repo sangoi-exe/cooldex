@@ -121,10 +121,8 @@ async fn websocket_transport_ctrl_c_waits_for_running_turn_before_exit() -> Resu
     .await?;
     let review_error = read_error_for_id(&mut ws, /*id*/ 10).await?.error;
     assert_eq!(review_error.code, -32600);
-    assert_eq!(
-        review_error.message,
-        "native code review is unavailable in Cooldex"
-    );
+    assert!(review_error.message.contains("unknown variant"));
+    assert!(review_error.message.contains("review/start"));
     assert_eq!(review_error.data, None);
 
     let status = wait_for_process_exit_within(

@@ -12,7 +12,6 @@ use crate::JsonSchema;
 use crate::TS;
 use crate::protocol::item_builders::CommandExecutionPresentation;
 use crate::protocol::item_builders::convert_patch_changes;
-use crate::protocol::item_builders::review_output_text;
 use codex_experimental_api_macros::ExperimentalApi;
 use codex_extension_items::ExtensionItem;
 pub use codex_extension_items::image_generation::GeneratedImageRef;
@@ -292,6 +291,7 @@ impl std::borrow::Borrow<ThreadItemPayload> for ThreadItem {
     }
 }
 
+// Merge-safety anchor: native review and proposed-plan items are absent from the public item shape.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(tag = "type", rename_all = "camelCase")]
 #[ts(tag = "type")]
@@ -331,14 +331,6 @@ pub enum ThreadItemPayload {
         name: String,
         namespace: Option<String>,
         output: FunctionCallOutputBody,
-    },
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    /// EXPERIMENTAL - proposed plan item content. The completed plan item is
-    /// authoritative and may not match the concatenation of `PlanDelta` text.
-    Plan {
-        id: String,
-        text: String,
     },
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
@@ -478,18 +470,6 @@ pub enum ThreadItemPayload {
     ImageGeneration(ImageGenerationItem),
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
-    EnteredReviewMode {
-        id: String,
-        review: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
-    ExitedReviewMode {
-        id: String,
-        review: String,
-    },
-    #[serde(rename_all = "camelCase")]
-    #[ts(rename_all = "camelCase")]
     ContextCompaction {
         id: String,
     },
@@ -521,7 +501,6 @@ impl ThreadItemPayload {
             | Self::HookPrompt { id, .. }
             | Self::AgentMessage { id, .. }
             | Self::FunctionCallOutput { id, .. }
-            | Self::Plan { id, .. }
             | Self::Reasoning { id, .. }
             | Self::CommandExecution { id, .. }
             | Self::FileChange { id, .. }
@@ -530,8 +509,6 @@ impl ThreadItemPayload {
             | Self::CollabAgentToolCall { id, .. }
             | Self::SubAgentActivity { id, .. }
             | Self::ImageView { id, .. }
-            | Self::EnteredReviewMode { id, .. }
-            | Self::ExitedReviewMode { id, .. }
             | Self::ContextCompaction { id, .. } => id,
             Self::WebSearch(item) => &item.id,
             Self::Sleep(item) => &item.id,
@@ -972,10 +949,6 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 namespace: output.namespace,
                 output: output.output,
             },
-            CoreTurnItem::Plan(plan) => Self::Plan {
-                id: plan.id,
-                text: plan.text,
-            },
             CoreTurnItem::Reasoning(reasoning) => Self::Reasoning {
                 id: reasoning.id,
                 summary: reasoning.summary_text,
@@ -1081,14 +1054,6 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 imagegen_request_id: None,
                 generation_id: None,
             }),
-            CoreTurnItem::EnteredReviewMode(review) => Self::EnteredReviewMode {
-                id: review.id,
-                review: review.user_facing_hint,
-            },
-            CoreTurnItem::ExitedReviewMode(review) => Self::ExitedReviewMode {
-                id: review.id,
-                review: review_output_text(review.review_output.as_ref()),
-            },
             CoreTurnItem::FileChange(file_change) => Self::FileChange {
                 id: file_change.id,
                 changes: convert_patch_changes(&file_change.changes),
@@ -1547,18 +1512,6 @@ pub struct RawResponseItemCompletedNotification {
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
 pub struct AgentMessageDeltaNotification {
-    pub thread_id: String,
-    pub turn_id: String,
-    pub item_id: String,
-    pub delta: String,
-}
-
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-/// EXPERIMENTAL - proposed plan streaming deltas for plan items. Clients should
-/// not assume concatenated deltas match the completed plan item content.
-pub struct PlanDeltaNotification {
     pub thread_id: String,
     pub turn_id: String,
     pub item_id: String,

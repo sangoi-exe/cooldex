@@ -123,6 +123,7 @@ fn normalize_newlines(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
+// Merge-safety anchor: preserve Default-mode prompt and tool consistency without the Plan preset.
 #[test_case(None, false, false; "default with model instructions")]
 #[test_case(Some(true), true, false; "enabled with model instructions")]
 #[test_case(Some(false), false, false; "disabled with model instructions")]
@@ -234,9 +235,9 @@ async fn prompt_tools_are_consistent_across_requests(
     } else {
         builtin_collaboration_mode_presets()
             .into_iter()
-            .find(|preset| preset.mode == Some(ModeKind::Plan))
+            .find(|preset| preset.mode == Some(ModeKind::Default))
             .and_then(|preset| preset.developer_instructions.flatten())
-            .expect("built-in Plan mode instructions")
+            .expect("built-in Default mode instructions")
     };
     codex
         .start_or_steer_turn(
@@ -246,7 +247,7 @@ async fn prompt_tools_are_consistent_across_requests(
             }])
             .with_thread_settings(ThreadSettingsOverrides {
                 collaboration_mode: Some(CollaborationMode {
-                    mode: ModeKind::Plan,
+                    mode: ModeKind::Default,
                     settings: Settings {
                         model: "gpt-5.5".to_string(),
                         reasoning_effort: None,
@@ -293,11 +294,9 @@ async fn prompt_tools_are_consistent_across_requests(
             .single_request()
             .message_input_texts("developer")
             .join("\n");
-        if custom_instructions || expected_update_plan_enabled {
-            assert!(developer_text.contains(&mode_instructions));
-        } else {
+        assert!(developer_text.contains(&mode_instructions));
+        if !custom_instructions && !expected_update_plan_enabled {
             assert!(!developer_text.contains("update_plan"));
-            assert!(developer_text.contains("Plan Mode (Conversational)"));
         }
         if let Some(instructions) = &config.developer_instructions {
             assert!(

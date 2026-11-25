@@ -53,7 +53,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         let server_window = expected_window.clone();
         let cwd = app.config.cwd.clone();
         app.config.model = Some("gpt-test".into());
-        // Avoid platform-specific path widths in the mode-preservation snapshot.
+        // Avoid platform-specific path widths in the settings-preservation snapshot.
         app.local_settings.tui.status_line = Some(vec!["model-with-reasoning".into()]);
         app.config
             .permissions
@@ -74,15 +74,12 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             .await
             .set_session(thread_session.clone(), Vec::new());
         app.chat_widget.handle_thread_session(thread_session);
-        app.chat_widget.set_collaboration_mask(
-            crate::collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-        );
         let cached_mode = app.chat_widget.effective_collaboration_mode().with_updates(
             Some("gpt-test".into()),
             Some(None),
             /*developer_instructions*/ None,
         );
-        // A newer server can report a mode changed by another client while disconnected.
+        // A newer server can report settings changed by another client while disconnected.
         let server_mode = (!recovered_queue).then(|| CollaborationMode {
             mode: ModeKind::Default,
             settings: Settings {

@@ -31,7 +31,7 @@ fn thread_settings_for_test(
             effort: Some(ReasoningEffortConfig::High),
             summary: None,
             collaboration_mode: CollaborationMode {
-                mode: ModeKind::Plan,
+                mode: ModeKind::Default,
                 settings: codex_protocol::config_types::Settings {
                     model: model.to_string(),
                     reasoning_effort: Some(ReasoningEffortConfig::High),
@@ -924,7 +924,7 @@ async fn thread_settings_updated_updates_visible_state_without_transcript() {
             .id,
         codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_READ_ONLY
     );
-    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Plan);
+    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Default);
     assert!(
         drain_insert_history(&mut rx).is_empty(),
         "ThreadSettingsUpdated should not render transcript history"
@@ -942,7 +942,7 @@ async fn thread_settings_updated_updates_visible_state_without_transcript() {
 }
 
 #[tokio::test]
-async fn thread_settings_updated_preserves_default_settings_for_plan_mode() {
+async fn thread_settings_updated_updates_default_collaboration_settings() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.2")).await;
     let thread_id = ThreadId::new();
     let mut session = configured_thread_session(thread_id);
@@ -950,31 +950,74 @@ async fn thread_settings_updated_preserves_default_settings_for_plan_mode() {
     session.reasoning_effort = Some(ReasoningEffortConfig::Low);
     chat.handle_thread_session(session);
     let _ = drain_insert_history(&mut rx);
-    let default_mode = chat.current_collaboration_mode().clone();
-
     chat.handle_server_notification(
-        ServerNotification::ThreadSettingsUpdated(thread_settings_for_test("gpt-plan", thread_id)),
+        ServerNotification::ThreadSettingsUpdated(thread_settings_for_test(
+            "gpt-updated",
+            thread_id,
+        )),
         /*replay_kind*/ None,
     );
 
-    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Plan);
-    assert_eq!(chat.current_model(), "gpt-plan");
+    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Default);
+    assert_eq!(chat.current_model(), "gpt-updated");
     assert_eq!(
         chat.current_reasoning_effort(),
         Some(ReasoningEffortConfig::High)
     );
-    assert_eq!(chat.current_collaboration_mode(), &default_mode);
-
-    let default_mask = collaboration_modes::default_mask(chat.model_catalog.as_ref())
-        .expect("expected default collaboration mode");
-    chat.set_collaboration_mask(default_mask);
-
-    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Default);
-    assert_eq!(chat.current_model(), "gpt-default");
+    assert_eq!(chat.current_collaboration_mode().model(), "gpt-updated");
     assert_eq!(
-        chat.current_reasoning_effort(),
-        Some(ReasoningEffortConfig::Low)
+        chat.current_collaboration_mode().reasoning_effort(),
+        Some(ReasoningEffortConfig::High)
     );
+}
+
+#[tokio::test]
+async fn turn_plan_updated_renders_default_checklist_and_progress() {
+    use codex_app_server_protocol::TurnPlanStep;
+    use codex_app_server_protocol::TurnPlanUpdatedNotification;
+
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    drain_insert_history(&mut rx);
+    chat.handle_server_notification(
+        ServerNotification::TurnPlanUpdated(TurnPlanUpdatedNotification {
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            explanation: Some("Adapting plan".to_string()),
+            plan: vec![
+                TurnPlanStep {
+                    step: "Explore codebase".to_string(),
+                    status: TurnPlanStepStatus::Completed,
+                },
+                TurnPlanStep {
+                    step: "Implement feature".to_string(),
+                    status: TurnPlanStepStatus::InProgress,
+                },
+                TurnPlanStep {
+                    step: "Write tests".to_string(),
+                    status: TurnPlanStepStatus::Pending,
+                },
+            ],
+        }),
+        /*replay_kind*/ None,
+    );
+
+    let rendered = drain_insert_history(&mut rx)
+        .into_iter()
+        .map(|lines| lines_to_single_string(&lines))
+        .collect::<String>();
+    for expected in [
+        "Updated Plan",
+        "Adapting plan",
+        "Explore codebase",
+        "Implement feature",
+        "Write tests",
+    ] {
+        assert!(
+            rendered.contains(expected),
+            "missing {expected:?}: {rendered:?}"
+        );
+    }
+    assert_eq!(chat.transcript.last_plan_progress, Some((1, 3)));
 }
 
 #[tokio::test]

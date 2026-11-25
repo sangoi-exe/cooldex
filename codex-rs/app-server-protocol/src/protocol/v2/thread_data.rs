@@ -389,7 +389,7 @@ pub struct Turn {
     pub id: String,
     /// ID of the first turn in the chain of work that led to this turn.
     /// Pass this as `rootTurnId` when starting work on behalf of this turn.
-    /// May be null in older history or a `review/start` response.
+    /// May be null in older history.
     pub root_turn_id: Option<String>,
     /// Thread items currently included in this turn payload.
     pub items: Vec<ThreadItem>,

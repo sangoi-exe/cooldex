@@ -4,25 +4,19 @@ use anyhow::Ok;
 use codex_core::TurnInputRequest;
 use codex_features::Feature;
 use codex_history::RolloutItem;
-use codex_protocol::config_types::CollaborationMode;
-use codex_protocol::config_types::ModeKind;
-use codex_protocol::config_types::Settings;
 use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ImageDetail;
 use codex_protocol::models::ImageReference;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::WebSearchAction;
-use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::ThreadHistoryMode;
-use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_protocol::user_input::UserInput;
-use core_test_support::PathBufExt;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_message_item_added;
@@ -39,34 +33,10 @@ use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::test_codex::TestCodex;
-use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
-use core_test_support::test_codex::turn_permission_fields;
 use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_match;
 use pretty_assertions::assert_eq;
-
-fn disabled_plan_turn(
-    text: &str,
-    _model: String,
-    collaboration_mode: CollaborationMode,
-) -> anyhow::Result<TurnInputRequest> {
-    let cwd = std::env::current_dir()?.abs();
-    let (sandbox_policy, permission_profile) =
-        turn_permission_fields(PermissionProfile::Disabled, cwd.as_path());
-    Ok(TurnInputRequest::user_input(vec![UserInput::Text {
-        text: text.into(),
-        text_elements: Vec::new(),
-    }])
-    .with_thread_settings(ThreadSettingsOverrides {
-        environments: Some(local_requests(cwd)),
-        approval_policy: Some(AskForApproval::Never),
-        sandbox_policy: Some(sandbox_policy),
-        permission_profile,
-        collaboration_mode: Some(collaboration_mode),
-        ..Default::default()
-    }))
-}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn user_message_item_is_emitted() -> anyhow::Result<()> {
@@ -456,169 +426,11 @@ async fn agent_message_content_delta_has_item_metadata() -> anyhow::Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plan_mode_emits_plan_item_from_proposed_plan_block() -> anyhow::Result<()> {
+async fn default_stream_preserves_plan_markup_and_strips_citations() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
-
-    let TestCodex {
-        codex,
-        session_configured,
-        ..
-    } = test_codex().build(&server).await?;
-
-    let plan_block = "<proposed_plan>\n- Step 1\n- Step 2\n</proposed_plan>\n";
-    let full_message = format!("Intro\n{plan_block}Outro");
-    let stream = sse(vec![
-        ev_response_created("resp-1"),
-        ev_message_item_added("msg-1", ""),
-        ev_output_text_delta(&full_message),
-        ev_assistant_message("msg-1", &full_message),
-        ev_completed("resp-1"),
-    ]);
-    mount_sse_once(&server, stream).await;
-
-    let collaboration_mode = CollaborationMode {
-        mode: ModeKind::Plan,
-        settings: Settings {
-            model: session_configured.model.clone(),
-            reasoning_effort: None,
-            developer_instructions: None,
-        },
-    };
-
-    codex
-        .start_or_steer_turn(disabled_plan_turn(
-            "please plan",
-            session_configured.model.clone(),
-            collaboration_mode,
-        )?)
-        .await?;
-
-    let plan_delta = wait_for_event_match(&codex, |ev| match ev {
-        EventMsg::PlanDelta(event) => Some(event.clone()),
-        _ => None,
-    })
-    .await;
-
-    let plan_completed = wait_for_event_match(&codex, |ev| match ev {
-        EventMsg::ItemCompleted(ItemCompletedEvent {
-            item: TurnItem::Plan(item),
-            ..
-        }) => Some(item.clone()),
-        _ => None,
-    })
-    .await;
-
-    assert_eq!(
-        plan_delta.thread_id,
-        session_configured.thread_id.to_string()
-    );
-    assert_eq!(plan_delta.delta, "- Step 1\n- Step 2\n");
-    assert_eq!(plan_completed.text, "- Step 1\n- Step 2\n");
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plan_mode_strips_plan_from_agent_messages() -> anyhow::Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-
-    let TestCodex {
-        codex,
-        session_configured,
-        ..
-    } = test_codex().build(&server).await?;
-
-    let plan_block = "<proposed_plan>\n- Step 1\n- Step 2\n</proposed_plan>\n";
-    let full_message = format!("Intro\n{plan_block}Outro");
-    let stream = sse(vec![
-        ev_response_created("resp-1"),
-        ev_message_item_added("msg-1", ""),
-        ev_output_text_delta(&full_message),
-        ev_assistant_message("msg-1", &full_message),
-        ev_completed("resp-1"),
-    ]);
-    mount_sse_once(&server, stream).await;
-
-    let collaboration_mode = CollaborationMode {
-        mode: ModeKind::Plan,
-        settings: Settings {
-            model: session_configured.model.clone(),
-            reasoning_effort: None,
-            developer_instructions: None,
-        },
-    };
-
-    codex
-        .start_or_steer_turn(disabled_plan_turn(
-            "please plan",
-            session_configured.model.clone(),
-            collaboration_mode,
-        )?)
-        .await?;
-
-    let mut agent_deltas = Vec::new();
-    let mut plan_delta = None;
-    let mut agent_item = None;
-    let mut plan_item = None;
-
-    while plan_delta.is_none() || agent_item.is_none() || plan_item.is_none() {
-        let ev = wait_for_event(&codex, |_| true).await;
-        match ev {
-            EventMsg::AgentMessageContentDelta(event) => {
-                agent_deltas.push(event.delta);
-            }
-            EventMsg::PlanDelta(event) => {
-                plan_delta = Some(event.delta);
-            }
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                item: TurnItem::AgentMessage(item),
-                ..
-            }) => {
-                agent_item = Some(item);
-            }
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                item: TurnItem::Plan(item),
-                ..
-            }) => {
-                plan_item = Some(item);
-            }
-            _ => {}
-        }
-    }
-
-    let agent_text = agent_deltas.concat();
-    assert_eq!(agent_text, "Intro\nOutro");
-    assert_eq!(plan_delta.unwrap(), "- Step 1\n- Step 2\n");
-    assert_eq!(plan_item.unwrap().text, "- Step 1\n- Step 2\n");
-    let agent_text_from_item: String = agent_item
-        .unwrap()
-        .content
-        .iter()
-        .map(|entry| match entry {
-            AgentMessageContent::Text { text } => text.as_str(),
-        })
-        .collect();
-    assert_eq!(agent_text_from_item, "Intro\nOutro");
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plan_mode_streaming_citations_are_stripped_across_added_deltas_and_done()
--> anyhow::Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-
-    let TestCodex {
-        codex,
-        session_configured,
-        ..
-    } = test_codex().build(&server).await?;
+    let TestCodex { codex, .. } = test_codex().build(&server).await?;
 
     let added_text = "Intro <oai-mem-";
     let deltas = [
@@ -628,7 +440,7 @@ async fn plan_mode_streaming_citations_are_stripped_across_added_deltas_and_done
         "tro",
     ];
     let full_message = format!("{added_text}{}", deltas.concat());
-
+    let expected = "Intro \n<proposed_plan>\n- Step 1\n- Step 2\n</proposed_plan>\nOutro";
     let mut events = vec![
         ev_response_created("resp-1"),
         ev_message_item_added("msg-1", added_text),
@@ -640,337 +452,68 @@ async fn plan_mode_streaming_citations_are_stripped_across_added_deltas_and_done
     events.push(ev_completed("resp-1"));
     mount_sse_once(&server, sse(events)).await;
 
-    let collaboration_mode = CollaborationMode {
-        mode: ModeKind::Plan,
-        settings: Settings {
-            model: session_configured.model.clone(),
-            reasoning_effort: None,
-            developer_instructions: None,
-        },
-    };
-
     codex
-        .start_or_steer_turn(disabled_plan_turn(
-            "please plan with citations",
-            session_configured.model.clone(),
-            collaboration_mode,
-        )?)
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "stream a response".into(),
+            text_elements: Vec::new(),
+        }]))
         .await?;
 
-    let mut agent_started = None;
-    let mut agent_started_idx = None;
-    let mut agent_completed = None;
-    let mut agent_completed_idx = None;
-    let mut plan_started = None;
-    let mut plan_started_idx = None;
-    let mut plan_completed = None;
-    let mut plan_completed_idx = None;
-    let mut agent_deltas = Vec::new();
-    let mut plan_deltas = Vec::new();
-    let mut first_agent_delta_idx = None;
-    let mut last_agent_delta_idx = None;
-    let mut first_plan_delta_idx = None;
-    let mut last_plan_delta_idx = None;
-    let mut idx = 0usize;
-
-    let turn_complete_idx = loop {
-        let ev = wait_for_event(&codex, |_| true).await;
-        match ev {
+    let mut started: Option<AgentMessageItem> = None;
+    let mut completed = None;
+    let mut streamed_deltas = String::new();
+    let last_agent_message = loop {
+        match wait_for_event(&codex, |_| true).await {
             EventMsg::ItemStarted(ItemStartedEvent {
                 item: TurnItem::AgentMessage(item),
                 ..
             }) => {
-                agent_started_idx = Some(idx);
-                agent_started = Some(item);
-            }
-            EventMsg::ItemStarted(ItemStartedEvent {
-                item: TurnItem::Plan(item),
-                ..
-            }) => {
-                plan_started_idx = Some(idx);
-                plan_started = Some(item);
+                assert!(started.is_none());
+                started = Some(item);
             }
             EventMsg::AgentMessageContentDelta(event) => {
-                if first_agent_delta_idx.is_none() {
-                    first_agent_delta_idx = Some(idx);
-                }
-                last_agent_delta_idx = Some(idx);
-                agent_deltas.push(event.delta);
-            }
-            EventMsg::PlanDelta(event) => {
-                if first_plan_delta_idx.is_none() {
-                    first_plan_delta_idx = Some(idx);
-                }
-                last_plan_delta_idx = Some(idx);
-                plan_deltas.push(event.delta);
+                assert_eq!(
+                    event.item_id,
+                    started.as_ref().expect("started before delta").id
+                );
+                assert!(completed.is_none());
+                streamed_deltas.push_str(&event.delta);
             }
             EventMsg::ItemCompleted(ItemCompletedEvent {
                 item: TurnItem::AgentMessage(item),
                 ..
             }) => {
-                agent_completed_idx = Some(idx);
-                agent_completed = Some(item);
+                assert!(started.is_some());
+                assert!(completed.is_none());
+                completed = Some(item);
             }
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                item: TurnItem::Plan(item),
-                ..
-            }) => {
-                plan_completed_idx = Some(idx);
-                plan_completed = Some(item);
-            }
-            EventMsg::TurnComplete(_) => {
-                break idx;
-            }
+            EventMsg::TurnComplete(event) => break event.last_agent_message,
             _ => {}
         }
-        idx += 1;
     };
 
-    let agent_started = agent_started.expect("agent item start should be emitted");
-    let agent_completed = agent_completed.expect("agent item completion should be emitted");
-    let plan_started = plan_started.expect("plan item start should be emitted");
-    let plan_completed = plan_completed.expect("plan item completion should be emitted");
-
-    assert_eq!(agent_started.id, agent_completed.id);
-    assert_eq!(plan_started.id, plan_completed.id);
-    assert_eq!(plan_started.text, "");
-
-    let agent_started_text: String = agent_started
+    let started = started.expect("agent item start");
+    let completed = completed.expect("agent item completion");
+    assert_eq!(started.id, completed.id);
+    let started_text = started
         .content
         .iter()
         .map(|entry| match entry {
             AgentMessageContent::Text { text } => text.as_str(),
         })
-        .collect();
-    let agent_completed_text: String = agent_completed
+        .collect::<String>();
+    let completed_text = completed
         .content
         .iter()
         .map(|entry| match entry {
             AgentMessageContent::Text { text } => text.as_str(),
         })
-        .collect();
-    let agent_delta_text = agent_deltas.concat();
-    let plan_delta_text = plan_deltas.concat();
+        .collect::<String>();
 
-    assert_eq!(agent_started_text, "");
-    assert_eq!(agent_delta_text, "Intro \nOutro");
-    assert_eq!(agent_completed_text, "Intro \nOutro");
-    assert_eq!(plan_delta_text, "- Step 1\n- Step 2\n");
-    assert_eq!(plan_completed.text, "- Step 1\n- Step 2\n");
-
-    for text in [
-        agent_started_text.as_str(),
-        agent_delta_text.as_str(),
-        agent_completed_text.as_str(),
-        plan_delta_text.as_str(),
-        plan_completed.text.as_str(),
-    ] {
-        assert!(!text.contains("<oai-mem-citation>"));
-        assert!(!text.contains("</oai-mem-citation>"));
-    }
-
-    let agent_started_idx = agent_started_idx.expect("agent start index");
-    let agent_completed_idx = agent_completed_idx.expect("agent completion index");
-    let plan_started_idx = plan_started_idx.expect("plan start index");
-    let plan_completed_idx = plan_completed_idx.expect("plan completion index");
-    let first_agent_delta_idx = first_agent_delta_idx.expect("agent delta index");
-    let last_agent_delta_idx = last_agent_delta_idx.expect("agent delta index");
-    let first_plan_delta_idx = first_plan_delta_idx.expect("plan delta index");
-    let last_plan_delta_idx = last_plan_delta_idx.expect("plan delta index");
-    assert!(agent_started_idx < first_agent_delta_idx);
-    assert!(plan_started_idx < first_plan_delta_idx);
-    assert!(last_agent_delta_idx < agent_completed_idx);
-    assert!(last_plan_delta_idx < plan_completed_idx);
-    assert!(agent_completed_idx < turn_complete_idx);
-    assert!(plan_completed_idx < turn_complete_idx);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plan_mode_streaming_proposed_plan_tag_split_across_added_and_delta_is_parsed()
--> anyhow::Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-
-    let TestCodex {
-        codex,
-        session_configured,
-        ..
-    } = test_codex().build(&server).await?;
-
-    let added_text = "Intro\n<proposed";
-    let deltas = ["_plan>\n- Step 1\n</proposed_plan>\nOutro"];
-    let full_message = format!("{added_text}{}", deltas.concat());
-
-    let mut events = vec![
-        ev_response_created("resp-1"),
-        ev_message_item_added("msg-1", added_text),
-    ];
-    for delta in deltas {
-        events.push(ev_output_text_delta(delta));
-    }
-    events.push(ev_assistant_message("msg-1", &full_message));
-    events.push(ev_completed("resp-1"));
-    mount_sse_once(&server, sse(events)).await;
-
-    let collaboration_mode = CollaborationMode {
-        mode: ModeKind::Plan,
-        settings: Settings {
-            model: session_configured.model.clone(),
-            reasoning_effort: None,
-            developer_instructions: None,
-        },
-    };
-
-    codex
-        .start_or_steer_turn(disabled_plan_turn(
-            "please plan",
-            session_configured.model.clone(),
-            collaboration_mode,
-        )?)
-        .await?;
-
-    let mut agent_started = None;
-    let mut agent_completed = None;
-    let mut plan_started = None;
-    let mut plan_completed = None;
-    let mut agent_deltas = Vec::new();
-    let mut plan_deltas = Vec::new();
-
-    loop {
-        let ev = wait_for_event(&codex, |_| true).await;
-        match ev {
-            EventMsg::ItemStarted(ItemStartedEvent {
-                item: TurnItem::AgentMessage(item),
-                ..
-            }) => agent_started = Some(item),
-            EventMsg::ItemStarted(ItemStartedEvent {
-                item: TurnItem::Plan(item),
-                ..
-            }) => plan_started = Some(item),
-            EventMsg::AgentMessageContentDelta(event) => agent_deltas.push(event.delta),
-            EventMsg::PlanDelta(event) => plan_deltas.push(event.delta),
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                item: TurnItem::AgentMessage(item),
-                ..
-            }) => agent_completed = Some(item),
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                item: TurnItem::Plan(item),
-                ..
-            }) => plan_completed = Some(item),
-            EventMsg::TurnComplete(_) => break,
-            _ => {}
-        }
-    }
-
-    let agent_started = agent_started.expect("agent item start should be emitted");
-    let agent_completed = agent_completed.expect("agent item completion should be emitted");
-    let plan_started = plan_started.expect("plan item start should be emitted");
-    let plan_completed = plan_completed.expect("plan item completion should be emitted");
-
-    let agent_started_text: String = agent_started
-        .content
-        .iter()
-        .map(|entry| match entry {
-            AgentMessageContent::Text { text } => text.as_str(),
-        })
-        .collect();
-    let agent_completed_text: String = agent_completed
-        .content
-        .iter()
-        .map(|entry| match entry {
-            AgentMessageContent::Text { text } => text.as_str(),
-        })
-        .collect();
-
-    assert_eq!(agent_started_text, "");
-    assert_eq!(agent_deltas.concat(), "Intro\nOutro");
-    assert_eq!(agent_completed_text, "Intro\nOutro");
-    assert_eq!(plan_started.text, "");
-    assert_eq!(plan_deltas.concat(), "- Step 1\n");
-    assert_eq!(plan_completed.text, "- Step 1\n");
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn plan_mode_handles_missing_plan_close_tag() -> anyhow::Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    let server = start_mock_server().await;
-
-    let TestCodex {
-        codex,
-        session_configured,
-        ..
-    } = test_codex().build(&server).await?;
-
-    let full_message = "Intro\n<proposed_plan>\n- Step 1\n";
-    let stream = sse(vec![
-        ev_response_created("resp-1"),
-        ev_message_item_added("msg-1", ""),
-        ev_output_text_delta(full_message),
-        ev_assistant_message("msg-1", full_message),
-        ev_completed("resp-1"),
-    ]);
-    mount_sse_once(&server, stream).await;
-
-    let collaboration_mode = CollaborationMode {
-        mode: ModeKind::Plan,
-        settings: Settings {
-            model: session_configured.model.clone(),
-            reasoning_effort: None,
-            developer_instructions: None,
-        },
-    };
-
-    codex
-        .start_or_steer_turn(disabled_plan_turn(
-            "please plan",
-            session_configured.model.clone(),
-            collaboration_mode,
-        )?)
-        .await?;
-
-    let mut plan_delta = None;
-    let mut plan_item = None;
-    let mut agent_item = None;
-
-    while plan_delta.is_none() || plan_item.is_none() || agent_item.is_none() {
-        let ev = wait_for_event(&codex, |_| true).await;
-        match ev {
-            EventMsg::PlanDelta(event) => {
-                plan_delta = Some(event.delta);
-            }
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                item: TurnItem::Plan(item),
-                ..
-            }) => {
-                plan_item = Some(item);
-            }
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                item: TurnItem::AgentMessage(item),
-                ..
-            }) => {
-                agent_item = Some(item);
-            }
-            _ => {}
-        }
-    }
-
-    assert_eq!(plan_delta.unwrap(), "- Step 1\n");
-    assert_eq!(plan_item.unwrap().text, "- Step 1\n");
-    let agent_text_from_item: String = agent_item
-        .unwrap()
-        .content
-        .iter()
-        .map(|entry| match entry {
-            AgentMessageContent::Text { text } => text.as_str(),
-        })
-        .collect();
-    assert_eq!(agent_text_from_item, "Intro\n");
+    assert_eq!(started_text, "Intro ");
+    assert_eq!(format!("{started_text}{streamed_deltas}"), expected);
+    assert_eq!(completed_text, expected);
+    assert_eq!(last_agent_message.as_deref(), Some(expected));
 
     Ok(())
 }

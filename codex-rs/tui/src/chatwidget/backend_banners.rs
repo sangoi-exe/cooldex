@@ -20,7 +20,6 @@ use crate::keymap::ListAction;
 use crate::model_catalog::LUNA_RESERVE_MODEL;
 use codex_app_server_protocol::GetAccountRateLimitsResponse;
 use codex_protocol::config_types::CollaborationMode;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::openai_models::ModelPreset;
 use codex_protocol::openai_models::ReasoningEffort;
 use std::sync::Arc;
@@ -250,9 +249,6 @@ impl ChatWidget {
             mode.model() == LUNA_RESERVE_MODEL || previous_model == LUNA_RESERVE_MODEL;
         self.set_model(mode.model());
         self.set_reasoning_effort(mode.reasoning_effort());
-        if mode.mode == ModeKind::Plan {
-            self.set_plan_mode_reasoning_effort(mode.reasoning_effort());
-        }
         self.set_effective_collaboration_mode(mode);
         self.automatic_model_switch_state = AutomaticModelSwitchState {
             reserve_return,

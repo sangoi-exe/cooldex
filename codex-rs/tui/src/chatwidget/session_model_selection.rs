@@ -9,12 +9,7 @@ use crate::model_catalog::LUNA_RESERVE_MODEL;
 /// A final Astra selection whose model transition must be checked while the app applies it.
 #[derive(Debug)]
 pub(crate) enum AstraModelPickerAction {
-    UpdateModel,
     ApplyModelSelection {
-        effort: Option<ReasoningEffortConfig>,
-    },
-    // Merge-safety anchor: carry All modes as one picker action, including Astra provenance.
-    ApplyAllModesModelSelection {
         effort: Option<ReasoningEffortConfig>,
     },
     ApplyAdvancedReasoning {
@@ -40,11 +35,7 @@ impl AstraModelPickerAction {
 
     pub(crate) fn into_app_event(self, model: String) -> AppEvent {
         match self {
-            Self::UpdateModel => AppEvent::UpdateModel(model),
             Self::ApplyModelSelection { effort } => AppEvent::ApplyModelSelection { model, effort },
-            Self::ApplyAllModesModelSelection { effort } => {
-                AppEvent::ApplyAllModesModelSelection { model, effort }
-            }
             Self::ApplyAdvancedReasoning { effort } => {
                 AppEvent::ApplyAdvancedReasoning { model, effort }
             }

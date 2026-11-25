@@ -22,7 +22,7 @@ pub enum SlashCommand {
     #[strum(serialize = "setup-default-sandbox")]
     ElevateSandbox,
     Experimental,
-    // Merge-safety anchor: Guardian denial retries, /approve, and native /review remain retired.
+    // Merge-safety anchor: Guardian denial retries, /approve, /plan, and native /review remain retired.
     Memories,
     // Merge-safety anchor: /import stays retired while ordinary skills and plugin commands remain available.
     Skills,
@@ -39,7 +39,6 @@ pub enum SlashCommand {
     Compact,
     Config,
     Recap,
-    Plan,
     Voice,
     Goal,
     Agents,
@@ -134,7 +133,6 @@ impl SlashCommand {
             SlashCommand::Ide => {
                 "include current selection, open files, and other context from your IDE"
             }
-            SlashCommand::Plan => "switch to Plan mode",
             SlashCommand::Voice => "start or stop voice; use /voice settings to choose a voice",
             SlashCommand::Goal => "set or view the goal for a long-running task",
             SlashCommand::Agents => "open the agent command center",
@@ -163,7 +161,7 @@ impl SlashCommand {
         self.into()
     }
 
-    /// Whether this command supports inline args (for example `/plan ...`).
+    /// Whether this command supports inline args (for example `/rename ...`).
     pub fn supports_inline_args(self) -> bool {
         matches!(
             self,
@@ -175,7 +173,6 @@ impl SlashCommand {
                 | SlashCommand::New
                 | SlashCommand::Clear
                 | SlashCommand::Fork
-                | SlashCommand::Plan
                 | SlashCommand::Goal
                 | SlashCommand::Voice
                 | SlashCommand::Ide
@@ -256,7 +253,6 @@ impl SlashCommand {
             | SlashCommand::ElevateSandbox
             | SlashCommand::Experimental
             | SlashCommand::Memories
-            | SlashCommand::Plan
             | SlashCommand::Cd
             | SlashCommand::Clear
             | SlashCommand::Logout
@@ -370,7 +366,7 @@ mod tests {
 
     #[test]
     fn retired_commands_are_not_builtins() {
-        for name in ["approve", "review"] {
+        for name in ["approve", "plan", "review"] {
             assert!(SlashCommand::from_str(name).is_err());
             assert!(
                 !super::built_in_slash_commands()

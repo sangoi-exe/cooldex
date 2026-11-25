@@ -1680,65 +1680,6 @@ async fn slash_copy_picker_uses_completed_commentary_during_active_turn() {
 }
 
 #[tokio::test]
-async fn slash_copy_state_tracks_plan_item_completion() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
-    complete_turn_with_message(&mut chat, "previous", Some("```rust\nstale();\n```"));
-    let plan_text = "## Plan\n\n1. Build it\n2. Test it\n\n```sh\r\njust test  \r\n```".to_string();
-
-    chat.handle_server_notification(
-        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
-            String::new(),
-            "turn-1".to_string(),
-            AppServerThreadItemPayload::Plan {
-                id: "plan-1".to_string(),
-                text: plan_text.clone(),
-            },
-            /*started_at_ms*/ None,
-            /*completed_at_ms*/ 0,
-        )),
-        /*replay_kind*/ None,
-    );
-    handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
-
-    assert_eq!(chat.last_agent_markdown_text(), Some(plan_text.as_str()));
-    assert_matches!(
-        chat.pending_notification,
-        Some(Notification::AgentTurnComplete { ref response }) if response == &plan_text
-    );
-
-    let _ = drain_insert_history(&mut rx);
-    chat.dispatch_command(SlashCommand::Copy);
-    let popup = render_bottom_popup(&chat, /*width*/ 80);
-    assert!(popup.contains("Whole response"), "picker: {popup}");
-    assert!(popup.contains("sh code"), "picker: {popup}");
-    chat.handle_key_event(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
-    assert_eq!(
-        next_copy_selection(&mut rx),
-        (plan_text, "Whole response".to_string())
-    );
-    chat.dispatch_command(SlashCommand::Copy);
-    chat.handle_key_event(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
-    assert_eq!(
-        next_copy_selection(&mut rx),
-        ("just test  \r\n".to_string(), "sh code".to_string())
-    );
-    chat.transcript.plan_delta_buffer = "  ```sh\n  echo hi  \n  ```\n".to_string();
-    chat.on_plan_item_completed(String::new());
-    assert_eq!(
-        chat.last_agent_markdown_text(),
-        Some("```sh\n  echo hi  \n  ```")
-    );
-    let _ = drain_insert_history(&mut rx);
-    chat.dispatch_command(SlashCommand::Copy);
-    chat.handle_key_event(KeyEvent::new(KeyCode::Char('2'), KeyModifiers::NONE));
-    assert_eq!(
-        next_copy_selection(&mut rx),
-        ("echo hi  \n".to_string(), "sh code".to_string())
-    );
-}
-
-#[tokio::test]
 async fn slash_copy_picker_preserves_completed_source_whitespace_and_hides_directives() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
@@ -3112,28 +3053,33 @@ async fn slash_import_is_unrecognized() {
 }
 
 #[tokio::test]
-async fn retired_review_slash_is_unrecognized_without_blocking_normal_prompts() {
+async fn retired_mode_slashes_are_unrecognized_without_blocking_normal_prompts() {
     use crate::bottom_pane::slash_commands::commands_for_input;
 
-    for draft in ["/review", "/review check regressions"] {
+    for (name, draft) in [
+        ("review", "/review"),
+        ("review", "/review check regressions"),
+        ("plan", "/plan"),
+        ("plan", "/plan check regressions"),
+    ] {
         let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
         chat.thread_id = Some(ThreadId::new());
         let commands = commands_for_input(
             chat.builtin_command_flags(),
             &chat.current_model_service_tier_commands(),
         );
-        assert!(!commands.iter().any(|command| command.command() == "review"));
+        assert!(!commands.iter().any(|command| command.command() == name));
         assert!(commands.iter().any(|command| command.command() == "rename"));
         chat.bottom_pane
             .set_composer_text("/".to_string(), Vec::new(), Vec::new());
         let popup = render_bottom_popup(&chat, /*width*/ 80);
         assert!(popup.contains("/model"), "{popup}");
-        assert!(!popup.contains("/review"), "{popup}");
+        assert!(!popup.contains(&format!("/{name}")), "{popup}");
 
         submit_composer_text(&mut chat, draft);
 
         assert!(drain_insert_history(&mut rx).iter().any(|lines| {
-            lines_to_single_string(lines).contains("Unrecognized command '/review'")
+            lines_to_single_string(lines).contains(&format!("Unrecognized command '/{name}'"))
         }));
         assert_eq!(chat.bottom_pane.composer_text(), draft);
         assert_no_submit_op(&mut op_rx);
@@ -3154,7 +3100,7 @@ async fn retired_review_slash_is_unrecognized_without_blocking_normal_prompts() 
         complete_turn_with_message(&mut chat, "turn-1", Some("done"));
 
         assert!(drain_insert_history(&mut rx).iter().any(|lines| {
-            lines_to_single_string(lines).contains("Unrecognized command '/review'")
+            lines_to_single_string(lines).contains(&format!("Unrecognized command '/{name}'"))
         }));
         assert_matches!(next_submit_op(&mut op_rx), Op::UserTurn { items, .. } if items == vec![
             UserInput::Text { text: "review this code".to_string(), text_elements: Vec::new() }

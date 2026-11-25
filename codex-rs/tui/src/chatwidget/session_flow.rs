@@ -129,7 +129,7 @@ impl ChatWidget {
         self.thread_name = session.thread_name.clone();
         self.current_goal_status_indicator = None;
         self.current_goal_status = None;
-        self.update_collaboration_mode_indicator();
+        self.update_goal_status_indicator();
         self.forked_from = session.forked_from_id;
         self.current_rollout_path = session.rollout_path.clone();
         self.current_cwd = Some(session.cwd.to_path_buf());
@@ -186,9 +186,6 @@ impl ChatWidget {
             Some(session.reasoning_effort.clone()),
             /*developer_instructions*/ None,
         );
-        if session.reasoning_effort == Some(ReasoningEffortConfig::Ultra) {
-            self.set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::Ultra));
-        }
         match session.collaboration_mode.as_deref() {
             Some(collaboration_mode) => {
                 self.set_effective_collaboration_mode(collaboration_mode.clone());
@@ -202,7 +199,7 @@ impl ChatWidget {
                 if let Some(mask) = self.active_collaboration_mask.as_mut() {
                     mask.reasoning_effort = Some(session.reasoning_effort.clone());
                 }
-                self.update_collaboration_mode_indicator();
+                self.update_goal_status_indicator();
             }
         }
         let effort = self.effective_reasoning_effort();
@@ -349,7 +346,6 @@ impl ChatWidget {
             /*last_agent_message*/ None, /*completion*/ None, /*from_replay*/ true,
         );
         self.turn_lifecycle.reset_thread();
-        self.review = Default::default();
         self.transcript.take_active_cell();
         self.transcript.reset_copy_history();
         self.transcript.reset_turn_flags();
@@ -369,7 +365,6 @@ impl ChatWidget {
                         parse_assistant_markdown(text, self.config.cwd.as_path()).visible_markdown,
                         text,
                     ),
-                    ThreadItemPayload::Plan { text, .. } => (text.clone(), text),
                     _ => continue,
                 };
                 if !markdown.trim().is_empty() {

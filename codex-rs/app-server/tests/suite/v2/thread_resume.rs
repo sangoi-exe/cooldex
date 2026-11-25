@@ -2305,7 +2305,7 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approval_settings
             thread_id: thread_id.clone(),
             cwd: Some(persisted_cwd.clone()),
             collaboration_mode: Some(CollaborationMode {
-                mode: ModeKind::Plan,
+                mode: ModeKind::Default,
                 settings: Settings {
                     model: "gpt-5.2-codex".to_string(),
                     reasoning_effort: None,
@@ -2400,7 +2400,7 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approval_settings
     assert_eq!(
         mode,
         Some(CollaborationMode {
-            mode: ModeKind::Plan,
+            mode: ModeKind::Default,
             settings: Settings {
                 model: "gpt-5.4".to_string(),
                 reasoning_effort: Some(ReasoningEffort::High),
@@ -2421,7 +2421,7 @@ async fn thread_resume_restores_collaboration_mode_from_legacy_turn_context() ->
         .with_root_config("model_reasoning_effort = \"high\"")
         .write(codex_home.path())?;
     let saved_mode = CollaborationMode {
-        mode: ModeKind::Plan,
+        mode: ModeKind::Default,
         settings: Settings {
             model: "gpt-5.2-codex".into(),
             reasoning_effort: Some(ReasoningEffort::Low),

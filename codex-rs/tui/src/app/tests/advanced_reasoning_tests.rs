@@ -58,11 +58,8 @@ async fn fork_current_session_preserves_conversation_ultra() -> Result<()> {
 }
 
 #[tokio::test]
-async fn switching_from_ultra_thread_restores_configured_plan_effort() {
+async fn switching_from_ultra_thread_restores_thread_effort() {
     let mut app = make_test_app().await;
-    app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::High);
-    app.chat_widget
-        .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
     let ultra_session = ThreadSessionState {
         daybreak_enabled: false,
         windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
@@ -89,6 +86,10 @@ async fn switching_from_ultra_thread_restores_configured_plan_effort() {
         },
         /*resume_restored_queue*/ false,
     );
+    assert_eq!(
+        app.chat_widget.current_reasoning_effort(),
+        Some(ReasoningEffortConfig::Ultra)
+    );
     app.replay_thread_snapshot(
         ThreadEventSnapshot {
             delegated_turns: Vec::new(),
@@ -100,16 +101,13 @@ async fn switching_from_ultra_thread_restores_configured_plan_effort() {
         },
         /*resume_restored_queue*/ false,
     );
-    app.chat_widget
-        .handle_key_event(KeyEvent::from(KeyCode::BackTab));
-
     assert_eq!(
         app.chat_widget.active_collaboration_mode_kind(),
-        ModeKind::Plan
+        ModeKind::Default
     );
     assert_eq!(
         app.chat_widget.current_reasoning_effort(),
-        Some(ReasoningEffortConfig::High)
+        Some(ReasoningEffortConfig::Medium)
     );
 }
 

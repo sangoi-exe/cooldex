@@ -280,7 +280,7 @@ mod post_compact_recovery;
 mod realtime_history;
 pub(crate) mod recall;
 mod retained_context;
-// Merge-safety anchor: manual-review session creation is retired; retained review history remains readable.
+// Merge-safety anchor: native Review session creation is retired; Guardian context restoration remains separate.
 mod rollout_budget;
 mod rollout_reconstruction;
 #[allow(clippy::module_inception)]
@@ -436,9 +436,6 @@ use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use codex_skills_extension::HostSkillsService;
 use codex_utils_absolute_path::AbsolutePathBuf;
-#[cfg(test)]
-use codex_utils_stream_parser::ProposedPlanSegment;
-
 struct SessionSettingsEffects {
     commit: SessionSettingsCommit,
     previous_config: Option<Config>,

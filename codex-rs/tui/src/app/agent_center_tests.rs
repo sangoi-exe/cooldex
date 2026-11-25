@@ -120,10 +120,10 @@ async fn failed_background_worker_only_needs_attention_for_a_pending_request() {
     let mut worker = overview_thread(
         worker_id,
         /*parent_thread_id*/ None,
-        "Background review",
+        "Background worker",
         ThreadStatus::SystemError,
     );
-    worker.source = SessionSource::SubAgent(SubAgentSource::Review);
+    worker.source = SessionSource::SubAgent(SubAgentSource::MemoryConsolidation);
     let view = app.agents_overview_view(vec![worker.clone()], Some(worker_id));
     assert_eq!(view.rows[0].group, AgentsOverviewGroup::Finished);
     assert!(view.rows[0].details.lines.is_empty());

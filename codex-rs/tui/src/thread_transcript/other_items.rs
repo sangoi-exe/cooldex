@@ -95,16 +95,6 @@ pub(super) fn cells(item: ThreadItemPayload, cwd: &AbsolutePathBuf) -> Transcrip
                 cells.push(Arc::new(cell));
             }
         }
-        ThreadItemPayload::EnteredReviewMode { review, .. } => {
-            cells.push(Arc::new(history_cell::new_review_status_line(format!(
-                ">> Code review started: {review} <<"
-            ))));
-        }
-        ThreadItemPayload::ExitedReviewMode { review, .. } => {
-            cells.push(Arc::new(history_cell::new_review_status_line(format!(
-                "<< Code review finished: {review} >>"
-            ))));
-        }
         ThreadItemPayload::ContextCompaction { .. } => {
             cells.push(Arc::new(history_cell::new_info_event(
                 "Context compacted".to_string(),
@@ -136,7 +126,6 @@ pub(super) fn cells(item: ThreadItemPayload, cwd: &AbsolutePathBuf) -> Transcrip
         ThreadItemPayload::UserMessage { .. }
         | ThreadItemPayload::AgentMessage { .. }
         | ThreadItemPayload::FunctionCallOutput { .. }
-        | ThreadItemPayload::Plan { .. }
         | ThreadItemPayload::Reasoning { .. }
         | ThreadItemPayload::CommandExecution { .. }
         | ThreadItemPayload::McpToolCall { .. }

@@ -1,4 +1,4 @@
-//! Agent-message wakes preserve stop, Plan-mode, and turn-completion boundaries.
+//! Agent-message wakes preserve interrupt and turn-completion boundaries.
 
 use std::sync::Arc;
 use std::sync::Mutex;
@@ -17,7 +17,6 @@ use codex_login::ExternalAuth;
 use codex_login::ExternalAuthFuture;
 use codex_login::ExternalAuthRefreshContext;
 use codex_protocol::AgentPath;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
@@ -93,26 +92,16 @@ impl ExternalAuth for WakeBarriers {
 }
 
 #[derive(Clone, Copy)]
-enum WakeBoundary {
-    Interrupt,
-    Plan,
-}
-
-#[derive(Clone, Copy)]
 enum AgentMessageWake {
     Enabled,
     Disabled,
 }
 
-#[test_case(WakeBoundary::Interrupt, AgentMessageWake::Enabled; "interrupt_during_discovery")]
-#[test_case(WakeBoundary::Plan, AgentMessageWake::Enabled; "plan_mode_during_discovery")]
-#[test_case(WakeBoundary::Interrupt, AgentMessageWake::Disabled; "disabled_interrupt_preserves_status_and_explicit_followup")]
-#[test_case(WakeBoundary::Plan, AgentMessageWake::Disabled; "disabled_plan_allows_explicit_followup")]
+// Merge-safety anchor: keep interrupt wake coverage without the retired Plan-mode boundary.
+#[test_case(AgentMessageWake::Enabled; "interrupt_during_discovery")]
+#[test_case(AgentMessageWake::Disabled; "disabled_interrupt_preserves_status_and_explicit_followup")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_agent_message_wake_respects_control_changes(
-    boundary: WakeBoundary,
-    setting: AgentMessageWake,
-) -> Result<()> {
+async fn pending_agent_message_wake_respects_interrupt(setting: AgentMessageWake) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let wakes_on_agent_messages = matches!(setting, AgentMessageWake::Enabled);
@@ -202,38 +191,19 @@ async fn pending_agent_message_wake_respects_control_changes(
         ThreadIdle::wait(&test.codex).await;
     }
 
-    let expected_mail = match boundary {
-        WakeBoundary::Interrupt => {
-            let previous_status = test.codex.agent_status().await;
-            test.codex.submit(Op::Interrupt).await?;
-            if !wakes_on_agent_messages {
-                test.codex
-                    .update_thread_settings(ThreadSettingsOverrides::default())
-                    .await?;
-                assert_eq!(test.codex.agent_status().await, previous_status);
-            }
-            test.codex.submit(mail(second_mail)).await?;
-            test.codex
-                .update_thread_settings(ThreadSettingsOverrides::default())
-                .await?;
-            vec![first_mail, second_mail]
-        }
-        WakeBoundary::Plan => {
-            let mut collaboration_mode = test.codex.config_snapshot().await.collaboration_mode;
-            collaboration_mode.mode = ModeKind::Plan;
-            test.codex
-                .update_thread_settings(ThreadSettingsOverrides {
-                    collaboration_mode: Some(collaboration_mode),
-                    ..Default::default()
-                })
-                .await?;
-            assert_eq!(
-                test.codex.config_snapshot().await.collaboration_mode.mode,
-                ModeKind::Plan
-            );
-            vec![first_mail]
-        }
-    };
+    let previous_status = test.codex.agent_status().await;
+    test.codex.submit(Op::Interrupt).await?;
+    if !wakes_on_agent_messages {
+        test.codex
+            .update_thread_settings(ThreadSettingsOverrides::default())
+            .await?;
+        assert_eq!(test.codex.agent_status().await, previous_status);
+    }
+    test.codex.submit(mail(second_mail)).await?;
+    test.codex
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await?;
+    let expected_mail = [first_mail, second_mail];
     release_discovery
         .send(())
         .expect("control change must complete while wake discovery is paused");
@@ -296,8 +266,7 @@ async fn pending_agent_message_wake_respects_control_changes(
         ThreadIdle::wait(&test.codex).await;
         (2, next_user_turn_id)
     } else {
-        // With the feature disabled, explicit follow-ups still run. In the
-        // interrupt case, the second follow-up also delivers the preserved first.
+        // With the feature disabled, the second explicit follow-up also delivers the preserved first follow-up.
         let EventMsg::TurnComplete(completed) = wait_for_event(
             &test.codex,
             |event| matches!(event, EventMsg::TurnComplete(done) if done.turn_id != initial_turn_id),

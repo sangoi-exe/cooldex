@@ -1,6 +1,5 @@
 use codex_extension_api::ToolCallOutcome;
 use codex_extension_api::ToolName;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::MessagePhase;
@@ -45,7 +44,6 @@ struct GoalTurnAccounting {
     current_token_usage: TokenUsage,
     last_accounted_token_usage: TokenUsage,
     active_goal_id: Option<String>,
-    account_tokens: bool,
     failed_execution: bool,
     successful_tool: bool,
     empty_final: bool,
@@ -91,7 +89,6 @@ impl GoalAccountingState {
     pub(crate) fn start_turn(
         &self,
         turn_id: impl Into<String>,
-        collaboration_mode: ModeKind,
         token_usage_at_turn_start: &TokenUsage,
     ) {
         let turn_id = turn_id.into();
@@ -103,10 +100,7 @@ impl GoalAccountingState {
         inner.current_turn_id = Some(turn_id.clone());
         inner.turns.insert(
             turn_id,
-            GoalTurnAccounting::new(
-                token_usage_at_turn_start.clone(),
-                !matches!(collaboration_mode, ModeKind::Plan),
-            ),
+            GoalTurnAccounting::new(token_usage_at_turn_start.clone()),
         );
     }
 
@@ -195,7 +189,6 @@ impl GoalAccountingState {
             TurnItem::UserMessage(_)
             | TurnItem::FunctionCallOutput(_)
             | TurnItem::HookPrompt(_)
-            | TurnItem::Plan(_)
             | TurnItem::CommandExecution(_)
             | TurnItem::DynamicToolCall(_)
             | TurnItem::CollabAgentToolCall(_)
@@ -204,8 +197,6 @@ impl GoalAccountingState {
             | TurnItem::ImageView(_)
             | TurnItem::Extension(_)
             | TurnItem::ImageGeneration(_)
-            | TurnItem::EnteredReviewMode(_)
-            | TurnItem::ExitedReviewMode(_)
             | TurnItem::FileChange(_)
             | TurnItem::McpToolCall(_)
             | TurnItem::ContextCompaction(_) => turn.has_activity = true,
@@ -273,9 +264,6 @@ impl GoalAccountingState {
             return None;
         }
         let turn = inner.turns.get(turn_id)?;
-        if !turn.account_tokens {
-            return None;
-        }
         turn.active_goal_id.clone()
     }
 
@@ -288,10 +276,6 @@ impl GoalAccountingState {
         let mut inner = self.inner();
         let turn = inner.turns.get_mut(&turn_id)?;
         turn.current_token_usage = total_usage.clone();
-        if !turn.account_tokens {
-            return None;
-        }
-
         let delta = turn.token_delta_since_last_accounting();
         if delta <= 0 {
             return None;
@@ -404,9 +388,6 @@ impl GoalAccountingState {
     pub(crate) fn progress_snapshot(&self, turn_id: &str) -> Option<GoalProgressSnapshot> {
         let inner = self.inner();
         let turn = inner.turns.get(turn_id)?;
-        if !turn.account_tokens {
-            return None;
-        }
         let expected_goal_id = turn.active_goal_id()?;
         let current_descendant_token_usage = self.descendant_token_usage.load(Ordering::Relaxed);
         let descendant_token_delta = current_descendant_token_usage
@@ -593,22 +574,18 @@ impl Default for GoalAccountingInner {
 
 impl GoalAccountingInner {
     fn thread_unflushed_token_delta(&self) -> i64 {
-        self.turns
-            .values()
-            .filter(|turn| turn.account_tokens)
-            .fold(0_i64, |total, turn| {
-                total.saturating_add(turn.token_delta_since_last_accounting().max(0))
-            })
+        self.turns.values().fold(0_i64, |total, turn| {
+            total.saturating_add(turn.token_delta_since_last_accounting().max(0))
+        })
     }
 }
 
 impl GoalTurnAccounting {
-    fn new(current_token_usage: TokenUsage, account_tokens: bool) -> Self {
+    fn new(current_token_usage: TokenUsage) -> Self {
         Self {
             last_accounted_token_usage: current_token_usage.clone(),
             current_token_usage,
             active_goal_id: None,
-            account_tokens,
             failed_execution: false,
             successful_tool: false,
             empty_final: false,

@@ -188,7 +188,6 @@ impl ChatWidget {
             add_credits_nudge_email_in_flight: None,
             adaptive_chunking: AdaptiveChunkingPolicy::default(),
             stream_controller: None,
-            plan_stream_controller: None,
             pending_stream_consolidations: 0,
             pending_clipboard: None,
             suppress_image_paste_until: Instant::now(),
@@ -228,7 +227,6 @@ impl ChatWidget {
             reasoning_header: None,
             reasoning_summary_parts: Vec::new(),
             status_state: StatusState::default(),
-            review: ReviewState::default(),
             active_hook_cell: None,
             pet_http_client,
             ambient_pet: None,
@@ -325,9 +323,6 @@ impl ChatWidget {
         widget
             .bottom_pane
             .set_status_line_enabled(!widget.configured_status_line_items().is_empty());
-        widget
-            .bottom_pane
-            .set_collaboration_modes_enabled(/*enabled*/ true);
         widget.sync_service_tier_commands();
         widget.sync_worktrees_enabled();
         widget.sync_plugins_command_enabled();
@@ -336,7 +331,7 @@ impl ChatWidget {
             .bottom_pane
             .set_voice_command_enabled(/*enabled*/ false);
         widget.sync_mentions_v2_enabled();
-        widget.update_collaboration_mode_indicator();
+        widget.update_goal_status_indicator();
 
         widget
             .bottom_pane

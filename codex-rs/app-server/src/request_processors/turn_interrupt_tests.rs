@@ -74,23 +74,6 @@ async fn register_controlled_listener(
     }
 }
 
-#[test]
-fn late_completion_keeps_a_finished_review_delegate_ineligible_for_interrupt() {
-    let mut state = ThreadState::default();
-    let event = |kind, id| serde_json::from_value(json!({"type": kind, "turn_id": id})).unwrap();
-    state.track_current_turn_event("previous", &event("turn_started", "previous"), None);
-    state.track_current_turn_event("review", &event("turn_started", "delegate"), None);
-    assert_eq!(
-        interrupt_terminal_turn_id(&state, "delegate"),
-        Some("review")
-    );
-    for id in ["review", "previous"] {
-        state.track_current_turn_event(id, &event("turn_complete", id), None);
-        state.take_turn_summary(id);
-    }
-    assert_eq!(interrupt_terminal_turn_id(&state, "delegate"), None);
-}
-
 #[derive(Default)]
 struct RunningGate {
     entered: Notify,

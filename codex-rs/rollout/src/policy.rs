@@ -148,8 +148,6 @@ fn persisted_event_msg(
         | EventMsg::AgentMessage(_)
         | EventMsg::AgentReasoning(_)
         | EventMsg::AgentReasoningRawContent(_)
-        | EventMsg::EnteredReviewMode(_)
-        | EventMsg::ExitedReviewMode(_)
         | EventMsg::PatchApplyEnd(_)
         | EventMsg::ContextCompacted(_)
         | EventMsg::McpToolCallEnd(_)
@@ -187,7 +185,6 @@ fn persisted_event_msg(
         | EventMsg::ModelVerification(_)
         | EventMsg::TurnModerationMetadata(_)
         | EventMsg::AgentReasoningSectionBreak(_)
-        | EventMsg::PrivateSessionEvent(_)
         | EventMsg::RawResponseItem(_)
         | EventMsg::RawResponseCompleted(_)
         | EventMsg::SessionConfigured(_)
@@ -219,7 +216,6 @@ fn persisted_event_msg(
         | EventMsg::HookStarted(_)
         | EventMsg::HookCompleted(_)
         | EventMsg::AgentMessageContentDelta(_)
-        | EventMsg::PlanDelta(_)
         | EventMsg::ReasoningContentDelta(_)
         | EventMsg::ReasoningRawContentDelta(_)
         | EventMsg::ImageGenerationBegin(_)
@@ -243,9 +239,7 @@ fn persisted_item_completed_event<'a>(
             // equivalent.
             (matches!(
                 event.item,
-                TurnItem::FunctionCallOutput(_)
-                    | TurnItem::Plan(_)
-                    | TurnItem::Extension(ExtensionItem::Sleep(_))
+                TurnItem::FunctionCallOutput(_) | TurnItem::Extension(ExtensionItem::Sleep(_))
             ) || matches!(
                 &event.item,
                 TurnItem::SubAgentActivity(item)

@@ -366,12 +366,8 @@ fn source_only_changes_refresh_the_preview_and_active_tail() {
         .source,
     );
     assert_ne!(
-        history_cell::StreamingAgentTailCell::new(before.clone(), /*is_first_line*/ true),
-        history_cell::StreamingAgentTailCell::new(after.clone(), /*is_first_line*/ true),
-    );
-    assert_ne!(
-        history_cell::StreamingPlanTailCell::new(before, /*is_stream_continuation*/ false),
-        history_cell::StreamingPlanTailCell::new(after, /*is_stream_continuation*/ false),
+        history_cell::StreamingAgentTailCell::new(before, /*is_first_line*/ true),
+        history_cell::StreamingAgentTailCell::new(after, /*is_first_line*/ true),
     );
 }
 

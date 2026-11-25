@@ -225,8 +225,6 @@ use codex_thread_store::ThreadStoreFuture;
 use codex_thread_store::UpdateThreadMetadataParams;
 use core_test_support::PathBufExt;
 use core_test_support::PathExt;
-use core_test_support::context_snapshot;
-use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::responses;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_response_created;
@@ -706,8 +704,18 @@ async fn regular_turn_emits_turn_started_with_trace_id_without_waiting_for_start
     sess.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
+fn spawned_subagent_source() -> SessionSource {
+    SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: ThreadId::new(),
+        depth: 1,
+        agent_path: None,
+        agent_nickname: None,
+        agent_role: None,
+    })
+}
+
 #[test_case(SessionSource::Exec; "root")]
-#[test_case(SessionSource::SubAgent(SubAgentSource::Review); "subagent")]
+#[test_case(spawned_subagent_source(); "subagent")]
 #[test_case(SessionSource::Internal(InternalSessionSource::Guardian); "guardian")]
 #[tokio::test]
 async fn request_mcp_server_elicitation_auto_accepts_when_auto_deny_is_enabled(
@@ -752,7 +760,7 @@ async fn request_mcp_server_elicitation_auto_accepts_when_auto_deny_is_enabled(
 
 #[test_case(SessionSource::Exec, true; "root")]
 #[test_case(SessionSource::Exec, false; "capture_off")]
-#[test_case(SessionSource::SubAgent(SubAgentSource::Review), true; "subagent")]
+#[test_case(spawned_subagent_source(), true; "subagent")]
 #[test_case(SessionSource::Internal(InternalSessionSource::Guardian), true; "guardian")]
 #[tokio::test]
 async fn request_mcp_server_elicitation_waits_for_user_response(
@@ -1155,7 +1163,7 @@ fn make_connector(id: &str, name: &str) -> AppInfo {
 
 #[test]
 fn assistant_message_stream_parsers_can_be_seeded_from_output_item_added_text() {
-    let mut parsers = AssistantMessageStreamParsers::new(/*plan_mode*/ false);
+    let mut parsers = AssistantMessageStreamParsers::new();
     let item_id = "msg-1";
 
     let seeded = parsers.seed_item_text(item_id, "hello <oai-mem-citation>doc");
@@ -1172,7 +1180,7 @@ fn assistant_message_stream_parsers_can_be_seeded_from_output_item_added_text() 
 
 #[test]
 fn assistant_message_stream_parsers_seed_buffered_prefix_stays_out_of_finish_tail() {
-    let mut parsers = AssistantMessageStreamParsers::new(/*plan_mode*/ false);
+    let mut parsers = AssistantMessageStreamParsers::new();
     let item_id = "msg-1";
 
     let seeded = parsers.seed_item_text(item_id, "hello <oai-mem-");
@@ -1185,34 +1193,6 @@ fn assistant_message_stream_parsers_seed_buffered_prefix_stays_out_of_finish_tai
     assert_eq!(parsed.citations, vec!["doc".to_string()]);
     assert_eq!(tail.visible_text, "");
     assert_eq!(tail.citations, Vec::<String>::new());
-}
-
-#[test]
-fn assistant_message_stream_parsers_seed_plan_parser_across_added_and_delta_boundaries() {
-    let mut parsers = AssistantMessageStreamParsers::new(/*plan_mode*/ true);
-    let item_id = "msg-1";
-
-    let seeded = parsers.seed_item_text(item_id, "Intro\n<proposed");
-    let parsed = parsers.parse_delta(item_id, "_plan>\n- step\n</proposed_plan>\nOutro");
-    let tail = parsers.finish_item(item_id);
-
-    assert_eq!(seeded.visible_text, "Intro\n");
-    assert_eq!(
-        seeded.plan_segments,
-        vec![ProposedPlanSegment::Normal("Intro\n".to_string())]
-    );
-    assert_eq!(parsed.visible_text, "Outro");
-    assert_eq!(
-        parsed.plan_segments,
-        vec![
-            ProposedPlanSegment::ProposedPlanStart,
-            ProposedPlanSegment::ProposedPlanDelta("- step\n".to_string()),
-            ProposedPlanSegment::ProposedPlanEnd,
-            ProposedPlanSegment::Normal("Outro".to_string()),
-        ]
-    );
-    assert_eq!(tail.visible_text, "");
-    assert!(tail.plan_segments.is_empty());
 }
 
 #[test]
@@ -4657,7 +4637,7 @@ async fn session_configured_reports_permission_profile_for_external_sandbox() ->
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn fork_startup_context_then_first_turn_diff_snapshot() -> anyhow::Result<()> {
+async fn fork_startup_context_then_first_turn_diff() -> anyhow::Result<()> {
     let server = start_mock_server().await;
     mount_sse_once(
         &server,
@@ -4670,11 +4650,17 @@ async fn fork_startup_context_then_first_turn_diff_snapshot() -> anyhow::Result<
     )
     .await;
 
-    let mut builder = test_codex().with_config(|config| {
-        config.update_plan_enabled = true;
-        config.permissions.approval_policy =
-            codex_config::Constrained::allow_any(AskForApproval::OnRequest);
-    });
+    let mut builder = test_codex()
+        .with_model_info_override("gpt-5.5", |model| {
+            if let Some(messages) = model.model_messages.as_mut() {
+                messages.collaboration_modes = None;
+            }
+        })
+        .with_config(|config| {
+            config.update_plan_enabled = true;
+            config.permissions.approval_policy =
+                codex_config::Constrained::allow_any(AskForApproval::OnRequest);
+        });
     let initial = builder.build(&server).await?;
     let rollout_path = initial
         .session_configured
@@ -4714,7 +4700,7 @@ async fn fork_startup_context_then_first_turn_diff_snapshot() -> anyhow::Result<
         .await?;
 
     let collaboration_mode = CollaborationMode {
-        mode: ModeKind::Plan,
+        mode: ModeKind::Default,
         settings: Settings {
             model: forked.session_configured.model.clone(),
             reasoning_effort: None,
@@ -4738,21 +4724,40 @@ async fn fork_startup_context_then_first_turn_diff_snapshot() -> anyhow::Result<
     wait_for_event(&forked.thread, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
 
     let request = first_forked_request.single_request();
-    let snapshot = context_snapshot::format_labeled_requests_snapshot(
-        "First request after fork when startup preserves the parent baseline, the fork changes approval policy, and the first forked turn enters plan mode.",
-        &[("First Forked Turn Request", &request)],
-        &ContextSnapshotOptions::default().rewrite_known_segments(),
+    let input = request.input();
+    assert_eq!(
+        input
+            .iter()
+            .map(|item| item["role"].as_str())
+            .collect::<Vec<_>>(),
+        vec![
+            Some("developer"),
+            Some("developer"),
+            Some("user"),
+            Some("user"),
+            Some("developer"),
+            Some("user"),
+        ]
     );
-
-    let mut settings = insta::Settings::clone_current();
-    settings.set_snapshot_path("snapshots");
-    settings.set_prepend_module_to_snapshot(false);
-    settings.bind(|| {
-        insta::assert_snapshot!(
-            "codex_core__codex_tests__fork_startup_context_then_first_turn_diff",
-            snapshot
-        );
-    });
+    let user_texts = request.message_input_texts("user");
+    assert_eq!(user_texts.len(), 3);
+    assert!(user_texts[0].contains("<environment_context>"));
+    assert_eq!(user_texts[1], "fork seed");
+    assert_eq!(user_texts[2], "after fork");
+    let developer_groups = request.message_input_text_groups("developer");
+    assert_eq!(developer_groups.len(), 3);
+    let original_permissions = developer_groups[1]
+        .iter()
+        .find(|text| text.contains("<permissions instructions>"))
+        .expect("parent permissions should be retained");
+    let updated_permissions = developer_groups[2]
+        .iter()
+        .find(|text| text.contains("<permissions instructions>"))
+        .expect("forked turn permissions should be emitted");
+    assert_ne!(original_permissions, updated_permissions);
+    assert!(developer_groups[2].iter().any(|text| text.contains(
+        "<collaboration_mode>Fork turn collaboration instructions.</collaboration_mode>"
+    )));
 
     Ok(())
 }

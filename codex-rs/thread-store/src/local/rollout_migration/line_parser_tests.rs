@@ -92,7 +92,7 @@ fn normalizes_legacy_turn_context_collaboration_mode() {
             "model": "gpt-test",
             "personality": null,
             "collaboration_mode": {
-                "mode": "plan",
+                "mode": "default",
                 "model": "gpt-test",
                 "reasoning_effort": null,
                 "developer_instructions": null,
@@ -108,13 +108,9 @@ fn normalizes_legacy_turn_context_collaboration_mode() {
     let RolloutItem::TurnContext(context) = parsed.item else {
         panic!("expected turn context");
     };
-    assert_eq!(
-        context
-            .collaboration_mode
-            .expect("collaboration mode")
-            .model(),
-        "gpt-test"
-    );
+    let mode = context.collaboration_mode.expect("collaboration mode");
+    assert_eq!(mode.mode, codex_protocol::config_types::ModeKind::Default);
+    assert_eq!(mode.model(), "gpt-test");
 }
 
 #[test]
@@ -137,26 +133,6 @@ fn normalizes_legacy_turn_context_sandbox_policy() {
         .expect("parse legacy sandbox policy")
         .expect("keep legacy turn context");
     assert!(matches!(parsed.item, RolloutItem::TurnContext(_)));
-}
-
-#[test]
-fn normalizes_legacy_review_entry_prompt() {
-    let bytes = line(
-        "event_msg",
-        json!({
-            "type": "entered_review_mode",
-            "prompt": "review these changes",
-            "user_facing_hint": "Review requested.",
-        }),
-    );
-
-    let parsed = parse_legacy_rollout_line(&bytes)
-        .expect("parse legacy review entry")
-        .expect("keep legacy review entry");
-    assert!(matches!(
-        parsed.item,
-        RolloutItem::EventMsg(EventMsg::EnteredReviewMode(_))
-    ));
 }
 
 #[test]

@@ -243,27 +243,23 @@ async fn recovered_question_answers_preserve_other_questions() {
 }
 
 #[tokio::test]
-async fn slash_and_mode_prompts_clear_unanswered_questions_after_delivery() {
+async fn ordinary_prompt_clears_unanswered_questions_after_delivery() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
     chat.add_async_questions("old", &questions());
     chat.handle_composer_input_result(
-        InputResult::CommandWithArgs(SlashCommand::Plan, "New plan".into(), Vec::new()),
+        InputResult::Submitted {
+            text: "New work".into(),
+            text_elements: Vec::new(),
+        },
         /*had_modal_or_popup*/ false,
     );
-    assert_answer(op_rx.try_recv().unwrap(), "New plan");
-    assert_eq!(question_count(&chat), 0);
-
-    chat.input_queue.user_turn_pending_start = false;
-    chat.add_async_questions("next", &questions());
-    let mode = collaboration_modes::default_mask(chat.model_catalog.as_ref()).unwrap();
-    chat.submit_user_message_with_mode("Implement".to_string(), mode);
-    assert_answer(op_rx.try_recv().unwrap(), "Implement");
+    assert_answer(op_rx.try_recv().unwrap(), "New work");
     assert_eq!(question_count(&chat), 0);
 }
 
 #[tokio::test]
-async fn queued_model_slash_prompt_clears_questions_but_local_slash_command_does_not() {
+async fn queued_prompts_clear_questions_but_local_slash_commands_do_not() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
     chat.on_task_started();
@@ -282,9 +278,9 @@ async fn queued_model_slash_prompt_clears_questions_but_local_slash_command_does
     }
     chat.handle_composer_input_result(
         InputResult::Queued {
-            text: "/plan New work".into(),
+            text: "New work".into(),
             text_elements: Vec::new(),
-            action: QueuedInputAction::ParseSlash,
+            action: QueuedInputAction::Plain,
             pending_pastes: Vec::new(),
         },
         /*had_modal_or_popup*/ false,

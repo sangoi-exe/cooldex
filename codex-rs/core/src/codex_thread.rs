@@ -213,7 +213,6 @@ pub use codex_guardian_context::GuardianRootMessage;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TryStartTurnIfIdleRejectionReason {
     PendingTriggerTurn,
-    PlanMode,
     Busy,
     RejectedByHook,
     TaskEndedBeforePersistence,
@@ -673,7 +672,7 @@ impl CodexThread {
         }
     }
 
-    /// Starts a new internal continuation turn when idle, including in Plan mode.
+    /// Starts a new internal continuation turn when idle.
     /// Rejects if a newer task has started, even if it has already finished.
     /// The input must be a response item; it is never treated as user authorization.
     pub async fn continue_turn_if_idle(

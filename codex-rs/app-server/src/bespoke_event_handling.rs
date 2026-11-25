@@ -106,7 +106,6 @@ use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecApprovalRequestEvent;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::PrivateSessionEventPayload;
 use codex_protocol::protocol::RealtimeEvent;
 use codex_protocol::protocol::ReviewDecision;
 use codex_protocol::protocol::SubAgentActivityKind;
@@ -1045,9 +1044,7 @@ pub(crate) async fn apply_bespoke_event_handling(
         | EventMsg::CollabResumeEnd(_)
         | EventMsg::SubAgentActivity(_)
         | EventMsg::ExecCommandBegin(_)
-        | EventMsg::ExecCommandEnd(_)
-        | EventMsg::EnteredReviewMode(_)
-        | EventMsg::ExitedReviewMode(_) => {
+        | EventMsg::ExecCommandEnd(_) => {
             // Deprecated item lifecycle events are still fanned out for raw-event and rollout
             // compatibility consumers.
             // App-server v2 receives TurnItem lifecycle instead, and dispatches dynamic tool
@@ -1059,7 +1056,6 @@ pub(crate) async fn apply_bespoke_event_handling(
             // App-server v2 receives the canonical TurnItem::McpToolCall lifecycle instead.
         }
         msg @ (EventMsg::AgentMessageContentDelta(_)
-        | EventMsg::PlanDelta(_)
         | EventMsg::ReasoningContentDelta(_)
         | EventMsg::ReasoningRawContentDelta(_)
         | EventMsg::AgentReasoningSectionBreak(_)) => {
@@ -1220,45 +1216,6 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .send_server_notification(ServerNotification::HookCompleted(notification))
                 .await;
         }
-        EventMsg::PrivateSessionEvent(private) => match private.event {
-            PrivateSessionEventPayload::RecordedItem(mut recorded) => {
-                recorded.item.clear_executed_tool_calls();
-                let mut notification = ServerNotification::RawResponseItemCompleted(
-                    RawResponseItemCompletedNotification {
-                        thread_id: private.thread_id.to_string(),
-                        turn_id: event_turn_id,
-                        item: recorded.item,
-                    },
-                );
-                if conversation.enabled(Feature::OmitAppServerNotificationMedia) {
-                    notification = without_notification_media(notification);
-                }
-                outgoing.send_server_notification(notification).await;
-            }
-            PrivateSessionEventPayload::TurnAborted(aborted) => {
-                // Notify observers without completing or clearing the parent's turn.
-                emit_turn_completed_with_status(
-                    private.thread_id,
-                    event_turn_id,
-                    TurnCompletionMetadata {
-                        status: TurnStatus::Interrupted,
-                        root_turn_id: aborted.root_turn_id,
-                        error: aborted.error.map(|error| TurnError {
-                            message: error.message,
-                            codex_error_info: error.codex_error_info.map(Into::into),
-                            misalignment: error.misalignment.map(Into::into),
-                            additional_details: None,
-                        }),
-                        last_agent_message: None,
-                        started_at: aborted.started_at,
-                        completed_at: aborted.completed_at,
-                        duration_ms: aborted.duration_ms,
-                    },
-                    &outgoing,
-                )
-                .await;
-            }
-        },
         EventMsg::RawResponseItem(mut raw_response_item_event) => {
             // Keep warehouse metadata out of app-server notifications.
             raw_response_item_event.item.clear_executed_tool_calls();

@@ -37,7 +37,7 @@ pub(super) fn parse_legacy_rollout_value(mut value: Value) -> Result<Option<Roll
     normalize_legacy_turn_context(&mut value);
     normalize_legacy_sandbox_policy(&mut value);
     normalize_legacy_rate_limit_resets(&mut value);
-    normalize_legacy_review_entry(&mut value);
+    // Merge-safety anchor: native review entries have no mode-specific normalization.
     normalize_legacy_command_cwd(&mut value)?;
     codex_rollout::decode_rollout_line(value)
         .map(Some)
@@ -83,28 +83,6 @@ fn normalize_legacy_turn_context(value: &mut Value) {
     if !settings.is_empty() {
         collaboration_mode.insert("settings".to_string(), Value::Object(settings));
     }
-}
-
-fn normalize_legacy_review_entry(value: &mut Value) {
-    if event_type(value) != Some("entered_review_mode") {
-        return;
-    }
-    let Some(payload) = payload_object_mut(value) else {
-        return;
-    };
-    if payload.contains_key("target") {
-        return;
-    }
-    let Some(prompt) = payload.get("prompt").and_then(Value::as_str) else {
-        return;
-    };
-    payload.insert(
-        "target".to_string(),
-        serde_json::json!({
-            "type": "custom",
-            "instructions": prompt,
-        }),
-    );
 }
 
 fn normalize_legacy_rate_limit_resets(value: &mut Value) {

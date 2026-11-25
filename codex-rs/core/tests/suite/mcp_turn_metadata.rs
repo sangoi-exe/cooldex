@@ -1497,7 +1497,7 @@ async fn mcp_tool_call_metadata_uses_captured_step_after_request_user_input() ->
         AskForApproval::OnRequest,
         PermissionProfile::Disabled,
         Some(CollaborationMode {
-            mode: ModeKind::Plan,
+            mode: ModeKind::Default,
             settings: Settings {
                 model: test.session_configured.model.clone(),
                 reasoning_effort: None,

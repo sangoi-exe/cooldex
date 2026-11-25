@@ -130,8 +130,7 @@ fn effort_transition_never_replaces_a_footer_flash() {
 fn effort_transition_keeps_the_full_footer_row() {
     let (mut composer, _rx) = new_test_composer();
     composer.set_status_line_enabled(/*enabled*/ true);
-    composer.set_collaboration_modes_enabled(/*enabled*/ true);
-    composer.set_collaboration_mode_indicator(Some(CollaborationModeIndicator::Plan));
+    composer.set_goal_status_indicator(Some(GoalStatusIndicator::Active { usage: None }));
     composer.set_status_line(Some(Line::from("gpt-5.4 high · feature-branch").into()));
     composer.set_active_reasoning_effort(
         Some(&ReasoningEffort::High),
@@ -152,7 +151,7 @@ fn effort_transition_keeps_the_full_footer_row() {
         .collect::<String>();
 
     assert!(footer.contains("gpt-5.4 high · feature-branch"));
-    assert!(!footer.contains("Plan mode"));
+    assert!(!footer.contains("Pursuing goal"));
     insta::assert_snapshot!("effort_transition_keeps_the_full_footer_row", footer);
 }
 

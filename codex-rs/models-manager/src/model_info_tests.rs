@@ -46,7 +46,6 @@ fn base_instruction_override_is_literal_and_preserves_catalog_messages() {
     };
     let collaboration_modes = CollaborationModeMessages {
         default: Some("default instructions".to_string()),
-        plan: Some("plan instructions".to_string()),
     };
     let auto_review = AutoReviewMessages {
         policy: Some("review policy".to_string()),

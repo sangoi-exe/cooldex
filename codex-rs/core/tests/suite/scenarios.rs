@@ -3467,6 +3467,7 @@ enum LiveSuffix {
     OverBudgetRetainedTool,
 }
 
+// Merge-safety anchor: asynchronous compaction preserves a live Default-instruction update without Plan mode.
 #[test_case::test_case(LiveSuffix::User; "newer user")]
 #[test_case::test_case(LiveSuffix::Tool; "only assistant and tools")]
 #[test_case::test_case(LiveSuffix::RetainedTool; "retained standalone output")]
@@ -3480,6 +3481,9 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     use codex_protocol::config_types::Settings;
     use codex_protocol::protocol::ThreadSettingsOverrides;
     use core_test_support::responses::ev_completed_with_tokens;
+
+    const INITIAL_INSTRUCTIONS: &str = "Collaboration instructions before compaction.";
+    const UPDATED_INSTRUCTIONS: &str = "Collaboration instructions updated during compaction.";
 
     skip_if_no_network!(Ok(()));
     let over_budget = matches!(suffix, LiveSuffix::OverBudgetRetainedTool);
@@ -3572,6 +3576,22 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     }
     let (_config_server, test) =
         async_compaction_test(builder, streaming.uri(), features, move |config| {
+            let model = config
+                .model_catalog
+                .as_mut()
+                .expect("scenario model catalog")
+                .models
+                .iter_mut()
+                .find(|model| model.slug == "gpt-6-astra")
+                .expect("scenario model");
+            model
+                .model_messages
+                .as_mut()
+                .expect("scenario model messages")
+                .collaboration_modes
+                .as_mut()
+                .expect("scenario collaboration messages")
+                .default = None;
             if over_budget {
                 config.async_compaction_threshold_percent = 1;
                 config.model_auto_compact_token_limit = Some(5_000);
@@ -3579,6 +3599,19 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         })
         .await?;
     test.codex.ensure_rollout_materialized().await;
+    test.codex
+        .update_thread_settings(ThreadSettingsOverrides {
+            collaboration_mode: Some(CollaborationMode {
+                mode: ModeKind::Default,
+                settings: Settings {
+                    model: "gpt-6-astra".to_string(),
+                    reasoning_effort: test.config.model_reasoning_effort.clone(),
+                    developer_instructions: Some(INITIAL_INSTRUCTIONS.to_string()),
+                },
+            }),
+            ..Default::default()
+        })
+        .await?;
     let compaction_event = |event: &EventMsg| match event {
         EventMsg::ItemStarted(event) if matches!(event.item, TurnItem::ContextCompaction(_)) => {
             Some(("started", event.item.id()))
@@ -3625,13 +3658,11 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     test.codex
         .start_or_steer_turn(next_input.with_thread_settings(ThreadSettingsOverrides {
             collaboration_mode: Some(CollaborationMode {
-                mode: ModeKind::Plan,
+                mode: ModeKind::Default,
                 settings: Settings {
                     model: "gpt-6-astra".to_string(),
                     reasoning_effort: None,
-                    developer_instructions: Some(
-                        "Plan Mode: prepare a plan before making changes.".to_string(),
-                    ),
+                    developer_instructions: Some(UPDATED_INSTRUCTIONS.to_string()),
                 },
             }),
             ..Default::default()
@@ -3731,12 +3762,33 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         .load_history(/*include_archived*/ false)
         .await?
         .items;
-    assert!(history.windows(2).any(|items| matches!(items,
-        [RolloutItem::Compacted(_), RolloutItem::WorldState(baseline)]
-        if baseline.full && baseline.state["collaboration_mode"]["mode"] == "plan"
-            && !baseline.state.contains_key("cutoff_budget")
-            && !baseline.state.contains_key("install_budget")
-    )));
+    let initial_mode = history
+        .iter()
+        .take_while(|item| !matches!(item, RolloutItem::Compacted(_)))
+        .find_map(|item| match item {
+            RolloutItem::WorldState(state) => state.state.get("collaboration_mode"),
+            _ => None,
+        })
+        .expect("initial collaboration state");
+    let compacted_baseline = history
+        .windows(2)
+        .find_map(|items| match items {
+            [RolloutItem::Compacted(_), RolloutItem::WorldState(baseline)] if baseline.full => {
+                Some(baseline)
+            }
+            _ => None,
+        })
+        .expect("full compaction baseline");
+    assert_eq!(
+        compacted_baseline.state["collaboration_mode"]["mode"],
+        "default"
+    );
+    assert_ne!(
+        compacted_baseline.state["collaboration_mode"]["instructions"],
+        initial_mode["instructions"],
+    );
+    assert!(!compacted_baseline.state.contains_key("cutoff_budget"));
+    assert!(!compacted_baseline.state.contains_key("install_budget"));
     let checkpoints = history
         .iter()
         .filter_map(|item| match item {
@@ -3799,18 +3851,18 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         assert_eq!(positions.len(), 1, "{text}");
         positions[0]
     };
-    let default = position("# Collaboration Mode: Default");
+    let initial = position(INITIAL_INSTRUCTIONS);
     let draft = position("Draft the launch notes.");
     let compaction = position("ASYNC_LAUNCH_CHECKPOINT");
-    let plan = position("Plan Mode");
+    let updated = position(UPDATED_INSTRUCTIONS);
     if matches!(suffix, LiveSuffix::User) {
         let user = position("Check who can finish the notes.");
-        assert!(draft < compaction && compaction < default && default < plan && plan < user);
+        assert!(draft < compaction && compaction < initial && initial < updated && updated < user);
         let entries = requests.iter().map(SnapshotEntry::body).collect::<Vec<_>>();
         insta::assert_snapshot!(
             "astra_async_compaction_with_live_suffix",
             context_snapshot::format_context_snapshot(
-                "Astra compacts a completed launch-notes turn in the background. The user switches to Plan mode and the host changes which budget reminder opts out of full context. Adoption keeps the live suffix and refreshes both reminders after the tool output.",
+                "Astra compacts a completed launch-notes turn in the background. The user updates Default collaboration instructions and the host changes which budget reminder opts out of full context. Adoption keeps the live suffix and refreshes both reminders after the tool output.",
                 &entries,
                 &ContextSnapshotOptions::default().rewrite_known_segments(),
             )
@@ -3821,9 +3873,13 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
             suffix,
             LiveSuffix::RetainedTool | LiveSuffix::OverBudgetRetainedTool
         ) {
-            assert!(draft < compaction && compaction < default && default < plan && plan < tool);
+            assert!(
+                draft < compaction && compaction < initial && initial < updated && updated < tool
+            );
         } else {
-            assert!(default < draft && draft < compaction && compaction < plan && plan < tool);
+            assert!(
+                initial < draft && draft < compaction && compaction < updated && updated < tool
+            );
         }
         let assistant = position("I will check who is available.");
         let call = input

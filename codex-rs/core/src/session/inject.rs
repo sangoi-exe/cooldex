@@ -7,7 +7,6 @@ use codex_analytics::ImagePreparationMetadata;
 use codex_features::Feature;
 use codex_history::CodexHarnessMetadata;
 use codex_history::ResponseItemEnvelope;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::AudioReference;
@@ -220,16 +219,13 @@ impl Session {
         (annotated_items, image_preparations)
     }
 
-    // Merge-safety anchor: automatic idle admission rechecks trigger-turn mail, rejects Plan-mode
-    // auto-start, returns original input, and cancels its unopened ActiveTurn reservation.
+    // Merge-safety anchor: automatic idle admission rechecks trigger-turn mail, returns original input on rejection, and cancels its unopened ActiveTurn reservation.
     /// Starts a regular turn with the provided input only if automatic idle work
     /// is allowed for the current session state.
     ///
     /// This is the shared gate for extension-initiated idle work. It refuses to
     /// start a turn when user/client-triggered work is queued or any task is
-    /// still active. Work without user input is also rejected in Plan mode.
-    /// Active Review tasks are covered by the active-task check because Review
-    /// turns are not steerable.
+    /// still active.
     pub(crate) async fn try_start_turn_if_idle(
         self: &Arc<Self>,
         input: Vec<TurnInput>,
@@ -237,22 +233,12 @@ impl Session {
         if input.is_empty() {
             return Ok(());
         }
-        let has_user_input = input.iter().any(
-            |item| matches!(item, TurnInput::UserInput { content, .. } if !content.is_empty()),
-        );
         if self.input_queue.has_trigger_turn_mailbox_items().await {
             return Err(TryStartTurnIfIdleError::new(
                 TryStartTurnIfIdleRejectionReason::PendingTriggerTurn,
                 input,
             ));
         }
-        if !has_user_input && self.collaboration_mode().await.mode == ModeKind::Plan {
-            return Err(TryStartTurnIfIdleError::new(
-                TryStartTurnIfIdleRejectionReason::PlanMode,
-                input,
-            ));
-        }
-
         let sub_id = uuid::Uuid::new_v4().to_string();
         let Some(turn_state) = self.reserve_turn_start(&sub_id).await else {
             return Err(TryStartTurnIfIdleError::new(
@@ -297,14 +283,6 @@ impl Session {
                 ));
             }
         };
-        if !has_user_input && turn_context.mode() == ModeKind::Plan {
-            self.cancel_reserved_turn_start(&sub_id).await;
-            self.maybe_start_turn_for_pending_work().await;
-            return Err(TryStartTurnIfIdleError::new(
-                TryStartTurnIfIdleRejectionReason::PlanMode,
-                input,
-            ));
-        }
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
         if self.input_queue.has_trigger_turn_mailbox_items().await {

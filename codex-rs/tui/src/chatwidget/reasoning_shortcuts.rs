@@ -3,7 +3,7 @@
 //! The main chat surface treats `Alt+,` and `Alt+.` as small adjustments to the
 //! current model configuration. This module keeps that behavior separate from
 //! the larger `ChatWidget` key dispatcher while still reusing the same
-//! model-selection and Plan-mode scope paths as the settings popups.
+//! model-selection path as the settings popups.
 //!
 //! The shortcut state machine is deliberately narrow: it only handles key
 //! presses when no modal or popup owns input, it anchors unset reasoning to the
@@ -50,8 +50,7 @@ impl ChatWidget {
     ///
     /// Callers should route recognized shortcuts through this method rather than
     /// directly mutating reasoning state. It applies normal-mode changes without
-    /// persisting them. In Plan mode, shortcuts apply only to the active
-    /// Plan-mode override and skip the global-vs-Plan scope prompt.
+    /// persisting them.
     pub(super) fn handle_reasoning_shortcut(&mut self, key_event: KeyEvent) -> bool {
         let direction = if self
             .chat_keymap
@@ -131,19 +130,8 @@ impl ChatWidget {
             return true;
         }
 
-        if self.collaboration_modes_enabled() && self.active_mode_kind() == ModeKind::Plan {
-            let warning = self.ultra_reasoning_concurrency_warning(&next_effort);
-            self.app_event_tx
-                .send(AppEvent::UpdatePlanModeReasoningEffort(Some(next_effort)));
-            if let Some(warning) = warning {
-                self.app_event_tx.send(AppEvent::InsertHistoryCell(Box::new(
-                    crate::history_cell::new_warning_event(warning),
-                )));
-            }
-        } else {
-            self.app_event_tx
-                .send(AppEvent::UpdateReasoningEffort(Some(next_effort)));
-        }
+        self.app_event_tx
+            .send(AppEvent::UpdateReasoningEffort(Some(next_effort)));
 
         true
     }

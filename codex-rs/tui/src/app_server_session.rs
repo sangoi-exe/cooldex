@@ -3541,11 +3541,11 @@ mod tests {
                 Some(ReasoningSummary::Detailed),
                 Some(Some("local-service-tier".to_string())),
                 Some(codex_protocol::config_types::CollaborationMode {
-                    mode: codex_protocol::config_types::ModeKind::Plan,
+                    mode: codex_protocol::config_types::ModeKind::Default,
                     settings: codex_protocol::config_types::Settings {
-                        model: "local-plan-model".to_string(),
+                        model: "local-mode-model".to_string(),
                         reasoning_effort: Some(ReasoningEffort::High),
-                        developer_instructions: Some("local plan instructions".to_string()),
+                        developer_instructions: Some("local mode instructions".to_string()),
                     },
                 }),
                 Some(output_schema.clone()),
@@ -5079,11 +5079,11 @@ mod tests {
             active_permission_profile: None,
             reasoning_effort: None,
             collaboration_mode: Some(codex_protocol::config_types::CollaborationMode {
-                mode: codex_protocol::config_types::ModeKind::Plan,
+                mode: codex_protocol::config_types::ModeKind::Default,
                 settings: codex_protocol::config_types::Settings {
                     model: "gpt-5.5".to_string(),
                     reasoning_effort: None,
-                    developer_instructions: Some("Keep planning".to_string()),
+                    developer_instructions: Some("Respond concisely".to_string()),
                 },
             }),
             multi_agent_mode: Default::default(),
@@ -5118,25 +5118,30 @@ mod tests {
         let (mut chat, _sender, _events, mut commands) =
             crate::chatwidget::tests::helpers::make_chatwidget_manual_with_sender().await;
         chat.handle_thread_session(started.session);
-        insta::assert_snapshot!(
-            "resumed_plan_mode",
-            crate::chatwidget::tests::helpers::normalize_snapshot_paths(
-                crate::chatwidget::tests::helpers::render_bottom_popup(&chat, /*width*/ 40),
-            )
-        );
-        chat.handle_paste("Continue planning".to_string());
+        chat.handle_paste("Continue with the task".to_string());
         chat.handle_key_event(crossterm::event::KeyCode::Enter.into());
-        let submitted_mode = std::iter::from_fn(|| commands.try_recv().ok()).find_map(|command| {
-            if let crate::app_command::AppCommand::UserTurn {
-                collaboration_mode, ..
-            } = command
-            {
-                Some(collaboration_mode)
-            } else {
-                None
-            }
-        });
-        assert_eq!(submitted_mode, Some(response.collaboration_mode.clone()));
+        let (submitted_items, submitted_mode) = std::iter::from_fn(|| commands.try_recv().ok())
+            .find_map(|command| {
+                if let crate::app_command::AppCommand::UserTurn {
+                    items,
+                    collaboration_mode,
+                    ..
+                } = command
+                {
+                    Some((items, collaboration_mode))
+                } else {
+                    None
+                }
+            })
+            .expect("the first prompt after resume should be submitted");
+        assert_eq!(
+            submitted_items,
+            vec![codex_app_server_protocol::UserInput::Text {
+                text: "Continue with the task".to_string(),
+                text_elements: Vec::new(),
+            }]
+        );
+        assert_eq!(submitted_mode, response.collaboration_mode.clone());
 
         let embedded_config = ConfigBuilder::default()
             .codex_home(temp_dir.path().join("embedded-codex-home"))

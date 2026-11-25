@@ -3540,30 +3540,6 @@
             },
             "method": {
               "enum": [
-                "review/start"
-              ],
-              "title": "Review/startRequestMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/ReviewStartParams"
-            }
-          },
-          "required": [
-            "id",
-            "method",
-            "params"
-          ],
-          "title": "Review/startRequest",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "$ref": "#/definitions/RequestId"
-            },
-            "method": {
-              "enum": [
                 "model/list"
               ],
               "title": "Model/listRequestMethod",
@@ -4577,7 +4553,7 @@
         },
         {
           "additionalProperties": false,
-          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example `/review` or manual `/compact`.",
+          "description": "Returned when `turn/start` or `turn/steer` is submitted while the current active turn cannot accept same-turn steering, for example during manual `/compact`.",
           "properties": {
             "activeTurnNotSteerable": {
               "properties": {
@@ -5550,12 +5526,6 @@
             }
           ]
         },
-        "review_model": {
-          "type": [
-            "string",
-            "null"
-          ]
-        },
         "sandbox_mode": {
           "anyOf": [
             {
@@ -5628,7 +5598,7 @@
           ]
         },
         "reloadUserConfig": {
-          "description": "When true, hot-reload updated runtime settings into loaded threads after writing. Session-static model, reasoning-effort, Plan-mode reasoning-effort, and service-tier defaults are not reloaded. The deprecated personality setting is also not reloaded.",
+          "description": "When true, hot-reload updated runtime settings into loaded threads after writing. Session-static model, reasoning-effort, and service-tier defaults are not reloaded. The deprecated personality setting is also not reloaded.",
           "type": "boolean"
         }
       },
@@ -11444,7 +11414,6 @@
     "ModeKind": {
       "description": "Initial collaboration mode to use when the TUI starts.",
       "enum": [
-        "plan",
         "default"
       ],
       "type": "string"
@@ -12241,7 +12210,6 @@
     },
     "NonSteerableTurnKind": {
       "enum": [
-        "review",
         "compact"
       ],
       "type": "string"
@@ -12674,32 +12642,6 @@
         "pragmatic"
       ],
       "type": "string"
-    },
-    "PlanDeltaNotification": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "description": "EXPERIMENTAL - proposed plan streaming deltas for plan items. Clients should not assume concatenated deltas match the completed plan item content.",
-      "properties": {
-        "delta": {
-          "type": "string"
-        },
-        "itemId": {
-          "type": "string"
-        },
-        "threadId": {
-          "type": "string"
-        },
-        "turnId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "delta",
-        "itemId",
-        "threadId",
-        "turnId"
-      ],
-      "title": "PlanDeltaNotification",
-      "type": "object"
     },
     "PlanType": {
       "enum": [
@@ -16282,150 +16224,6 @@
         }
       ]
     },
-    "ReviewDelivery": {
-      "enum": [
-        "inline"
-      ],
-      "type": "string"
-    },
-    "ReviewStartParams": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "delivery": {
-          "anyOf": [
-            {
-              "$ref": "#/definitions/ReviewDelivery"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "description": "Legacy delivery selection: omit this field, pass `null`, or pass `inline`. `review/start` is unavailable in Cooldex."
-        },
-        "target": {
-          "$ref": "#/definitions/ReviewTarget"
-        },
-        "threadId": {
-          "type": "string"
-        }
-      },
-      "required": [
-        "target",
-        "threadId"
-      ],
-      "title": "ReviewStartParams",
-      "type": "object"
-    },
-    "ReviewStartResponse": {
-      "$schema": "http://json-schema.org/draft-07/schema#",
-      "properties": {
-        "reviewThreadId": {
-          "description": "The thread id supplied to `review/start`.",
-          "type": "string"
-        },
-        "turn": {
-          "$ref": "#/definitions/Turn"
-        }
-      },
-      "required": [
-        "reviewThreadId",
-        "turn"
-      ],
-      "title": "ReviewStartResponse",
-      "type": "object"
-    },
-    "ReviewTarget": {
-      "oneOf": [
-        {
-          "description": "Review the working tree: staged, unstaged, and untracked files.",
-          "properties": {
-            "type": {
-              "enum": [
-                "uncommittedChanges"
-              ],
-              "title": "UncommittedChangesReviewTargetType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "type"
-          ],
-          "title": "UncommittedChangesReviewTarget",
-          "type": "object"
-        },
-        {
-          "description": "Review changes between the current branch and the given base branch.",
-          "properties": {
-            "branch": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "baseBranch"
-              ],
-              "title": "BaseBranchReviewTargetType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "branch",
-            "type"
-          ],
-          "title": "BaseBranchReviewTarget",
-          "type": "object"
-        },
-        {
-          "description": "Review the changes introduced by a specific commit.",
-          "properties": {
-            "sha": {
-              "type": "string"
-            },
-            "title": {
-              "description": "Optional human-readable label (e.g., commit subject) for UIs.",
-              "type": [
-                "string",
-                "null"
-              ]
-            },
-            "type": {
-              "enum": [
-                "commit"
-              ],
-              "title": "CommitReviewTargetType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "sha",
-            "type"
-          ],
-          "title": "CommitReviewTarget",
-          "type": "object"
-        },
-        {
-          "description": "Arbitrary instructions, equivalent to the old free-form prompt.",
-          "properties": {
-            "instructions": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "custom"
-              ],
-              "title": "CustomReviewTargetType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "instructions",
-            "type"
-          ],
-          "title": "CustomReviewTarget",
-          "type": "object"
-        }
-      ]
-    },
     "SandboxMode": {
       "enum": [
         "read-only",
@@ -17491,27 +17289,6 @@
             "params"
           ],
           "title": "Item/agentMessage/deltaNotification",
-          "type": "object"
-        },
-        {
-          "description": "EXPERIMENTAL - proposed plan streaming deltas for plan items.",
-          "properties": {
-            "method": {
-              "enum": [
-                "item/plan/delta"
-              ],
-              "title": "Item/plan/deltaNotificationMethod",
-              "type": "string"
-            },
-            "params": {
-              "$ref": "#/definitions/PlanDeltaNotification"
-            }
-          },
-          "required": [
-            "method",
-            "params"
-          ],
-          "title": "Item/plan/deltaNotification",
           "type": "object"
         },
         {
@@ -19019,7 +18796,6 @@
       "oneOf": [
         {
           "enum": [
-            "review",
             "compact",
             "memory_consolidation"
           ],
@@ -20513,31 +20289,6 @@
           "type": "object"
         },
         {
-          "description": "EXPERIMENTAL - proposed plan item content. The completed plan item is authoritative and may not match the concatenation of `PlanDelta` text.",
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "text": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "plan"
-              ],
-              "title": "PlanThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "text",
-            "type"
-          ],
-          "title": "PlanThreadItem",
-          "type": "object"
-        },
-        {
           "properties": {
             "content": {
               "default": [],
@@ -21190,54 +20941,6 @@
             "type"
           ],
           "title": "ImageGenerationThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "review": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "enteredReviewMode"
-              ],
-              "title": "EnteredReviewModeThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "review",
-            "type"
-          ],
-          "title": "EnteredReviewModeThreadItem",
-          "type": "object"
-        },
-        {
-          "properties": {
-            "id": {
-              "type": "string"
-            },
-            "review": {
-              "type": "string"
-            },
-            "type": {
-              "enum": [
-                "exitedReviewMode"
-              ],
-              "title": "ExitedReviewModeThreadItemType",
-              "type": "string"
-            }
-          },
-          "required": [
-            "id",
-            "review",
-            "type"
-          ],
-          "title": "ExitedReviewModeThreadItem",
           "type": "object"
         },
         {
@@ -23300,7 +23003,6 @@
         "exec",
         "appServer",
         "subAgent",
-        "subAgentReview",
         "subAgentCompact",
         "subAgentThreadSpawn",
         "subAgentOther",
@@ -24305,7 +24007,7 @@
           "description": "Describes how much of `items` has been loaded for this turn."
         },
         "rootTurnId": {
-          "description": "ID of the first turn in the chain of work that led to this turn. Pass this as `rootTurnId` when starting work on behalf of this turn. May be null in older history or a `review/start` response.",
+          "description": "ID of the first turn in the chain of work that led to this turn. Pass this as `rootTurnId` when starting work on behalf of this turn. May be null in older history.",
           "type": [
             "string",
             "null"

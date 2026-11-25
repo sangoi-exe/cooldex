@@ -1,12 +1,10 @@
 //! Load bounded history pages into the transcript before updating its owned or inline viewport.
 
-use std::collections::HashSet;
 use std::ops::Range;
 
 use super::*;
 use crate::app_server_session::HISTORY_ITEM_PAGE_LIMIT;
 use crate::app_server_session::thread_items_page_params;
-use crate::history_cell::UserHistoryCell;
 use crate::history_cell::is_session_history_prefix_cell;
 use crate::pager_overlay::TranscriptHistoryState;
 use crate::thread_transcript::RawReasoningVisibility;
@@ -102,22 +100,14 @@ impl App {
         let items = app_server
             .apply_older_history_page(thread_id, cursor, page, &mut turns)
             .await?;
-        let hidden_item_ids = hidden_review_item_ids(&turns);
         let visibility = if self.config.show_raw_agent_reasoning {
             RawReasoningVisibility::Visible
         } else {
             RawReasoningVisibility::Hidden
         };
         let width = tui.terminal.last_known_screen_size.width;
-        self.remove_hidden_review_cells(tui, &hidden_item_ids);
-        let cells = self.project_older_history_cells(
-            items,
-            &turns,
-            &hidden_item_ids,
-            thread_id,
-            &cwd,
-            visibility,
-        );
+        // Merge-safety anchor: older pages retain inputs without native Review-only filtering.
+        let cells = self.project_older_history_cells(items, &turns, thread_id, &cwd, visibility);
         let inserted = self.prepend_older_transcript_cells(cells);
         self.transcript_view
             .history_loaded(&self.transcript_cells, inserted.clone());
@@ -145,94 +135,24 @@ impl App {
         Ok(())
     }
 
-    // Merge-safety anchor: remove only exact turn/item sources; identical content is not identity.
-    /// Remove prompts revealed as internal review input by an older page's review marker.
-    fn remove_hidden_review_cells(
-        &mut self,
-        tui: &mut tui::Tui,
-        hidden_item_ids: &HashSet<(&str, &str)>,
-    ) {
-        if hidden_item_ids.is_empty() {
-            return;
-        }
-        let indices = self
-            .transcript_cells
-            .iter()
-            .enumerate()
-            .rev()
-            .filter_map(|(index, cell)| {
-                let user_cell = cell.as_any().downcast_ref::<UserHistoryCell>()?;
-                user_cell
-                    .source
-                    .as_ref()
-                    .is_some_and(|(turn_id, item_id)| {
-                        hidden_item_ids.contains(&(turn_id.as_str(), item_id.as_str()))
-                    })
-                    .then_some(index)
-            })
-            .collect::<Vec<_>>();
-        if indices.is_empty() {
-            return;
-        }
-        if self.backtrack.overlay_preview_active {
-            let selected_index = crate::app_backtrack::nth_user_position(
-                &self.transcript_cells,
-                self.backtrack.nth_user_message,
-            );
-            if selected_index.is_some_and(|selected| indices.contains(&selected)) {
-                self.cancel_transcript_browsing(tui);
-            } else {
-                let removed_visible_users = indices
-                    .iter()
-                    .filter(|&&index| {
-                        selected_index.is_some_and(|selected| index < selected)
-                            && crate::app_backtrack::user_count(std::slice::from_ref(
-                                &self.transcript_cells[index],
-                            )) != 0
-                    })
-                    .count();
-                self.backtrack.nth_user_message = self
-                    .backtrack
-                    .nth_user_message
-                    .saturating_sub(removed_visible_users);
-            }
-        }
-        for index in indices {
-            self.transcript_cells.remove(index);
-        }
-        self.native_history.retain(&self.transcript_cells);
-        self.transcript_view.restart_search();
-        self.transcript_view
-            .history_loaded(&self.transcript_cells, 0..0);
-        if let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut() {
-            overlay.replace_cells(self.transcript_cells.clone());
-        }
-    }
-
     /// Project successful turn completion metadata after the corresponding page's final item.
     fn project_older_history_cells(
         &mut self,
         items: Vec<(String, ThreadItemPayload)>,
         turns: &[Turn],
-        hidden_item_ids: &HashSet<(&str, &str)>,
         thread_id: ThreadId,
         cwd: &AbsolutePathBuf,
         visibility: RawReasoningVisibility,
     ) -> Vec<Arc<dyn HistoryCell>> {
         let mut cells = Vec::new();
         for (items, completed_turn) in completion::group_completed_turn_items(items, turns) {
-            // Internal prompts stay invisible, but still separate adjacent tool groups.
-            for visible in items
-                .split(|(turn_id, item)| hidden_item_ids.contains(&(turn_id.as_str(), item.id())))
-            {
-                cells.extend(thread_items_with_turns_to_transcript_cells(
-                    Some(thread_id),
-                    cwd,
-                    visible.iter().cloned(),
-                    visibility,
-                    Some(&self.config),
-                ));
-            }
+            cells.extend(thread_items_with_turns_to_transcript_cells(
+                Some(thread_id),
+                cwd,
+                items,
+                visibility,
+                Some(&self.config),
+            ));
             if let Some(turn) = completed_turn
                 && let Some(completion) = self
                     .chat_widget
@@ -354,33 +274,6 @@ impl App {
         }
         tui.frame_requester().schedule_frame();
     }
-}
-
-/// Classify internal review prompts across page boundaries before rendering any older items.
-fn hidden_review_item_ids(turns: &[Turn]) -> HashSet<(&str, &str)> {
-    let mut hidden = HashSet::new();
-    let mut review_mode = false;
-    for (index, turn) in turns.iter().enumerate() {
-        let hidden_nested_review_turn = index
-            .checked_sub(/*rhs*/ 1)
-            .and_then(|previous| turns.get(previous))
-            .is_some_and(|previous| {
-                crate::app_backtrack::is_hidden_nested_review_turn(previous, turn)
-            });
-        for item in &turn.items {
-            match &item.payload {
-                ThreadItemPayload::EnteredReviewMode { .. } => review_mode = true,
-                ThreadItemPayload::ExitedReviewMode { .. } => review_mode = false,
-                ThreadItemPayload::UserMessage { .. }
-                    if review_mode || hidden_nested_review_turn =>
-                {
-                    hidden.insert((turn.id.as_str(), item.id()));
-                }
-                _ => {}
-            }
-        }
-    }
-    hidden
 }
 
 /// Preserve events received while the request was in flight and deduplicate overlapping pages.

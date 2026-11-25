@@ -9,7 +9,6 @@ use codex_app_server_protocol::ApprovalsReviewer as AppServerApprovalsReviewer;
 use codex_app_server_protocol::ThreadSettings;
 use codex_app_server_protocol::ThreadSettingsUpdateParams;
 use codex_protocol::ThreadId;
-use codex_protocol::config_types::ModeKind;
 use codex_protocol::models::PermissionProfile;
 
 impl App {
@@ -91,21 +90,6 @@ impl App {
         })
     }
 
-    pub(super) async fn sync_active_thread_plan_mode_reasoning_setting(
-        &mut self,
-        app_server: &mut AppServerSession,
-    ) {
-        let Some(thread_id) = self.active_thread_id else {
-            return;
-        };
-        let params = ThreadSettingsUpdateParams {
-            thread_id: thread_id.to_string(),
-            collaboration_mode: Some(self.chat_widget.effective_collaboration_mode()),
-            ..ThreadSettingsUpdateParams::default()
-        };
-        self.send_thread_settings_update(app_server, params).await;
-    }
-
     pub(super) async fn sync_override_turn_context_settings(
         &mut self,
         app_server: &mut AppServerSession,
@@ -174,10 +158,7 @@ impl App {
         thread_id: ThreadId,
         model: &str,
         effort: &Option<codex_protocol::openai_models::ReasoningEffort>,
-        plan_effort: Option<&Option<codex_protocol::openai_models::ReasoningEffort>>,
     ) {
-        let configured_plan_effort = self.config.plan_mode_reasoning_effort.as_ref();
-        let plan_mask = crate::collaboration_modes::plan_mask(self.model_catalog.as_ref());
         let update = |session: &mut ThreadSessionState| {
             session.model = model.to_string();
             session.reasoning_effort = effort.clone();
@@ -191,13 +172,7 @@ impl App {
             update(session);
         }
         if let Some(input) = self.agents_overview.input_states.get_mut(&thread_id) {
-            input.apply_confirmed_model_selection(
-                model,
-                effort,
-                plan_effort,
-                configured_plan_effort,
-                plan_mask.as_ref(),
-            );
+            input.apply_confirmed_model_selection(model, effort);
         }
         if let Some(channel) = self.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
@@ -205,13 +180,7 @@ impl App {
                 update(session);
             }
             if let Some(input) = store.input_state.as_mut() {
-                input.apply_confirmed_model_selection(
-                    model,
-                    effort,
-                    plan_effort,
-                    configured_plan_effort,
-                    plan_mask.as_ref(),
-                );
+                input.apply_confirmed_model_selection(model, effort);
             }
         }
     }
@@ -253,10 +222,8 @@ impl App {
 }
 
 fn apply_thread_settings_to_session(session: &mut ThreadSessionState, settings: &ThreadSettings) {
-    if settings.collaboration_mode.mode == ModeKind::Default {
-        session.model = settings.model.clone();
-        session.reasoning_effort = settings.effort.clone();
-    }
+    session.model = settings.model.clone();
+    session.reasoning_effort = settings.effort.clone();
     session.model_provider_id = settings.model_provider.clone();
     session.service_tier = settings.service_tier.clone();
     session.approval_policy = settings.approval_policy;

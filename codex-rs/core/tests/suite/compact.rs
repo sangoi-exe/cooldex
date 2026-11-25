@@ -5483,6 +5483,7 @@ async fn auto_compact_allows_multiple_attempts_when_interleaved_with_other_turn_
     );
 }
 
+// Merge-safety anchor: frozen Default-mode settings survive an in-flight effort update and cold resume.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -5543,12 +5544,12 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         &test.codex,
         ThreadSettingsOverrides {
             collaboration_mode: Some(CollaborationMode {
-                mode: ModeKind::Plan,
+                mode: ModeKind::Default,
                 settings: Settings {
                     model: test.session_configured.model.clone(),
-                    reasoning_effort: test.config.model_reasoning_effort.clone(),
+                    reasoning_effort: Some(ReasoningEffort::Low),
                     developer_instructions: Some(
-                        "Preserve the compaction's plan instructions.".into(),
+                        "Preserve the compaction's current instructions.".into(),
                     ),
                 },
             }),
@@ -5558,6 +5559,10 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
     .await?;
     // The resumed turn retains its frozen settings, even after an in-flight update.
     let expected_settings = test.codex.thread_settings_snapshot().await;
+    assert_eq!(
+        expected_settings.reasoning_effort,
+        Some(ReasoningEffort::Low)
+    );
     let codex_core::TurnInputSubmission::Started { turn_id, .. } = test
         .codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
@@ -5581,6 +5586,10 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         },
     )
     .await?;
+    assert_eq!(
+        test.codex.thread_settings_snapshot().await.reasoning_effort,
+        Some(ReasoningEffort::High)
+    );
     test.codex.checkpoint_thread_settings().await?;
     test.codex
         .submit(Op::UserInputAnswer {

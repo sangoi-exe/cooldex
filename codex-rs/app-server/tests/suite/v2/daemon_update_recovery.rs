@@ -462,7 +462,6 @@ async fn assert_still_running(server: &mut Child, message: &str) {
 }
 
 #[test_case::test_case("running")]
-#[test_case::test_case("plan")]
 #[test_case::test_case("read_only")]
 #[test_case::test_case("stricter_config")]
 #[test_case::test_case("different_environment")]
@@ -499,7 +498,6 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
         .and_then(|environments| environments.first())
         .cloned();
     let id = thread.thread.id;
-    let mode = if outcome == "plan" { "plan" } else { "default" };
     let schema = json!({"type":"object","properties":{},"additionalProperties":false});
     let turn = request(
         &mut client,
@@ -512,7 +510,7 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
                 "stricter_config" => json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":false,"excludeSlashTmp":false}),
                 _ => serde_json::Value::Null,
             },
-            "collaborationMode":{"mode":mode,"settings":{"model":"mock-model","reasoning_effort":null,"developer_instructions":null}}
+            "collaborationMode":{"mode":"default","settings":{"model":"mock-model","reasoning_effort":null,"developer_instructions":null}}
         }),
     )
     .await?;
@@ -555,7 +553,6 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
             wait_for_requests(&mock, /*count*/ 2).await?;
         }
         "running"
-        | "plan"
         | "read_only"
         | "stricter_config"
         | "different_environment"
@@ -643,7 +640,7 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
         daemon_recovery::write_snapshot(&path, &snapshot)?;
     }
     let mut successor = spawn_server(home.path(), &socket)?;
-    if !matches!(outcome, "running" | "plan" | "read_only") {
+    if !matches!(outcome, "running" | "read_only") {
         let mut client = connect_default_daemon_client(&socket).await?;
         timeout(DEFAULT_READ_TIMEOUT, async {
             loop {
@@ -750,9 +747,8 @@ async fn managed_shutdown_records_interrupted_turn(outcome: &str) -> Result<()> 
         .rsplit("<collaboration_mode>")
         .next()
         .context("collaboration instructions")?;
-    assert_eq!(
-        collaboration.contains("# Plan Mode"),
-        mode == "plan",
+    assert!(
+        collaboration.contains("# Collaboration Mode: Default"),
         "{input}"
     );
     successor.kill().await?;

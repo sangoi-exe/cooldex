@@ -246,27 +246,15 @@ async fn resume(test: &TestCodex, thread: &CodexThread) -> Result<Arc<CodexThrea
         .thread)
 }
 
-#[test_case("question", ModeKind::Default, ""; "server message id")]
-#[test_case("", ModeKind::Default, ""; "generated message id")]
-#[test_case("question", ModeKind::Plan, ""; "plan with server message id")]
-#[test_case("", ModeKind::Plan, ""; "plan with generated message id")]
-#[test_case("question", ModeKind::Plan, "Here is the plan:\n"; "text and plan share one order")]
+// Merge-safety anchor: retain ordinary streamed-question context without Plan-mode output.
+#[test_case("question"; "server message id")]
+#[test_case(""; "generated message id")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn streamed_question_precedes_reply_across_resume(
-    message_id: &str,
-    mode: ModeKind,
-    preamble: &str,
-) -> Result<()> {
+async fn streamed_question_precedes_reply_across_resume(message_id: &str) -> Result<()> {
     skip_if_no_network!(Ok(()));
     const INITIAL: &str = "Prepare the deployment. Staging only.";
     const QUESTION: &str = "Deploy abc123?";
     const ANSWER: &str = "Yes.";
-    let (prefix, suffix) = if mode == ModeKind::Plan {
-        (format!("{preamble}<proposed_plan>\n"), "\n</proposed_plan>")
-    } else {
-        (String::new(), "")
-    };
-    let question = format!("{prefix}{QUESTION}{suffix}");
     let (release, gate) = oneshot::channel();
     let (server, _completions) = start_streaming_sse_server(vec![
         vec![
@@ -275,15 +263,15 @@ async fn streamed_question_precedes_reply_across_resume(
                 body: sse(vec![
                     ev_response_created("question-response"),
                     ev_message_item_added(message_id, ""),
-                    ev_output_text_delta(&format!("{prefix}Deploy ")),
+                    ev_output_text_delta("Deploy "),
                     ev_output_text_delta("abc123?"),
-                    ev_output_text_delta(suffix),
+                    ev_output_text_delta(""),
                 ]),
             },
             StreamingSseChunk {
                 gate: Some(gate),
                 body: sse(vec![
-                    ev_assistant_message(message_id, &question),
+                    ev_assistant_message(message_id, QUESTION),
                     ev_completed("question-response"),
                 ]),
             },
@@ -318,7 +306,7 @@ async fn streamed_question_precedes_reply_across_resume(
             }])
             .with_thread_settings(ThreadSettingsOverrides {
                 collaboration_mode: Some(CollaborationMode {
-                    mode,
+                    mode: ModeKind::Default,
                     settings: Settings {
                         model: test.session_configured.model.clone(),
                         reasoning_effort: None,
@@ -331,7 +319,6 @@ async fn streamed_question_precedes_reply_across_resume(
         .await?;
     wait_for_event(&test.codex, |event| match event {
         EventMsg::AgentMessageContentDelta(delta) => delta.delta.contains("abc123?"),
-        EventMsg::PlanDelta(delta) => delta.delta.contains("abc123?"),
         _ => false,
     })
     .await;
@@ -367,11 +354,7 @@ async fn streamed_question_precedes_reply_across_resume(
             .collect::<Vec<_>>(),
         vec![
             (RetainedContextOrder::Local(0), "user", INITIAL),
-            (
-                RetainedContextOrder::Local(1),
-                "assistant",
-                question.as_str()
-            ),
+            (RetainedContextOrder::Local(1), "assistant", QUESTION),
             (RetainedContextOrder::Local(2), "user", ANSWER),
         ],
     );

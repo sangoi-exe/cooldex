@@ -312,20 +312,6 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
-        const REVIEW_STEER_UNAVAILABLE_MESSAGE: &str = "Steer messages aren't supported during code review. Press Ctrl+C now to cancel the review.";
-
-        if self.chat_keymap.interrupt_turn.is_pressed(key_event)
-            && self.review.is_review_mode
-            && (!self.input_queue.pending_steers.is_empty()
-                || !self.input_queue.rejected_steers_queue.is_empty())
-            && self.bottom_pane.is_task_running()
-            && self.bottom_pane.no_modal_or_popup_active()
-            && !self.should_handle_vim_insert_escape(key_event)
-        {
-            self.add_warning_message(REVIEW_STEER_UNAVAILABLE_MESSAGE.to_string());
-            return KeyEventAction::None;
-        }
-
         if self.chat_keymap.interrupt_turn.is_pressed(key_event)
             && !self.input_queue.pending_steers.is_empty()
             && self.bottom_pane.is_task_running()
@@ -345,42 +331,23 @@ impl ChatWidget {
             return KeyEventAction::None;
         }
 
-        match key_event {
-            KeyEvent {
-                code: KeyCode::BackTab,
-                kind: KeyEventKind::Press,
-                ..
-            } if self.collaboration_modes_enabled()
-                && !self.bottom_pane.is_task_running()
-                && self.bottom_pane.no_modal_or_popup_active() =>
-            {
-                if self.blocks_direct_input {
-                    self.add_error_message(PARENT_OWNED_INPUT_MESSAGE.to_string());
-                } else {
-                    self.cycle_collaboration_mode();
-                }
-            }
-            _ => {
-                let had_modal_or_popup = !self.bottom_pane.no_modal_or_popup_active();
-                let should_pause_active_goal =
-                    self.bottom_pane.should_interrupt_running_task(key_event);
-                let input_result = self
-                    .bottom_pane
-                    .handle_key_event_with_activation_key(key_event, activation_key);
-                if matches!(
-                    input_result,
-                    InputResult::None | InputResult::ParentOwnedInputBlocked
-                ) {
-                    self.refresh_startup_recovery();
-                }
-                crate::startup_recovery::submitted(&input_result);
-                self.sync_backend_banner_view();
-                if should_pause_active_goal {
-                    self.pause_active_goal_for_interrupt();
-                }
-                self.handle_composer_input_result(input_result, had_modal_or_popup);
-            }
+        let had_modal_or_popup = !self.bottom_pane.no_modal_or_popup_active();
+        let should_pause_active_goal = self.bottom_pane.should_interrupt_running_task(key_event);
+        let input_result = self
+            .bottom_pane
+            .handle_key_event_with_activation_key(key_event, activation_key);
+        if matches!(
+            input_result,
+            InputResult::None | InputResult::ParentOwnedInputBlocked
+        ) {
+            self.refresh_startup_recovery();
         }
+        crate::startup_recovery::submitted(&input_result);
+        self.sync_backend_banner_view();
+        if should_pause_active_goal {
+            self.pause_active_goal_for_interrupt();
+        }
+        self.handle_composer_input_result(input_result, had_modal_or_popup);
         KeyEventAction::None
     }
 
@@ -760,9 +727,8 @@ impl ChatWidget {
         self.bottom_pane.show_quit_shortcut_hint(key);
     }
 
-    // Review mode counts as cancellable work so Ctrl+C interrupts instead of quitting.
     fn is_cancellable_work_active(&self) -> bool {
-        self.bottom_pane.is_task_running() || self.review.is_review_mode
+        self.bottom_pane.is_task_running()
     }
 
     pub(crate) fn is_agent_turn_running(&self) -> bool {

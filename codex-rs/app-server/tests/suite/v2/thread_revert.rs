@@ -1263,7 +1263,9 @@ async fn thread_revert_interrupts_active_turn_and_keeps_thread_loaded() -> Resul
         create_final_assistant_message_sse_response("third")?,
     ])
     .await;
-    MockResponsesConfig::new(&server.uri()).write(home.path())?;
+    MockResponsesConfig::new(&server.uri())
+        .enable_feature(Feature::DefaultModeRequestUserInput)
+        .write(home.path())?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(home.path())
         .build()
@@ -1297,7 +1299,7 @@ async fn thread_revert_interrupts_active_turn_and_keeps_thread_loaded() -> Resul
                     text_elements: Vec::new(),
                 }],
                 collaboration_mode: Some(CollaborationMode {
-                    mode: ModeKind::Plan,
+                    mode: ModeKind::Default,
                     settings: Settings {
                         model: "mock-model".to_string(),
                         reasoning_effort: Some(ReasoningEffort::Medium),

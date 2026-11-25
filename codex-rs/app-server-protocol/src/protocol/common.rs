@@ -1148,12 +1148,7 @@ client_request_definitions! {
         serialization: None,
         response: v2::ThreadRealtimeListVoicesResponse,
     },
-    ReviewStart => "review/start" {
-        params: v2::ReviewStartParams,
-        serialization: thread_id(params.thread_id),
-        response: v2::ReviewStartResponse,
-    },
-
+    // Merge-safety anchor: native review/start is not a client request.
     ModelList => "model/list" {
         params: v2::ModelListParams,
         serialization: None,
@@ -2043,9 +2038,8 @@ server_notification_definitions! {
     RawResponseItemCompleted => "rawResponseItem/completed" (v2::RawResponseItemCompletedNotification),
     /// This event is internal-only. Used by clients that need exact upstream usage.
     RawResponseCompleted => "rawResponse/completed" (v2::RawResponseCompletedNotification),
+    // Merge-safety anchor: checklist updates remain above, but proposed-plan item deltas are retired.
     AgentMessageDelta => "item/agentMessage/delta" (v2::AgentMessageDeltaNotification),
-    /// EXPERIMENTAL - proposed plan streaming deltas for plan items.
-    PlanDelta => "item/plan/delta" (v2::PlanDeltaNotification),
     /// Stream base64-encoded stdout/stderr chunks for a running `command/exec` session.
     CommandExecOutputDelta => "command/exec/outputDelta" (v2::CommandExecOutputDeltaNotification),
     /// Stream base64-encoded stdout/stderr chunks for a running `process/spawn` session.
@@ -3799,6 +3793,18 @@ mod tests {
             serde_json::to_value(&request)?,
         );
         Ok(())
+    }
+
+    #[test]
+    fn native_review_start_is_not_a_client_request() {
+        assert!(
+            serde_json::from_value::<ClientRequest>(json!({
+                "method": "review/start",
+                "id": 7,
+                "params": {"threadId": "thread-1", "target": {"type": "uncommittedChanges"}}
+            }))
+            .is_err()
+        );
     }
 
     #[test]

@@ -92,7 +92,6 @@ const ROOTS: &[&str] = &[
     "notify",
     "orchestrator",
     "personality",
-    "plan_mode_reasoning_effort",
     "post_compact_recovery_instructions",
     "profile",
     "profiles",
@@ -100,7 +99,6 @@ const ROOTS: &[&str] = &[
     "project_doc_max_bytes",
     "project_root_markers",
     "responses_api_metadata",
-    "review_model",
     "sandbox_mode",
     "sandbox_workspace_write",
     "service_tier",
@@ -232,9 +230,6 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
             "example-model",
             "Omission leaves model selection to the client or model catalog.",
         )?,
-        ["review_model"] => excluded(
-            "Native review is retired; the legacy value remains readable but has no runtime effect.",
-        ),
         ["model_auto_compact_token_limit"] => commented(
             100_000_i64,
             "Omission allows the selected model to supply its compaction limit.",
@@ -253,7 +248,7 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
             OPENAI_PROVIDER_ID,
             "Omission permits provider selection by the client and managed requirements.",
         )?,
-        ["model_reasoning_effort" | "plan_mode_reasoning_effort"] => commented(
+        ["model_reasoning_effort"] => commented(
             ReasoningEffort::Medium,
             "Omission permits model or collaboration-mode reasoning defaults.",
         )?,
@@ -505,41 +500,6 @@ mod tests {
             })
             .expect("runtime candidate must be classified")
             .1
-    }
-
-    #[test]
-    fn legacy_review_model_is_preserved_without_being_suggested() -> anyhow::Result<()> {
-        let file = codex_config::AbsolutePathBuf::from_absolute_path("/virtual/codex/config.toml")?;
-        let layer = codex_config::ConfigLayerEntry::new(
-            codex_config::ConfigLayerSource::User {
-                file: file.clone(),
-                profile: None,
-            },
-            toml::Value::Table(Default::default()),
-        );
-        let stack = codex_config::ConfigLayerStack::new(
-            vec![layer],
-            Default::default(),
-            Default::default(),
-        )?;
-
-        let empty = super::super::update_global_config("", &stack, &file)?;
-        assert!(!empty.contains("review_model"));
-
-        let updated = super::super::update_global_config(
-            "review_model = \"legacy-model\" # retained\n",
-            &stack,
-            &file,
-        )?;
-        let parsed: ConfigToml = toml::from_str(&updated)?;
-        assert_eq!(parsed.review_model.as_deref(), Some("legacy-model"));
-        assert!(updated.contains("# retained"));
-        assert_eq!(
-            serde_json::to_value(&parsed)?["review_model"].as_str(),
-            Some("legacy-model")
-        );
-        assert!(toml::from_str::<ConfigToml>("review_model = 7").is_err());
-        Ok(())
     }
 
     #[test]

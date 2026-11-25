@@ -66,7 +66,6 @@ use codex_app_server_protocol::AskForApproval;
 use codex_config::types::ApprovalsReviewer;
 use codex_features::Feature;
 use codex_plugin::PluginCapabilitySummary;
-use codex_protocol::config_types::CollaborationModeMask;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_realtime_webrtc::StartedRealtimeWebrtcSession;
 
@@ -299,7 +298,6 @@ pub(crate) struct AgentPickerThreadRefresh {
 #[derive(Debug)]
 pub(crate) enum CapturedSideStream {
     Answer(Arc<crate::history_cell::AgentMarkdownCell>),
-    Plan(Arc<crate::history_cell::ProposedPlanCell>),
 }
 
 /// Presentation retained alongside the transcript while its composer is inactive.
@@ -688,14 +686,6 @@ pub(crate) enum AppEvent {
     /// Re-render the transcript using the selected scrollback rendering mode.
     RawOutputModeChanged {
         enabled: bool,
-    },
-
-    /// Clear the current context, start a fresh session, and submit an initial user message.
-    ///
-    /// This is the Plan Mode handoff path: the previous thread remains resumable, but the model
-    /// sees only the explicit prompt carried in `text` once the new session is configured.
-    ClearUiAndSubmitUserMessage {
-        text: String,
     },
 
     /// Open the resume picker inside the running TUI session.
@@ -1276,13 +1266,6 @@ pub(crate) enum AppEvent {
         deferred_history_cell: Option<Box<dyn HistoryCell>>,
     },
 
-    /// Replace the contiguous run of streaming `ProposedPlanStreamCell`s at the
-    /// end of the transcript with a single source-backed `ProposedPlanCell`.
-    ///
-    /// Emitted by `ChatWidget::on_plan_item_completed` after plan stream
-    /// finalization.
-    ConsolidateProposedPlan(String),
-
     StartCommitAnimation,
     StopCommitAnimation,
 
@@ -1300,12 +1283,6 @@ pub(crate) enum AppEvent {
 
     /// Apply a model-picker selection to the active conversation and saved local defaults.
     ApplyModelSelection {
-        model: String,
-        effort: Option<ReasoningEffort>,
-    },
-
-    /// Merge-safety anchor: All modes is one confirmed model choice, not separate eager saves.
-    ApplyAllModesModelSelection {
         model: String,
         effort: Option<ReasoningEffort>,
     },
@@ -1456,12 +1433,6 @@ pub(crate) enum AppEvent {
         effort: ReasoningEffort,
     },
 
-    /// Open the Plan-mode reasoning scope prompt for the selected model/effort.
-    OpenPlanReasoningScopePrompt {
-        model: String,
-        effort: Option<ReasoningEffort>,
-    },
-
     /// Open the full model picker (non-auto models).
     OpenAllModelsPopup,
 
@@ -1570,14 +1541,8 @@ pub(crate) enum AppEvent {
     /// Update whether the rate limit switch prompt has been acknowledged for the session.
     UpdateRateLimitSwitchPromptHidden(bool),
 
-    /// Update the Plan-mode-specific reasoning effort in memory.
-    UpdatePlanModeReasoningEffort(Option<ReasoningEffort>),
-
     /// Persist the acknowledgement flag for the rate limit switch prompt.
     PersistRateLimitSwitchPromptHidden,
-
-    /// Persist the Plan-mode-specific reasoning effort.
-    PersistPlanModeReasoningEffort(Option<ReasoningEffort>),
 
     /// Persist the acknowledgement flag for the model migration prompt.
     PersistModelMigrationPromptAcknowledged {
@@ -1644,12 +1609,6 @@ pub(crate) enum AppEvent {
     /// Resolve an inline permission profile after any app-owned platform preflight.
     ResolvePermissionProfile {
         profile_id: String,
-    },
-
-    /// Submit a user message with an explicit collaboration mask.
-    SubmitUserMessageWithMode {
-        text: String,
-        collaboration_mode: CollaborationModeMask,
     },
 
     /// Open the approval popup.

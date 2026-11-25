@@ -298,7 +298,7 @@ fn positioned_finish_preserves_full_replay_turns_births_and_start_indexes() {
 }
 
 #[test]
-fn actual_handlers_keep_first_id_source_when_generated_and_source_ids_collide() {
+fn actual_handlers_keep_generated_id_source_when_source_id_collides() {
     let mut generated_first = ThreadHistoryBuilder::new();
     generated_first.handle_event(
         &EventMsg::UserMessage(UserMessageEvent {
@@ -316,28 +316,6 @@ fn actual_handlers_keep_first_id_source_when_generated_and_source_ids_collide() 
     let generated_first = generated_first.active_turn_snapshot_with_births().unwrap();
     assert_eq!(generated_first.turn.items[0].id(), "item-1");
     assert_eq!(generated_first.item_provenance, [generated(birth(1))]);
-
-    let mut source_first = ThreadHistoryBuilder::new();
-    source_first.handle_event(
-        &EventMsg::WebSearchBegin(WebSearchBeginEvent {
-            call_id: "item-1".into(),
-        }),
-        birth(3),
-    );
-    source_first.handle_event(
-        &EventMsg::EnteredReviewMode(EnteredReviewModeEvent {
-            target: ReviewTarget::Custom {
-                instructions: "review".into(),
-            },
-            user_facing_hint: None,
-            turn_id: None,
-            item_id: None,
-        }),
-        birth(4),
-    );
-    let source_first = source_first.active_turn_snapshot_with_births().unwrap();
-    assert_eq!(source_first.turn.items[0].id(), "item-1");
-    assert_eq!(source_first.item_provenance, [source(birth(3))]);
 }
 
 #[test]
@@ -369,44 +347,6 @@ fn legacy_idless_handlers_mark_created_slots_as_reducer_generated() {
         assert_eq!(snapshot.turn.items[0].id(), "item-1");
         assert_eq!(snapshot.item_provenance, [generated(birth(1))]);
     }
-}
-
-#[test]
-fn review_mode_records_explicit_and_generated_id_sources() {
-    let mut builder = ThreadHistoryBuilder::new();
-    builder.handle_event(
-        &EventMsg::EnteredReviewMode(EnteredReviewModeEvent {
-            target: ReviewTarget::Custom {
-                instructions: "review".into(),
-            },
-            user_facing_hint: None,
-            turn_id: Some("turn".into()),
-            item_id: Some("source-review".into()),
-        }),
-        birth(1),
-    );
-    builder.handle_event(
-        &EventMsg::ExitedReviewMode(ExitedReviewModeEvent {
-            turn_id: Some("turn".into()),
-            item_id: None,
-            review_output: None,
-        }),
-        birth(2),
-    );
-    let snapshot = builder.active_turn_snapshot_with_births().unwrap();
-    assert_eq!(
-        snapshot
-            .turn
-            .items
-            .iter()
-            .map(|item| item.id())
-            .collect::<Vec<_>>(),
-        ["source-review", "item-1"]
-    );
-    assert_eq!(
-        snapshot.item_provenance,
-        [source(birth(1)), generated(birth(2))]
-    );
 }
 
 #[test]

@@ -366,7 +366,7 @@ pub(super) fn sample_turn_resolved_config(
         guardian_v2_enabled: false,
         multi_agent_version: codex_protocol::protocol::MultiAgentVersion::Disabled,
         sandbox_network_access: true,
-        collaboration_mode: ModeKind::Plan,
+        collaboration_mode: ModeKind::Default,
         personality: None,
         workspace_kind: None,
         is_first_turn: true,

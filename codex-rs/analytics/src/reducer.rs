@@ -551,12 +551,9 @@ impl TurnToolCounts {
             | ThreadItemPayload::HookPrompt { .. }
             | ThreadItemPayload::AgentMessage { .. }
             | ThreadItemPayload::FunctionCallOutput { .. }
-            | ThreadItemPayload::Plan { .. }
             | ThreadItemPayload::Reasoning { .. }
             | ThreadItemPayload::ImageView { .. }
             | ThreadItemPayload::Sleep(_)
-            | ThreadItemPayload::EnteredReviewMode { .. }
-            | ThreadItemPayload::ExitedReviewMode { .. }
             | ThreadItemPayload::ContextCompaction { .. } => return,
         }
         self.total += 1;
@@ -2872,13 +2869,10 @@ pub(crate) fn tracked_tool_item_id(item: &ThreadItemPayload) -> Option<&str> {
         | ThreadItemPayload::HookPrompt { .. }
         | ThreadItemPayload::AgentMessage { .. }
         | ThreadItemPayload::FunctionCallOutput { .. }
-        | ThreadItemPayload::Plan { .. }
         | ThreadItemPayload::Reasoning { .. }
         | ThreadItemPayload::SubAgentActivity { .. }
         | ThreadItemPayload::ImageView { .. }
         | ThreadItemPayload::Sleep(_)
-        | ThreadItemPayload::EnteredReviewMode { .. }
-        | ThreadItemPayload::ExitedReviewMode { .. }
         | ThreadItemPayload::ContextCompaction { .. } => None,
     }
 }
@@ -4033,7 +4027,6 @@ fn sandbox_policy_mode(permission_profile: &PermissionProfile, cwd: &Path) -> &'
 
 fn collaboration_mode_mode(mode: ModeKind) -> &'static str {
     match mode {
-        ModeKind::Plan => "plan",
         ModeKind::Default => "default",
     }
 }

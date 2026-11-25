@@ -18,7 +18,6 @@ fn props() -> FooterProps {
         esc_backtrack_hint: false,
         is_task_running: true,
         queue_submissions: false,
-        collaboration_modes_enabled: true,
         is_wsl: false,
         quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
         status_line_value: None,
@@ -49,8 +48,6 @@ fn snapshot(name: &str, width: u16, height: Option<u16>, props: &FooterProps) {
                 frame.area(),
                 frame.buffer_mut(),
                 props,
-                /*collaboration_mode_indicator*/ None,
-                /*show_cycle_hint*/ false,
                 /*show_shortcuts_hint*/ false,
                 /*show_queue_hint*/ false,
             );

@@ -354,8 +354,6 @@ WHERE thread_turns.rollout_end_ordinal IS NULL
         .await
         .map_err(thread_history_error)?;
 
-        // Review turns can persist completed items before their turn lifecycle record. Fill the
-        // summary IDs from those older item rows when the turn row finally arrives.
         sqlx::query(
             r#"
 UPDATE thread_turns
@@ -527,7 +525,6 @@ WHERE thread_id = ?
             }
             | ThreadItemPayload::HookPrompt { .. }
             | ThreadItemPayload::FunctionCallOutput { .. }
-            | ThreadItemPayload::Plan { .. }
             | ThreadItemPayload::Reasoning { .. }
             | ThreadItemPayload::CommandExecution { .. }
             | ThreadItemPayload::FileChange { .. }
@@ -539,8 +536,6 @@ WHERE thread_id = ?
             | ThreadItemPayload::ImageView { .. }
             | ThreadItemPayload::Sleep(_)
             | ThreadItemPayload::ImageGeneration(_)
-            | ThreadItemPayload::EnteredReviewMode { .. }
-            | ThreadItemPayload::ExitedReviewMode { .. }
             | ThreadItemPayload::ContextCompaction { .. } => {}
         }
     }

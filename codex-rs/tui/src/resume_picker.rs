@@ -7544,10 +7544,6 @@ session_picker_view = "dense"
                         delivery: None,
                         questions: None,
                     }),
-                    ThreadItem::untimed(ThreadItemPayload::Plan {
-                        id: String::from("plan-1"),
-                        text: String::from("1. Do the thing"),
-                    }),
                 ],
                 status: codex_app_server_protocol::TurnStatus::Completed,
                 error: None,
@@ -7582,8 +7578,6 @@ session_picker_view = "dense"
 
         assert!(rendered.contains("hello from user"));
         assert!(rendered.contains("hello from assistant"));
-        assert!(rendered.contains("Proposed Plan"));
-        assert!(rendered.contains("Do the thing"));
         insta::assert_snapshot!(rendered.lines().last().unwrap(), @"■ Connection lost");
     }
 

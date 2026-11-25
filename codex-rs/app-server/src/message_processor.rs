@@ -1760,12 +1760,6 @@ impl MessageProcessor {
             ClientRequest::ThreadRealtimeListVoices { params: _, .. } => {
                 self.turn_processor.thread_realtime_list_voices().await
             }
-            ClientRequest::ReviewStart { .. } => {
-                // Merge-safety anchor: native code review refuses before thread lookup, admission, or work.
-                Err(invalid_request(
-                    "native code review is unavailable in Cooldex",
-                ))
-            }
             ClientRequest::McpServerOauthLogin { params, .. } => {
                 // Keep MCP discovery's large future from inflating every request.
                 Box::pin(self.mcp_processor.mcp_server_oauth_login(params)).await

@@ -186,18 +186,27 @@ async fn ephemeral_goal_tools_preserve_specs_but_reject_execution() -> anyhow::R
 }
 
 #[tokio::test]
-async fn goal_tools_hidden_for_review_subagents() -> anyhow::Result<()> {
+async fn goal_tools_are_visible_for_spawned_subagents() -> anyhow::Result<()> {
     let runtime = test_runtime().await?;
     let thread_id = test_thread_id()?;
     let tools = installed_tools_with_start(
         runtime,
         thread_id,
-        SessionSource::SubAgent(SubAgentSource::Review),
+        SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: ThreadId::new(),
+            depth: 1,
+            agent_path: None,
+            agent_nickname: None,
+            agent_role: None,
+        }),
         /*persistent_thread_state_available*/ true,
     )
     .await;
 
-    assert_eq!(Vec::<String>::new(), tool_names(&tools));
+    assert_eq!(
+        vec!["get_goal", "create_goal", "update_goal"],
+        tool_names(&tools)
+    );
     Ok(())
 }
 
@@ -455,7 +464,16 @@ async fn spawned_descendant_usage_exhausts_root_goal_budget_once() -> anyhow::Re
     let child = harness.spawn_child(ThreadId::new()).await?;
     child.start_turn("child-turn", &TokenUsage::default()).await;
     let grandchild = child
-        .spawn_child_with_source(ThreadId::new(), SubAgentSource::Review)
+        .spawn_child_with_source(
+            ThreadId::new(),
+            SubAgentSource::ThreadSpawn {
+                parent_thread_id: ThreadId::from_string(child.thread_store.level_id())?,
+                depth: 2,
+                agent_path: None,
+                agent_nickname: None,
+                agent_role: None,
+            },
+        )
         .await?;
     grandchild
         .start_turn("grandchild-turn", &TokenUsage::default())
@@ -1007,43 +1025,6 @@ async fn usage_limit_budget_limited_goal_accounts_remaining_progress() -> anyhow
         ],
         harness.sink.goal_events()
     );
-    Ok(())
-}
-
-#[tokio::test]
-async fn usage_limit_plan_turn_does_not_stop_goal() -> anyhow::Result<()> {
-    let runtime = test_runtime().await?;
-    let thread_id = test_thread_id()?;
-    seed_thread_metadata(runtime.as_ref(), thread_id).await?;
-    let harness = GoalExtensionHarness::new(runtime.clone(), thread_id).await?;
-
-    let tools = harness.tools();
-    let create_tool = tool_by_name(&tools, "create_goal");
-    create_tool
-        .handle(tool_call(
-            "create_goal",
-            "call-create-goal",
-            json!({ "objective": "ship goal extension backend" }),
-        ))
-        .await?;
-
-    harness
-        .start_turn_with_mode("turn-plan", ModeKind::Plan, &TokenUsage::default())
-        .await;
-    harness.sink.clear();
-    harness
-        .runtime_handle()
-        .usage_limit_active_goal_for_turn("turn-plan")
-        .await
-        .map_err(anyhow::Error::msg)?;
-
-    let goal = runtime
-        .thread_goals()
-        .get_thread_goal(thread_id)
-        .await?
-        .ok_or_else(|| anyhow::anyhow!("goal should exist"))?;
-    assert_eq!(codex_state::ThreadGoalStatus::Active, goal.status);
-    assert_eq!(Vec::<CapturedGoalEvent>::new(), harness.sink.goal_events());
     Ok(())
 }
 
@@ -1803,14 +1784,8 @@ impl GoalExtensionHarness {
     }
 
     async fn start_turn(&self, turn_id: &str, usage: &TokenUsage) {
-        self.start_turn_with_mode(turn_id, ModeKind::Default, usage)
-            .await;
-    }
-
-    async fn start_turn_with_mode(&self, turn_id: &str, mode: ModeKind, usage: &TokenUsage) {
         let turn_store = ExtensionData::new(turn_id);
-        let mut collaboration_mode = default_collaboration_mode();
-        collaboration_mode.mode = mode;
+        let collaboration_mode = default_collaboration_mode();
         for contributor in self.registry.turn_lifecycle_contributors() {
             contributor
                 .on_turn_start(TurnStartInput {

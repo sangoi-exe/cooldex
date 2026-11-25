@@ -31,11 +31,8 @@ impl CollaborationModeState {
         update_plan_enabled: bool,
         custom_model_catalog: bool,
     ) -> Self {
-        let catalog_instructions = match collaboration_mode.mode {
-            ModeKind::Default => messages.default,
-            ModeKind::Plan => messages.plan,
-        }
-        .catalog_override();
+        // Merge-safety anchor: only Default remains; preserve catalog precedence over settings.
+        let catalog_instructions = messages.default.catalog_override();
 
         let instructions = catalog_instructions.map(str::to_string).or_else(|| {
             collaboration_mode
@@ -52,11 +49,11 @@ impl CollaborationModeState {
                 Some(_) => !custom_model_catalog,
                 None => {
                     // Without a catalog override, mode settings may contain a built-in
-                    // preset or custom text. Compare whole strings against bundled presets
+                    // preset or custom text. Compare the whole string against the bundled preset
                     // only to recognize built-in text whose disabled update_plan guidance
                     // we can strip; custom instructions stay unchanged.
                     let bundled = ResolvedModelMessages::bundled().collaboration_modes();
-                    instructions == bundled.default.text() || instructions == bundled.plan.text()
+                    instructions == bundled.default.text()
                 }
             };
             if builtin {

@@ -104,26 +104,6 @@ async fn recovery_refresh_stops_after_submission_or_startup_completion() {
         bind_submission("merged draft", "accepted");
         acknowledged("accepted");
         assert_eq!(take_unsent_text(), None);
-        for submission in [
-            InputResult::CommandWithArgs(
-                crate::slash_command::SlashCommand::Plan,
-                "make a plan".into(),
-                Vec::new(),
-            ),
-            InputResult::Queued {
-                text: "/plan make a plan".into(),
-                text_elements: Vec::new(),
-                action: crate::bottom_pane::QueuedInputAction::ParseSlash,
-                pending_pastes: Vec::new(),
-            },
-        ] {
-            remember(snapshot("/plan make a plan"));
-            handed_off(|| snapshot("/plan make a plan"));
-            submitted(&submission);
-            bind_submission("make a plan", "plan-request");
-            acknowledged("plan-request");
-            assert_eq!(take_unsent_text(), None);
-        }
         handed_off(|| panic!("completed startup must not retain input"));
         refresh_after_handoff(|| panic!("completed startup must not copy edits"));
         assert_eq!(take_unsent_text(), None);

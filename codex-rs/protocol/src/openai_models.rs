@@ -868,10 +868,10 @@ pub struct GranularApprovalMessages {
     pub rejected_categories: Option<String>,
 }
 
+// Merge-safety anchor: catalog collaboration instructions retain Default, not Plan mode.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
 pub struct CollaborationModeMessages {
     pub default: Option<String>,
-    pub plan: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq, TS, JsonSchema)]
@@ -1627,10 +1627,13 @@ mod tests {
                 instructions_template: Some("legacy catalog instructions".to_string()),
                 collaboration_modes: Some(CollaborationModeMessages {
                     default: Some(String::new()),
-                    plan: None,
                 }),
                 ..Default::default()
             }
+        );
+        assert_eq!(
+            serde_json::to_value(&messages).unwrap()["collaboration_modes"],
+            serde_json::json!({"default": ""})
         );
         let roundtripped: ModelMessages = serde_json::from_value(
             serde_json::to_value(&messages).expect("serialize model messages"),
@@ -1818,7 +1821,6 @@ mod tests {
             }),
             collaboration_modes: Some(CollaborationModeMessages {
                 default: Some("default collaboration".to_string()),
-                plan: Some("plan collaboration".to_string()),
             }),
             auto_review: Some(AutoReviewMessages {
                 policy: Some("policy".to_string()),

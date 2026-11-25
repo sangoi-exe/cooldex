@@ -304,10 +304,6 @@ pub enum NotSubmittedReason {
     /// `start_turn_if_idle` yielded to higher-priority trigger-turn mailbox input.
     PendingTriggerTurn,
 
-    /// `start_turn_if_idle` received automatic non-user input for a turn that
-    /// would run in Plan mode.
-    PlanMode,
-
     /// `steer_turn` found no active turn.
     NoActiveTurn,
 

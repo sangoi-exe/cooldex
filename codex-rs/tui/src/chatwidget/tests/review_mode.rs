@@ -1,4 +1,3 @@
-use super::helpers::drain_insert_history_transcript;
 use super::*;
 use codex_app_server_protocol::ImageReference;
 use pretty_assertions::assert_eq;
@@ -101,124 +100,25 @@ async fn interrupted_turn_restores_queued_messages_with_images_and_elements() {
     );
 }
 
-/// Entering review mode uses the hint provided by the review request.
 #[tokio::test]
-async fn entered_review_mode_uses_request_hint() {
-    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    handle_entered_review_mode(&mut chat, "feature branch");
-
-    let cells = drain_insert_history(&mut rx);
-    let banner = lines_to_single_string(cells.last().expect("review banner"));
-    assert_eq!(banner, ">> Code review started: feature branch <<\n");
-    assert!(chat.review.is_review_mode);
-}
-
-/// Entering review mode renders the current changes banner when requested.
-#[tokio::test]
-async fn entered_review_mode_defaults_to_current_changes_banner() {
-    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    handle_entered_review_mode(&mut chat, "current changes");
-
-    let cells = drain_insert_history(&mut rx);
-    let banner = lines_to_single_string(cells.last().expect("review banner"));
-    assert_eq!(banner, ">> Code review started: current changes <<\n");
-    assert!(chat.review.is_review_mode);
-}
-
-#[tokio::test]
-async fn live_review_prompt_item_is_not_rendered() {
-    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    handle_entered_review_mode(&mut chat, "changes against 'main'");
-    let cells = drain_insert_history(&mut rx);
-    assert_eq!(cells.len(), 1);
-    assert!(lines_to_single_string(&cells[0]).contains("Code review started"));
-
-    complete_user_message(
-        &mut chat,
-        "review-prompt",
-        "Review the code changes against the base branch 'main'.",
-    );
-
-    assert!(drain_insert_history(&mut rx).is_empty());
-}
-
-#[tokio::test]
-async fn live_app_server_review_prompt_item_is_not_rendered() {
-    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    let review_mode_item = AppServerThreadItemPayload::EnteredReviewMode {
-        id: "review-start".to_string(),
-        review: "changes against 'main'".to_string(),
-    };
-    chat.handle_server_notification(
-        ServerNotification::ItemStarted(ItemStartedNotification::new(
-            "thread-1".to_string(),
-            "turn-1".to_string(),
-            review_mode_item.clone(),
-            /*started_at_ms*/ 0,
-        )),
-        /*replay_kind*/ None,
-    );
-    let cells = drain_insert_history(&mut rx);
-    assert_eq!(cells.len(), 1);
-    assert!(lines_to_single_string(&cells[0]).contains("Code review started"));
-
-    chat.handle_server_notification(
-        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
-            "thread-1".to_string(),
-            "turn-1".to_string(),
-            review_mode_item,
-            /*started_at_ms*/ None,
-            /*completed_at_ms*/ 0,
-        )),
-        /*replay_kind*/ None,
-    );
-    assert!(drain_insert_history(&mut rx).is_empty());
-
-    chat.handle_server_notification(
-        ServerNotification::ItemCompleted(ItemCompletedNotification::new(
-            "thread-1".to_string(),
-            "turn-1".to_string(),
-            AppServerThreadItemPayload::UserMessage {
-                id: "review-prompt".to_string(),
-                client_id: None,
-                content: vec![AppServerUserInput::Text {
-                    text: "Review the code changes against the base branch 'main'.".to_string(),
-                    text_elements: Vec::new(),
-                }],
-            },
-            /*started_at_ms*/ None,
-            /*completed_at_ms*/ 0,
-        )),
-        /*replay_kind*/ None,
-    );
-
-    assert!(drain_insert_history(&mut rx).is_empty());
-}
-
-#[tokio::test]
-async fn steer_rejection_queues_review_follow_up_before_existing_queued_messages() {
+async fn compact_steer_rejection_queues_follow_up_before_existing_queued_messages() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
     handle_turn_started(&mut chat, "turn-1");
-    handle_entered_review_mode(&mut chat, "feature branch");
     let _ = drain_insert_history(&mut rx);
     chat.input_queue
         .queued_user_messages
         .push_back(UserMessage::from("queued later").into());
 
-    chat.submit_user_message(UserMessage::from("review follow-up one"));
-    chat.submit_user_message(UserMessage::from("review follow-up two"));
+    chat.submit_user_message(UserMessage::from("compact follow-up one"));
+    chat.submit_user_message(UserMessage::from("compact follow-up two"));
 
     assert_eq!(chat.input_queue.pending_steers.len(), 2);
     match next_submit_op(&mut op_rx) {
         Op::UserTurn { items, .. } => assert_eq!(
             items,
             vec![UserInput::Text {
-                text: "review follow-up one".to_string(),
+                text: "compact follow-up one".to_string(),
                 text_elements: Vec::new(),
             }]
         ),
@@ -228,7 +128,7 @@ async fn steer_rejection_queues_review_follow_up_before_existing_queued_messages
         Op::UserTurn { items, .. } => assert_eq!(
             items,
             vec![UserInput::Text {
-                text: "review follow-up two".to_string(),
+                text: "compact follow-up two".to_string(),
                 text_elements: Vec::new(),
             }]
         ),
@@ -237,16 +137,16 @@ async fn steer_rejection_queues_review_follow_up_before_existing_queued_messages
 
     handle_error(
         &mut chat,
-        "cannot steer a review turn",
+        "cannot steer a compact turn",
         Some(CodexErrorInfo::ActiveTurnNotSteerable {
-            turn_kind: NonSteerableTurnKind::Review,
+            turn_kind: NonSteerableTurnKind::Compact,
         }),
     );
     handle_error(
         &mut chat,
-        "cannot steer a review turn",
+        "cannot steer a compact turn",
         Some(CodexErrorInfo::ActiveTurnNotSteerable {
-            turn_kind: NonSteerableTurnKind::Review,
+            turn_kind: NonSteerableTurnKind::Compact,
         }),
     );
 
@@ -254,21 +154,20 @@ async fn steer_rejection_queues_review_follow_up_before_existing_queued_messages
     assert_eq!(
         chat.queued_user_message_texts(),
         vec![
-            "review follow-up one",
-            "review follow-up two",
+            "compact follow-up one",
+            "compact follow-up two",
             "queued later"
         ]
     );
     assert!(drain_insert_history(&mut rx).is_empty());
 
-    handle_exited_review_mode(&mut chat);
     handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
 
     match next_submit_op(&mut op_rx) {
         Op::UserTurn { items, .. } => assert_eq!(
             items,
             vec![UserInput::Text {
-                text: "review follow-up one\nreview follow-up two".to_string(),
+                text: "compact follow-up one\ncompact follow-up two".to_string(),
                 text_elements: Vec::new(),
             }]
         ),
@@ -287,78 +186,6 @@ async fn steer_rejection_queues_review_follow_up_before_existing_queued_messages
         ),
         other => panic!("expected queued draft submit after rejected steers, got {other:?}"),
     }
-}
-
-#[tokio::test]
-async fn esc_with_review_queued_steers_shows_warning_and_does_not_interrupt() {
-    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.thread_id = Some(ThreadId::new());
-    handle_turn_started(&mut chat, "turn-1");
-    handle_entered_review_mode(&mut chat, "feature branch");
-    let _ = drain_insert_history_transcript(&mut rx);
-    chat.input_queue
-        .pending_steers
-        .push_back(pending_steer("review follow-up"));
-    chat.refresh_pending_input_preview();
-
-    chat.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
-
-    assert!(!chat.input_queue.submit_pending_steers_after_interrupt);
-    assert_eq!(chat.input_queue.pending_steers.len(), 1);
-    assert_no_submit_op(&mut op_rx);
-
-    let cells = drain_insert_history_transcript(&mut rx);
-    let last = lines_to_single_string(cells.last().expect("review warning"));
-    assert_chatwidget_snapshot!("review_submission_warning_snapshot", last);
-}
-
-#[tokio::test]
-async fn live_agent_message_renders_during_review_mode() {
-    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    handle_entered_review_mode(&mut chat, "current changes");
-    let _ = drain_insert_history(&mut rx);
-
-    complete_assistant_message(
-        &mut chat,
-        "review-message",
-        "Review progress update",
-        /*phase*/ None,
-    );
-
-    let inserted = drain_insert_history(&mut rx);
-    assert_eq!(inserted.len(), 1);
-    assert!(lines_to_single_string(&inserted[0]).contains("Review progress update"));
-}
-
-/// Exiting review restores the pre-review context window indicator.
-#[tokio::test]
-async fn review_restores_context_window_indicator() {
-    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    let context_window = 13_000;
-    let pre_review_tokens = 12_700; // ~30% remaining after subtracting baseline.
-    let review_tokens = 12_030; // ~97% remaining after subtracting baseline.
-
-    handle_token_count(
-        &mut chat,
-        Some(make_token_info(pre_review_tokens, context_window)),
-    );
-    assert_eq!(chat.bottom_pane.context_window_percent(), Some(30));
-
-    handle_entered_review_mode(&mut chat, "feature branch");
-
-    handle_token_count(
-        &mut chat,
-        Some(make_token_info(review_tokens, context_window)),
-    );
-    assert_eq!(chat.bottom_pane.context_window_percent(), Some(97));
-
-    handle_exited_review_mode(&mut chat);
-    let _ = drain_insert_history(&mut rx);
-
-    assert_eq!(chat.bottom_pane.context_window_percent(), Some(30));
-    assert!(!chat.review.is_review_mode);
 }
 
 #[tokio::test]
@@ -402,7 +229,6 @@ async fn restore_thread_input_state_restores_pending_steers_without_downgrading_
             submit_pending_steers_after_interrupt: false,
             current_collaboration_mode: chat.current_collaboration_mode.clone(),
             active_collaboration_mask: chat.active_collaboration_mask.clone(),
-            plan_mode_reasoning_effort: chat.config.plan_mode_reasoning_effort.clone(),
             status_surface_overrides: StatusSurfaceOverrides::default(),
             task_running: false,
             agent_turn_running: false,
@@ -446,33 +272,6 @@ async fn identical_steer_receipts_only_acknowledge_the_matching_submission() {
         );
         assert_eq!(chat.input_queue.pending_steers, expected);
     }
-}
-
-#[tokio::test]
-async fn steer_enter_queues_while_plan_stream_is_active() {
-    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.thread_id = Some(ThreadId::new());
-    chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-    let plan_mask = collaboration_modes::mask_for_kind(chat.model_catalog.as_ref(), ModeKind::Plan)
-        .expect("expected plan collaboration mask");
-    chat.set_collaboration_mask(plan_mask);
-    chat.on_task_started();
-    chat.on_plan_delta("- Step 1".to_string());
-    let _ = drain_insert_history(&mut rx);
-
-    chat.bottom_pane
-        .set_composer_text("queued submission".to_string(), Vec::new(), Vec::new());
-    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-
-    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Plan);
-    assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
-    assert_eq!(
-        chat.input_queue.queued_user_messages.front().unwrap().text,
-        "queued submission"
-    );
-    assert!(chat.input_queue.pending_steers.is_empty());
-    assert_no_submit_op(&mut op_rx);
-    assert!(drain_insert_history(&mut rx).is_empty());
 }
 
 #[tokio::test]
@@ -1250,80 +1049,4 @@ async fn interrupted_turn_pending_steers_message_snapshot() {
         .find(|line| line.contains("Model interrupted to submit steer instructions."))
         .expect("expected steer interrupt info message to be inserted");
     assert_chatwidget_snapshot!("interrupted_turn_pending_steers_message", info);
-}
-
-#[tokio::test]
-async fn enter_submits_steer_while_review_is_running() {
-    let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.thread_id = Some(ThreadId::new());
-    handle_turn_started(&mut chat, "turn-1");
-
-    handle_entered_review_mode(&mut chat, "current changes");
-    let _ = drain_insert_history(&mut rx);
-
-    chat.bottom_pane.set_composer_text(
-        "Steer submitted while /review was running.".to_string(),
-        Vec::new(),
-        Vec::new(),
-    );
-    chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-
-    assert!(chat.input_queue.queued_user_messages.is_empty());
-    assert_eq!(chat.input_queue.pending_steers.len(), 1);
-    assert_eq!(
-        chat.input_queue
-            .pending_steers
-            .front()
-            .unwrap()
-            .user_message
-            .text,
-        "Steer submitted while /review was running."
-    );
-    match next_submit_op(&mut op_rx) {
-        Op::UserTurn { items, .. } => assert_eq!(
-            items,
-            vec![UserInput::Text {
-                text: "Steer submitted while /review was running.".to_string(),
-                text_elements: Vec::new(),
-            }]
-        ),
-        other => panic!("expected running-turn steer submit, got {other:?}"),
-    }
-    assert!(drain_insert_history(&mut rx).is_empty());
-}
-
-#[tokio::test]
-async fn review_queues_user_messages_snapshot() {
-    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.thread_id = Some(ThreadId::new());
-    handle_turn_started(&mut chat, "turn-1");
-
-    handle_entered_review_mode(&mut chat, "current changes");
-    let _ = drain_insert_history(&mut rx);
-
-    chat.submit_user_message(UserMessage::from(
-        "Steer submitted while /review was running.".to_string(),
-    ));
-    handle_error(
-        &mut chat,
-        "cannot steer a review turn",
-        Some(CodexErrorInfo::ActiveTurnNotSteerable {
-            turn_kind: NonSteerableTurnKind::Review,
-        }),
-    );
-
-    let width: u16 = 80;
-    let height: u16 = 18;
-    let backend = VT100Backend::new(width, height);
-    let mut term = crate::custom_terminal::Terminal::with_options(backend).expect("terminal");
-    let desired_height = chat.desired_height(width).min(height);
-    term.set_viewport_area(Rect::new(0, height - desired_height, width, desired_height));
-    term.draw(|f| {
-        chat.render(f.area(), f.buffer_mut());
-    })
-    .unwrap();
-    assert_chatwidget_snapshot!(
-        "review_queues_user_messages_snapshot",
-        normalize_snapshot_paths(term.backend().vt100().screen().contents())
-    );
 }

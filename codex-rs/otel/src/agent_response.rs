@@ -66,8 +66,7 @@ impl AgentResponseLogger {
             | SessionSource::Unknown => ("main", None),
             SessionSource::Internal(_)
             | SessionSource::SubAgent(
-                SubAgentSource::Review
-                | SubAgentSource::Compact
+                SubAgentSource::Compact
                 | SubAgentSource::MemoryConsolidation
                 | SubAgentSource::Other(_),
             ) => return,
@@ -81,7 +80,7 @@ impl AgentResponseLogger {
                 | ContentItem::InputAudio { .. } => None,
             })
             .collect::<String>();
-        // Keep plan content, stripping memory citations only from the exported copy.
+        // Strip memory citations only from the exported copy.
         let (text, _) = strip_citations(&text);
         if text.trim().is_empty()
             || !self

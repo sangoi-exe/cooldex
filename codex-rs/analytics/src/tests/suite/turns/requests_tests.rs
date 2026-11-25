@@ -83,16 +83,16 @@ fn no_active_turn_steer_error_type() -> AnalyticsJsonRpcError {
     AnalyticsJsonRpcError::TurnSteer(TurnSteerRequestError::NoActiveTurn)
 }
 
-fn non_steerable_review_error() -> JSONRPCErrorError {
+fn non_steerable_compact_error() -> JSONRPCErrorError {
     JSONRPCErrorError {
         code: -32600,
-        message: "cannot steer a review turn".to_string(),
+        message: "cannot steer a compact turn".to_string(),
         data: Some(
             serde_json::to_value(AppServerTurnError {
                 misalignment: None,
-                message: "cannot steer a review turn".to_string(),
+                message: "cannot steer a compact turn".to_string(),
                 codex_error_info: Some(CodexErrorInfo::ActiveTurnNotSteerable {
-                    turn_kind: NonSteerableTurnKind::Review,
+                    turn_kind: NonSteerableTurnKind::Compact,
                 }),
                 additional_details: None,
             })
@@ -101,8 +101,8 @@ fn non_steerable_review_error() -> JSONRPCErrorError {
     }
 }
 
-fn non_steerable_review_error_type() -> AnalyticsJsonRpcError {
-    AnalyticsJsonRpcError::TurnSteer(TurnSteerRequestError::NonSteerableReview)
+fn non_steerable_compact_error_type() -> AnalyticsJsonRpcError {
+    AnalyticsJsonRpcError::TurnSteer(TurnSteerRequestError::NonSteerableCompact)
 }
 
 fn input_too_large_steer_error() -> JSONRPCErrorError {
@@ -312,14 +312,14 @@ async fn rejected_turn_steer_maps_active_turn_not_steerable_error_type() {
     let payload = ingest_rejected_turn_steer(
         &mut reducer,
         &mut out,
-        non_steerable_review_error(),
-        Some(non_steerable_review_error_type()),
+        non_steerable_compact_error(),
+        Some(non_steerable_compact_error_type()),
     )
     .await;
 
     assert_eq!(
         payload["event_params"]["rejection_reason"],
-        json!("non_steerable_review")
+        json!("non_steerable_compact")
     );
 }
 

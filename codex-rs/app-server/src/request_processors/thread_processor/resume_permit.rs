@@ -264,7 +264,7 @@ mod tests {
                 .map_err(|error| anyhow::anyhow!(error.message))?
         );
         changed = meta.meta.clone();
-        changed.source = SessionSource::SubAgent(SubAgentSource::Review);
+        changed.source = SessionSource::SubAgent(SubAgentSource::Compact);
         child.source = changed.source.clone();
         child.parent_thread_id = None;
         assert!(!source_can_share(store, &child));

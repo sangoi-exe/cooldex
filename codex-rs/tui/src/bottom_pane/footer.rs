@@ -31,12 +31,7 @@
 //!    - When the queue hint is active, prefer keeping that queue hint visible,
 //!      even if it means dropping the right-side context earlier; the queue
 //!      hint may also be shortened before it is removed.
-//!    - When the queue hint is not active but the mode cycle hint is applicable,
-//!      drop "? for shortcuts" before dropping "(shift+tab to cycle)".
-//!    - If "(shift+tab to cycle)" cannot fit, also hide the right-side
-//!      context to avoid too many state transitions in quick succession.
-//!    - Finally, try a mode-only line (with and without context), and fall
-//!      back to no left-side footer if nothing can fit.
+//!    - If the remaining hint cannot fit, fall back to no left-side footer.
 //! 3. The composer renders the chosen line, the default `FooterProps` mapping, or no left content.
 pub(crate) mod footer_content;
 
@@ -73,7 +68,6 @@ pub(crate) struct FooterProps {
     pub(crate) esc_backtrack_hint: bool,
     pub(crate) is_task_running: bool,
     pub(crate) queue_submissions: bool,
-    pub(crate) collaboration_modes_enabled: bool,
     pub(crate) is_wsl: bool,
     /// Which key the user must press again to quit.
     ///
@@ -88,11 +82,6 @@ pub(crate) struct FooterProps {
     /// When both this label and the configured status line are available, they are rendered on the
     /// same row separated by ` · `.
     pub(crate) active_agent_label: Option<String>,
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum CollaborationModeIndicator {
-    Plan,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -142,32 +131,6 @@ impl FooterKeyHints {
             reasoning_up: Some(key_hint::alt(KeyCode::Char('.')).into()),
             toggle_voice: Some(key_hint::plain(KeyCode::F(8)).into()),
         }
-    }
-}
-
-impl CollaborationModeIndicator {
-    fn label(self, show_cycle_hint: bool) -> String {
-        let suffix = if show_cycle_hint {
-            format!(
-                " ({} to cycle)",
-                key_hint::shift(KeyCode::Tab).display_label()
-            )
-        } else {
-            String::new()
-        };
-        match self {
-            CollaborationModeIndicator::Plan => format!("Plan mode{suffix}"),
-        }
-    }
-
-    fn styled_line(self, show_cycle_hint: bool) -> Line<'static> {
-        let mut line = Line::from(self.label(/*show_cycle_hint*/ false).magenta());
-        if show_cycle_hint {
-            line.push_span(" (".set_style(secondary_text_style()));
-            line.extend(key_hint::shift(KeyCode::Tab).spans());
-            line.push_span(" to cycle)".set_style(secondary_text_style()));
-        }
-        line
     }
 }
 
@@ -262,15 +225,12 @@ pub(crate) fn render_footer_line(area: Rect, buf: &mut Buffer, line: Line<'stati
 ///
 /// This is intentionally not part of the width-based collapse/fallback logic.
 /// Transient instructional states (shortcut overlay, Esc hint, quit reminder)
-/// prioritize "what to do next" instructions and currently suppress the
-/// collaboration mode label entirely. When collapse logic has already chosen a
-/// specific single line, prefer `render_footer_line`.
+/// prioritize "what to do next" instructions. When collapse logic has already
+/// chosen a specific single line, prefer `render_footer_line`.
 pub(crate) fn render_footer_from_props(
     area: Rect,
     buf: &mut Buffer,
     props: &FooterProps,
-    collaboration_mode_indicator: Option<CollaborationModeIndicator>,
-    show_cycle_hint: bool,
     show_shortcuts_hint: bool,
     show_queue_hint: bool,
 ) {
@@ -279,13 +239,7 @@ pub(crate) fn render_footer_from_props(
         return;
     }
     Paragraph::new(prefix_lines(
-        footer_from_props_lines(
-            props,
-            collaboration_mode_indicator,
-            show_cycle_hint,
-            show_shortcuts_hint,
-            show_queue_hint,
-        ),
+        footer_from_props_lines(props, show_shortcuts_hint, show_queue_hint),
         " ".repeat(FOOTER_INDENT_COLS).into(),
         " ".repeat(FOOTER_INDENT_COLS).into(),
     ))
@@ -305,19 +259,9 @@ enum SummaryHintKind {
     QueueShort,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct LeftSideState {
-    hint: SummaryHintKind,
-    show_cycle_hint: bool,
-}
-
-fn left_side_line(
-    collaboration_mode_indicator: Option<CollaborationModeIndicator>,
-    state: LeftSideState,
-    key_hints: FooterKeyHints,
-) -> Line<'static> {
+fn left_side_line(hint: SummaryHintKind, key_hints: FooterKeyHints) -> Line<'static> {
     let mut line = Line::from("");
-    match state.hint {
+    match hint {
         SummaryHintKind::None => {}
         SummaryHintKind::Shortcuts => {
             if let Some(key) = key_hints.agents {
@@ -346,17 +290,6 @@ fn left_side_line(
         }
     };
 
-    if let Some(collaboration_mode_indicator) = collaboration_mode_indicator {
-        if !matches!(state.hint, SummaryHintKind::None) {
-            line.push_span(" · ".set_style(secondary_text_style()));
-        }
-        line.extend(
-            collaboration_mode_indicator
-                .styled_line(state.show_cycle_hint)
-                .spans,
-        );
-    }
-
     line
 }
 
@@ -371,8 +304,6 @@ pub(crate) enum SummaryLeft {
 pub(crate) fn single_line_footer_layout(
     area: Rect,
     context_width: u16,
-    collaboration_mode_indicator: Option<CollaborationModeIndicator>,
-    show_cycle_hint: bool,
     show_shortcuts_hint: bool,
     show_queue_hint: bool,
     key_hints: FooterKeyHints,
@@ -384,28 +315,15 @@ pub(crate) fn single_line_footer_layout(
     } else {
         SummaryHintKind::None
     };
-    let default_state = LeftSideState {
-        hint: hint_kind,
-        show_cycle_hint,
-    };
-    let default_line = left_side_line(collaboration_mode_indicator, default_state, key_hints);
+    let default_line = left_side_line(hint_kind, key_hints);
     let default_width = default_line.width() as u16;
     if default_width > 0 && can_show_left_with_context(area, default_width, context_width) {
         return (SummaryLeft::Default, true);
     }
 
-    let state_line = |state: LeftSideState| -> Line<'static> {
-        if state == default_state {
-            default_line.clone()
-        } else {
-            left_side_line(collaboration_mode_indicator, state, key_hints)
-        }
-    };
-    let state_width = |state: LeftSideState| -> u16 { state_line(state).width() as u16 };
     if show_shortcuts_hint && key_hints.agents.is_some() {
         let compact_line = left_side_line(
-            collaboration_mode_indicator,
-            default_state,
+            hint_kind,
             FooterKeyHints {
                 toggle_shortcuts: None,
                 ..key_hints
@@ -415,148 +333,21 @@ pub(crate) fn single_line_footer_layout(
             return (SummaryLeft::Custom(compact_line), true);
         }
     }
-    // When the mode cycle hint is applicable (idle, non-queue mode), only show
-    // the right-side context indicator if the "(shift+tab to cycle)" variant
-    // can also fit.
-    let context_requires_cycle_hint = show_cycle_hint && !show_queue_hint;
-
     if show_queue_hint {
-        // In queue mode, prefer dropping context before dropping the queue hint.
-        let queue_states = [
-            default_state,
-            LeftSideState {
-                hint: SummaryHintKind::QueueMessage,
-                show_cycle_hint: false,
-            },
-            LeftSideState {
-                hint: SummaryHintKind::QueueShort,
-                show_cycle_hint: false,
-            },
-        ];
-
-        // Pass 1: keep the right-side context indicator if any queue variant
-        // can fit alongside it. We skip adjacent duplicates because
-        // `default_state` can already be the no-cycle queue variant.
-        let mut previous_state: Option<LeftSideState> = None;
-        for state in queue_states {
-            if previous_state == Some(state) {
-                continue;
-            }
-            previous_state = Some(state);
-            let width = state_width(state);
-            if width > 0 && can_show_left_with_context(area, width, context_width) {
-                if state == default_state {
-                    return (SummaryLeft::Default, true);
-                }
-                return (SummaryLeft::Custom(state_line(state)), true);
-            }
+        let short_line = left_side_line(SummaryHintKind::QueueShort, key_hints);
+        let short_width = short_line.width() as u16;
+        if short_width > 0 && can_show_left_with_context(area, short_width, context_width) {
+            return (SummaryLeft::Custom(short_line), true);
         }
-
-        // Pass 2: if context cannot fit, drop it before dropping the queue
-        // hint. Reuse the same dedupe so we do not try equivalent states twice.
-        let mut previous_state: Option<LeftSideState> = None;
-        for state in queue_states {
-            if previous_state == Some(state) {
-                continue;
-            }
-            previous_state = Some(state);
-            let width = state_width(state);
-            if width > 0 && left_fits(area, width) {
-                if state == default_state {
-                    return (SummaryLeft::Default, false);
-                }
-                return (SummaryLeft::Custom(state_line(state)), false);
-            }
+        if default_width > 0 && left_fits(area, default_width) {
+            return (SummaryLeft::Default, false);
         }
-    } else if collaboration_mode_indicator.is_some() {
-        if show_cycle_hint {
-            // First fallback: drop shortcut hint but keep the cycle
-            // hint on the mode label if it can fit.
-            let cycle_state = LeftSideState {
-                hint: SummaryHintKind::None,
-                show_cycle_hint: true,
-            };
-            let cycle_width = state_width(cycle_state);
-            if cycle_width > 0 && can_show_left_with_context(area, cycle_width, context_width) {
-                return (SummaryLeft::Custom(state_line(cycle_state)), true);
-            }
-            if cycle_width > 0 && left_fits(area, cycle_width) {
-                return (SummaryLeft::Custom(state_line(cycle_state)), false);
-            }
-        }
-
-        // Next fallback: mode label only. If the cycle hint is applicable but
-        // cannot fit, we also suppress context so the right side does not
-        // outlive "(shift+tab to cycle)" on the left.
-        let mode_only_state = LeftSideState {
-            hint: SummaryHintKind::None,
-            show_cycle_hint: false,
-        };
-        let mode_only_width = state_width(mode_only_state);
-        if !context_requires_cycle_hint
-            && mode_only_width > 0
-            && can_show_left_with_context(area, mode_only_width, context_width)
-        {
-            return (
-                SummaryLeft::Custom(state_line(mode_only_state)),
-                true, // show_context
-            );
-        }
-        if mode_only_width > 0 && left_fits(area, mode_only_width) {
-            return (
-                SummaryLeft::Custom(state_line(mode_only_state)),
-                false, // show_context
-            );
-        }
-    }
-
-    // Final fallback: if queue variants (or other earlier states) could not fit
-    // at all, drop every hint and try to show just the mode label.
-    if let Some(collaboration_mode_indicator) = collaboration_mode_indicator {
-        let mode_only_state = LeftSideState {
-            hint: SummaryHintKind::None,
-            show_cycle_hint: false,
-        };
-        // Compute the width without going through `state_line` so we do not
-        // depend on `default_state` (which may still be a queue variant).
-        let mode_only_width = left_side_line(
-            Some(collaboration_mode_indicator),
-            mode_only_state,
-            key_hints,
-        )
-        .width() as u16;
-        if !context_requires_cycle_hint
-            && can_show_left_with_context(area, mode_only_width, context_width)
-        {
-            return (
-                SummaryLeft::Custom(left_side_line(
-                    Some(collaboration_mode_indicator),
-                    mode_only_state,
-                    key_hints,
-                )),
-                true, // show_context
-            );
-        }
-        if left_fits(area, mode_only_width) {
-            return (
-                SummaryLeft::Custom(left_side_line(
-                    Some(collaboration_mode_indicator),
-                    mode_only_state,
-                    key_hints,
-                )),
-                false, // show_context
-            );
+        if short_width > 0 && left_fits(area, short_width) {
+            return (SummaryLeft::Custom(short_line), false);
         }
     }
 
     (SummaryLeft::None, true)
-}
-
-pub(crate) fn mode_indicator_line(
-    indicator: Option<CollaborationModeIndicator>,
-    show_cycle_hint: bool,
-) -> Option<Line<'static>> {
-    indicator.map(|indicator| indicator.styled_line(show_cycle_hint))
 }
 
 pub(crate) fn goal_status_indicator_line(
@@ -593,14 +384,12 @@ pub(crate) fn goal_status_indicator_line(
     Some(Line::from(vec![Span::from(label).magenta()]))
 }
 
+// Merge-safety anchor: Goal and IDE status remain independent of the retired Plan-mode indicator.
 pub(crate) fn status_line_right_indicator_line(
-    collaboration_mode_indicator: Option<CollaborationModeIndicator>,
     goal_status_indicator: Option<&GoalStatusIndicator>,
     ide_context_active: bool,
-    show_cycle_hint: bool,
 ) -> Option<Line<'static>> {
-    let primary_indicator = mode_indicator_line(collaboration_mode_indicator, show_cycle_hint)
-        .or_else(|| goal_status_indicator_line(goal_status_indicator));
+    let primary_indicator = goal_status_indicator_line(goal_status_indicator);
     let ide_context_indicator = ide_context_active.then(|| Line::from(vec!["IDE context".cyan()]));
     let mut line: Option<Line<'static>> = None;
 
@@ -749,8 +538,6 @@ pub(crate) fn render_footer_hint_items(area: Rect, buf: &mut Buffer, items: &[(S
 /// formats the chosen/default content.
 fn footer_from_props_lines(
     props: &FooterProps,
-    collaboration_mode_indicator: Option<CollaborationModeIndicator>,
-    show_cycle_hint: bool,
     show_shortcuts_hint: bool,
     show_queue_hint: bool,
 ) -> Vec<Line<'static>> {
@@ -768,38 +555,24 @@ fn footer_from_props_lines(
             vec![Line::from("reverse-i-search: ").set_style(secondary_text_style())]
         }
         FooterMode::ComposerEmpty => {
-            let state = LeftSideState {
-                hint: if show_shortcuts_hint {
-                    SummaryHintKind::Shortcuts
-                } else {
-                    SummaryHintKind::None
-                },
-                show_cycle_hint,
+            let hint = if show_shortcuts_hint {
+                SummaryHintKind::Shortcuts
+            } else {
+                SummaryHintKind::None
             };
-            vec![left_side_line(
-                collaboration_mode_indicator,
-                state,
-                key_hints,
-            )]
+            vec![left_side_line(hint, key_hints)]
         }
         FooterMode::ShortcutOverlay => shortcut_overlay::lines(props, u16::MAX),
         FooterMode::EscHint => vec![esc_hint_line(props.esc_backtrack_hint)],
         FooterMode::ComposerHasDraft => {
-            let state = LeftSideState {
-                hint: if show_queue_hint {
-                    SummaryHintKind::QueueMessage
-                } else if show_shortcuts_hint {
-                    SummaryHintKind::Shortcuts
-                } else {
-                    SummaryHintKind::None
-                },
-                show_cycle_hint,
+            let hint = if show_queue_hint {
+                SummaryHintKind::QueueMessage
+            } else if show_shortcuts_hint {
+                SummaryHintKind::Shortcuts
+            } else {
+                SummaryHintKind::None
             };
-            vec![left_side_line(
-                collaboration_mode_indicator,
-                state,
-                key_hints,
-            )]
+            vec![left_side_line(hint, key_hints)]
         }
     }
 }
@@ -880,21 +653,13 @@ pub(crate) fn uses_passive_footer_status_layout(props: &FooterProps) -> bool {
 
 pub(crate) fn footer_line_width(
     props: &FooterProps,
-    collaboration_mode_indicator: Option<CollaborationModeIndicator>,
-    show_cycle_hint: bool,
     show_shortcuts_hint: bool,
     show_queue_hint: bool,
 ) -> u16 {
-    footer_from_props_lines(
-        props,
-        collaboration_mode_indicator,
-        show_cycle_hint,
-        show_shortcuts_hint,
-        show_queue_hint,
-    )
-    .last()
-    .map(|line| line.width() as u16)
-    .unwrap_or(0)
+    footer_from_props_lines(props, show_shortcuts_hint, show_queue_hint)
+        .last()
+        .map(|line| line.width() as u16)
+        .unwrap_or(0)
 }
 
 pub(crate) fn footer_hint_items_width(items: &[(String, String)]) -> u16 {
@@ -1014,8 +779,11 @@ mod tests {
     }
 
     fn snapshot_footer(name: &str, props: FooterProps) {
-        snapshot_footer_with_mode_indicator(
-            name, /*width*/ 80, &props, /*collaboration_mode_indicator*/ None,
+        snapshot_footer_with_context_line(
+            name,
+            /*width*/ 80,
+            &props,
+            context_window_line(/*percent*/ None, /*used_tokens*/ None),
         );
     }
 
@@ -1025,11 +793,10 @@ mod tests {
         percent: Option<i64>,
         used_tokens: Option<i64>,
     ) {
-        snapshot_footer_with_mode_indicator_and_context(
+        snapshot_footer_with_context_line(
             name,
             /*width*/ 80,
             &props,
-            /*collaboration_mode_indicator*/ None,
             context_window_line(percent, used_tokens),
         );
     }
@@ -1038,14 +805,12 @@ mod tests {
         terminal: &mut Terminal<B>,
         height: u16,
         props: &FooterProps,
-        collaboration_mode_indicator: Option<CollaborationModeIndicator>,
         ide_context_active: bool,
         context_line: Line<'static>,
     ) {
         terminal
             .draw(|f| {
                 let area = Rect::new(0, 0, f.area().width, height);
-                let show_cycle_hint = !props.is_task_running;
                 let show_shortcuts_hint = match props.mode {
                     FooterMode::ComposerEmpty => true,
                     FooterMode::ComposerHasDraft => false,
@@ -1069,11 +834,6 @@ mod tests {
                 } else {
                     None
                 };
-                let left_mode_indicator = if status_line_active {
-                    None
-                } else {
-                    collaboration_mode_indicator
-                };
                 let available_width = area.width.saturating_sub(FOOTER_INDENT_COLS as u16) as usize;
                 let mut truncated_status_line = if status_line_active
                     && matches!(
@@ -1092,33 +852,13 @@ mod tests {
                         .map(|line| line.width() as u16)
                         .unwrap_or(0)
                 } else {
-                    footer_line_width(
-                        props,
-                        left_mode_indicator,
-                        show_cycle_hint,
-                        show_shortcuts_hint,
-                        show_queue_hint,
-                    )
+                    footer_line_width(props, show_shortcuts_hint, show_queue_hint)
                 };
                 let right_line = if status_line_active {
-                    let full = status_line_right_indicator_line(
-                        collaboration_mode_indicator,
+                    status_line_right_indicator_line(
                         /*goal_status_indicator*/ None,
                         ide_context_active,
-                        show_cycle_hint,
-                    );
-                    let compact = status_line_right_indicator_line(
-                        collaboration_mode_indicator,
-                        /*goal_status_indicator*/ None,
-                        ide_context_active,
-                        /*show_cycle_hint*/ false,
-                    );
-                    let full_width = full.as_ref().map(|line| line.width() as u16).unwrap_or(0);
-                    if can_show_left_with_context(area, left_width, full_width) {
-                        full
-                    } else {
-                        compact
-                    }
+                    )
                 } else {
                     Some(context_line.clone())
                 };
@@ -1153,8 +893,6 @@ mod tests {
                         let (summary_left, show_context) = single_line_footer_layout(
                             area,
                             right_width,
-                            left_mode_indicator,
-                            show_cycle_hint,
                             show_shortcuts_hint,
                             show_queue_hint,
                             props.key_hints,
@@ -1165,8 +903,6 @@ mod tests {
                                     area,
                                     f.buffer_mut(),
                                     props,
-                                    left_mode_indicator,
-                                    show_cycle_hint,
                                     show_shortcuts_hint,
                                     show_queue_hint,
                                 );
@@ -1185,8 +921,6 @@ mod tests {
                         area,
                         f.buffer_mut(),
                         props,
-                        left_mode_indicator,
-                        show_cycle_hint,
                         show_shortcuts_hint,
                         show_queue_hint,
                     );
@@ -1206,26 +940,10 @@ mod tests {
             .unwrap();
     }
 
-    fn snapshot_footer_with_mode_indicator(
+    fn snapshot_footer_with_context_line(
         name: &str,
         width: u16,
         props: &FooterProps,
-        collaboration_mode_indicator: Option<CollaborationModeIndicator>,
-    ) {
-        snapshot_footer_with_mode_indicator_and_context(
-            name,
-            width,
-            props,
-            collaboration_mode_indicator,
-            context_window_line(/*percent*/ None, /*used_tokens*/ None),
-        );
-    }
-
-    fn snapshot_footer_with_mode_indicator_and_context(
-        name: &str,
-        width: u16,
-        props: &FooterProps,
-        collaboration_mode_indicator: Option<CollaborationModeIndicator>,
         context_line: Line<'static>,
     ) {
         let height = footer_height(props, width).max(/*other*/ 1);
@@ -1234,28 +952,21 @@ mod tests {
             &mut terminal,
             height,
             props,
-            collaboration_mode_indicator,
             /*ide_context_active*/ false,
             context_line,
         );
         assert_snapshot!(name, terminal.backend());
     }
 
-    fn render_footer_with_mode_indicator_and_context(
-        width: u16,
-        props: &FooterProps,
-        collaboration_mode_indicator: Option<CollaborationModeIndicator>,
-        context_line: Line<'static>,
-    ) -> String {
+    fn render_footer_with_ide_context(width: u16, props: &FooterProps) -> String {
         let height = footer_height(props, width).max(/*other*/ 1);
         let mut terminal = Terminal::new(VT100Backend::new(width, height)).expect("terminal");
         draw_footer_frame(
             &mut terminal,
             height,
             props,
-            collaboration_mode_indicator,
-            /*ide_context_active*/ false,
-            context_line,
+            /*ide_context_active*/ true,
+            context_window_line(/*percent*/ None, /*used_tokens*/ None),
         );
         terminal.backend().vt100().screen().contents()
     }
@@ -1264,7 +975,6 @@ mod tests {
         name: &str,
         width: u16,
         props: &FooterProps,
-        collaboration_mode_indicator: Option<CollaborationModeIndicator>,
         ide_context_active: bool,
     ) {
         let height = footer_height(props, width).max(/*other*/ 1);
@@ -1273,7 +983,6 @@ mod tests {
             &mut terminal,
             height,
             props,
-            collaboration_mode_indicator,
             ide_context_active,
             context_window_line(/*percent*/ None, /*used_tokens*/ None),
         );
@@ -1289,7 +998,6 @@ mod tests {
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1306,7 +1014,6 @@ mod tests {
                 esc_backtrack_hint: true,
                 is_task_running: false,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1320,30 +1027,12 @@ mod tests {
         );
 
         snapshot_footer(
-            "footer_shortcuts_collaboration_modes_enabled",
-            FooterProps {
-                mode: FooterMode::ShortcutOverlay,
-                esc_backtrack_hint: false,
-                is_task_running: false,
-                queue_submissions: false,
-                collaboration_modes_enabled: true,
-                is_wsl: false,
-                quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
-                status_line_value: None,
-                status_line_enabled: false,
-                key_hints: FooterKeyHints::default_bindings(),
-                active_agent_label: None,
-            },
-        );
-
-        snapshot_footer(
             "footer_shortcuts_running",
             FooterProps {
                 mode: FooterMode::ShortcutOverlay,
                 esc_backtrack_hint: false,
                 is_task_running: true,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1360,7 +1049,6 @@ mod tests {
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1377,7 +1065,6 @@ mod tests {
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1394,7 +1081,6 @@ mod tests {
                 esc_backtrack_hint: true,
                 is_task_running: false,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1411,7 +1097,6 @@ mod tests {
                 esc_backtrack_hint: false,
                 is_task_running: true,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1430,7 +1115,6 @@ mod tests {
                 esc_backtrack_hint: false,
                 is_task_running: false,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1449,7 +1133,6 @@ mod tests {
                 esc_backtrack_hint: false,
                 is_task_running: true,
                 queue_submissions: false,
-                collaboration_modes_enabled: false,
                 is_wsl: false,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 status_line_value: None,
@@ -1464,56 +1147,6 @@ mod tests {
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
-            collaboration_modes_enabled: true,
-            is_wsl: false,
-            quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
-            status_line_value: None,
-            status_line_enabled: false,
-            key_hints: FooterKeyHints::default_bindings(),
-            active_agent_label: None,
-        };
-
-        snapshot_footer_with_mode_indicator(
-            "footer_mode_indicator_wide",
-            /*width*/ 120,
-            &props,
-            Some(CollaborationModeIndicator::Plan),
-        );
-
-        snapshot_footer_with_mode_indicator(
-            "footer_mode_indicator_narrow_overlap_hides",
-            /*width*/ 40,
-            &props,
-            Some(CollaborationModeIndicator::Plan),
-        );
-
-        let props = FooterProps {
-            mode: FooterMode::ComposerEmpty,
-            esc_backtrack_hint: false,
-            is_task_running: true,
-            queue_submissions: false,
-            collaboration_modes_enabled: true,
-            is_wsl: false,
-            quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
-            status_line_value: None,
-            status_line_enabled: false,
-            key_hints: FooterKeyHints::default_bindings(),
-            active_agent_label: None,
-        };
-
-        snapshot_footer_with_mode_indicator(
-            "footer_mode_indicator_running_hides_hint",
-            /*width*/ 120,
-            &props,
-            Some(CollaborationModeIndicator::Plan),
-        );
-
-        let props = FooterProps {
-            mode: FooterMode::ComposerEmpty,
-            esc_backtrack_hint: false,
-            is_task_running: false,
-            queue_submissions: false,
-            collaboration_modes_enabled: false,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from("Status line content".to_string()).into()),
@@ -1529,7 +1162,6 @@ mod tests {
             esc_backtrack_hint: false,
             is_task_running: true,
             queue_submissions: false,
-            collaboration_modes_enabled: false,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from("Status line content".to_string()).into()),
@@ -1545,7 +1177,6 @@ mod tests {
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
-            collaboration_modes_enabled: false,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from("Status line content".to_string()).into()),
@@ -1561,7 +1192,6 @@ mod tests {
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
-            collaboration_modes_enabled: true,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None, // command timed out / empty
@@ -1570,19 +1200,10 @@ mod tests {
             active_agent_label: None,
         };
 
-        snapshot_footer_with_mode_indicator_and_context(
-            "footer_status_line_enabled_mode_right",
-            /*width*/ 120,
-            &props,
-            Some(CollaborationModeIndicator::Plan),
-            context_window_line(Some(50), /*used_tokens*/ None),
-        );
-
         snapshot_footer_with_indicators(
-            "footer_status_line_enabled_mode_and_ide_context_right",
+            "footer_status_line_enabled_ide_context_right",
             /*width*/ 120,
             &props,
-            Some(CollaborationModeIndicator::Plan),
             /*ide_context_active*/ true,
         );
 
@@ -1591,7 +1212,6 @@ mod tests {
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
-            collaboration_modes_enabled: true,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None,
@@ -1600,11 +1220,10 @@ mod tests {
             active_agent_label: None,
         };
 
-        snapshot_footer_with_mode_indicator_and_context(
+        snapshot_footer_with_context_line(
             "footer_status_line_disabled_context_right",
             /*width*/ 120,
             &props,
-            Some(CollaborationModeIndicator::Plan),
             context_window_line(Some(50), /*used_tokens*/ None),
         );
 
@@ -1613,7 +1232,6 @@ mod tests {
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
-            collaboration_modes_enabled: false,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None,
@@ -1622,12 +1240,10 @@ mod tests {
             active_agent_label: None,
         };
 
-        // has status line and no collaboration mode
-        snapshot_footer_with_mode_indicator_and_context(
+        snapshot_footer_with_context_line(
             "footer_status_line_enabled_no_mode_right",
             /*width*/ 120,
             &props,
-            /*collaboration_mode_indicator*/ None,
             context_window_line(Some(50), /*used_tokens*/ None),
         );
 
@@ -1636,35 +1252,6 @@ mod tests {
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
-            collaboration_modes_enabled: true,
-            is_wsl: false,
-            quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
-            status_line_value: Some(
-                Line::from(
-                    "Status line content that should truncate before the mode indicator"
-                        .to_string(),
-                )
-                .into(),
-            ),
-            status_line_enabled: true,
-            key_hints: FooterKeyHints::default_bindings(),
-            active_agent_label: None,
-        };
-
-        snapshot_footer_with_mode_indicator_and_context(
-            "footer_status_line_truncated_with_gap",
-            /*width*/ 40,
-            &props,
-            Some(CollaborationModeIndicator::Plan),
-            context_window_line(Some(50), /*used_tokens*/ None),
-        );
-
-        let props = FooterProps {
-            mode: FooterMode::ComposerEmpty,
-            esc_backtrack_hint: false,
-            is_task_running: false,
-            queue_submissions: false,
-            collaboration_modes_enabled: false,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: None,
@@ -1680,7 +1267,6 @@ mod tests {
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
-            collaboration_modes_enabled: false,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from("Status line content".to_string()).into()),
@@ -1693,17 +1279,16 @@ mod tests {
     }
 
     #[test]
-    fn footer_status_line_truncates_to_keep_mode_indicator() {
+    fn footer_status_line_truncates_to_keep_ide_indicator() {
         let props = FooterProps {
             mode: FooterMode::ComposerEmpty,
             esc_backtrack_hint: false,
             is_task_running: false,
             queue_submissions: false,
-            collaboration_modes_enabled: true,
             is_wsl: false,
             quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
             status_line_value: Some(Line::from(
-                "Status line content that is definitely too long to fit alongside the mode label"
+                "Status line content that is definitely too long to fit alongside the IDE label"
                     .to_string(),
             ).into()),
             status_line_enabled: true,
@@ -1711,24 +1296,15 @@ mod tests {
             active_agent_label: None,
         };
 
-        let screen = render_footer_with_mode_indicator_and_context(
-            /*width*/ 80,
-            &props,
-            Some(CollaborationModeIndicator::Plan),
-            context_window_line(Some(50), /*used_tokens*/ None),
-        );
+        let screen = render_footer_with_ide_context(/*width*/ 80, &props);
         let collapsed = screen.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(
-            collapsed.contains("Plan mode"),
-            "mode indicator should remain visible"
-        );
-        assert!(
-            !collapsed.contains("⇧tab to cycle"),
-            "compact mode indicator should be used when space is tight"
+            collapsed.contains("IDE context"),
+            "IDE indicator should remain visible"
         );
         assert!(
             screen.contains('…'),
-            "status line should be truncated with ellipsis to keep mode indicator"
+            "status line should be truncated with ellipsis to keep IDE indicator"
         );
     }
 }

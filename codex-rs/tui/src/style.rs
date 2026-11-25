@@ -99,10 +99,6 @@ pub(crate) fn history_prompt_style() -> Style {
     Style::default().bg(best_color(blend(foreground, background, alpha)))
 }
 
-pub fn proposed_plan_style() -> Style {
-    proposed_plan_style_for(default_bg())
-}
-
 /// Returns a low-contrast rule style for separators within markdown tables.
 pub(crate) fn table_separator_style() -> Style {
     table_separator_style_for(default_fg(), default_bg(), stdout_color_level())
@@ -251,13 +247,6 @@ pub fn user_message_style_for(terminal_bg: Option<(u8, u8, u8)>) -> Style {
     }
 }
 
-pub fn proposed_plan_style_for(terminal_bg: Option<(u8, u8, u8)>) -> Style {
-    match terminal_bg {
-        Some(bg) => Style::default().bg(proposed_plan_bg(bg)),
-        None => Style::default(),
-    }
-}
-
 /// Returns the shared accent style for the provided terminal background.
 pub(crate) fn accent_style_for(terminal_bg: Option<(u8, u8, u8)>) -> Style {
     Style::default().fg(accent_color_for(terminal_bg)).bold()
@@ -300,11 +289,6 @@ pub(crate) fn user_message_bg_rgb(terminal_bg: (u8, u8, u8)) -> (u8, u8, u8) {
         ((255, 255, 255), 0.12)
     };
     blend(top, terminal_bg, alpha)
-}
-
-#[allow(clippy::disallowed_methods)]
-pub fn proposed_plan_bg(terminal_bg: (u8, u8, u8)) -> Color {
-    user_message_bg(terminal_bg)
 }
 
 #[cfg(test)]

@@ -923,9 +923,7 @@ async fn handle_live_thread_event(
     };
     if matches!(
         &event.msg,
-        EventMsg::RawResponseItem(_)
-            | EventMsg::RawResponseCompleted(_)
-            | EventMsg::PrivateSessionEvent(_)
+        EventMsg::RawResponseItem(_) | EventMsg::RawResponseCompleted(_)
     ) && !raw_events_enabled
     {
         return ControlFlow::Continue(());

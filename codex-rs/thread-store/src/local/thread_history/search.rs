@@ -340,7 +340,6 @@ fn searchable_text(item: &ThreadItemPayload) -> Option<Cow<'_, str>> {
         }
         ThreadItemPayload::HookPrompt { .. }
         | ThreadItemPayload::FunctionCallOutput { .. }
-        | ThreadItemPayload::Plan { .. }
         | ThreadItemPayload::Reasoning { .. }
         | ThreadItemPayload::CommandExecution { .. }
         | ThreadItemPayload::FileChange { .. }
@@ -352,8 +351,6 @@ fn searchable_text(item: &ThreadItemPayload) -> Option<Cow<'_, str>> {
         | ThreadItemPayload::ImageView { .. }
         | ThreadItemPayload::Sleep(_)
         | ThreadItemPayload::ImageGeneration(_)
-        | ThreadItemPayload::EnteredReviewMode { .. }
-        | ThreadItemPayload::ExitedReviewMode { .. }
         | ThreadItemPayload::ContextCompaction { .. } => None,
     }
 }

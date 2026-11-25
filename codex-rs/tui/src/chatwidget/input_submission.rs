@@ -329,7 +329,6 @@ impl ChatWidget {
                 let mut origin = ready.origin.clone();
                 let mode = self.effective_collaboration_mode();
                 origin.model = mode.model().to_string();
-                origin.mode = mode.mode;
                 origin.effort = mode.reasoning_effort();
                 origin
             });
@@ -505,13 +504,10 @@ impl ChatWidget {
         self.maybe_apply_ide_context(&mut items);
         crate::task_mentions::apply_task_references(&mut items, &mention_bindings, self.thread_id);
 
-        let collaboration_mode = if self.collaboration_modes_enabled() {
-            self.active_collaboration_mask
-                .as_ref()
-                .map(|_| effective_mode.clone())
-        } else {
-            None
-        };
+        let collaboration_mode = self
+            .active_collaboration_mask
+            .as_ref()
+            .map(|_| effective_mode.clone());
         let submitted_image_display = (render_in_history && !local_images.is_empty())
             .then(|| Self::user_message_display_from_inputs(&items));
         let client_user_message_id = uuid::Uuid::new_v4().to_string();
@@ -571,11 +567,9 @@ impl ChatWidget {
             let display =
                 user_message_display_for_history(submitted_message.clone(), &history_record);
             if let Some(ready) = ready.as_deref_mut() {
-                ready.effects.extend(
-                    self.prepare_user_message_display(display, /*source*/ None)
-                        .into_iter()
-                        .map(PickerReadyEffect::History),
-                );
+                ready
+                    .effects
+                    .extend(self.prepare_user_message_display(display, /*source*/ None));
             } else {
                 self.on_user_message_display(display, /*source*/ None);
             }

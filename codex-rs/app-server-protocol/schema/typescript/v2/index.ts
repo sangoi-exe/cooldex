@@ -352,7 +352,6 @@ export type { PermissionProfileListResponse } from "./PermissionProfileListRespo
 export type { PermissionProfileSummary } from "./PermissionProfileSummary";
 export type { PermissionsRequestApprovalParams } from "./PermissionsRequestApprovalParams";
 export type { PermissionsRequestApprovalResponse } from "./PermissionsRequestApprovalResponse";
-export type { PlanDeltaNotification } from "./PlanDeltaNotification";
 export type { PluginAuthPolicy } from "./PluginAuthPolicy";
 export type { PluginAvailability } from "./PluginAvailability";
 export type { PluginDetail } from "./PluginDetail";
@@ -434,10 +433,6 @@ export type { RequestHeader } from "./RequestHeader";
 export type { RequestPermissionProfile } from "./RequestPermissionProfile";
 export type { ResidencyRequirement } from "./ResidencyRequirement";
 export type { ResponseUsageMetadata } from "./ResponseUsageMetadata";
-export type { ReviewDelivery } from "./ReviewDelivery";
-export type { ReviewStartParams } from "./ReviewStartParams";
-export type { ReviewStartResponse } from "./ReviewStartResponse";
-export type { ReviewTarget } from "./ReviewTarget";
 export type { SandboxMode } from "./SandboxMode";
 export type { SandboxPolicy } from "./SandboxPolicy";
 export type { SandboxWorkspaceWrite } from "./SandboxWorkspaceWrite";

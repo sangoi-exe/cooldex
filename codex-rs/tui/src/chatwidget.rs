@@ -169,9 +169,6 @@ const DEFAULT_MODEL_DISPLAY_NAME: &str = "loading";
 const TRUSTED_ACCESS_FOR_CYBER_VERIFICATION_WARNING: &str = "Your conversations have multiple flags for possible cybersecurity risk. Responses may take longer because extra safety checks are on. To get authorized for security work, join the Trusted Access for Cyber program: https://chatgpt.com/cyber";
 const MEMORIES_ENABLE_NOTICE: &str = "Memories will be enabled in the next session.";
 const MEMORIES_DOC_URL: &str = "https://developers.openai.com/codex/memories";
-const PLAN_MODE_REASONING_SCOPE_TITLE: &str = "Apply reasoning change";
-const PLAN_MODE_REASONING_SCOPE_PLAN_ONLY: &str = "Apply to Plan mode override";
-const PLAN_MODE_REASONING_SCOPE_ALL_MODES: &str = "Apply to global default and Plan mode override";
 const CONNECTORS_SELECTION_VIEW_ID: &str = "connectors-selection";
 const PET_SELECTION_LOADING_VIEW_ID: &str = "pet-selection-loading";
 const AMBIENT_PET_WRAP_GAP_COLUMNS: u16 = 2;
@@ -195,7 +192,6 @@ use crate::bottom_pane::ApprovalRequest;
 use crate::bottom_pane::BottomPane;
 use crate::bottom_pane::BottomPaneParams;
 use crate::bottom_pane::CancellationEvent;
-use crate::bottom_pane::CollaborationModeIndicator;
 use crate::bottom_pane::ColumnWidthMode;
 use crate::bottom_pane::DOUBLE_PRESS_QUIT_SHORTCUT_ENABLED;
 use crate::bottom_pane::ExecApprovalRequest;
@@ -317,8 +313,6 @@ mod plugins;
 use self::plugins::PluginInstallAuthFlowState;
 use self::plugins::PluginListFetchState;
 use self::plugins::PluginsCacheState;
-mod plan_implementation;
-use self::plan_implementation::PLAN_IMPLEMENTATION_TITLE;
 mod model_command;
 mod model_popup_state;
 mod model_popups;
@@ -370,8 +364,6 @@ mod reasoning_shortcuts;
 use self::realtime::RealtimeConversationUiState;
 mod rendering;
 mod replay;
-mod review;
-use self::review::ReviewState;
 mod safety_buffering;
 mod safety_recourse;
 mod service_tiers;
@@ -422,14 +414,9 @@ pub(crate) enum PickerHistoryEffect {
     CommitPendingUsage,
 }
 
-pub(crate) enum PickerReadyEffect {
-    History(PickerHistoryEffect),
-    SettingsUpdate { thread_id: ThreadId, op: AppCommand },
-}
-
 pub(crate) struct ReadyPickerInput {
     pub(crate) origin: PickerInputOrigin,
-    pub(crate) effects: Vec<PickerReadyEffect>,
+    pub(crate) effects: Vec<PickerHistoryEffect>,
     pub(crate) op: Option<AppCommand>,
 }
 pub(crate) use self::user_messages::ThreadInputStateRestoreMode;
@@ -455,7 +442,6 @@ pub(crate) use crate::branch_summary::StatusLineGitSummary;
 use crate::streaming::chunking::AdaptiveChunkingPolicy;
 use crate::streaming::commit_tick::CommitTickScope;
 use crate::streaming::commit_tick::run_commit_tick;
-use crate::streaming::controller::PlanStreamController;
 use crate::streaming::controller::StreamController;
 use crate::workspace_command::WorkspaceCommandRunner;
 
@@ -615,8 +601,6 @@ pub(crate) struct ChatWidget {
     adaptive_chunking: AdaptiveChunkingPolicy,
     // Stream lifecycle controller
     stream_controller: Option<StreamController>,
-    // Stream lifecycle controller for proposed plan output.
-    plan_stream_controller: Option<PlanStreamController>,
     pending_stream_consolidations: usize,
     /// Copy feedback is discarded with its originating conversation.
     pending_clipboard: Option<clipboard::PendingCopy>,
@@ -675,7 +659,6 @@ pub(crate) struct ChatWidget {
     // Preserves reasoning-summary part boundaries for transcript-only recording.
     reasoning_summary_parts: Vec<String>,
     status_state: StatusState,
-    review: ReviewState,
     // Active hook runs render in a dedicated live cell so they can run alongside tools.
     active_hook_cell: Option<HookCell>,
     // Reused for built-in pet CDN requests so redirects remain route-aware.
@@ -804,7 +787,7 @@ pub(crate) struct ChatWidget {
     status_line_workspace_messages_disabled: bool,
     // Cached backend-estimated cost and bounded refresh state for the current thread.
     thread_usage: thread_usage::ThreadUsageState,
-    // Current thread-goal status shown in the status line when plan mode is inactive.
+    // Current thread-goal status shown in the status line.
     current_goal_status_indicator: Option<GoalStatusIndicator>,
     current_goal_status: Option<GoalStatusState>,
     external_editor_state: ExternalEditorState,
@@ -1182,19 +1165,6 @@ impl ChatWidget {
         Some(info.total_token_usage.tokens_in_context_window())
     }
 
-    fn restore_pre_review_token_info(&mut self) {
-        if let Some(saved) = self.review.pre_review_token_info.take() {
-            match saved {
-                Some(info) => self.apply_token_info(info),
-                None => {
-                    self.bottom_pane
-                        .set_context_window(/*percent*/ None, /*used_tokens*/ None);
-                    self.token_info = None;
-                }
-            }
-        }
-    }
-
     pub(crate) fn handle_history_entry_response(&mut self, event: HistoryLookupResponse) {
         self.bottom_pane.on_history_lookup_response(event);
     }
@@ -1330,34 +1300,6 @@ impl ChatWidget {
         None
     }
 
-    fn enter_review_mode_with_hint(&mut self, hint: String, from_replay: bool) {
-        if self.review.pre_review_token_info.is_none() {
-            self.review.pre_review_token_info = Some(self.token_info.clone());
-        }
-        if !from_replay && !self.bottom_pane.is_task_running() {
-            self.bottom_pane.set_task_running(/*running*/ true);
-        }
-        self.review.is_review_mode = true;
-        if !from_replay {
-            self.bottom_pane.ensure_status_indicator();
-        }
-        let banner = format!(">> Code review started: {hint} <<");
-        self.add_to_history(history_cell::new_review_status_line(banner));
-        self.request_redraw();
-    }
-
-    fn exit_review_mode_after_item(&mut self) {
-        self.flush_answer_stream_with_separator();
-        self.flush_interrupt_queue();
-        self.flush_active_cell();
-        self.review.is_review_mode = false;
-        self.restore_pre_review_token_info();
-        self.add_to_history(history_cell::new_review_status_line(
-            "<< Code review finished >>".to_string(),
-        ));
-        self.request_redraw();
-    }
-
     // Merge-safety anchor: only newly rendered typed receipts gain source identity; optimistic cells remain unowned.
     fn on_committed_user_message(
         &mut self,
@@ -1381,9 +1323,6 @@ impl ChatWidget {
         }
         let display = Self::user_message_display_from_inputs(items);
         if from_replay {
-            if self.review.is_review_mode {
-                return;
-            }
             self.bottom_pane
                 .record_replayed_user_message_history(HistoryEntry {
                     text: display.message.clone(),
@@ -1427,9 +1366,7 @@ impl ChatWidget {
                 );
                 self.on_user_message_display(display, Some((turn_id, item_id)));
             }
-        } else if !self.review.is_review_mode
-            && self.last_rendered_user_message_display.as_ref() != Some(&display)
-        {
+        } else if self.last_rendered_user_message_display.as_ref() != Some(&display) {
             self.on_user_message_display(display, Some((turn_id, item_id)));
         }
         if let Some(client_id) = client_id
@@ -1715,8 +1652,8 @@ impl ChatWidget {
 
     /// Return the markdown body width available to an active stream.
     ///
-    /// Streaming controllers render only the message body, while history cells add bullets,
-    /// gutters, or plan padding around that body. Callers pass the reserved columns for that
+    /// Streaming controllers render only the message body, while history cells add bullets or
+    /// gutters around that body. Callers pass the reserved columns for that
     /// wrapper so live output uses the same width that finalized cells will use during reflow.
     fn current_stream_width(&self, reserved_cols: usize) -> Option<usize> {
         self.last_rendered_width.get().and_then(|width| {
@@ -1746,9 +1683,6 @@ impl ChatWidget {
         self.local_settings.tui.raw_output_mode = enabled;
         let render_mode = self.history_render_mode();
         if let Some(controller) = self.stream_controller.as_mut() {
-            controller.set_render_mode(render_mode);
-        }
-        if let Some(controller) = self.plan_stream_controller.as_mut() {
             controller.set_render_mode(render_mode);
         }
         self.refresh_status_surfaces();
@@ -1784,12 +1718,8 @@ impl ChatWidget {
         let had_rendered_width = self.last_rendered_width.get().is_some();
         self.last_rendered_width.set(Some(width));
         let stream_width = self.current_stream_width(/*reserved_cols*/ 2);
-        let plan_stream_width = self.current_stream_width(/*reserved_cols*/ 4);
         if let Some(controller) = self.stream_controller.as_mut() {
             controller.set_width(stream_width);
-        }
-        if let Some(controller) = self.plan_stream_controller.as_mut() {
-            controller.set_width(plan_stream_width);
         }
         self.sync_active_stream_tail();
         if !had_rendered_width {
@@ -1808,18 +1738,9 @@ impl ChatWidget {
         (previous != reflowed).then_some((previous, reflowed))
     }
 
-    /// Whether an agent message stream is active (not a plan stream).
+    /// Whether an agent message stream is active.
     pub(crate) fn has_active_agent_stream(&self) -> bool {
         self.stream_controller.is_some()
-    }
-
-    /// Whether a proposed-plan stream is active.
-    pub(crate) fn has_active_plan_stream(&self) -> bool {
-        self.plan_stream_controller.is_some()
-    }
-
-    fn is_plan_streaming_in_tui(&self) -> bool {
-        self.plan_stream_controller.is_some()
     }
 
     pub(crate) fn composer_is_empty(&self) -> bool {
@@ -1984,9 +1905,6 @@ impl ChatWidget {
         }
         if matches!(op, AppCommand::Interrupt) && self.turn_lifecycle.agent_turn_running {
             if let Some(controller) = self.stream_controller.as_mut() {
-                controller.clear_queue();
-            }
-            if let Some(controller) = self.plan_stream_controller.as_mut() {
                 controller.clear_queue();
             }
             self.clear_active_stream_tail();

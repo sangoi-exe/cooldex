@@ -66,18 +66,18 @@ pub(crate) fn refresh_after_handoff(snapshot: impl FnOnce() -> ComposerDraftSnap
 
 /// Retain actual submission output, including burst text flushed while consuming the composer.
 pub(crate) fn submitted(result: &InputResult) {
+    // Merge-safety anchor: recovery tracks actual submissions without a native /plan special case.
     let submission = match result {
         InputResult::Submitted {
             text,
             text_elements,
-        } => Some((text, text_elements, &[][..])),
+        } => (text, text_elements, &[][..]),
         InputResult::Queued {
             text,
             text_elements,
             pending_pastes,
             ..
-        } => Some((text, text_elements, pending_pastes.as_slice())),
-        InputResult::CommandWithArgs(crate::slash_command::SlashCommand::Plan, ..) => None,
+        } => (text, text_elements, pending_pastes.as_slice()),
         InputResult::None
         | InputResult::ParentOwnedInputBlocked
         | InputResult::Command(_)
@@ -88,12 +88,11 @@ pub(crate) fn submitted(result: &InputResult) {
         if let Some(draft) = draft.borrow_mut().as_mut()
             && matches!(draft.stage, RecoveryStage::HandedOff)
         {
-            if let Some((text, text_elements, pending_pastes)) = submission {
-                draft.snapshot.text.clone_from(text);
-                draft.snapshot.text_elements.clone_from(text_elements);
-                draft.snapshot.pending_pastes = pending_pastes.to_vec();
-                draft.snapshot.cursor = text.len();
-            }
+            let (text, text_elements, pending_pastes) = submission;
+            draft.snapshot.text.clone_from(text);
+            draft.snapshot.text_elements.clone_from(text_elements);
+            draft.snapshot.pending_pastes = pending_pastes.to_vec();
+            draft.snapshot.cursor = text.len();
             // Later editor input is a different draft; preserve this one until acknowledgment.
             draft.stage = RecoveryStage::Submitted;
         }
@@ -112,11 +111,7 @@ pub(crate) fn bind_submission(text: &str, client_id: &str) {
                 &draft.snapshot.pending_pastes,
             )
             .0;
-            // /plan submits its arguments while recovery retains the original command.
-            if expanded == text
-                || crate::bottom_pane::prompt_args::parse_slash_name(&expanded)
-                    .is_some_and(|(name, args, _)| name == "plan" && args.trim() == text)
-            {
+            if expanded == text {
                 draft.stage = RecoveryStage::Dispatched(client_id.to_owned());
             }
         }

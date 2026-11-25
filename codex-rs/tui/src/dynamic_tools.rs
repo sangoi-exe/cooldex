@@ -1072,12 +1072,9 @@ async fn execute_inner(
                                     | ThreadItemPayload::FunctionCallOutput { .. }
                                     | ThreadItemPayload::HookPrompt { .. }
                                     | ThreadItemPayload::AgentMessage { .. }
-                                    | ThreadItemPayload::Plan { .. }
                                     | ThreadItemPayload::Reasoning { .. }
                                     | ThreadItemPayload::SubAgentActivity { .. }
                                     | ThreadItemPayload::ImageView { .. }
-                                    | ThreadItemPayload::EnteredReviewMode { .. }
-                                    | ThreadItemPayload::ExitedReviewMode { .. }
                                     | ThreadItemPayload::ContextCompaction { .. } => None,
                                 })
                                 });
@@ -1469,9 +1466,6 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
             ThreadItemPayload::AgentMessage { id, text, phase, .. } => json!({
                 "type": "agentMessage", "id": id, "text": text, "phase": phase
             }),
-            ThreadItemPayload::Plan { id, text } => json!({
-                "type": "plan", "id": id, "text": truncate(text, DEFAULT_OUTPUT_CHARS)
-            }),
             ThreadItemPayload::Reasoning {
                 id,
                 summary,
@@ -1609,12 +1603,6 @@ fn turn_summary(turn: &Turn, include_outputs: bool, output_chars: usize) -> Valu
                 }
                 image
             }
-            ThreadItemPayload::EnteredReviewMode { id, review } => json!({
-                "type": "enteredReviewMode", "id": id, "review": truncate(review, DEFAULT_OUTPUT_CHARS)
-            }),
-            ThreadItemPayload::ExitedReviewMode { id, review } => json!({
-                "type": "exitedReviewMode", "id": id, "review": truncate(review, DEFAULT_OUTPUT_CHARS)
-            }),
             ThreadItemPayload::ContextCompaction { id } => json!({
                 "type": "contextCompaction", "id": id
             }),

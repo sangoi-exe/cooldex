@@ -1851,11 +1851,8 @@ impl App {
             .session
             .as_ref()
             .is_some_and(|session| session.collaboration_mode.is_some());
+        // Merge-safety anchor: replay restores the retained session without retired Plan reasoning settings.
         if let Some(session) = snapshot.session {
-            if session.reasoning_effort != Some(ReasoningEffortConfig::Ultra) {
-                self.chat_widget
-                    .set_plan_mode_reasoning_effort(self.config.plan_mode_reasoning_effort.clone());
-            }
             if self.side_threads.contains_key(&session.thread_id) {
                 self.chat_widget.handle_side_thread_session(session);
             } else if suppress_replay_notices {

@@ -558,13 +558,14 @@ impl App {
 
 /// Find the persisted turn that contains a selected transcript prompt.
 ///
-/// Replay hides review prompts and other display-empty inputs, so the selected ordinal must be
-/// resolved against the same visible projection before restoring its canonical mention bindings.
+/// Replay hides display-empty inputs, so the selected ordinal must be resolved against the same
+/// visible projection before restoring its canonical mention bindings.
 /// `start_item` anchors a partially loaded transcript within authoritative history; earlier
 /// user inputs still establish whether the selected input was a mid-turn steer.
 ///
 /// A turn can contain multiple user messages when it was steered. Only its initial prompt can be
 /// reopened independently because app-server cannot revert in the middle of a turn.
+// Merge-safety anchor: resolve retained inputs without reconstructing retired native Review turns.
 pub(crate) fn backtrack_revert_before_turn_id(
     turns: &[Turn],
     start_item: Option<&(String, String)>,
@@ -588,30 +589,13 @@ pub(crate) fn backtrack_revert_before_turn_id(
         None => (0, 0),
     };
     let mut visible_user_messages_seen = 0_usize;
-    let mut review_mode = false;
     for (turn_index, turn) in turns.iter().enumerate().skip(start_turn) {
-        let hidden_nested_review_turn = turn_index > start_turn
-            && turns.get(turn_index - 1).is_some_and(|previous| {
-                let previous_items = if turn_index - 1 == start_turn {
-                    &previous.items[start_item..]
-                } else {
-                    &previous.items
-                };
-                is_hidden_nested_review_turn(previous, turn)
-                    && previous_items.iter().any(|item| {
-                        matches!(&item.payload, ThreadItemPayload::EnteredReviewMode { .. })
-                    })
-                    && previous_items.iter().any(|item| {
-                        matches!(&item.payload, ThreadItemPayload::ExitedReviewMode { .. })
-                    })
-            });
         let first_item = if turn_index == start_turn {
             start_item
         } else {
             0
         };
-        // Clipped items affect whether an input is a steer, but were never displayed and
-        // therefore must not change the transcript's review visibility or prompt ordinals.
+        // Clipped items affect whether an input is a steer, but not the displayed ordinal.
         let mut user_messages_in_turn = turn
             .item_payloads()
             .take(first_item)
@@ -619,27 +603,12 @@ pub(crate) fn backtrack_revert_before_turn_id(
             .count();
         for item in turn.item_payloads().skip(first_item) {
             let content = match item {
-                ThreadItemPayload::EnteredReviewMode { .. } => {
-                    review_mode = true;
-                    continue;
-                }
-                ThreadItemPayload::ExitedReviewMode { .. } => {
-                    review_mode = false;
-                    continue;
-                }
                 ThreadItemPayload::UserMessage { content, .. } => content,
                 _ => continue,
             };
             let is_steer = user_messages_in_turn > 0;
             user_messages_in_turn = user_messages_in_turn.saturating_add(/*rhs*/ 1);
-            if review_mode {
-                continue;
-            }
-
             let display = ChatWidget::user_message_display_from_inputs(content);
-            if hidden_nested_review_turn {
-                continue;
-            }
             if sanitize_user_text((&display.message).into())
                 .trim()
                 .is_empty()
@@ -677,35 +646,6 @@ pub(crate) fn backtrack_revert_before_turn_id(
     }
 
     bail!("the selected prompt was not found in the persisted thread")
-}
-
-/// Returns whether a turn is the reconstructed inline-review child with duplicated prompt inputs.
-pub(crate) fn is_hidden_nested_review_turn(previous: &Turn, turn: &Turn) -> bool {
-    if previous.status != TurnStatus::Completed
-        || turn.status != TurnStatus::Interrupted
-        || turn.completed_at.is_some()
-        || !previous
-            .item_payloads()
-            .any(|item| matches!(item, ThreadItemPayload::EnteredReviewMode { .. }))
-        || !previous
-            .item_payloads()
-            .any(|item| matches!(item, ThreadItemPayload::ExitedReviewMode { .. }))
-    {
-        return false;
-    }
-
-    let mut user_messages = turn.item_payloads().filter_map(|item| match item {
-        ThreadItemPayload::UserMessage { content, .. } => Some(content),
-        _ => None,
-    });
-    matches!(
-        (
-            user_messages.next(),
-            user_messages.next(),
-            user_messages.next(),
-        ),
-        (Some(first), Some(second), None) if first == second
-    )
 }
 
 pub(crate) fn user_count(cells: &[Arc<dyn crate::history_cell::HistoryCell>]) -> usize {
@@ -1001,123 +941,32 @@ mod tests {
     }
 
     #[test]
-    fn backtrack_revert_before_turn_id_skips_hidden_review_prompts() {
-        let mut review_turn = turn(
-            "turn-review",
-            TurnStatus::Completed,
-            /*user_messages*/ 1,
-        );
-        review_turn.items.insert(
-            /*index*/ 0,
-            ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
-                id: "review-start".to_string(),
-                review: "changes against main".to_string(),
-            }),
-        );
-        review_turn
-            .items
-            .push(ThreadItem::untimed(ThreadItemPayload::ExitedReviewMode {
-                id: "review-end".to_string(),
-                review: "review complete".to_string(),
-            }));
+    fn backtrack_revert_partial_history_uses_loaded_prompt_ordinals() {
         let turns = vec![
             turn("turn-1", TurnStatus::Completed, /*user_messages*/ 1),
-            review_turn,
             turn("turn-2", TurnStatus::Completed, /*user_messages*/ 1),
+            turn("turn-3", TurnStatus::Completed, /*user_messages*/ 1),
         ];
-
+        let start_item = (turns[1].id.clone(), turns[1].items[0].id().to_string());
         assert_eq!(
             backtrack_revert_before_turn_id(
                 &turns,
-                /*start_item*/ None,
-                /*nth_user_message*/ 1,
+                Some(&start_item),
+                /*nth_user_message*/ 0,
                 &mut prompt("turn-2-prompt-0"),
             )
-            .expect("the visible prompt after review should resolve"),
-            "turn-2".to_string()
+            .expect("the first loaded prompt should resolve"),
+            "turn-2"
         );
-        // This loaded page starts after the review marker, so its review prompt is visible.
-        let start_item = (turns[1].id.clone(), turns[1].items[1].id().to_string());
         assert_eq!(
             backtrack_revert_before_turn_id(
                 &turns,
                 Some(&start_item),
                 /*nth_user_message*/ 1,
-                &mut prompt("turn-2-prompt-0"),
+                &mut prompt("turn-3-prompt-0"),
             )
             .expect("ordinal must match the clipped transcript"),
-            "turn-2"
-        );
-    }
-
-    #[test]
-    fn backtrack_revert_before_turn_id_skips_hidden_nested_review_prompts() {
-        let review_hint = "current changes";
-        let review_prompt =
-            "Review the current code changes (staged, unstaged, and untracked files).";
-        let review_turn = Turn {
-            items: vec![
-                ThreadItem::untimed(ThreadItemPayload::EnteredReviewMode {
-                    id: "review-start".to_string(),
-                    review: review_hint.to_string(),
-                }),
-                ThreadItem::untimed(ThreadItemPayload::ExitedReviewMode {
-                    id: "review-end".to_string(),
-                    review: "review complete".to_string(),
-                }),
-            ],
-            ..turn(
-                "turn-review",
-                TurnStatus::Completed,
-                /*user_messages*/ 0,
-            )
-        };
-        let review_child_turn = Turn {
-            items: (0..2)
-                .map(|index| ThreadItemPayload::UserMessage {
-                    id: format!("review-prompt-{index}"),
-                    client_id: None,
-                    content: vec![UserInput::Text {
-                        text: review_prompt.to_string(),
-                        text_elements: Vec::new(),
-                    }],
-                })
-                .map(ThreadItem::untimed)
-                .collect(),
-            ..turn(
-                "turn-review-child",
-                TurnStatus::Interrupted,
-                /*user_messages*/ 0,
-            )
-        };
-        let interrupted_steered_turn = Turn {
-            items: review_child_turn.items.clone(),
-            completed_at: Some(1),
-            ..turn(
-                "turn-interrupted-steer",
-                TurnStatus::Interrupted,
-                /*user_messages*/ 0,
-            )
-        };
-        assert!(!is_hidden_nested_review_turn(
-            &review_turn,
-            &interrupted_steered_turn,
-        ));
-        let turns = vec![
-            review_turn,
-            review_child_turn,
-            turn("turn-2", TurnStatus::Completed, /*user_messages*/ 1),
-        ];
-
-        assert_eq!(
-            backtrack_revert_before_turn_id(
-                &turns,
-                /*start_item*/ None,
-                /*nth_user_message*/ 0,
-                &mut prompt("turn-2-prompt-0"),
-            )
-            .expect("the visible prompt after a nested review should resolve"),
-            "turn-2".to_string()
+            "turn-3"
         );
     }
 

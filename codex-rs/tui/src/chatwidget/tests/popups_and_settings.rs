@@ -15,54 +15,6 @@ use codex_connectors::AppInfo;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
-async fn experimental_mode_plan_is_ignored_on_startup() {
-    let codex_home = tempdir().expect("tempdir");
-    let cfg = ConfigBuilder::default()
-        .codex_home(codex_home.path().to_path_buf())
-        .cli_overrides(vec![
-            (
-                "features.collaboration_modes".to_string(),
-                TomlValue::Boolean(true),
-            ),
-            (
-                "tui.experimental_mode".to_string(),
-                TomlValue::String("plan".to_string()),
-            ),
-        ])
-        .build()
-        .await
-        .expect("config");
-    let resolved_model = get_model_offline_for_tests(cfg.model.as_deref());
-    let session_telemetry = test_session_telemetry(&cfg, resolved_model.as_str());
-    let init = ChatWidgetInit {
-        requires_openai_auth: true,
-        local_settings: crate::local_settings::LocalSettings::from(&cfg),
-        config: cfg.clone(),
-        frame_requester: FrameRequester::test_dummy(),
-        app_event_tx: AppEventSender::new(unbounded_channel::<AppEvent>().0),
-        workspace_command_runner: None,
-        initial_user_message: None,
-        enhanced_keys_supported: false,
-        has_chatgpt_account: false,
-        has_codex_backend_auth: false,
-        model_catalog: test_model_catalog(&cfg),
-        feedback: codex_feedback::CodexFeedback::new(),
-        is_first_run: true,
-        status_account_display: None,
-        initial_plan_type: None,
-        model: Some(resolved_model.clone()),
-        startup_tooltip_override: None,
-        status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
-        terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
-        session_telemetry,
-    };
-
-    let chat = ChatWidget::new_with_app_event(init);
-    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Default);
-    assert_eq!(chat.current_model(), resolved_model);
-}
-
-#[tokio::test]
 async fn plugins_popup_loading_state_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.set_feature_enabled(Feature::Plugins, /*enabled*/ true);
@@ -4026,80 +3978,50 @@ async fn reasoning_shortcut_is_ignored_with_model_popup_open() {
 }
 
 #[tokio::test]
-async fn reasoning_up_shortcuts_reach_max_in_default_and_plan_modes() {
-    for plan_mode in [false, true] {
-        for key in [
-            KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT),
-            KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT),
-        ] {
-            let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
-            chat.thread_id = Some(ThreadId::new());
-            chat.show_welcome_banner = false;
-            chat.local_settings.tui.status_line = Some(vec!["model-with-reasoning".to_string()]);
-            let mut preset = get_available_model(&chat, "gpt-5.5");
-            preset
-                .supported_reasoning_efforts
-                .push(ReasoningEffortPreset {
-                    effort: ReasoningEffortConfig::Max,
-                    description: "Maximum reasoning".to_string(),
-                });
-            if plan_mode {
-                chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-                let plan_mask = collaboration_modes::plan_mask(chat.model_catalog.as_ref())
-                    .expect("expected plan collaboration mode");
-                chat.set_collaboration_mask(plan_mask);
-            }
-            chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(vec![preset]));
-            if plan_mode {
-                chat.set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::XHigh));
-            } else {
-                chat.set_reasoning_effort(Some(ReasoningEffortConfig::XHigh));
-            }
+async fn reasoning_up_shortcuts_reach_max_in_default_mode() {
+    for key in [
+        KeyEvent::new(KeyCode::Char('.'), KeyModifiers::ALT),
+        KeyEvent::new(KeyCode::Up, KeyModifiers::SHIFT),
+    ] {
+        let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.show_welcome_banner = false;
+        chat.local_settings.tui.status_line = Some(vec!["model-with-reasoning".to_string()]);
+        let mut preset = get_available_model(&chat, "gpt-5.5");
+        preset
+            .supported_reasoning_efforts
+            .push(ReasoningEffortPreset {
+                effort: ReasoningEffortConfig::Max,
+                description: "Maximum reasoning".to_string(),
+            });
+        chat.model_catalog = std::sync::Arc::new(ModelCatalog::new(vec![preset]));
+        chat.set_reasoning_effort(Some(ReasoningEffortConfig::XHigh));
 
-            chat.handle_key_event(key);
+        chat.handle_key_event(key);
 
-            let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
-            let update = events
-                .into_iter()
-                .find(|event| {
-                    matches!(
-                        (plan_mode, event),
-                        (
-                            false,
-                            AppEvent::UpdateReasoningEffort(Some(ReasoningEffortConfig::Max))
-                        ) | (
-                            true,
-                            AppEvent::UpdatePlanModeReasoningEffort(Some(
-                                ReasoningEffortConfig::Max
-                            ))
-                        )
-                    )
-                })
-                .expect("expected max reasoning update");
-            match update {
-                AppEvent::UpdateReasoningEffort(effort) => chat.set_reasoning_effort(effort),
-                AppEvent::UpdatePlanModeReasoningEffort(effort) => {
-                    chat.set_plan_mode_reasoning_effort(effort)
+        let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        let effort = events
+            .into_iter()
+            .find_map(|event| match event {
+                AppEvent::UpdateReasoningEffort(Some(ReasoningEffortConfig::Max)) => {
+                    Some(ReasoningEffortConfig::Max)
                 }
-                _ => unreachable!(),
-            }
+                _ => None,
+            })
+            .expect("expected max reasoning update");
+        chat.set_reasoning_effort(Some(effort));
 
-            if key.code == KeyCode::Char('.') {
-                let width = 80;
-                let height = chat.desired_height(width);
-                let mut terminal =
-                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
-                        .expect("create terminal");
-                terminal
-                    .draw(|frame| chat.render(frame.area(), frame.buffer_mut()))
-                    .expect("draw footer");
-                let snapshot = normalized_backend_snapshot(terminal.backend());
-                if plan_mode {
-                    assert_chatwidget_snapshot!("reasoning_shortcut_max_plan_footer", snapshot);
-                } else {
-                    assert_chatwidget_snapshot!("reasoning_shortcut_max_footer", snapshot);
-                }
-            }
+        if key.code == KeyCode::Char('.') {
+            let width = 80;
+            let height = chat.desired_height(width);
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height))
+                    .expect("create terminal");
+            terminal
+                .draw(|frame| chat.render(frame.area(), frame.buffer_mut()))
+                .expect("draw footer");
+            let snapshot = normalized_backend_snapshot(terminal.backend());
+            assert_chatwidget_snapshot!("reasoning_shortcut_max_footer", snapshot);
         }
     }
 }

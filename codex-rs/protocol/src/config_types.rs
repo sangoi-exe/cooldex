@@ -666,12 +666,12 @@ pub enum AltScreenMode {
 }
 
 /// Initial collaboration mode to use when the TUI starts.
+// Merge-safety anchor: retain the Default mode and its aliases without restoring Plan mode.
 #[derive(
     Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq, Hash, JsonSchema, TS, Default,
 )]
 #[serde(rename_all = "snake_case")]
 pub enum ModeKind {
-    Plan,
     #[default]
     #[serde(
         alias = "code",
@@ -682,22 +682,17 @@ pub enum ModeKind {
     Default,
 }
 
-pub const TUI_VISIBLE_COLLABORATION_MODES: [ModeKind; 2] = [ModeKind::Default, ModeKind::Plan];
+pub const TUI_VISIBLE_COLLABORATION_MODES: [ModeKind; 1] = [ModeKind::Default];
 
 impl ModeKind {
     pub const fn display_name(self) -> &'static str {
         match self {
-            Self::Plan => "Plan",
             Self::Default => "Default",
         }
     }
 
     pub const fn is_tui_visible(self) -> bool {
-        matches!(self, Self::Plan | Self::Default)
-    }
-
-    pub const fn allows_request_user_input(self) -> bool {
-        matches!(self, Self::Plan)
+        matches!(self, Self::Default)
     }
 }
 
@@ -860,6 +855,22 @@ mod tests {
             let mode: ModeKind = serde_json::from_str(&json).expect("deserialize mode");
             assert_eq!(ModeKind::Default, mode);
         }
+        assert!(serde_json::from_str::<ModeKind>("\"plan\"").is_err());
+    }
+
+    #[test]
+    fn default_collaboration_mode_preserves_wire_shape_and_settings() {
+        let value = serde_json::json!({
+            "mode": "default",
+            "settings": {
+                "model": "test-model",
+                "reasoning_effort": "high",
+                "developer_instructions": "stay focused"
+            }
+        });
+        let mode: CollaborationMode = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(mode.mode, ModeKind::Default);
+        assert_eq!(serde_json::to_value(mode).unwrap(), value);
     }
 
     #[test]
@@ -907,7 +918,7 @@ mod tests {
 
     #[test]
     fn tui_visible_collaboration_modes_match_mode_kind_visibility() {
-        let expected = [ModeKind::Default, ModeKind::Plan];
+        let expected = [ModeKind::Default];
         assert_eq!(expected, TUI_VISIBLE_COLLABORATION_MODES);
 
         for mode in TUI_VISIBLE_COLLABORATION_MODES {

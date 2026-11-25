@@ -5,8 +5,6 @@ use app_test_support::create_fake_rollout;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use codex_app_server_protocol::JSONRPCError;
 use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::ReviewStartParams;
-use codex_app_server_protocol::ReviewTarget;
 use codex_app_server_protocol::ThreadReadParams;
 use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadResumeParams;
@@ -16,14 +14,16 @@ use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput;
 use codex_features::Feature;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-// Merge-safety anchor: the retained typed RPC refuses before lookup or review work.
+// Merge-safety anchor: retired native review and Plan requests fail before work, while ordinary turns remain available.
 #[tokio::test]
-async fn review_start_refuses_before_lookup_or_work_and_allows_ordinary_successor() -> Result<()> {
+async fn retired_review_and_plan_requests_fail_before_work_and_allow_ordinary_successor()
+-> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri())
@@ -64,26 +64,43 @@ async fn review_start_refuses_before_lookup_or_work_and_allows_ordinary_successo
     assert_eq!(before.thread.turns.len(), 1);
     mcp.clear_message_buffer();
 
-    for id in ["not-a-thread-id", thread_id.as_str()] {
-        let params = ReviewStartParams {
-            thread_id: id.to_string(),
-            delivery: None,
-            target: ReviewTarget::Custom {
-                instructions: String::new(),
-            },
-        };
-        let request = mcp
-            .send_raw_request("review/start", Some(serde_json::to_value(params)?))
-            .await?;
+    let plan_params = json!({
+        "threadId": thread_id.clone(),
+        "input": [{"type": "text", "text": "retired mode"}],
+        "collaborationMode": {
+            "mode": "plan",
+            "settings": {"model": "mock-model", "reasoning_effort": null, "developer_instructions": null}
+        }
+    });
+    let mut default_params = plan_params.clone();
+    default_params["collaborationMode"]["mode"] = json!("default");
+    let _: TurnStartParams = serde_json::from_value(default_params)?;
+
+    for (method, params, unknown) in [
+        (
+            "review/start",
+            json!({"threadId": "not-a-thread-id", "target": {"type": "uncommittedChanges"}}),
+            "review/start",
+        ),
+        (
+            "review/start",
+            json!({"threadId": thread_id.clone(), "target": {"type": "uncommittedChanges"}}),
+            "review/start",
+        ),
+        ("turn/start", plan_params, "plan"),
+    ] {
+        let request = mcp.send_raw_request(method, Some(params)).await?;
         let error: JSONRPCError = timeout(
             DEFAULT_READ_TIMEOUT,
             mcp.read_stream_until_error_message(RequestId::Integer(request)),
         )
         .await??;
         assert_eq!(error.error.code, -32600);
-        assert_eq!(
-            error.error.message,
-            "native code review is unavailable in Cooldex"
+        assert!(
+            error.error.message.contains("unknown variant")
+                && error.error.message.contains(unknown),
+            "unexpected error for {method}: {:?}",
+            error.error
         );
         assert_eq!(error.error.data, None);
     }

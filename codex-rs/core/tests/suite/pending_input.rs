@@ -75,16 +75,6 @@ use wiremock::matchers::method;
 use wiremock::matchers::path_regex;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_user_input_reaches_the_first_model_request() -> anyhow::Result<()> {
-    assert_idle_user_input_reaches_the_first_model_request(ModeKind::Default).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn idle_user_input_reaches_the_first_model_request_in_plan_mode() -> anyhow::Result<()> {
-    assert_idle_user_input_reaches_the_first_model_request(ModeKind::Plan).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn idle_response_items_include_pending_mailbox_in_first_request() -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;
     let response = responses::mount_sse_once(
@@ -176,9 +166,8 @@ async fn standalone_tool_output_starts_instruction_turn() -> anyhow::Result<()> 
 }
 
 // Merge-safety anchor: idle TurnSlot admission carries submitted input into the first model request.
-async fn assert_idle_user_input_reaches_the_first_model_request(
-    mode: ModeKind,
-) -> anyhow::Result<()> {
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn idle_user_input_reaches_the_first_model_request() -> anyhow::Result<()> {
     let server = responses::start_mock_server().await;
     let response = responses::mount_sse_once(
         &server,
@@ -189,24 +178,6 @@ async fn assert_idle_user_input_reaches_the_first_model_request(
     )
     .await;
     let test = test_codex().build_with_auto_env(&server).await?;
-
-    if mode == ModeKind::Plan {
-        core_test_support::submit_thread_settings(
-            test.codex.as_ref(),
-            ThreadSettingsOverrides {
-                collaboration_mode: Some(CollaborationMode {
-                    mode,
-                    settings: Settings {
-                        model: test.session_configured.model.clone(),
-                        reasoning_effort: None,
-                        developer_instructions: None,
-                    },
-                }),
-                ..Default::default()
-            },
-        )
-        .await?;
-    }
 
     let expected_input = vec![UserInput::Text {
         text: "queued user input reaches the first request".to_string(),

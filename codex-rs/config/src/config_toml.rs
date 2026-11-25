@@ -154,11 +154,9 @@ pub struct FeatureToggleToml {
 pub struct ConfigToml {
     /// Optional override of model selection.
     pub model: Option<String>,
+    // Merge-safety anchor: the native review model and Plan-mode effort are not typed configuration.
     /// Default Daybreak preference for new threads and non-interactive turns.
     pub daybreak: Option<bool>,
-    // Merge-safety anchor: retain the legacy field for typed config reads without restoring native review.
-    /// Legacy native review model override, retained for configuration reads. It has no runtime effect.
-    pub review_model: Option<String>,
 
     /// Provider to use from the model_providers map.
     pub model_provider: Option<String>,
@@ -398,8 +396,8 @@ pub struct ConfigToml {
     /// Defaults to `false`.
     pub show_raw_agent_reasoning: Option<bool>,
 
+    // Merge-safety anchor: retain ordinary model effort without a Plan-mode override.
     pub model_reasoning_effort: Option<ReasoningEffort>,
-    pub plan_mode_reasoning_effort: Option<ReasoningEffort>,
     pub model_reasoning_summary: Option<ReasoningSummary>,
     /// Optional verbosity control for GPT-5 models (Responses API `text.verbosity`).
     pub model_verbosity: Option<Verbosity>,

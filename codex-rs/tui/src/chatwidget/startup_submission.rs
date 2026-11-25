@@ -50,7 +50,6 @@ impl ChatWidget {
                 .is_empty()
             || !self.bottom_pane.composer_input_enabled()
             || self.startup_submission_has_protected_input()
-            || self.is_plan_streaming_in_tui()
             || self.is_user_turn_pending_or_running()
             || self.input_queue.submissions_paused()
             || self.input_queue.rate_limit_recovery_pending

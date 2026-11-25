@@ -208,10 +208,10 @@ discovery finds no project-root marker, Git checkout, or project-local `.codex`
 directory. Starting a task there does not preapprove project configuration added
 later. Existing trust decisions and permission checks for projects are unchanged.
 
-<!-- Merge-safety anchor: recognized native review requests refuse without restoring the review runtime. -->
+<!-- Merge-safety anchor: native code review remains retired rather than restoring the review runtime. -->
 # Native code review
 
-Native code review is unavailable in Cooldex. A valid `review/start` request returns JSON-RPC error `-32600` before thread lookup or work. The method and its request and response shapes remain in the protocol, and historical review data remains readable; those formats do not imply that new native reviews run.
+Native code review is unavailable in Cooldex. `review/start` is not a recognized method. Historical data containing retired native review types may fail to load.
 
 For ordinary prompt-based analysis, send instructions through `turn/start` on an existing, new, or forked thread. This is an ordinary turn, not a native review operation.
 

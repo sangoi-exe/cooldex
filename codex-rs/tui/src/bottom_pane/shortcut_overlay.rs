@@ -56,6 +56,7 @@ pub(super) fn lines(props: &FooterProps, width: u16) -> Vec<Line<'static>> {
         });
     }
 
+    // Merge-safety anchor: session shortcuts exclude the retired collaboration-mode cycle.
     let mut session = Group {
         title: "Session",
         entries: Vec::new(),
@@ -68,11 +69,6 @@ pub(super) fn lines(props: &FooterProps, width: u16) -> Vec<Line<'static>> {
             "Send message"
         },
     );
-    if props.collaboration_modes_enabled {
-        session
-            .entries
-            .push(Shortcut::new(key_hint::shift(KeyCode::Tab), "Change mode"));
-    }
     session.push(hints.reasoning_down, "Less reasoning");
     session.push(hints.reasoning_up, "More reasoning");
     session.push(hints.toggle_voice, "Voice");

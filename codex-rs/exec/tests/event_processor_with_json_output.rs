@@ -290,9 +290,10 @@ fn unsupported_items_do_not_consume_synthetic_ids() {
         ItemCompletedNotification::new(
             "thread-1".to_string(),
             "turn-1".to_string(),
-            ThreadItemPayload::Plan {
-                id: "plan-1".to_string(),
-                text: "ignored plan".to_string(),
+            ThreadItemPayload::UserMessage {
+                id: "user-1".to_string(),
+                client_id: None,
+                content: Vec::new(),
             },
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
@@ -1693,7 +1694,7 @@ fn failed_turn_clears_stale_final_message() {
 }
 
 #[test]
-fn turn_completion_falls_back_to_final_plan_text() {
+fn turn_completion_without_an_agent_message_has_no_final_message() {
     let mut processor = EventProcessorWithJsonOutput::new(/*last_message_path*/ None);
 
     let completed = processor.collect_thread_events(ServerNotification::TurnCompleted(
@@ -1703,9 +1704,10 @@ fn turn_completion_falls_back_to_final_plan_text() {
                 id: "turn-1".to_string(),
                 root_turn_id: None,
                 items_view: codex_app_server_protocol::TurnItemsView::Full,
-                items: vec![ThreadItem::untimed(ThreadItemPayload::Plan {
-                    id: "plan-1".to_string(),
-                    text: "ship the typed adapter".to_string(),
+                items: vec![ThreadItem::untimed(ThreadItemPayload::Reasoning {
+                    id: "reasoning-1".to_string(),
+                    summary: vec!["inspect".to_string()],
+                    content: Vec::new(),
                 })],
                 status: TurnStatus::Completed,
                 error: None,
@@ -1725,7 +1727,7 @@ fn turn_completion_falls_back_to_final_plan_text() {
             status: CodexStatus::InitiateShutdown,
         }
     );
-    assert_eq!(processor.final_message(), Some("ship the typed adapter"));
+    assert_eq!(processor.final_message(), None);
 }
 
 #[test]

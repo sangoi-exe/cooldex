@@ -1665,10 +1665,7 @@ impl ChatWidget {
     }
 
     pub(super) fn flush_realtime_transcript_history(&mut self) {
-        if self.stream_controller.is_some()
-            || self.plan_stream_controller.is_some()
-            || self.pending_stream_consolidations > 0
-        {
+        if self.stream_controller.is_some() || self.pending_stream_consolidations > 0 {
             return;
         }
         if !self.realtime_conversation.pending_history_cells.is_empty() {
@@ -1679,10 +1676,7 @@ impl ChatWidget {
     }
 
     pub(crate) fn take_realtime_transcript_history(&mut self) -> Vec<Box<dyn HistoryCell>> {
-        if self.stream_controller.is_some()
-            || self.plan_stream_controller.is_some()
-            || self.pending_stream_consolidations > 0
-        {
+        if self.stream_controller.is_some() || self.pending_stream_consolidations > 0 {
             return Vec::new();
         }
         let mut cells = Vec::new();

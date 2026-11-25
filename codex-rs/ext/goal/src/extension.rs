@@ -31,8 +31,6 @@ use codex_otel::MetricsClient;
 use codex_protocol::ThreadId;
 use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::CodexErrorInfo;
-use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadGoalStatus;
 use codex_protocol::protocol::TokenUsageInfo;
 
@@ -103,12 +101,7 @@ where
         Box::pin(async move {
             let config = (self.goal_config)(input.config);
             let enabled = config.enabled;
-            let tools_visible_for_thread = !matches!(
-                input.session_source,
-                SessionSource::SubAgent(SubAgentSource::Review)
-            );
-            let tools_available_for_thread =
-                input.persistent_thread_state_available && tools_visible_for_thread;
+            let tools_available_for_thread = input.persistent_thread_state_available;
             input.thread_store.insert(config);
             let accounting_state = input
                 .thread_store
@@ -152,7 +145,6 @@ where
                         analytics: self.analytics.clone(),
                         enabled,
                         tools_available_for_thread,
-                        tools_visible_for_thread,
                         root_accounting_state,
                     },
                 )
@@ -262,18 +254,7 @@ where
                 tracing::warn!("failed to clear deferred goal continuation: {err}");
             }
 
-            accounting.start_turn(
-                input.turn_id,
-                input.collaboration_mode.mode,
-                token_usage_at_turn_start,
-            );
-            if matches!(
-                input.collaboration_mode.mode,
-                codex_protocol::config_types::ModeKind::Plan
-            ) {
-                accounting.clear_current_turn_goal();
-                return;
-            }
+            accounting.start_turn(input.turn_id, token_usage_at_turn_start);
             let Ok(goal) = self
                 .state_dbs
                 .thread_goals()
@@ -412,7 +393,6 @@ where
                     accounting.interrupt_turn(turn_id);
                 }
                 codex_protocol::protocol::TurnAbortReason::Replaced
-                | codex_protocol::protocol::TurnAbortReason::ReviewEnded
                 | codex_protocol::protocol::TurnAbortReason::BudgetLimited => {
                     accounting.finish_turn(turn_id);
                 }
@@ -566,7 +546,7 @@ where
         let Some(runtime) = goal_runtime_handle(thread_store) else {
             return Vec::new();
         };
-        if !runtime.tools_visible() {
+        if !runtime.is_enabled() {
             return Vec::new();
         }
         let max_goal_token_budget = thread_store

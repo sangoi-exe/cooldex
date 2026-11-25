@@ -1131,34 +1131,14 @@ impl Session {
         }
     }
 
+    /// Prepares model metadata outside the state lock, then rechecks admission and
+    /// recipient policy against the candidate committed under that lock.
     pub(crate) async fn new_turn_with_sub_id(
         &self,
         sub_id: String,
         updates: SessionSettingsUpdate,
         options: NewTurnContextOptions,
     ) -> CodexResult<(Arc<TurnContext>, ThreadSettingsSnapshot)> {
-        let Some((turn_context, snapshot)) = self
-            .new_turn_with_sub_id_if(sub_id, updates, options, |_, _| true)
-            .await?
-        else {
-            unreachable!("unconditional turn construction must accept valid settings");
-        };
-        Ok((turn_context, snapshot))
-    }
-
-    /// Prepares model metadata outside the state lock, then rechecks admission and
-    /// recipient policy against the candidate committed under that lock.
-    ///
-    /// `should_start` runs under the state lock against the current and validated
-    /// proposed configurations. It must be fast and side-effect-free, and must not
-    /// block, acquire other locks, or call back into `Session`.
-    pub(super) async fn new_turn_with_sub_id_if(
-        &self,
-        sub_id: String,
-        updates: SessionSettingsUpdate,
-        options: NewTurnContextOptions,
-        should_start: impl Fn(&SessionConfiguration, &SessionConfiguration) -> bool + Send,
-    ) -> CodexResult<Option<(Arc<TurnContext>, ThreadSettingsSnapshot)>> {
         let refresh_client = {
             let state = self.state.lock().await;
             let configuration = &state.session_configuration;
@@ -1194,9 +1174,6 @@ impl Session {
                 };
             if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
                 model_catalog_settings::normalize(&mut candidate.step_settings, &catalog);
-            }
-            if !should_start(&state.session_configuration, &candidate) {
-                return Ok(None);
             }
             let needs_preparation =
                 prepared
@@ -1283,7 +1260,7 @@ impl Session {
         ))
         .await;
         Self::set_turn_cyber_access_program(&mut turn_context, program);
-        Ok(Some((Arc::new(turn_context), commit.snapshot)))
+        Ok((Arc::new(turn_context), commit.snapshot))
     }
 
     // The caller replies to this admission failure; an error event would incorrectly mark the thread as having a system error.

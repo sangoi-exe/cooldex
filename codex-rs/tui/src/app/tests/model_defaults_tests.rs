@@ -1,5 +1,4 @@
 use super::*;
-use crate::collaboration_modes;
 use codex_app_server_client::AppServerClient;
 use codex_config::LoaderOverrides;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
@@ -7,20 +6,8 @@ use crossterm::event::KeyCode;
 use pretty_assertions::assert_eq;
 
 // Exercise real app-event dispatch with navigation queued ahead of the confirmed release.
-async fn picker_release_stays_with_origin(
-    offscreen_confirmation: bool,
-    queued_plan: bool,
-) -> Result<()> {
-    let queued_text = if queued_plan {
-        "/plan draft a small plan"
-    } else {
-        "queued for the origin"
-    };
-    let submitted_text = if queued_plan {
-        "draft a small plan"
-    } else {
-        queued_text
-    };
+async fn picker_release_stays_with_origin(offscreen_confirmation: bool) -> Result<()> {
+    let queued_text = "queued for the origin";
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     set_test_initial_prompt(&mut app, String::new());
     app.chat_widget.initial_user_message = None;
@@ -57,19 +44,6 @@ async fn picker_release_stays_with_origin(
         .lock()
         .await
         .set_session(other_started.session, other_started.turns);
-    app.chat_widget.set_collaboration_mask(
-        collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-    );
-    app.chat_widget
-        .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::High));
-    app.sync_active_thread_plan_mode_reasoning_setting(&mut server)
-        .await;
-    let settings = next_thread_settings_updated(&mut server, thread_id).await;
-    app.enqueue_thread_notification(
-        thread_id,
-        ServerNotification::ThreadSettingsUpdated(settings),
-    )
-    .await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     while events.try_recv().is_ok() {}
 
@@ -85,17 +59,9 @@ async fn picker_release_stays_with_origin(
     ))
     .await?;
     assert!(app.pending_model_default_selection.is_some());
-    if queued_plan {
-        assert!(app.chat_widget.queue_user_message_with_options(
-            queued_text.into(),
-            crate::bottom_pane::QueuedInputAction::ParseSlash,
-            Vec::new()
-        ));
-    } else {
-        app.chat_widget
-            .restore_user_message_to_composer(queued_text.into());
-        app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    }
+    app.chat_widget
+        .restore_user_message_to_composer(queued_text.into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
     assert_eq!(
         app.chat_widget.queued_user_message_texts(),
         vec![queued_text]
@@ -183,10 +149,9 @@ async fn picker_release_stays_with_origin(
     assert!(session_lifecycle_requests::recorded_params(&requests, "turn/start").is_empty());
     assert!(session_lifecycle_requests::recorded_params(&requests, "turn/steer").is_empty());
     assert!(app.transcript_cells.iter().all(|cell| {
-        !lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains(submitted_text)
+        !lines_to_single_string(&cell.display_lines(/*width*/ 100)).contains(queued_text)
     }));
 
-    let requests_before_return = requests.lock().expect("request recorder lock").len();
     app.app_event_tx
         .send(AppEvent::SelectAgentThread(thread_id));
     drive_picker_events(
@@ -208,28 +173,6 @@ async fn picker_release_stays_with_origin(
     assert!(session_lifecycle_requests::recorded_params(&other_requests, "turn/steer").is_empty());
     let turns = session_lifecycle_requests::recorded_params(&requests, "turn/start");
     assert_eq!(turns.len(), 1);
-    if queued_plan {
-        let recorded = requests.lock().expect("request recorder lock");
-        let replay_requests = &recorded[requests_before_return..];
-        let turn_index = replay_requests
-            .iter()
-            .position(|request| request.method == "turn/start")
-            .expect("origin turn request");
-        let settings_index = replay_requests
-            .iter()
-            .position(|request| {
-                request.method == "thread/settings/update"
-                    && request.params.as_ref().is_some_and(|params| {
-                        params["threadId"] == thread_id.to_string()
-                            && params["collaborationMode"]["mode"] == "plan"
-                    })
-            })
-            .expect("queued Plan settings update");
-        assert!(
-            settings_index < turn_index,
-            "queued Plan settings must precede its turn"
-        );
-    }
     assert!(session_lifecycle_requests::recorded_params(&requests, "turn/steer").is_empty());
     let turn: codex_app_server_protocol::TurnStartParams =
         serde_json::from_value(turns[0].clone())?;
@@ -240,12 +183,12 @@ async fn picker_release_stays_with_origin(
     assert_eq!(
         turn.input,
         vec![UserInput::Text {
-            text: submitted_text.into(),
+            text: queued_text.into(),
             text_elements: Vec::new()
         }]
     );
-    let mode = turn.collaboration_mode.expect("confirmed Plan mode");
-    assert_eq!(mode.mode, codex_protocol::config_types::ModeKind::Plan);
+    let mode = turn.collaboration_mode.expect("confirmed Default mode");
+    assert_eq!(mode.mode, codex_protocol::config_types::ModeKind::Default);
     assert_eq!(mode.model(), "gpt-5.6-terra");
     assert_eq!(mode.reasoning_effort(), Some(ReasoningEffortConfig::High));
     assert_eq!(
@@ -253,7 +196,7 @@ async fn picker_release_stays_with_origin(
             .iter()
             .filter(
                 |cell| lines_to_single_string(&cell.display_lines(/*width*/ 100))
-                    .contains(submitted_text)
+                    .contains(queued_text)
             )
             .count(),
         1
@@ -300,26 +243,12 @@ async fn drive_picker_events(
 
 #[tokio::test]
 async fn combined_picker_keeps_restored_queue_until_live_confirmation() -> Result<()> {
-    picker_release_stays_with_origin(
-        /*offscreen_confirmation*/ false, /*queued_plan*/ false,
-    )
-    .await
+    picker_release_stays_with_origin(/*offscreen_confirmation*/ false).await
 }
 
 #[tokio::test]
 async fn offscreen_confirmation_waits_for_origin_replay_to_drain_queue() -> Result<()> {
-    picker_release_stays_with_origin(
-        /*offscreen_confirmation*/ true, /*queued_plan*/ false,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn queued_plan_picker_release_uses_origin_dispatch() -> Result<()> {
-    picker_release_stays_with_origin(
-        /*offscreen_confirmation*/ false, /*queued_plan*/ true,
-    )
-    .await
+    picker_release_stays_with_origin(/*offscreen_confirmation*/ true).await
 }
 
 #[tokio::test]
@@ -344,10 +273,9 @@ async fn confirmed_model_with_another_modal_preserves_initial_as_draft() -> Resu
     .await?;
     app.chat_widget.initial_user_message =
         create_initial_user_message(Some("keep initial input".into()), Vec::new(), Vec::new());
-    app.chat_widget.open_plan_reasoning_scope_prompt(
-        "gpt-5.6-terra".into(),
-        Some(ReasoningEffortConfig::High),
-    );
+    app.chat_widget
+        .open_model_popup_with_presets(crate::test_support::TEST_MODEL_PRESETS.to_vec());
+    assert!(app.chat_widget.has_active_view());
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
     app.enqueue_thread_notification(
         thread_id,
@@ -361,6 +289,7 @@ async fn confirmed_model_with_another_modal_preserves_initial_as_draft() -> Resu
     );
     assert!(ops.try_recv().is_err());
     app.chat_widget.handle_key_event(KeyCode::Esc.into());
+    assert!(!app.chat_widget.has_active_view());
     while let Ok(event) = events.try_recv() {
         if matches!(
             event,
@@ -379,353 +308,18 @@ async fn confirmed_model_with_another_modal_preserves_initial_as_draft() -> Resu
 }
 
 #[tokio::test]
-async fn all_modes_picker_saves_one_batch_only_after_live_acceptance() -> Result<()> {
-    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
-    app.config.model = Some("gpt-5.5".into());
-    app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Low);
-    app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::Low);
-    let path = app.config.codex_home.join("config.toml");
-    let original =
-        "model = 'gpt-5.5'\nmodel_reasoning_effort = 'low'\nplan_mode_reasoning_effort = 'low'\n";
-    std::fs::write(&path, original)?;
-    let (mut server, requests, proxy) = session_lifecycle_requests::start_recording_app_server(
-        &app.config,
-        /*blocked_thread_list*/ None,
-        /*failed_thread_name*/ None,
-    )
-    .await?;
-    let started = server.start_thread(&app.config).await?;
-    let thread_id = started.session.thread_id;
-    app.enqueue_primary_thread_session(started.session, started.turns)
-        .await?;
-    app.chat_widget.set_collaboration_mask(
-        collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-    );
-    app.sync_active_thread_plan_mode_reasoning_setting(&mut server)
-        .await;
-    let settings = next_thread_settings_updated(&mut server, thread_id).await;
-    app.enqueue_thread_notification(
-        thread_id,
-        ServerNotification::ThreadSettingsUpdated(settings),
-    )
-    .await?;
-    while events.try_recv().is_ok() {}
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    Box::pin(app.handle_event(
-        &mut tui,
-        &mut server,
-        AppEvent::ApplyAllModesModelSelection {
-            model: "gpt-5.5".into(),
-            effort: Some(ReasoningEffortConfig::High),
-        },
-    ))
-    .await?;
-    assert!(app.pending_model_default_selection.is_some());
-    assert_eq!(std::fs::read_to_string(&path)?, original);
-    assert!(session_lifecycle_requests::recorded_params(&requests, "config/batchWrite").is_empty());
-
-    let settings = next_thread_settings_updated(&mut server, thread_id).await;
-    app.enqueue_thread_notification(
-        thread_id,
-        ServerNotification::ThreadSettingsUpdated(settings),
-    )
-    .await?;
-    assert!(app.pending_model_default_selection.is_none());
-    assert_eq!(app.chat_widget.current_model(), "gpt-5.5");
-    assert_eq!(
-        app.chat_widget.current_collaboration_mode().model(),
-        "gpt-5.5"
-    );
-    assert_eq!(
-        app.chat_widget
-            .current_collaboration_mode()
-            .reasoning_effort(),
-        Some(ReasoningEffortConfig::High)
-    );
-    assert_eq!(
-        app.chat_widget.current_reasoning_effort(),
-        Some(ReasoningEffortConfig::High)
-    );
-    assert_eq!(
-        app.chat_widget.config_ref().plan_mode_reasoning_effort,
-        Some(ReasoningEffortConfig::High)
-    );
-    assert_eq!(
-        app.config.plan_mode_reasoning_effort,
-        Some(ReasoningEffortConfig::High)
-    );
-    let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
-    assert_eq!(persisted["model"].as_str(), Some("gpt-5.5"));
-    assert_eq!(persisted["model_reasoning_effort"].as_str(), Some("high"));
-    assert_eq!(
-        persisted["plan_mode_reasoning_effort"].as_str(),
-        Some("high")
-    );
-    assert_eq!(
-        session_lifecycle_requests::recorded_params(&requests, "config/batchWrite").len(),
-        1
-    );
-    let saved_high = std::fs::read_to_string(&path)?;
-    Box::pin(app.handle_event(
-        &mut tui,
-        &mut server,
-        AppEvent::ApplyAllModesModelSelection {
-            model: "gpt-5.5".into(),
-            effort: None,
-        },
-    ))
-    .await?;
-    assert!(app.pending_model_default_selection.is_some());
-    assert_eq!(std::fs::read_to_string(&path)?, saved_high);
-    let settings = next_thread_settings_updated(&mut server, thread_id).await;
-    assert_eq!(settings.thread_settings.effort, None);
-    app.enqueue_thread_notification(
-        thread_id,
-        ServerNotification::ThreadSettingsUpdated(settings),
-    )
-    .await?;
-    assert!(app.pending_model_default_selection.is_none());
-    assert_eq!(app.config.model_reasoning_effort, None);
-    assert_eq!(app.config.plan_mode_reasoning_effort, None);
-    assert_eq!(
-        app.chat_widget.config_ref().plan_mode_reasoning_effort,
-        None
-    );
-    assert_eq!(
-        app.chat_widget
-            .current_collaboration_mode()
-            .reasoning_effort(),
-        None
-    );
-    let cleared: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
-    assert!(cleared.get("model_reasoning_effort").is_none());
-    assert!(cleared.get("plan_mode_reasoning_effort").is_none());
-    assert_eq!(
-        session_lifecycle_requests::recorded_params(&requests, "config/batchWrite").len(),
-        2
-    );
-    server.shutdown().await?;
-    proxy.await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn all_modes_picker_refusal_preserves_input_active_settings_and_config() -> Result<()> {
-    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
-    app.config.ephemeral = false;
-    app.config.model = Some("gpt-5.5".into());
-    app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Low);
-    app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::Low);
-    let path = app.config.codex_home.join("config.toml");
-    let original =
-        "model = 'gpt-5.5'\nmodel_reasoning_effort = 'low'\nplan_mode_reasoning_effort = 'low'\n";
-    std::fs::write(&path, original)?;
-    let mut legacy = start_config_write_test_app_server(&app).await?;
-    let started = legacy.start_thread(&app.config).await?;
-    let thread_id = started.session.thread_id;
-    legacy.thread_inject_items(thread_id, vec![serde_json::from_value(serde_json::json!({
-        "type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "saved history"}]
-    }))?]).await?;
-    legacy.shutdown().await?;
-    let requirements = app.config.codex_home.join("requirements.toml");
-    std::fs::write(
-        &requirements,
-        "[auto_review]\nrequired_on_models = ['gpt-5.5']\n",
-    )?;
-    let (mut server, requests, proxy) =
-        session_lifecycle_requests::start_recording_app_server_with_history(
-            &app.config,
-            session_lifecycle_requests::HistoryCapabilities::Current,
-            /*blocked_thread_list*/ None,
-            /*failed_thread_name*/ None,
-            crate::app_server_session::ThreadParamsMode::Embedded,
-            LoaderOverrides {
-                system_requirements_path: Some(requirements.to_path_buf()),
-                ..LoaderOverrides::without_managed_config_for_tests()
-            },
-        )
-        .await?;
-    let started = server
-        .resume_thread(
-            &app.local_settings,
-            app.config.clone(),
-            thread_id,
-            crate::app_server_session::ResumeModelSettings::RestoreFromThread,
-        )
-        .await?;
-    app.enqueue_primary_thread_session(started.session, started.turns)
-        .await?;
-    assert_eq!(app.chat_widget.current_model(), "gpt-5.5");
-    app.chat_widget.set_collaboration_mask(
-        collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-    );
-    app.chat_widget
-        .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::Low));
-    let before = app.chat_widget.effective_collaboration_mode();
-    let before_plan = app
-        .chat_widget
-        .config_ref()
-        .plan_mode_reasoning_effort
-        .clone();
-    while events.try_recv().is_ok() {}
-    while ops.try_recv().is_ok() {}
-    app.chat_widget
-        .set_queue_autosend_suppressed(/*suppressed*/ true);
-    app.chat_widget
-        .restore_user_message_to_composer("keep queued input".into());
-    app.chat_widget.handle_key_event(KeyCode::Enter.into());
-    app.chat_widget.initial_user_message =
-        create_initial_user_message(Some("keep initial input".into()), Vec::new(), Vec::new());
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    Box::pin(app.handle_event(
-        &mut tui,
-        &mut server,
-        AppEvent::ApplyAllModesModelSelection {
-            model: "gpt-5.5".into(),
-            effort: Some(ReasoningEffortConfig::High),
-        },
-    ))
-    .await?;
-    assert!(app.pending_model_default_selection.is_none());
-    app.handle_event(&mut tui, &mut server, AppEvent::SettingsSelectionClosed)
-        .await?;
-    let mut messages = Vec::new();
-    while let Ok(event) = events.try_recv() {
-        match event {
-            AppEvent::SettingsSelectionSettled => {
-                Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
-            }
-            AppEvent::InsertHistoryCell(cell) => messages.push(lines_to_single_string(
-                &cell.transcript_lines(/*width*/ 200),
-            )),
-            _ => {}
-        }
-    }
-    assert!(
-        messages
-            .iter()
-            .any(|message| message.contains("Failed to update thread settings"))
-    );
-    assert!(
-        messages
-            .iter()
-            .all(|message| !message.contains("Model changed"))
-    );
-    assert_eq!(app.chat_widget.effective_collaboration_mode(), before);
-    assert_eq!(
-        app.chat_widget.config_ref().plan_mode_reasoning_effort,
-        before_plan
-    );
-    assert_eq!(
-        app.config.plan_mode_reasoning_effort,
-        Some(ReasoningEffortConfig::Low)
-    );
-    assert_eq!(
-        app.config.model_reasoning_effort,
-        Some(ReasoningEffortConfig::Low)
-    );
-    assert_eq!(std::fs::read_to_string(&path)?, original);
-    assert!(session_lifecycle_requests::recorded_params(&requests, "config/batchWrite").is_empty());
-    assert_eq!(
-        app.chat_widget.queued_user_message_texts(),
-        vec!["keep queued input"]
-    );
-    assert_eq!(
-        app.chat_widget.composer_text_with_pending(),
-        "keep initial input"
-    );
-    assert!(
-        ops.try_recv().is_err(),
-        "refused selection must retain the queued input"
-    );
-    server.shutdown().await?;
-    proxy.await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn all_modes_legacy_selection_can_clear_both_saved_efforts() -> Result<()> {
-    let (mut app, _events, _ops) = make_test_app_with_channels().await;
-    app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::High);
-    let path = app.config.codex_home.join("config.toml");
-    std::fs::write(
-        &path,
-        "model = 'gpt-5.5'\nmodel_reasoning_effort = 'high'\nplan_mode_reasoning_effort = 'high'\n",
-    )?;
-    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    let started = server.start_thread(&app.config).await?;
-    app.enqueue_primary_thread_session(started.session, started.turns)
-        .await?;
-    app.chat_widget.set_collaboration_mask(
-        collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-    );
-    app.chat_widget
-        .set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::High));
-    server.thread_settings_update_supported = false;
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    Box::pin(app.handle_event(
-        &mut tui,
-        &mut server,
-        AppEvent::ApplyAllModesModelSelection {
-            model: "gpt-5.5".into(),
-            effort: None,
-        },
-    ))
-    .await?;
-    assert_eq!(app.config.model_reasoning_effort, None);
-    assert_eq!(app.config.plan_mode_reasoning_effort, None);
-    assert_eq!(
-        app.chat_widget.config_ref().plan_mode_reasoning_effort,
-        None
-    );
-    let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&path)?)?;
-    assert_eq!(persisted["model"].as_str(), Some("gpt-5.5"));
-    assert!(persisted.get("model_reasoning_effort").is_none());
-    assert!(persisted.get("plan_mode_reasoning_effort").is_none());
-    server.shutdown().await?;
-    Ok(())
-}
-
-#[tokio::test]
-async fn offscreen_plan_picker_projects_ephemeral_ultra_to_both_parked_inputs() -> Result<()> {
-    for (configured_plan, selected) in [
-        (
-            ReasoningEffortConfig::Low,
-            Some(ReasoningEffortConfig::High),
-        ),
-        (ReasoningEffortConfig::Low, None),
-        (
-            ReasoningEffortConfig::Ultra,
-            Some(ReasoningEffortConfig::High),
-        ),
-    ] {
+async fn offscreen_picker_projects_confirmed_settings_to_both_parked_inputs() -> Result<()> {
+    for selected in [Some(ReasoningEffortConfig::High), None] {
         let (mut app, mut events, _ops) = make_test_app_with_channels().await;
         app.config.model = Some("gpt-5.5".into());
         app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Low);
-        app.config.plan_mode_reasoning_effort = Some(configured_plan.clone());
         let path = app.config.codex_home.join("config.toml");
-        std::fs::write(
-            &path,
-            format!(
-                "model = 'gpt-5.5'\nmodel_reasoning_effort = 'low'\nplan_mode_reasoning_effort = '{configured_plan}'\n"
-            ),
-        )?;
+        std::fs::write(&path, "model = 'gpt-5.5'\nmodel_reasoning_effort = 'low'\n")?;
         let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
         let started = server.start_thread(&app.config).await?;
         let thread_id = started.session.thread_id;
         app.enqueue_primary_thread_session(started.session, started.turns)
             .await?;
-        app.chat_widget.set_collaboration_mask(
-            collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap(),
-        );
-        app.sync_active_thread_plan_mode_reasoning_setting(&mut server)
-            .await;
-        let settings = next_thread_settings_updated(&mut server, thread_id).await;
-        app.enqueue_thread_notification(
-            thread_id,
-            ServerNotification::ThreadSettingsUpdated(settings),
-        )
-        .await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
         Box::pin(app.handle_event(
             &mut tui,
@@ -743,7 +337,7 @@ async fn offscreen_plan_picker_projects_ephemeral_ultra_to_both_parked_inputs() 
         )
         .await?;
         assert_eq!(
-            app.chat_widget.config_ref().plan_mode_reasoning_effort,
+            app.chat_widget.current_reasoning_effort(),
             Some(ReasoningEffortConfig::Ultra)
         );
         while events.try_recv().is_ok() {}
@@ -773,11 +367,6 @@ async fn offscreen_plan_picker_projects_ephemeral_ultra_to_both_parked_inputs() 
             test_path_buf("/tmp/other-thread"),
         ));
         let other_mode = app.chat_widget.effective_collaboration_mode();
-        let other_plan = app
-            .chat_widget
-            .config_ref()
-            .plan_mode_reasoning_effort
-            .clone();
         while events.try_recv().is_ok() {}
         let settings = next_thread_settings_updated(&mut server, thread_id).await;
         assert_eq!(settings.thread_settings.effort, selected);
@@ -788,10 +377,6 @@ async fn offscreen_plan_picker_projects_ephemeral_ultra_to_both_parked_inputs() 
         .await?;
         assert!(app.pending_model_default_selection.is_none());
         assert_eq!(app.chat_widget.effective_collaboration_mode(), other_mode);
-        assert_eq!(
-            app.chat_widget.config_ref().plan_mode_reasoning_effort,
-            other_plan
-        );
         assert!(
             std::iter::from_fn(|| events.try_recv().ok())
                 .all(|event| !matches!(event, AppEvent::SettingsSelectionSettled))
@@ -811,6 +396,7 @@ async fn offscreen_plan_picker_projects_ephemeral_ultra_to_both_parked_inputs() 
         )));
         let stored = store.input_state.clone();
         drop(store);
+        assert!(stored.is_some());
         assert_eq!(
             stored.as_ref(),
             app.agents_overview.input_states.get(&thread_id)
@@ -822,25 +408,8 @@ async fn offscreen_plan_picker_projects_ephemeral_ultra_to_both_parked_inputs() 
         app.active_thread_id = Some(thread_id);
         app.active_thread_rx = Some(receiver);
         app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
-        let expected_plan = if configured_plan == ReasoningEffortConfig::Ultra {
-            Some(ReasoningEffortConfig::Ultra)
-        } else {
-            selected.clone()
-        };
-        assert_eq!(
-            app.chat_widget.config_ref().plan_mode_reasoning_effort,
-            expected_plan
-        );
-        let expected_active =
-            if configured_plan != ReasoningEffortConfig::Ultra && selected.is_none() {
-                collaboration_modes::plan_mask(app.model_catalog.as_ref())
-                    .unwrap()
-                    .reasoning_effort
-                    .flatten()
-            } else {
-                selected.clone()
-            };
-        assert_eq!(app.chat_widget.current_reasoning_effort(), expected_active);
+        assert_eq!(app.chat_widget.current_model(), "gpt-5.5");
+        assert_eq!(app.chat_widget.current_reasoning_effort(), selected);
         assert_eq!(
             app.chat_widget
                 .current_collaboration_mode()
@@ -866,11 +435,6 @@ async fn combined_model_picker_rejection_does_not_publish_or_keep_replaced_choic
     std::fs::write(&config_path, original)?;
     let original_model = app.chat_widget.current_model().to_string();
     let original_effort = app.chat_widget.current_reasoning_effort();
-    let original_plan_effort = app
-        .chat_widget
-        .config_ref()
-        .plan_mode_reasoning_effort
-        .clone();
     let original_config_model = app.config.model.clone();
     let original_config_effort = app.config.model_reasoning_effort.clone();
     let (client, mut commands, _server_events) =
@@ -971,10 +535,6 @@ async fn combined_model_picker_rejection_does_not_publish_or_keep_replaced_choic
         assert_eq!(app.pending_model_default_selection.is_some(), !rejected);
         assert_eq!(app.chat_widget.current_model(), original_model);
         assert_eq!(app.chat_widget.current_reasoning_effort(), original_effort);
-        assert_eq!(
-            app.chat_widget.config_ref().plan_mode_reasoning_effort,
-            original_plan_effort
-        );
         assert_eq!(app.config.model, original_config_model);
         assert_eq!(app.config.model_reasoning_effort, original_config_effort);
         assert_eq!(std::fs::read_to_string(&config_path)?, original);
@@ -1012,34 +572,17 @@ async fn ultra_picker_confirms_offscreen_without_changing_displayed_thread() -> 
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     app.config.model = Some("gpt-5.5".into());
     app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Low);
-    app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::High);
     let config_path = app.config.codex_home.join("config.toml");
-    let original =
-        "model = 'gpt-5.5'\nmodel_reasoning_effort = 'low'\nplan_mode_reasoning_effort = 'high'\n";
+    let original = "model = 'gpt-5.5'\nmodel_reasoning_effort = 'low'\n";
     std::fs::write(&config_path, original)?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let started = server.start_thread(&app.config).await?;
     let thread_id = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
-    let plan = collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap();
-    app.chat_widget.set_collaboration_mask(plan);
-    app.sync_active_thread_plan_mode_reasoning_setting(&mut server)
-        .await;
-    let plan_settings = next_thread_settings_updated(&mut server, thread_id).await;
-    app.enqueue_thread_notification(
-        thread_id,
-        ServerNotification::ThreadSettingsUpdated(plan_settings),
-    )
-    .await?;
     while events.try_recv().is_ok() {}
     let original_model = app.chat_widget.current_model().to_string();
     let original_effort = app.chat_widget.current_reasoning_effort();
-    let original_plan = app
-        .chat_widget
-        .config_ref()
-        .plan_mode_reasoning_effort
-        .clone();
     let mut tui = crate::tui::test_support::make_test_tui()?;
     Box::pin(app.handle_event(
         &mut tui,
@@ -1053,10 +596,6 @@ async fn ultra_picker_confirms_offscreen_without_changing_displayed_thread() -> 
     assert!(app.pending_model_default_selection.is_some());
     assert_eq!(app.chat_widget.current_model(), original_model);
     assert_eq!(app.chat_widget.current_reasoning_effort(), original_effort);
-    assert_eq!(
-        app.chat_widget.config_ref().plan_mode_reasoning_effort,
-        original_plan
-    );
     assert_eq!(app.config.model.as_deref(), Some("gpt-5.5"));
     assert_eq!(
         app.config.model_reasoning_effort,
@@ -1081,11 +620,6 @@ async fn ultra_picker_confirms_offscreen_without_changing_displayed_thread() -> 
     ));
     let other_model = app.chat_widget.current_model().to_string();
     let other_effort = app.chat_widget.current_reasoning_effort();
-    let other_plan = app
-        .chat_widget
-        .config_ref()
-        .plan_mode_reasoning_effort
-        .clone();
     while events.try_recv().is_ok() {}
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
     assert_eq!(settings.thread_settings.model, "gpt-5.6-terra");
@@ -1101,10 +635,6 @@ async fn ultra_picker_confirms_offscreen_without_changing_displayed_thread() -> 
     assert!(app.pending_model_default_selection.is_none());
     assert_eq!(app.chat_widget.current_model(), other_model);
     assert_eq!(app.chat_widget.current_reasoning_effort(), other_effort);
-    assert_eq!(
-        app.chat_widget.config_ref().plan_mode_reasoning_effort,
-        other_plan
-    );
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(
             event,
@@ -1114,18 +644,10 @@ async fn ultra_picker_confirms_offscreen_without_changing_displayed_thread() -> 
     let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
     assert_eq!(persisted["model"].as_str(), Some("gpt-5.6-terra"));
     assert_eq!(persisted["model_reasoning_effort"].as_str(), Some("low"));
-    assert_eq!(
-        persisted["plan_mode_reasoning_effort"].as_str(),
-        Some("high")
-    );
     assert_eq!(app.config.model.as_deref(), Some("gpt-5.6-terra"));
     assert_eq!(
         app.config.model_reasoning_effort,
         Some(ReasoningEffortConfig::Low)
-    );
-    assert_eq!(
-        app.config.plan_mode_reasoning_effort,
-        Some(ReasoningEffortConfig::High)
     );
 
     app.store_active_thread_receiver().await;
@@ -1143,10 +665,6 @@ async fn ultra_picker_confirms_offscreen_without_changing_displayed_thread() -> 
         app.chat_widget
             .current_collaboration_mode()
             .reasoning_effort(),
-        Some(ReasoningEffortConfig::Ultra)
-    );
-    assert_eq!(
-        app.chat_widget.config_ref().plan_mode_reasoning_effort,
         Some(ReasoningEffortConfig::Ultra)
     );
     server.shutdown().await?;
@@ -1279,7 +797,7 @@ async fn combined_model_picker_persists_only_after_live_matching_settings() -> R
 }
 
 #[tokio::test]
-async fn combined_model_picker_confirmed_in_plan_mode_keeps_default_baseline() -> Result<()> {
+async fn combined_model_picker_confirms_displayed_and_offscreen_defaults() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     app.config.model = Some("gpt-5.5".into());
     app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Medium);
@@ -1289,16 +807,6 @@ async fn combined_model_picker_confirmed_in_plan_mode_keeps_default_baseline() -
     let thread_id = started.session.thread_id;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
-    let plan = collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap();
-    app.chat_widget.set_collaboration_mask(plan);
-    app.sync_active_thread_plan_mode_reasoning_setting(&mut server)
-        .await;
-    let plan_settings = next_thread_settings_updated(&mut server, thread_id).await;
-    app.enqueue_thread_notification(
-        thread_id,
-        ServerNotification::ThreadSettingsUpdated(plan_settings),
-    )
-    .await?;
     while events.try_recv().is_ok() {}
     let original_model = app.chat_widget.current_model().to_string();
     let original_effort = app.chat_widget.current_reasoning_effort();
@@ -1317,7 +825,7 @@ async fn combined_model_picker_confirmed_in_plan_mode_keeps_default_baseline() -
     let settings = next_thread_settings_updated(&mut server, thread_id).await;
     assert_eq!(
         settings.thread_settings.collaboration_mode.mode,
-        ModeKind::Plan
+        ModeKind::Default
     );
     app.enqueue_thread_notification(
         thread_id,
@@ -1494,10 +1002,6 @@ async fn combined_model_picker_keeps_local_fallback_without_active_thread_or_set
                 app.chat_widget.current_reasoning_effort(),
                 Some(ReasoningEffortConfig::Ultra)
             );
-            assert_eq!(
-                app.chat_widget.config_ref().plan_mode_reasoning_effort,
-                Some(ReasoningEffortConfig::Ultra)
-            );
             let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
             assert_eq!(persisted["model_reasoning_effort"].as_str(), Some("high"));
         }
@@ -1508,111 +1012,98 @@ async fn combined_model_picker_keeps_local_fallback_without_active_thread_or_set
 
 #[tokio::test]
 async fn session_model_selection_preserves_defaults_and_updates_active_thread() -> Result<()> {
-    for mode in [ModeKind::Default, ModeKind::Plan] {
-        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
-        app.config.model = Some("gpt-5.5".into());
-        app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Medium);
-        app.config.plan_mode_reasoning_effort = Some(ReasoningEffortConfig::Low);
-        let config_path = app.config.codex_home.join("config.toml");
-        let original = "# My defaults\nmodel = 'gpt-5.5'\nmodel_reasoning_effort = 'medium'\nplan_mode_reasoning_effort = 'low'\n";
-        std::fs::write(&config_path, original)?;
-        let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-        let started = server.start_thread(&app.config).await?;
-        let thread_id = started.session.thread_id;
-        app.enqueue_primary_thread_session(started.session, started.turns)
-            .await?;
-        app.chat_widget
-            .set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-        if mode == ModeKind::Plan {
-            let mask = collaboration_modes::plan_mask(app.model_catalog.as_ref()).unwrap();
-            app.chat_widget.set_collaboration_mask(mask);
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.config.model = Some("gpt-5.5".into());
+    app.config.model_reasoning_effort = Some(ReasoningEffortConfig::Medium);
+    let config_path = app.config.codex_home.join("config.toml");
+    let original = "# My defaults\nmodel = 'gpt-5.5'\nmodel_reasoning_effort = 'medium'\n";
+    std::fs::write(&config_path, original)?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let started = server.start_thread(&app.config).await?;
+    let thread_id = started.session.thread_id;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    for effort in [
+        ReasoningEffortConfig::High,
+        ReasoningEffortConfig::Ultra,
+        ReasoningEffortConfig::Max,
+    ] {
+        while events.try_recv().is_ok() {}
+        let command = match effort {
+            ReasoningEffortConfig::High => {
+                "/model gpt-5.6-terra --reasoning high --speed=standard".into()
+            }
+            ReasoningEffortConfig::Ultra => "/model --reasoning=ultra".into(),
+            ReasoningEffortConfig::Max => "/model --reasoning max".into(),
+            _ => unreachable!(),
+        };
+        app.chat_widget.apply_external_edit(command);
+        app.chat_widget.handle_key_event(KeyCode::Esc.into());
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let mut messages = Vec::new();
+        while let Ok(event) = events.try_recv() {
+            if let AppEvent::InsertHistoryCell(cell) = &event {
+                messages.push(lines_to_single_string(&cell.transcript_lines(/*width*/ 80)));
+            }
+            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
         }
-        let mut tui = crate::tui::test_support::make_test_tui()?;
-        for effort in [
-            ReasoningEffortConfig::High,
-            ReasoningEffortConfig::Ultra,
-            ReasoningEffortConfig::Max,
-        ] {
-            while events.try_recv().is_ok() {}
-            let command = match effort {
-                ReasoningEffortConfig::High => {
-                    "/model gpt-5.6-terra --reasoning high --speed=standard".into()
-                }
-                ReasoningEffortConfig::Ultra => "/model --reasoning=ultra".into(),
-                ReasoningEffortConfig::Max => "/model --reasoning max".into(),
-                _ => unreachable!(),
-            };
-            app.chat_widget.apply_external_edit(command);
-            app.chat_widget.handle_key_event(KeyCode::Esc.into());
-            app.chat_widget.handle_key_event(KeyCode::Enter.into());
-            let mut messages = Vec::new();
+        let settings = next_thread_settings_updated(&mut server, thread_id).await;
+        assert_eq!(
+            (
+                settings.thread_settings.model.as_str(),
+                settings.thread_settings.effort.clone(),
+                settings.thread_settings.service_tier.as_deref(),
+            ),
+            ("gpt-5.6-terra", Some(effort.clone()), Some("default"))
+        );
+        if effort == ReasoningEffortConfig::High {
+            for command in [
+                "/model gpt-5.6-terra fast",
+                "/model gpt-5.6-terra --speeed=fast",
+                "/model gpt-5.6-terra --reasoning=invalid",
+                "/model --speed",
+                "/model --reasoning=",
+                "/model --reasoning --speed=standard",
+                "/model --speed=fast --speed standard",
+            ] {
+                app.chat_widget.apply_external_edit(command.into());
+                app.chat_widget.handle_key_event(KeyCode::Esc.into());
+                app.chat_widget.handle_key_event(KeyCode::Enter.into());
+            }
             while let Ok(event) = events.try_recv() {
+                assert!(!matches!(
+                    event,
+                    AppEvent::SelectSessionModel { .. }
+                        | AppEvent::AstraSelectedFromModelPicker { .. }
+                ));
                 if let AppEvent::InsertHistoryCell(cell) = &event {
                     messages.push(lines_to_single_string(&cell.transcript_lines(/*width*/ 80)));
                 }
                 Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
             }
-            let settings = next_thread_settings_updated(&mut server, thread_id).await;
-            assert_eq!(
-                (
-                    settings.thread_settings.model.as_str(),
-                    settings.thread_settings.effort.clone(),
-                    settings.thread_settings.service_tier.as_deref(),
-                ),
-                ("gpt-5.6-terra", Some(effort.clone()), Some("default"))
-            );
-            if mode == ModeKind::Default && effort == ReasoningEffortConfig::High {
-                for command in [
-                    "/model gpt-5.6-terra fast",
-                    "/model gpt-5.6-terra --speeed=fast",
-                    "/model gpt-5.6-terra --reasoning=invalid",
-                    "/model --speed",
-                    "/model --reasoning=",
-                    "/model --reasoning --speed=standard",
-                    "/model --speed=fast --speed standard",
-                ] {
-                    app.chat_widget.apply_external_edit(command.into());
-                    app.chat_widget.handle_key_event(KeyCode::Esc.into());
-                    app.chat_widget.handle_key_event(KeyCode::Enter.into());
-                }
-                while let Ok(event) = events.try_recv() {
-                    assert!(!matches!(
-                        event,
-                        AppEvent::SelectSessionModel { .. }
-                            | AppEvent::AstraSelectedFromModelPicker { .. }
-                    ));
-                    if let AppEvent::InsertHistoryCell(cell) = &event {
-                        messages.push(lines_to_single_string(&cell.transcript_lines(/*width*/ 80)));
-                    }
-                    Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
-                }
-                insta::assert_snapshot!("session_only_model_confirmation", messages.join("\n"));
-            }
-            app.enqueue_thread_notification(
-                thread_id,
-                ServerNotification::ThreadSettingsUpdated(settings),
-            )
-            .await?;
-            assert_eq!(
-                (
-                    app.chat_widget.current_model(),
-                    app.chat_widget.current_reasoning_effort()
-                ),
-                ("gpt-5.6-terra", Some(effort))
-            );
-            assert_eq!(std::fs::read(&config_path)?, original.as_bytes());
+            insta::assert_snapshot!("session_only_model_confirmation", messages.join("\n"));
         }
-        let fresh = server.start_thread(&app.config).await?;
+        app.enqueue_thread_notification(
+            thread_id,
+            ServerNotification::ThreadSettingsUpdated(settings),
+        )
+        .await?;
         assert_eq!(
-            (fresh.session.model.as_str(), fresh.session.reasoning_effort),
-            ("gpt-5.5", Some(ReasoningEffortConfig::Medium))
+            (
+                app.chat_widget.current_model(),
+                app.chat_widget.current_reasoning_effort()
+            ),
+            ("gpt-5.6-terra", Some(effort))
         );
-        assert_eq!(
-            app.config.plan_mode_reasoning_effort,
-            Some(ReasoningEffortConfig::Low)
-        );
-        server.shutdown().await?;
+        assert_eq!(std::fs::read(&config_path)?, original.as_bytes());
     }
+    let fresh = server.start_thread(&app.config).await?;
+    assert_eq!(
+        (fresh.session.model.as_str(), fresh.session.reasoning_effort),
+        ("gpt-5.5", Some(ReasoningEffortConfig::Medium))
+    );
+    server.shutdown().await?;
     Ok(())
 }
 
@@ -1663,10 +1154,6 @@ async fn cloud_model_selection_requires_server_acceptance() -> Result<()> {
             service_tier: None,
         },
         AppEvent::ApplyModelSelection {
-            model: "gpt-5.6-terra".into(),
-            effort: Some(ReasoningEffortConfig::High),
-        },
-        AppEvent::ApplyAllModesModelSelection {
             model: "gpt-5.6-terra".into(),
             effort: Some(ReasoningEffortConfig::High),
         },
@@ -1761,10 +1248,6 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
                     "model_reasoning_effort".into(),
                     toml::Value::String("low".into()),
                 ),
-                (
-                    "plan_mode_reasoning_effort".into(),
-                    toml::Value::String("low".into()),
-                ),
                 ("service_tier".into(), toml::Value::String("flex".into())),
             ]
         } else {
@@ -1809,7 +1292,6 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
                 model: "gpt-5.5".into(),
                 effort: Some(ReasoningEffortConfig::High),
             },
-            AppEvent::PersistPlanModeReasoningEffort(Some(ReasoningEffortConfig::High)),
             AppEvent::PersistServiceTierSelection {
                 service_tier: Some(ServiceTier::Fast.request_value().into()),
             },
@@ -1840,11 +1322,11 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
             .join("\n");
         assert_eq!(
             messages.matches("higher-priority").count(),
-            if outcome == "overridden" { 4 } else { 0 }
+            if outcome == "overridden" { 3 } else { 0 }
         );
         assert_eq!(
             messages.matches("Failed to save").count(),
-            if outcome == "rejected" { 4 } else { 0 }
+            if outcome == "rejected" { 3 } else { 0 }
         );
         if outcome == "overridden" {
             insta::assert_snapshot!("overridden_model_defaults", messages);
@@ -1864,7 +1346,6 @@ async fn model_default_saves_report_server_outcomes_and_target_server_profile() 
                 toml::Value::Table(toml::toml! {
                     model = "gpt-5.5"
                     model_reasoning_effort = "medium"
-                    plan_mode_reasoning_effort = "high"
                     service_tier = "fast"
                 })
             );

@@ -233,10 +233,8 @@ async fn replayed_failed_turns_preserve_overload_warnings_between_retries() {
 }
 
 #[tokio::test]
-async fn restored_conversation_ultra_remains_selected_after_switching_to_plan() {
+async fn restored_conversation_ultra_remains_selected_in_default_mode() {
     let (mut chat, _rx, _ops) = make_chatwidget_manual(Some("gpt-5.4")).await;
-    chat.set_feature_enabled(Feature::CollaborationModes, /*enabled*/ true);
-    chat.set_plan_mode_reasoning_effort(Some(ReasoningEffortConfig::High));
 
     chat.handle_thread_session(crate::session_state::ThreadSessionState {
         daybreak_enabled: false,
@@ -261,9 +259,7 @@ async fn restored_conversation_ultra_remains_selected_after_switching_to_plan() 
         network_proxy: None,
         rollout_path: None,
     });
-    chat.handle_key_event(KeyEvent::from(KeyCode::BackTab));
-
-    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Plan);
+    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Default);
     assert_eq!(
         chat.current_reasoning_effort(),
         Some(ReasoningEffortConfig::Ultra)
@@ -361,27 +357,23 @@ async fn replayed_user_messages_seed_composer_history() {
 }
 
 #[tokio::test]
-async fn replayed_review_prompt_does_not_seed_composer_history() {
+async fn replayed_review_text_is_ordinary_composer_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    chat.replay_thread_item(
-        AppServerThreadItemPayload::EnteredReviewMode {
-            id: "review-start".to_string(),
-            review: "changes against main".to_string(),
-        },
-        "turn-1".to_string(),
-        ReplayKind::ResumeInitialMessages,
-    );
+    let prompt = "Review the code changes against the base branch 'main'.";
     replay_user_message_text(
         &mut chat,
         "review-prompt",
-        "Review the code changes against the base branch 'main'.",
+        prompt,
         ReplayKind::ResumeInitialMessages,
     );
-    drain_insert_history(&mut rx);
+    let rendered = drain_insert_history(&mut rx)
+        .into_iter()
+        .map(|lines| lines_to_single_string(&lines))
+        .collect::<String>();
+    assert!(rendered.contains(prompt));
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    assert_eq!(chat.bottom_pane.composer_text(), "");
+    assert_eq!(chat.bottom_pane.composer_text(), prompt);
 }
 
 #[tokio::test]
@@ -428,7 +420,7 @@ async fn replayed_delegated_tool_output_is_attributed_without_seeding_composer_h
 }
 
 #[tokio::test]
-async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history() {
+async fn replayed_review_text_in_turns_renders_and_seeds_composer_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     let review_hint = "current changes";
     let review_prompt = "Review the current code changes (staged, unstaged, and untracked files).";
@@ -440,28 +432,8 @@ async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history()
             text_elements: Vec::new(),
         }],
     };
-    let review_marker = |turn_id: &str| AppServerTurn {
-        items: vec![
-            ThreadItem::untimed(AppServerThreadItemPayload::EnteredReviewMode {
-                id: format!("{turn_id}-start"),
-                review: review_hint.to_string(),
-            }),
-            ThreadItem::untimed(AppServerThreadItemPayload::ExitedReviewMode {
-                id: format!("{turn_id}-end"),
-                review: "review complete".to_string(),
-            }),
-        ],
-        ..app_server_turn(
-            turn_id,
-            AppServerTurnStatus::Completed,
-            /*duration_ms*/ None,
-            /*error*/ None,
-        )
-    };
-
     chat.replay_thread_turns(
         vec![
-            review_marker("turn-review-before-steer"),
             AppServerTurn {
                 items: vec![
                     ThreadItem::untimed(user_message("interrupted-prompt", review_hint)),
@@ -475,7 +447,6 @@ async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history()
                     /*error*/ None,
                 )
             },
-            review_marker("turn-review"),
             AppServerTurn {
                 items: vec![
                     ThreadItem::untimed(user_message("review-prompt-1", review_prompt)),
@@ -504,12 +475,12 @@ async fn replayed_nested_review_prompts_do_not_render_or_seed_composer_history()
         .into_iter()
         .map(|lines| lines_to_single_string(&lines))
         .collect::<String>();
-    assert!(!rendered.contains(review_prompt));
-    assert_eq!(rendered.matches(review_hint).count(), 4);
-    insta::assert_snapshot!("replayed_nested_review_prompts", rendered);
+    assert_eq!(rendered.matches(review_prompt).count(), 2);
+    assert_eq!(rendered.matches(review_hint).count(), 2);
+    assert!(rendered.contains("review result is retained"));
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
-    assert_eq!(chat.bottom_pane.composer_text(), review_hint);
+    assert_eq!(chat.bottom_pane.composer_text(), review_prompt);
 }
 
 #[tokio::test]
@@ -1054,7 +1025,6 @@ async fn prompt_edit_stops_streaming_without_submitting_queued_input() {
     chat.on_task_started();
     chat.on_agent_message_delta("removed response".into());
     chat.queue_user_message("queued follow-up".into());
-    chat.enter_review_mode_with_hint("review".into(), /*from_replay*/ false);
 
     let retained_turn = AppServerTurn {
         items: vec![
@@ -1210,11 +1180,8 @@ async fn app_server_forked_thread_history_line_without_app_server_name_ignores_l
 }
 
 #[tokio::test]
-async fn thread_snapshot_replay_preserves_agent_message_during_review_mode() {
+async fn thread_snapshot_replay_preserves_agent_message_with_review_text() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-
-    replay_entered_review_mode(&mut chat, "current changes");
-    let _ = drain_insert_history(&mut rx);
 
     replay_agent_message(
         &mut chat,

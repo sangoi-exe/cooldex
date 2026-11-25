@@ -677,7 +677,7 @@ pub struct Config {
     /// `default` means the user explicitly selected standard routing.
     pub service_tier: Option<String>,
 
-    // Merge-safety anchor: the legacy review_model stays in ConfigToml for typed reads, not runtime Config.
+    // Merge-safety anchor: retired native Review has no model setting in runtime or typed configuration.
     /// Size of the context window for the model, in tokens.
     pub model_context_window: Option<i64>,
 
@@ -1064,16 +1064,10 @@ pub struct Config {
     /// Ignored compatibility field for clients that still pass a patched zsh path.
     pub zsh_path: Option<PathBuf>,
 
+    // Merge-safety anchor: the shared reasoning effort remains without a native Plan-mode override.
     /// Value to use for `reasoning.effort` when making a request using the
     /// Responses API.
     pub model_reasoning_effort: Option<ReasoningEffort>,
-    /// Optional Plan-mode-specific reasoning effort override used by the TUI.
-    ///
-    /// When unset, Plan mode uses the built-in Plan preset default (currently
-    /// `medium`). When explicitly set (including `none`), this overrides the
-    /// Plan preset. The `none` value means "no reasoning" (not "inherit the
-    /// global default").
-    pub plan_mode_reasoning_effort: Option<ReasoningEffort>,
 
     /// Optional value to use for `reasoning.summary` when making a request
     /// using the Responses API. When unset, the model catalog default is used.
@@ -4968,7 +4962,6 @@ impl Config {
                 .or(show_raw_agent_reasoning)
                 .unwrap_or(false),
             model_reasoning_effort: cfg.model_reasoning_effort,
-            plan_mode_reasoning_effort: cfg.plan_mode_reasoning_effort,
             model_reasoning_summary: cfg.model_reasoning_summary,
             model_catalog,
             model_verbosity: cfg.model_verbosity,

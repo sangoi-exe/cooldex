@@ -8,7 +8,6 @@
 
 use super::*;
 use crate::bottom_pane::prompt_args::parse_slash_name;
-use crate::bottom_pane::slash_commands::SlashCommandItem;
 use crate::bottom_pane::slash_commands::find_slash_command;
 
 impl ChatWidget {
@@ -56,7 +55,6 @@ impl ChatWidget {
     pub(crate) fn picker_origin_matches(&self, origin: &PickerInputOrigin) -> bool {
         let mode = self.effective_collaboration_mode();
         self.thread_id == Some(origin.thread_id)
-            && mode.mode == origin.mode
             && mode.model() == origin.model
             && mode.reasoning_effort() == origin.effort
     }
@@ -188,7 +186,6 @@ impl ChatWidget {
                 }
                 self.app_event_tx.send(AppEvent::FollowTranscript);
                 let should_submit_now = self.is_session_configured()
-                    && !self.is_plan_streaming_in_tui()
                     && !self.input_queue.submissions_paused()
                     && !self.input_queue.rate_limit_recovery_pending
                     && (!self.input_queue.user_turn_pending_start
@@ -322,10 +319,7 @@ impl ChatWidget {
                             self.builtin_command_flags(),
                             &self.current_model_service_tier_commands(),
                         )
-                        .is_some_and(|command| {
-                            !command.supports_inline_args()
-                                || matches!(command, SlashCommandItem::Builtin(SlashCommand::Plan))
-                        })
+                        .is_some_and(|command| !command.supports_inline_args())
                 });
             let model_prompt = source == UserMessageSource::Prompt
                 && (action == QueuedInputAction::Literal
@@ -502,7 +496,6 @@ impl ChatWidget {
         self.pending_image_submission.is_some()
             || self.input_queue.user_turn_pending_start
             || self.turn_lifecycle.agent_turn_running
-            || self.review.is_review_mode
             || (self.bottom_pane.is_task_running() && self.mcp_startup_status.is_none())
     }
 
@@ -533,49 +526,6 @@ impl ChatWidget {
             preview.pending_steers,
             preview.rejected_steers,
         );
-    }
-
-    pub(crate) fn submit_user_message_with_mode(
-        &mut self,
-        text: String,
-        mut collaboration_mode: CollaborationModeMask,
-    ) {
-        if self.blocks_direct_input {
-            self.add_error_message(if self.external_writer_view {
-                "This thread is open elsewhere. Close it there and retry resume to continue."
-                    .to_string()
-            } else {
-                PARENT_OWNED_INPUT_MESSAGE.to_string()
-            });
-            return;
-        }
-        if collaboration_mode.mode == Some(ModeKind::Plan)
-            && let Some(effort) = self.config.plan_mode_reasoning_effort.clone()
-        {
-            collaboration_mode.reasoning_effort = Some(Some(effort));
-        }
-        if self.turn_lifecycle.agent_turn_running
-            && self.active_collaboration_mask.as_ref() != Some(&collaboration_mode)
-        {
-            self.add_error_message(
-                "Cannot switch collaboration mode while a turn is running.".to_string(),
-            );
-            return;
-        }
-        self.set_collaboration_mask_from_user_action(collaboration_mode);
-        let should_queue = self.is_plan_streaming_in_tui();
-        let user_message = UserMessage {
-            text,
-            local_images: Vec::new(),
-            remote_image_urls: Vec::new(),
-            text_elements: Vec::new(),
-            mention_bindings: Vec::new(),
-        };
-        if should_queue {
-            self.queue_user_message(user_message);
-        } else {
-            self.submit_user_message(user_message);
-        }
     }
 
     #[cfg(test)]

@@ -1050,10 +1050,6 @@ impl TurnRequestProcessor {
                     ),
                     NotSubmittedReason::ActiveTurnNotSteerable { turn_kind } => {
                         let (message, turn_steer_error) = match turn_kind {
-                            codex_protocol::protocol::NonSteerableTurnKind::Review => (
-                                "cannot steer a review turn".to_string(),
-                                TurnSteerRequestError::NonSteerableReview,
-                            ),
                             codex_protocol::protocol::NonSteerableTurnKind::Compact => (
                                 "cannot steer a compact turn".to_string(),
                                 TurnSteerRequestError::NonSteerableCompact,
@@ -1093,9 +1089,7 @@ impl TurnRequestProcessor {
                         None,
                         None,
                     ),
-                    NotSubmittedReason::PendingTriggerTurn
-                    | NotSubmittedReason::PlanMode
-                    | NotSubmittedReason::Superseded => (
+                    NotSubmittedReason::PendingTriggerTurn | NotSubmittedReason::Superseded => (
                         "no active turn to steer".to_string(),
                         None,
                         Some(AnalyticsJsonRpcError::TurnSteer(
@@ -1377,8 +1371,10 @@ impl TurnRequestProcessor {
                 ));
             }
             let listener_turn_id = thread_state.active_turn_id();
-            let terminal_turn_id = interrupt_terminal_turn_id(&thread_state, &turn_id)
-                .ok_or_else(|| invalid_request("no active turn to interrupt"))?;
+            let terminal_turn_id = (thread_state.last_terminal_turn_id.as_deref()
+                != Some(turn_id.as_str()))
+            .then_some(turn_id.as_str())
+            .ok_or_else(|| invalid_request("no active turn to interrupt"))?;
             let installed_turn_id = thread.installed_turn_id().await;
             if let Some(active_turn_id) = listener_turn_id
                 && active_turn_id != turn_id
@@ -1499,20 +1495,6 @@ fn xcode_26_4_mcp_elicitations_auto_deny(
     // TODO: Remove this compatibility hack once Xcode 26.4 ages out.
     client_name == Some("Xcode")
         && client_version.is_some_and(|version| version.starts_with("26.4"))
-}
-
-fn interrupt_terminal_turn_id<'a>(state: &'a ThreadState, turn_id: &'a str) -> Option<&'a str> {
-    let terminal_id = if state.forwarded_turn_id.as_deref() == Some(turn_id) {
-        // History can still name the delegate after the outer turn has finished.
-        let outer_id = state.last_started_turn_id.as_deref()?;
-        if !state.turn_summaries.contains_key(outer_id) {
-            return None;
-        }
-        outer_id
-    } else {
-        turn_id
-    };
-    (state.last_terminal_turn_id.as_deref() != Some(terminal_id)).then_some(terminal_id)
 }
 
 #[cfg(test)]

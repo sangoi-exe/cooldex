@@ -4,7 +4,6 @@ use crate::protocol::item_builders::build_file_change_approval_request_item;
 use crate::protocol::item_builders::build_file_change_begin_item;
 use crate::protocol::item_builders::build_file_change_end_item;
 use crate::protocol::item_builders::build_item_from_guardian_event;
-use crate::protocol::item_builders::review_output_text;
 use crate::protocol::v2::CollabAgentState;
 use crate::protocol::v2::CollabAgentTool;
 use crate::protocol::v2::CollabAgentToolCallStatus;
@@ -66,8 +65,6 @@ use codex_protocol::protocol::UserMessageImageKind;
 use codex_protocol::protocol::ViewImageToolCallEvent;
 use codex_protocol::protocol::WebSearchBeginEvent;
 use codex_protocol::protocol::WebSearchEndEvent;
-#[cfg(test)]
-use codex_protocol::review_format::REVIEW_FALLBACK_MESSAGE;
 use codex_rollout::CompactedItem;
 use codex_rollout::RolloutItem;
 use std::borrow::Borrow;
@@ -584,10 +581,6 @@ impl ThreadHistoryBuilder {
             }
             EventMsg::CollabResumeEnd(payload) => self.handle_collab_resume_end(payload, origin),
             EventMsg::ContextCompacted(payload) => self.handle_context_compacted(payload, origin),
-            EventMsg::EnteredReviewMode(payload) => {
-                self.handle_entered_review_mode(payload, origin)
-            }
-            EventMsg::ExitedReviewMode(payload) => self.handle_exited_review_mode(payload, origin),
             EventMsg::ItemStarted(payload) => self.handle_item_started(payload, mode, origin),
             EventMsg::ItemCompleted(payload) => self.handle_item_completed(payload, mode, origin),
             EventMsg::HookStarted(_) | EventMsg::HookCompleted(_) => {}
@@ -931,22 +924,14 @@ impl ThreadHistoryBuilder {
         item: &codex_protocol::items::TurnItem,
         origin: Option<RolloutBytePosition>,
     ) {
-        let is_review_mode_item = matches!(
-            item,
-            codex_protocol::items::TurnItem::EnteredReviewMode(_)
-                | codex_protocol::items::TurnItem::ExitedReviewMode(_)
-        );
         let should_upsert = match item {
-            codex_protocol::items::TurnItem::Plan(plan) => !plan.text.is_empty(),
             codex_protocol::items::TurnItem::HookPrompt(_)
             | codex_protocol::items::TurnItem::FunctionCallOutput(_)
             | codex_protocol::items::TurnItem::CommandExecution(_)
             | codex_protocol::items::TurnItem::DynamicToolCall(_)
             | codex_protocol::items::TurnItem::CollabAgentToolCall(_)
             | codex_protocol::items::TurnItem::SubAgentActivity(_)
-            | codex_protocol::items::TurnItem::Extension(_)
-            | codex_protocol::items::TurnItem::EnteredReviewMode(_)
-            | codex_protocol::items::TurnItem::ExitedReviewMode(_) => true,
+            | codex_protocol::items::TurnItem::Extension(_) => true,
             codex_protocol::items::TurnItem::UserMessage(_)
             | codex_protocol::items::TurnItem::AgentMessage(_)
             | codex_protocol::items::TurnItem::Reasoning(_)
@@ -960,15 +945,7 @@ impl ThreadHistoryBuilder {
 
         if should_upsert {
             let item = ThreadItemPayload::from(item.clone());
-            if is_review_mode_item {
-                self.upsert_review_mode_item(
-                    Some(turn_id),
-                    item,
-                    ThreadHistoryItemProvenance::source_provided(origin),
-                );
-            } else {
-                self.upsert_source_item_in_turn_id(turn_id, item, origin);
-            }
+            self.upsert_source_item_in_turn_id(turn_id, item, origin);
         }
     }
 
@@ -1597,78 +1574,6 @@ impl ThreadHistoryBuilder {
             ThreadItemPayload::ContextCompaction { id },
             ThreadHistoryItemProvenance::reducer_generated(origin),
         );
-    }
-
-    fn handle_entered_review_mode(
-        &mut self,
-        payload: &codex_protocol::protocol::EnteredReviewModeEvent,
-        origin: Option<RolloutBytePosition>,
-    ) {
-        let review = payload
-            .user_facing_hint
-            .clone()
-            .unwrap_or_else(|| "Review requested.".to_string());
-        let (id, provenance) = match &payload.item_id {
-            Some(id) => (
-                id.clone(),
-                ThreadHistoryItemProvenance::source_provided(origin),
-            ),
-            None => (
-                self.next_item_id(),
-                ThreadHistoryItemProvenance::reducer_generated(origin),
-            ),
-        };
-        self.upsert_review_mode_item(
-            payload.turn_id.as_deref(),
-            ThreadItemPayload::EnteredReviewMode { id, review },
-            provenance,
-        );
-    }
-
-    fn handle_exited_review_mode(
-        &mut self,
-        payload: &codex_protocol::protocol::ExitedReviewModeEvent,
-        origin: Option<RolloutBytePosition>,
-    ) {
-        let review = review_output_text(payload.review_output.as_ref());
-        let (id, provenance) = match &payload.item_id {
-            Some(id) => (
-                id.clone(),
-                ThreadHistoryItemProvenance::source_provided(origin),
-            ),
-            None => (
-                self.next_item_id(),
-                ThreadHistoryItemProvenance::reducer_generated(origin),
-            ),
-        };
-        self.upsert_review_mode_item(
-            payload.turn_id.as_deref(),
-            ThreadItemPayload::ExitedReviewMode { id, review },
-            provenance,
-        );
-    }
-
-    fn upsert_review_mode_item(
-        &mut self,
-        turn_id: Option<&str>,
-        item: ThreadItemPayload,
-        provenance: ThreadHistoryItemProvenance,
-    ) {
-        let Some(turn_id) = turn_id else {
-            self.upsert_item_with_provenance(None, item, ItemTimes::default(), provenance);
-            return;
-        };
-        let current_turn_matches = self
-            .current_turn
-            .as_ref()
-            .is_some_and(|turn| turn.id == turn_id);
-        if !current_turn_matches && !self.turns.iter().any(|turn| turn.id == turn_id) {
-            self.finish_current_turn();
-            let turn = self.new_turn(Some(turn_id.to_string()));
-            self.record_changed_pending_turn(&turn);
-            self.current_turn = Some(turn);
-        }
-        self.upsert_item_with_provenance(Some(turn_id), item, ItemTimes::default(), provenance);
     }
 
     fn handle_error(&mut self, payload: &ErrorEvent) {
@@ -2351,8 +2256,6 @@ mod tests {
     use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
     use codex_protocol::items::CommandExecutionItem as CoreCommandExecutionItem;
     use codex_protocol::items::CommandExecutionStatus as CoreCommandExecutionStatus;
-    use codex_protocol::items::EnteredReviewModeItem as CoreEnteredReviewModeItem;
-    use codex_protocol::items::ExitedReviewModeItem as CoreExitedReviewModeItem;
     use codex_protocol::items::HookPromptFragment as CoreHookPromptFragment;
     use codex_protocol::items::SubAgentActivityItem as CoreSubAgentActivityItem;
     use codex_protocol::items::TurnItem as CoreTurnItem;
@@ -2369,16 +2272,13 @@ mod tests {
     use codex_protocol::protocol::ApplyPatchApprovalRequestEvent;
     use codex_protocol::protocol::CodexErrorInfo;
     use codex_protocol::protocol::DynamicToolCallResponseEvent;
-    use codex_protocol::protocol::EnteredReviewModeEvent;
     use codex_protocol::protocol::ExecCommandBeginEvent;
     use codex_protocol::protocol::ExecCommandEndEvent;
     use codex_protocol::protocol::ExecCommandSource;
-    use codex_protocol::protocol::ExitedReviewModeEvent;
     use codex_protocol::protocol::ItemStartedEvent;
     use codex_protocol::protocol::McpInvocation;
     use codex_protocol::protocol::McpToolCallEndEvent;
     use codex_protocol::protocol::PatchApplyBeginEvent;
-    use codex_protocol::protocol::ReviewTarget;
     use codex_protocol::protocol::SubAgentActivityKind as CoreSubAgentActivityKind;
     use codex_protocol::protocol::ThreadRolledBackEvent;
     use codex_protocol::protocol::TurnAbortReason;
@@ -2614,121 +2514,6 @@ mod tests {
                 delivery: None,
                 questions: None,
             }
-        );
-    }
-
-    #[test]
-    fn review_mode_events_replay_persisted_ids() {
-        let events = vec![
-            EventMsg::EnteredReviewMode(EnteredReviewModeEvent {
-                target: ReviewTarget::Custom {
-                    instructions: "review this".into(),
-                },
-                user_facing_hint: Some("Review requested.".into()),
-                turn_id: Some("turn-1".into()),
-                item_id: Some("entered-review".into()),
-            }),
-            EventMsg::ExitedReviewMode(ExitedReviewModeEvent {
-                turn_id: Some("turn-1".into()),
-                item_id: Some("exited-review".into()),
-                review_output: None,
-            }),
-            EventMsg::TurnComplete(TurnCompleteEvent {
-                root_turn_id: None,
-                turn_id: "turn-1".into(),
-                started_at: None,
-                last_agent_message: None,
-                error: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            }),
-        ];
-
-        let mut builder = ThreadHistoryBuilder::new();
-        for event in &events {
-            builder.handle_event(event, None);
-        }
-        let turns = builder.finish();
-
-        assert_eq!(turns[0].id, "turn-1");
-        assert_eq!(
-            turns[0].item_payloads().collect::<Vec<_>>(),
-            [
-                &ThreadItemPayload::EnteredReviewMode {
-                    id: "entered-review".into(),
-                    review: "Review requested.".into(),
-                },
-                &ThreadItemPayload::ExitedReviewMode {
-                    id: "exited-review".into(),
-                    review: REVIEW_FALLBACK_MESSAGE.into(),
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn review_mode_items_replay_without_turn_started() {
-        let thread_id = ThreadId::new();
-        let entered = CoreTurnItem::EnteredReviewMode(CoreEnteredReviewModeItem {
-            id: "entered-review".into(),
-            target: ReviewTarget::Custom {
-                instructions: "review this".into(),
-            },
-            user_facing_hint: "Review requested.".into(),
-        });
-        let exited = CoreTurnItem::ExitedReviewMode(CoreExitedReviewModeItem {
-            id: "exited-review".into(),
-            review_output: None,
-        });
-        let events = vec![
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                content_token_count: None,
-                thread_id,
-                turn_id: "turn-1".into(),
-                item: entered,
-                started_at_ms: Some(0),
-                completed_at_ms: 0,
-            }),
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                content_token_count: None,
-                thread_id,
-                turn_id: "turn-1".into(),
-                item: exited,
-                started_at_ms: Some(0),
-                completed_at_ms: 0,
-            }),
-            EventMsg::TurnComplete(TurnCompleteEvent {
-                root_turn_id: None,
-                turn_id: "turn-1".into(),
-                started_at: None,
-                last_agent_message: None,
-                error: None,
-                completed_at: None,
-                duration_ms: None,
-                time_to_first_token_ms: None,
-            }),
-        ];
-
-        let mut builder = ThreadHistoryBuilder::new();
-        for event in &events {
-            builder.handle_event(event, None);
-        }
-        let turns = builder.finish();
-
-        assert_eq!(turns[0].id, "turn-1");
-        assert_eq!(
-            turns[0].item_payloads().collect::<Vec<_>>(),
-            [
-                &ThreadItemPayload::EnteredReviewMode {
-                    id: "entered-review".into(),
-                    review: "Review requested.".into(),
-                },
-                &ThreadItemPayload::ExitedReviewMode {
-                    id: "exited-review".into(),
-                    review: REVIEW_FALLBACK_MESSAGE.into(),
-                },
-            ]
         );
     }
 

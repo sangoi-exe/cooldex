@@ -1791,7 +1791,7 @@ async fn codex_apps_auth_elicitation_granular_mcp_disabled_returns_original_resu
 }
 
 #[test_case::test_case(SessionSource::Exec; "root")]
-#[test_case::test_case(SessionSource::SubAgent(SubAgentSource::Review); "subagent")]
+#[test_case::test_case(SessionSource::SubAgent(SubAgentSource::Compact); "subagent")]
 #[test_case::test_case(SessionSource::Internal(InternalSessionSource::Guardian); "guardian")]
 #[tokio::test]
 async fn codex_apps_auth_elicitation_enabled_by_default_requests_elicitation(
