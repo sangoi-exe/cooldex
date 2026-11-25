@@ -1,7 +1,6 @@
 //! Approval, denial, and review-status transcript cells.
 
 use super::*;
-use crate::style::accent_color;
 
 fn truncate_exec_snippet(full_cmd: &str) -> String {
     let mut snippet = match full_cmd.split_once('\n') {

@@ -47,6 +47,7 @@ use crate::inline_visualization::InlineVisualizationContext;
 use crate::markdown::render_markdown_agent_with_list_spacing;
 use crate::markdown_render::ListSpacing;
 use crate::terminal_hyperlinks::HyperlinkLine;
+#[cfg(test)]
 use ratatui::text::Line;
 use std::path::Path;
 use std::path::PathBuf;

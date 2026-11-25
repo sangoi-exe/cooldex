@@ -5286,6 +5286,7 @@ impl Session {
         self.features.clone()
     }
 
+    #[cfg(test)]
     pub(crate) async fn collaboration_mode(&self) -> CollaborationMode {
         let state = self.state.lock().await;
         state

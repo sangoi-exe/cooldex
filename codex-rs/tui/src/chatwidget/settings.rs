@@ -1,6 +1,7 @@
 //! Runtime settings state and model/collaboration coordination for `ChatWidget`.
 
 use super::*;
+#[cfg(target_os = "windows")]
 use crate::app_event::AppEvent;
 use crate::chatwidget::rate_limits::RATE_LIMIT_SWITCH_PROMPT_VIEW_ID;
 
