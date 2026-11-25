@@ -66,7 +66,7 @@ impl ChatWidget {
         if let Some(mut input) = input {
             // Navigation can continue an unresolved recovery while new steers are in flight.
             input.reconnect_pending |= input.has_unconfirmed_messages();
-            // Pending compact/review requests have no message receipt to reconcile.
+            // Pending operations without a user message have no receipt to reconcile.
             input.recovered_queue |=
                 input.user_turn_pending_start && input.safety_buffering_prompt.is_none();
             // Only an exact submission ID confirms receipt; missing or legacy history

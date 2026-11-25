@@ -905,22 +905,7 @@ pub enum Op {
     #[debug("SetThreadMemoryMode {{ mode: {mode:?} }}")]
     SetThreadMemoryMode { mode: ThreadMemoryMode },
 
-    /// Request a code review from the agent.
-    #[debug(
-        "Review {{ target: {} }}",
-        match &review_request.target {
-            ReviewTarget::UncommittedChanges => "uncommitted_changes",
-            ReviewTarget::BaseBranch { .. } => "base_branch",
-            ReviewTarget::Commit { .. } => "commit",
-            ReviewTarget::Custom { .. } => "custom",
-        },
-    )]
-    Review {
-        review_request: ReviewRequest,
-        /// Merge-safety anchor: the optional in-process reply reports admission errors instead of an error event.
-        reply: Option<oneshot::Sender<CodexResult<()>>>,
-    },
-
+    // Merge-safety anchor: manual review has no live submission operation; historical review data remains readable.
     /// Record that the user approved one retry of a concrete Guardian-denied action.
     // Assessment events are transient; retain the review identity when approving a retry.
     #[debug("ApproveGuardianDeniedAction {{ review_id: {:?}, target_item_id: {:?}, turn_id: {:?}, status: {:?} }}", event.id, event.target_item_id, event.turn_id, event.status)]
@@ -1141,7 +1126,6 @@ impl Op {
             Self::ReloadUserConfig => "reload_user_config",
             Self::Compact => "compact",
             Self::SetThreadMemoryMode { .. } => "set_thread_memory_mode",
-            Self::Review { .. } => "review",
             Self::ApproveGuardianDeniedAction { .. } => "approve_guardian_denied_action",
             Self::Shutdown => "shutdown",
             Self::RunUserShellCommand { .. } => "run_user_shell_command",
@@ -2130,7 +2114,7 @@ pub enum CodexErrorInfo {
         http_status_code: Option<u16>,
     },
     /// Returned when `turn/start` or `turn/steer` is submitted while the current active turn
-    /// cannot accept same-turn steering, for example `/review` or manual `/compact`.
+    /// cannot accept same-turn steering, for example manual `/compact`.
     ActiveTurnNotSteerable {
         turn_kind: NonSteerableTurnKind,
     },
@@ -3915,15 +3899,6 @@ pub enum ReviewTarget {
     #[serde(rename_all = "camelCase")]
     #[ts(rename_all = "camelCase")]
     Custom { instructions: String },
-}
-
-#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, JsonSchema, TS)]
-/// Review request sent to the review session.
-pub struct ReviewRequest {
-    pub target: ReviewTarget,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub user_facing_hint: Option<String>,
 }
 
 /// Structured review result produced by a child review session.

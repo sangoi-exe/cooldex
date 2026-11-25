@@ -6,7 +6,6 @@ use codex_app_server_protocol::CommandExecutionApprovalDecision;
 use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::RequestId as AppServerRequestId;
-use codex_app_server_protocol::ReviewTarget;
 use codex_app_server_protocol::ToolRequestUserInputResponse;
 use codex_app_server_protocol::UserInput;
 use codex_app_server_protocol::UserVerificationErrorDetails;
@@ -180,9 +179,6 @@ pub(crate) enum AppCommand {
     SetThreadName {
         name: String,
     },
-    Review {
-        target: ReviewTarget,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -347,14 +343,6 @@ impl AppCommand {
 
     pub(crate) fn set_thread_name(name: String) -> Self {
         Self::SetThreadName { name }
-    }
-
-    pub(crate) fn review(target: ReviewTarget) -> Self {
-        Self::Review { target }
-    }
-
-    pub(crate) fn is_review(&self) -> bool {
-        matches!(self, Self::Review { .. })
     }
 }
 

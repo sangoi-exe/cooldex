@@ -173,10 +173,6 @@ base_url = "{}/v1"
             "turn/steer",
             json!({ "threadId": started.thread.id, "input": input, "expectedTurnId": active.turn.id }),
         ),
-        (
-            "review/start",
-            json!({ "threadId": started.thread.id, "target": { "type": "custom", "instructions": "Review this change." }, "delivery": "inline" }),
-        ),
     ] {
         let id = server.send_raw_request(method, Some(params)).await?;
         let error = server

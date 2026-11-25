@@ -112,7 +112,7 @@ Offscreen threads converge on page refresh.
 
 Automatic Guardian approval review is unavailable in Cooldex. Valid requests to the recognized `thread/guardianReview` and `thread/approveGuardianDeniedAction` RPCs return JSON-RPC error `-32600` before thread lookup or work.
 
-The protocol still represents historical values such as `turn.error.codexErrorInfo = "tooManyDenials"`; they do not imply that new automatic reviews run. The `review/start` operation remains a separate code-review operation.
+The protocol still represents historical values such as `turn.error.codexErrorInfo = "tooManyDenials"`; they do not imply that new automatic reviews run. Native code review is a separate feature and is also unavailable.
 
 # Model catalog provider requirements
 
@@ -208,13 +208,12 @@ discovery finds no project-root marker, Git checkout, or project-local `.codex`
 directory. Starting a task there does not preapprove project configuration added
 later. Existing trust decisions and permission checks for projects are unchanged.
 
-# Review delivery
+<!-- Merge-safety anchor: recognized native review requests refuse without restoring the review runtime. -->
+# Native code review
 
-`review/start` runs the review on the supplied thread and returns that same
-`reviewThreadId`. Clients can omit `delivery`, send `null`, or specify `"inline"`.
-Clients that used `"detached"` should call `thread/start` and pass the new thread id
-to `review/start`. To keep the original conversation history with custom review
-instructions, use `thread/fork` followed by `turn/start`.
+Native code review is unavailable in Cooldex. A valid `review/start` request returns JSON-RPC error `-32600` before thread lookup or work. The method and its request and response shapes remain in the protocol, and historical review data remains readable; those formats do not imply that new native reviews run.
+
+For ordinary prompt-based analysis, send instructions through `turn/start` on an existing, new, or forked thread. This is an ordinary turn, not a native review operation.
 
 <!-- Merge-safety anchor: internal worker protection does not restore a live Guardian reviewer. -->
 # Thread removal
@@ -332,7 +331,7 @@ the model catalog still determines which service tiers a model supports.
 
 Existing threads retain their provider configuration. Input RPCs reject requests when managed
 `model_provider` or `model_providers` requirements no longer match that configuration, or cannot
-be loaded. This covers turn start/steer, review, compaction, manual queue start, and active goal
+be loaded. This covers turn start/steer, compaction, manual queue start, and active goal
 updates. Realtime connections use separate routing configuration and are not checked here.
 Interrupt, realtime stop, and goal pause/clear remain available.
 

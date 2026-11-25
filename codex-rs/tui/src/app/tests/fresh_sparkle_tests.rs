@@ -800,7 +800,7 @@ async fn a_read_only_command_can_return_to_active_stars_but_mention_ends_them() 
 
 #[tokio::test]
 async fn early_input_and_real_work_consume_the_sparkle() -> Result<()> {
-    for scenario in ["untouched", "typed_then_erased", "paste", "turn", "review"] {
+    for scenario in ["untouched", "typed_then_erased", "paste", "turn"] {
         let (mut app, _events, _ops) = make_test_app_with_channels().await;
         app.chat_widget.local_settings.tui.animations = true;
         app.chat_widget.local_settings.tui.effects.starfield = true;
@@ -812,7 +812,7 @@ async fn early_input_and_real_work_consume_the_sparkle() -> Result<()> {
                     .handle_key_event(KeyEvent::new(KeyCode::Backspace, KeyModifiers::NONE));
             }
             "paste" => app.chat_widget.handle_paste("draft".into()),
-            "untouched" | "turn" | "review" => {}
+            "untouched" | "turn" => {}
             _ => unreachable!(),
         }
         let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
@@ -830,8 +830,6 @@ async fn early_input_and_real_work_consume_the_sparkle() -> Result<()> {
             .await;
             let mut tui = crate::tui::test_support::make_test_tui()?;
             app.drain_active_thread_events(&mut tui).await?;
-        } else if scenario == "review" {
-            app.chat_widget.on_review_started();
         }
         assert_eq!(
             visible(&app.chat_widget),

@@ -2,7 +2,7 @@ mod admission;
 mod compact;
 mod lifecycle;
 mod regular;
-mod review;
+// Merge-safety anchor: manual review has no session task; shared task registration and admission remain active.
 mod user_shell;
 
 use std::sync::Arc;
@@ -52,7 +52,6 @@ use codex_otel::TURN_NETWORK_PROXY_METRIC;
 use codex_otel::TURN_TOOL_CALL_METRIC;
 use codex_otel::TURN_UNIFIED_EXEC_RUNNING_PROCESSES_METRIC;
 use codex_otel::auth_storage::AuthStorageOriginator;
-use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
@@ -73,7 +72,6 @@ use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
 pub(crate) use compact::CompactTask;
 pub(crate) use regular::RegularTask;
-pub(crate) use review::ReviewTask;
 pub(crate) use user_shell::UserShellCommandMode;
 pub(crate) use user_shell::UserShellCommandTask;
 pub(crate) use user_shell::execute_user_shell_command;
@@ -182,7 +180,7 @@ fn bool_tag(value: bool) -> &'static str {
 /// Async task that drives a [`Session`] turn.
 ///
 /// Implementations encapsulate a specific Codex workflow (regular chat,
-/// reviews, ghost snapshots, etc.). Each task instance is owned by a
+/// compaction, etc.). Each task instance is owned by a
 /// [`Session`] and executed on a background Tokio task. The trait is
 /// intentionally small: implementers identify themselves via
 /// [`SessionTask::kind`], perform their work in [`SessionTask::run`], and may
@@ -198,11 +196,6 @@ pub(crate) trait SessionTask: Send + Sync + 'static {
     /// next-turn path, which owns mailbox delivery and its start options.
     fn consumes_mailbox_input(&self) -> bool {
         true
-    }
-
-    /// Returns an item to publish when the task's registration is admitted.
-    fn registration_item(&self) -> Option<TurnItem> {
-        None
     }
 
     /// Returns the tracing name for a spawned task span.
@@ -392,7 +385,6 @@ impl Session {
         turn_context
             .turn_metadata_state
             .set_root_turn_id(turn_context.sub_id.clone());
-        let registration_item = task.registration_item();
         let task: Arc<dyn AnySessionTask> = Arc::new(task);
         let task_kind = task.kind();
         let span_name = task.span_name();
@@ -439,11 +431,6 @@ impl Session {
             (task_kind == TaskKind::Regular).then(|| turn_context.attribution()),
         )
         .await;
-        // Merge-safety anchor: a review entry follows the final reservation check and precedes task execution or interruption under the same registration lock.
-        if let Some(item) = registration_item {
-            self.emit_turn_item_started(&turn_context, &item).await;
-            self.emit_turn_item_completed(&turn_context, item).await;
-        }
         let host_admission = self.host_turn_admission();
         let (agent_execution_guard, task_input, pending_admission_input) = match &host_admission {
             Some(_) => (None, Vec::new(), Some(input)),
@@ -937,7 +924,7 @@ impl Session {
             .map(|_| ())
         };
         if let Some(task) = unadmitted_task {
-            // The task never ran. Unwind setup such as entering review mode.
+            // The task never ran; release any task-owned resources.
             task.abort(Arc::clone(self), Arc::clone(&turn_context))
                 .await;
         }

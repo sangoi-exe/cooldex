@@ -18,8 +18,9 @@ pub struct ReviewStartParams {
     pub thread_id: String,
     pub target: ReviewTarget,
 
-    /// Reviews run inline on the supplied thread. Omit this field or pass `inline`.
-    /// To review on a separate thread, start a thread first and use its id.
+    // Merge-safety anchor: preserve the request shape without restoring live native review.
+    /// Legacy delivery selection: omit this field, pass `null`, or pass `inline`.
+    /// `review/start` is unavailable in Cooldex.
     #[serde(default)]
     #[ts(optional = nullable)]
     pub delivery: Option<ReviewDelivery>,

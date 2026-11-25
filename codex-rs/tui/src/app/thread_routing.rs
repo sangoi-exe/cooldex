@@ -826,16 +826,6 @@ impl App {
                 self.cancel_thread_title_generation(thread_id);
                 Ok(true)
             }
-            AppCommand::Review { target } => {
-                let response = app_server.review_start(thread_id, target.clone()).await?;
-                let review_thread_id = ThreadId::from_string(&response.review_thread_id)
-                    .wrap_err("review/start returned invalid review thread id")?;
-                let store = Arc::clone(&self.ensure_thread_channel(review_thread_id).store);
-                let mut store = store.lock().await;
-                store.set_active_turn_id(response.turn.id);
-                self.chat_widget.on_review_started();
-                Ok(true)
-            }
             AppCommand::CleanBackgroundTerminals => {
                 app_server
                     .thread_background_terminals_clean(thread_id)

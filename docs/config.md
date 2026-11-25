@@ -73,7 +73,10 @@ Disabling inherited global writable roots does not remove the working directory,
 
 When project-layer admission and effective trust differ, the TUI distinguishes them and uses the server's authoritative trust decision. An untrusted decision is not silently upgraded to trusted.
 
-Cooldex does not offer automatic Guardian approval review or local `[auto_review]` evaluator tuning. If the effective `approvals_reviewer` selects it, or review is required, Cooldex refuses new or live work or the affected action rather than silently substituting human approval. Existing human approvals, managed prefix rules, sandbox and permission settings, and the separate `/review` remain in place. Managed `auto_review.required_on_models` and `auto_review.ignore_rules` requirements are distinct from the removed local tuning.
+<!-- Merge-safety anchor: Guardian and native code review are independently retired while legacy configuration remains readable. -->
+Cooldex does not offer automatic Guardian approval review or local `[auto_review]` evaluator tuning. If the effective `approvals_reviewer` selects it, or review is required, Cooldex refuses new or live work or the affected action rather than silently substituting human approval. Existing human approvals, managed prefix rules, and sandbox and permission settings remain in place. Managed `auto_review.required_on_models` and `auto_review.ignore_rules` requirements are distinct from the removed local tuning.
+
+Native code review is separately unavailable, including the TUI `/review` and app-server `review/start` surfaces. The legacy `review_model` string remains readable in configuration and through `config/read`, but has no runtime effect and is not offered by `config update`.
 
 <!-- Merge-safety anchor: fresh V2 child instructions select role content without replacing the inherited global default or full-history identity. -->
 ### V2 child instruction files

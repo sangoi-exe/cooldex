@@ -21,7 +21,6 @@ use codex_cli::run_login_with_device_code;
 use codex_cli::run_logout;
 use codex_exec::Cli as ExecCli;
 use codex_exec::Command as ExecCommand;
-use codex_exec::ReviewArgs;
 use codex_execpolicy::ExecPolicyCheckCommand;
 use codex_responses_api_proxy::Args as ResponsesApiProxyArgs;
 use codex_rollout_trace::REDUCED_STATE_FILE_NAME;
@@ -157,12 +156,10 @@ enum Subcommand {
     /// Internal: forward a local TCP socket through an HTTP/3 CONNECT proxy.
     #[clap(hide = true)]
     TcpTunnel(codex_tcp_tunnel::Args),
+    // Merge-safety anchor: manual review is not a CLI command; `review` remains an ordinary prompt.
     /// Run Codex non-interactively.
     #[clap(visible_alias = "e")]
     Exec(ExecCli),
-
-    /// Run a code review non-interactively.
-    Review(ReviewCommand),
 
     /// Manage login.
     Login(LoginCommand),
@@ -320,16 +317,6 @@ struct DebugModelsCommand {
     /// Skip refresh and dump only the bundled catalog shipped with this binary.
     #[arg(long = "bundled", default_value_t = false)]
     bundled: bool,
-}
-
-#[derive(Debug, Parser)]
-struct ReviewCommand {
-    /// Error out when config.toml contains fields that are not recognized by this version of Codex.
-    #[arg(long = "strict-config", default_value_t = false)]
-    strict_config: bool,
-
-    #[clap(flatten)]
-    args: ReviewArgs,
 }
 
 #[derive(Debug, Parser)]
@@ -1189,27 +1176,6 @@ async fn dispatch_cli(
             );
             codex_exec::run_main(exec_cli, arg0_paths.clone()).await?;
         }
-        Some(Subcommand::Review(ReviewCommand {
-            strict_config,
-            args: review_args,
-        })) => {
-            reject_remote_mode_for_subcommand(
-                root_remote.as_deref(),
-                root_remote_auth_token_env.as_deref(),
-                "review",
-            )?;
-            let mut exec_cli = ExecCli::try_parse_from(["codex", "exec"])?;
-            exec_cli
-                .shared
-                .inherit_exec_root_options(&interactive.shared);
-            exec_cli.command = Some(ExecCommand::Review(review_args));
-            exec_cli.strict_config = strict_config || root_strict_config;
-            prepend_config_flags(
-                &mut exec_cli.config_overrides,
-                root_config_overrides.clone(),
-            );
-            codex_exec::run_main(exec_cli, arg0_paths.clone()).await?;
-        }
         Some(Subcommand::Mcp(mut mcp_cli)) => {
             reject_remote_mode_for_subcommand(
                 root_remote.as_deref(),
@@ -2021,7 +1987,6 @@ fn profile_v2_for_subcommand<'a>(
     match subcommand {
         Subcommand::Agents(_)
         | Subcommand::Exec(_)
-        | Subcommand::Review(_)
         | Subcommand::Resume(_)
         | Subcommand::Queue(_)
         | Subcommand::Archive(_)
@@ -2039,7 +2004,7 @@ fn profile_v2_for_subcommand<'a>(
             subcommand: DebugSubcommand::PromptInput(_),
         }) => Ok(Some(profile_v2)),
         _ => anyhow::bail!(
-            "--profile only applies to runtime commands, `codex mcp`, and `codex migrate-nfs-db`: `codex`, `codex exec`, `codex review`, `codex resume`, `codex queue`, `codex archive`, `codex delete`, `codex unarchive`, `codex fork`, `codex mcp`, `codex app-server`, `codex migrate-nfs-db`, `codex sandbox`, and `codex debug prompt-input`."
+            "--profile only applies to runtime commands, `codex mcp`, and `codex migrate-nfs-db`: `codex`, `codex exec`, `codex resume`, `codex queue`, `codex archive`, `codex delete`, `codex unarchive`, `codex fork`, `codex mcp`, `codex app-server`, `codex migrate-nfs-db`, `codex sandbox`, and `codex debug prompt-input`."
         ),
     }
 }
@@ -2394,9 +2359,6 @@ fn reject_unsupported_worktree_for_subcommand(
             Some(ExecCommand::Resume(_)) => anyhow::bail!(
                 "`--worktree` cannot resume an existing session; use `codex exec fork --worktree`"
             ),
-            Some(ExecCommand::Review(_)) => {
-                anyhow::bail!("`--worktree` is not supported for code review")
-            }
         },
         _ => {
             anyhow::bail!(
@@ -2441,7 +2403,6 @@ fn unsupported_subcommand_name_for_strict_config(
         None
         | Some(Subcommand::Agents(_))
         | Some(Subcommand::Exec(_))
-        | Some(Subcommand::Review(_))
         | Some(Subcommand::ExecServer(_))
         | Some(Subcommand::Resume(_))
         | Some(Subcommand::Queue(_))
@@ -3356,7 +3317,6 @@ enabled = true
             vec!["codex", "fork", "--worktree"],
             vec!["codex", "fork", "--worktree", "--last"],
             vec!["codex", "exec", "resume", "--worktree", "session"],
-            vec!["codex", "exec", "review", "--worktree"],
             vec!["codex", "resume", "--worktree", "session"],
             vec!["codex", "archive", "session", "--worktree"],
             vec![
@@ -4442,17 +4402,6 @@ enabled = true
     fn strict_config_parses_for_supported_commands() {
         let cli = MultitoolCli::try_parse_from(["codex", "--strict-config"]).expect("parse");
         assert!(cli.interactive.strict_config);
-
-        let cli =
-            MultitoolCli::try_parse_from(["codex", "review", "--strict-config", "--uncommitted"])
-                .expect("parse");
-        assert_matches!(
-            cli.subcommand,
-            Some(Subcommand::Review(ReviewCommand {
-                strict_config: true,
-                ..
-            }))
-        );
 
         let cli = MultitoolCli::try_parse_from(["codex", "exec-server", "--strict-config"])
             .expect("parse");

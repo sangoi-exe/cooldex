@@ -13,14 +13,9 @@ use tracing::debug_span;
 use tracing::info_span;
 
 use crate::session::session::Session;
-use crate::session::step_settings::validate_live_approval_review;
 use crate::session::thread_settings;
-use crate::session::turn_context::TurnContextBuildError;
 use crate::session::turn_input;
 
-use crate::config::Config;
-use crate::review_prompts::resolve_review_request;
-use crate::session::spawn_review_thread;
 use crate::tasks::CompactTask;
 use crate::tasks::UserShellCommandMode;
 use crate::tasks::UserShellCommandTask;
@@ -29,7 +24,6 @@ use crate::thread_manager::AgentTreeShutdownFailure;
 use crate::thread_manager::thread_store_error_kind;
 use codex_protocol::approvals::ExecApprovalKind;
 use codex_protocol::error::CodexErr;
-use codex_protocol::error::Result as CodexResult;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
@@ -38,7 +32,6 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::RealtimeConversationListVoicesResponseEvent;
 use codex_protocol::protocol::RealtimeVoicesList;
 use codex_protocol::protocol::ReviewDecision;
-use codex_protocol::protocol::ReviewRequest;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::request_permissions::RequestPermissionsResponse;
@@ -52,7 +45,6 @@ use codex_rmcp_client::ElicitationAction;
 use codex_rmcp_client::ElicitationResponse;
 use serde_json::Value;
 use std::sync::Arc;
-use tokio::sync::oneshot;
 use tracing::debug;
 use tracing::info;
 use tracing::warn;
@@ -443,113 +435,8 @@ pub async fn shutdown(sess: &Arc<Session>, sub_id: String) -> bool {
     true
 }
 
-pub async fn review(
-    sess: &Arc<Session>,
-    config: &Arc<Config>,
-    sub_id: String,
-    review_request: ReviewRequest,
-    reply: Option<oneshot::Sender<CodexResult<()>>>,
-) {
-    // Merge-safety anchor: the configured alternate review model is admitted before parent turn preparation.
-    if let Some(model) = config.review_model.as_deref() {
-        let result = {
-            let state = sess.state.lock().await;
-            let current = &state.session_configuration;
-            validate_live_approval_review(
-                current
-                    .original_config_do_not_use
-                    .config_layer_stack
-                    .requirements(),
-                model,
-                current.step_settings.approvals_reviewer,
-            )
-            .map_err(|error| CodexErr::InvalidRequest(error.to_string()))
-        };
-        if let Err(error) = result {
-            if let Some(reply) = reply {
-                let _ = reply.send(Err(error));
-            } else {
-                sess.send_event_raw(Event {
-                    id: sub_id,
-                    rollout_origin: None,
-                    msg: EventMsg::Error(error.to_error_event(None)),
-                })
-                .await;
-            }
-            return;
-        }
-    }
-    let turn_context = match sess
-        .new_turn_with_default_settings(sub_id.clone(), Default::default())
-        .await
-    {
-        Ok(turn_context) => turn_context,
-        Err(error) => {
-            if let TurnContextBuildError::RecipientPolicy { turn_context, .. } = &error {
-                turn_context
-                    .turn_metadata_state
-                    .cancel_git_enrichment_task();
-            }
-            if let Some(reply) = reply {
-                let _ = reply.send(Err(error.into()));
-            } else {
-                sess.report_turn_context_build_error(sub_id, error).await;
-            }
-            return;
-        }
-    };
-    sess.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-        .await;
-    #[allow(deprecated)]
-    let resolved = match resolve_review_request(review_request, &turn_context.cwd) {
-        Ok(resolved) => resolved,
-        Err(err) => {
-            turn_context
-                .turn_metadata_state
-                .cancel_git_enrichment_task();
-            if let Some(reply) = reply {
-                let _ = reply.send(Err(CodexErr::Fatal(err.to_string())));
-            } else {
-                sess.send_event(
-                    &turn_context,
-                    EventMsg::Error(ErrorEvent {
-                        misalignment: None,
-                        message: err.to_string(),
-                        codex_error_info: Some(CodexErrorInfo::Other),
-                    }),
-                )
-                .await;
-            }
-            return;
-        }
-    };
-    let result = spawn_review_thread(
-        Arc::clone(sess),
-        Arc::clone(config),
-        Arc::clone(&turn_context),
-        sub_id,
-        resolved,
-    )
-    .await;
-    if let Err(error) = &result {
-        turn_context
-            .turn_metadata_state
-            .cancel_git_enrichment_task();
-        if reply.is_none() {
-            sess.send_event(&turn_context, EventMsg::Error(error.to_error_event(None)))
-                .await;
-        }
-    }
-    if let Some(reply) = reply {
-        let _ = reply.send(result);
-    }
-}
-
-pub(super) async fn submission_loop(
-    sess: Arc<Session>,
-    config: Arc<Config>,
-    rx_sub: Receiver<Submission>,
-) {
+// Merge-safety anchor: manual-review dispatch remains retired; shared submission and teardown paths stay active.
+pub(super) async fn submission_loop(sess: Arc<Session>, rx_sub: Receiver<Submission>) {
     // Session shutdown and tree shutdown both use the existing teardown handler.
     let mut shutdown_received = false;
     let mut catalog_updates = sess.services.models_manager.model_catalog_updates();
@@ -874,13 +761,6 @@ pub(super) async fn submission_loop(
                     false
                 }
                 Op::Shutdown => shutdown(&sess, sub.id.clone()).await,
-                Op::Review {
-                    review_request,
-                    reply,
-                } => {
-                    review(&sess, &config, sub.id.clone(), review_request, reply).await;
-                    false
-                }
                 // Merge-safety anchor: retired Guardian denial retries must refuse without injecting approved-action context.
                 Op::ApproveGuardianDeniedAction { .. } => {
                     sess.send_event_raw(Event {

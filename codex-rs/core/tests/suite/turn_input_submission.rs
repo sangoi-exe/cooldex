@@ -356,56 +356,6 @@ async fn host_drain_allows_spawned_agent_input_but_not_automatic_work() -> anyho
 }
 
 #[tokio::test]
-async fn host_drain_allows_running_review_to_finish_its_delegate() -> anyhow::Result<()> {
-    use codex_protocol::protocol::ReviewOutputEvent;
-    use codex_protocol::protocol::ReviewRequest;
-    use codex_protocol::protocol::ReviewTarget;
-
-    let server = responses::start_mock_server().await;
-    let expected = ReviewOutputEvent {
-        overall_explanation: "review completed during drain".to_string(),
-        ..Default::default()
-    };
-    let response = responses::mount_sse_once(
-        &server,
-        responses::sse(vec![
-            ev_response_created("review"),
-            responses::ev_assistant_message("result", &serde_json::to_string(&expected)?),
-            ev_completed("review"),
-        ]),
-    )
-    .await;
-    let mut extensions = ExtensionRegistryBuilder::new();
-    extensions.turn_start_admission(Arc::new(TestAdmission(AtomicBool::new(true))));
-    let test = test_codex()
-        .with_extensions(Arc::new(extensions.build()))
-        .build_with_auto_env(&server)
-        .await?;
-    // The host already admitted the parent review; only its child start hits Core admission.
-    test.codex
-        .submit(Op::Review {
-            reply: None,
-            review_request: ReviewRequest {
-                target: ReviewTarget::Custom {
-                    instructions: "review these changes".to_string(),
-                },
-                user_facing_hint: None,
-            },
-        })
-        .await?;
-    let event = wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::ExitedReviewMode(_))
-    })
-    .await;
-    let EventMsg::ExitedReviewMode(event) = event else {
-        unreachable!()
-    };
-    assert_eq!(event.review_output, Some(expected));
-    response.single_request();
-    Ok(())
-}
-
-#[tokio::test]
 async fn host_drain_closes_realtime_after_handoff_error() -> anyhow::Result<()> {
     use codex_protocol::protocol::ConversationStartParams;
     use codex_protocol::protocol::RealtimeConversationClosedEvent;

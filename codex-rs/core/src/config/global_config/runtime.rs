@@ -228,10 +228,13 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
             "An explicit directory can route SQLite logs there and enables a TUI text log; omission preserves the default routing.",
         )?,
         ["memories", field] => memories_policy(field)?,
-        ["model" | "review_model"] => commented(
+        ["model"] => commented(
             "example-model",
             "Omission leaves model selection to the client or model catalog.",
         )?,
+        ["review_model"] => excluded(
+            "Native review is retired; the legacy value remains readable but has no runtime effect.",
+        ),
         ["model_auto_compact_token_limit"] => commented(
             100_000_i64,
             "Omission allows the selected model to supply its compaction limit.",
@@ -502,6 +505,41 @@ mod tests {
             })
             .expect("runtime candidate must be classified")
             .1
+    }
+
+    #[test]
+    fn legacy_review_model_is_preserved_without_being_suggested() -> anyhow::Result<()> {
+        let file = codex_config::AbsolutePathBuf::from_absolute_path("/virtual/codex/config.toml")?;
+        let layer = codex_config::ConfigLayerEntry::new(
+            codex_config::ConfigLayerSource::User {
+                file: file.clone(),
+                profile: None,
+            },
+            toml::Value::Table(Default::default()),
+        );
+        let stack = codex_config::ConfigLayerStack::new(
+            vec![layer],
+            Default::default(),
+            Default::default(),
+        )?;
+
+        let empty = super::super::update_global_config("", &stack, &file)?;
+        assert!(!empty.contains("review_model"));
+
+        let updated = super::super::update_global_config(
+            "review_model = \"legacy-model\" # retained\n",
+            &stack,
+            &file,
+        )?;
+        let parsed: ConfigToml = toml::from_str(&updated)?;
+        assert_eq!(parsed.review_model.as_deref(), Some("legacy-model"));
+        assert!(updated.contains("# retained"));
+        assert_eq!(
+            serde_json::to_value(&parsed)?["review_model"].as_str(),
+            Some("legacy-model")
+        );
+        assert!(toml::from_str::<ConfigToml>("review_model = 7").is_err());
+        Ok(())
     }
 
     #[test]

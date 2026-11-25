@@ -6,7 +6,7 @@ import type { ReviewTarget } from "./ReviewTarget";
 
 export type ReviewStartParams = { threadId: string, target: ReviewTarget,
 /**
- * Reviews run inline on the supplied thread. Omit this field or pass `inline`.
- * To review on a separate thread, start a thread first and use its id.
+ * Legacy delivery selection: omit this field, pass `null`, or pass `inline`.
+ * `review/start` is unavailable in Cooldex.
  */
 delivery?: ReviewDelivery | null, };

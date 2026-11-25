@@ -25,6 +25,8 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
 use test_case::test_case;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
@@ -338,23 +340,23 @@ async fn unopened_reservation_does_not_register_interrupt_waiter() -> anyhow::Re
 
 #[derive(Default)]
 struct TerminalGates {
-    parent: std::sync::OnceLock<String>,
-    delegate_start: Notify,
-    run_delegate: Notify,
+    block_next_start: AtomicBool,
+    second_started: Notify,
+    release_second: Notify,
     stopped: Notify,
     finish: Notify,
 }
 
 impl TurnLifecycleContributor for TerminalGates {
-    fn on_turn_start<'a>(&'a self, input: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
-        Box::pin(async move {
-            if self
-                .parent
-                .get()
-                .is_some_and(|id| id != input.thread_store.level_id())
-            {
-                self.delegate_start.notify_one();
-                self.run_delegate.notified().await;
+    fn turn_start_phase(&self, _: &ExtensionData) -> TurnStartPhase {
+        TurnStartPhase::RegularTaskStart
+    }
+
+    fn on_turn_start<'a>(&'a self, _: TurnStartInput<'a>) -> ExtensionFuture<'a, ()> {
+        Box::pin(async {
+            if self.block_next_start.swap(false, Ordering::SeqCst) {
+                self.second_started.notify_one();
+                self.release_second.notified().await;
             }
         })
     }
@@ -381,7 +383,6 @@ async fn interrupt_reply_waits_for_the_requested_turn(queued: bool) -> anyhow::R
         .build_with_auto_env(&server)
         .await?;
     let thread_id = test.session_configured.thread_id;
-    gates.parent.set(thread_id.to_string()).unwrap();
     let connection_id = ConnectionId(1);
     let analytics = AnalyticsEventsClient::disabled();
     let (tx, mut rx) = tokio::sync::mpsc::channel(crate::CHANNEL_CAPACITY);
@@ -492,49 +493,49 @@ async fn interrupt_reply_waits_for_the_requested_turn(queued: bool) -> anyhow::R
         .pending_interrupts
         .push((listener.generation, first.clone(), request_id(2)));
 
-    let params = ReviewStartParams {
-        thread_id: thread_id.to_string(),
-        target: ApiReviewTarget::UncommittedChanges,
-        delivery: None,
-    };
-    let review = processor
-        .review_start(&request_id(3), params)
+    gates.block_next_start.store(true, Ordering::SeqCst);
+    let second = processor
+        .turn_start_inner(
+            request_id(3),
+            TurnStartParams {
+                thread_id: thread_id.to_string(),
+                input: vec![V2UserInput::Text {
+                    text: "second".into(),
+                    text_elements: vec![],
+                }],
+                ..Default::default()
+            },
+            /*app_server_client_name*/ None,
+            /*app_server_client_version*/ None,
+        )
         .await
-        .expect("start review");
-    let Some(ClientResponsePayload::ReviewStart(review)) = review else {
-        panic!("expected review response")
-    };
-    let second = review.turn.id;
+        .expect("start second turn")
+        .turn
+        .id;
     tokio::time::timeout(
         std::time::Duration::from_secs(20),
-        gates.delegate_start.notified(),
+        gates.second_started.notified(),
     )
     .await?;
     assert_eq!(
         interrupt(5, &first).await.unwrap_err(),
         invalid_request("no active turn to interrupt")
     );
-    gates.run_delegate.notify_one();
     let started = wait_for_event(&test.codex, |msg| matches!(msg, EventMsg::TurnStarted(_))).await;
     let EventMsg::TurnStarted(payload) = &started else {
         unreachable!()
     };
-    let delegate_id = payload.turn_id.clone();
+    assert_eq!(payload.turn_id, second);
     state
         .lock()
         .await
         .track_current_turn_event(&second, &started, None);
-    // The delegate finishes its model work while its parent review remains active.
-    tokio::time::timeout(std::time::Duration::from_secs(20), gates.stopped.notified()).await?;
-    assert_eq!(interrupt(4, &delegate_id).await, Ok(None));
-    // Keep the delegate stop gate closed until the parent abort is observed; this
-    // prevents a normal delegate completion from racing the queued interrupt.
+    assert_eq!(interrupt(4, &second).await, Ok(None));
     let aborted = wait_for_event(
         &test.codex,
         |msg| matches!(msg, EventMsg::TurnAborted(e) if e.turn_id.as_deref() == Some(&second)),
     )
     .await;
-    gates.finish.notify_one();
 
     let outgoing = ThreadScopedOutgoingMessageSender::new(outgoing, vec![connection_id], thread_id);
     let mut receive = || match rx.try_recv().expect("terminal event already processed") {
@@ -571,6 +572,9 @@ async fn interrupt_reply_waits_for_the_requested_turn(queued: bool) -> anyhow::R
             matches!(receive(), OutgoingMessage::AppServerNotification(n)
             if matches!(n.notification, ServerNotification::TurnCompleted(ref done) if done.turn.id == turn_id && done.turn.status == status))
         );
+        if reply == 2 {
+            assert_eq!(state.lock().await.pending_interrupts.len(), 1);
+        }
     }
     // Late child activity opens a history turn after Core has finished both turns.
     let activity = serde_json::from_value(json!({

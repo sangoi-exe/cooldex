@@ -24,8 +24,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::models::input_text;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ReviewRequest;
-use codex_protocol::protocol::ReviewTarget;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::LoadThreadHistoryParams;
 use core_test_support::context_snapshot;
@@ -292,48 +290,5 @@ async fn suspending_root_during_admission_preserves_the_recoverable_prompt() -> 
             .await
             .is_empty()
     );
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn denied_review_exits_review_mode() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-    let server = responses::start_mock_server().await;
-    let (test, mut attempts) = root_with_admission(&server, test_codex()).await?;
-    test.codex
-        .submit(Op::Review {
-            reply: None,
-            review_request: ReviewRequest {
-                target: ReviewTarget::Custom {
-                    instructions: "Review this change.".into(),
-                },
-                user_facing_hint: None,
-            },
-        })
-        .await?;
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::ItemCompleted(done)
-        if matches!(done.item, TurnItem::EnteredReviewMode(_)))
-    })
-    .await;
-    let (review, decision) = tokio::time::timeout(Duration::from_secs(10), attempts.recv())
-        .await?
-        .context("review admission provider dropped")?;
-    deny(decision);
-    wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::ItemCompleted(done)
-        if matches!(done.item, TurnItem::ExitedReviewMode(_)))
-    })
-    .await;
-    assert_denied(
-        &wait_for_event(&test.codex, is_terminal).await,
-        &review.turn_id,
-    );
-    assert!(
-        responses::received_responses_requests(&server)
-            .await
-            .is_empty()
-    );
-    test.codex.shutdown_and_wait().await?;
     Ok(())
 }

@@ -156,7 +156,8 @@ pub struct ConfigToml {
     pub model: Option<String>,
     /// Default Daybreak preference for new threads and non-interactive turns.
     pub daybreak: Option<bool>,
-    /// Review model override used by the `/review` feature.
+    // Merge-safety anchor: retain the legacy field for typed config reads without restoring native review.
+    /// Legacy native review model override, retained for configuration reads. It has no runtime effect.
     pub review_model: Option<String>,
 
     /// Provider to use from the model_providers map.

@@ -4,8 +4,7 @@ mod model_messages;
 mod multi_agent_instructions;
 mod permissions_instructions;
 mod realtime;
-mod review_exit;
-mod review_request;
+// Merge-safety anchor: manual-review prompt production is retired; historical review payloads remain data.
 mod update_plan_instructions;
 
 pub use compact::SUMMARIZATION_PROMPT;
@@ -26,11 +25,4 @@ pub use permissions_instructions::PermissionsInstructions;
 pub use realtime::BACKEND_PROMPT;
 pub use realtime::END_INSTRUCTIONS;
 pub use realtime::START_INSTRUCTIONS;
-pub use review_exit::render_review_exit_interrupted;
-pub use review_exit::render_review_exit_success;
-pub use review_request::REVIEW_PROMPT;
-pub use review_request::ResolvedReviewRequest;
-pub use review_request::resolve_review_request;
-pub use review_request::review_prompt;
-pub use review_request::user_facing_hint;
 pub use update_plan_instructions::without_update_plan_instructions;

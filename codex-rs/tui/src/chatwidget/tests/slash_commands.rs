@@ -302,28 +302,7 @@ async fn command_center_capability_updates_navigation_and_open_command_popup() {
 }
 
 #[tokio::test]
-async fn queued_slash_review_with_args_dispatches_after_active_turn() {
-    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.thread_id = Some(ThreadId::new());
-    handle_turn_started(&mut chat, "turn-1");
-
-    queue_composer_text_with_tab(&mut chat, "/review check regressions");
-
-    complete_turn_with_message(&mut chat, "turn-1", Some("done"));
-
-    match op_rx.try_recv() {
-        Ok(Op::Review { target }) => assert_eq!(
-            target,
-            ReviewTarget::Custom {
-                instructions: "check regressions".to_string(),
-            }
-        ),
-        other => panic!("expected queued /review to submit review op, got {other:?}"),
-    }
-}
-
-#[tokio::test]
-async fn queued_slash_review_with_args_restores_for_edit() {
+async fn queued_unknown_slash_with_args_restores_for_edit() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
     handle_turn_started(&mut chat, "turn-1");
@@ -1600,7 +1579,7 @@ async fn unavailable_slash_command_is_available_from_local_recall() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.bottom_pane.set_task_running(/*running*/ true);
 
-    submit_composer_text(&mut chat, "/review");
+    submit_composer_text(&mut chat, "/compact");
 
     let cells = drain_insert_history(&mut rx);
     let rendered = cells
@@ -1609,10 +1588,10 @@ async fn unavailable_slash_command_is_available_from_local_recall() {
         .collect::<Vec<_>>()
         .join("\n");
     assert!(
-        rendered.contains("'/review' is disabled while a task is in progress."),
+        rendered.contains("'/compact' is disabled while a task is in progress."),
         "expected disabled-command message, got: {rendered:?}"
     );
-    assert_eq!(recall_latest_after_clearing(&mut chat), "/review");
+    assert_eq!(recall_latest_after_clearing(&mut chat), "/compact");
 }
 
 #[tokio::test]
@@ -3130,6 +3109,58 @@ async fn slash_import_is_unrecognized() {
         })
     );
     assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
+}
+
+#[tokio::test]
+async fn retired_review_slash_is_unrecognized_without_blocking_normal_prompts() {
+    use crate::bottom_pane::slash_commands::commands_for_input;
+
+    for draft in ["/review", "/review check regressions"] {
+        let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        let commands = commands_for_input(
+            chat.builtin_command_flags(),
+            &chat.current_model_service_tier_commands(),
+        );
+        assert!(!commands.iter().any(|command| command.command() == "review"));
+        assert!(commands.iter().any(|command| command.command() == "rename"));
+        chat.bottom_pane
+            .set_composer_text("/".to_string(), Vec::new(), Vec::new());
+        let popup = render_bottom_popup(&chat, /*width*/ 80);
+        assert!(popup.contains("/model"), "{popup}");
+        assert!(!popup.contains("/review"), "{popup}");
+
+        submit_composer_text(&mut chat, draft);
+
+        assert!(drain_insert_history(&mut rx).iter().any(|lines| {
+            lines_to_single_string(lines).contains("Unrecognized command '/review'")
+        }));
+        assert_eq!(chat.bottom_pane.composer_text(), draft);
+        assert_no_submit_op(&mut op_rx);
+
+        submit_composer_text(&mut chat, "review this code");
+        assert_matches!(next_submit_op(&mut op_rx), Op::UserTurn { items, .. } if items == vec![
+            UserInput::Text { text: "review this code".to_string(), text_elements: Vec::new() }
+        ]);
+
+        let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        handle_turn_started(&mut chat, "turn-1");
+        queue_composer_text_with_tab(&mut chat, draft);
+        queue_composer_text_with_tab(&mut chat, "review this code");
+        assert_eq!(chat.input_queue.queued_user_messages.len(), 2);
+        assert_no_submit_op(&mut op_rx);
+
+        complete_turn_with_message(&mut chat, "turn-1", Some("done"));
+
+        assert!(drain_insert_history(&mut rx).iter().any(|lines| {
+            lines_to_single_string(lines).contains("Unrecognized command '/review'")
+        }));
+        assert_matches!(next_submit_op(&mut op_rx), Op::UserTurn { items, .. } if items == vec![
+            UserInput::Text { text: "review this code".to_string(), text_elements: Vec::new() }
+        ]);
+        assert!(chat.input_queue.queued_user_messages.is_empty());
+    }
 }
 
 #[tokio::test]

@@ -22,12 +22,11 @@ pub enum SlashCommand {
     #[strum(serialize = "setup-default-sandbox")]
     ElevateSandbox,
     Experimental,
-    // Merge-safety anchor: Guardian denial retries and /approve remain retired; /review stays independent.
+    // Merge-safety anchor: Guardian denial retries, /approve, and native /review remain retired.
     Memories,
     // Merge-safety anchor: /import stays retired while ordinary skills and plugin commands remain available.
     Skills,
     Hooks,
-    Review,
     Rename,
     New,
     Archive,
@@ -97,7 +96,6 @@ impl SlashCommand {
             SlashCommand::Init => "create an AGENTS.md file with instructions for Codex",
             SlashCommand::Compact => "summarize conversation to prevent hitting the context limit",
             SlashCommand::Recap => "summarize the current conversation now",
-            SlashCommand::Review => "review my current changes and find issues",
             SlashCommand::Rename => "rename the current thread",
             SlashCommand::Resume => "resume a saved chat",
             SlashCommand::Archive => "archive this session",
@@ -165,12 +163,11 @@ impl SlashCommand {
         self.into()
     }
 
-    /// Whether this command supports inline args (for example `/review ...`).
+    /// Whether this command supports inline args (for example `/plan ...`).
     pub fn supports_inline_args(self) -> bool {
         matches!(
             self,
-            SlashCommand::Review
-                | SlashCommand::Model
+            SlashCommand::Model
                 | SlashCommand::Permissions
                 | SlashCommand::Title
                 | SlashCommand::Statusline
@@ -218,7 +215,7 @@ impl SlashCommand {
     /// Whether dispatch needs thread state to validate this command before consuming its draft.
     /// The composer must defer busy-state rejection and draft clearing for these commands.
     pub(crate) fn requires_dispatch_validation(self) -> bool {
-        matches!(self, SlashCommand::Fork | SlashCommand::Review)
+        matches!(self, SlashCommand::Fork)
     }
 
     /// Commands that do not require a writable current thread. The server must still be connected.
@@ -259,7 +256,6 @@ impl SlashCommand {
             | SlashCommand::ElevateSandbox
             | SlashCommand::Experimental
             | SlashCommand::Memories
-            | SlashCommand::Review
             | SlashCommand::Plan
             | SlashCommand::Cd
             | SlashCommand::Clear
@@ -373,13 +369,14 @@ mod tests {
     }
 
     #[test]
-    fn approve_is_not_a_builtin_command_but_review_remains_available() {
-        assert!(SlashCommand::from_str("approve").is_err());
-        assert!(
-            !super::built_in_slash_commands()
-                .iter()
-                .any(|(name, _)| *name == "approve")
-        );
-        assert_eq!(SlashCommand::from_str("review"), Ok(SlashCommand::Review));
+    fn retired_commands_are_not_builtins() {
+        for name in ["approve", "review"] {
+            assert!(SlashCommand::from_str(name).is_err());
+            assert!(
+                !super::built_in_slash_commands()
+                    .iter()
+                    .any(|(builtin, _)| *builtin == name)
+            );
+        }
     }
 }

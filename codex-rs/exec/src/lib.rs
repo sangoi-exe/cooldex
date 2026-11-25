@@ -15,7 +15,6 @@ mod worktree;
 
 pub use cli::Cli;
 pub use cli::Command;
-pub use cli::ReviewArgs;
 use codex_app_server_client::DEFAULT_IN_PROCESS_CHANNEL_CAPACITY;
 use codex_app_server_client::EnvironmentManager;
 use codex_app_server_client::ExecServerRuntimeOptions;
@@ -30,9 +29,6 @@ use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::McpServerElicitationRequest;
 use codex_app_server_protocol::McpServerElicitationRequestResponse;
 use codex_app_server_protocol::RequestId;
-use codex_app_server_protocol::ReviewStartParams;
-use codex_app_server_protocol::ReviewStartResponse;
-use codex_app_server_protocol::ReviewTarget as ApiReviewTarget;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::Thread as AppServerThread;
@@ -60,7 +56,6 @@ use codex_app_server_protocol::TurnInterruptParams;
 use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
-use codex_app_server_protocol::TurnStartedNotification;
 use codex_arg0::Arg0DispatchPaths;
 use codex_cloud_config::managed_config_bundle_loader_for_storage;
 use codex_config::CloudConfigBundleLoader;
@@ -104,8 +99,6 @@ use codex_protocol::mcp_approval_meta::McpApprovalCancellationReason;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
-use codex_protocol::protocol::ReviewRequest;
-use codex_protocol::protocol::ReviewTarget;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::user_input::UserInput;
@@ -176,15 +169,9 @@ use crate::event_processor::EventProcessor;
 const DEFAULT_ANALYTICS_ENABLED: bool = true;
 const EXEC_DEFAULT_LOG_FILTER: &str = "error,opentelemetry_sdk=off,opentelemetry_otlp=off";
 
-enum InitialOperation {
-    ForkOnly,
-    UserTurn {
-        items: Vec<UserInput>,
-        output_schema: Option<Value>,
-    },
-    Review {
-        review_request: ReviewRequest,
-    },
+struct InitialUserTurn {
+    items: Vec<UserInput>,
+    output_schema: Option<Value>,
 }
 
 enum StdinPromptBehavior {
@@ -283,9 +270,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
     } = cli;
     if cyber_access_program.is_some() {
         match command.as_ref() {
-            Some(ExecCommand::Review(_)) => {
-                anyhow::bail!("--cyber-access-program is not supported with `codex exec review`");
-            }
             Some(ExecCommand::Fork(args)) if args.prompt.is_none() && prompt.is_none() => {
                 anyhow::bail!("Forking with --cyber-access-program requires a prompt");
             }
@@ -314,9 +298,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         match command.as_ref() {
             Some(ExecCommand::Resume(_)) => {
                 anyhow::bail!("--worktree is not supported with `codex exec resume`");
-            }
-            Some(ExecCommand::Review(_)) => {
-                anyhow::bail!("--worktree is not supported with `codex exec review`");
             }
             Some(ExecCommand::Fork(_)) | None => {}
         }
@@ -531,7 +512,6 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
 
     let overrides = ConfigOverrides {
         model,
-        review_model: None,
         // Default to never ask for approvals in headless mode.
         approval_policy: Some(AskForApproval::Never),
         approvals_reviewer: None,
@@ -569,11 +549,9 @@ pub async fn run_main(cli: Cli, arg0_paths: Arg0DispatchPaths) -> anyhow::Result
         .build()
         .await?;
     embedded_network_policy.activate(&mut config);
-    // Merge-safety anchor: exec and review never own a private instance-child app-server.
+    // Merge-safety anchor: exec never owns a private instance-child app-server.
     if config.tui_app_server_mode == AppServerMode::InstanceChild {
-        anyhow::bail!(
-            "`tui.app_server_mode = \"instance_child\"` is not available for exec or review"
-        );
+        anyhow::bail!("`tui.app_server_mode = \"instance_child\"` is not available for exec");
     }
     let daybreak_override = cli_kv_overrides
         .iter()
@@ -794,12 +772,8 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
     let default_approval_policy = config.permissions.approval_policy.value();
     let default_effort = config.model_reasoning_effort.clone();
 
-    let (initial_operation, prompt_summary) = match (command.as_ref(), prompt, images) {
-        (Some(ExecCommand::Review(review_cli)), _, _) => {
-            let review_request = build_review_request(review_cli)?;
-            let summary = codex_core::review_prompts::user_facing_hint(&review_request.target);
-            (InitialOperation::Review { review_request }, summary)
-        }
+    // Merge-safety anchor: exec dispatches ordinary turns only; manual review is retired.
+    let (initial_turn, prompt_summary) = match (command.as_ref(), prompt, images) {
         (Some(ExecCommand::Resume(args)), root_prompt, imgs) => {
             let prompt_arg = args
                 .prompt
@@ -825,10 +799,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             });
             let output_schema = load_output_schema(output_schema_path.clone());
             (
-                InitialOperation::UserTurn {
+                Some(InitialUserTurn {
                     items,
                     output_schema,
-                },
+                }),
                 prompt_text,
             )
         }
@@ -847,10 +821,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 });
                 let output_schema = load_output_schema(output_schema_path);
                 (
-                    InitialOperation::UserTurn {
+                    Some(InitialUserTurn {
                         items,
                         output_schema,
-                    },
+                    }),
                     prompt_text,
                 )
             } else if !imgs.is_empty() || !args.images.is_empty() {
@@ -860,7 +834,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             } else if config.ephemeral {
                 anyhow::bail!("Ephemeral forks require a prompt");
             } else {
-                (InitialOperation::ForkOnly, String::new())
+                (None, String::new())
             }
         }
         (None, root_prompt, imgs) => {
@@ -876,10 +850,10 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
             });
             let output_schema = load_output_schema(output_schema_path);
             (
-                InitialOperation::UserTurn {
+                Some(InitialUserTurn {
                     items,
                     output_schema,
-                },
+                }),
                 prompt_text,
             )
         }
@@ -1083,109 +1057,80 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
         }
     });
 
-    let task_id = match initial_operation {
-        InitialOperation::ForkOnly => {
-            request_shutdown(&client, &mut request_ids, &primary_thread_id_for_span)
-                .await
-                .map_err(anyhow::Error::msg)?;
-            client
-                .shutdown()
-                .await
-                .map_err(|err| anyhow::anyhow!("in-process app-server shutdown failed: {err}"))?;
-            event_processor.print_final_output(bound_output)?;
-            return Ok(());
-        }
-        InitialOperation::UserTurn {
-            items,
-            output_schema,
-        } => {
-            let cyber_access_program = match cyber_access_program {
-                Some(program) => Some(program),
-                None if config.features.enabled(Feature::CliDaybreak) => {
-                    daybreak::program_for_turn(
-                        &config.features,
-                        &client,
-                        &mut request_ids,
-                        &session_configured.model,
-                        &session_configured.model_provider_id,
-                        config
-                            .model_providers
-                            .get(&session_configured.model_provider_id),
-                        daybreak_enabled,
-                    )
-                    .await?
-                }
-                None => None,
-            };
-            let response: TurnStartResponse = send_request_with_response(
-                &client,
-                ClientRequest::TurnStart {
-                    request_id: request_ids.next(),
-                    params: TurnStartParams {
-                        disabled_plugin_ids: None,
-                        thread_id: primary_thread_id_for_span.clone(),
-                        turn_trigger: Some("exec".to_string()),
-                        parent_turn_id: None,
-                        root_turn_id: None,
-                        client_user_message_id: None,
-                        input: items.into_iter().map(Into::into).collect(),
-                        tool_output: None,
-                        responsesapi_client_metadata: None,
-                        responsesapi_client_metadata_patch: None,
-                        additional_context: None,
-                        environments: None,
-                        cwd: Some(default_cwd),
-                        runtime_workspace_roots: None,
-                        approval_policy: Some(default_approval_policy.into()),
-                        approvals_reviewer: None,
-                        sandbox_policy: None,
-                        permissions: None,
-                        model: None,
-                        service_tier: None,
-                        service_tier_for_turn: None,
-                        effort: default_effort,
-                        summary: None,
-                        personality: None,
-                        output_schema,
-                        collaboration_mode: None,
-                        multi_agent_mode: None,
-                        cyber_access_program,
-                    },
-                },
-                "turn/start",
-            )
+    let Some(InitialUserTurn {
+        items,
+        output_schema,
+    }) = initial_turn
+    else {
+        request_shutdown(&client, &mut request_ids, &primary_thread_id_for_span)
             .await
             .map_err(anyhow::Error::msg)?;
-            let task_id = response.turn.id;
-            info!("Sent prompt with event ID: {task_id}");
-            task_id
-        }
-        InitialOperation::Review { review_request } => {
-            let response: ReviewStartResponse = send_request_with_response(
-                &client,
-                ClientRequest::ReviewStart {
-                    request_id: request_ids.next(),
-                    params: ReviewStartParams {
-                        thread_id: primary_thread_id_for_span.clone(),
-                        target: review_target_to_api(review_request.target),
-                        delivery: None,
-                    },
-                },
-                "review/start",
-            )
+        client
+            .shutdown()
             .await
-            .map_err(anyhow::Error::msg)?;
-            let _ = event_processor.process_server_notification(ServerNotification::TurnStarted(
-                TurnStartedNotification {
-                    thread_id: response.review_thread_id.clone(),
-                    turn: response.turn.clone(),
-                },
-            ));
-            let task_id = response.turn.id;
-            info!("Sent review request with event ID: {task_id}");
-            task_id
-        }
+            .map_err(|err| anyhow::anyhow!("in-process app-server shutdown failed: {err}"))?;
+        event_processor.print_final_output(bound_output)?;
+        return Ok(());
     };
+    let cyber_access_program = match cyber_access_program {
+        Some(program) => Some(program),
+        None if config.features.enabled(Feature::CliDaybreak) => {
+            daybreak::program_for_turn(
+                &config.features,
+                &client,
+                &mut request_ids,
+                &session_configured.model,
+                &session_configured.model_provider_id,
+                config
+                    .model_providers
+                    .get(&session_configured.model_provider_id),
+                daybreak_enabled,
+            )
+            .await?
+        }
+        None => None,
+    };
+    let response: TurnStartResponse = send_request_with_response(
+        &client,
+        ClientRequest::TurnStart {
+            request_id: request_ids.next(),
+            params: TurnStartParams {
+                disabled_plugin_ids: None,
+                thread_id: primary_thread_id_for_span.clone(),
+                turn_trigger: Some("exec".to_string()),
+                parent_turn_id: None,
+                root_turn_id: None,
+                client_user_message_id: None,
+                input: items.into_iter().map(Into::into).collect(),
+                tool_output: None,
+                responsesapi_client_metadata: None,
+                responsesapi_client_metadata_patch: None,
+                additional_context: None,
+                environments: None,
+                cwd: Some(default_cwd),
+                runtime_workspace_roots: None,
+                approval_policy: Some(default_approval_policy.into()),
+                approvals_reviewer: None,
+                sandbox_policy: None,
+                permissions: None,
+                model: None,
+                service_tier: None,
+                service_tier_for_turn: None,
+                effort: default_effort,
+                summary: None,
+                personality: None,
+                output_schema,
+                collaboration_mode: None,
+                multi_agent_mode: None,
+                cyber_access_program,
+            },
+        },
+        "turn/start",
+    )
+    .await
+    .map_err(anyhow::Error::msg)?;
+    let task_id = response.turn.id;
+    info!("Sent prompt with event ID: {task_id}");
     exec_span.record("turn.id", task_id.as_str());
 
     // Run the loop until the task is complete.
@@ -1491,15 +1436,6 @@ fn session_configured_from_thread_resume_response(
         response.cwd.clone(),
         response.reasoning_effort.clone(),
     )
-}
-
-fn review_target_to_api(target: ReviewTarget) -> ApiReviewTarget {
-    match target {
-        ReviewTarget::UncommittedChanges => ApiReviewTarget::UncommittedChanges,
-        ReviewTarget::BaseBranch { branch } => ApiReviewTarget::BaseBranch { branch },
-        ReviewTarget::Commit { sha, title } => ApiReviewTarget::Commit { sha, title },
-        ReviewTarget::Custom { instructions } => ApiReviewTarget::Custom { instructions },
-    }
 }
 
 #[expect(
@@ -2352,36 +2288,6 @@ fn resolve_root_prompt(prompt_arg: Option<String>) -> String {
         }
         maybe_dash => resolve_prompt(maybe_dash),
     }
-}
-
-fn build_review_request(args: &ReviewArgs) -> anyhow::Result<ReviewRequest> {
-    let target = if args.uncommitted {
-        ReviewTarget::UncommittedChanges
-    } else if let Some(branch) = args.base.clone() {
-        ReviewTarget::BaseBranch { branch }
-    } else if let Some(sha) = args.commit.clone() {
-        ReviewTarget::Commit {
-            sha,
-            title: args.commit_title.clone(),
-        }
-    } else if let Some(prompt_arg) = args.prompt.clone() {
-        let prompt = resolve_prompt(Some(prompt_arg)).trim().to_string();
-        if prompt.is_empty() {
-            anyhow::bail!("Review prompt cannot be empty");
-        }
-        ReviewTarget::Custom {
-            instructions: prompt,
-        }
-    } else {
-        anyhow::bail!(
-            "Specify --uncommitted, --base, --commit, or provide custom review instructions"
-        );
-    };
-
-    Ok(ReviewRequest {
-        target,
-        user_facing_hint: None,
-    })
 }
 
 #[cfg(test)]

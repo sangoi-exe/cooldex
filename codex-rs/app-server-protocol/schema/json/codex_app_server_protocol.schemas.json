@@ -20300,7 +20300,7 @@
               }
             ],
             "default": null,
-            "description": "Reviews run inline on the supplied thread. Omit this field or pass `inline`. To review on a separate thread, start a thread first and use its id."
+            "description": "Legacy delivery selection: omit this field, pass `null`, or pass `inline`. `review/start` is unavailable in Cooldex."
           },
           "target": {
             "$ref": "#/definitions/v2/ReviewTarget"

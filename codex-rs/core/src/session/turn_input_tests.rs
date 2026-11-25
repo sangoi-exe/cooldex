@@ -1568,7 +1568,7 @@ async fn unavailable_compaction_keeps_the_running_task() {
 }
 
 #[tokio::test]
-async fn unavailable_shell_review_and_idle_injection_report_without_starting_work() {
+async fn unavailable_shell_and_idle_injection_report_without_starting_work() {
     let (session, _turn_context, rx) = make_session_and_context_with_rx().await;
     {
         let mut state = session.state.lock().await;
@@ -1582,17 +1582,6 @@ async fn unavailable_shell_review_and_idle_injection_report_without_starting_wor
         "refused-shell".to_string(),
         "echo must-not-run".to_string(),
         None,
-    )
-    .await;
-    super::super::handlers::review(
-        &session,
-        &session.get_config().await,
-        "refused-review".to_string(),
-        codex_protocol::protocol::ReviewRequest {
-            target: codex_protocol::protocol::ReviewTarget::UncommittedChanges,
-            user_facing_hint: None,
-        },
-        /*reply*/ None,
     )
     .await;
     let input = vec![TurnInput::ResponseItem(
@@ -1628,9 +1617,8 @@ async fn unavailable_shell_review_and_idle_injection_report_without_starting_wor
             _ => None,
         })
         .collect();
-    assert_eq!(errors.len(), 3);
+    assert_eq!(errors.len(), 2);
     assert!(errors.iter().any(|id| id == "refused-shell"));
-    assert!(errors.iter().any(|id| id == "refused-review"));
 }
 
 #[tokio::test]
@@ -2147,72 +2135,69 @@ async fn steer_only_enforces_expected_turn_id() {
 }
 
 #[tokio::test]
-async fn rejects_non_regular_turns() {
-    for (task_kind, turn_kind) in [
-        (TaskKind::Review, NonSteerableTurnKind::Review),
-        (TaskKind::Compact, NonSteerableTurnKind::Compact),
-    ] {
-        let (session, incoming_turn_context, _rx) = make_session_and_context_with_rx().await;
-        incoming_turn_context
-            .turn_metadata_state
-            .set_root_turn_id("incoming-root".to_string());
-        let turn_context = session
-            .new_turn_with_default_settings("turn".to_string(), Default::default())
-            .await
-            .expect("valid work context");
-        turn_context
-            .turn_metadata_state
-            .set_root_turn_id("active-root".to_string());
-        session
-            .spawn_task(
-                Arc::clone(&turn_context),
-                vec![TurnInput::UserInput {
-                    metadata: Default::default(),
-                    content: vec![UserInput::Text {
-                        text: "hello".to_string(),
-                        text_elements: Vec::new(),
-                    }],
-                    client_id: None,
-                }],
-                NeverEndingTask {
-                    kind: task_kind,
-                    listen_to_cancellation_token: true,
-                },
-            )
-            .await;
-
-        let steer_input = vec![UserInput::Text {
-            text: "steer".to_string(),
-            text_elements: Vec::new(),
-        }];
-        let steer_submission = submit_steer_only(&session, steer_input.clone(), "turn").await;
-        assert_eq!(
-            TurnInputSubmission::NotSubmitted {
-                reason: NotSubmittedReason::ActiveTurnNotSteerable { turn_kind },
-            },
-            steer_submission
-        );
-        let start_or_steer_submission = handle(
-            &session,
-            TurnInputRequest::user_input(steer_input),
-            TurnInputMode::StartOrSteer,
-            "test-submission".to_string(),
-        )
+async fn rejects_compaction_turns() {
+    let task_kind = TaskKind::Compact;
+    let turn_kind = NonSteerableTurnKind::Compact;
+    let (session, incoming_turn_context, _rx) = make_session_and_context_with_rx().await;
+    incoming_turn_context
+        .turn_metadata_state
+        .set_root_turn_id("incoming-root".to_string());
+    let turn_context = session
+        .new_turn_with_default_settings("turn".to_string(), Default::default())
         .await
-        .expect("start-or-steer submission should be valid");
-        assert_eq!(
-            TurnInputSubmission::NotSubmitted {
-                reason: NotSubmittedReason::ActiveTurnNotSteerable { turn_kind },
+        .expect("valid work context");
+    turn_context
+        .turn_metadata_state
+        .set_root_turn_id("active-root".to_string());
+    session
+        .spawn_task(
+            Arc::clone(&turn_context),
+            vec![TurnInput::UserInput {
+                metadata: Default::default(),
+                content: vec![UserInput::Text {
+                    text: "hello".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                client_id: None,
+            }],
+            NeverEndingTask {
+                kind: task_kind,
+                listen_to_cancellation_token: true,
             },
-            start_or_steer_submission
-        );
-        assert_eq!(
-            turn_context.turn_metadata_state.root_turn_id().as_deref(),
-            Some("active-root")
-        );
+        )
+        .await;
 
-        session.abort_all_tasks(TurnAbortReason::Interrupted).await;
-    }
+    let steer_input = vec![UserInput::Text {
+        text: "steer".to_string(),
+        text_elements: Vec::new(),
+    }];
+    let steer_submission = submit_steer_only(&session, steer_input.clone(), "turn").await;
+    assert_eq!(
+        TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::ActiveTurnNotSteerable { turn_kind },
+        },
+        steer_submission
+    );
+    let start_or_steer_submission = handle(
+        &session,
+        TurnInputRequest::user_input(steer_input),
+        TurnInputMode::StartOrSteer,
+        "test-submission".to_string(),
+    )
+    .await
+    .expect("start-or-steer submission should be valid");
+    assert_eq!(
+        TurnInputSubmission::NotSubmitted {
+            reason: NotSubmittedReason::ActiveTurnNotSteerable { turn_kind },
+        },
+        start_or_steer_submission
+    );
+    assert_eq!(
+        turn_context.turn_metadata_state.root_turn_id().as_deref(),
+        Some("active-root")
+    );
+
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
 #[test_case("automation_heartbeat_scheduled", None, UserInputOrigin::User; "human")]

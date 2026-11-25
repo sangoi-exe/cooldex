@@ -35,7 +35,6 @@ async fn dynamic_tools_updates_preserve_submission_order_after_caller_stops_wait
     drop(first);
     let mut submissions = Box::pin(tokio::task::unconstrained(submission_loop(
         Arc::clone(&session),
-        Arc::clone(&turn_context.config),
         rx_sub,
     )));
     assert!(futures::poll!(submissions.as_mut()).is_pending());

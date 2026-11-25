@@ -1,4 +1,5 @@
 use super::*;
+use clap::CommandFactory;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -40,4 +41,37 @@ fn top_cli_parses_resume_prompt_after_config_flag() {
         "reasoning_level=xhigh"
     );
     assert!(inner.strict_config);
+}
+
+#[test]
+fn top_cli_retired_manual_review_is_not_a_command() {
+    let command = TopCli::command();
+    assert!(command.find_subcommand("resume").is_some());
+    assert!(command.find_subcommand("review").is_none());
+
+    let help =
+        TopCli::try_parse_from(["codex-exec", "--help"]).expect_err("help should short-circuit");
+    assert_eq!(help.kind(), clap::error::ErrorKind::DisplayHelp);
+    assert!(
+        help.to_string()
+            .lines()
+            .all(|line| line.split_whitespace().next() != Some("review")),
+        "{help}"
+    );
+
+    let cli = TopCli::try_parse_from(["codex-exec", "review"]).expect("ordinary prompt");
+    assert!(cli.inner.command.is_none());
+    assert_eq!(cli.inner.prompt.as_deref(), Some("review"));
+
+    for args in [
+        vec!["codex-exec", "review", "--uncommitted"],
+        vec!["codex-exec", "review", "--base", "main"],
+    ] {
+        let error = TopCli::try_parse_from(&args).expect_err("retired option should fail");
+        assert_eq!(
+            error.kind(),
+            clap::error::ErrorKind::UnknownArgument,
+            "{args:?}"
+        );
+    }
 }

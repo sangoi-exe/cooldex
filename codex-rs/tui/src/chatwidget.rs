@@ -99,7 +99,6 @@ use codex_app_server_protocol::ModelVerification as AppServerModelVerification;
 use codex_app_server_protocol::RateLimitReachedType;
 use codex_app_server_protocol::RateLimitSnapshot;
 use codex_app_server_protocol::RequestId as AppServerRequestId;
-use codex_app_server_protocol::ReviewTarget;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerRequest;
 use codex_app_server_protocol::SkillMetadata;
@@ -123,10 +122,7 @@ use codex_config::types::ApprovalsReviewer;
 use codex_config::types::Notifications;
 use codex_connectors::AppInfo;
 use codex_features::Feature;
-use codex_git_utils::current_branch_name;
 use codex_git_utils::get_git_repo_root;
-use codex_git_utils::local_git_branches;
-use codex_git_utils::recent_commits;
 use codex_otel::RuntimeMetricsSummary;
 use codex_otel::SessionTelemetry;
 use codex_plugin::PluginCapabilitySummary;
@@ -375,7 +371,6 @@ use self::realtime::RealtimeConversationUiState;
 mod rendering;
 mod replay;
 mod review;
-mod review_popups;
 use self::review::ReviewState;
 mod safety_buffering;
 mod safety_recourse;
@@ -1939,13 +1934,9 @@ impl ChatWidget {
         match &self.codex_op_target {
             CodexOpTarget::Direct(codex_op_tx) => {
                 crate::session_log::log_outbound_op(&op);
-                let is_review = op.is_review();
                 if let Err(e) = codex_op_tx.send(op) {
                     tracing::error!("failed to submit op: {e}");
                     return false;
-                }
-                if is_review {
-                    self.on_review_started();
                 }
             }
             CodexOpTarget::AppEvent => {
@@ -1960,10 +1951,7 @@ impl ChatWidget {
             return false;
         }
         if self.blocks_direct_input
-            && matches!(
-                op,
-                AppCommand::UserTurn { .. } | AppCommand::Review { .. } | AppCommand::Compact
-            )
+            && matches!(op, AppCommand::UserTurn { .. } | AppCommand::Compact)
         {
             self.add_error_message(if self.external_writer_view {
                 "This thread is open elsewhere. Close it there and retry resume to continue."
@@ -1974,9 +1962,6 @@ impl ChatWidget {
             return false;
         }
         self.prepare_local_op_submission(op);
-        if op.is_review() && !self.bottom_pane.is_task_running() {
-            self.bottom_pane.set_task_running(/*running*/ true);
-        }
         true
     }
 
@@ -1992,9 +1977,7 @@ impl ChatWidget {
     pub(crate) fn prepare_local_op_submission(&mut self, op: &AppCommand) {
         if matches!(
             op,
-            AppCommand::Compact
-                | AppCommand::Review { .. }
-                | AppCommand::RunUserShellCommand { .. }
+            AppCommand::Compact | AppCommand::RunUserShellCommand { .. }
         ) {
             self.transcript.last_status_copy_targets = None;
             self.input_queue.user_turn_pending_start = true;

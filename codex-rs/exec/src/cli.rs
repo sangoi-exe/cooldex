@@ -29,7 +29,7 @@ pub struct Cli {
     pub thread_source: Option<ThreadSource>,
 
     /// Request an experimental Cyber access program for this turn (OpenAI provider only).
-    /// Omit to use server defaults. Not supported with review; fork requires a prompt.
+    /// Omit for server defaults. Fork requires a prompt.
     #[arg(long, value_enum, value_name = "PROGRAM", global = true)]
     pub cyber_access_program: Option<CyberAccessProgramCliArg>,
 
@@ -171,14 +171,12 @@ fn mark_exec_global_args(cmd: clap::Command) -> clap::Command {
 
 #[derive(Debug, clap::Subcommand)]
 pub enum Command {
+    // Merge-safety anchor: manual review is not an exec subcommand; `review` remains an ordinary prompt.
     /// Resume a previous session by id or pick the most recent with --last.
     Resume(ResumeArgs),
 
     /// Fork a previous session by id into a new session.
     Fork(ForkArgs),
-
-    /// Run a code review against the current repository.
-    Review(ReviewArgs),
 }
 
 #[derive(Args, Debug)]
@@ -291,41 +289,6 @@ impl FromArgMatches for ResumeArgs {
         *self = ResumeArgsRaw::from_arg_matches(matches).map(Self::from)?;
         Ok(())
     }
-}
-
-#[derive(Args, Debug)]
-pub struct ReviewArgs {
-    /// Review staged, unstaged, and untracked changes.
-    #[arg(
-        long = "uncommitted",
-        default_value_t = false,
-        conflicts_with_all = ["base", "commit", "prompt"]
-    )]
-    pub uncommitted: bool,
-
-    /// Review changes against the given base branch.
-    #[arg(
-        long = "base",
-        value_name = "BRANCH",
-        conflicts_with_all = ["uncommitted", "commit", "prompt"]
-    )]
-    pub base: Option<String>,
-
-    /// Review the changes introduced by a commit.
-    #[arg(
-        long = "commit",
-        value_name = "SHA",
-        conflicts_with_all = ["uncommitted", "base", "prompt"]
-    )]
-    pub commit: Option<String>,
-
-    /// Optional commit title to display in the review summary.
-    #[arg(long = "title", value_name = "TITLE", requires = "commit")]
-    pub commit_title: Option<String>,
-
-    /// Custom review instructions. If `-` is used, read from stdin.
-    #[arg(value_name = "PROMPT", value_hint = clap::ValueHint::Other)]
-    pub prompt: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]

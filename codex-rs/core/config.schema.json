@@ -8510,7 +8510,7 @@
       "type": "object"
     },
     "review_model": {
-      "description": "Review model override used by the `/review` feature.",
+      "description": "Legacy native review model override, retained for configuration reads. It has no runtime effect.",
       "type": "string"
     },
     "sandbox_mode": {

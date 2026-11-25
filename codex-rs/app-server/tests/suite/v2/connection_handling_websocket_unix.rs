@@ -104,10 +104,6 @@ async fn websocket_transport_ctrl_c_waits_for_running_turn_before_exit() -> Resu
             "thread/revert",
             json!({"threadId": thread_id, "beforeTurnId": "unused"}),
         ),
-        (
-            "review/start",
-            json!({"threadId": thread_id, "target": {"type": "uncommittedChanges"}}),
-        ),
     ] {
         send_request(&mut ws, method, /*id*/ 9, Some(params)).await?;
         assert_eq!(
@@ -115,6 +111,21 @@ async fn websocket_transport_ctrl_c_waits_for_running_turn_before_exit() -> Resu
             rejected.error
         );
     }
+
+    send_request(
+        &mut ws,
+        "review/start",
+        /*id*/ 10,
+        Some(json!({"threadId": thread_id, "target": {"type": "uncommittedChanges"}})),
+    )
+    .await?;
+    let review_error = read_error_for_id(&mut ws, /*id*/ 10).await?.error;
+    assert_eq!(review_error.code, -32600);
+    assert_eq!(
+        review_error.message,
+        "native code review is unavailable in Cooldex"
+    );
+    assert_eq!(review_error.data, None);
 
     let status = wait_for_process_exit_within(
         &mut process,

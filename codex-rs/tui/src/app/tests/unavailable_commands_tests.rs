@@ -112,7 +112,7 @@ async fn unavailable_thread_routes_local_and_recovery_commands() -> Result<()> {
         for draft in if offline {
             vec!["/new", "/clear", "/status"]
         } else {
-            vec!["keep my draft", "/review", "/rename changed"]
+            vec!["keep my draft", "/fork", "/rename changed"]
         } {
             app.handle_tui_event(
                 &mut tui,

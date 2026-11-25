@@ -85,18 +85,10 @@ async fn cyber_access_program_is_selected_per_turn() -> anyhow::Result<()> {
 #[test]
 fn cyber_access_program_requires_a_supported_turn() {
     let test = test_codex_exec();
-    for (args, message) in [
-        (
-            vec!["review", "--uncommitted"],
-            "is not supported with `codex exec review`",
-        ),
-        (vec!["fork", "synthetic-session"], "requires a prompt"),
-    ] {
-        test.cmd()
-            .args(["--cyber-access-program", "daybreak_blue"])
-            .args(args)
-            .assert()
-            .failure()
-            .stderr(predicates::str::contains(message));
-    }
+    test.cmd()
+        .args(["--cyber-access-program", "daybreak_blue"])
+        .args(["fork", "synthetic-session"])
+        .assert()
+        .failure()
+        .stderr(predicates::str::contains("requires a prompt"));
 }

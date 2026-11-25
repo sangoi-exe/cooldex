@@ -72,7 +72,7 @@ async fn slash_commands_without_side_flag_are_rejected_for_side_threads() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.set_side_conversation_active(/*active*/ true);
 
-    chat.dispatch_command(SlashCommand::Review);
+    chat.dispatch_command(SlashCommand::New);
 
     let event = rx
         .try_recv()
@@ -82,7 +82,7 @@ async fn slash_commands_without_side_flag_are_rejected_for_side_threads() {
             let rendered = lines_to_single_string(&cell.display_lines(/*width*/ 80));
             assert!(
                 rendered.contains(
-                    "'/review' is unavailable in side conversations. Press Ctrl+C to return to the main thread first."
+                    "'/new' is unavailable in side conversations. Press Ctrl+C to return to the main thread first."
                 ),
                 "expected side conversation slash command error, got {rendered:?}"
             );
@@ -90,7 +90,7 @@ async fn slash_commands_without_side_flag_are_rejected_for_side_threads() {
         other => panic!("expected InsertHistoryCell error, got {other:?}"),
     }
     assert!(rx.try_recv().is_err(), "expected no follow-up events");
-    assert!(op_rx.try_recv().is_err(), "expected no review op");
+    assert!(op_rx.try_recv().is_err(), "expected no user turn");
 
     chat.bottom_pane
         .set_composer_text("/fork".into(), Vec::new(), Vec::new());

@@ -167,9 +167,7 @@ impl ChatWidget {
         source: SlashCommandDispatchSource,
     ) -> bool {
         if source == SlashCommandDispatchSource::Live && cmd.requires_dispatch_validation() {
-            return self.is_user_turn_pending_or_running()
-                || (cmd == SlashCommand::Review
-                    && self.input_queue.has_queued_follow_up_messages());
+            return self.is_user_turn_pending_or_running();
         }
 
         (!cmd.available_during_task()
@@ -405,12 +403,6 @@ impl ChatWidget {
                 };
                 self.app_event_tx
                     .send(AppEvent::GenerateRecap { thread_id });
-            }
-            SlashCommand::Review => {
-                self.open_review_popup();
-                if self.mcp_startup_status.is_some() {
-                    self.defer_input_until_settings_applied();
-                }
             }
             SlashCommand::Rename => {
                 self.session_telemetry
@@ -1156,11 +1148,6 @@ impl ChatWidget {
                 );
                 self.request_side_conversation(parent_thread_id, Some(user_message));
             }
-            SlashCommand::Review if !trimmed.is_empty() => {
-                self.submit_op(AppCommand::review(ReviewTarget::Custom {
-                    instructions: args,
-                }));
-            }
             SlashCommand::Resume if !trimmed.is_empty() => {
                 self.app_event_tx
                     .send(AppEvent::ResumeSessionByIdOrName(args));
@@ -1378,7 +1365,6 @@ impl ChatWidget {
             | SlashCommand::Fork
             | SlashCommand::Init
             | SlashCommand::Compact
-            | SlashCommand::Review
             | SlashCommand::Model
             | SlashCommand::Presets
             | SlashCommand::Plan

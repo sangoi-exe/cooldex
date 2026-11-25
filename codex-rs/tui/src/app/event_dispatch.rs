@@ -3322,15 +3322,6 @@ impl App {
                     self.chat_widget.open_approvals_popup();
                 }
             }
-            AppEvent::OpenReviewBranchPicker(cwd) => {
-                self.chat_widget.show_review_branch_picker(&cwd).await;
-            }
-            AppEvent::OpenReviewCommitPicker(cwd) => {
-                self.chat_widget.show_review_commit_picker(&cwd).await;
-            }
-            AppEvent::OpenReviewCustomPrompt => {
-                self.chat_widget.show_review_custom_prompt();
-            }
             AppEvent::SubmitUserMessageWithMode {
                 text,
                 collaboration_mode,

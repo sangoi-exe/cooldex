@@ -1,7 +1,6 @@
 use super::thread_input::ensure_direct_input_allowed;
 use super::*;
 use codex_app_server_protocol::ImageReference as V2ImageReference;
-use codex_app_server_protocol::ThreadItem;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
@@ -338,48 +337,6 @@ impl TurnRequestProcessor {
         ))
     }
 
-    pub(crate) async fn review_start(
-        &self,
-        request_id: &ConnectionRequestId,
-        params: ReviewStartParams,
-    ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
-        let (_, thread) = self.load_thread(&params.thread_id).await?;
-        self.ensure_direct_input_allowed(request_id, thread.as_ref())
-            .await?;
-        self.config_manager
-            .check_thread_model_provider_for_input(thread.config().await.as_ref())
-            .await
-            .map_err(|error| config_load_error(&error))?;
-        let (review_request, display_text) = Self::review_request_from_target(params.target)?;
-        // Merge-safety anchor: review/start reports Core admission, not just submission queue acceptance.
-        let (reply, outcome) = oneshot::channel();
-        let turn_id = self
-            .submit_core_op(
-                request_id,
-                thread.as_ref(),
-                Op::Review {
-                    review_request,
-                    reply: Some(reply),
-                },
-            )
-            .await
-            .map_err(|err| internal_error(format!("failed to start review: {err}")))?;
-        outcome
-            .await
-            .map_err(|_| internal_error("review operation ended before replying"))?
-            .map_err(|err| match err.details() {
-                CodexErrorDetails::InvalidRequest(message) => invalid_request(message.clone()),
-                _ => internal_error(format!("failed to start review: {err}")),
-            })?;
-        Ok(Some(
-            ReviewStartResponse {
-                turn: Self::build_review_turn(turn_id, display_text),
-                review_thread_id: params.thread_id,
-            }
-            .into(),
-        ))
-    }
-
     fn track_error_response(
         &self,
         request_id: &ConnectionRequestId,
@@ -438,45 +395,6 @@ impl TurnRequestProcessor {
         }
 
         collaboration_mode
-    }
-
-    fn review_request_from_target(
-        target: ApiReviewTarget,
-    ) -> Result<(ReviewRequest, String), JSONRPCErrorError> {
-        let core_target = match target {
-            ApiReviewTarget::UncommittedChanges => CoreReviewTarget::UncommittedChanges,
-            ApiReviewTarget::BaseBranch { branch } => {
-                let branch = branch.trim().to_string();
-                if branch.is_empty() {
-                    return Err(invalid_request("branch must not be empty"));
-                }
-                CoreReviewTarget::BaseBranch { branch }
-            }
-            ApiReviewTarget::Commit { sha, title } => {
-                let sha = sha.trim().to_string();
-                if sha.is_empty() {
-                    return Err(invalid_request("sha must not be empty"));
-                }
-                let title = title
-                    .map(|t| t.trim().to_string())
-                    .filter(|t| !t.is_empty());
-                CoreReviewTarget::Commit { sha, title }
-            }
-            ApiReviewTarget::Custom { instructions } => {
-                let instructions = instructions.trim().to_string();
-                if instructions.is_empty() {
-                    return Err(invalid_request("instructions must not be empty"));
-                }
-                CoreReviewTarget::Custom { instructions }
-            }
-        };
-        let hint = codex_core::review_prompts::user_facing_hint(&core_target);
-        let review_request = ReviewRequest {
-            target: core_target,
-            user_facing_hint: Some(hint.clone()),
-        };
-
-        Ok((review_request, hint))
     }
 
     async fn request_trace_context(
@@ -1419,29 +1337,6 @@ impl TurnRequestProcessor {
         Ok(Some(ThreadRealtimeStopResponse::default()))
     }
 
-    fn build_review_turn(turn_id: String, display_text: String) -> Turn {
-        let item = ThreadItem::untimed(ThreadItemPayload::UserMessage {
-            id: turn_id.clone(),
-            client_id: None,
-            content: vec![V2UserInput::Text {
-                text: display_text,
-                text_elements: Vec::new(),
-            }],
-        });
-
-        Turn {
-            id: turn_id,
-            root_turn_id: None,
-            items: vec![item],
-            items_view: TurnItemsView::NotLoaded,
-            error: None,
-            status: TurnStatus::InProgress,
-            started_at: None,
-            completed_at: None,
-            duration_ms: None,
-        }
-    }
-
     #[expect(
         clippy::await_holding_invalid_type,
         reason = "register the interrupt before the listener can consume the validated turn's terminal event"
@@ -1517,13 +1412,11 @@ impl TurnRequestProcessor {
                 {
                     false
                 }
-                // A listener-visible turn may already be aborting. Only a review
-                // announced before task registration still needs an interrupt here.
+                // A listener-visible turn may already be aborting.
                 None if listener_turn_id.is_some()
                     && thread_state.turn_summaries.contains_key(terminal_turn_id) =>
                 {
-                    listener_turn_id == Some(terminal_turn_id)
-                        && thread_state.last_started_turn_id.as_deref() != Some(terminal_turn_id)
+                    false
                 }
                 Some(_) | None => return Err(invalid_request("no active turn to interrupt")),
             };

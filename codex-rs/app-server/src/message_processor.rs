@@ -1046,7 +1046,6 @@ impl MessageProcessor {
             ClientRequest::ThreadSample { .. }
             | ClientRequest::TurnStart { .. }
             | ClientRequest::TurnSteer { .. }
-            | ClientRequest::ReviewStart { .. }
             | ClientRequest::ThreadCompactStart { .. }
             | ClientRequest::ThreadShellCommand { .. }
             | ClientRequest::ThreadQueueStart { .. }
@@ -1761,9 +1760,11 @@ impl MessageProcessor {
             ClientRequest::ThreadRealtimeListVoices { params: _, .. } => {
                 self.turn_processor.thread_realtime_list_voices().await
             }
-            ClientRequest::ReviewStart { params, .. } => {
-                // Keep review setup from inflating the shared request dispatcher's stack frame.
-                Box::pin(self.turn_processor.review_start(&request_id, params)).await
+            ClientRequest::ReviewStart { .. } => {
+                // Merge-safety anchor: native code review refuses before thread lookup, admission, or work.
+                Err(invalid_request(
+                    "native code review is unavailable in Cooldex",
+                ))
             }
             ClientRequest::McpServerOauthLogin { params, .. } => {
                 // Keep MCP discovery's large future from inflating every request.

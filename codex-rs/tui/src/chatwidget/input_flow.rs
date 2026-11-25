@@ -324,12 +324,7 @@ impl ChatWidget {
                         )
                         .is_some_and(|command| {
                             !command.supports_inline_args()
-                                || matches!(
-                                    command,
-                                    SlashCommandItem::Builtin(
-                                        SlashCommand::Plan | SlashCommand::Review
-                                    )
-                                )
+                                || matches!(command, SlashCommandItem::Builtin(SlashCommand::Plan))
                         })
                 });
             let model_prompt = source == UserMessageSource::Prompt

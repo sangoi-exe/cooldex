@@ -439,11 +439,7 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
     let expected_destination = with_config_overrides(expected_destination, &model_manager_config);
     let desired = desired_step_settings(&session).await;
     let (submissions, receiver) = async_channel::unbounded();
-    let loop_task = tokio::spawn(submission_loop(
-        Arc::clone(&session),
-        session.get_config().await,
-        receiver,
-    ));
+    let loop_task = tokio::spawn(submission_loop(Arc::clone(&session), receiver));
     let before = session
         .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
         .await

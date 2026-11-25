@@ -263,33 +263,6 @@ async fn slash_and_mode_prompts_clear_unanswered_questions_after_delivery() {
 }
 
 #[tokio::test]
-async fn accepted_review_clears_questions_but_rejected_review_preserves_them() {
-    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.thread_id = Some(ThreadId::new());
-    chat.add_async_questions("old", &questions());
-    chat.handle_composer_input_result(
-        InputResult::CommandWithArgs(SlashCommand::Review, "check this".into(), Vec::new()),
-        /*had_modal_or_popup*/ false,
-    );
-    assert_matches!(
-        op_rx.try_recv(),
-        Ok(Op::Review {
-            target: ReviewTarget::Custom { instructions }
-        }) if instructions == "check this"
-    );
-    assert_eq!(question_count(&chat), 0);
-
-    chat.add_async_questions("new", &questions());
-    chat.blocks_direct_input = true;
-    chat.handle_composer_input_result(
-        InputResult::CommandWithArgs(SlashCommand::Review, "try again".into(), Vec::new()),
-        /*had_modal_or_popup*/ false,
-    );
-    assert_eq!(question_count(&chat), 2);
-    assert!(op_rx.try_recv().is_err());
-}
-
-#[tokio::test]
 async fn queued_model_slash_prompt_clears_questions_but_local_slash_command_does_not() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
