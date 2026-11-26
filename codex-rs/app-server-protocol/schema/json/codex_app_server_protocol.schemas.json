@@ -8748,6 +8748,29 @@
         ],
         "type": "string"
       },
+      "CollabAgentReceiver": {
+        "properties": {
+          "agentNickname": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "agentRole": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "threadId": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "threadId"
+        ],
+        "type": "object"
+      },
       "CollabAgentState": {
         "properties": {
           "message": {
@@ -22948,6 +22971,16 @@
                   }
                 ],
                 "description": "Reasoning effort requested for the spawned agent, when applicable."
+              },
+              "receiverAgents": {
+                "description": "Optional list of wait receiver display entries, matched by their thread ID.",
+                "items": {
+                  "$ref": "#/definitions/v2/CollabAgentReceiver"
+                },
+                "type": [
+                  "array",
+                  "null"
+                ]
               },
               "receiverThreadIds": {
                 "description": "Thread ID of the receiving agent, when applicable. In case of spawn operation, this corresponds to the newly spawned agent.",

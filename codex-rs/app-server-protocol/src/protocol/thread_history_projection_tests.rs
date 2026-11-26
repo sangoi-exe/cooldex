@@ -205,6 +205,60 @@ fn projects_optional_completed_item_lifecycle_timestamps() {
 }
 
 #[test]
+fn projects_completed_wait_receiver_display_metadata() {
+    use crate::protocol::v2::CollabAgentReceiver;
+    use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
+    use codex_protocol::items::CollabAgentToolCallItem;
+    use codex_protocol::items::CollabAgentToolCallStatus as CoreCollabAgentToolCallStatus;
+    use codex_protocol::protocol::AgentStatus;
+    use codex_protocol::protocol::CollabAgentRef;
+
+    let sender = ThreadId::new();
+    let receiver = ThreadId::new();
+    let item = TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
+        id: "wait-1".into(),
+        tool: CoreCollabAgentTool::Wait,
+        status: CoreCollabAgentToolCallStatus::Completed,
+        sender_thread_id: sender,
+        receiver_thread_ids: vec![receiver],
+        receiver_agents: vec![CollabAgentRef {
+            thread_id: receiver,
+            agent_nickname: Some("Taylor Swift the 13th".into()),
+            agent_role: Some("reviewer".into()),
+        }],
+        prompt: None,
+        model: None,
+        reasoning_effort: None,
+        agents_states: [(receiver, AgentStatus::Completed(None))]
+            .into_iter()
+            .collect(),
+    });
+
+    let changes = project(item_completed(sender, "turn-1", item));
+    let [change] = changes.changed_items.as_slice() else {
+        panic!("expected one projected item");
+    };
+    assert_eq!(change.turn_id, "turn-1");
+    let ThreadItemPayload::CollabAgentToolCall {
+        id,
+        receiver_agents,
+        ..
+    } = &change.item.payload
+    else {
+        panic!("expected projected wait item");
+    };
+    assert_eq!(id, "wait-1");
+    assert_eq!(
+        receiver_agents,
+        &Some(vec![CollabAgentReceiver {
+            thread_id: receiver.to_string(),
+            agent_nickname: Some("Taylor Swift the 13th".into()),
+            agent_role: Some("reviewer".into()),
+        }])
+    );
+}
+
+#[test]
 fn ignores_legacy_abort_without_turn_id_and_context_only_records() {
     // Merge-safety anchor: public-history projection excludes persistence/control
     // records while the local recovery proof remains serializable in rollout data.

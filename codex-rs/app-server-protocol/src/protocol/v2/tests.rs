@@ -3494,6 +3494,7 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             status: CollabAgentToolCallStatus::Completed,
             sender_thread_id: sender_thread_id.to_string(),
             receiver_thread_ids: vec![receiver_thread_id.to_string()],
+            receiver_agents: None,
             prompt: Some("continue".to_string()),
             model: None,
             reasoning_effort: None,
@@ -3722,6 +3723,107 @@ fn core_turn_item_into_thread_item_converts_supported_variants() {
             error: None,
             duration_ms: Some(42),
         }
+    );
+}
+
+#[test]
+fn wait_receiver_display_refs_follow_receiver_ids_and_wire_compatibility() {
+    let sender = codex_protocol::ThreadId::default();
+    let named = codex_protocol::ThreadId::new();
+    let role_only = codex_protocol::ThreadId::new();
+    let unnamed = codex_protocol::ThreadId::new();
+    let other = codex_protocol::ThreadId::new();
+    let core = CollabAgentToolCallItem {
+        id: "wait-1".into(),
+        tool: CoreCollabAgentTool::Wait,
+        status: CoreCollabAgentToolCallStatus::Completed,
+        sender_thread_id: sender,
+        receiver_thread_ids: vec![role_only, named, unnamed],
+        receiver_agents: vec![
+            codex_protocol::protocol::CollabAgentRef {
+                thread_id: named,
+                agent_nickname: Some("Taylor Swift the 13th".into()),
+                agent_role: Some("reviewer".into()),
+            },
+            codex_protocol::protocol::CollabAgentRef {
+                thread_id: unnamed,
+                agent_nickname: None,
+                agent_role: None,
+            },
+            codex_protocol::protocol::CollabAgentRef {
+                thread_id: other,
+                agent_nickname: Some("not a receiver".into()),
+                agent_role: None,
+            },
+            codex_protocol::protocol::CollabAgentRef {
+                thread_id: role_only,
+                agent_nickname: None,
+                agent_role: Some("explorer".into()),
+            },
+        ],
+        prompt: None,
+        model: None,
+        reasoning_effort: None,
+        agents_states: [(named, CoreAgentStatus::Completed(None))]
+            .into_iter()
+            .collect(),
+    };
+    let item = ThreadItemPayload::from(TurnItem::CollabAgentToolCall(core.clone()));
+    let mut wire = serde_json::to_value(&item).expect("serialize wait item");
+    assert_eq!(
+        wire["receiverThreadIds"],
+        json!([
+            role_only.to_string(),
+            named.to_string(),
+            unnamed.to_string()
+        ])
+    );
+    assert_eq!(
+        wire["receiverAgents"],
+        json!([
+            {"threadId": role_only.to_string(), "agentRole": "explorer"},
+            {"threadId": named.to_string(), "agentNickname": "Taylor Swift the 13th", "agentRole": "reviewer"}
+        ])
+    );
+    assert_eq!(
+        wire["agentsStates"][named.to_string().as_str()]["status"],
+        "completed"
+    );
+    assert_eq!(
+        serde_json::from_value::<ThreadItemPayload>(wire.clone()).unwrap(),
+        item
+    );
+
+    wire.as_object_mut().unwrap().remove("receiverAgents");
+    let old_item = serde_json::from_value::<ThreadItemPayload>(wire).expect("read older wait");
+    assert!(matches!(
+        old_item,
+        ThreadItemPayload::CollabAgentToolCall {
+            receiver_agents: None,
+            ..
+        }
+    ));
+
+    let mut without_metadata = core.clone();
+    without_metadata
+        .receiver_agents
+        .retain(|receiver| receiver.thread_id == unnamed);
+    let without_metadata = ThreadItemPayload::from(TurnItem::CollabAgentToolCall(without_metadata));
+    assert!(
+        serde_json::to_value(without_metadata)
+            .unwrap()
+            .get("receiverAgents")
+            .is_none()
+    );
+
+    let mut non_wait = core;
+    non_wait.tool = CoreCollabAgentTool::SendInput;
+    let non_wait = ThreadItemPayload::from(TurnItem::CollabAgentToolCall(non_wait));
+    assert!(
+        serde_json::to_value(non_wait)
+            .unwrap()
+            .get("receiverAgents")
+            .is_none()
     );
 }
 

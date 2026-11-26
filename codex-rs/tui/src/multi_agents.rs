@@ -25,6 +25,7 @@ use crossterm::event::KeyModifiers;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::text::Span;
+use std::collections::HashMap;
 use std::collections::HashSet;
 
 const COLLAB_PROMPT_PREVIEW_GRAPHEMES: usize = 160;
@@ -210,6 +211,7 @@ pub(crate) fn tool_call_history_cell(
         tool,
         status,
         receiver_thread_ids,
+        receiver_agents,
         prompt,
         agents_states,
         ..
@@ -264,13 +266,36 @@ pub(crate) fn tool_call_history_cell(
             }
         }),
         CollabAgentTool::Wait => {
+            // Merge-safety anchor: wait labels use item receiver metadata by thread ID, with cached fields only as fallback.
+            let receivers_by_id = receiver_agents
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .filter_map(|receiver| {
+                    parse_thread_id(&receiver.thread_id).map(|thread_id| (thread_id, receiver))
+                })
+                .collect::<HashMap<_, _>>();
+            let mut wait_agent_metadata = |thread_id| {
+                let Some(receiver) = receivers_by_id.get(&thread_id) else {
+                    return agent_metadata(thread_id);
+                };
+                let cached = if receiver.agent_nickname.is_none() || receiver.agent_role.is_none() {
+                    agent_metadata(thread_id)
+                } else {
+                    AgentMetadata::default()
+                };
+                AgentMetadata {
+                    agent_nickname: receiver.agent_nickname.clone().or(cached.agent_nickname),
+                    agent_role: receiver.agent_role.clone().or(cached.agent_role),
+                }
+            };
             if matches!(status, CollabAgentToolCallStatus::InProgress) {
-                Some(waiting_begin(receiver_thread_ids, &mut agent_metadata))
+                Some(waiting_begin(receiver_thread_ids, &mut wait_agent_metadata))
             } else {
                 Some(waiting_end(
                     receiver_thread_ids,
                     agents_states,
-                    &mut agent_metadata,
+                    &mut wait_agent_metadata,
                 ))
             }
         }
@@ -734,6 +759,7 @@ mod tests {
                 status: CollabAgentToolCallStatus::Completed,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
+                receiver_agents: None,
                 prompt: Some("Compute 11! and reply with just the integer result.".to_string()),
                 model: Some("gpt-5".to_string()),
                 reasoning_effort: Some(ReasoningEffortConfig::High),
@@ -754,6 +780,7 @@ mod tests {
                 status: CollabAgentToolCallStatus::Completed,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
+                receiver_agents: None,
                 prompt: Some("Please continue and return the answer only.".to_string()),
                 model: None,
                 reasoning_effort: None,
@@ -774,6 +801,7 @@ mod tests {
                 status: CollabAgentToolCallStatus::InProgress,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
+                receiver_agents: None,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -791,6 +819,7 @@ mod tests {
                 status: CollabAgentToolCallStatus::Completed,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string(), bob_id.to_string()],
+                receiver_agents: None,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -817,6 +846,7 @@ mod tests {
                 status: CollabAgentToolCallStatus::Completed,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
+                receiver_agents: None,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -836,6 +866,98 @@ mod tests {
             .collect::<Vec<_>>()
             .join("\n\n");
         assert_snapshot!("collab_agent_transcript", snapshot);
+    }
+
+    #[test]
+    fn wait_labels_use_receiver_metadata_by_id_with_field_fallbacks() {
+        let sender_id = ThreadId::from_u128(1);
+        let robie_id = ThreadId::from_u128(2);
+        let bob_id = ThreadId::from_u128(3);
+        let unknown_id = ThreadId::from_u128(4);
+        let wait = |status| ThreadItemPayload::CollabAgentToolCall {
+            id: "call-wait".to_string(),
+            tool: CollabAgentTool::Wait,
+            status,
+            sender_thread_id: sender_id.to_string(),
+            receiver_thread_ids: vec![
+                robie_id.to_string(),
+                bob_id.to_string(),
+                unknown_id.to_string(),
+            ],
+            receiver_agents: Some(vec![
+                codex_app_server_protocol::CollabAgentReceiver {
+                    thread_id: bob_id.to_string(),
+                    agent_nickname: None,
+                    agent_role: Some("reviewer".to_string()),
+                },
+                codex_app_server_protocol::CollabAgentReceiver {
+                    thread_id: robie_id.to_string(),
+                    agent_nickname: Some("Robie-2".to_string()),
+                    agent_role: None,
+                },
+            ]),
+            prompt: None,
+            model: None,
+            reasoning_effort: None,
+            agents_states: HashMap::from([
+                (
+                    robie_id.to_string(),
+                    agent_state(CollabAgentStatus::Completed, Some("done")),
+                ),
+                (
+                    bob_id.to_string(),
+                    agent_state(CollabAgentStatus::Running, None),
+                ),
+                (
+                    unknown_id.to_string(),
+                    agent_state(CollabAgentStatus::PendingInit, None),
+                ),
+            ]),
+        };
+
+        let begin = tool_call_history_cell(
+            &wait(CollabAgentToolCallStatus::InProgress),
+            /*cached_spawn_request*/ None,
+            |thread_id| metadata_for(thread_id, robie_id, bob_id),
+        )
+        .expect("wait begin item renders");
+        assert_eq!(
+            cell_to_text(&begin),
+            format!(
+                "• Waiting for 3 agents\n  └ Robie-2 [explorer]\n    Bob [reviewer]\n    {unknown_id}"
+            )
+        );
+
+        let end = tool_call_history_cell(
+            &wait(CollabAgentToolCallStatus::Completed),
+            /*cached_spawn_request*/ None,
+            |thread_id| metadata_for(thread_id, robie_id, bob_id),
+        )
+        .expect("wait end item renders");
+        assert_eq!(
+            cell_to_text(&end),
+            format!(
+                "• Finished waiting\n  └ Robie-2 [explorer]: Completed - done\n    Bob [reviewer]: Running\n    {unknown_id}: Pending init"
+            )
+        );
+
+        let mut legacy_wait = wait(CollabAgentToolCallStatus::InProgress);
+        if let ThreadItemPayload::CollabAgentToolCall {
+            receiver_thread_ids,
+            receiver_agents,
+            ..
+        } = &mut legacy_wait
+        {
+            *receiver_thread_ids = vec![unknown_id.to_string()];
+            *receiver_agents = None;
+        }
+        let legacy = tool_call_history_cell(
+            &legacy_wait,
+            /*cached_spawn_request*/ None,
+            |_| AgentMetadata::default(),
+        )
+        .expect("legacy wait item renders");
+        assert_eq!(cell_to_text(&legacy), format!("• Waiting for {unknown_id}"));
     }
 
     #[cfg(target_os = "macos")]
@@ -901,6 +1023,7 @@ mod tests {
                 status: CollabAgentToolCallStatus::Completed,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
+                receiver_agents: None,
                 prompt: Some(String::new()),
                 model: Some("gpt-5".to_string()),
                 reasoning_effort: Some(ReasoningEffortConfig::High),
@@ -940,6 +1063,7 @@ mod tests {
                 status: CollabAgentToolCallStatus::Completed,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![robie_id.to_string()],
+                receiver_agents: None,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,

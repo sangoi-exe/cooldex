@@ -11,6 +11,7 @@ import type { WebSearchItem } from "../WebSearchItem";
 import type { JsonValue } from "../serde_json/JsonValue";
 import type { AgentMessageDelivery } from "./AgentMessageDelivery";
 import type { AsyncUserInputQuestion } from "./AsyncUserInputQuestion";
+import type { CollabAgentReceiver } from "./CollabAgentReceiver";
 import type { CollabAgentState } from "./CollabAgentState";
 import type { CollabAgentTool } from "./CollabAgentTool";
 import type { CollabAgentToolCallStatus } from "./CollabAgentToolCallStatus";
@@ -118,6 +119,10 @@ senderThreadId: string,
  * this corresponds to the newly spawned agent.
  */
 receiverThreadIds: Array<string>,
+/**
+ * Optional list of wait receiver display entries, matched by their thread ID.
+ */
+receiverAgents?: Array<CollabAgentReceiver>,
 /**
  * Prompt text sent as part of the collab tool call, when available.
  */

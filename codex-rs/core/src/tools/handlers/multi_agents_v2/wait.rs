@@ -10,6 +10,7 @@ use crate::tools::handlers::multi_agents_spec::WaitAgentTimeoutOptions;
 use crate::tools::handlers::multi_agents_spec::create_wait_agent_tool_v2;
 use codex_protocol::ThreadId;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::protocol::CollabAgentRef;
 use codex_tools::ToolSpec;
 use futures::FutureExt;
 use futures::StreamExt;
@@ -93,6 +94,7 @@ impl Handler {
                             CollabAgentToolCallStatus::InProgress,
                             session.thread_id,
                             Vec::new(),
+                            Vec::new(),
                             HashMap::new(),
                         ),
                     )
@@ -133,6 +135,7 @@ impl Handler {
                             CollabAgentToolCallStatus::Completed,
                             session.thread_id,
                             Vec::new(),
+                            Vec::new(),
                             HashMap::new(),
                         ),
                     )
@@ -159,6 +162,12 @@ impl Handler {
                     .iter()
                     .map(|target| target.thread_id)
                     .collect::<Vec<_>>();
+                // Merge-safety anchor: both lifecycle events use the same ordered identity
+                // snapshots from the conditional targets' existing status subscriptions.
+                let receiver_agents = targets
+                    .iter()
+                    .filter_map(|target| target.receiver_agent.clone())
+                    .collect::<Vec<_>>();
 
                 session
                     .emit_turn_item_started(
@@ -168,6 +177,7 @@ impl Handler {
                             CollabAgentToolCallStatus::InProgress,
                             session.thread_id,
                             receiver_thread_ids.clone(),
+                            receiver_agents.clone(),
                             HashMap::new(),
                         ),
                     )
@@ -198,6 +208,7 @@ impl Handler {
                             lifecycle_status,
                             session.thread_id,
                             receiver_thread_ids,
+                            receiver_agents,
                             condition_target_lifecycle_states(&targets),
                         ),
                     )
@@ -214,6 +225,7 @@ fn wait_tool_call_item(
     status: CollabAgentToolCallStatus,
     sender_thread_id: ThreadId,
     receiver_thread_ids: Vec<ThreadId>,
+    receiver_agents: Vec<CollabAgentRef>,
     agents_states: HashMap<ThreadId, AgentStatus>,
 ) -> TurnItem {
     TurnItem::CollabAgentToolCall(CollabAgentToolCallItem {
@@ -222,7 +234,7 @@ fn wait_tool_call_item(
         status,
         sender_thread_id,
         receiver_thread_ids,
-        receiver_agents: Vec::new(),
+        receiver_agents,
         prompt: None,
         model: None,
         reasoning_effort: None,
@@ -319,6 +331,7 @@ enum WaitMode {
 struct ConditionTarget {
     reference: String,
     thread_id: ThreadId,
+    receiver_agent: Option<CollabAgentRef>,
     status_rx: Option<StatusSubscription>,
     status: AgentStatus,
     initially_final: bool,
@@ -358,6 +371,16 @@ async fn resolve_condition_targets(
                 ))
             })?;
         let initial_update = status_rx.next().await;
+        let receiver_agent = initial_update
+            .as_ref()
+            .and_then(|update| update.as_ref().ok())
+            .map(AgentInfo::metadata)
+            .filter(|metadata| metadata.agent_nickname.is_some() || metadata.agent_role.is_some())
+            .map(|metadata| CollabAgentRef {
+                thread_id,
+                agent_nickname: metadata.agent_nickname.clone(),
+                agent_role: metadata.agent_role.clone(),
+            });
         let status = match &initial_update {
             Some(Ok(agent)) => match agent.status() {
                 Some(status) => status.clone(),
@@ -369,6 +392,7 @@ async fn resolve_condition_targets(
         targets.push(ConditionTarget {
             reference,
             thread_id,
+            receiver_agent,
             initially_final: is_final(&status),
             status_rx: matches!(initial_update, Some(Ok(agent)) if agent.status().is_some())
                 .then_some(status_rx),

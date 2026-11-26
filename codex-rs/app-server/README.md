@@ -698,6 +698,8 @@ Live notifications and turn history return the same `ThreadItem`. Each item has
 Unix milliseconds, or `null` when the producer has not recorded it. Clients
 reading older servers may also encounter items that omit these fields.
 
+Wait `collabAgentToolCall` items may include `receiverAgents` with `threadId` and optional `agentNickname` and `agentRole` display fields. `receiverThreadIds` remains the source of receiver membership and order, and `agentsStates` carries status. Waits without display metadata omit the field; receivers with neither display field are omitted from the array. Older recorded waits are not backfilled.
+
 `thread/items/list` accepts an optional nullable `cursor`: either an opaque string
 from a previous response or an item anchor such as
 `{"type":"item","itemId":"item-123"}`. An item anchor resumes exclusively after

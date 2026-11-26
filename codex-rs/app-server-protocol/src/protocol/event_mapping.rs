@@ -3,6 +3,7 @@ use crate::protocol::item_builders::build_command_execution_begin_item;
 use crate::protocol::item_builders::build_command_execution_end_item;
 use crate::protocol::item_builders::convert_patch_changes;
 use crate::protocol::v2::AgentMessageDeltaNotification;
+use crate::protocol::v2::CollabAgentReceiver;
 use crate::protocol::v2::CollabAgentState;
 use crate::protocol::v2::CollabAgentTool;
 use crate::protocol::v2::CollabAgentToolCallStatus;
@@ -17,6 +18,7 @@ use crate::protocol::v2::ReasoningSummaryTextDeltaNotification;
 use crate::protocol::v2::ReasoningTextDeltaNotification;
 use crate::protocol::v2::TerminalInteractionNotification;
 use crate::protocol::v2::ThreadItemPayload;
+use crate::protocol::v2::project_wait_receivers;
 use codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem as CoreDynamicToolCallOutputContentItem;
 use codex_protocol::protocol::EventMsg;
 use std::collections::HashMap;
@@ -82,6 +84,7 @@ pub fn item_event_to_server_notification(
                 status: CollabAgentToolCallStatus::InProgress,
                 sender_thread_id: begin_event.sender_thread_id.to_string(),
                 receiver_thread_ids: Vec::new(),
+                receiver_agents: None,
                 prompt: Some(begin_event.prompt),
                 model: Some(begin_event.model),
                 reasoning_effort: Some(begin_event.reasoning_effort),
@@ -121,6 +124,7 @@ pub fn item_event_to_server_notification(
                 status,
                 sender_thread_id: end_event.sender_thread_id.to_string(),
                 receiver_thread_ids,
+                receiver_agents: None,
                 prompt: Some(end_event.prompt),
                 model: Some(end_event.model),
                 reasoning_effort: Some(end_event.reasoning_effort),
@@ -142,6 +146,7 @@ pub fn item_event_to_server_notification(
                 status: CollabAgentToolCallStatus::InProgress,
                 sender_thread_id: begin_event.sender_thread_id.to_string(),
                 receiver_thread_ids,
+                receiver_agents: None,
                 prompt: Some(begin_event.prompt),
                 model: None,
                 reasoning_effort: None,
@@ -170,6 +175,7 @@ pub fn item_event_to_server_notification(
                 status,
                 sender_thread_id: end_event.sender_thread_id.to_string(),
                 receiver_thread_ids: vec![receiver_id.clone()],
+                receiver_agents: None,
                 prompt: Some(end_event.prompt),
                 model: None,
                 reasoning_effort: None,
@@ -201,17 +207,26 @@ pub fn item_event_to_server_notification(
             ))
         }
         EventMsg::CollabWaitingBegin(begin_event) => {
-            let receiver_thread_ids = begin_event
+            // Merge-safety anchor: project available legacy wait display refs consistently with canonical items.
+            let receiver_thread_ids: Vec<String> = begin_event
                 .receiver_thread_ids
                 .iter()
                 .map(ToString::to_string)
                 .collect();
+            let receiver_agents = project_wait_receivers(
+                &receiver_thread_ids,
+                begin_event
+                    .receiver_agents
+                    .iter()
+                    .map(CollabAgentReceiver::from),
+            );
             let item = ThreadItemPayload::CollabAgentToolCall {
                 id: begin_event.call_id,
                 tool: CollabAgentTool::Wait,
                 status: CollabAgentToolCallStatus::InProgress,
                 sender_thread_id: begin_event.sender_thread_id.to_string(),
                 receiver_thread_ids,
+                receiver_agents,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -236,7 +251,15 @@ pub fn item_event_to_server_notification(
             } else {
                 CollabAgentToolCallStatus::Completed
             };
-            let receiver_thread_ids = end_event.statuses.keys().map(ToString::to_string).collect();
+            let receiver_thread_ids: Vec<String> =
+                end_event.statuses.keys().map(ToString::to_string).collect();
+            let receiver_agents = project_wait_receivers(
+                &receiver_thread_ids,
+                end_event
+                    .agent_statuses
+                    .iter()
+                    .map(CollabAgentReceiver::from),
+            );
             let agents_states = end_event
                 .statuses
                 .iter()
@@ -248,6 +271,7 @@ pub fn item_event_to_server_notification(
                 status,
                 sender_thread_id: end_event.sender_thread_id.to_string(),
                 receiver_thread_ids,
+                receiver_agents,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -268,6 +292,7 @@ pub fn item_event_to_server_notification(
                 status: CollabAgentToolCallStatus::InProgress,
                 sender_thread_id: begin_event.sender_thread_id.to_string(),
                 receiver_thread_ids: vec![begin_event.receiver_thread_id.to_string()],
+                receiver_agents: None,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -301,6 +326,7 @@ pub fn item_event_to_server_notification(
                 status,
                 sender_thread_id: end_event.sender_thread_id.to_string(),
                 receiver_thread_ids: vec![receiver_id],
+                receiver_agents: None,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -321,6 +347,7 @@ pub fn item_event_to_server_notification(
                 status: CollabAgentToolCallStatus::InProgress,
                 sender_thread_id: begin_event.sender_thread_id.to_string(),
                 receiver_thread_ids: vec![begin_event.receiver_thread_id.to_string()],
+                receiver_agents: None,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -354,6 +381,7 @@ pub fn item_event_to_server_notification(
                 status,
                 sender_thread_id: end_event.sender_thread_id.to_string(),
                 receiver_thread_ids: vec![receiver_id],
+                receiver_agents: None,
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -591,6 +619,7 @@ mod tests {
                     status: CollabAgentToolCallStatus::InProgress,
                     sender_thread_id: event.sender_thread_id.to_string(),
                     receiver_thread_ids: vec![event.receiver_thread_id.to_string()],
+                    receiver_agents: None,
                     prompt: None,
                     model: None,
                     reasoning_effort: None,
@@ -630,6 +659,7 @@ mod tests {
                     status: CollabAgentToolCallStatus::Failed,
                     sender_thread_id: event.sender_thread_id.to_string(),
                     receiver_thread_ids: vec![receiver_id.clone()],
+                    receiver_agents: None,
                     prompt: None,
                     model: None,
                     reasoning_effort: None,

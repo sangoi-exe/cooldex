@@ -73,6 +73,7 @@ use codex_protocol::models::SandboxEnforcement;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::AskForApproval;
+use codex_protocol::protocol::CollabAgentRef;
 use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::Event;
 use codex_protocol::protocol::EventMsg;
@@ -316,24 +317,45 @@ async fn spawn_multi_agent_v2_wait_target(
     turn: &Arc<TurnContext>,
     task_name: &str,
 ) -> ThreadId {
-    SpawnAgentHandlerV2::default()
+    spawn_multi_agent_v2_wait_target_with_role(session, turn, task_name, None)
+        .await
+        .0
+}
+
+async fn spawn_multi_agent_v2_wait_target_with_role(
+    session: &Arc<crate::session::session::Session>,
+    turn: &Arc<TurnContext>,
+    task_name: &str,
+    role: Option<&str>,
+) -> (ThreadId, Option<String>) {
+    let mut args = json!({
+        "message": format!("boot {task_name}"),
+        "task_name": task_name,
+    });
+    if let Some(role) = role {
+        args["agent_type"] = json!(role);
+        args["fork_turns"] = json!("none");
+    }
+    let output = SpawnAgentHandlerV2::default()
         .handle(invocation(
             session.clone(),
             turn.clone(),
             "spawn_agent",
-            function_payload(json!({
-                "message": format!("boot {task_name}"),
-                "task_name": task_name,
-            })),
+            function_payload(args),
         ))
         .await
         .expect("spawn worker");
-    session
+    let (content, _) = expect_text_output(output);
+    let result: serde_json::Value =
+        serde_json::from_str(&content).expect("spawn_agent result should be json");
+    let nickname = result["nickname"].as_str().map(str::to_owned);
+    let thread_id = session
         .services
         .local_agent_runtime
         .resolve_agent_reference(session.thread_id, &turn.session_source, task_name)
         .await
-        .expect("spawned task should resolve")
+        .expect("spawned task should resolve");
+    (thread_id, nickname)
 }
 
 async fn complete_multi_agent_v2_wait_target(
@@ -3745,22 +3767,7 @@ async fn wait_agent_rejects_empty_targets() {
 
 #[tokio::test]
 async fn multi_agent_v2_wait_agent_accepts_timeout_only_argument() {
-    let (mut session, mut turn) = make_session_and_context().await;
-    let manager = thread_manager();
-    let root = manager
-        .start_thread(StartThreadOptions::new((*turn.config).clone()))
-        .await
-        .expect("root thread should start");
-    set_agent_control(&mut session, manager.agent_control());
-    session.thread_id = root.thread_id;
-    let mut config = (*turn.config).clone();
-    config
-        .features
-        .enable(Feature::MultiAgentV2)
-        .expect("test config should allow feature update");
-    set_turn_config(&mut turn, config);
-    let session = Arc::new(session);
-    let turn = Arc::new(turn);
+    let (session, turn, _manager, events) = multi_agent_v2_wait_fixture_with_events().await;
 
     SpawnAgentHandlerV2::default()
         .handle(invocation(
@@ -3835,6 +3842,12 @@ async fn multi_agent_v2_wait_agent_accepts_timeout_only_argument() {
         }
     );
     assert_eq!(success, None);
+    let started_item = next_started_wait_lifecycle(&events).await;
+    let completed_item = next_completed_wait_lifecycle(&events).await;
+    assert!(started_item.receiver_thread_ids.is_empty());
+    assert!(started_item.receiver_agents.is_empty());
+    assert!(completed_item.receiver_thread_ids.is_empty());
+    assert!(completed_item.receiver_agents.is_empty());
 }
 
 #[tokio::test]
@@ -4832,9 +4845,39 @@ async fn multi_agent_v2_wait_agent_any_final_waits_for_an_initially_nonfinal_tar
 
 #[tokio::test]
 async fn multi_agent_v2_wait_agent_all_final_waits_for_every_target_in_sorted_output_order() {
-    let (session, turn, manager) = multi_agent_v2_wait_fixture().await;
-    let first = spawn_multi_agent_v2_wait_target(&session, &turn, "first").await;
-    let second = spawn_multi_agent_v2_wait_target(&session, &turn, "second").await;
+    let (session, mut turn, manager, events) = multi_agent_v2_wait_fixture_with_events().await;
+    let turn_config = Arc::get_mut(&mut turn).expect("fixture turn should be uniquely owned");
+    let mut config = (*turn_config.config).clone();
+    config.multi_agent_v2.hide_spawn_agent_metadata = false;
+    config.agent_roles.insert(
+        "wait_role".to_string(),
+        AgentRoleConfig {
+            description: Some("Wait target role".to_string()),
+            config_file: None,
+            nickname_candidates: Some(vec!["Atlas".to_string()]),
+        },
+    );
+    set_turn_config(turn_config, config);
+    let (first, first_nickname) =
+        spawn_multi_agent_v2_wait_target_with_role(&session, &turn, "first", Some("wait_role"))
+            .await;
+    let (second, second_nickname) =
+        spawn_multi_agent_v2_wait_target_with_role(&session, &turn, "second", Some("wait_role"))
+            .await;
+    assert_eq!(first_nickname.as_deref(), Some("Atlas"));
+    assert_eq!(second_nickname.as_deref(), Some("Atlas the 2nd"));
+    let receiver_agents = vec![
+        CollabAgentRef {
+            thread_id: second,
+            agent_nickname: second_nickname,
+            agent_role: Some("wait_role".to_string()),
+        },
+        CollabAgentRef {
+            thread_id: first,
+            agent_nickname: first_nickname,
+            agent_role: Some("wait_role".to_string()),
+        },
+    ];
 
     let handler = WaitAgentHandlerV2::default();
     let wait = handler.handle(invocation(
@@ -4849,6 +4892,11 @@ async fn multi_agent_v2_wait_agent_all_final_waits_for_every_target_in_sorted_ou
     ));
     tokio::pin!(wait);
     assert!(futures::poll!(wait.as_mut()).is_pending());
+    let started_item = next_started_wait_lifecycle(&events).await;
+    assert_eq!(started_item.status, CollabAgentToolCallStatus::InProgress);
+    assert_eq!(started_item.receiver_thread_ids, vec![second, first]);
+    assert_eq!(started_item.receiver_agents, receiver_agents);
+    assert!(started_item.agents_states.is_empty());
 
     complete_multi_agent_v2_wait_target(&manager, first, "first complete").await;
     assert!(
@@ -4884,6 +4932,17 @@ async fn multi_agent_v2_wait_agent_all_final_waits_for_every_target_in_sorted_ou
     );
     assert!(session.input_queue.has_pending_mailbox_items().await);
     assert_eq!(success, None);
+    let completed_item = next_completed_wait_lifecycle(&events).await;
+    assert_eq!(completed_item.status, CollabAgentToolCallStatus::Completed);
+    assert_eq!(completed_item.receiver_thread_ids, vec![second, first]);
+    assert_eq!(completed_item.receiver_agents, receiver_agents);
+    assert_eq!(
+        completed_item.agents_states,
+        HashMap::from([
+            (first, AgentStatus::Completed(None)),
+            (second, AgentStatus::Completed(None)),
+        ])
+    );
 }
 
 #[tokio::test]
@@ -4983,6 +5042,7 @@ async fn multi_agent_v2_wait_agent_reconciles_closed_nonfinal_target_before_mail
     assert!(futures::poll!(wait.as_mut()).is_pending());
     let started_item = next_started_wait_lifecycle(&events).await;
     assert_eq!(started_item.receiver_thread_ids, vec![worker_id]);
+    assert!(started_item.receiver_agents.is_empty());
     let mut status_rx = session
         .services
         .local_agent_runtime
@@ -5053,6 +5113,7 @@ async fn multi_agent_v2_wait_agent_reconciles_closed_nonfinal_target_before_mail
     let lifecycle_item = next_completed_wait_lifecycle(&events).await;
     assert_eq!(lifecycle_item.status, CollabAgentToolCallStatus::Completed);
     assert_eq!(lifecycle_item.receiver_thread_ids, vec![worker_id]);
+    assert!(lifecycle_item.receiver_agents.is_empty());
     assert_eq!(
         lifecycle_item.agents_states,
         HashMap::from([(worker_id, AgentStatus::NotFound)])

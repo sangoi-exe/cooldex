@@ -44,6 +44,8 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::parse_command::ParsedCommand as CoreParsedCommand;
 use codex_protocol::protocol::AgentStatus as CoreAgentStatus;
+use codex_protocol::protocol::CollabAgentRef as CoreCollabAgentRef;
+use codex_protocol::protocol::CollabAgentStatusEntry as CoreCollabAgentStatusEntry;
 use codex_protocol::protocol::ExecCommandSource as CoreExecCommandSource;
 use codex_protocol::protocol::ExecCommandStatus as CoreExecCommandStatus;
 use codex_protocol::protocol::GuardianRiskLevel as CoreGuardianRiskLevel;
@@ -438,6 +440,11 @@ pub enum ThreadItemPayload {
         /// Thread ID of the receiving agent, when applicable. In case of spawn operation,
         /// this corresponds to the newly spawned agent.
         receiver_thread_ids: Vec<String>,
+        // Merge-safety anchor: wait-only receiver display metadata is optional and does not redefine receiver identity.
+        /// Optional list of wait receiver display entries, matched by their thread ID.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        receiver_agents: Option<Vec<CollabAgentReceiver>>,
         /// Prompt text sent as part of the collab tool call, when available.
         prompt: Option<String>,
         /// Model requested for the spawned agent, when applicable.
@@ -998,25 +1005,37 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                     .duration
                     .and_then(|duration| i64::try_from(duration.as_millis()).ok()),
             },
-            CoreTurnItem::CollabAgentToolCall(call) => Self::CollabAgentToolCall {
-                id: call.id,
-                tool: call.tool.into(),
-                status: call.status.into(),
-                sender_thread_id: call.sender_thread_id.to_string(),
-                receiver_thread_ids: call
+            CoreTurnItem::CollabAgentToolCall(call) => {
+                let receiver_thread_ids: Vec<String> = call
                     .receiver_thread_ids
                     .into_iter()
                     .map(String::from)
-                    .collect(),
-                prompt: call.prompt,
-                model: call.model,
-                reasoning_effort: call.reasoning_effort,
-                agents_states: call
-                    .agents_states
-                    .into_iter()
-                    .map(|(thread_id, status)| (thread_id.to_string(), status.into()))
-                    .collect(),
-            },
+                    .collect();
+                let receiver_agents = if call.tool == CoreCollabAgentTool::Wait {
+                    project_wait_receivers(
+                        &receiver_thread_ids,
+                        call.receiver_agents.iter().map(CollabAgentReceiver::from),
+                    )
+                } else {
+                    None
+                };
+                Self::CollabAgentToolCall {
+                    id: call.id,
+                    tool: call.tool.into(),
+                    status: call.status.into(),
+                    sender_thread_id: call.sender_thread_id.to_string(),
+                    receiver_thread_ids,
+                    receiver_agents,
+                    prompt: call.prompt,
+                    model: call.model,
+                    reasoning_effort: call.reasoning_effort,
+                    agents_states: call
+                        .agents_states
+                        .into_iter()
+                        .map(|(thread_id, status)| (thread_id.to_string(), status.into()))
+                        .collect(),
+                }
+            }
             CoreTurnItem::SubAgentActivity(activity) => Self::SubAgentActivity {
                 model: activity.model,
                 reasoning_effort: activity.reasoning_effort,
@@ -1250,6 +1269,58 @@ pub enum DynamicToolCallStatus {
     InProgress,
     Completed,
     Failed,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub struct CollabAgentReceiver {
+    pub thread_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_nickname: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub agent_role: Option<String>,
+}
+
+impl From<&CoreCollabAgentRef> for CollabAgentReceiver {
+    fn from(value: &CoreCollabAgentRef) -> Self {
+        Self {
+            thread_id: value.thread_id.to_string(),
+            agent_nickname: value.agent_nickname.clone(),
+            agent_role: value.agent_role.clone(),
+        }
+    }
+}
+
+impl From<&CoreCollabAgentStatusEntry> for CollabAgentReceiver {
+    fn from(value: &CoreCollabAgentStatusEntry) -> Self {
+        Self {
+            thread_id: value.thread_id.to_string(),
+            agent_nickname: value.agent_nickname.clone(),
+            agent_role: value.agent_role.clone(),
+        }
+    }
+}
+
+pub(crate) fn project_wait_receivers(
+    receiver_thread_ids: &[String],
+    receivers: impl IntoIterator<Item = CollabAgentReceiver>,
+) -> Option<Vec<CollabAgentReceiver>> {
+    let mut receivers_by_id = HashMap::new();
+    for receiver in receivers {
+        if receiver.agent_nickname.is_some() || receiver.agent_role.is_some() {
+            receivers_by_id
+                .entry(receiver.thread_id.clone())
+                .or_insert(receiver);
+        }
+    }
+    let projected: Vec<_> = receiver_thread_ids
+        .iter()
+        .filter_map(|id| receivers_by_id.remove(id))
+        .collect();
+    (!projected.is_empty()).then_some(projected)
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]

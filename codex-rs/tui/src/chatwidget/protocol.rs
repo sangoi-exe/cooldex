@@ -630,12 +630,14 @@ impl ChatWidget {
             ThreadItemPayload::ImageGeneration(_) => {
                 self.on_image_generation_begin();
             }
+            // Merge-safety anchor: live wait items retain their receiver display metadata.
             ThreadItemPayload::CollabAgentToolCall {
                 id,
                 tool,
                 status,
                 sender_thread_id,
                 receiver_thread_ids,
+                receiver_agents,
                 prompt,
                 model,
                 reasoning_effort,
@@ -646,6 +648,7 @@ impl ChatWidget {
                 status,
                 sender_thread_id,
                 receiver_thread_ids,
+                receiver_agents,
                 prompt,
                 model,
                 reasoning_effort,

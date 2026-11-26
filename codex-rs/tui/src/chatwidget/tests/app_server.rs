@@ -1,6 +1,7 @@
 use super::helpers::drain_insert_history_transcript;
 use super::*;
 use codex_app_server_protocol::AuthRecoveryNotification;
+use codex_app_server_protocol::CollabAgentReceiver;
 use codex_app_server_protocol::ThreadItem;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
@@ -1041,6 +1042,7 @@ async fn collab_spawn_end_shows_requested_model_and_effort() {
                 status: AppServerCollabAgentToolCallStatus::InProgress,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: Vec::new(),
+                receiver_agents: None,
                 prompt: Some("Explore the repo".to_string()),
                 model: Some("gpt-5".to_string()),
                 reasoning_effort: Some(ReasoningEffortConfig::High),
@@ -1060,6 +1062,7 @@ async fn collab_spawn_end_shows_requested_model_and_effort() {
                 status: AppServerCollabAgentToolCallStatus::Completed,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![spawned_thread_id.to_string()],
+                receiver_agents: None,
                 prompt: Some("Explore the repo".to_string()),
                 model: None,
                 reasoning_effort: None,
@@ -1734,22 +1737,25 @@ async fn live_app_server_sub_agent_activity_renders_once() {
 #[tokio::test]
 async fn live_app_server_collab_wait_items_render_history() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    assert!(chat.collab_agent_metadata.is_empty());
     let sender_thread_id =
         ThreadId::from_string("019cff70-2599-75e2-af72-b90000000001").expect("valid thread id");
     let receiver_thread_id =
         ThreadId::from_string("019cff70-2599-75e2-af72-b958ce5dc1cc").expect("valid thread id");
     let other_receiver_thread_id =
         ThreadId::from_string("019cff70-2599-75e2-af72-b96db334332d").expect("valid thread id");
-    chat.set_collab_agent_metadata(
-        receiver_thread_id,
-        Some("Robie".to_string()),
-        Some("explorer".to_string()),
-    );
-    chat.set_collab_agent_metadata(
-        other_receiver_thread_id,
-        Some("Ada".to_string()),
-        Some("reviewer".to_string()),
-    );
+    let receiver_agents = vec![
+        CollabAgentReceiver {
+            thread_id: other_receiver_thread_id.to_string(),
+            agent_nickname: Some("Ada".to_string()),
+            agent_role: Some("reviewer".to_string()),
+        },
+        CollabAgentReceiver {
+            thread_id: receiver_thread_id.to_string(),
+            agent_nickname: Some("Robie".to_string()),
+            agent_role: Some("explorer".to_string()),
+        },
+    ];
 
     chat.handle_server_notification(
         ServerNotification::ItemStarted(ItemStartedNotification::new(
@@ -1764,6 +1770,7 @@ async fn live_app_server_collab_wait_items_render_history() {
                     receiver_thread_id.to_string(),
                     other_receiver_thread_id.to_string(),
                 ],
+                receiver_agents: Some(receiver_agents.clone()),
                 prompt: None,
                 model: None,
                 reasoning_effort: None,
@@ -1774,51 +1781,78 @@ async fn live_app_server_collab_wait_items_render_history() {
         /*replay_kind*/ None,
     );
 
+    let completed = AppServerThreadItemPayload::CollabAgentToolCall {
+        id: "wait-1".to_string(),
+        tool: AppServerCollabAgentTool::Wait,
+        status: AppServerCollabAgentToolCallStatus::Completed,
+        sender_thread_id: sender_thread_id.to_string(),
+        receiver_thread_ids: vec![
+            receiver_thread_id.to_string(),
+            other_receiver_thread_id.to_string(),
+        ],
+        receiver_agents: Some(receiver_agents),
+        prompt: None,
+        model: None,
+        reasoning_effort: None,
+        agents_states: HashMap::from([
+            (
+                receiver_thread_id.to_string(),
+                AppServerCollabAgentState {
+                    status: AppServerCollabAgentStatus::Completed,
+                    message: Some("Done".to_string()),
+                },
+            ),
+            (
+                other_receiver_thread_id.to_string(),
+                AppServerCollabAgentState {
+                    status: AppServerCollabAgentStatus::Running,
+                    message: None,
+                },
+            ),
+        ]),
+    };
     chat.handle_server_notification(
         ServerNotification::ItemCompleted(ItemCompletedNotification::new(
             "thread-1".to_string(),
             "turn-1".to_string(),
-            AppServerThreadItemPayload::CollabAgentToolCall {
-                id: "wait-1".to_string(),
-                tool: AppServerCollabAgentTool::Wait,
-                status: AppServerCollabAgentToolCallStatus::Completed,
-                sender_thread_id: sender_thread_id.to_string(),
-                receiver_thread_ids: vec![
-                    receiver_thread_id.to_string(),
-                    other_receiver_thread_id.to_string(),
-                ],
-                prompt: None,
-                model: None,
-                reasoning_effort: None,
-                agents_states: HashMap::from([
-                    (
-                        receiver_thread_id.to_string(),
-                        AppServerCollabAgentState {
-                            status: AppServerCollabAgentStatus::Completed,
-                            message: Some("Done".to_string()),
-                        },
-                    ),
-                    (
-                        other_receiver_thread_id.to_string(),
-                        AppServerCollabAgentState {
-                            status: AppServerCollabAgentStatus::Running,
-                            message: None,
-                        },
-                    ),
-                ]),
-            },
+            completed.clone(),
             /*started_at_ms*/ None,
             /*completed_at_ms*/ 0,
         )),
         /*replay_kind*/ None,
     );
 
-    let combined = drain_insert_history(&mut rx)
+    assert!(chat.collab_agent_metadata.is_empty());
+    let rendered = drain_insert_history(&mut rx)
         .into_iter()
         .map(|lines| lines_to_single_string(&lines))
-        .collect::<Vec<_>>()
-        .join("\n");
+        .collect::<Vec<_>>();
+    assert_eq!(rendered.len(), 2);
+    let combined = rendered.join("\n");
     assert_chatwidget_snapshot!("app_server_collab_wait_items_render_history", combined);
+    let completed_rendered = rendered[1]
+        .strip_prefix('\n')
+        .expect("history helper separates the second cell");
+
+    let projected = crate::thread_transcript::thread_items_to_transcript_cells(
+        /*thread_id*/ None,
+        &chat.config.cwd,
+        [completed.clone()],
+        crate::thread_transcript::RawReasoningVisibility::Hidden,
+        Some(&chat.config),
+    );
+    assert_eq!(projected.len(), 1);
+    assert_eq!(
+        lines_to_single_string(&projected[0].display_lines(/*width*/ 80)),
+        completed_rendered
+    );
+
+    let (mut replay_chat, mut replay_rx, _op_rx) =
+        make_chatwidget_manual(/*model_override*/ None).await;
+    replay_chat.replay_thread_item(completed, "turn-1".to_string(), ReplayKind::ThreadSnapshot);
+    let replayed = drain_insert_history(&mut replay_rx);
+    assert_eq!(replayed.len(), 1);
+    assert_eq!(lines_to_single_string(&replayed[0]), completed_rendered);
 }
 
 #[tokio::test]
@@ -1839,6 +1873,7 @@ async fn live_app_server_collab_spawn_completed_renders_requested_model_and_effo
                 status: AppServerCollabAgentToolCallStatus::InProgress,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: Vec::new(),
+                receiver_agents: None,
                 prompt: Some("Explore the repo".to_string()),
                 model: Some("gpt-5".to_string()),
                 reasoning_effort: Some(ReasoningEffortConfig::High),
@@ -1859,6 +1894,7 @@ async fn live_app_server_collab_spawn_completed_renders_requested_model_and_effo
                 status: AppServerCollabAgentToolCallStatus::Completed,
                 sender_thread_id: sender_thread_id.to_string(),
                 receiver_thread_ids: vec![spawned_thread_id.to_string()],
+                receiver_agents: None,
                 prompt: Some("Explore the repo".to_string()),
                 model: Some("gpt-5".to_string()),
                 reasoning_effort: Some(ReasoningEffortConfig::High),
