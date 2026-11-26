@@ -49,6 +49,7 @@ use codex_app_server_protocol::ThreadSortKey;
 use codex_app_server_protocol::ThreadUnarchiveParams;
 use codex_app_server_protocol::ThreadUnarchiveResponse;
 use codex_config::types::SessionPickerViewMode;
+use codex_features::Feature;
 use codex_protocol::ThreadId;
 use codex_utils_path as path_utils;
 use color_eyre::eyre::Result;
@@ -417,11 +418,16 @@ impl ResumePickerAppServers {
     }
 }
 
+struct PickerListingOptions {
+    current_account_only: bool,
+    include_non_interactive: bool,
+}
+
 struct AppServerPickerBackend {
     uses_remote_filesystem: bool,
     session: AppServerSession,
     archive_request_handle: AppServerRequestHandle,
-    include_non_interactive: bool,
+    listing_options: PickerListingOptions,
     raw_reasoning_visibility: RawReasoningVisibility,
     config: Option<Config>,
 }
@@ -438,16 +444,23 @@ fn resume_picker_backends(
         .into_iter()
         .map(|session| {
             let is_displayed_owner = session.backend_id() == displayed_owner;
+            let uses_remote_workspace = session.uses_remote_workspace();
+            // Merge-safety anchor: local resume listing follows the CLI feature; remote and Cloud sources remain current-account-only.
+            let current_account_only =
+                uses_remote_workspace || config.features.enabled(Feature::CliResumeAccountCheck);
             AppServerPickerBackend {
                 uses_remote_filesystem: if is_displayed_owner {
                     uses_remote_filesystem
                 } else {
-                    session.uses_remote_workspace()
+                    uses_remote_workspace
                 },
                 archive_request_handle: session.request_handle(),
-                config: (!session.uses_remote_workspace()).then(|| config.clone()),
+                config: (!uses_remote_workspace).then(|| config.clone()),
                 session,
-                include_non_interactive,
+                listing_options: PickerListingOptions {
+                    current_account_only,
+                    include_non_interactive,
+                },
                 raw_reasoning_visibility: raw_reasoning_visibility(config),
             }
         })
@@ -910,7 +923,10 @@ fn spawn_app_server_page_loader(
             uses_remote_filesystem,
             session: app_server,
             archive_request_handle,
-            include_non_interactive,
+            listing_options: PickerListingOptions {
+                current_account_only: true,
+                include_non_interactive,
+            },
             raw_reasoning_visibility,
             config,
         }],
@@ -934,7 +950,7 @@ fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
         uses_remote_filesystem,
         session: app_server,
         archive_request_handle,
-        include_non_interactive,
+        listing_options,
         raw_reasoning_visibility,
         config,
     } = backend;
@@ -962,13 +978,12 @@ fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
                             unreachable!("catalog cursors never reach a source")
                         }
                     });
-                    let params = thread_list_params(
+                    let params = listing_options.thread_list_params(
                         cursor,
                         cwd_filter,
                         request.status,
                         provider_filter,
                         request.sort_key,
-                        include_non_interactive,
                         matches!(request.mode, PageLoadMode::StateDbOnly),
                     );
                     let page = tokio::select! {
@@ -2505,38 +2520,40 @@ fn row_from_app_server_thread(thread: Thread) -> Option<Row> {
     })
 }
 
-fn thread_list_params(
-    cursor: Option<String>,
-    cwd_filter: Option<ThreadListCwdFilter>,
-    status: SessionStatus,
-    provider_filter: ProviderFilter,
-    sort_key: ThreadSortKey,
-    include_non_interactive: bool,
-    use_state_db_only: bool,
-) -> ThreadListParams {
-    ThreadListParams {
-        current_account_only: true,
-        excluded_thread_ids: None,
-        attached_to_thread_id: None,
-        originators: None,
-        cursor,
-        limit: Some(PAGE_SIZE as u32),
-        sort_key: Some(sort_key),
-        sort_direction: None,
-        model_providers: match provider_filter {
-            ProviderFilter::Any => None,
-            ProviderFilter::All => Some(Vec::new()),
-            ProviderFilter::MatchDefault(default_provider) => Some(vec![default_provider]),
-        },
-        source_kinds: Some(crate::resume_source_kinds(include_non_interactive)),
-        archived: Some(status == SessionStatus::Archived),
-        section_id: None,
-        project_id: None,
-        parent_thread_id: None,
-        ancestor_thread_id: None,
-        cwd: cwd_filter,
-        use_state_db_only,
-        search_term: None,
+impl PickerListingOptions {
+    fn thread_list_params(
+        &self,
+        cursor: Option<String>,
+        cwd_filter: Option<ThreadListCwdFilter>,
+        status: SessionStatus,
+        provider_filter: ProviderFilter,
+        sort_key: ThreadSortKey,
+        use_state_db_only: bool,
+    ) -> ThreadListParams {
+        ThreadListParams {
+            current_account_only: self.current_account_only,
+            excluded_thread_ids: None,
+            attached_to_thread_id: None,
+            originators: None,
+            cursor,
+            limit: Some(PAGE_SIZE as u32),
+            sort_key: Some(sort_key),
+            sort_direction: None,
+            model_providers: match provider_filter {
+                ProviderFilter::Any => None,
+                ProviderFilter::All => Some(Vec::new()),
+                ProviderFilter::MatchDefault(default_provider) => Some(vec![default_provider]),
+            },
+            source_kinds: Some(crate::resume_source_kinds(self.include_non_interactive)),
+            archived: Some(status == SessionStatus::Archived),
+            section_id: None,
+            project_id: None,
+            parent_thread_id: None,
+            ancestor_thread_id: None,
+            cwd: cwd_filter,
+            use_state_db_only,
+            search_term: None,
+        }
     }
 }
 
@@ -4074,11 +4091,15 @@ fn render_empty_state_line(state: &PickerState) -> Line<'static> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_server_session::ThreadParamsMode;
     use chrono::Duration;
+    use codex_app_server_client::AppServerClient;
+    use codex_app_server_client::CloudClient;
     use codex_app_server_protocol::ThreadItem;
     use codex_app_server_protocol::ThreadItemPayload;
     use codex_app_server_protocol::ThreadSourceKind;
     use codex_config::CONFIG_TOML_FILE;
+    use codex_config::LoaderOverrides;
     use codex_protocol::ThreadId;
     use codex_utils_absolute_path::test_support::PathBufExt;
     use codex_utils_absolute_path::test_support::test_path_buf;
@@ -4452,21 +4473,82 @@ mod tests {
             /*uses_remote_workspace*/ false,
             /*remote_cwd_override*/ None,
         );
-        let params = thread_list_params(
+        let params = PickerListingOptions {
+            current_account_only: false,
+            include_non_interactive: false,
+        }
+        .thread_list_params(
             Some(String::from("cursor-1")),
             cwd_filter.map(|cwd| ThreadListCwdFilter::One(cwd.to_string_lossy().into_owned())),
             SessionStatus::Active,
             ProviderFilter::MatchDefault(String::from("openai")),
             ThreadSortKey::UpdatedAt,
-            /*include_non_interactive*/ false,
             /*use_state_db_only*/ true,
         );
 
+        assert_eq!(params.cursor, Some(String::from("cursor-1")));
         assert_eq!(
             params.cwd,
             Some(ThreadListCwdFilter::One(String::from("/tmp/project")))
         );
         assert!(params.use_state_db_only);
+    }
+
+    #[tokio::test]
+    async fn resume_listing_account_scope_follows_effective_feature() {
+        let home = tempdir().expect("temporary Codex home");
+        let base_config = crate::legacy_core::config::ConfigBuilder::default()
+            .codex_home(home.path().to_path_buf())
+            .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
+            .without_project_context()
+            .build()
+            .await
+            .expect("test config");
+        assert!(!base_config.features.enabled(Feature::CliResumeAccountCheck));
+
+        let session = |mode| {
+            let (client, _commands, _events) = CloudClient::channel(/*capacity*/ 1);
+            AppServerSession::new(
+                crate::backend_id::BackendId::new(),
+                AppServerClient::Cloud(client),
+                mode,
+            )
+        };
+        let local = session(ThreadParamsMode::Embedded);
+        let remote = session(ThreadParamsMode::Remote);
+        for (feature_setting, expected_local) in
+            [(None, false), (Some(false), false), (Some(true), true)]
+        {
+            let mut config = base_config.clone();
+            if let Some(enabled) = feature_setting {
+                config
+                    .features
+                    .set_enabled(Feature::CliResumeAccountCheck, enabled)
+                    .expect("set account-check feature");
+            }
+            let displayed_owner = local.backend_id();
+            let (backends, _) = resume_picker_backends(
+                /*uses_remote_filesystem*/ true,
+                &config,
+                /*include_non_interactive*/ false,
+                ResumePickerAppServers::new(
+                    vec![local.request_view(), remote.request_view()],
+                    displayed_owner,
+                ),
+            );
+            let params = |backend: &AppServerPickerBackend| {
+                backend.listing_options.thread_list_params(
+                    /*cursor*/ None,
+                    /*cwd_filter*/ None,
+                    SessionStatus::Active,
+                    ProviderFilter::All,
+                    ThreadSortKey::UpdatedAt,
+                    /*use_state_db_only*/ false,
+                )
+            };
+            assert_eq!(params(&backends[0]).current_account_only, expected_local);
+            assert!(params(&backends[1]).current_account_only);
+        }
     }
 
     #[tokio::test]
@@ -4863,13 +4945,16 @@ mod tests {
 
     #[test]
     fn remote_thread_list_params_omit_provider_filter() {
-        let params = thread_list_params(
+        let params = PickerListingOptions {
+            current_account_only: true,
+            include_non_interactive: false,
+        }
+        .thread_list_params(
             Some(String::from("cursor-1")),
             Some(ThreadListCwdFilter::One("repo/on/server".to_string())),
             SessionStatus::Active,
             ProviderFilter::Any,
             ThreadSortKey::UpdatedAt,
-            /*include_non_interactive*/ false,
             /*use_state_db_only*/ false,
         );
 
@@ -4887,13 +4972,16 @@ mod tests {
 
     #[test]
     fn remote_thread_list_params_can_include_non_interactive_sources() {
-        let params = thread_list_params(
+        let params = PickerListingOptions {
+            current_account_only: true,
+            include_non_interactive: true,
+        }
+        .thread_list_params(
             Some(String::from("cursor-1")),
             /*cwd_filter*/ None,
             SessionStatus::Active,
             ProviderFilter::Any,
             ThreadSortKey::UpdatedAt,
-            /*include_non_interactive*/ true,
             /*use_state_db_only*/ false,
         );
 

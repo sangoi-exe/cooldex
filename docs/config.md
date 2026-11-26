@@ -108,6 +108,17 @@ The global instruction file is snapshotted when configuration is loaded; the rol
 
 With `fork_turns = "all"`, or with `fork_turns` omitted, a full-history V2 fork retains the invoking parent's captured identity instead of selecting a fresh child base; it cannot specify `agent_type`. These instruction-file settings do not change V1 behavior.
 
+### Local resume picker account scope
+
+By default, the local interactive resume picker requests sessions without limiting the list to the current ChatGPT account. To request only sessions visible to that account, enable:
+
+```toml
+[features]
+cli_resume_account_check = true
+```
+
+Setting it to `false` restores the default local resume listing request, including for the picker opened from an existing session. Visibility does not grant permission to open a session: the app server can apply its separate resume account check using its own effective configuration. Remote and Cloud resume sources and the fork picker continue to request current-account-only lists. `codex resume --all` controls directory scope, not account scope.
+
 ### Resume history and rollout compression
 
 The TUI retains its current resume view by default. Set the following preference to start a resumed transcript at the latest persisted compaction checkpoint:
