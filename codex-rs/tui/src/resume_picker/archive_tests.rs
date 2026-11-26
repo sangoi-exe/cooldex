@@ -1,3 +1,4 @@
+use super::super::PickerListingOptions;
 use super::super::PickerLoadRequest;
 use super::super::PickerLoader;
 use super::super::PickerState;
@@ -208,7 +209,11 @@ fn archived_status_preserves_directory_filter_and_hides_archive_shortcut() {
     state.toggle_status();
 
     assert_eq!(state.status, SessionStatus::Archived);
-    let params = super::super::thread_list_params(
+    let params = PickerListingOptions {
+        current_account_only: false,
+        include_non_interactive: false,
+    }
+    .thread_list_params(
         /*cursor*/ None,
         Some(codex_app_server_protocol::ThreadListCwdFilter::One(
             "/tmp/project".to_string(),
@@ -216,7 +221,6 @@ fn archived_status_preserves_directory_filter_and_hides_archive_shortcut() {
         SessionStatus::Archived,
         ProviderFilter::Any,
         ThreadSortKey::UpdatedAt,
-        /*include_non_interactive*/ false,
         /*use_state_db_only*/ false,
     );
     assert_eq!(params.archived, Some(true));
