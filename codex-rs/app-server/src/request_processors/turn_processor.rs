@@ -579,6 +579,8 @@ impl TurnRequestProcessor {
         let submission = thread
             .start_or_steer_turn(
                 TurnInputRequest::new(input)
+                    // Merge-safety anchor: start can steer an active turn, so retain the answer's delivery source.
+                    .with_input_source(params.input_source)
                     .with_thread_settings(thread_settings)
                     .on_start(TurnStartOptions {
                         turn_trigger: params.turn_trigger,
@@ -1013,6 +1015,8 @@ impl TurnRequestProcessor {
                     content: mapped_items,
                     client_id: params.client_user_message_id,
                 })
+                // Merge-safety anchor: preserve the answer source on explicit steer admission too.
+                .with_input_source(params.input_source)
                 .with_additional_context(additional_context)
                 .with_responses_metadata(params.responsesapi_client_metadata)
                 .with_responses_metadata_patch(params.responsesapi_client_metadata_patch),

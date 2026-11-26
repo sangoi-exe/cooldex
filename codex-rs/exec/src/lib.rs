@@ -1101,6 +1101,7 @@ async fn run_exec_session(args: ExecRunArgs) -> anyhow::Result<()> {
                 parent_turn_id: None,
                 root_turn_id: None,
                 client_user_message_id: None,
+                input_source: None,
                 input: items.into_iter().map(Into::into).collect(),
                 tool_output: None,
                 responsesapi_client_metadata: None,

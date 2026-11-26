@@ -7,6 +7,7 @@ use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::McpServerElicitationAction;
 use codex_app_server_protocol::RequestId as AppServerRequestId;
 use codex_app_server_protocol::ToolRequestUserInputResponse;
+use codex_app_server_protocol::TurnInputSource;
 use codex_app_server_protocol::UserInput;
 use codex_app_server_protocol::UserVerificationErrorDetails;
 use codex_app_server_protocol::UserVerificationProof;
@@ -116,6 +117,9 @@ pub(crate) enum AppCommand {
     },
     UserTurn {
         turn_trigger: &'static str,
+        // Merge-safety anchor: the question-editor delivery hint travels with the user turn.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        input_source: Option<TurnInputSource>,
         client_user_message_id: String,
         items: Vec<UserInput>,
         cwd: PathBuf,
@@ -218,6 +222,7 @@ impl AppCommand {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn user_turn(
         turn_trigger: &'static str,
+        input_source: Option<TurnInputSource>,
         client_user_message_id: String,
         items: Vec<UserInput>,
         cwd: PathBuf,
@@ -232,6 +237,7 @@ impl AppCommand {
     ) -> Self {
         Self::UserTurn {
             turn_trigger,
+            input_source,
             client_user_message_id,
             items,
             cwd,

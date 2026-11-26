@@ -2,6 +2,7 @@
 
 use super::*;
 use codex_app_server_protocol::ImageReference;
+use codex_app_server_protocol::TurnInputSource;
 use codex_utils_path_uri::LegacyAppPathString;
 
 impl ChatWidget {
@@ -527,12 +528,16 @@ impl ChatWidget {
         });
         let service_tier = self.service_tier_update_for_core();
         let active_permission_profile = self.config.permissions.active_permission_profile();
+        // Merge-safety anchor: only an actual question-editor answer gets the async delivery hint.
+        let input_source = (source == UserMessageSource::QuestionAnswer)
+            .then_some(TurnInputSource::AsyncQuestionAnswer);
         let op = AppCommand::user_turn(
             if source == UserMessageSource::SafetyRecourse {
                 "safety_recourse_follow_up"
             } else {
                 "user"
             },
+            input_source,
             client_user_message_id.clone(),
             items,
             self.config.cwd.to_path_buf(),

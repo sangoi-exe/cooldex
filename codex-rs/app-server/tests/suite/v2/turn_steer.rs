@@ -68,6 +68,7 @@ async fn turn_steer_requires_active_turn() -> Result<()> {
         .send_turn_steer_request(TurnSteerParams {
             thread_id: thread.id.clone(),
             client_user_message_id: Some("client-steer-message-1".to_string()),
+            input_source: None,
             input: vec![V2UserInput::Text {
                 text: "steer".to_string(),
                 text_elements: Vec::new(),
@@ -104,6 +105,7 @@ async fn turn_steer_requires_active_turn() -> Result<()> {
         .send_turn_steer_request(TurnSteerParams {
             thread_id: thread.id,
             client_user_message_id: None,
+            input_source: None,
             input: vec![V2UserInput::Text {
                 text: "rejected input".to_owned(),
                 text_elements: Vec::new(),
@@ -217,6 +219,7 @@ async fn turn_steer_rejects_oversized_text_input() -> Result<()> {
         .send_turn_steer_request(TurnSteerParams {
             thread_id: thread.id.clone(),
             client_user_message_id: None,
+            input_source: None,
             input: vec![V2UserInput::Text {
                 text: oversized_input.clone(),
                 text_elements: Vec::new(),
@@ -339,6 +342,7 @@ async fn turn_steer_returns_active_turn_id(tool_outputs: bool) -> Result<()> {
             params: TurnSteerParams {
                 thread_id: thread.id.clone(),
                 client_user_message_id: Some("client-steer-message-1".to_string()),
+                input_source: None,
                 input: vec![V2UserInput::Text {
                     text: "steer".to_string(),
                     text_elements: Vec::new(),
@@ -524,6 +528,7 @@ async fn turn_steer_rejects_context_only_input_without_merging_context() -> Resu
         .send_turn_steer_request(TurnSteerParams {
             thread_id: thread.id.clone(),
             client_user_message_id: None,
+            input_source: None,
             input: Vec::new(),
             responsesapi_client_metadata: None,
             responsesapi_client_metadata_patch: None,

@@ -41,6 +41,7 @@ use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::turn_input::CyberAccessProgram;
 use codex_protocol::turn_input::TurnInput as SubmittedTurnInput;
+use codex_protocol::turn_input::TurnInputSource;
 use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use core_test_support::test_codex::local_selections;
@@ -1929,12 +1930,14 @@ async fn rejects_compaction_turns() {
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
 }
 
-#[test_case("automation_heartbeat_scheduled", None, UserInputOrigin::User; "human")]
-#[test_case("composer", Some("automation_heartbeat_scheduled"), UserInputOrigin::Heartbeat; "scheduled")]
+#[test_case("automation_heartbeat_scheduled", None, None, UserInputOrigin::User; "human")]
+#[test_case("composer", Some("automation_heartbeat_scheduled"), None, UserInputOrigin::Heartbeat; "scheduled")]
+#[test_case("automation_heartbeat_scheduled", None, Some(TurnInputSource::AsyncQuestionAnswer), UserInputOrigin::User; "async_answer")]
 #[tokio::test]
 async fn steer_preserves_request_origin(
     active_trigger: &str,
     request_trigger: Option<&str>,
+    input_source: Option<TurnInputSource>,
     origin: UserInputOrigin,
 ) {
     let (session, turn_context, _rx) = make_session_and_context_with_rx().await;
@@ -1972,6 +1975,7 @@ async fn steer_preserves_request_origin(
             content: content.clone(),
             client_id: Some("steered-client-message".to_owned()),
         })
+        .with_input_source(input_source)
         .on_start(TurnStartOptions {
             turn_trigger: request_trigger.map(str::to_owned),
             ..Default::default()
@@ -2018,6 +2022,7 @@ async fn steer_preserves_request_origin(
             metadata: crate::session::UserInputMetadata {
                 acceptance_order: Some(1),
                 origin,
+                input_source,
                 ..Default::default()
             },
         }]

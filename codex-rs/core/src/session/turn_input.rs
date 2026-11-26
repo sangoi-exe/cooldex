@@ -313,10 +313,12 @@ pub(super) async fn handle_recovery(
     result
 }
 
+// Merge-safety anchor: preserve the request's transient answer source independently of user origin.
 fn user_input_metadata(request: &TurnInputRequest) -> UserInputMetadata {
     UserInputMetadata {
         origin: UserInputOrigin::from_turn_trigger(request.start.turn_trigger.as_deref()),
         response_item_uuid: request.user_item_uuid,
+        input_source: request.input_source,
         ..Default::default()
     }
 }

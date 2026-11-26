@@ -8,6 +8,7 @@ import type { JsonValue } from "../serde_json/JsonValue";
 import type { ApprovalsReviewer } from "./ApprovalsReviewer";
 import type { AskForApproval } from "./AskForApproval";
 import type { SandboxPolicy } from "./SandboxPolicy";
+import type { TurnInputSource } from "./TurnInputSource";
 import type { TurnToolOutput } from "./TurnToolOutput";
 import type { UserInput } from "./UserInput";
 
@@ -16,6 +17,9 @@ export type TurnStartParams = {threadId: string, /**
  * Omitted/null preserves the list; [] clears it.
  */
 disabledPluginIds?: Array<string> | null, clientUserMessageId?: string | null, input: Array<UserInput>, /**
+ * Local delivery source for human input, not proof of human authorization.
+ */
+inputSource?: TurnInputSource | null, /**
  * Optional source classification for the caller that starts this turn.
  * Ignored when this request steers an already-active turn.
  */

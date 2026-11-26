@@ -26433,6 +26433,13 @@
         ],
         "type": "object"
       },
+      "TurnInputSource": {
+        "description": "Local delivery source for human turn input, not an authorization or attribution.",
+        "enum": [
+          "asyncQuestionAnswer"
+        ],
+        "type": "string"
+      },
       "TurnInterruptParams": {
         "$schema": "http://json-schema.org/draft-07/schema#",
         "properties": {
@@ -26617,6 +26624,17 @@
             },
             "type": "array"
           },
+          "inputSource": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnInputSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Local delivery source for human input, not proof of human authorization."
+          },
           "model": {
             "description": "Override the model for this turn and subsequent turns.",
             "type": [
@@ -26773,6 +26791,17 @@
               "$ref": "#/definitions/v2/UserInput"
             },
             "type": "array"
+          },
+          "inputSource": {
+            "anyOf": [
+              {
+                "$ref": "#/definitions/v2/TurnInputSource"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "Local delivery source for human input, not proof of human authorization."
           },
           "threadId": {
             "type": "string"

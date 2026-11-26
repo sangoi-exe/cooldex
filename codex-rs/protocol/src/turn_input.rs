@@ -24,6 +24,16 @@ pub enum SuspendTurnOutcome {
     UnsupportedTask,
 }
 
+// Merge-safety anchor: async question answers keep their local delivery source through turn admission, without changing turn attribution.
+/// Local delivery source for human turn input, not an authorization or attribution.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, TS, JsonSchema, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum TurnInputSource {
+    AsyncQuestionAnswer,
+}
+
 /// Input consumed by a regular turn.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub enum TurnInput {
@@ -59,6 +69,8 @@ pub struct ResponseItemAnnotations {
 #[derive(Clone, Debug)]
 pub struct TurnInputRequest {
     pub input: TurnInput,
+    /// Local delivery source for human input. Ignored for other input kinds.
+    pub input_source: Option<TurnInputSource>,
     /// Optional host-assigned UUID for the Responses message created from [`TurnInput::UserInput`].
     /// Ignored for all other inputs, including raw user-role Responses items.
     pub user_item_uuid: Option<uuid::Uuid>,
@@ -119,6 +131,7 @@ impl TurnInputRequest {
     pub fn new(input: TurnInput) -> Self {
         Self {
             input,
+            input_source: None,
             user_item_uuid: None,
             thread_settings: ThreadSettingsOverrides::default(),
             start: TurnStartOptions::default(),
@@ -134,6 +147,12 @@ impl TurnInputRequest {
             content,
             client_id: None,
         })
+    }
+
+    /// Sets the local delivery source for human input.
+    pub fn with_input_source(mut self, input_source: Option<TurnInputSource>) -> Self {
+        self.input_source = input_source;
+        self
     }
 
     /// Persistent thread settings applied when Core accepts this input.

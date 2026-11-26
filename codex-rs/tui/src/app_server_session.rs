@@ -127,6 +127,7 @@ use codex_app_server_protocol::ThreadUnarchiveResponse;
 use codex_app_server_protocol::ThreadUnsubscribeParams;
 use codex_app_server_protocol::ThreadUnsubscribeResponse;
 use codex_app_server_protocol::Turn;
+use codex_app_server_protocol::TurnInputSource;
 use codex_app_server_protocol::TurnInterruptParams;
 use codex_app_server_protocol::TurnInterruptResponse;
 use codex_app_server_protocol::TurnStartParams;
@@ -1680,6 +1681,7 @@ impl AppServerSession {
         &mut self,
         thread_id: ThreadId,
         turn_trigger: &str,
+        input_source: Option<TurnInputSource>,
         client_user_message_id: String,
         items: Vec<UserInput>,
         cwd: PathBuf,
@@ -1699,6 +1701,8 @@ impl AppServerSession {
         let mut params = TurnStartParams {
             thread_id: thread_id.to_string(),
             turn_trigger: Some(turn_trigger.to_string()),
+            // Merge-safety anchor: turn/start may steer an active turn, so keep the delivery hint.
+            input_source,
             client_user_message_id: Some(client_user_message_id),
             input: items,
             output_schema,
@@ -1756,6 +1760,7 @@ impl AppServerSession {
         &mut self,
         thread_id: ThreadId,
         turn_id: String,
+        input_source: Option<TurnInputSource>,
         client_user_message_id: String,
         items: Vec<UserInput>,
     ) -> std::result::Result<TurnSteerResponse, TypedRequestError> {
@@ -1765,6 +1770,7 @@ impl AppServerSession {
                 request_id,
                 params: TurnSteerParams {
                     thread_id: thread_id.to_string(),
+                    input_source,
                     client_user_message_id: Some(client_user_message_id),
                     input: items,
                     responsesapi_client_metadata: None,
@@ -3527,6 +3533,7 @@ mod tests {
             app_server.turn_start(
                 thread_id,
                 "user",
+                /*input_source*/ None,
                 client_user_message_id.clone(),
                 input.clone(),
                 test_path_buf("/local/workspace"),

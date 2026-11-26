@@ -17,6 +17,7 @@ use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::plan_tool::PlanItemArg as CorePlanItemArg;
 use codex_protocol::plan_tool::StepStatus as CorePlanStepStatus;
 use codex_protocol::turn_input::CyberAccessProgram as CoreCyberAccessProgram;
+pub use codex_protocol::turn_input::TurnInputSource;
 use codex_protocol::user_input::ByteRange as CoreByteRange;
 use codex_protocol::user_input::TextElement as CoreTextElement;
 use codex_protocol::user_input::UserInput as CoreUserInput;
@@ -180,6 +181,11 @@ pub struct TurnStartParams {
     #[ts(optional = nullable)]
     pub client_user_message_id: Option<String>,
     pub input: Vec<UserInput>,
+    // Merge-safety anchor: the async-answer delivery source is accepted on both start and steer.
+    /// Local delivery source for human input, not proof of human authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub input_source: Option<TurnInputSource>,
     /// Optional source classification for the caller that starts this turn.
     /// Ignored when this request steers an already-active turn.
     #[ts(optional = nullable)]
@@ -323,6 +329,11 @@ pub struct TurnSteerParams {
     #[ts(optional = nullable)]
     pub client_user_message_id: Option<String>,
     pub input: Vec<UserInput>,
+    // Merge-safety anchor: steer carries the same async-answer delivery source as start.
+    /// Local delivery source for human input, not proof of human authorization.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional = nullable)]
+    pub input_source: Option<TurnInputSource>,
     /// Optional metadata to enrich Codex's ResponsesAPI turn metadata.
     /// Replaces unprotected client-provided entries when supplied; an empty map clears them.
     ///

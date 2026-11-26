@@ -300,6 +300,16 @@ impl ChatWidget {
                 .position(|message| crate::async_question_reply::parse(&message.text).is_some())
                 .map(|index| index.max(/*other*/ 1))
                 .unwrap_or(self.input_queue.rejected_steers_queue.len());
+            // Merge-safety anchor: retry each question-editor answer separately, including plain fallbacks.
+            let answer_boundary = self
+                .input_queue
+                .rejected_steer_sources
+                .iter()
+                .take(self.input_queue.rejected_steers_queue.len())
+                .position(|source| *source == UserMessageSource::QuestionAnswer)
+                .map(|index| index.max(/*other*/ 1))
+                .unwrap_or(self.input_queue.rejected_steers_queue.len());
+            let count = count.min(answer_boundary);
             let count = rejected_limit.map_or(count, |limit| count.min(limit));
             if let Some(release) = self.input_queue.picker_input_release.as_mut() {
                 release.rejected = release.rejected.saturating_sub(count);

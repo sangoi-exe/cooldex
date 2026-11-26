@@ -44,6 +44,7 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
+use codex_protocol::turn_input::TurnInputSource;
 use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::PathUri;
@@ -5729,6 +5730,136 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
             &requests,
         )
     );
+    Ok(())
+}
+
+// Merge-safety anchor: pending async answers are delivered in FIFO order on the first ordinary continuation after mid-turn compaction.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_answer_queued_during_mid_turn_compaction_reaches_first_continuation() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let (release_compaction, compaction_gate) = tokio::sync::oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_function_call(DUMMY_CALL_ID, DUMMY_FUNCTION_NAME, "{}"),
+                ev_completed_with_tokens("before-compaction", 9_500),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_assistant_message("handoff", "continue after compaction"),
+                ev_completed("handoff"),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: Some(compaction_gate),
+            body: sse(vec![
+                ev_assistant_message("summary", AUTO_SUMMARY_TEXT),
+                ev_completed_with_tokens("summary", 10),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_assistant_message("continuation", FINAL_REPLY),
+                ev_completed_with_tokens("continuation", 10),
+            ]),
+        }],
+    ])
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.name = "OpenAI-compatible test provider".to_string();
+            config.model_provider.supports_websockets = false;
+            config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                remote_compaction: Some(RemoteCompactionSupport::Unsupported),
+                ..Default::default()
+            });
+            config.model_provider.stream_max_retries = Some(0);
+            config.model_context_window = Some(10_000);
+            config.model_auto_compact_token_limit = Some(9_000);
+            config.features.disable(Feature::AsyncCompaction).unwrap();
+            config.features.disable(Feature::TokenBudget).unwrap();
+            config.features.enable(Feature::InstantInterrupt).unwrap();
+            set_test_compact_prompt(config);
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+    let codex_core::TurnInputSubmission::Started { turn_id, .. } = test
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "start compaction".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?
+    else {
+        panic!("initial input must start a turn");
+    };
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        server.wait_for_request_count(3),
+    )
+    .await?;
+    let in_flight = server.requests().await;
+    let compaction = std::str::from_utf8(&in_flight[2])?;
+    assert!(body_contains_text(compaction, SUMMARIZATION_PROMPT));
+    assert!(compaction.contains(DUMMY_CALL_ID));
+
+    let manual = "ordinary input during compaction";
+    let answer = "async answer during compaction";
+    for (text, source) in [
+        (manual, None),
+        (answer, Some(TurnInputSource::AsyncQuestionAnswer)),
+    ] {
+        let result = test
+            .codex
+            .start_or_steer_turn(
+                TurnInputRequest::user_input(vec![UserInput::Text {
+                    text: text.to_string(),
+                    text_elements: Vec::new(),
+                }])
+                .with_input_source(source),
+            )
+            .await?;
+        assert!(
+            matches!(result, codex_core::TurnInputSubmission::Steered { turn_id: id, .. } if id == turn_id)
+        );
+    }
+    release_compaction.send(()).expect("release compaction");
+    let completed = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let EventMsg::TurnComplete(completed) = test.codex.next_event().await?.msg {
+                break Ok::<_, anyhow::Error>(completed);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(completed.last_agent_message.as_deref(), Some(FINAL_REPLY));
+    assert!(completed.error.is_none());
+
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 4);
+    let continuation_body = std::str::from_utf8(&requests[3])?;
+    let continuation: Value = serde_json::from_str(continuation_body)?;
+    let user_texts: Vec<&str> = continuation["input"]
+        .as_array()
+        .expect("continuation input")
+        .iter()
+        .filter(|item| item["role"] == "user")
+        .flat_map(|item| item["content"].as_array().into_iter().flatten())
+        .filter_map(|content| content["text"].as_str())
+        .collect();
+    let manual_index = user_texts.iter().position(|text| *text == manual).unwrap();
+    let answer_index = user_texts.iter().position(|text| *text == answer).unwrap();
+    assert!(
+        manual_index < answer_index,
+        "pending input keeps FIFO order"
+    );
+    assert!(!continuation_body.contains("asyncQuestionAnswer"));
+    server.shutdown().await;
     Ok(())
 }
 

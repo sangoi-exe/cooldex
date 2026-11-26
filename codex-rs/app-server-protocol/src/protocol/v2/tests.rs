@@ -5179,6 +5179,7 @@ fn turn_start_params_preserve_explicit_null_service_tier() {
         disabled_plugin_ids: None,
         thread_id: "thread_123".to_string(),
         client_user_message_id: None,
+        input_source: None,
         input: vec![],
         turn_trigger: None,
         parent_turn_id: None,
@@ -5208,6 +5209,68 @@ fn turn_start_params_preserve_explicit_null_service_tier() {
     let serialized_without_override =
         serde_json::to_value(&without_override).expect("params should serialize");
     assert_eq!(serialized_without_override.get("serviceTier"), None);
+}
+
+#[test]
+fn turn_input_source_is_stable_on_start_and_steer() {
+    for (source, expected) in [
+        (None, None),
+        (Some(json!(null)), None),
+        (
+            Some(json!("asyncQuestionAnswer")),
+            Some(TurnInputSource::AsyncQuestionAnswer),
+        ),
+    ] {
+        let mut params = json!({ "threadId": "thread_123", "input": [] });
+        if let Some(source) = source {
+            params["inputSource"] = source;
+        }
+        let start: TurnStartParams =
+            serde_json::from_value(params.clone()).expect("start params should deserialize");
+        params["expectedTurnId"] = json!("turn_123");
+        let steer: TurnSteerParams =
+            serde_json::from_value(params).expect("steer params should deserialize");
+        assert_eq!(start.input_source, expected);
+        assert_eq!(steer.input_source, expected);
+
+        for serialized in [
+            serde_json::to_value(&start).expect("start params should serialize"),
+            serde_json::to_value(&steer).expect("steer params should serialize"),
+        ] {
+            assert_eq!(
+                serialized.get("inputSource"),
+                expected.map(|_| json!("asyncQuestionAnswer")).as_ref()
+            );
+        }
+
+        for request in [
+            crate::ClientRequest::TurnStart {
+                request_id: crate::RequestId::Integer(1),
+                params: start,
+            },
+            crate::ClientRequest::TurnSteer {
+                request_id: crate::RequestId::Integer(2),
+                params: steer,
+            },
+        ] {
+            assert_eq!(
+                crate::experimental_api::ExperimentalApi::experimental_reason(&request),
+                None
+            );
+        }
+    }
+}
+
+#[test]
+fn turn_input_source_rejects_unknown_values_on_start_and_steer() {
+    let mut params = json!({
+        "threadId": "thread_123",
+        "input": [],
+        "inputSource": "manual",
+    });
+    assert!(serde_json::from_value::<TurnStartParams>(params.clone()).is_err());
+    params["expectedTurnId"] = json!("turn_123");
+    assert!(serde_json::from_value::<TurnSteerParams>(params).is_err());
 }
 
 #[test]

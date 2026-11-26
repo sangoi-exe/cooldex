@@ -21,6 +21,7 @@ use codex_app_server::INPUT_TOO_LARGE_ERROR_CODE;
 use codex_app_server::INVALID_PARAMS_ERROR_CODE;
 use codex_app_server_protocol::AdditionalContextEntry;
 use codex_app_server_protocol::AdditionalContextKind;
+use codex_app_server_protocol::AgentMessageDeltaNotification;
 use codex_app_server_protocol::ByteRange;
 use codex_app_server_protocol::ClientInfo;
 use codex_app_server_protocol::ClientRequest;
@@ -66,6 +67,7 @@ use codex_app_server_protocol::ThreadStartResponse;
 use codex_app_server_protocol::TokenUsageBreakdown;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnEnvironmentParams;
+use codex_app_server_protocol::TurnInputSource;
 use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnPlanStep;
 use codex_app_server_protocol::TurnPlanStepStatus;
@@ -75,6 +77,7 @@ use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStartedNotification;
 use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::TurnSteerParams;
+use codex_app_server_protocol::TurnSteerResponse;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_app_server_protocol::WarningNotification;
 use codex_core::test_support::all_model_presets;
@@ -790,6 +793,184 @@ async fn turn_start_steers_active_turn_and_returns_active_turn_id() -> Result<()
         assert_eq!(turn_metadata["parent_turn_id"], "initiating-turn");
         assert_eq!(turn_metadata["root_turn_id"], "causal-root");
     }
+    Ok(())
+}
+
+// Merge-safety anchor: both turn submission methods retain async-answer delivery during a streamed response.
+#[tokio::test]
+async fn async_question_answers_on_both_turn_methods_wait_for_stream() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let (release_progress, progress_gate) = oneshot::channel();
+    let (release_response, response_gate) = oneshot::channel();
+    let (server, _completions) = start_streaming_sse_server(vec![
+        vec![
+            StreamingSseChunk {
+                gate: None,
+                body: responses::sse(vec![
+                    responses::ev_response_created("resp-1"),
+                    responses::ev_message_item_added("working", ""),
+                    responses::ev_output_text_delta("I drafted "),
+                ]),
+            },
+            StreamingSseChunk {
+                gate: Some(progress_gate),
+                body: responses::sse(vec![responses::ev_output_text_delta("the ")]),
+            },
+            StreamingSseChunk {
+                gate: Some(response_gate),
+                body: responses::sse(vec![
+                    responses::ev_output_text_delta("update."),
+                    responses::ev_assistant_message("working", "I drafted the update."),
+                    responses::ev_completed("resp-1"),
+                ]),
+            },
+        ],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_response_created("resp-2"),
+                responses::ev_assistant_message("answered", "Both answers received."),
+                responses::ev_completed("resp-2"),
+            ]),
+        }],
+    ])
+    .await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(server.uri())
+        .with_root_config(&format!(
+            "chatgpt_base_url = \"{}/backend-api\"",
+            server.uri()
+        ))
+        .with_provider_config("supports_websockets = false")
+        .enable_feature(Feature::InstantInterrupt)
+        .disable_feature(Feature::EnableRequestCompression)
+        .write(codex_home.path())?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+
+    let ThreadStartResponse { thread, .. } = mcp.start_thread(ThreadStartParams::default()).await?;
+    let TurnStartResponse { turn } = mcp
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: thread.id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: "Draft the update.".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        })
+        .await?;
+    let delta: AgentMessageDeltaNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("item/agentMessage/delta"),
+    )
+    .await??;
+    assert_eq!(delta.thread_id, thread.id);
+    assert_eq!(delta.turn_id, turn.id);
+    assert_eq!(delta.item_id, "working");
+    assert_eq!(delta.delta, "I drafted ");
+
+    let started: TurnStartResponse = mcp
+        .request(|request_id| ClientRequest::TurnStart {
+            request_id,
+            params: TurnStartParams {
+                thread_id: thread.id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: "First answer".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                input_source: Some(TurnInputSource::AsyncQuestionAnswer),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(started.turn.id, turn.id);
+    release_progress.send(()).expect("release continued text");
+    let continued: AgentMessageDeltaNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("item/agentMessage/delta"),
+    )
+    .await??;
+    assert_eq!(continued.turn_id, turn.id);
+    assert_eq!(continued.item_id, "working");
+    assert_eq!(continued.delta, "the ");
+
+    let steered: TurnSteerResponse = mcp
+        .request(|request_id| ClientRequest::TurnSteer {
+            request_id,
+            params: TurnSteerParams {
+                thread_id: thread.id.clone(),
+                expected_turn_id: turn.id.clone(),
+                input: vec![V2UserInput::Text {
+                    text: "Second answer".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                input_source: Some(TurnInputSource::AsyncQuestionAnswer),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(steered.turn_id, turn.id);
+    assert_eq!(server.requests().await.len(), 1);
+
+    release_response.send(()).expect("release active response");
+    let completed_item = timeout(DEFAULT_READ_TIMEOUT, async {
+        loop {
+            let completed: ItemCompletedNotification = mcp.read_notification("item/completed").await?;
+            if matches!(&completed.item.payload, ThreadItemPayload::AgentMessage { id, .. } if id == "working") {
+                return Ok::<_, anyhow::Error>(completed);
+            }
+        }
+    })
+    .await??;
+    assert_eq!(completed_item.thread_id, thread.id);
+    assert_eq!(completed_item.turn_id, turn.id);
+    assert!(matches!(
+        completed_item.item.payload,
+        ThreadItemPayload::AgentMessage { text, .. } if text == "I drafted the update."
+    ));
+    let completed: TurnCompletedNotification = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_notification("turn/completed"),
+    )
+    .await??;
+    assert_eq!(completed.turn.id, turn.id);
+    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    assert!(completed.turn.error.is_none());
+
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 2);
+    let first: Value = serde_json::from_slice(&requests[0])?;
+    let next: Value = serde_json::from_slice(&requests[1])?;
+    assert_eq!(first["client_metadata"]["turn_id"], turn.id);
+    assert_eq!(next["client_metadata"]["turn_id"], turn.id);
+    let expected = [
+        json!([{"type": "output_text", "text": "I drafted the update."}]),
+        json!([{"type": "input_text", "text": "First answer"}]),
+        json!([{"type": "input_text", "text": "Second answer"}]),
+    ];
+    let input = next["input"]
+        .as_array()
+        .context("next model request input")?;
+    let relevant = input
+        .iter()
+        .filter(|item| {
+            (item["role"] == "assistant" && item["content"] == expected[0])
+                || (item["role"] == "user"
+                    && (item["content"] == expected[1] || item["content"] == expected[2]))
+        })
+        .map(|item| item["content"].clone())
+        .collect::<Vec<_>>();
+    assert_eq!(relevant, expected);
+
+    drop(mcp);
+    server.shutdown().await;
     Ok(())
 }
 
@@ -3598,6 +3779,7 @@ async fn turn_start_explicit_local_environment_updates_legacy_cwd_between_turns(
                 environments: None,
                 thread_id: thread.id.clone(),
                 client_user_message_id: None,
+                input_source: None,
                 input: vec![V2UserInput::Text {
                     text: "first turn".to_string(),
                     text_elements: Vec::new(),
@@ -3654,6 +3836,7 @@ async fn turn_start_explicit_local_environment_updates_legacy_cwd_between_turns(
                 }]),
                 thread_id: thread.id.clone(),
                 client_user_message_id: None,
+                input_source: None,
                 input: vec![V2UserInput::Text {
                     text: "second turn".to_string(),
                     text_elements: Vec::new(),
@@ -4885,6 +5068,7 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
         .send_turn_steer_request(TurnSteerParams {
             thread_id: child_thread_id.clone(),
             client_user_message_id: None,
+            input_source: None,
             input: vec![V2UserInput::Text {
                 text: "direct app-server steer".to_string(),
                 text_elements: Vec::new(),

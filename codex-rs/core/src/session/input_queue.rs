@@ -7,6 +7,7 @@ use codex_diagnostics::GaugeGuard;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::ThreadId;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::turn_input::TurnInputSource;
 use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use serde::Deserialize;
@@ -18,7 +19,7 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
-/// Host capture metadata belonging to one input, including steers within another turn.
+/// Per-input metadata, including steers within another turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UserInputMetadata {
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -31,6 +32,9 @@ pub struct UserInputMetadata {
         skip_serializing_if = "codex_history::UserInputOrigin::is_user"
     )]
     pub origin: codex_history::UserInputOrigin,
+    // Merge-safety anchor: the answer source is an in-memory scheduling hint, not durable user provenance.
+    #[serde(skip)]
+    pub input_source: Option<TurnInputSource>,
 }
 
 /// Input consumed by a regular turn.
@@ -332,7 +336,7 @@ impl InputQueue {
         .then(|| Arc::clone(&active_turn.turn_state))
     }
 
-    /// Signal once a user message is queued for this sampling request.
+    /// Signal once preempting user input is queued for this sampling request.
     pub(crate) async fn watch_user_input(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
@@ -344,7 +348,13 @@ impl InputQueue {
         let mut activity = self.activity_tx.subscribe();
         Some(AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
-                if turn_state.lock().await.pending_input.has_user_input() {
+                // Merge-safety anchor: async answers remain in the human FIFO without interrupting the current response; any ordinary steer still preempts.
+                if turn_state
+                    .lock()
+                    .await
+                    .pending_input
+                    .has_preempting_user_input()
+                {
                     interrupt.cancel();
                     return;
                 }
@@ -526,13 +536,31 @@ impl InputQueue {
         }
         self.has_pending_mailbox_items().await
     }
+
+    pub(crate) async fn has_pending_async_question_answer(
+        &self,
+        active_turn: &Mutex<Option<ActiveTurn>>,
+        sub_id: &str,
+    ) -> bool {
+        let Some(turn_state) = self.turn_state_for_sub_id(active_turn, sub_id).await else {
+            return false;
+        };
+        let turn_state = turn_state.lock().await;
+        turn_state.pending_input.has_async_question_answer()
+    }
 }
 
 impl TurnInputQueue {
-    fn has_user_input(&self) -> bool {
-        self.items
-            .iter()
-            .any(|input| matches!(input, TurnInput::UserInput { .. }))
+    fn has_preempting_user_input(&self) -> bool {
+        self.items.iter().any(|input| {
+            matches!(input, TurnInput::UserInput { metadata, .. } if metadata.input_source != Some(TurnInputSource::AsyncQuestionAnswer))
+        })
+    }
+
+    fn has_async_question_answer(&self) -> bool {
+        self.items.iter().any(|input| {
+            matches!(input, TurnInput::UserInput { metadata, .. } if metadata.input_source == Some(TurnInputSource::AsyncQuestionAnswer))
+        })
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -658,6 +686,55 @@ mod tests {
         assert_eq!(
             *activity_rx.borrow_and_update(),
             InputQueueActivity::Mailbox
+        );
+    }
+
+    #[tokio::test]
+    async fn async_answer_notifies_without_preempting_but_later_steer_does() {
+        let input_queue = InputQueue::new();
+        let turn_state = Mutex::new(TurnState::default());
+        let (mut activity_rx, _) = input_queue.subscribe_activity(Some(&turn_state)).await;
+        let user_input = |input_source| TurnInput::UserInput {
+            content: vec![UserInput::Text {
+                text: "input".to_string(),
+                text_elements: Vec::new(),
+            }],
+            client_id: None,
+            metadata: UserInputMetadata {
+                input_source,
+                ..Default::default()
+            },
+        };
+        let answer = user_input(Some(TurnInputSource::AsyncQuestionAnswer));
+        input_queue
+            .extend_pending_input_and_notify_for_turn_state(&turn_state, vec![answer.clone()])
+            .await;
+        activity_rx.changed().await.expect("answer update");
+        assert_eq!(*activity_rx.borrow_and_update(), InputQueueActivity::Steer);
+        {
+            let state = turn_state.lock().await;
+            assert!(state.pending_input.has_async_question_answer());
+            assert!(!state.pending_input.has_preempting_user_input());
+        }
+
+        let steer = user_input(None);
+        input_queue
+            .extend_pending_input_and_notify_for_turn_state(&turn_state, vec![steer.clone()])
+            .await;
+        activity_rx.changed().await.expect("steer update");
+        assert_eq!(*activity_rx.borrow_and_update(), InputQueueActivity::Steer);
+        assert!(
+            turn_state
+                .lock()
+                .await
+                .pending_input
+                .has_preempting_user_input()
+        );
+        assert_eq!(
+            input_queue
+                .take_pending_input_for_turn_state(&turn_state)
+                .await,
+            vec![answer, steer]
         );
     }
 

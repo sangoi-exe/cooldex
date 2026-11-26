@@ -1,6 +1,7 @@
 //! Verify question input delivery, retained drafts, and visible editor behavior.
 use super::*;
 use crate::bottom_pane::RestrictedInputMode;
+use codex_app_server_protocol::TurnInputSource;
 use codex_protocol::items::AsyncUserInputQuestion;
 use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
@@ -57,8 +58,61 @@ async fn accepted_question_answer_uses_existing_delivery_and_keeps_main_draft() 
             assert_eq!(restored.text, expected);
             assert!(op_rx.try_recv().is_err());
         } else {
-            assert_answer(op_rx.try_recv().unwrap(), expected);
+            assert_question_answer(op_rx.try_recv().unwrap(), expected);
         }
+    }
+}
+
+#[tokio::test]
+async fn delivery_source_comes_from_editor_not_rendered_text() {
+    for message_id in ["message".to_string(), "x".repeat(1024)] {
+        let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.on_task_started();
+        chat.add_async_questions(&message_id, &[question("Which way?", None)]);
+        chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+        chat.bottom_pane.handle_paste("answer".into());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let Op::UserTurn {
+            items,
+            input_source,
+            ..
+        } = ops.try_recv().expect("editor answer")
+        else {
+            panic!("expected user turn");
+        };
+        assert_eq!(input_source, Some(TurnInputSource::AsyncQuestionAnswer));
+        let [UserInput::Text { text, .. }] = items.as_slice() else {
+            panic!("expected one answer text input");
+        };
+        if message_id.len() > 512 {
+            assert_eq!(text, "> Which way?\n\nanswer");
+            assert!(crate::async_question_reply::display_text(text).is_none());
+        } else {
+            assert!(crate::async_question_reply::display_text(text).is_some());
+        }
+
+        let (mut manual, _rx, mut manual_ops) =
+            make_chatwidget_manual(/*model_override*/ None).await;
+        manual.thread_id = Some(ThreadId::new());
+        manual.on_task_started();
+        manual.handle_composer_input_result(
+            InputResult::Submitted {
+                text: text.clone(),
+                text_elements: Vec::new(),
+            },
+            /*had_modal_or_popup*/ false,
+        );
+        let Op::UserTurn {
+            items: manual_items,
+            input_source: manual_source,
+            ..
+        } = manual_ops.try_recv().expect("manual input")
+        else {
+            panic!("expected user turn");
+        };
+        assert_eq!(manual_items, items);
+        assert_eq!(manual_source, None);
     }
 }
 
@@ -205,8 +259,64 @@ async fn queued_question_answer_preserves_other_questions_on_delivery() {
 
     chat.input_queue.suppress_queue_autosend = false;
     assert!(chat.maybe_send_next_queued_input());
-    assert_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
+    assert_question_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
     assert_eq!(question_count(&chat), 1);
+}
+
+#[tokio::test]
+async fn rejected_plain_question_answer_and_manual_input_retry_separately_in_order() {
+    for answer_first in [false, true] {
+        let (mut chat, _rx, mut ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.on_task_started();
+        for answer in if answer_first {
+            [true, false, false]
+        } else {
+            [false, false, true]
+        } {
+            if answer {
+                chat.add_async_questions(&"x".repeat(1024), &[question("Which way?", None)]);
+                chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
+                chat.bottom_pane.handle_paste("answer".into());
+                chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+                assert_question_answer(ops.try_recv().unwrap(), "> Which way?\n\nanswer");
+            } else {
+                chat.submit_user_message("manual instruction".into());
+                let op = ops.try_recv().unwrap();
+                assert_matches!(
+                    &op,
+                    Op::UserTurn {
+                        input_source: None,
+                        ..
+                    }
+                );
+                assert_answer(op, "manual instruction");
+            }
+            assert!(chat.enqueue_rejected_steer());
+        }
+        chat.turn_lifecycle.finish();
+        chat.update_task_running_state();
+        for answer in [answer_first, !answer_first] {
+            assert!(chat.maybe_send_next_queued_input());
+            let op = ops.try_recv().unwrap();
+            if answer {
+                assert_question_answer(op, "> Which way?\n\nanswer");
+            } else {
+                assert_matches!(
+                    &op,
+                    Op::UserTurn {
+                        input_source: None,
+                        ..
+                    }
+                );
+                assert_answer(op, "manual instruction\nmanual instruction");
+            }
+            chat.on_task_started();
+            chat.turn_lifecycle.finish();
+            chat.update_task_running_state();
+        }
+        assert!(chat.input_queue.rejected_steers_queue.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -219,7 +329,7 @@ async fn recovered_question_answers_preserve_other_questions() {
         chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
         chat.bottom_pane.handle_paste("answer".into());
         chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-        assert_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
+        assert_question_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
         assert_eq!(question_count(&chat), 1);
         chat.add_async_questions("late", &[question("Late?", /*options*/ None)]);
 
@@ -237,7 +347,7 @@ async fn recovered_question_answers_preserve_other_questions() {
             chat.update_task_running_state();
         }
         assert!(chat.maybe_send_next_queued_input());
-        assert_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
+        assert_question_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
         assert_eq!(question_count(&chat), 2);
     }
 }
@@ -328,7 +438,7 @@ async fn reconnect_preserves_buffered_question_answer_source() {
     chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::ALT));
     chat.bottom_pane.handle_paste("answer".into());
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-    assert_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
+    assert_question_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
     assert_eq!(question_count(&chat), 1);
     chat.pause_for_disconnect();
     let state = chat.capture_thread_input_state();
@@ -348,7 +458,7 @@ async fn reconnect_preserves_buffered_question_answer_source() {
     // Recovered input stays paused until the user elects to retry it.
     restored.input_queue.recovered_queue = false;
     assert!(restored.maybe_send_next_queued_input());
-    assert_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
+    assert_question_answer(op_rx.try_recv().unwrap(), "> Which way?\n\nanswer");
     assert_eq!(question_count(&restored), 1);
 }
 
@@ -680,6 +790,10 @@ async fn question_queue_key_does_not_steer_the_running_turn() {
     chat.handle_key_event(repeat);
     assert_eq!(question_count(&chat), 1);
     assert!(ops.try_recv().is_err());
+    chat.turn_lifecycle.finish();
+    chat.update_task_running_state();
+    assert!(chat.maybe_send_next_queued_input());
+    assert_question_answer(ops.try_recv().unwrap(), "> First?\n\nlater");
 }
 
 #[tokio::test]
@@ -826,6 +940,17 @@ async fn single_question_spacing_with_working_status() {
     assert_eq!(rows[question + 2].trim(), "A typed answer");
     assert!(rows[question + 3].is_empty());
     insta::assert_snapshot!("single_question_working_spacing", rendered);
+}
+
+fn assert_question_answer(op: Op, expected: &str) {
+    assert_matches!(
+        &op,
+        Op::UserTurn {
+            input_source: Some(TurnInputSource::AsyncQuestionAnswer),
+            ..
+        }
+    );
+    assert_answer(op, expected);
 }
 
 fn assert_answer(op: Op, expected: &str) {

@@ -1,9 +1,94 @@
 use super::*;
 use codex_app_server_client::AppServerClient;
+use codex_app_server_client::CloudOperation;
+use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::TurnInputSource;
 use codex_config::LoaderOverrides;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use crossterm::event::KeyCode;
 use pretty_assertions::assert_eq;
+
+#[tokio::test]
+async fn async_answer_source_reaches_steer_and_fallback_start() -> Result<()> {
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let thread_id = ThreadId::new();
+    app.chat_widget
+        .handle_thread_session_quiet(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.ensure_thread_channel(thread_id)
+        .store
+        .lock()
+        .await
+        .set_active_turn_id("cached-turn".to_string());
+    let source = Some(TurnInputSource::AsyncQuestionAnswer);
+    let op = AppCommand::user_turn(
+        "user",
+        source,
+        "answer-id".into(),
+        vec![UserInput::Text {
+            text: "answer".into(),
+            text_elements: Vec::new(),
+        }],
+        app.config.cwd.to_path_buf(),
+        AskForApproval::Never,
+        None,
+        "gpt-test".into(),
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let (client, mut commands, _events) =
+        codex_app_server_client::CloudClient::channel(/*capacity*/ 1);
+    let mut server = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        AppServerClient::Cloud(client),
+        crate::app_server_session::ThreadParamsMode::Cloud,
+    );
+    let (result, ()) = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        tokio::join!(
+            user_turn_submission::try_submit_user_turn(&mut app, &mut server, thread_id, &op),
+            async {
+                let command = commands.recv().await.expect("turn/steer request");
+                let CloudOperation::Request(request) = command.operation else {
+                    panic!("expected request");
+                };
+                let ClientRequest::TurnSteer { params, .. } = *request else {
+                    panic!("expected turn/steer");
+                };
+                assert_eq!(params.input_source, source);
+                command
+                    .response
+                    .send(Ok(Err(JSONRPCErrorError {
+                        code: -32602,
+                        data: None,
+                        message: "no active turn to steer".to_string(),
+                    })))
+                    .expect("steer is waiting for its response");
+
+                let command = commands.recv().await.expect("fallback turn/start request");
+                let CloudOperation::Request(request) = command.operation else {
+                    panic!("expected request");
+                };
+                let ClientRequest::TurnStart { params, .. } = *request else {
+                    panic!("expected turn/start");
+                };
+                assert_eq!(params.input_source, source);
+                command
+                    .response
+                    .send(Ok(Err(JSONRPCErrorError {
+                        code: -32602,
+                        data: None,
+                        message: "stop after recording request".to_string(),
+                    })))
+                    .expect("start is waiting for its response");
+            }
+        )
+    })
+    .await?;
+    assert!(result.is_err(), "recording deliberately ends with an error");
+    Ok(())
+}
 
 // Exercise real app-event dispatch with navigation queued ahead of the confirmed release.
 async fn picker_release_stays_with_origin(offscreen_confirmation: bool) -> Result<()> {

@@ -966,6 +966,7 @@ async fn mcp_tool_discovery_in_same_turn(tool_mode: ToolMode) -> Result<()> {
     Ok(())
 }
 
+// Merge-safety anchor: async question answers must not interrupt a streamed assistant message when instant interrupt is enabled.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn astra_asks_an_async_question_and_receives_the_answer_while_working() -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -993,6 +994,8 @@ async fn astra_asks_an_async_question_and_receives_the_answer_while_working() ->
     });
     let catalog_parameters = parameters.to_string();
     let (release_continuation, continuation_gate) = oneshot::channel();
+    let mut working_start = ev_message_item_added("working", "");
+    working_start["item"]["phase"] = json!("commentary");
     let mut working_message = ev_assistant_message("working", "I drafted a short launch update.");
     working_message["item"]["phase"] = json!("commentary");
     let (streaming, _completions) = start_streaming_sse_server(vec![
@@ -1012,11 +1015,19 @@ async fn astra_asks_an_async_question_and_receives_the_answer_while_working() ->
         vec![
             StreamingSseChunk {
                 gate: None,
-                body: sse(vec![ev_response_created("working-response"), working_message]),
+                body: sse(vec![
+                    ev_response_created("working-response"),
+                    working_start,
+                    ev_output_text_delta("I drafted a short "),
+                ]),
             },
             StreamingSseChunk {
                 gate: Some(continuation_gate),
-                body: sse(vec![ev_completed("working-response")]),
+                body: sse(vec![
+                    ev_output_text_delta("launch update."),
+                    working_message,
+                    ev_completed("working-response"),
+                ]),
             },
         ],
         vec![StreamingSseChunk {
@@ -1062,6 +1073,11 @@ async fn astra_asks_an_async_question_and_receives_the_answer_while_working() ->
                 ..Default::default()
             });
             config.model_provider.base_url = Some(base_url);
+            config.model_provider.supports_websockets = false;
+            config
+                .features
+                .enable(Feature::InstantInterrupt)
+                .expect("enable instant interrupt");
             // The gated mock records raw request bodies for the shared snapshot renderer.
             config
                 .features
@@ -1070,6 +1086,13 @@ async fn astra_asks_an_async_question_and_receives_the_answer_while_working() ->
         })
         .build_with_auto_env(&config_server)
         .await?;
+    assert!(
+        test.codex
+            .config()
+            .await
+            .features
+            .enabled(Feature::InstantInterrupt)
+    );
 
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![text(
@@ -1093,8 +1116,10 @@ async fn astra_asks_an_async_question_and_receives_the_answer_while_working() ->
     )
     .await?;
     wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::ItemCompleted(event)
-            if matches!(&event.item, TurnItem::AgentMessage(message) if message.id == "working"))
+        matches!(event, EventMsg::AgentMessageContentDelta(delta)
+            if delta.turn_id == turn_id
+                && delta.item_id == "working"
+                && delta.delta == "I drafted a short ")
     })
     .await;
 
@@ -1102,14 +1127,83 @@ async fn astra_asks_an_async_question_and_receives_the_answer_while_working() ->
     let answer = AnsweredQuestion::new(&question_id, question, "Customers")
         .render()
         .expect_text();
-    test.codex
-        .steer_turn(TurnInputRequest::user_input(vec![text(&answer)]), turn_id)
-        .await?;
+    let accepted = tokio::time::timeout(
+        Duration::from_secs(10),
+        test.codex.steer_turn(
+            TurnInputRequest::user_input(vec![text(&answer)]).with_input_source(Some(
+                codex_protocol::turn_input::TurnInputSource::AsyncQuestionAnswer,
+            )),
+            turn_id.clone(),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        accepted,
+        codex_core::SteerSubmission::Steered {
+            turn_id: turn_id.clone(),
+        }
+    );
+    assert_eq!(streaming.requests().await.len(), 2);
     release_continuation.send(()).expect("release continuation");
     wait_for_event(&test.codex, |event| {
-        matches!(event, EventMsg::TurnComplete(_))
+        matches!(event, EventMsg::AgentMessageContentDelta(delta)
+            if delta.turn_id == turn_id
+                && delta.item_id == "working"
+                && delta.delta == "launch update.")
     })
     .await;
+    let completed = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnComplete(completed) => Some(completed.clone()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(completed.turn_id, turn_id);
+    assert!(
+        completed.error.is_none(),
+        "turn failed: {:?}",
+        completed.error
+    );
+
+    test.codex.flush_rollout().await?;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    let items = history
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::ResponseItem(envelope) => Some(&envelope.item),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let working = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| item.id().is_some_and(|id| id.as_str() == "working"))
+        .collect::<Vec<_>>();
+    assert_eq!(working.len(), 1);
+    let (working_position, working_item) = working[0];
+    assert!(
+        matches!(working_item, ResponseItem::Message { role, content, .. }
+        if role == "assistant"
+            && matches!(content.as_slice(), [ContentItem::OutputText { text, .. }]
+                if text == "I drafted a short launch update."))
+    );
+    assert_eq!(working_item.turn_id(), Some(turn_id.as_str()));
+
+    let answers = items
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            matches!(item, ResponseItem::Message { role, content, .. }
+            if role == "user"
+                && matches!(content.as_slice(), [ContentItem::InputText { text }]
+                    if text == &answer))
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(answers.len(), 1);
+    let (answer_position, answer_item) = answers[0];
+    assert_eq!(answer_item.turn_id(), Some(turn_id.as_str()));
+    assert!(working_position < answer_position);
+
     test.submit_turn("Now give it an email subject.").await?;
 
     let requests = streaming
@@ -1118,6 +1212,22 @@ async fn astra_asks_an_async_question_and_receives_the_answer_while_working() ->
         .iter()
         .map(|body| serde_json::from_slice(body))
         .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[1]["client_metadata"]["turn_id"], turn_id);
+    assert_eq!(requests[2]["client_metadata"]["turn_id"], turn_id);
+    let next_input = requests[2]["input"].as_array().expect("next request input");
+    let relevant_messages = next_input
+        .iter()
+        .filter(|item| {
+            (item["role"] == "assistant"
+                && item["content"]
+                    == json!([{"type": "output_text", "text": "I drafted a short launch update."}]))
+                || (item["role"] == "user"
+                    && item["content"] == json!([{"type": "input_text", "text": &answer}]))
+        })
+        .map(|item| item["role"].as_str().expect("message role"))
+        .collect::<Vec<_>>();
+    assert_eq!(relevant_messages, ["assistant", "user"]);
     // Merge-safety anchor: named Astra retains full Responses; its direct async-question tool is a flat top-level function, not a namespace child or Lite positional declaration.
     for request in &requests {
         let tool = request["tools"]

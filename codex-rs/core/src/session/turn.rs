@@ -423,7 +423,7 @@ pub(crate) async fn run_turn(
     // Pending input is drained into history before building the next model request.
     // However, we defer that drain until after sampling in two cases:
     // 1. At the start of a turn, so the fresh turn input in `input` gets sampled first.
-    // 2. After auto-compact, while a model/tool continuation is pending.
+    // 2. After auto-compact, while a model/tool continuation is pending and no async answer is queued.
 
     let mut next_step_context = Some(first_step_context);
     loop {
@@ -660,13 +660,20 @@ pub(crate) async fn run_turn(
                             if run_pending_session_start_hooks(&sess, &turn_context).await {
                                 return Ok(None);
                             }
-                            // After a signaled step, drain the steer even if compaction
-                            // leaves the estimated context above the token limit.
+                            // After a signaled step, drain the steer even if compaction leaves the estimated context above the token limit.
+                            // Merge-safety anchor: after compaction, deliver an already queued async answer before the first ordinary continuation, without cancelling the completed step.
                             can_drain_pending_input = !model_needs_follow_up
                                 || step_context
                                     .preempt
                                     .as_ref()
-                                    .is_some_and(CancellationToken::is_cancelled);
+                                    .is_some_and(CancellationToken::is_cancelled)
+                                || sess
+                                    .input_queue
+                                    .has_pending_async_question_answer(
+                                        &sess.active_turn,
+                                        &turn_context.sub_id,
+                                    )
+                                    .await;
                             continue;
                         }
                         Ok(false) => {}

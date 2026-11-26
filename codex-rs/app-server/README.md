@@ -208,6 +208,13 @@ discovery finds no project-root marker, Git checkout, or project-local `.codex`
 directory. Starting a task there does not preapprove project configuration added
 later. Existing trust decisions and permission checks for projects are unchanged.
 
+<!-- Merge-safety anchor: async question answers retain their delivery source across both turn submission methods. -->
+# Asynchronous question answers
+
+A client answering a `request_user_input_async` question can set `inputSource: "asyncQuestionAnswer"` on `turn/start` or `turn/steer`. When a turn is active, the answer is accepted as human input without the answer itself interrupting the current model response. The response finishes and is recorded before the answer is included in the next ordinary model step of the same turn, even if there is no further tool call. An independent interrupt, cancellation, or failure can still prevent this.
+
+When idle, `turn/start` uses its ordinary start path; `turn/steer` still requires the expected active turn. Omit the field or use `null` for ordinary input; unknown values are rejected. This is a delivery hint, not proof of human authorization, a generic priority control, or turn or provider metadata. It has no effect on tool output.
+
 <!-- Merge-safety anchor: native code review remains retired rather than restoring the review runtime. -->
 # Native code review
 

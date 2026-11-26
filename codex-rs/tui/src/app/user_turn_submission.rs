@@ -10,8 +10,10 @@ pub(super) async fn try_submit_user_turn(
     thread_id: ThreadId,
     op: &AppCommand,
 ) -> Result<bool> {
+    // Merge-safety anchor: keep the input source through steer retries and the fallback start.
     let AppCommand::UserTurn {
         turn_trigger,
+        input_source,
         client_user_message_id,
         items,
         cwd,
@@ -39,6 +41,7 @@ pub(super) async fn try_submit_user_turn(
                 .turn_steer(
                     thread_id,
                     steer_turn_id.clone(),
+                    *input_source,
                     client_user_message_id.clone(),
                     items.to_vec(),
                 )
@@ -159,6 +162,7 @@ pub(super) async fn try_submit_user_turn(
         .turn_start(
             thread_id,
             turn_trigger,
+            *input_source,
             client_user_message_id.clone(),
             items.to_vec(),
             cwd.clone(),
