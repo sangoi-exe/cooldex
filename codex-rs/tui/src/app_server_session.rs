@@ -1770,6 +1770,7 @@ impl AppServerSession {
                 request_id,
                 params: TurnSteerParams {
                     thread_id: thread_id.to_string(),
+                    // Merge-safety anchor: retain the async-answer hint alongside the expected turn ID.
                     input_source,
                     client_user_message_id: Some(client_user_message_id),
                     input: items,
