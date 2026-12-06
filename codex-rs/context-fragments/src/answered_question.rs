@@ -14,6 +14,12 @@ pub struct AnsweredQuestion<'a> {
 }
 
 impl<'a> AnsweredQuestion<'a> {
+    // Merge-safety anchor: TUI and the WhatsApp channel must identify the same asynchronous question.
+    /// Stable identity shared by clients answering the same asynchronous question.
+    pub fn question_id(message_id: &str, index: usize) -> String {
+        serde_json::json!(["request_user_input_async", message_id, index]).to_string()
+    }
+
     pub fn new(question_id: &'a str, question: &str, answer: &'a str) -> Self {
         let end = question.floor_char_boundary(question.len().min(512));
         Self {

@@ -121,6 +121,8 @@ members = [
     "windows-sandbox-service",
     "worktree",
     "workload-identity",
+    # Merge-safety anchor: the lane-owned WhatsApp service ships as part of the native workspace.
+    "wpp-server",
     "utils/absolute-path",
     "utils/audio",
     "utils/path-uri",
@@ -323,6 +325,7 @@ codex-utils-redacted-string = { path = "utils/redacted-string" }
 codex-utils-rustls-provider = { path = "utils/rustls-provider" }
 codex-utils-sandbox-summary = { path = "utils/sandbox-summary" }
 codex-worktree = { path = "worktree" }
+codex-wpp-server = { path = "wpp-server" }
 codex-utils-sleep-inhibitor = { path = "utils/sleep-inhibitor" }
 codex-utils-stream-parser = { path = "utils/stream-parser" }
 codex-utils-string = { path = "utils/string" }

@@ -84,6 +84,21 @@ fn update(input: &str, lower: &[toml::Value]) -> anyhow::Result<String> {
     update_global_config(input, &stack(lower)?, &base_user_file()?)
 }
 
+#[test]
+fn update_does_not_enable_the_personal_whatsapp_channel() -> anyhow::Result<()> {
+    let output = update("", &[])?;
+    let config: ConfigToml = toml::from_str(&output)?;
+    assert!(config.whatsapp.is_none());
+
+    let input = "[whatsapp]\ntarget_number = '+15551234567'\nchromium_path = '/usr/bin/chromium'\n";
+    let output = update(input, &[])?;
+    let config: ConfigToml = toml::from_str(&output)?;
+    let channel = config.whatsapp.expect("existing channel settings");
+    assert_eq!(channel.target_number.as_deref(), Some("+15551234567"));
+    assert!(!channel.include_subagent_messages);
+    Ok(())
+}
+
 fn merge_sources(lower: &[toml::Value], main: &toml::Value) -> anyhow::Result<toml::Value> {
     Ok(merge_global_layers(&stack(lower)?, &base_user_file()?, main)?.0)
 }

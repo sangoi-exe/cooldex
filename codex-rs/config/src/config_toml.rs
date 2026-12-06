@@ -31,6 +31,7 @@ use crate::types::ToolSuggestConfig;
 use crate::types::Tui;
 use crate::types::UriBasedFileOpener;
 use crate::types::WindowsToml;
+use crate::whatsapp::WhatsAppToml;
 use codex_features::FeaturesToml;
 use codex_model_provider_info::AMAZON_BEDROCK_PROVIDER_ID;
 use codex_model_provider_info::AMAZON_BEDROCK_RUNTIME_PROVIDER_ID;
@@ -152,6 +153,10 @@ pub struct FeatureToggleToml {
 #[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct ConfigToml {
+    // Merge-safety anchor: the WhatsApp channel reads only the base user layer, not effective merged config.
+    /// Optional personal WhatsApp channel; only the base user config is authoritative.
+    pub whatsapp: Option<WhatsAppToml>,
+
     /// Optional override of model selection.
     pub model: Option<String>,
     // Merge-safety anchor: the native review model and Plan-mode effort are not typed configuration.

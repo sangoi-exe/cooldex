@@ -1,0 +1,364 @@
+use super::*;
+use codex_protocol::items::AgentMessageItem;
+use codex_protocol::items::AsyncUserInputQuestion;
+use codex_protocol::items::ReasoningItem;
+use codex_protocol::models::MessagePhase;
+use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
+use codex_protocol::user_input::UserInput;
+use codex_wpp_server::QuestionRef;
+use pretty_assertions::assert_eq;
+
+fn message(phase: Option<MessagePhase>) -> TurnItem {
+    TurnItem::AgentMessage(AgentMessageItem {
+        id: "item-a".into(),
+        content: vec![AgentMessageContent::Text {
+            text: "assistant text".into(),
+        }],
+        phase,
+        memory_citation: None,
+        delivery: None,
+        questions: None,
+    })
+}
+
+fn attached_thread() -> ExtensionData {
+    let thread = ExtensionData::new("thread-a");
+    thread.insert(ThreadPublication {
+        sender: "Lead · workspace".into(),
+    });
+    thread
+}
+
+fn answer() -> Answer {
+    Answer {
+        thread_id: "thread-a".into(),
+        turn_id: "turn-a".into(),
+        item_id: "item-a".into(),
+        question: None,
+        text: "  human reply  ".into(),
+        whatsapp_id: "wa-reply-id".into(),
+    }
+}
+
+#[test]
+fn source_filter_uses_spawn_and_thread_classification() {
+    let child = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: ThreadId::new(),
+        depth: 1,
+        agent_path: None,
+        agent_nickname: Some("researcher".into()),
+        agent_role: Some("scout".into()),
+    });
+    assert_eq!(
+        eligible_source(&SessionSource::Unknown, None, false),
+        Some(Source::Lead)
+    );
+    assert_eq!(
+        eligible_source(&SessionSource::Cli, Some(&ThreadSource::User), false),
+        Some(Source::Lead)
+    );
+    assert_eq!(
+        eligible_source(&child, Some(&ThreadSource::Subagent), false),
+        None
+    );
+    let source = eligible_source(&child, Some(&ThreadSource::Subagent), true).unwrap();
+    assert_eq!(
+        sender_label(&source, Path::new("/home/me/my-repo"), "thread-1"),
+        "Agent researcher (scout) · my-repo · thread-1"
+    );
+    assert_eq!(
+        eligible_source(
+            &SessionSource::SubAgent(SubAgentSource::Compact),
+            None,
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        eligible_source(
+            &SessionSource::SubAgent(SubAgentSource::Other("internal".into())),
+            None,
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        eligible_source(
+            &SessionSource::Cli,
+            Some(&ThreadSource::Feature("thread_title".into())),
+            true
+        ),
+        None
+    );
+    assert_eq!(
+        eligible_source(&SessionSource::Unknown, Some(&ThreadSource::Subagent), true),
+        None
+    );
+    assert_eq!(
+        eligible_source(
+            &SessionSource::Internal(
+                codex_protocol::protocol::InternalSessionSource::MemoryConsolidation
+            ),
+            None,
+            true,
+        ),
+        None
+    );
+}
+
+#[test]
+fn all_completed_assistant_phases_are_selected_but_other_items_are_not() {
+    let thread = attached_thread();
+    let turn = ExtensionData::new("turn-a");
+    for phase in [
+        None,
+        Some(MessagePhase::Commentary),
+        Some(MessagePhase::PartialAnswer),
+        Some(MessagePhase::FinalAnswer),
+    ] {
+        assert_eq!(
+            messages_for_item(&thread, &turn, &message(phase)),
+            vec![Message {
+                thread_id: "thread-a".into(),
+                turn_id: "turn-a".into(),
+                item_id: "item-a".into(),
+                sender: "Lead · workspace".into(),
+                body: MessageBody::Text("assistant text".into()),
+            }]
+        );
+    }
+    let reasoning = TurnItem::Reasoning(ReasoningItem {
+        id: "r".into(),
+        summary_text: vec!["secret".into()],
+        raw_content: vec![],
+    });
+    assert!(messages_for_item(&thread, &turn, &reasoning).is_empty());
+    assert!(messages_for_item(&ExtensionData::new("excluded"), &turn, &message(None)).is_empty());
+    let mut empty = message(None);
+    let TurnItem::AgentMessage(item) = &mut empty else {
+        unreachable!()
+    };
+    item.content = vec![AgentMessageContent::Text {
+        text: String::new(),
+    }];
+    assert!(messages_for_item(&thread, &turn, &empty).is_empty());
+    let TurnItem::AgentMessage(item) = &mut empty else {
+        unreachable!()
+    };
+    item.content = vec![AgentMessageContent::Text {
+        text: " ".to_string(),
+    }];
+    assert_eq!(
+        messages_for_item(&thread, &turn, &empty)[0].body,
+        MessageBody::Text(" ".into())
+    );
+}
+
+#[test]
+fn question_items_publish_one_quote_each_without_flattened_message() {
+    let thread = attached_thread();
+    let turn = ExtensionData::new("turn-a");
+    let mut value = message(Some(MessagePhase::FinalAnswer));
+    let TurnItem::AgentMessage(item) = &mut value else {
+        unreachable!()
+    };
+    item.questions = Some(vec![
+        AsyncUserInputQuestion {
+            title: "First?".into(),
+            options: Some(vec!["Yes".into(), "No".into()]),
+        },
+        AsyncUserInputQuestion {
+            title: "Second?".into(),
+            options: None,
+        },
+    ]);
+    let actual = messages_for_item(&thread, &turn, &value);
+    assert_eq!(actual.len(), 2);
+    assert_eq!(
+        actual[0].body,
+        MessageBody::Question {
+            index: 0,
+            title: "First?".into(),
+            options: vec!["Yes".into(), "No".into()]
+        }
+    );
+    assert_eq!(
+        actual[1].body,
+        MessageBody::Question {
+            index: 1,
+            title: "Second?".into(),
+            options: vec![]
+        }
+    );
+    assert!(
+        actual
+            .iter()
+            .all(|message| message.item_id == "item-a" && message.turn_id == "turn-a")
+    );
+}
+
+#[test]
+fn quoted_question_uses_tui_identity_and_human_input_source() {
+    let mut answer = answer();
+    answer.question = Some(QuestionRef {
+        index: 1,
+        title: "Choose?".into(),
+    });
+    let request = answer_request(&answer).unwrap();
+    assert_eq!(
+        request.input_source,
+        Some(TurnInputSource::AsyncQuestionAnswer)
+    );
+    let TurnInput::UserInput { content, client_id } = request.input else {
+        panic!("expected user input")
+    };
+    assert_eq!(client_id.as_deref(), Some("wa-reply-id"));
+    let [UserInput::Text { text, .. }] = content.as_slice() else {
+        panic!("expected text")
+    };
+    let json = text
+        .strip_prefix("<send_user_message_question_reply>\n")
+        .unwrap()
+        .strip_suffix("\n</send_user_message_question_reply>")
+        .unwrap();
+    let replies: serde_json::Value = serde_json::from_str(json).unwrap();
+    assert_eq!(
+        replies,
+        serde_json::json!([{
+            "answer": "human reply", "question": "Choose?",
+            "questionItemId": "[\"request_user_input_async\",\"item-a\",1]",
+        }])
+    );
+}
+
+#[test]
+fn plain_quote_is_ordinary_input_and_rendered_input_limit_is_enforced() {
+    let mut answer = answer();
+    let request = answer_request(&answer).unwrap();
+    assert_eq!(request.input_source, None);
+    let TurnInput::UserInput { content, .. } = request.input else {
+        panic!("expected user input")
+    };
+    assert!(matches!(&content[..], [UserInput::Text { text, .. }] if text == "  human reply  "));
+    answer.text = "a".repeat(MAX_USER_INPUT_TEXT_CHARS + 1);
+    assert!(answer_request(&answer).is_err());
+    answer.text = "a".repeat(MAX_USER_INPUT_TEXT_CHARS);
+    answer.question = Some(QuestionRef {
+        index: 0,
+        title: "Question?".into(),
+    });
+    assert!(
+        answer_request(&answer).is_err(),
+        "rendered envelope counts toward the native limit"
+    );
+    answer.text = " \n ".into();
+    assert!(answer_request(&answer).is_err());
+}
+
+#[derive(Default)]
+struct StartupGate {
+    entered: tokio::sync::Notify,
+    release: tokio::sync::Notify,
+}
+
+impl TurnLifecycleContributor for StartupGate {
+    fn turn_start_phase(&self, _: &ExtensionData) -> codex_extension_api::TurnStartPhase {
+        codex_extension_api::TurnStartPhase::RegularTaskStart
+    }
+
+    fn on_turn_start<'a>(
+        &'a self,
+        _: codex_extension_api::TurnStartInput<'a>,
+    ) -> ExtensionFuture<'a, ()> {
+        Box::pin(async move {
+            self.entered.notify_one();
+            self.release.notified().await;
+        })
+    }
+}
+
+#[tokio::test]
+async fn reply_admission_starts_only_when_idle_and_rejects_a_different_active_turn()
+-> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let gate = Arc::new(StartupGate::default());
+    let mut registry = codex_extension_api::ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(gate.clone());
+    let server = app_test_support::create_mock_responses_server_repeating_assistant("Done").await;
+    let test = core_test_support::test_codex::test_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .build_with_auto_env(&server)
+        .await?;
+    let manager = Arc::downgrade(&test.thread_manager);
+    let config_manager =
+        ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf());
+    let admission = TurnAdmission::default();
+    let mut first = answer();
+    first.thread_id = test.session_configured.thread_id.to_string();
+    first.turn_id = "already-finished-turn".into();
+    first.text = "idle reply".into();
+    admit_answer(
+        manager.clone(),
+        config_manager.clone(),
+        admission.clone(),
+        first.clone(),
+    )
+    .await?;
+    tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified()).await?;
+    let active_turn = test.codex.installed_turn_id().await.expect("active turn");
+    let mut mismatch = first.clone();
+    mismatch.text = "wrong turn".into();
+    assert!(
+        admit_answer(
+            manager.clone(),
+            config_manager.clone(),
+            admission.clone(),
+            mismatch
+        )
+        .await
+        .is_err()
+    );
+    let mut steer = first;
+    steer.turn_id = active_turn.clone();
+    steer.text = "matched turn".into();
+    steer.whatsapp_id = "wa-second".into();
+    admit_answer(
+        manager.clone(),
+        config_manager.clone(),
+        admission.clone(),
+        steer,
+    )
+    .await?;
+    assert_eq!(
+        test.codex.installed_turn_id().await.as_deref(),
+        Some(active_turn.as_str())
+    );
+    admission.begin_drain();
+    let mut drained = answer();
+    drained.thread_id = test.session_configured.thread_id.to_string();
+    drained.turn_id = active_turn;
+    assert!(
+        admit_answer(manager, config_manager, admission, drained)
+            .await
+            .is_err()
+    );
+    gate.release.notify_one();
+    let messages = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut messages = Vec::new();
+        loop {
+            let event = test.codex.next_event().await?;
+            if let codex_protocol::protocol::EventMsg::UserMessage(message) = event.msg {
+                messages.push(message.message);
+                if messages.iter().any(|text| text == "idle reply")
+                    && messages.iter().any(|text| text == "matched turn")
+                {
+                    return anyhow::Ok(messages);
+                }
+            }
+        }
+    })
+    .await??;
+    assert!(!messages.iter().any(|text| text == "wrong turn"));
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
+}

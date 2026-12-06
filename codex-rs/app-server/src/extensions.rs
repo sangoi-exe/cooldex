@@ -47,6 +47,8 @@ pub(crate) struct ThreadExtensionDependencies {
     /// Process-scoped queue shared by idle dispatch and app-server requests.
     pub(crate) queue_service: Option<Arc<QueuedItemService>>,
     pub(crate) turn_start_admission: Option<Arc<dyn TurnStartAdmission>>,
+    #[cfg(target_os = "linux")]
+    pub(crate) whatsapp: Option<Arc<crate::whatsapp::WhatsApp>>,
 }
 
 pub(crate) fn thread_extensions(
@@ -68,8 +70,16 @@ pub(crate) fn thread_extensions(
         http_client_factory,
         queue_service,
         turn_start_admission,
+        #[cfg(target_os = "linux")]
+        whatsapp,
     } = dependencies;
     let mut builder = ExtensionRegistryBuilder::<Config>::with_event_sink(Arc::clone(&event_sink));
+    // Merge-safety anchor: WhatsApp observes the existing lifecycle and does not add or alter public RPCs.
+    #[cfg(target_os = "linux")]
+    if let Some(whatsapp) = whatsapp {
+        builder.thread_lifecycle_contributor(whatsapp.clone());
+        builder.turn_lifecycle_contributor(whatsapp);
+    }
     if config
         .features
         .enabled(codex_features::Feature::MultiEnvCopyFile)

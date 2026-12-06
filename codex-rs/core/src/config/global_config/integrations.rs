@@ -51,6 +51,7 @@ const ROOTS: &[&str] = &[
     "skills",
     "tool_suggest",
     "tools",
+    "whatsapp",
     "windows",
 ];
 
@@ -334,6 +335,18 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
         ["tools", "web_search", "location", "timezone"] => commented(
             "America/New_York",
             "Omission does not provide an explicit search timezone.",
+        )?,
+        ["whatsapp", "target_number"] => commented(
+            "+15551234567",
+            "The personal channel is disabled until the base user config explicitly supplies a target and Chromium path.",
+        )?,
+        ["whatsapp", "chromium_path"] => commented(
+            "/usr/bin/chromium",
+            "The personal channel requires an explicitly configured absolute Chromium path.",
+        )?,
+        ["whatsapp", "include_subagent_messages"] => commented(
+            false,
+            "Spawned agents' assistant text is not mirrored unless explicitly enabled in the base user config.",
         )?,
         ["windows", "allow_mxc"] => active(true)?,
         ["windows", "sandbox"] => commented(

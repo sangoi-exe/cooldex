@@ -147,6 +147,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-websocket-auth": "websocket-auth",
             "codex-windows-sandbox": "windows-sandbox-rs",
             "codex-windows-sandbox-service": "windows-sandbox-service",
+            "codex-wpp-server": "wpp-server",
             "codex-workload-identity": "workload-identity",
             "codex-worktree": "worktree",
         }
@@ -177,6 +178,7 @@ class CargoValidateTests(unittest.TestCase):
                                 "codex-utils-critical-path",
                                 "codex-utils-sleep-inhibitor",
                                 "codex-utils-stream-parser",
+                                "codex-wpp-server",
                             },
                         }
                     ],
@@ -1612,6 +1614,7 @@ class CargoValidateTests(unittest.TestCase):
                 "codex-rs/plugin-host/tests/process.rs",
                 "codex-rs/uds/Cargo.toml",
                 "codex-rs/linux-sandbox/Cargo.toml",
+                "codex-rs/wpp-server/src/browser/adapter.js",
                 "scripts/cargo-validate.py",
                 "scripts/cargo-guard.sh",
                 "scripts/codex_package/v8.py",
@@ -1625,6 +1628,7 @@ class CargoValidateTests(unittest.TestCase):
             ),
             ("codex-plugin-host", "test(=another_plugin_case)"),
             ("codex-linux-sandbox", "test(=sandbox_case)"),
+            ("codex-wpp-server", "test(=wpp_case)"),
         )
         plan = self.plan_json(
             *file_args,
@@ -1697,7 +1701,12 @@ class CargoValidateTests(unittest.TestCase):
                 os.environ.get("RUST_MIN_STACK") or "8388608",
                 command["env"]["RUST_MIN_STACK"],
             )
-        for package in ("codex-plugin-host", "codex-uds", "codex-linux-sandbox"):
+        for package in (
+            "codex-plugin-host",
+            "codex-uds",
+            "codex-linux-sandbox",
+            "codex-wpp-server",
+        ):
             for cargo_args in (
                 ["check", "-p", package],
                 ["check", "-p", package, "--tests"],
@@ -1736,12 +1745,21 @@ class CargoValidateTests(unittest.TestCase):
             " & (test(=portable_case))", native["argv"][native["argv"].index("-E") + 1]
         )
         self.assertNotIn("codex-linux-sandbox", native["argv"])
+        self.assertNotIn("codex-wpp-server", native["argv"])
 
     def test_wsl_and_python_focus_do_not_require_or_activate_native(self) -> None:
         for file_args, focus in (
             (
                 ("--file", "codex-rs/linux-sandbox/Cargo.toml"),
                 ("--wsl-test-filter", "codex-linux-sandbox", "test(=sandbox_case)"),
+            ),
+            (
+                ("--file", "codex-rs/app-server/src/whatsapp.rs"),
+                ("--wsl-test-filter", "codex-app-server", "test(=whatsapp_case)"),
+            ),
+            (
+                ("--file", "codex-rs/app-server/src/whatsapp/tests.rs"),
+                ("--wsl-test-filter", "codex-app-server", "test(=whatsapp_case)"),
             ),
             (
                 ("--file", "scripts/cargo-validate.py"),
@@ -1760,6 +1778,108 @@ class CargoValidateTests(unittest.TestCase):
                 self.assertTrue(
                     any("caller-selected" in warning for warning in plan["warnings"])
                 )
+                if focus[0] == "--wsl-test-filter":
+                    self.assertIn(
+                        [
+                            "./scripts/cargo-guard.sh",
+                            "cargo",
+                            "nextest",
+                            "run",
+                            "-p",
+                            focus[1],
+                            "--profile",
+                            "local-safe",
+                            "-E",
+                            focus[2],
+                            "--no-tests",
+                            "fail",
+                            "--build-jobs",
+                            "1",
+                            "--test-threads",
+                            "1",
+                        ],
+                        self.command_lines(plan),
+                    )
+
+        unrelated = self.plan_json(
+            "--file", "codex-rs/app-server/src/message_processor.rs", "--mode", "standard"
+        )
+        self.assertTrue(
+            any(command["platform"] == "windows" for command in unrelated["commands"])
+        )
+        self.assertNotIn(
+            [
+                "./scripts/cargo-guard.sh",
+                "cargo",
+                "test",
+                "-p",
+                "codex-app-server",
+                "--no-fail-fast",
+            ],
+            self.command_lines(unrelated),
+        )
+
+    def test_wpp_paths_select_wsl_runtime_and_not_windows_tests(self) -> None:
+        for file_path in (
+            "codex-rs/wpp-server/src/lib.rs",
+            "codex-rs/wpp-server/src/browser/adapter.js",
+            "codex-rs/wpp-server/Cargo.toml",
+            "codex-rs/wpp-server/BUILD.bazel",
+        ):
+            with self.subTest(file_path=file_path):
+                plan = self.plan_json(
+                    "--file",
+                    file_path,
+                    "--mode",
+                    "strict",
+                    "--wsl-test-filter",
+                    "codex-wpp-server",
+                    "test(=wpp_case)",
+                )
+                self.assertEqual(["codex-wpp-server"], plan["selected_packages"])
+                commands = self.command_lines(plan)
+                for cargo_args in (
+                    ["check", "-p", "codex-wpp-server"],
+                    ["check", "-p", "codex-wpp-server", "--tests"],
+                    ["test", "-p", "codex-wpp-server", "--no-run"],
+                    [
+                        "nextest",
+                        "run",
+                        "-p",
+                        "codex-wpp-server",
+                        "--profile",
+                        "local-safe",
+                        "-E",
+                        "test(=wpp_case)",
+                        "--no-tests",
+                        "fail",
+                        "--build-jobs",
+                        "1",
+                        "--test-threads",
+                        "1",
+                    ],
+                ):
+                    self.assertIn(
+                        ["./scripts/cargo-guard.sh", "cargo", *cargo_args], commands
+                    )
+                self.assertFalse(
+                    any(
+                        command["platform"] == "windows"
+                        for command in plan["commands"]
+                    )
+                )
+                if file_path.endswith(("Cargo.toml", "BUILD.bazel")):
+                    self.assertIn(["just", "bazel-lock-check"], commands)
+
+        unfocused = self.plan_json(
+            "--file", "codex-rs/wpp-server/src/lib.rs", "--mode", "standard"
+        )
+        self.assertFalse(
+            any(
+                command["platform"] == "windows"
+                for command in unfocused["commands"]
+            )
+        )
 
     def test_native_only_focus_omits_mapped_wsl_and_configured_suites(self) -> None:
         plan = self.plan_json(
@@ -1831,6 +1951,11 @@ class CargoValidateTests(unittest.TestCase):
             (
                 ("--file", "codex-rs/core/Cargo.toml"),
                 ("--wsl-test-filter", "codex-core", "all()"),
+                "selected WSL runtime package",
+            ),
+            (
+                ("--file", "codex-rs/app-server/src/message_processor.rs"),
+                ("--wsl-test-filter", "codex-app-server", "all()"),
                 "selected WSL runtime package",
             ),
             (
@@ -4694,6 +4819,7 @@ class CargoValidateTests(unittest.TestCase):
         for excluded_package in (
             "codex-bwrap",
             "codex-linux-sandbox",
+            "codex-wpp-server",
             "codex-windows-sandbox-service",
         ):
             self.assertIn(("--exclude", excluded_package), argument_pairs)
@@ -5006,6 +5132,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-rs/responses-api-proxy/Cargo.toml",
             "codex-rs/uds/Cargo.toml",
             "codex-rs/linux-sandbox/Cargo.toml",
+            "codex-rs/wpp-server/Cargo.toml",
         )
         file_args = tuple(
             argument for file_path in files for argument in ("--file", file_path)
@@ -5026,6 +5153,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-responses-api-proxy",
             "codex-uds",
             "codex-linux-sandbox",
+            "codex-wpp-server",
         )
         wsl_runtime_packages = {
             "codex-diagnostics",
@@ -5035,6 +5163,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-responses-api-proxy",
             "codex-uds",
             "codex-linux-sandbox",
+            "codex-wpp-server",
         }
 
         for plan in plans.values():

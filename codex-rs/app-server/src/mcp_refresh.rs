@@ -565,6 +565,8 @@ enabled = false
                         http_client_factory: good_config.http_client_factory(),
                         queue_service: None,
                         turn_start_admission: None,
+                        #[cfg(target_os = "linux")]
+                        whatsapp: None,
                     },
                 ),
                 Arc::new(CodexHomeUserInstructionsProvider::new(

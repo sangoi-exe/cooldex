@@ -358,6 +358,23 @@ impl MessageProcessor {
         let turn_start_admission: Arc<dyn TurnStartAdmission> = Arc::new(turn_admission.clone());
         let extension_event_sink =
             app_server_extension_event_sink(outgoing.clone(), thread_state_manager.clone());
+        #[cfg(target_os = "linux")]
+        let (whatsapp_config, config_warnings) = {
+            let mut config_warnings = config_warnings;
+            let whatsapp_config = match crate::whatsapp::prepare(&config, &arg0_paths) {
+                Ok(config) => config,
+                Err(summary) => {
+                    config_warnings.push(ConfigWarningNotification {
+                        summary: summary.to_string(),
+                        details: None,
+                        path: None,
+                        range: None,
+                    });
+                    None
+                }
+            };
+            (whatsapp_config, config_warnings)
+        };
         let mut queue_service = None;
         let sample_responses = Arc::new(crate::thread_sample::SampleResponseRegistry::default());
         let thread_manager = Arc::new_cyclic(|thread_manager| {
@@ -397,6 +414,16 @@ impl MessageProcessor {
                         http_client_factory: config.http_client_factory(),
                         queue_service: queue_service.clone(),
                         turn_start_admission: Some(Arc::clone(&turn_start_admission)),
+                        #[cfg(target_os = "linux")]
+                        whatsapp: whatsapp_config.as_ref().map(|options| {
+                            Arc::new(crate::whatsapp::WhatsApp::new(
+                                options,
+                                thread_manager.clone(),
+                                config_manager.clone(),
+                                turn_admission.clone(),
+                                Arc::clone(&extension_event_sink),
+                            ))
+                        }),
                     },
                 ),
                 Arc::new(CodexHomeUserInstructionsProvider::new(

@@ -156,6 +156,11 @@ enum Subcommand {
     /// Internal: forward a local TCP socket through an HTTP/3 CONNECT proxy.
     #[clap(hide = true)]
     TcpTunnel(codex_tcp_tunnel::Args),
+    // Merge-safety anchor: the personal channel service is a private personality of the active Linux package.
+    /// Internal: run the local WhatsApp channel service.
+    #[cfg(target_os = "linux")]
+    #[clap(hide = true)]
+    WppServer,
     // Merge-safety anchor: manual review is not a CLI command; `review` remains an ordinary prompt.
     /// Run Codex non-interactively.
     #[clap(visible_alias = "e")]
@@ -1074,6 +1079,25 @@ async fn dispatch_cli(
         subcommand,
     } = config_override_args::try_parse_from(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
+    #[cfg(target_os = "linux")]
+    if matches!(&subcommand, Some(Subcommand::WppServer)) {
+        let executable = arg0_paths.codex_self_exe.as_deref().ok_or_else(|| {
+            anyhow::anyhow!("cannot determine the active Codex executable for wpp-server")
+        })?;
+        let codex_home = find_codex_home()?;
+        let config = codex_config::whatsapp::WhatsAppConfig::load_base(codex_home.as_path())?
+            .ok_or_else(|| {
+                anyhow::anyhow!("wpp-server requires [whatsapp] in the base user config")
+            })?;
+        codex_wpp_server::serve(
+            executable,
+            codex_home.as_path(),
+            &config.chromium_path,
+            &config.target_number,
+        )
+        .await?;
+        return Ok(None);
+    }
     // Retain the launch target through TUI exit, even if a launcher changes selection.
     let daemon_cli_executable = arg0_paths
         .codex_self_exe
@@ -1160,6 +1184,8 @@ async fn dispatch_cli(
         Some(Subcommand::TcpTunnel(args)) => {
             codex_tcp_tunnel::run(args).await?;
         }
+        #[cfg(target_os = "linux")]
+        Some(Subcommand::WppServer) => unreachable!("wpp-server is dispatched before TUI setup"),
         Some(Subcommand::Exec(mut exec_cli)) => {
             reject_remote_mode_for_subcommand(
                 root_remote.as_deref(),
@@ -2436,6 +2462,8 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::StdioToUds(_)) => Some("stdio-to-uds"),
         Some(Subcommand::Features(_)) => Some("features"),
         Some(Subcommand::TcpTunnel(_)) => Some("tcp-tunnel"),
+        #[cfg(target_os = "linux")]
+        Some(Subcommand::WppServer) => Some("wpp-server"),
     }
 }
 
@@ -3628,6 +3656,26 @@ enabled = true
         ])
         .expect("generic tunnel should parse");
         assert!(matches!(cli.subcommand, Some(Subcommand::TcpTunnel(_))));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wpp_server_is_hidden_and_does_not_accept_destination_arguments() {
+        assert!(!help_from_args(&["codex", "--help"]).contains("wpp-server"));
+        let cli = MultitoolCli::try_parse_from(["codex", "wpp-server"]).expect("private command");
+        assert!(matches!(cli.subcommand, Some(Subcommand::WppServer)));
+        assert!(MultitoolCli::try_parse_from(["codex", "wpp-server", "+15551234567"]).is_err());
+        for args in [
+            ["codex", "wpp-server", "--target-number", "+15551234567"],
+            [
+                "codex",
+                "wpp-server",
+                "--chromium-path",
+                "/usr/bin/chromium",
+            ],
+        ] {
+            assert!(MultitoolCli::try_parse_from(args).is_err());
+        }
     }
 
     #[test]

@@ -7292,6 +7292,30 @@
       },
       "type": "object"
     },
+    "WhatsAppToml": {
+      "additionalProperties": false,
+      "description": "The mergeable TOML shape. Required fields are checked against the base user layer, not against a merged config.",
+      "properties": {
+        "chromium_path": {
+          "description": "Absolute path to the Chromium executable; existence is checked only when the service starts.",
+          "type": "string"
+        },
+        "include_subagent_messages": {
+          "default": false,
+          "description": "Include spawned agents' assistant text. Defaults to false.",
+          "type": "boolean"
+        },
+        "target_number": {
+          "description": "International phone number: 1–15 ASCII digits starting with a nonzero digit, optionally preceded by `+`.",
+          "type": "string"
+        }
+      },
+      "required": [
+        "chromium_path",
+        "target_number"
+      ],
+      "type": "object"
+    },
     "WindowsSandboxModeToml": {
       "enum": [
         "elevated",
@@ -8606,6 +8630,14 @@
         }
       ],
       "description": "Controls the web search tool mode: disabled, cached, indexed, or live."
+    },
+    "whatsapp": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/WhatsAppToml"
+        }
+      ],
+      "description": "Optional personal WhatsApp channel; only the base user config is authoritative."
     },
     "windows": {
       "allOf": [

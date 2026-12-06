@@ -18,9 +18,8 @@ impl AsyncQuestions {
         let was_empty = self.state.pending.is_empty();
         let expires_at = (!self.expanded).then(|| Instant::now() + Duration::from_secs(30));
         for (index, question) in questions.iter().enumerate() {
-            // Match the desktop's JSON.stringify([tool name, item id, question index]).
-            let question_id =
-                serde_json::json!(["request_user_input_async", message_id, index]).to_string();
+            // Merge-safety anchor: a WhatsApp reply must close the same question the TUI displays.
+            let question_id = AnsweredQuestion::question_id(message_id, index);
             if self.state.answered_ids.contains(&question_id)
                 || self.state.answered_ids.contains(message_id)
             {

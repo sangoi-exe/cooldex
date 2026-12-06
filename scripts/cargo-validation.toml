@@ -311,6 +311,8 @@ argv = [
   "--exclude",
   "codex-linux-sandbox",
   "--exclude",
+  "codex-wpp-server",
+  "--exclude",
   "codex-windows-sandbox-service",
   "--exclude",
   "codex-voice-host",
@@ -413,6 +415,11 @@ patterns = ["codex-rs/app-server/**"]
 packages = ["codex-app-server"]
 surfaces = ["cli", "app_server"]
 flags = ["runtime"]
+
+[[path_rules]]
+patterns = ["codex-rs/app-server/src/whatsapp.rs", "codex-rs/app-server/src/whatsapp/**"]
+flags = ["runtime"]
+wsl_runtime_packages = ["codex-app-server"]
 
 [[path_rules]]
 patterns = ["codex-rs/app-server-transport/**"]
@@ -518,6 +525,13 @@ packages = ["codex-linux-sandbox"]
 surfaces = ["cli", "sandbox_linux"]
 flags = ["runtime"]
 wsl_runtime_packages = ["codex-linux-sandbox"]
+
+[[path_rules]]
+patterns = ["codex-rs/wpp-server/**"]
+packages = ["codex-wpp-server"]
+surfaces = ["cli"]
+flags = ["runtime"]
+wsl_runtime_packages = ["codex-wpp-server"]
 
 [[path_rules]]
 patterns = ["codex-rs/config/**"]

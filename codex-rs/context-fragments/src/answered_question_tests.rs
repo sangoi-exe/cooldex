@@ -5,6 +5,14 @@ use codex_protocol_test_support::ContentItemTestExt;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn asynchronous_question_identity_matches_desktop_format() {
+    assert_eq!(
+        AnsweredQuestion::question_id("item\"1", 2),
+        r#"["request_user_input_async","item\"1",2]"#,
+    );
+}
+
+#[test]
 fn question_context_is_bounded_and_keeps_unicode_boundaries() {
     let text = "é\n".repeat(1_000);
     let id = r#"["request_user_input_async","message",1]"#;

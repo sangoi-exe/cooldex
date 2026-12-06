@@ -54,6 +54,30 @@ During normal operational initialization, if the appendix does not exist, Coolde
 
 For base-user edits, the `config/value/write` and `config/batchWrite` RPCs select one physical owner and return the file written. A mixed main/appendix batch or an explicit target that is not the owner fails before a write; there is no multi-file transaction. Version comparison uses the composed logical user configuration.
 
+<!-- Merge-safety anchor: the personal WhatsApp channel selects its recipient only from base-user configuration and uses a native lane-owned service. -->
+### WhatsApp channel
+
+On the supported WSL `codex` or `cdx-dev` lane, the optional WhatsApp channel sends assistant text from your secondary WhatsApp account to your primary account. It is disabled when the `[whatsapp]` table is absent. To enable it, add the following to the base `$CODEX_HOME/config.toml`, replacing the fictional example number with your primary account's direct international number and the placeholder path with an absolute path to your Chromium executable:
+
+```toml
+[whatsapp]
+target_number = "+12025550123" # Fictional example; use your own primary number.
+chromium_path = "/absolute/path/to/chromium"
+include_subagent_messages = false
+```
+
+Both `target_number` and `chromium_path` are required. `include_subagent_messages` is optional and defaults to `false`; set it to `true` to include labeled text from spawned subagents. Project, profile, and command-line overrides cannot activate or redirect the channel or select its browser or mirroring policy. Restart participating backends after changing the table. To disable the channel, remove the entire `[whatsapp]` table from the base file; an incomplete table is invalid rather than a disable switch.
+
+When needed, an eligible assistant message causes the running lane to start its private, hidden native `wpp-server` on demand and open Chromium, so a working graphical display is required. In that window, link your **secondary** WhatsApp account using the normal WhatsApp Web linked-device flow; the configured **primary** account receives the messages. The dedicated profile is under `$CODEX_HOME/whatsapp/chromium`, not your ordinary browser profile or old Node authentication. No separate Node server, `npm start`, or public port is needed.
+
+Each lane owns its service namespace, and participating windows in the same lane reuse that service. Run `codex` and `cdx-dev` sequentially, not concurrently: they share the dedicated Chromium profile. When the last connected backend goes away, the service and browser close rather than continuing to hold a package generation open.
+
+The channel sends each completed, nonempty human-facing assistant text item without waiting for the turn to end, including items with unknown, partial, or final phase. Each structured question is sent once as its own message. Reasoning, tool invocations and their outputs, and internal logs are not exported as channel items; the TUI remains unchanged.
+
+From the configured primary account, reply by quoting the specific channel message. For a question, reply with a displayed option number or free text; the answer goes to the originating backend, thread, and question. Quoting other assistant text submits ordinary human input to its originating thread. Replies are not redirected to another backend or used to resume a disconnected source. This is not a generic command channel, does not intercept native permission approvals, and does not permit direct input to V2 children.
+
+The official WhatsApp Web interface is driven through unofficial internals that may change. The channel is not a durable delivery or history-replay mechanism; offline validation does not establish live delivery, which requires a separate real end-to-end check.
+
 ### Project trust and permissions
 
 `[projects].trust_level` supplies a default when no applicable project has an explicit trust decision. Per-project settings use direct keys under the absolute project path:
