@@ -33,6 +33,7 @@ use codex_protocol::turn_input::SteerSubmission;
 use codex_protocol::turn_input::TurnInput;
 use codex_protocol::turn_input::TurnInputRequest;
 use codex_protocol::turn_input::TurnInputSource;
+use codex_protocol::turn_input::TurnInputSubmission;
 use codex_wpp_server::Answer;
 use codex_wpp_server::Client;
 use codex_wpp_server::Message;
@@ -357,6 +358,19 @@ async fn admit_answer(
         .await
         .map_err(|_| anyhow::anyhow!("thread provider does not accept input"))?;
     let request = answer_request(&answer)?;
+    if answer.question.is_some() {
+        // Multiple answers can outlive their original turn and arrive while a newer turn is active.
+        return match thread
+            .start_or_steer_turn(request)
+            .await
+            .map_err(|_| anyhow::anyhow!("reply was not accepted"))?
+        {
+            TurnInputSubmission::Started { .. } | TurnInputSubmission::Steered { .. } => Ok(()),
+            TurnInputSubmission::Accepted | TurnInputSubmission::NotSubmitted { .. } => {
+                Err(anyhow::anyhow!("reply was not accepted"))
+            }
+        };
+    }
     match thread
         .steer_turn(request.clone(), answer.turn_id)
         .await

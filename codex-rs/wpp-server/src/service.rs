@@ -22,6 +22,7 @@ use tracing::warn;
 use crate::browser::Browser;
 use crate::browser::IncomingQuote;
 use crate::browser::PageEvent;
+use crate::browser::SendError;
 use crate::client::RuntimePaths;
 use crate::client::verify_peer;
 use crate::protocol::Answer;
@@ -223,22 +224,32 @@ async fn browser_worker(
         tokio::pin!(sending);
         loop {
             tokio::select! {
+                biased;
                 _ = &mut shutdown => break 'worker,
-                event = incoming.recv() => match event {
-                    Some(event) => { let _ = events.send(BrowserEvent::Page(event)); }
-                    None => {
-                        browser_lost = true;
-                        interrupted_job = Some(job.id);
-                        break 'worker;
-                    }
-                },
                 result = &mut sending => {
+                    let result = match result {
+                        Ok(id) => Ok(id),
+                        Err(SendError::Failed(error)) => Err(error),
+                        Err(SendError::Interrupted(error)) => {
+                            browser_lost = true;
+                            interrupted_job = Some((job.id, error));
+                            break 'worker;
+                        }
+                    };
                     if let Err(error) = &result {
                         browser_stderr("send failed", error);
                     }
                     let _ = events.send(BrowserEvent::Sent { id: job.id, result });
                     break;
                 }
+                event = incoming.recv() => match event {
+                    Some(event) => { let _ = events.send(BrowserEvent::Page(event)); }
+                    None => {
+                        browser_lost = true;
+                        interrupted_job = Some((job.id, anyhow::anyhow!("Chromium controller stopped during send")));
+                        break 'worker;
+                    }
+                },
             }
         }
     }
@@ -251,15 +262,9 @@ async fn browser_worker(
         warn!(reason = %browser_diagnostic(&error), "WhatsApp browser did not close cleanly");
     }
     if browser_lost {
-        let error = anyhow::anyhow!("WhatsApp browser connection closed");
-        browser_stderr("browser connection ended", &error);
-        fail_unavailable_jobs(
-            interrupted_job.map(|id| (id, error)),
-            &mut jobs,
-            &events,
-            &mut shutdown,
-        )
-        .await;
+        let error = anyhow::anyhow!("WhatsApp browser is unavailable");
+        browser_stderr("browser became unavailable", &error);
+        fail_unavailable_jobs(interrupted_job, &mut jobs, &events, &mut shutdown).await;
         return;
     }
     let _ = events.send(BrowserEvent::Exited);
@@ -500,23 +505,18 @@ async fn run_broker(
                 }
             }
         }
-        if active.is_none() {
-            while let Some(pending) = queue.pop_front() {
-                if let SendKind::Publication(route) = &pending.kind
-                    && !connections.contains_key(&route.connection)
-                {
-                    continue;
-                }
-                let id = next_job;
-                next_job += 1;
-                jobs.send(BrowserJob {
-                    id,
-                    text: pending.text,
-                })
-                .map_err(|_| anyhow::anyhow!("WhatsApp browser worker stopped"))?;
-                active = Some((id, pending.kind));
-                break;
-            }
+        // A disconnected origin cannot receive replies, but its admitted send still belongs to the queue.
+        if active.is_none()
+            && let Some(pending) = queue.pop_front()
+        {
+            let id = next_job;
+            next_job += 1;
+            jobs.send(BrowserJob {
+                id,
+                text: pending.text,
+            })
+            .map_err(|_| anyhow::anyhow!("WhatsApp browser worker stopped"))?;
+            active = Some((id, pending.kind));
         }
 
         tokio::select! {

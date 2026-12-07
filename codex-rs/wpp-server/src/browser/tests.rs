@@ -22,9 +22,11 @@ use super::BrowserState;
 use super::Cdp;
 use super::PageEvent;
 use super::ProviderError;
+use super::SendError;
 use super::WHATSAPP_ORIGIN;
 use super::WHATSAPP_URL;
 use super::control_page;
+use super::evaluate_send;
 use super::spawn_chromium;
 use crate::PairingNotice;
 
@@ -266,6 +268,60 @@ async fn connection_closure_also_fails_later_requests() -> anyhow::Result<()> {
         anyhow::bail!("closed pipe must fail");
     };
     assert!(error.to_string().contains("closed"));
+    writer.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn available_send_result_wins_over_simultaneous_page_failure() -> anyhow::Result<()> {
+    let (client, server) = tokio::io::duplex(8192);
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (server_reader, mut server_writer) = tokio::io::split(server);
+    let mut server_reader = BufReader::new(server_reader);
+    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
+    let (state_tx, mut state) = watch::channel(BrowserState::Ready("owned-session".into()));
+    let sending = evaluate_send(&cdp, "owned-session", "send".into(), &mut state);
+    tokio::pin!(sending);
+    assert!(futures::poll!(sending.as_mut()).is_pending());
+    let request = frame(&mut server_reader).await?;
+    assert_eq!(request["params"]["awaitPromise"], true);
+    reply(
+        &mut server_writer,
+        json!({"id":request["id"], "result":{"result":{"value":{"id":"sent", "error":null}}}}),
+    )
+    .await?;
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if cdp.pending.lock().unwrap().requests.is_empty() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
+    state_tx.send(BrowserState::Failed("page failed".into()))?;
+    assert_eq!(sending.await.unwrap()["id"], "sent");
+    reader.abort();
+    writer.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn closed_cdp_pipe_interrupts_an_outstanding_send() -> anyhow::Result<()> {
+    let (client, server) = tokio::io::duplex(8192);
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (server_reader, server_writer) = tokio::io::split(server);
+    let mut server_reader = BufReader::new(server_reader);
+    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
+    let (_state_tx, mut state) = watch::channel(BrowserState::Ready("owned-session".into()));
+    let sending = evaluate_send(&cdp, "owned-session", "send".into(), &mut state);
+    tokio::pin!(sending);
+    assert!(futures::poll!(sending.as_mut()).is_pending());
+    let _ = frame(&mut server_reader).await?;
+    drop(server_reader);
+    drop(server_writer);
+    timeout(Duration::from_secs(1), reader).await??;
+    assert!(matches!(sending.await, Err(SendError::Interrupted(_))));
     writer.abort();
     Ok(())
 }

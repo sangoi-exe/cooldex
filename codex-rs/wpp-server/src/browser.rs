@@ -66,6 +66,19 @@ enum BrowserState {
     Failed(String),
 }
 
+#[derive(Debug)]
+pub(crate) enum SendError {
+    Failed(anyhow::Error),
+    // Dropping the CDP future does not cancel provider work; the worker must close the browser.
+    Interrupted(anyhow::Error),
+}
+
+impl From<anyhow::Error> for SendError {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Failed(error)
+    }
+}
+
 pub(crate) struct Browser {
     process: BrowserProcess,
     cdp: Arc<Cdp>,
@@ -123,7 +136,7 @@ impl Browser {
         ))
     }
 
-    pub(crate) async fn send_text(&mut self, text: &str) -> anyhow::Result<String> {
+    pub(crate) async fn send_text(&mut self, text: &str) -> Result<String, SendError> {
         let session = loop {
             let state = self.state.borrow_and_update().clone();
             match state {
@@ -133,20 +146,12 @@ impl Browser {
                     .await
                     .context("Chromium controller stopped")?,
                 BrowserState::Ready(session) => break session,
-                BrowserState::Failed(error) => bail!("{error}"),
+                BrowserState::Failed(error) => return Err(anyhow::anyhow!(error).into()),
             }
         };
         let expression = send_expression(&self.origin, text)?;
-        let value = evaluate(&self.cdp, &session, expression, true).await?;
-        let reply: SendReply = serde_json::from_value(value)
-            .map_err(|_| anyhow::anyhow!("invalid WhatsApp send result"))?;
-        if let Some(error) = reply.error {
-            bail!("{}", error.describe());
-        }
-        match reply.id {
-            Some(id) if !id.is_empty() => Ok(id),
-            _ => bail!("WhatsApp did not return the sent message ID"),
-        }
+        let value = evaluate_send(&self.cdp, &session, expression, &mut self.state).await?;
+        parse_send_reply(value).map_err(SendError::Failed)
     }
 
     pub(crate) async fn close(mut self) -> anyhow::Result<()> {
@@ -521,6 +526,18 @@ struct SendReply {
     error: Option<ProviderError>,
 }
 
+fn parse_send_reply(value: Value) -> anyhow::Result<String> {
+    let reply: SendReply = serde_json::from_value(value)
+        .map_err(|_| anyhow::anyhow!("invalid WhatsApp send result"))?;
+    if let Some(error) = reply.error {
+        bail!("{}", error.describe());
+    }
+    match reply.id {
+        Some(id) if !id.is_empty() => Ok(id),
+        _ => bail!("WhatsApp did not return the sent message ID"),
+    }
+}
+
 async fn control_page(
     cdp: Arc<Cdp>,
     url: String,
@@ -721,6 +738,39 @@ async fn focus_page(cdp: &Cdp, session: &str, origin: &str) -> anyhow::Result<()
         bail!("WhatsApp page left the authorized origin");
     }
     Ok(())
+}
+
+async fn evaluate_send(
+    cdp: &Cdp,
+    session: &str,
+    expression: String,
+    state: &mut watch::Receiver<BrowserState>,
+) -> Result<Value, SendError> {
+    let sending = evaluate(cdp, session, expression, true);
+    tokio::pin!(sending);
+    loop {
+        // A provider response already available remains definitive despite a later page failure.
+        tokio::select! {
+            biased;
+            result = &mut sending => match result {
+                Ok(value) => return Ok(value),
+                Err(error) if cdp.is_closed() => return Err(SendError::Interrupted(error)),
+                Err(error) => return Err(error.into()),
+            },
+            changed = state.changed() => match changed {
+                Ok(()) => {
+                    if let BrowserState::Failed(error) = state.borrow_and_update().clone() {
+                        return Err(SendError::Interrupted(anyhow::anyhow!(
+                            "WhatsApp page failed during send: {error}"
+                        )));
+                    }
+                }
+                Err(_) => return Err(SendError::Interrupted(anyhow::anyhow!(
+                    "Chromium controller stopped during send"
+                ))),
+            },
+        }
+    }
 }
 
 async fn evaluate(

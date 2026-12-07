@@ -40,6 +40,15 @@ fn answer() -> Answer {
     }
 }
 
+fn question_reply_payload(text: &str) -> serde_json::Value {
+    let json = text
+        .strip_prefix("<send_user_message_question_reply>\n")
+        .unwrap()
+        .strip_suffix("\n</send_user_message_question_reply>")
+        .unwrap();
+    serde_json::from_str(json).unwrap()
+}
+
 #[tokio::test]
 async fn pairing_notices_become_global_warnings_with_distinct_statuses() {
     use crate::outgoing_message::OutgoingEnvelope;
@@ -267,14 +276,8 @@ fn quoted_question_uses_tui_identity_and_human_input_source() {
     let [UserInput::Text { text, .. }] = content.as_slice() else {
         panic!("expected text")
     };
-    let json = text
-        .strip_prefix("<send_user_message_question_reply>\n")
-        .unwrap()
-        .strip_suffix("\n</send_user_message_question_reply>")
-        .unwrap();
-    let replies: serde_json::Value = serde_json::from_str(json).unwrap();
     assert_eq!(
-        replies,
+        question_reply_payload(text),
         serde_json::json!([{
             "answer": "human reply", "question": "Choose?",
             "questionItemId": "[\"request_user_input_async\",\"item-a\",1]",
@@ -326,6 +329,101 @@ impl TurnLifecycleContributor for StartupGate {
             self.release.notified().await;
         })
     }
+}
+
+#[tokio::test]
+async fn question_replies_from_one_turn_start_then_steer_the_newer_turn() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    let startup = Arc::new(StartupGate::default());
+    let mut registry = codex_extension_api::ExtensionRegistryBuilder::new();
+    registry.turn_lifecycle_contributor(startup.clone());
+    let server = app_test_support::create_mock_responses_server_repeating_assistant("Done").await;
+    let test = core_test_support::test_codex::test_codex()
+        .with_extensions(Arc::new(registry.build()))
+        .build_with_auto_env(&server)
+        .await?;
+    let manager = Arc::downgrade(&test.thread_manager);
+    let config_manager =
+        ConfigManager::without_managed_config_for_tests(test.config.codex_home.to_path_buf());
+    let admission = TurnAdmission::default();
+    let question_answer = |index, title: &str, text: &str, whatsapp_id: &str| Answer {
+        thread_id: test.session_configured.thread_id.to_string(),
+        turn_id: "already-finished-turn".into(),
+        item_id: "item-a".into(),
+        question: Some(QuestionRef {
+            index,
+            title: title.into(),
+        }),
+        text: text.into(),
+        whatsapp_id: whatsapp_id.into(),
+    };
+    admit_answer(
+        manager.clone(),
+        config_manager.clone(),
+        admission.clone(),
+        question_answer(0, "First?", "first answer", "wa-first"),
+    )
+    .await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        startup.entered.notified(),
+    )
+    .await?;
+    let active_turn = test.codex.installed_turn_id().await.expect("active turn");
+    assert_ne!(active_turn, "already-finished-turn");
+
+    admit_answer(
+        manager,
+        config_manager,
+        admission,
+        question_answer(1, "Second?", "second answer", "wa-second"),
+    )
+    .await?;
+    assert_eq!(
+        test.codex.installed_turn_id().await.as_deref(),
+        Some(active_turn.as_str())
+    );
+
+    startup.release.notify_one();
+    let messages = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut messages = Vec::new();
+        loop {
+            let event = test.codex.next_event().await?;
+            if let codex_protocol::protocol::EventMsg::UserMessage(message) = event.msg {
+                assert_eq!(event.id, active_turn);
+                messages.push(message);
+                if messages.len() == 2 {
+                    return anyhow::Ok(messages);
+                }
+            }
+        }
+    })
+    .await??;
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| message.client_id.as_deref())
+            .collect::<Vec<_>>(),
+        vec![Some("wa-first"), Some("wa-second")]
+    );
+    assert_eq!(
+        messages
+            .iter()
+            .map(|message| question_reply_payload(&message.message))
+            .collect::<Vec<_>>(),
+        vec![
+            serde_json::json!([{
+                "answer": "first answer", "question": "First?",
+                "questionItemId": "[\"request_user_input_async\",\"item-a\",0]",
+            }]),
+            serde_json::json!([{
+                "answer": "second answer", "question": "Second?",
+                "questionItemId": "[\"request_user_input_async\",\"item-a\",1]",
+            }]),
+        ]
+    );
+    test.codex.shutdown_and_wait().await?;
+    Ok(())
 }
 
 #[tokio::test]

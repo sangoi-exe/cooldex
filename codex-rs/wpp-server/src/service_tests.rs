@@ -271,6 +271,57 @@ async fn disconnected_origin_is_not_reassigned_and_last_client_stops_broker() {
 }
 
 #[tokio::test]
+async fn accepted_publication_survives_origin_disconnect_while_another_client_is_sending() {
+    let mut fixture = BrokerFixture::new();
+    let mut a = TestClient::connect(&fixture.socket).await;
+    let mut b = TestClient::connect(&fixture.socket).await;
+    b.send(ClientMessage::Publish(question("B", 0, "Hold", &["Go"])))
+        .await;
+    let held = fixture.job().await;
+    assert_eq!(held.text, "Codex | B-sender\n\nQuestion 1: Hold\n1. Go");
+
+    a.send(ClientMessage::Publish(question(
+        "A",
+        0,
+        "Still accepted",
+        &["Yes"],
+    )))
+    .await;
+    drop(a);
+    assert_eq!(
+        timeout(WAIT, fixture.disconnected.recv()).await.unwrap(),
+        Some(0)
+    );
+    fixture.sent(&held, "out-b");
+
+    let accepted = fixture.job().await;
+    assert_eq!(
+        accepted.text,
+        "Codex | A-sender\n\nQuestion 1: Still accepted\n1. Yes"
+    );
+    fixture.sent(&accepted, "out-a");
+    fixture.quote("in-a", "out-a", "1");
+    let refusal = fixture.job().await;
+    assert_eq!(refusal.text, REFUSAL_NOTICE);
+    fixture.sent(&refusal, "notice");
+    assert!(
+        timeout(Duration::from_millis(50), fixture.jobs.recv())
+            .await
+            .is_err()
+    );
+    assert!(
+        timeout(
+            Duration::from_millis(50),
+            read_frame::<ServerMessage>(&mut b.read)
+        )
+        .await
+        .is_err()
+    );
+    drop(b);
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn provider_failure_reports_origin_without_retrying() {
     let mut fixture = BrokerFixture::new();
     let mut client = TestClient::connect(&fixture.socket).await;
@@ -425,6 +476,97 @@ async fn first_browser_start_failure_reaches_the_originating_socket() {
         timeout(WAIT, read_frame::<ServerMessage>(&mut client.read)).await.unwrap().unwrap(),
         Some(ServerMessage::SendFailed { thread_id, turn_id }) if thread_id == "A" && turn_id == "A-turn"
     ));
+    drop(client);
+    let lock = timeout(WAIT, broker).await.unwrap().unwrap().unwrap();
+    let _ = shutdown_tx.send(());
+    timeout(WAIT, worker).await.unwrap().unwrap();
+    drop(lock);
+}
+
+#[tokio::test]
+async fn page_failure_interrupts_owned_send_and_fails_later_jobs_without_retry() {
+    let home = tempdir().unwrap();
+    let chromium = home.path().join("fake-chromium");
+    std::fs::write(
+        &chromium,
+        r#"#!/usr/bin/env python3
+import json
+import os
+
+def record(action):
+    with open(os.path.join(os.path.dirname(__file__), 'browser-actions'), 'a') as log:
+        print(action, file=log)
+
+pending = b''
+sends = 0
+while True:
+    chunk = os.read(3, 65536)
+    if not chunk:
+        break
+    pending += chunk
+    while b'\0' in pending:
+        frame, pending = pending.split(b'\0', 1)
+        request = json.loads(frame)
+        method = request['method']
+        if method == 'Target.createTarget':
+            result = {'targetId': 'owned-page'}
+        elif method == 'Target.attachToTarget':
+            result = {'sessionId': 'owned-session'}
+        elif method == 'Runtime.evaluate' and request['params']['awaitPromise']:
+            sends += 1
+            record('send')
+            if sends != 1:
+                # Leave the provider promise unresolved and the CDP pipe open.
+                continue
+            result = {'result': {'value': {'id': None, 'error': {'stage': 'send', 'name': 'Rejected', 'code': 42}}}}
+        elif method == 'Runtime.evaluate':
+            failure = {'stage': 'load', 'name': 'TypeError', 'code': None} if sends >= 2 else None
+            result = {'result': {'value': {'state': 'error' if failure else 'ready', 'synced': not failure, 'error': failure, 'messages': []}}}
+        else:
+            result = {}
+        if method == 'Browser.close':
+            record('close')
+        os.write(4, json.dumps({'id': request['id'], 'result': result}).encode() + b'\0')
+        if method == 'Browser.close':
+            raise SystemExit(0)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&chromium, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    let socket = paths.socket.clone();
+    let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
+    let (browser_tx, browser_rx) = mpsc::unbounded_channel();
+    let (shutdown_tx, shutdown_rx) = oneshot::channel();
+    let worker = tokio::spawn(browser_worker(
+        chromium,
+        paths.profile.clone(),
+        "15551234567".into(),
+        jobs_rx,
+        browser_tx,
+        shutdown_rx,
+    ));
+    let broker =
+        tokio::spawn(async move { run_broker(listener, &paths, jobs_tx, browser_rx, None).await });
+    let mut client = TestClient::connect(&socket).await;
+    let threads = ["rejected-by-provider", "interrupted", "queued"];
+    for thread in threads {
+        client
+            .send(ClientMessage::Publish(question(thread, 0, "Ready?", &[])))
+            .await;
+    }
+    for thread in threads {
+        assert!(matches!(
+            timeout(Duration::from_secs(5), read_frame::<ServerMessage>(&mut client.read)).await.unwrap().unwrap(),
+            Some(ServerMessage::SendFailed { thread_id, turn_id }) if thread_id == thread && turn_id == format!("{thread}-turn")
+        ));
+    }
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("browser-actions")).unwrap(),
+        "send\nsend\nclose\n"
+    );
     drop(client);
     let lock = timeout(WAIT, broker).await.unwrap().unwrap().unwrap();
     let _ = shutdown_tx.send(());
