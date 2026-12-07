@@ -745,15 +745,18 @@ impl App {
                     return Ok(AppRunControl::Continue);
                 };
                 let nth_user_message = crate::app_backtrack::user_count(&self.transcript_cells[..index]);
+                let selected_source = selected_cell.as_any()
+                    .downcast_ref::<crate::history_cell::UserHistoryCell>()
+                    .and_then(|cell| cell.source.clone());
+                let visible_sources = crate::app_backtrack::visible_user_sources(&self.transcript_cells);
+                let history_window = app_server.thread_history_window(thread_id);
                 let selection: Result<(String, Vec<Turn>)> = async {
                     let channel = self.thread_event_channels.get(&thread_id)
                         .ok_or_else(|| color_eyre::eyre::eyre!("the selected thread is no longer available"))?;
-                    let (start_item, loaded_tail, latest_turn_id) = {
+                    let (loaded, latest_turn_id) = {
                         let store = channel.store.lock().await;
                         (
-                            store.turns.iter().find_map(|turn| turn.items.first()
-                                .map(|item| (turn.id.clone(), item.id().to_string()))),
-                            store.turns.last().map(|turn| turn.id.clone()),
+                            crate::app_backtrack::loaded_prompt_turns(&store.turns),
                             store.latest_turn_id.clone(),
                         )
                     };
@@ -764,7 +767,7 @@ impl App {
                         /*item_cursor*/ None,
                         /*config*/ None,
                         /*local_settings*/ None,
-                        start_item.as_ref().map(|(turn_id, _)| turn_id).or(loaded_tail.as_ref()).map_or(
+                        crate::app_backtrack::LoadedPromptTurn::anchor(&loaded).map_or(
                             crate::app_server_session::HistoryHydrationScope::Complete,
                             |turn_id| crate::app_server_session::HistoryHydrationScope::ThroughTurn(turn_id),
                         ),
@@ -772,37 +775,18 @@ impl App {
                     if thread.turns.last().map(|turn| &turn.id) != latest_turn_id.as_ref() {
                         color_eyre::eyre::bail!("thread history changed; reload the session before editing this prompt");
                     }
-                    // With no retained visible items, the next prompt follows the metadata-only tail.
-                    let start_item = start_item.or_else(|| loaded_tail.as_ref().and_then(|tail| {
-                        thread.turns.iter().position(|turn| &turn.id == tail).and_then(|index| {
-                            thread.turns[index + 1..].iter().find_map(|turn| turn.items.first()
-                                .map(|item| (turn.id.clone(), item.id().to_string())))
-                        })
-                    }));
                     let before_turn_id = crate::app_backtrack::backtrack_revert_before_turn_id(
-                        &thread.turns,
-                        start_item.as_ref(),
+                        &mut thread.turns,
+                        &loaded,
                         nth_user_message,
+                        selected_source.as_ref(),
+                        &visible_sources,
+                        history_window.as_ref().map_or(&[], |window| window.excluded_items.as_slice()),
                         &mut prompt,
                     )?;
-                    // Keep the store aligned with the displayed prefix, including retained live turns.
-                    let cut = thread.turns.iter().position(|turn| turn.id == before_turn_id)
-                        .ok_or_else(|| color_eyre::eyre::eyre!("selected turn disappeared"))?;
-                    thread.turns.truncate(cut);
-                    if let Some((turn_id, item_id)) = &start_item {
-                        for turn in &mut thread.turns {
-                            if &turn.id == turn_id {
-                                if let Some(index) = turn.items.iter().position(|item| item.id() == item_id) {
-                                    turn.items.drain(..index);
-                                }
-                                break;
-                            }
-                            turn.items.clear();
-                        }
-                    }
                     Ok((before_turn_id, thread.turns))
                 }.await;
-                let (before_turn_id, retained_turns) = match selection {
+                let (before_turn_id, mut retained_turns) = match selection {
                     Ok(selection) => selection,
                     Err(err) => {
                         self.restore_backtrack_prompt_after_revert_error(prompt, err);
@@ -810,7 +794,7 @@ impl App {
                         return Ok(AppRunControl::Continue);
                     }
                 };
-                let reverted = match app_server.revert_thread(thread_id, before_turn_id, &retained_turns).await {
+                let reverted = match app_server.revert_thread(thread_id, before_turn_id).await {
                     Ok(reverted) => reverted,
                     Err(err) => {
                     // Validation and unsupported-method errors leave history unchanged. Other
@@ -849,6 +833,11 @@ impl App {
                     .refresh_history_after_prompt_edit(&self.local_settings, self.config.clone(), thread_id)
                     .await
                     .wrap_err("history was reverted, but refreshing the session failed; resume this session to reload it")?;
+                if refreshed.is_none() {
+                    app_server.refresh_retained_history_after_prompt_edit(thread_id, &reverted, &mut retained_turns)
+                        .await
+                        .wrap_err("history was reverted, but refreshing retained items failed; resume this session to reload it")?;
+                }
                 let (rollout_path, retained_turns, replay_refreshed) = match refreshed {
                     Some(started) => (started.session.rollout_path, started.turns, true),
                     None => (reverted.thread.path, retained_turns, false),

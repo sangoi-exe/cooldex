@@ -13,6 +13,7 @@ use pretty_assertions::assert_eq;
 async fn create_prompt_edit_rollout(
     config: &Config,
     turns: &[(&str, &str, bool, bool, Option<&str>, &[TextElement])],
+    late_reasoning_after: Option<&str>,
 ) -> Result<(ThreadId, PathBuf)> {
     let filename_ts = "2025-01-05T12-00-00";
     let id = app_test_support::create_fake_paginated_rollout(
@@ -121,6 +122,21 @@ async fn create_prompt_edit_rollout(
             time_to_first_token_ms: None,
         }));
         codex_rollout::append_rollout_item_to_path(&path, &completed).await?;
+        if late_reasoning_after == Some(turn_id) {
+            let late = RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+                content_token_count: None,
+                thread_id,
+                turn_id: "turn-0".into(),
+                item: TurnItem::Reasoning(codex_protocol::items::ReasoningItem {
+                    id: "late-result".into(),
+                    summary_text: Vec::new(),
+                    raw_content: Vec::new(),
+                }),
+                started_at_ms: None,
+                completed_at_ms: 0,
+            }));
+            codex_rollout::append_rollout_item_to_path(&path, &late).await?;
+        }
     }
     Ok((thread_id, path))
 }
@@ -151,6 +167,7 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
                 &[],
             ),
         ],
+        Some("turn-3"),
     )
     .await?;
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
@@ -159,7 +176,7 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
     let mut local_settings = crate::local_settings::LocalSettings::from(&config);
     local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
-    local_settings.tui.terminal_resize_reflow_max_rows = Some(2);
+    local_settings.tui.terminal_resize_reflow_max_rows = Some(3);
     let started = app_server
         .resume_thread(
             &local_settings,
@@ -169,6 +186,15 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
         )
         .await?;
     assert!(app_server.has_older_history(source_thread_id));
+    assert_eq!(
+        started.turns[0]
+            .items
+            .iter()
+            .map(ThreadItem::id)
+            .collect::<Vec<_>>(),
+        vec!["late-result"]
+    );
+    assert!(started.turns[1].items.is_empty());
     let selected_turn = started.turns[3].clone();
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
@@ -409,6 +435,41 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
             .collect::<Vec<_>>(),
         vec!["turn-0", "turn-1", "turn-2"]
     );
+    {
+        let store = app.thread_event_channels[&source_thread_id]
+            .store
+            .lock()
+            .await;
+        assert!(
+            store
+                .turns
+                .iter()
+                .find(|turn| turn.id == "turn-0")
+                .unwrap()
+                .items
+                .is_empty()
+        );
+        assert!(
+            store
+                .turns
+                .iter()
+                .find(|turn| turn.id == "turn-1")
+                .unwrap()
+                .items
+                .iter()
+                .any(|item| item.id() == "user-turn-1")
+        );
+        assert!(
+            store
+                .turns
+                .iter()
+                .find(|turn| turn.id == "turn-2")
+                .unwrap()
+                .items
+                .iter()
+                .any(|item| item.id() == "user-turn-2")
+        );
+    }
 
     let history = app
         .transcript_cells
@@ -512,6 +573,143 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
 }
 
 #[tokio::test]
+async fn prompt_edit_preserves_fixed_beginning_full_turn_seed() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let config = app.chat_widget.config_ref().clone();
+    let (thread_id, _) = create_prompt_edit_rollout(
+        &config,
+        &[
+            ("turn-0", "older 0", false, false, None, &[]),
+            ("turn-1", "older 1", false, false, None, &[]),
+            ("turn-2", "retained 2", false, false, None, &[]),
+            ("turn-3", "retained 3", false, false, None, &[]),
+            ("turn-4", "retained 4", false, false, None, &[]),
+            ("turn-5", "retained 5", false, false, None, &[]),
+            ("turn-6", "selected", false, false, None, &[]),
+        ],
+        Some("turn-5"),
+    )
+    .await?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
+    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
+    app.local_settings.tui.resume_from_last_compaction = true;
+    let started = server
+        .resume_thread(
+            &app.local_settings,
+            config,
+            thread_id,
+            crate::app_server_session::ResumeModelSettings::OverrideFromCurrentConfig,
+        )
+        .await?;
+    let window = server
+        .thread_history_window(thread_id)
+        .expect("fixed-beginning window");
+    assert!(window.checkpoint.is_none());
+    assert_eq!(
+        started
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["turn-2", "turn-3", "turn-4", "turn-5", "turn-6"]
+    );
+    assert!(started.turns.iter().all(|turn| turn.items.len() == 1));
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    while let Ok(event) = events.try_recv() {
+        if let AppEvent::InsertHistoryCell(cell) = event {
+            app.transcript_cells.push(Arc::from(cell));
+        }
+    }
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let selected_cell =
+        Arc::clone(&app.transcript_cells[nth_user_position(&app.transcript_cells, 4).unwrap()]);
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::RevertSessionForPromptEdit {
+            thread_id,
+            selected_cell,
+            prompt: "selected".into(),
+        },
+    ))
+    .await?;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, AppEvent::FinishPromptRevert { .. }) {
+            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        }
+    }
+    assert_eq!(
+        server.thread_history_window(thread_id),
+        Some(window.clone())
+    );
+    let persisted = server
+        .thread_read(thread_id, /*include_turns*/ true)
+        .await?;
+    assert!(
+        persisted.turns[0]
+            .items
+            .iter()
+            .any(|item| item.id() == "late-result")
+    );
+    let store = app.thread_event_channels[&thread_id].store.lock().await;
+    let prompts = store
+        .turns
+        .iter()
+        .flat_map(|turn| {
+            turn.items.iter().filter_map(|item| {
+                matches!(item.payload, ThreadItemPayload::UserMessage { .. })
+                    .then(|| item.id().to_string())
+            })
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        prompts,
+        vec!["user-turn-2", "user-turn-3", "user-turn-4", "user-turn-5"]
+    );
+    drop(store);
+
+    app.chat_widget.restore_thread_input_state(
+        /*input_state*/ None,
+        crate::chatwidget::ThreadInputStateRestoreMode {
+            preserve_in_flight_turn: false,
+        },
+    );
+    let selected_cell =
+        Arc::clone(&app.transcript_cells[nth_user_position(&app.transcript_cells, 0).unwrap()]);
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::RevertSessionForPromptEdit {
+            thread_id,
+            selected_cell,
+            prompt: "retained 2".into(),
+        },
+    ))
+    .await?;
+    while let Ok(event) = events.try_recv() {
+        if matches!(event, AppEvent::FinishPromptRevert { .. }) {
+            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        }
+    }
+    assert_eq!(server.thread_history_window(thread_id), Some(window));
+    assert_eq!(
+        server
+            .thread_read(thread_id, /*include_turns*/ true)
+            .await?
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["turn-0", "turn-1"]
+    );
+    assert!(server.has_older_history(thread_id));
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn prompt_edit_reanchors_checkpoint_and_replays_retained_history() -> Result<()> {
     for remaining_checkpoint in [false, true] {
         boxed_future!(
@@ -569,6 +767,7 @@ async fn prompt_edit_reanchors_checkpoint_and_replays_retained_history_scenario(
             ),
             ("turn-8", "later prompt", false, false, None, &[]),
         ],
+        None,
     )
     .await?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;

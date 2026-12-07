@@ -158,6 +158,8 @@ resume_from_last_compaction = true
 
 The default is `false`. A deliberate resume resolves the latest checkpoint once, or fixes the beginning of history when none exists. Associated history pages and automatic reattachments reuse that resolved window; a new deliberate resume can select a newer checkpoint. After a successful explicit prompt edit, a checkpoint-based view resolves the latest compaction remaining in the rewritten history, or the beginning if none remains. A view already fixed at the beginning, or an unwindowed view, keeps its choice. Active content after the checkpoint remains visible. This display choice does not change the stored rollout, model context, or future live notifications. Read-only viewing cannot resolve the latest checkpoint and reports an error when this preference is selected.
 
+When only part of a conversation is loaded, editing a prompt rewinds to the selected occurrence, even if an earlier turn contains the same text. After the edit, the TUI refreshes the surviving items before another prompt can be edited against that view.
+
 A full initial seed for an active thread can exceed the budgets for further history loads. Legacy history still uses its full native replay to preserve IDs, so this preference does not impose a hard resume-latency ceiling.
 
 `features.local_thread_store_compression` is a separate existing setting for physical rollout compression and defaults to `false`. It is not a new context-compaction control.
