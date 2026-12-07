@@ -193,7 +193,7 @@ async fn streaming_output_finishes_on_close_without_waiting_for_grace() -> anyho
         exit_tx,
         output_buffer,
         context,
-        ..
+        rx_event,
     } = streaming_output_harness().await?;
     start_streaming_output(&process, &context);
     let output_drained = process.output_drained_notify();
@@ -226,6 +226,14 @@ async fn streaming_output_finishes_on_close_without_waiting_for_grace() -> anyho
             .to_bytes_with_omission_marker(),
         b"LATE-OUTPUT-MARKER\xc3"
     );
+    let mut emitted = Vec::new();
+    while let Ok(event) = rx_event.try_recv() {
+        let EventMsg::ExecCommandOutputDelta(delta) = event.msg else {
+            panic!("expected ExecCommandOutputDelta");
+        };
+        emitted.extend(delta.chunk);
+    }
+    assert_eq!(emitted, b"LATE-OUTPUT-MARKER\xc3");
 
     Ok(())
 }

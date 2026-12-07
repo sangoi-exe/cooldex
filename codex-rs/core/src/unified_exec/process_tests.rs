@@ -214,3 +214,30 @@ async fn remote_process_preserves_executor_sandbox_type() {
         assert_eq!(process.sandbox_type(), sandbox_type);
     }
 }
+
+#[tokio::test]
+async fn closed_local_exit_channel_preserves_unknown_code() -> anyhow::Result<()> {
+    let (writer_tx, _writer_rx) = tokio::sync::mpsc::channel(1);
+    let (_stdout_tx, stdout_rx) = tokio::sync::broadcast::channel(1);
+    let (_driver_exit_tx, driver_exit_rx) = tokio::sync::oneshot::channel();
+    let mut spawned = codex_utils_pty::spawn_from_driver(codex_utils_pty::ProcessDriver {
+        writer_tx,
+        stdout_rx,
+        stderr_rx: None,
+        exit_rx: driver_exit_rx,
+        terminator: None,
+        writer_handle: None,
+        resizer: None,
+        #[cfg(windows)]
+        tty: false,
+    });
+    let (exit_tx, exit_rx) = tokio::sync::oneshot::channel();
+    drop(exit_tx);
+    spawned.exit_rx = exit_rx;
+
+    let process =
+        UnifiedExecProcess::from_spawned(spawned, codex_sandboxing::SandboxType::None).await?;
+    assert!(process.has_exited());
+    assert_eq!(process.exit_code(), None);
+    Ok(())
+}

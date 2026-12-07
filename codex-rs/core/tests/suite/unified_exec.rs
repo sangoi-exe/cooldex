@@ -2298,6 +2298,59 @@ async fn unified_exec_can_enable_tty() -> Result<()> {
     Ok(())
 }
 
+#[test_case::test_case(false; "pipe")]
+#[test_case::test_case(true; "pty")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn completed_exec_command_returns_final_output_and_exit_code(tty: bool) -> Result<()> {
+    skip_if_target_windows!(Ok(()), "uses a POSIX-only command fixture");
+    skip_if_no_network!(Ok(()));
+    skip_if_sandbox!(Ok(()));
+
+    let server = start_mock_server().await;
+    let mut builder = test_codex();
+    let test = builder.build_with_auto_env(&server).await?;
+
+    let call_id = "uexec-final-output";
+    let args = json!({
+        "cmd": "printf 'FINAL_EXEC_MARKER'; exit 7",
+        "yield_time_ms": 1500,
+        "tty": tty,
+    });
+    let responses = vec![
+        sse(vec![
+            ev_response_created("resp-1"),
+            ev_function_call(call_id, "exec_command", &serde_json::to_string(&args)?),
+            ev_completed("resp-1"),
+        ]),
+        sse(vec![
+            ev_assistant_message("msg-1", "done"),
+            ev_completed("resp-2"),
+        ]),
+    ];
+    let request_log = mount_sse_sequence(&server, responses).await;
+    submit_unified_exec_turn(&test, "run final output test", PermissionProfile::Disabled).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    let bodies = request_log
+        .requests()
+        .into_iter()
+        .map(|request| request.body_json())
+        .collect::<Vec<_>>();
+    let outputs = collect_tool_outputs(&bodies)?;
+    let output = outputs.get(call_id).expect("missing exec_command output");
+    assert!(
+        output.output.ends_with("FINAL_EXEC_MARKER"),
+        "{:?}",
+        output.output
+    );
+    assert_eq!(output.exit_code, Some(7));
+    assert_eq!(output.process_id, None);
+    Ok(())
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unified_exec_respects_early_exit_notifications() -> Result<()> {
     // TODO(anp): Remove after unified-exec fixtures use target-native commands.
@@ -2539,6 +2592,13 @@ async fn write_stdin_returns_exit_metadata_and_clears_session() -> Result<()> {
         .exit_code
         .expect("expected exit_code after sending EOF");
     assert_eq!(exit_code, 0, "cat should exit cleanly after EOF");
+    assert!(
+        !test
+            .codex
+            .terminate_background_terminal(process_id.parse()?)
+            .await,
+        "completed session should already be retired from the process store"
+    );
 
     let exit_chunk = exit_output
         .chunk_id
