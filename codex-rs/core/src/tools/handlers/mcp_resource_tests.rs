@@ -151,14 +151,21 @@ fn serialize_function_output_preserves_small_payload() {
     let expected = serde_json::to_string(&payload).expect("serialize payload");
 
     let output = serialize_function_output(payload, TruncationPolicy::Bytes(1_024))
-        .expect("serialize function output")
-        .into_text();
+        .expect("serialize function output");
+    let arguments = ToolPayload::Function {
+        arguments: "{}".to_string(),
+    };
 
-    assert_eq!(output, expected);
+    assert_eq!(output.log_output(), expected);
+    assert_eq!(output.code_mode_result(&arguments), json!(expected));
+    assert_eq!(
+        Box::new(output).into_code_mode_result(&arguments),
+        json!(expected)
+    );
 }
 
 #[test]
-fn serialize_function_output_caps_read_resource_payload() {
+fn serialize_function_output_bounds_projections_but_keeps_the_full_result() {
     let truncation_policy = TruncationPolicy::Bytes(8_000);
     let payload = ReadResourcePayload {
         server: "hosted".to_string(),
@@ -171,12 +178,157 @@ fn serialize_function_output_caps_read_resource_payload() {
         }]),
     };
     let serialized = serde_json::to_string(&payload).expect("serialize payload");
-    let expected = truncate_text(&serialized, truncation_policy * 1.2);
+    let output =
+        serialize_function_output(payload, truncation_policy).expect("serialize function output");
+    let arguments = ToolPayload::Function {
+        arguments: "{}".to_string(),
+    };
+    let bounded = output.log_output();
+    assert_eq!(bounded, truncate_text(&serialized, truncation_policy * 1.2));
+    assert!(bounded.len() < serialized.len());
+    assert_eq!(output.code_mode_result(&arguments), json!(bounded));
+    let ResponseInputItem::FunctionCallOutput {
+        output: response, ..
+    } = output.to_response_item("call-1", &arguments)
+    else {
+        panic!("expected function-call output");
+    };
+    assert_eq!(response.body.to_text(), Some(bounded));
+    assert_eq!(
+        Box::new(Box::new(output)).into_code_mode_result(&arguments),
+        json!(serialized)
+    );
+}
 
-    let output = serialize_function_output(payload, truncation_policy)
-        .expect("serialize bounded function output")
-        .into_text();
+#[tokio::test]
+async fn resource_operation_bounds_event_hook_and_dispatch_trace() -> anyhow::Result<()> {
+    use crate::tools::context::ToolCallSource;
+    use crate::tools::registry::CoreToolRuntime;
+    use crate::tools::tool_dispatch_trace::ToolDispatchTrace;
+    use crate::turn_diff_tracker::TurnDiffTracker;
+    use codex_protocol::openai_models::TruncationPolicyConfig;
+    use codex_protocol::protocol::EventMsg;
+    use codex_protocol::protocol::SessionSource;
+    use codex_rollout_trace::ThreadStartedTraceMetadata;
+    use std::path::PathBuf;
+    use tokio_util::sync::CancellationToken;
 
-    assert_ne!(output, serialized);
-    assert_eq!(output, expected);
+    let trace_root = tempfile::tempdir()?;
+    let (mut session, turn, events) =
+        crate::session::tests::make_session_and_context_with_rx().await;
+    let session_mut = Arc::get_mut(&mut session).expect("session is not yet shared");
+    let trace = codex_rollout_trace::ThreadTraceContext::start_root_in_root_for_test(
+        trace_root.path(),
+        ThreadStartedTraceMetadata {
+            thread_id: session_mut.thread_id.to_string(),
+            agent_path: "/root".to_string(),
+            task_name: None,
+            nickname: None,
+            agent_role: None,
+            session_source: SessionSource::Exec,
+            cwd: PathBuf::from("/workspace"),
+            rollout_path: None,
+            model: "gpt-test".to_string(),
+            provider_name: "test-provider".to_string(),
+            approval_policy: "never".to_string(),
+            sandbox_policy: "danger-full-access".to_string(),
+        },
+    )?;
+    trace.record_codex_turn_started(turn.sub_id.as_str());
+    trace.start_code_cell_trace(turn.sub_id.as_str(), "cell-1", "exec-1", "read resource");
+    session_mut.services.rollout_thread_trace = trace;
+
+    let mut step = StepContext::for_test(Arc::clone(&turn));
+    let settings = Arc::make_mut(&mut Arc::make_mut(&mut step).settings);
+    Arc::make_mut(&mut settings.model_info).truncation_policy = TruncationPolicyConfig::bytes(512);
+    let arguments = json!({"server": "hosted", "uri": "skill://large"});
+    let invocation = ToolInvocation {
+        session: Arc::clone(&session),
+        step_context: Arc::clone(&step),
+        turn: Arc::clone(&turn),
+        cancellation_token: CancellationToken::new(),
+        tracker: Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new())),
+        call_id: "resource-call".to_string(),
+        tool_name: codex_tools::ToolName::plain("read_mcp_resource"),
+        source: ToolCallSource::CodeMode {
+            cell_id: "cell-1".to_string(),
+            runtime_tool_call_id: "tool-1".to_string(),
+        },
+        payload: ToolPayload::Function {
+            arguments: arguments.to_string(),
+        },
+        environments: Default::default(),
+    };
+    let dispatch_trace = ToolDispatchTrace::start(&invocation);
+    let payload = ReadResourcePayload {
+        server: "hosted".to_string(),
+        uri: "skill://large".to_string(),
+        result: ReadResourceResult::new(vec![ResourceContents::TextResourceContents {
+            uri: "skill://large".to_string(),
+            mime_type: Some("text/plain".to_string()),
+            text: "x".repeat(8_192),
+            meta: None,
+        }]),
+    };
+    let serialized = serde_json::to_string(&payload)?;
+    let output = run_resource_operation(
+        &session,
+        &step,
+        &invocation.call_id,
+        McpInvocation {
+            server: "hosted".to_string(),
+            tool: "read_mcp_resource".to_string(),
+            arguments: Some(arguments),
+        },
+        async { Ok(payload) },
+    )
+    .await?;
+    let bounded = output.log_output();
+    assert!(bounded.len() < serialized.len());
+    assert!(bounded.contains("truncated"));
+
+    let completed = loop {
+        if let EventMsg::ItemCompleted(event) = events.try_recv()?.msg
+            && let TurnItem::McpToolCall(item) = event.item
+        {
+            break item;
+        }
+    };
+    assert_eq!(completed.status, McpToolCallStatus::Completed);
+    assert_eq!(
+        completed.result.expect("resource result").content[0]["text"],
+        json!(bounded)
+    );
+
+    let handler = ReadMcpResourceHandler::new(None);
+    let hook = handler
+        .post_tool_use_payload(&invocation, output.as_ref())
+        .expect("resource hook payload");
+    assert_eq!(hook.tool_response, json!(bounded));
+
+    dispatch_trace.record_completed(
+        &invocation,
+        &invocation.call_id,
+        &invocation.payload,
+        output.as_ref(),
+    );
+    let trace_dir = std::fs::read_dir(trace_root.path())?
+        .next()
+        .expect("trace bundle")?
+        .path();
+    let replayed = codex_rollout_trace::replay_bundle(&trace_dir)?;
+    let result_id = replayed.tool_calls["resource-call"]
+        .raw_result_payload_id
+        .as_ref()
+        .expect("recorded dispatch result");
+    let raw = std::fs::read(trace_dir.join(&replayed.raw_payloads[result_id].path))?;
+    assert_eq!(
+        serde_json::from_slice::<Value>(&raw)?,
+        json!({"type": "code_mode_response", "value": bounded})
+    );
+    assert_eq!(
+        output.into_code_mode_result(&invocation.payload),
+        json!(serialized)
+    );
+    Ok(())
 }

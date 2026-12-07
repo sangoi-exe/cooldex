@@ -695,6 +695,48 @@ fn post_tool_use_feedback_output_keeps_code_mode_result_typed() {
     );
 }
 
+#[test]
+fn post_tool_use_feedback_forwards_consuming_code_mode_result_through_boxes() {
+    struct SplitOutput;
+
+    impl ToolOutput for SplitOutput {
+        fn log_output(&self) -> String {
+            "bounded".to_string()
+        }
+
+        fn success_for_logging(&self) -> bool {
+            true
+        }
+
+        fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
+            FunctionToolOutput::from_text("bounded".to_string(), Some(true))
+                .to_response_item(call_id, payload)
+        }
+
+        fn into_code_mode_result(self: Box<Self>, _payload: &ToolPayload) -> Value {
+            serde_json::json!("full")
+        }
+    }
+
+    let result = AnyToolResult {
+        call_id: "call-1".to_string(),
+        payload: ToolPayload::Function {
+            arguments: "{}".to_string(),
+        },
+        result: Box::new(PostToolUseFeedbackOutput {
+            original: Box::new(Box::new(SplitOutput)),
+            model_visible: FunctionToolOutput::from_text("hook feedback".to_string(), None),
+        }),
+        post_tool_use_payload: None,
+    };
+
+    assert_eq!(
+        result.result.code_mode_result(&result.payload),
+        serde_json::json!("bounded")
+    );
+    assert_eq!(result.code_mode_result(), serde_json::json!("full"));
+}
+
 #[test_case::test_case(false; "success")]
 #[test_case::test_case(true; "tool error")]
 fn post_tool_use_feedback_output_preserves_mcp_result_metadata(tool_error: bool) {

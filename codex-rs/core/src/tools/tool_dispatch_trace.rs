@@ -104,6 +104,7 @@ fn tool_dispatch_result(
             })
         }
         ToolCallSource::CodeMode { .. } => Some(ToolDispatchResult::CodeModeResponse {
+            // Tracing borrows the projection, which may be bounded independently of the final JavaScript value.
             value: result.code_mode_result(payload),
         }),
     }

@@ -10,6 +10,7 @@ use codex_protocol::items::McpToolCallItem;
 use codex_protocol::items::McpToolCallStatus;
 use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::CallToolResult;
+use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::function_call_output_content_items_to_text;
 use codex_protocol::protocol::TruncationPolicy;
 use codex_utils_output_truncation::truncate_text;
@@ -361,15 +362,18 @@ where
 
     match result {
         Ok(output) => {
-            let content =
-                function_call_output_content_items_to_text(&output.body).unwrap_or_default();
+            let content = function_call_output_content_items_to_text(&output.bounded.body)
+                .unwrap_or_default();
             emit_tool_call_end(
                 session,
                 turn,
                 call_id,
                 invocation,
                 start.elapsed(),
-                Ok(call_tool_result_from_content(&content, output.success)),
+                Ok(call_tool_result_from_content(
+                    &content,
+                    output.bounded.success,
+                )),
             )
             .await;
             Ok(boxed_tool_output(output))
@@ -409,10 +413,34 @@ fn normalize_required_string(field: &str, value: String) -> Result<String, Funct
     }
 }
 
+// Merge-safety anchor: dispatch trace borrows the bounded projection; only the final Code Mode consumer takes the full serialized resource.
+struct ResourceToolOutput {
+    full: String,
+    bounded: FunctionToolOutput,
+}
+
+impl ToolOutput for ResourceToolOutput {
+    fn log_output(&self) -> String {
+        self.bounded.log_output()
+    }
+
+    fn success_for_logging(&self) -> bool {
+        self.bounded.success_for_logging()
+    }
+
+    fn to_response_item(&self, call_id: &str, payload: &ToolPayload) -> ResponseInputItem {
+        self.bounded.to_response_item(call_id, payload)
+    }
+
+    fn into_code_mode_result(self: Box<Self>, _payload: &ToolPayload) -> Value {
+        Value::String(self.full)
+    }
+}
+
 fn serialize_function_output<T>(
     payload: T,
     truncation_policy: TruncationPolicy,
-) -> Result<FunctionToolOutput, FunctionCallError>
+) -> Result<ResourceToolOutput, FunctionCallError>
 where
     T: Serialize,
 {
@@ -421,11 +449,11 @@ where
             "failed to serialize MCP resource response: {err}"
         ))
     })?;
-    // Match regular MCP tool outputs by bounding the copy persisted to the
-    // rollout and injected into model context.
-    let content = truncate_text(&content, with_serialization_allowance(truncation_policy));
-
-    Ok(FunctionToolOutput::from_text(content, Some(true)))
+    let bounded = truncate_text(&content, with_serialization_allowance(truncation_policy));
+    Ok(ResourceToolOutput {
+        full: content,
+        bounded: FunctionToolOutput::from_text(bounded, Some(true)),
+    })
 }
 
 fn parse_arguments(raw_args: &str) -> Result<Option<Value>, FunctionCallError> {

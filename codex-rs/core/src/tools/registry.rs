@@ -320,7 +320,7 @@ impl AnyToolResult {
         let Self {
             payload, result, ..
         } = self;
-        result.code_mode_result(&payload)
+        result.into_code_mode_result(&payload)
     }
 }
 
@@ -352,6 +352,10 @@ impl ToolOutput for PostToolUseFeedbackOutput {
 
     fn code_mode_result(&self, payload: &ToolPayload) -> Value {
         self.original.code_mode_result(payload)
+    }
+
+    fn into_code_mode_result(self: Box<Self>, payload: &ToolPayload) -> Value {
+        self.original.into_code_mode_result(payload)
     }
 
     fn tool_result_metadata(&self) -> Option<&Value> {

@@ -64,8 +64,15 @@ pub trait ToolOutput: Send {
         None
     }
 
+    /// Returns the borrowed Code Mode projection used by dispatch tracing.
+    /// It may be a bounded representation rather than the final value sent to JavaScript.
     fn code_mode_result(&self, payload: &ToolPayload) -> JsonValue {
         response_input_to_code_mode_result(self.to_response_item("", payload))
+    }
+
+    /// Consumes the output to deliver the authoritative value to JavaScript.
+    fn into_code_mode_result(self: Box<Self>, payload: &ToolPayload) -> JsonValue {
+        self.code_mode_result(payload)
     }
 
     /// Borrows original host-only metadata for recording, not for model output or logging.
@@ -120,6 +127,10 @@ where
 
     fn code_mode_result(&self, payload: &ToolPayload) -> JsonValue {
         (**self).code_mode_result(payload)
+    }
+
+    fn into_code_mode_result(self: Box<Self>, payload: &ToolPayload) -> JsonValue {
+        (*self).into_code_mode_result(payload)
     }
 
     fn tool_result_metadata(&self) -> Option<&JsonValue> {

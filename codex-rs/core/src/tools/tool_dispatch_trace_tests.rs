@@ -203,7 +203,7 @@ async fn dispatch_lifecycle_trace_records_direct_and_code_mode_requesters() -> a
         replayed.tool_calls["code-mode-call"]
             .raw_result_payload_id
             .is_some(),
-        "code-mode calls should keep the result returned to JavaScript",
+        "code-mode calls should keep the borrowed result projection",
     );
 
     Ok(())
