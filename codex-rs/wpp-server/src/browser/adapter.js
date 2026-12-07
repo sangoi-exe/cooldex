@@ -104,29 +104,38 @@
     }
 
     function poll() {
-        if (state === 'loading' || state === 'pairing') {
-            try {
-                const socket = window.require('WAWebSocketModel').Socket;
-                if (typeof socket?.hasSynced !== 'boolean') throw Object.assign(new Error(), { name: 'UnsupportedSocketInterface' });
+        let synced = false;
+        let unpaired = false;
+        try {
+            const socket = window.require('WAWebSocketModel').Socket;
+            synced = socket.hasSynced === true;
+            unpaired = !synced && (socket.state === 'UNPAIRED' || socket.state === 'UNPAIRED_IDLE');
+            if (!unpaired && typeof socket.hasSynced !== 'boolean') throw Object.assign(new Error(), { name: 'UnsupportedSocketInterface' });
+            if (state === 'loading' || state === 'pairing') {
                 state = 'pairing';
                 failure = null;
-                if (socket.hasSynced && !initializing) {
+                if (synced && !initializing) {
                     initializing = true;
                     void initialize();
                 }
-            } catch (error) {
+            }
+        } catch (error) {
+            if (state === 'loading' || state === 'pairing') {
                 if (Date.now() - started >= 30000) {
                     // Keep probing: the page may simply have been slow to load.
                     failure = errorInfo(error, 'load');
                 }
+            } else if (state === 'ready') {
+                failure = errorInfo(error, 'load');
+                state = 'error';
             }
         }
-        return { state, error: failure, messages: pending.splice(0) };
+        return { state: state === 'ready' && !synced ? 'pairing' : state, synced, unpaired, error: failure, messages: pending.splice(0) };
     }
 
     async function send(text) {
         try {
-            if (state !== 'ready') throw Object.assign(new Error(), { name: 'NotReady' });
+            if (state !== 'ready' || window.require('WAWebSocketModel').Socket.hasSynced !== true) throw Object.assign(new Error(), { name: 'NotReady' });
             const prefs = window.require('WAWebUserPrefsMeUser');
             const from = chat.id.isLid() ? prefs.getMaybeMeLidUser() : prefs.getMaybeMePnUser();
             if (!from) throw Object.assign(new Error(), { name: 'SenderUnavailable' });

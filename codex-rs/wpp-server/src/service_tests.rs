@@ -1,4 +1,5 @@
 use super::*;
+use std::sync::Arc;
 use tempfile::TempDir;
 use tempfile::tempdir;
 use tokio::net::unix::OwnedReadHalf;
@@ -37,6 +38,18 @@ impl TestClient {
         {
             ServerMessage::Answer(answer) => answer,
             other => panic!("expected answer, got {other:?}"),
+        }
+    }
+
+    async fn pairing(&mut self) -> PairingNotice {
+        match timeout(WAIT, read_frame::<ServerMessage>(&mut self.read))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            ServerMessage::Pairing(notice) => notice,
+            other => panic!("expected pairing notice, got {other:?}"),
         }
     }
 }
@@ -88,11 +101,17 @@ impl BrokerFixture {
 
     fn quote(&self, id: &str, quoted_id: &str, text: &str) {
         self.browser
-            .send(BrowserEvent::Quote(IncomingQuote {
+            .send(BrowserEvent::Page(PageEvent::Quote(IncomingQuote {
                 id: id.to_owned(),
                 quoted_id: quoted_id.to_owned(),
                 text: text.to_owned(),
-            }))
+            })))
+            .unwrap();
+    }
+
+    fn pairing(&self, notice: PairingNotice) {
+        self.browser
+            .send(BrowserEvent::Page(PageEvent::Pairing(notice)))
             .unwrap();
     }
 
@@ -411,4 +430,148 @@ async fn first_browser_start_failure_reaches_the_originating_socket() {
     let _ = shutdown_tx.send(());
     timeout(WAIT, worker).await.unwrap().unwrap();
     drop(lock);
+}
+
+#[tokio::test]
+async fn current_pairing_link_reaches_both_clients_once_and_sync_retires_it() {
+    let mut fixture = BrokerFixture::new();
+    let mut a = TestClient::connect(&fixture.socket).await;
+    a.send(ClientMessage::Publish(question("A", 0, "First", &["Yes"])))
+        .await;
+    let first = fixture.job().await;
+    let required = PairingNotice::Required {
+        url: "http://127.0.0.1:12345/attempt".into(),
+    };
+    fixture.pairing(required.clone());
+    assert_eq!(a.pairing().await, required);
+    fixture.pairing(required.clone());
+
+    let mut b = TestClient::connect(&fixture.socket).await;
+    assert_eq!(b.pairing().await, required);
+    b.send(ClientMessage::Publish(question("B", 0, "Second", &["Yes"])))
+        .await;
+    fixture.pairing(PairingNotice::Synchronized);
+    assert_eq!(a.pairing().await, PairingNotice::Synchronized);
+    assert_eq!(b.pairing().await, PairingNotice::Synchronized);
+
+    let mut later = TestClient::connect(&fixture.socket).await;
+    assert!(
+        timeout(
+            Duration::from_millis(50),
+            read_frame::<ServerMessage>(&mut later.read)
+        )
+        .await
+        .is_err()
+    );
+    assert!(
+        timeout(Duration::from_millis(50), fixture.jobs.recv())
+            .await
+            .is_err()
+    );
+    fixture.sent(&first, "out-a");
+    let second = fixture.job().await;
+    assert_eq!(
+        second.text,
+        "Codex | B-sender\n\nQuestion 1: Second\n1. Yes"
+    );
+    fixture.sent(&second, "out-b");
+    assert!(
+        timeout(Duration::from_millis(50), fixture.jobs.recv())
+            .await
+            .is_err()
+    );
+    drop((a, b, later));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn real_clients_receive_current_link_while_first_browser_send_waits() {
+    let mut fixture = BrokerFixture::new();
+    let executable = std::env::current_exe().unwrap();
+    let home = fixture._home.path().to_path_buf();
+    let (a_tx, mut a_rx) = mpsc::unbounded_channel();
+    let a = crate::Client::new(
+        executable.clone(),
+        home.clone(),
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+        Arc::new(|_, _| panic!("publication failed")),
+        Arc::new(move |notice| {
+            let _ = a_tx.send(notice);
+        }),
+    );
+    a.publish(question("A", 0, "First", &["Yes"])).unwrap();
+    let first = fixture.job().await;
+    let required = PairingNotice::Required {
+        url: "http://127.0.0.1:12345/attempt".into(),
+    };
+    fixture.pairing(required.clone());
+    assert_eq!(
+        timeout(WAIT, a_rx.recv()).await.unwrap(),
+        Some(required.clone())
+    );
+
+    let (b_tx, mut b_rx) = mpsc::unbounded_channel();
+    let b = crate::Client::new(
+        executable,
+        home,
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+        Arc::new(|_, _| panic!("publication failed")),
+        Arc::new(move |notice| {
+            let _ = b_tx.send(notice);
+        }),
+    );
+    b.publish(question("B", 0, "Second", &["Yes"])).unwrap();
+    assert_eq!(timeout(WAIT, b_rx.recv()).await.unwrap(), Some(required));
+    assert!(
+        timeout(Duration::from_millis(50), fixture.jobs.recv())
+            .await
+            .is_err()
+    );
+    fixture.pairing(PairingNotice::Synchronized);
+    assert_eq!(
+        timeout(WAIT, a_rx.recv()).await.unwrap(),
+        Some(PairingNotice::Synchronized)
+    );
+    assert_eq!(
+        timeout(WAIT, b_rx.recv()).await.unwrap(),
+        Some(PairingNotice::Synchronized)
+    );
+    fixture.sent(&first, "out-a");
+    let second = fixture.job().await;
+    assert_eq!(
+        second.text,
+        "Codex | B-sender\n\nQuestion 1: Second\n1. Yes"
+    );
+    fixture.sent(&second, "out-b");
+    drop((a, b));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn unavailable_retires_link_and_initial_synced_start_has_no_notice() {
+    let mut fixture = BrokerFixture::new();
+    let mut a = TestClient::connect(&fixture.socket).await;
+    a.send(ClientMessage::Publish(question("A", 0, "First", &["Yes"])))
+        .await;
+    let _first = fixture.job().await;
+    fixture.pairing(PairingNotice::Synchronized);
+    fixture.pairing(PairingNotice::Unavailable);
+    let required = PairingNotice::Required {
+        url: "http://127.0.0.1:12345/attempt".into(),
+    };
+    fixture.pairing(required.clone());
+    assert_eq!(a.pairing().await, required);
+    fixture.pairing(PairingNotice::Unavailable);
+    assert_eq!(a.pairing().await, PairingNotice::Unavailable);
+    let mut later = TestClient::connect(&fixture.socket).await;
+    assert!(
+        timeout(
+            Duration::from_millis(50),
+            read_frame::<ServerMessage>(&mut later.read)
+        )
+        .await
+        .is_err()
+    );
+    drop((a, later));
+    fixture.stop().await;
 }

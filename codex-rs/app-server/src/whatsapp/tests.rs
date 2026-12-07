@@ -40,6 +40,57 @@ fn answer() -> Answer {
     }
 }
 
+#[tokio::test]
+async fn pairing_notices_become_global_warnings_with_distinct_statuses() {
+    use crate::outgoing_message::OutgoingEnvelope;
+    use crate::outgoing_message::OutgoingMessage;
+    use crate::outgoing_message::OutgoingMessageSender;
+    use codex_analytics::AnalyticsEventsClient;
+    use codex_app_server_protocol::ServerNotification;
+    use codex_app_server_protocol::WarningNotification;
+
+    let (warning_tx, mut warning_rx) = mpsc::unbounded_channel();
+    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(4);
+    let outgoing = OutgoingMessageSender::new(outgoing_tx, AnalyticsEventsClient::disabled());
+    let cases = [
+        (
+            PairingNotice::Required {
+                url: "http://127.0.0.1:12345/pair".into(),
+            },
+            "Pair your secondary WhatsApp account: open http://127.0.0.1:12345/pair on this computer and scan the QR in the Cooldex Chromium window.",
+        ),
+        (
+            PairingNotice::Synchronized,
+            "WhatsApp session synchronized. The pairing link is no longer available.",
+        ),
+        (
+            PairingNotice::Unavailable,
+            "The WhatsApp pairing link is no longer available; check the channel.",
+        ),
+    ];
+    for (notice, expected) in cases {
+        send_pairing_notice(&warning_tx, notice);
+        let message = warning_rx.try_recv().expect("pairing notice queued");
+        crate::startup_warnings::send_warning(&outgoing, message).await;
+        let OutgoingEnvelope::Broadcast {
+            message: OutgoingMessage::AppServerNotification(envelope),
+        } = outgoing_rx.try_recv().expect("warning broadcast")
+        else {
+            panic!("expected a global app-server notification");
+        };
+        let ServerNotification::Warning(warning) = envelope.notification else {
+            panic!("expected warning notification");
+        };
+        assert_eq!(
+            warning,
+            WarningNotification {
+                thread_id: None,
+                message: expected.to_string(),
+            }
+        );
+    }
+}
+
 #[test]
 fn source_filter_uses_spawn_and_thread_classification() {
     let child = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -63,8 +114,8 @@ fn source_filter_uses_spawn_and_thread_classification() {
     );
     let source = eligible_source(&child, Some(&ThreadSource::Subagent), true).unwrap();
     assert_eq!(
-        sender_label(&source, Path::new("/home/me/my-repo"), "thread-1"),
-        "Agent researcher (scout) · my-repo · thread-1"
+        sender_label(&source, Path::new("/home/me/my-repo")),
+        "Agent researcher (scout) · my-repo"
     );
     assert_eq!(
         eligible_source(

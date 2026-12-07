@@ -422,6 +422,7 @@ impl MessageProcessor {
                                 config_manager.clone(),
                                 turn_admission.clone(),
                                 Arc::clone(&extension_event_sink),
+                                startup_warnings_tx.clone(),
                             ))
                         }),
                     },

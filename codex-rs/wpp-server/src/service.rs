@@ -21,12 +21,14 @@ use tracing::warn;
 
 use crate::browser::Browser;
 use crate::browser::IncomingQuote;
+use crate::browser::PageEvent;
 use crate::client::RuntimePaths;
 use crate::client::verify_peer;
 use crate::protocol::Answer;
 use crate::protocol::ClientMessage;
 use crate::protocol::Message;
 use crate::protocol::MessageBody;
+use crate::protocol::PairingNotice;
 use crate::protocol::QuestionRef;
 use crate::protocol::ServerMessage;
 use crate::protocol::read_frame;
@@ -138,7 +140,7 @@ enum BrowserEvent {
         id: u64,
         result: anyhow::Result<String>,
     },
-    Quote(IncomingQuote),
+    Page(PageEvent),
     Exited,
 }
 
@@ -207,8 +209,8 @@ async fn browser_worker(
             Some(job) => job,
             None => tokio::select! {
                 _ = &mut shutdown => break,
-                quote = incoming.recv() => match quote {
-                    Some(quote) => { let _ = events.send(BrowserEvent::Quote(quote)); continue; }
+                event = incoming.recv() => match event {
+                    Some(event) => { let _ = events.send(BrowserEvent::Page(event)); continue; }
                     None => { browser_lost = true; break; }
                 },
                 job = jobs.recv() => match job {
@@ -222,8 +224,8 @@ async fn browser_worker(
         loop {
             tokio::select! {
                 _ = &mut shutdown => break 'worker,
-                quote = incoming.recv() => match quote {
-                    Some(quote) => { let _ = events.send(BrowserEvent::Quote(quote)); }
+                event = incoming.recv() => match event {
+                    Some(event) => { let _ = events.send(BrowserEvent::Page(event)); }
                     None => {
                         browser_lost = true;
                         interrupted_job = Some(job.id);
@@ -239,6 +241,11 @@ async fn browser_worker(
                 }
             }
         }
+    }
+    if browser_lost {
+        let _ = events.send(BrowserEvent::Page(PageEvent::Pairing(
+            PairingNotice::Unavailable,
+        )));
     }
     if let Err(error) = browser.close().await {
         warn!(reason = %browser_diagnostic(&error), "WhatsApp browser did not close cleanly");
@@ -270,6 +277,7 @@ fn accept_client(
     next_connection: &mut u64,
     connections: &mut Connections,
     events: &mpsc::UnboundedSender<ConnectionEvent>,
+    pairing_url: Option<&str>,
 ) {
     if verify_peer(&stream).is_err() {
         warn!("rejected WhatsApp socket connection from a different user");
@@ -278,6 +286,11 @@ fn accept_client(
     let id = *next_connection;
     *next_connection += 1;
     let (responses, mut receiver) = mpsc::unbounded_channel();
+    if let Some(url) = pairing_url {
+        let _ = responses.send(ServerMessage::Pairing(PairingNotice::Required {
+            url: url.to_owned(),
+        }));
+    }
     connections.insert(id, responses);
     let events = events.clone();
     tokio::spawn(async move {
@@ -335,12 +348,15 @@ impl OriginKey {
 }
 
 struct Route {
-    connection: Option<u64>,
-    message: Message,
+    connection: u64,
+    thread_id: String,
+    turn_id: String,
+    item_id: String,
+    question: Option<(QuestionRef, Vec<String>)>,
 }
 
 enum SendKind {
-    Publication { connection: u64, message: Message },
+    Publication(Route),
     Refusal,
 }
 
@@ -352,8 +368,11 @@ struct PendingSend {
 impl PendingSend {
     fn publication(connection: u64, message: Message) -> Self {
         let mut text = format!("Codex | {}\n\n", message.sender);
-        match &message.body {
-            MessageBody::Text(body) => text.push_str(body),
+        let question = match message.body {
+            MessageBody::Text(body) => {
+                text.push_str(&body);
+                None
+            }
             MessageBody::Question {
                 index,
                 title,
@@ -363,14 +382,18 @@ impl PendingSend {
                 for (index, option) in options.iter().enumerate() {
                     text.push_str(&format!("\n{}. {option}", index + 1));
                 }
+                Some((QuestionRef { index, title }, options))
             }
-        }
+        };
         Self {
             text,
-            kind: SendKind::Publication {
+            kind: SendKind::Publication(Route {
                 connection,
-                message,
-            },
+                thread_id: message.thread_id,
+                turn_id: message.turn_id,
+                item_id: message.item_id,
+                question,
+            }),
         }
     }
 
@@ -383,13 +406,9 @@ impl PendingSend {
 }
 
 fn answer_for(route: &Route, quote: IncomingQuote) -> Answer {
-    let (question, text) = match &route.message.body {
-        MessageBody::Text(_) => (None, quote.text),
-        MessageBody::Question {
-            index,
-            title,
-            options,
-        } => {
+    let (question, text) = match &route.question {
+        None => (None, quote.text),
+        Some((question, options)) => {
             let text = quote
                 .text
                 .trim()
@@ -399,19 +418,13 @@ fn answer_for(route: &Route, quote: IncomingQuote) -> Answer {
                 .and_then(|index| options.get(index))
                 .cloned()
                 .unwrap_or(quote.text);
-            (
-                Some(QuestionRef {
-                    index: *index,
-                    title: title.clone(),
-                }),
-                text,
-            )
+            (Some(question.clone()), text)
         }
     };
     Answer {
-        thread_id: route.message.thread_id.clone(),
-        turn_id: route.message.turn_id.clone(),
-        item_id: route.message.item_id.clone(),
+        thread_id: route.thread_id.clone(),
+        turn_id: route.turn_id.clone(),
+        item_id: route.item_id.clone(),
         question,
         text,
         whatsapp_id: quote.id,
@@ -420,7 +433,7 @@ fn answer_for(route: &Route, quote: IncomingQuote) -> Answer {
 
 fn route_quote(
     quote: IncomingQuote,
-    routes: &HashMap<String, Route>,
+    routes: &HashMap<String, Option<Route>>,
     connections: &Connections,
     pending_replies: &mut HashMap<String, u64>,
     queue: &mut VecDeque<PendingSend>,
@@ -428,15 +441,15 @@ fn route_quote(
     let Some(route) = routes.get(&quote.quoted_id) else {
         return false;
     };
-    if let Some(connection) = route.connection
-        && let Some(client) = connections.get(&connection)
+    if let Some(route) = route
+        && let Some(client) = connections.get(&route.connection)
     {
         let id = quote.id.clone();
         if client
             .send(ServerMessage::Answer(answer_for(route, quote)))
             .is_ok()
         {
-            pending_replies.insert(id, connection);
+            pending_replies.insert(id, route.connection);
         } else {
             queue.push_back(PendingSend::refusal());
         }
@@ -461,19 +474,26 @@ async fn run_broker(
     tokio::pin!(first_client);
     let mut seen_origins = HashSet::new();
     let mut seen_incoming = HashSet::new();
-    let mut routes: HashMap<String, Route> = HashMap::new();
+    let mut routes: HashMap<String, Option<Route>> = HashMap::new();
     let mut pending_replies: HashMap<String, u64> = HashMap::new();
     let mut queue: VecDeque<PendingSend> = VecDeque::new();
-    let mut active: Option<(u64, PendingSend)> = None;
+    let mut active: Option<(u64, SendKind)> = None;
     let mut early_quotes = Vec::new();
     let mut next_job = 0;
+    let mut pairing_url: Option<String> = None;
 
     loop {
         if had_client && connections.is_empty() {
             if let Some(lock) = paths.try_lock()? {
                 while let Some(result) = listener.accept().now_or_never() {
                     let (stream, _) = result.context("cannot accept WhatsApp connection")?;
-                    accept_client(stream, &mut next_connection, &mut connections, &events);
+                    accept_client(
+                        stream,
+                        &mut next_connection,
+                        &mut connections,
+                        &events,
+                        pairing_url.as_deref(),
+                    );
                 }
                 if connections.is_empty() {
                     return Ok(lock);
@@ -482,8 +502,8 @@ async fn run_broker(
         }
         if active.is_none() {
             while let Some(pending) = queue.pop_front() {
-                if let SendKind::Publication { connection, .. } = &pending.kind
-                    && !connections.contains_key(connection)
+                if let SendKind::Publication(route) = &pending.kind
+                    && !connections.contains_key(&route.connection)
                 {
                     continue;
                 }
@@ -491,10 +511,10 @@ async fn run_broker(
                 next_job += 1;
                 jobs.send(BrowserJob {
                     id,
-                    text: pending.text.clone(),
+                    text: pending.text,
                 })
                 .map_err(|_| anyhow::anyhow!("WhatsApp browser worker stopped"))?;
-                active = Some((id, pending));
+                active = Some((id, pending.kind));
                 break;
             }
         }
@@ -502,7 +522,7 @@ async fn run_broker(
         tokio::select! {
             accepted = listener.accept() => {
                 let (stream, _) = accepted.context("cannot accept WhatsApp connection")?;
-                accept_client(stream, &mut next_connection, &mut connections, &events);
+                accept_client(stream, &mut next_connection, &mut connections, &events, pairing_url.as_deref());
                 had_client |= !connections.is_empty();
             }
             Some(event) = connection_events.recv() => match event {
@@ -523,8 +543,8 @@ async fn run_broker(
                     connections.remove(&connection);
                     pending_replies.retain(|_, owner| *owner != connection);
                     for route in routes.values_mut() {
-                        if route.connection == Some(connection) {
-                            route.connection = None;
+                        if route.as_ref().is_some_and(|route| route.connection == connection) {
+                            *route = None;
                         }
                     }
                     #[cfg(test)]
@@ -535,27 +555,27 @@ async fn run_broker(
             },
             browser = browser_events.recv() => match browser {
                 Some(BrowserEvent::Sent { id, result }) => {
-                    let Some((expected, pending)) = active.take() else { continue };
+                    let Some((expected, kind)) = active.take() else { continue };
                     if expected != id {
                         anyhow::bail!("WhatsApp browser returned an unexpected send result");
                     }
-                    match (pending.kind, result) {
-                        (SendKind::Publication { connection, message }, Ok(id)) => {
+                    match (kind, result) {
+                        (SendKind::Publication(route), Ok(id)) => {
                             use std::collections::hash_map::Entry;
                             match routes.entry(id) {
-                                Entry::Vacant(entry) => { entry.insert(Route { connection: connections.contains_key(&connection).then_some(connection), message }); }
+                                Entry::Vacant(entry) => { entry.insert(connections.contains_key(&route.connection).then_some(route)); }
                                 Entry::Occupied(mut entry) => {
-                                    entry.get_mut().connection = None;
+                                    entry.insert(None);
                                     warn!("WhatsApp returned a duplicate sent-message ID; reply routing was disabled");
                                 }
                             }
                         }
-                        (SendKind::Publication { connection, message }, Err(error)) => {
+                        (SendKind::Publication(route), Err(error)) => {
                             warn!(reason = %browser_diagnostic(&error), "WhatsApp publication failed and was not retried");
-                            if let Some(client) = connections.get(&connection) {
+                            if let Some(client) = connections.get(&route.connection) {
                                 let _ = client.send(ServerMessage::SendFailed {
-                                    thread_id: message.thread_id,
-                                    turn_id: message.turn_id,
+                                    thread_id: route.thread_id,
+                                    turn_id: route.turn_id,
                                 });
                             }
                         }
@@ -566,14 +586,29 @@ async fn run_broker(
                         route_quote(quote, &routes, &connections, &mut pending_replies, &mut queue);
                     }
                 }
-                Some(BrowserEvent::Quote(quote)) => {
+                Some(BrowserEvent::Page(PageEvent::Quote(quote))) => {
                     if !seen_incoming.insert(quote.id.clone()) {
                         continue;
                     }
                     if routes.contains_key(&quote.quoted_id) {
                         route_quote(quote, &routes, &connections, &mut pending_replies, &mut queue);
-                    } else if matches!(&active, Some((_, PendingSend { kind: SendKind::Publication { .. }, .. }))) {
+                    } else if matches!(&active, Some((_, SendKind::Publication(_)))) {
                         early_quotes.push(quote);
+                    }
+                }
+                Some(BrowserEvent::Page(PageEvent::Pairing(notice))) => {
+                    let changed = match &notice {
+                        PairingNotice::Required { url } if pairing_url.as_ref() != Some(url) => {
+                            pairing_url = Some(url.clone());
+                            true
+                        }
+                        PairingNotice::Required { .. } => false,
+                        PairingNotice::Synchronized | PairingNotice::Unavailable => pairing_url.take().is_some(),
+                    };
+                    if changed {
+                        for client in connections.values() {
+                            let _ = client.send(ServerMessage::Pairing(notice.clone()));
+                        }
                     }
                 }
                 Some(BrowserEvent::Exited) | None => anyhow::bail!("WhatsApp browser worker stopped"),

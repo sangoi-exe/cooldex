@@ -15,6 +15,8 @@ use anyhow::bail;
 use codex_install_context::InstallContext;
 use tokio::io::BufReader;
 use tokio::net::UnixStream;
+use tokio::net::unix::OwnedReadHalf;
+use tokio::net::unix::OwnedWriteHalf;
 use tokio::process::Command;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
@@ -22,6 +24,7 @@ use tracing::warn;
 
 use crate::protocol::ClientMessage;
 use crate::protocol::Message;
+use crate::protocol::PairingNotice;
 use crate::protocol::ReplyHandler;
 use crate::protocol::ServerMessage;
 use crate::protocol::read_frame;
@@ -40,6 +43,7 @@ impl Client {
         codex_home: PathBuf,
         on_answer: ReplyHandler,
         on_send_failure: Arc<dyn Fn(&str, &str) + Send + Sync>,
+        on_pairing: Arc<dyn Fn(PairingNotice) + Send + Sync>,
     ) -> Self {
         let (messages, receiver) = mpsc::unbounded_channel();
         tokio::spawn(run_client(
@@ -47,6 +51,7 @@ impl Client {
             codex_home,
             on_answer,
             on_send_failure,
+            on_pairing,
             receiver,
         ));
         Self { messages }
@@ -65,23 +70,23 @@ async fn run_client(
     codex_home: PathBuf,
     on_answer: ReplyHandler,
     on_send_failure: Arc<dyn Fn(&str, &str) + Send + Sync>,
+    on_pairing: Arc<dyn Fn(PairingNotice) + Send + Sync>,
     mut messages: mpsc::UnboundedReceiver<Message>,
 ) {
     while let Some(first) = messages.recv().await {
-        let stream = match connect_or_start(&executable, &codex_home).await {
-            Ok(stream) => stream,
+        let (mut read, mut write) = match connect_or_start(&executable, &codex_home).await {
+            Ok(connection) => connection,
             Err(error) => {
                 warn!(%error, "WhatsApp service connection failed; publication was not retried");
                 on_send_failure(&first.thread_id, &first.turn_id);
                 continue;
             }
         };
-        let (read, mut write) = stream.into_split();
         let callback = on_answer.clone();
         let send_failure = on_send_failure.clone();
+        let pairing = on_pairing.clone();
         let (results_tx, mut results_rx) = mpsc::unbounded_channel();
         let mut reader = tokio::spawn(async move {
-            let mut read = BufReader::new(read);
             loop {
                 match read_frame::<ServerMessage>(&mut read).await {
                     Ok(Some(ServerMessage::Answer(answer))) => {
@@ -103,6 +108,7 @@ async fn run_client(
                         warn!("WhatsApp publication failed or was not attempted");
                         send_failure(&thread_id, &turn_id);
                     }
+                    Ok(Some(ServerMessage::Pairing(notice))) => pairing(notice),
                     Ok(Some(ServerMessage::Ready)) | Ok(None) | Err(_) => {
                         warn!("WhatsApp service connection ended");
                         break;
@@ -242,7 +248,9 @@ pub(crate) fn verify_peer(stream: &UnixStream) -> anyhow::Result<()> {
     Ok(())
 }
 
-async fn connect_or_start(executable: &Path, codex_home: &Path) -> anyhow::Result<UnixStream> {
+type Connection = (BufReader<OwnedReadHalf>, OwnedWriteHalf);
+
+async fn connect_or_start(executable: &Path, codex_home: &Path) -> anyhow::Result<Connection> {
     let paths = RuntimePaths::prepare(executable, codex_home)?;
     connect_with_starter(&paths, || {
         let mut child = Command::new(executable)
@@ -266,7 +274,7 @@ async fn connect_or_start(executable: &Path, codex_home: &Path) -> anyhow::Resul
 async fn connect_with_starter(
     paths: &RuntimePaths,
     start: impl FnOnce() -> anyhow::Result<tokio::sync::oneshot::Receiver<()>>,
-) -> anyhow::Result<UnixStream> {
+) -> anyhow::Result<Connection> {
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     let lock = loop {
         if let Some(lock) = paths.try_lock()? {
@@ -333,9 +341,7 @@ async fn connect_with_starter(
             paths.socket.display()
         ),
     }
-    let read = read.into_inner();
-    read.reunite(write)
-        .map_err(|_| anyhow::anyhow!("cannot reunite WhatsApp socket"))
+    Ok((read, write))
 }
 
 #[cfg(test)]

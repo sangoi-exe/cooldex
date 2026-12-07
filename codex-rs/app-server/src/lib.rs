@@ -136,9 +136,6 @@ mod dynamic_tools;
 mod effective_plugin_change;
 mod error_code;
 mod extensions;
-// Merge-safety anchor: the opt-in WhatsApp contributor is Linux-only and participates in app-server thread lifecycles, not public RPCs.
-#[cfg(target_os = "linux")]
-mod whatsapp;
 mod external_auth;
 mod filters;
 mod fs_watch;
@@ -172,6 +169,9 @@ mod turn_admission;
 mod turn_cost_worker;
 mod user_verification;
 mod user_verification_response;
+// Merge-safety anchor: the opt-in WhatsApp contributor is Linux-only and participates in app-server thread lifecycles, not public RPCs.
+#[cfg(target_os = "linux")]
+mod whatsapp;
 
 pub use crate::code_mode_host::AppServerCodeModeHostArgs;
 pub use crate::code_mode_host::CodeModeHostTransport;

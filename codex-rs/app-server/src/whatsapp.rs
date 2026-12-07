@@ -37,7 +37,9 @@ use codex_wpp_server::Answer;
 use codex_wpp_server::Client;
 use codex_wpp_server::Message;
 use codex_wpp_server::MessageBody;
+use codex_wpp_server::PairingNotice;
 use codex_wpp_server::ReplyHandler;
+use tokio::sync::mpsc;
 
 use crate::config_manager::ConfigManager;
 use crate::request_processors::TurnRequestProcessor;
@@ -92,6 +94,7 @@ impl WhatsApp {
         config_manager: ConfigManager,
         admission: TurnAdmission,
         event_sink: Arc<dyn ExtensionEventSink>,
+        startup_warnings: mpsc::UnboundedSender<String>,
     ) -> Self {
         let answer_manager = thread_manager.clone();
         let on_answer: ReplyHandler = Arc::new(move |answer| {
@@ -108,18 +111,35 @@ impl WhatsApp {
                 message: "Could not confirm WhatsApp delivery; check the channel.".to_string(),
             });
         });
+        let on_pairing = Arc::new(move |notice| send_pairing_notice(&startup_warnings, notice));
         Self {
             client: Client::new(
                 options.executable.clone(),
                 options.codex_home.clone(),
                 on_answer,
                 on_failure,
+                on_pairing,
             ),
             thread_manager,
             event_sink,
             include_subagent_messages: options.include_subagent_messages,
         }
     }
+}
+
+fn send_pairing_notice(warnings: &mpsc::UnboundedSender<String>, notice: PairingNotice) {
+    let message = match notice {
+        PairingNotice::Required { url } => format!(
+            "Pair your secondary WhatsApp account: open {url} on this computer and scan the QR in the Cooldex Chromium window."
+        ),
+        PairingNotice::Synchronized => {
+            "WhatsApp session synchronized. The pairing link is no longer available.".to_string()
+        }
+        PairingNotice::Unavailable => {
+            "The WhatsApp pairing link is no longer available; check the channel.".to_string()
+        }
+    };
+    let _ = warnings.send(message);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -161,23 +181,23 @@ fn eligible_source(
     }
 }
 
-fn sender_label(source: &Source, workspace: &Path, thread_id: &str) -> String {
+fn sender_label(source: &Source, workspace: &Path) -> String {
     let workspace = workspace
         .file_name()
         .map(|name| name.to_string_lossy())
         .unwrap_or_else(|| workspace.to_string_lossy());
     match source {
-        Source::Lead => format!("Lead · {workspace} · {thread_id}"),
+        Source::Lead => format!("Lead · {workspace}"),
         Source::Agent { nickname, role } => {
             let nickname = nickname.as_deref().filter(|value| !value.trim().is_empty());
             let role = role.as_deref().filter(|value| !value.trim().is_empty());
             match (nickname, role) {
                 (Some(nickname), Some(role)) => {
-                    format!("Agent {nickname} ({role}) · {workspace} · {thread_id}")
+                    format!("Agent {nickname} ({role}) · {workspace}")
                 }
-                (Some(nickname), None) => format!("Agent {nickname} · {workspace} · {thread_id}"),
-                (None, Some(role)) => format!("Agent ({role}) · {workspace} · {thread_id}"),
-                (None, None) => format!("Agent · {workspace} · {thread_id}"),
+                (Some(nickname), None) => format!("Agent {nickname} · {workspace}"),
+                (None, Some(role)) => format!("Agent ({role}) · {workspace}"),
+                (None, None) => format!("Agent · {workspace}"),
             }
         }
     }
@@ -211,11 +231,7 @@ impl ThreadLifecycleContributor<Config> for WhatsApp {
                 return;
             };
             input.thread_store.insert(ThreadPublication {
-                sender: sender_label(
-                    &source,
-                    snapshot.cwd().as_path(),
-                    input.thread_store.level_id(),
-                ),
+                sender: sender_label(&source, snapshot.cwd().as_path()),
             });
         })
     }

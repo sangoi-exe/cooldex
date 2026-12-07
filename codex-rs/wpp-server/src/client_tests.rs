@@ -4,6 +4,7 @@ use std::sync::atomic::Ordering;
 
 use super::*;
 use tempfile::tempdir;
+use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
 
 fn fake_starter(
@@ -42,6 +43,7 @@ async fn publishes_a_burst_in_order_before_the_service_is_ready() {
         home.path().into(),
         Arc::new(|_| Box::pin(async { Ok(()) })),
         Arc::new(|_, _| panic!("publication failed")),
+        Arc::new(|_| panic!("unexpected pairing notice")),
     );
     for index in 0..300 {
         client
@@ -127,6 +129,7 @@ async fn failed_start_reports_only_the_publication_origin() {
         Arc::new(move |thread, turn| {
             let _ = failures.send((thread.to_owned(), turn.to_owned()));
         }),
+        Arc::new(|_| panic!("unexpected pairing notice")),
     );
     client
         .publish(Message {
@@ -141,4 +144,57 @@ async fn failed_start_reports_only_the_publication_origin() {
         .await
         .unwrap();
     assert_eq!(origin, Some(("thread".into(), "turn".into())));
+}
+
+#[tokio::test]
+async fn pairing_frame_buffered_with_ready_reaches_the_callback() {
+    let home = tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(paths.socket).unwrap();
+    let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
+    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        let mut frames = serde_json::to_vec(&ServerMessage::Ready).unwrap();
+        frames.push(b'\n');
+        frames.extend(
+            serde_json::to_vec(&ServerMessage::Pairing(PairingNotice::Required {
+                url: "http://127.0.0.1:12345/attempt".into(),
+            }))
+            .unwrap(),
+        );
+        frames.push(b'\n');
+        stream.write_all(&frames).await.unwrap();
+        let _ = stop_rx.await;
+    });
+    let client = Client::new(
+        executable,
+        home.path().into(),
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+        Arc::new(|_, _| panic!("publication failed")),
+        Arc::new(move |notice| {
+            let _ = notice_tx.send(notice);
+        }),
+    );
+    client
+        .publish(Message {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            item_id: "item".into(),
+            sender: "Lead".into(),
+            body: crate::MessageBody::Text("progress".into()),
+        })
+        .unwrap();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(2), notice_rx.recv())
+            .await
+            .unwrap(),
+        Some(PairingNotice::Required {
+            url: "http://127.0.0.1:12345/attempt".into()
+        })
+    );
+    drop(client);
+    let _ = stop_tx.send(());
+    server.await.unwrap();
 }

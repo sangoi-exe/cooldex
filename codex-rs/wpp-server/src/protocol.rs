@@ -43,6 +43,13 @@ pub struct Answer {
     pub whatsapp_id: String,
 }
 
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PairingNotice {
+    Required { url: String },
+    Synchronized,
+    Unavailable,
+}
+
 pub type ReplyHandler = Arc<dyn Fn(Answer) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -58,6 +65,7 @@ pub(crate) enum ServerMessage {
     Ready,
     Answer(Answer),
     SendFailed { thread_id: String, turn_id: String },
+    Pairing(PairingNotice),
 }
 
 pub(crate) async fn read_frame<T: serde::de::DeserializeOwned>(

@@ -15,7 +15,7 @@ async function main() {
     const other = wid('67890@lid');
     const self = wid('22222@lid');
     const chat = { id: lid };
-    const socket = { hasSynced: false };
+    const socket = { hasSynced: false, state: 'OPENING' };
     let add;
     let saved;
     let sendError;
@@ -55,10 +55,30 @@ async function main() {
         return modules[name];
     } }, setTimeout, Date, Promise });
     const adapter = vm.runInContext(source, context)(number);
-    assert.equal(adapter.poll().state, 'pairing');
+    for (const status of ['OPENING', 'UNLAUNCHED', 'PAIRING', 'CONNECTED']) {
+        socket.state = status;
+        const poll = adapter.poll();
+        assert.equal(poll.state, 'pairing');
+        assert.equal(poll.synced, false);
+        assert.equal(poll.unpaired, false);
+    }
+    socket.state = 'UNPAIRED';
+    delete socket.hasSynced;
+    assert.equal(adapter.poll().unpaired, true);
+    socket.state = 'UNPAIRED_IDLE';
+    assert.equal(adapter.poll().unpaired, true);
+    assert.equal((await adapter.send('outgoing')).error.name, 'NotReady');
     socket.hasSynced = true;
-    adapter.poll();
+    const syncing = adapter.poll();
+    assert.equal(syncing.synced, true);
+    assert.equal(syncing.unpaired, false);
+    assert.equal(syncing.state, 'pairing');
     await new Promise(resolve => setImmediate(resolve));
+    assert.equal(adapter.poll().state, 'ready');
+    socket.hasSynced = false;
+    assert.equal(adapter.poll().state, 'pairing');
+    assert.equal((await adapter.send('outgoing')).error.name, 'NotReady');
+    socket.hasSynced = true;
     assert.equal(adapter.poll().state, 'ready');
 
     const sentId = `true_${lid._serialized}_PROVIDER_GENERATED`;

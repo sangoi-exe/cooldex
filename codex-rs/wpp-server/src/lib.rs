@@ -16,6 +16,8 @@ pub use protocol::Message;
 #[cfg(target_os = "linux")]
 pub use protocol::MessageBody;
 #[cfg(target_os = "linux")]
+pub use protocol::PairingNotice;
+#[cfg(target_os = "linux")]
 pub use protocol::QuestionRef;
 #[cfg(target_os = "linux")]
 pub use protocol::ReplyHandler;
