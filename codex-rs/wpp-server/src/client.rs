@@ -250,31 +250,38 @@ pub(crate) fn verify_peer(stream: &UnixStream) -> anyhow::Result<()> {
 
 type Connection = (BufReader<OwnedReadHalf>, OwnedWriteHalf);
 
-async fn connect_or_start(executable: &Path, codex_home: &Path) -> anyhow::Result<Connection> {
-    let paths = RuntimePaths::prepare(executable, codex_home)?;
-    connect_with_starter(&paths, || {
-        let mut child = Command::new(executable)
-            .arg("wpp-server")
-            .env("CODEX_HOME", codex_home)
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context("cannot start WhatsApp service")?;
-        let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
-            let _ = child.wait().await;
-            let _ = ended_tx.send(());
+fn start_service(
+    executable: &Path,
+    codex_home: &Path,
+) -> anyhow::Result<tokio::sync::oneshot::Receiver<()>> {
+    let mut command = Command::new(executable);
+    command
+        .arg("wpp-server")
+        .env("CODEX_HOME", codex_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::inherit());
+    // Other windows still need this service when the launching terminal hangs up.
+    // SAFETY: setsid is async-signal-safe; the child has not been made a process group leader.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
         });
-        Ok(ended_rx)
-    })
-    .await
+    }
+    let mut child = command.spawn().context("cannot start WhatsApp service")?;
+    let (ended_tx, ended_rx) = tokio::sync::oneshot::channel();
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        let _ = ended_tx.send(());
+    });
+    Ok(ended_rx)
 }
 
-async fn connect_with_starter(
-    paths: &RuntimePaths,
-    start: impl FnOnce() -> anyhow::Result<tokio::sync::oneshot::Receiver<()>>,
-) -> anyhow::Result<Connection> {
+async fn connect_or_start(executable: &Path, codex_home: &Path) -> anyhow::Result<Connection> {
+    let paths = RuntimePaths::prepare(executable, codex_home)?;
     let deadline = Instant::now() + STARTUP_TIMEOUT;
     let lock = loop {
         if let Some(lock) = paths.try_lock()? {
@@ -297,7 +304,7 @@ async fn connect_with_starter(
                 ),
                 Err(error) => return Err(error).context("cannot inspect WhatsApp socket path"),
             }
-            let mut child_ended = start()?;
+            let mut child_ended = start_service(executable, codex_home)?;
             loop {
                 match UnixStream::connect(&paths.socket).await {
                     Ok(stream) => break stream,

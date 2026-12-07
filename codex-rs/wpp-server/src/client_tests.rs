@@ -1,36 +1,10 @@
+use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
-use std::sync::atomic::AtomicUsize;
-use std::sync::atomic::Ordering;
 
 use super::*;
 use tempfile::tempdir;
 use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
-
-fn fake_starter(
-    socket: PathBuf,
-    starts: Arc<AtomicUsize>,
-    handles: mpsc::UnboundedSender<tokio::task::JoinHandle<()>>,
-) -> impl FnOnce() -> anyhow::Result<tokio::sync::oneshot::Receiver<()>> {
-    move || {
-        starts.fetch_add(1, Ordering::SeqCst);
-        let (ended, receiver) = tokio::sync::oneshot::channel();
-        let handle = tokio::spawn(async move {
-            let listener = UnixListener::bind(socket).unwrap();
-            let mut connections = Vec::new();
-            loop {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                write_frame(&mut stream, &ServerMessage::Ready)
-                    .await
-                    .unwrap();
-                connections.push(stream);
-                let _ = &ended;
-            }
-        });
-        handles.send(handle).unwrap();
-        Ok(receiver)
-    }
-}
 
 #[tokio::test]
 async fn publishes_a_burst_in_order_before_the_service_is_ready() {
@@ -78,28 +52,44 @@ async fn publishes_a_burst_in_order_before_the_service_is_ready() {
 #[tokio::test]
 async fn concurrent_first_connections_start_one_service_and_reuse_its_lane() {
     let home = tempdir().unwrap();
-    let executable = std::env::current_exe().unwrap();
-    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
-    let same_lane = RuntimePaths::prepare(&executable, home.path()).unwrap();
-    assert_eq!(paths.socket, same_lane.socket);
-    let starts = Arc::new(AtomicUsize::new(0));
-    let (handles_tx, mut handles_rx) = mpsc::unbounded_channel();
-    let first = connect_with_starter(
-        &paths,
-        fake_starter(paths.socket.clone(), starts.clone(), handles_tx.clone()),
+    let executable = home.path().join("test-codex");
+    std::fs::write(
+        &executable,
+        r#"#!/usr/bin/env python3
+import os, socket, sys
+from pathlib import Path
+assert sys.argv[1:] == ['wpp-server']
+home = Path(os.environ['CODEX_HOME'])
+with (home / 'starts').open('a') as starts:
+    print(os.getpid(), os.getsid(0), file=starts)
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(str(home / 'whatsapp/runtime/source/service.sock'))
+    listener.listen(2)
+    peers = []
+    for _ in range(2):
+        peer, _ = listener.accept()
+        peer.sendall(b'{"type":"ready"}\n')
+        peers.append(peer)
+    for peer in peers:
+        with peer:
+            peer.recv(1)
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let (first, second) = tokio::join!(
+        connect_or_start(&executable, home.path()),
+        connect_or_start(&executable, home.path())
     );
-    let second = connect_with_starter(
-        &same_lane,
-        fake_starter(paths.socket.clone(), starts.clone(), handles_tx),
-    );
-    let (first, second) = tokio::join!(first, second);
     let first = first.unwrap();
     let second = second.unwrap();
-    assert_eq!(starts.load(Ordering::SeqCst), 1);
-    assert!(handles_rx.try_recv().is_ok_and(|handle| {
-        handle.abort();
-        true
-    }));
+    let starts = std::fs::read_to_string(home.path().join("starts")).unwrap();
+    assert_eq!(starts.lines().count(), 1);
+    let (pid, sid) = starts.trim_end().split_once(' ').unwrap();
+    assert_eq!(
+        pid, sid,
+        "the service must not share its caller's terminal session"
+    );
     drop((first, second));
 }
 
@@ -110,7 +100,7 @@ async fn unresponsive_existing_socket_is_not_removed_or_restarted() {
     let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
     let listener = UnixListener::bind(&paths.socket).unwrap();
     drop(listener);
-    let error = connect_with_starter(&paths, || panic!("must not start over an ambiguous socket"))
+    let error = connect_or_start(&executable, home.path())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("unresponsive"));
