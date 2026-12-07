@@ -2513,6 +2513,18 @@ impl ThreadManagerState {
                 }) => Some(*parent_thread_id),
                 _ => None,
             });
+        // Merge-safety anchor: children inherit only attribution policy, not the fork's model- and credential-scoped host headers.
+        if let Some(parent_id) = parent_thread_id
+            && thread_extension_init
+                .get::<crate::UsageAttributionPolicy>()
+                .is_none()
+            && let Some(parent) = self.threads.read().await.get(&parent_id)
+            && let Some(policy) = parent
+                .thread_extension_data()
+                .get::<crate::UsageAttributionPolicy>()
+        {
+            thread_extension_init.insert(*policy);
+        }
         // Host controllers can already be shared with live threads. Publish root settings
         // only after registration succeeds, so a failed start cannot update their tree.
         let initial_host_config = (self.agent_control_factory.is_some()

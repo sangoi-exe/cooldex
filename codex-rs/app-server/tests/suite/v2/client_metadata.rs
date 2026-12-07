@@ -4,24 +4,30 @@ use app_test_support::TestAppServer;
 use app_test_support::create_fake_parented_rollout_with_source;
 use app_test_support::create_fake_rollout;
 use codex_app_server_protocol::SessionSource as ApiSessionSource;
+use codex_app_server_protocol::ThreadClosedNotification;
 use codex_app_server_protocol::ThreadForkParams;
 use codex_app_server_protocol::ThreadForkResponse;
+use codex_app_server_protocol::ThreadLoadedListResponse;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol::ThreadUnsubscribeParams;
+use codex_app_server_protocol::ThreadUnsubscribeResponse;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnSteerParams;
 use codex_app_server_protocol::TurnSteerResponse;
 use codex_app_server_protocol::UserInput as V2UserInput;
+use codex_features::Feature;
 use codex_protocol::ThreadId as CoreThreadId;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use std::collections::HashMap;
 use tempfile::TempDir;
 use tokio::time::timeout;
@@ -33,6 +39,244 @@ use super::analytics::wait_for_analytics_event;
 // Bazel CI can spend tens of seconds starting app-server subprocesses or
 // processing turn RPCs under load.
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(60);
+
+#[tokio::test]
+async fn resumed_closed_subagent_retains_raw_usage_attribution() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_model("gpt-5.6-luna")
+        .with_root_config("thread_unload_delay_secs = 0")
+        .with_extra_config("[features.multi_agent_v2]\nenabled = false")
+        .write(codex_home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let parent = app
+        .start_thread(ThreadStartParams {
+            experimental_raw_events: true,
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    let turn = |thread_id: &str, prompt: &str| TurnStartParams {
+        thread_id: thread_id.to_owned(),
+        input: vec![V2UserInput::Text {
+            text: prompt.to_owned(),
+            text_elements: vec![],
+        }],
+        ..Default::default()
+    };
+    let tool = |name: &str, args: serde_json::Value| {
+        responses::sse(vec![
+            responses::ev_function_call_with_namespace(
+                name,
+                "multi_agent_v1",
+                name,
+                &args.to_string(),
+            ),
+            responses::ev_completed(name),
+        ])
+    };
+    responses::mount_sse_sequence(
+        &server,
+        vec![
+            tool("spawn_agent", json!({"message": "Inspect the example"})),
+            responses::sse_completed("done-1"),
+            responses::sse_completed("done-2"),
+        ],
+    )
+    .await;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.start_turn_and_wait_for_completion(turn(&parent.id, "Spawn a child")),
+    )
+    .await??;
+    let child = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_matching_notification("child turn completed", |notification| {
+            notification.method == "turn/completed"
+                && notification
+                    .params
+                    .as_ref()
+                    .is_some_and(|params| params["threadId"] != parent.id)
+        }),
+    )
+    .await??;
+    let child_id = child.params.expect("child completion params")["threadId"]
+        .as_str()
+        .expect("child ID")
+        .to_string();
+
+    responses::mount_sse_sequence(
+        &server,
+        vec![
+            tool("close_agent", json!({"target": child_id})),
+            responses::sse_completed("closed"),
+        ],
+    )
+    .await;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.start_turn_and_wait_for_completion(turn(&parent.id, "Close the child")),
+    )
+    .await??;
+    // The child subscription survives its runtime and its unsubscribed parent runtime.
+    let id = app
+        .send_thread_unsubscribe_request(ThreadUnsubscribeParams {
+            thread_id: parent.id.clone(),
+        })
+        .await?;
+    let _: ThreadUnsubscribeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(id)).await??;
+    let closed: ThreadClosedNotification =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_notification("thread/closed")).await??;
+    assert_eq!(closed.thread_id, parent.id);
+    let id = app
+        .send_thread_loaded_list_request(Default::default())
+        .await?;
+    let loaded: ThreadLoadedListResponse =
+        timeout(DEFAULT_READ_TIMEOUT, app.read_response(id)).await??;
+    assert!(loaded.data.is_empty());
+
+    let id = app
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: child_id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let _: ThreadResumeResponse = timeout(DEFAULT_READ_TIMEOUT, app.read_response(id)).await??;
+    let usage = json!({
+        "input_tokens": 30,
+        "input_tokens_details": {"cached_tokens": 11},
+        "output_tokens": 7,
+        "output_tokens_details": {"reasoning_tokens": 3},
+        "total_tokens": 37,
+        "attribution": {"items": {"msg_input": {"input_tokens": 30}}},
+        "extra": {"extension": "retained"}
+    });
+    let completed = json!({"type": "response.completed", "response": {"id": "resumed", "usage": usage.clone()}});
+    let request = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![responses::ev_response_created("resumed"), completed]),
+    )
+    .await;
+    app.clear_message_buffer();
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.start_turn_and_wait_for_completion(turn(&child_id, "Continue")),
+    )
+    .await??;
+    assert_eq!(
+        request
+            .single_request()
+            .header("x-codex-exclude")
+            .as_deref(),
+        Some("tools")
+    );
+    let raw = timeout(
+        DEFAULT_READ_TIMEOUT,
+        app.read_stream_until_notification_message("rawResponse/completed"),
+    )
+    .await??;
+    let params = raw.params.expect("raw completion params");
+    assert_eq!(params["responseId"], "resumed");
+    assert_eq!(params["usageMetadata"]["metadata"], usage);
+    Ok(())
+}
+
+#[test_case::test_case(false; "normal")]
+#[test_case::test_case(true; "raw events")]
+#[tokio::test]
+async fn child_and_grandchild_websocket_handshakes_inherit_raw_usage_policy(
+    experimental_raw_events: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let spawn = |call_id: &str, task_name: &str| {
+        responses::ev_function_call_with_namespace(
+            call_id,
+            "collaboration",
+            "spawn_agent",
+            &json!({"task_name": task_name, "message": "Inspect the example", "fork_turns": "none"}).to_string(),
+        )
+    };
+    let server = responses::start_websocket_server(vec![
+        vec![
+            vec![responses::ev_completed("parent-warm")],
+            vec![
+                spawn("spawn-child", "worker"),
+                responses::ev_completed("parent-spawn"),
+            ],
+            vec![responses::ev_completed("parent-done")],
+        ],
+        vec![
+            vec![responses::ev_completed("child-warm")],
+            vec![
+                spawn("spawn-grandchild", "nested"),
+                responses::ev_completed("child-spawn"),
+            ],
+            vec![responses::ev_completed("child-done")],
+        ],
+        vec![
+            vec![responses::ev_completed("grandchild-warm")],
+            vec![responses::ev_completed("grandchild-done")],
+        ],
+    ])
+    .await;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri().replacen("ws://", "http://", 1))
+        .with_model("gpt-5.6-sol")
+        .with_provider_config("supports_websockets = true")
+        .enable_feature(Feature::MultiAgentV2)
+        .with_extra_config("[agents]\nmax_depth = 3")
+        .write(codex_home.path())?;
+    let mut app = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized_with_timeout(DEFAULT_READ_TIMEOUT)
+        .await?;
+    let parent = app
+        .start_thread(ThreadStartParams {
+            experimental_raw_events,
+            ..Default::default()
+        })
+        .await?
+        .thread;
+    app.send_turn_start_request(TurnStartParams {
+        thread_id: parent.id,
+        input: vec![V2UserInput::Text {
+            text: "Delegate the example".to_string(),
+            text_elements: vec![],
+        }],
+        ..Default::default()
+    })
+    .await?;
+    timeout(
+        DEFAULT_READ_TIMEOUT,
+        server.wait_for_request(/*connection_index*/ 2, /*request_index*/ 1),
+    )
+    .await?;
+    let handshakes = server.handshakes();
+    assert_eq!(handshakes.len(), 3);
+    let expected = if experimental_raw_events {
+        "tools"
+    } else {
+        "tools,usage.attribution"
+    };
+    for handshake in handshakes {
+        assert_eq!(
+            handshake.header("x-codex-exclude").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            handshake.header("x-codex-exclude-stream-fields").as_deref(),
+            Some("delta.sequence_number,reasoning.added.encrypted_content")
+        );
+    }
+    Ok(())
+}
 
 #[tokio::test]
 async fn turn_start_forwards_client_metadata_to_responses_request_v2() -> Result<()> {
@@ -104,6 +348,14 @@ async fn turn_start_forwards_client_metadata_to_responses_request_v2() -> Result
     .await??;
 
     let request = response_mock.single_request();
+    assert_eq!(
+        request.header("x-codex-exclude").as_deref(),
+        Some("tools,usage.attribution")
+    );
+    assert_eq!(
+        request.header("x-codex-exclude-stream-fields").as_deref(),
+        Some("delta.sequence_number,reasoning.added.encrypted_content")
+    );
     let metadata = request
         .header("x-codex-turn-metadata")
         .as_deref()

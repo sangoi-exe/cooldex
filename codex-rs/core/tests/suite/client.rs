@@ -4181,8 +4181,10 @@ async fn azure_overrides_assign_properties_used_for_responses_url() {
     wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
 }
 
+#[test_case::test_case(false; "environment stream fields")]
+#[test_case::test_case(true; "empty stream fields")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn env_var_overrides_loaded_auth() {
+async fn env_var_overrides_loaded_auth(empty_stream_fields: bool) {
     skip_if_no_network!();
 
     // Mock server
@@ -4230,11 +4232,22 @@ async fn env_var_overrides_loaded_auth() {
         gateway_oauth: None,
         aws: None,
         wire_api: WireApi::Responses,
-        http_headers: Some(std::collections::HashMap::from([(
-            "Custom-Header".to_string(),
-            "Value".into(),
-        )])),
-        env_http_headers: None,
+        http_headers: Some({
+            let mut headers = std::collections::HashMap::from([
+                ("Custom-Header".to_string(), "Value".into()),
+                ("X-Codex-Exclude".to_string(), "provider-value".into()),
+            ]);
+            if empty_stream_fields {
+                headers.insert("X-Codex-Exclude-Stream-Fields".to_string(), "".into());
+            }
+            headers
+        }),
+        env_http_headers: (!empty_stream_fields).then(|| {
+            std::collections::HashMap::from([(
+                "X-Codex-Exclude-Stream-Fields".to_string(),
+                EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE.to_string(),
+            )])
+        }),
         request_max_retries: None,
         stream_max_retries: None,
         stream_idle_timeout_ms: None,
@@ -4279,6 +4292,18 @@ async fn env_var_overrides_loaded_auth() {
         .find(|request| request.url.path() == "/openai/responses")
         .expect("missing provider request");
     assert_eq!(request.headers.get(X_CODEX_ROUTING_HINT_HEADER), None);
+    assert_eq!(
+        request.headers["x-codex-exclude"],
+        "tools,usage.attribution"
+    );
+    assert_eq!(
+        request.headers["x-codex-exclude-stream-fields"],
+        if empty_stream_fields {
+            String::new()
+        } else {
+            std::env::var(EXISTING_ENV_VAR_WITH_NON_EMPTY_VALUE).unwrap()
+        }
+    );
 }
 
 fn create_dummy_codex_auth() -> CodexAuth {

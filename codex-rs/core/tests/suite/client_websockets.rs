@@ -301,6 +301,14 @@ async fn responses_websocket_streams_request() {
         Some(harness.thread_id.to_string())
     );
     assert_eq!(
+        handshake.header("x-codex-exclude").as_deref(),
+        Some("tools,usage.attribution")
+    );
+    assert_eq!(
+        handshake.header("x-codex-exclude-stream-fields").as_deref(),
+        Some("delta.sequence_number,reasoning.added.encrypted_content")
+    );
+    assert_eq!(
         handshake.header("session-id"),
         Some(harness.session_id.to_string())
     );
@@ -327,8 +335,12 @@ async fn responses_websocket_streams_request() {
     server.shutdown().await;
 }
 
+#[test_case::test_case(""; "empty stream fields")]
+#[test_case::test_case("custom.field"; "custom stream fields")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_websocket_omits_routing_hint_for_provider_with_own_credentials() {
+async fn responses_websocket_omits_routing_hint_for_provider_with_own_credentials(
+    stream_fields: &str,
+) {
     skip_if_no_network!();
 
     let server = start_websocket_server(vec![vec![vec![
@@ -340,6 +352,10 @@ async fn responses_websocket_omits_routing_hint_for_provider_with_own_credential
     let mut provider = websocket_provider(&server);
     provider.name = ModelProviderInfo::create_openai_provider(/*base_url*/ None).name;
     provider.experimental_bearer_token = Some("provider-specific-token".into());
+    provider.http_headers = Some(std::collections::HashMap::from([
+        ("X-Codex-Exclude-Stream-Fields".into(), stream_fields.into()),
+        ("X-Codex-Exclude".into(), "provider-value".into()),
+    ]));
     let harness = websocket_harness_with_provider_options_and_auth(
         provider,
         /*runtime_metrics_enabled*/ false,
@@ -359,6 +375,14 @@ async fn responses_websocket_omits_routing_hint_for_provider_with_own_credential
         Some("Bearer provider-specific-token".to_string())
     );
     assert_eq!(handshake.header(X_CODEX_ROUTING_HINT_HEADER), None);
+    assert_eq!(
+        handshake.header("x-codex-exclude").as_deref(),
+        Some("tools,usage.attribution")
+    );
+    assert_eq!(
+        handshake.header("x-codex-exclude-stream-fields").as_deref(),
+        Some(stream_fields)
+    );
 
     server.shutdown().await;
 }

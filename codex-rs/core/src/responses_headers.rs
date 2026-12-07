@@ -1,7 +1,15 @@
-//! Header overrides for host-created threads on the Codex Responses endpoint.
-//! Headers are scoped to a model and rechecked against current auth on each attempt.
+//! Host-supplied header settings for threads on the Codex Responses endpoint.
 
 use http::HeaderMap;
+
+/// Controls per-item usage attribution in Responses streams for a thread and its children.
+/// Seed in `StartThreadOptions::thread_extension_init` before starting the thread.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum UsageAttributionPolicy {
+    #[default]
+    Exclude,
+    Retain,
+}
 
 /// Seed in `StartThreadOptions::thread_extension_init` to supply Responses headers.
 ///
