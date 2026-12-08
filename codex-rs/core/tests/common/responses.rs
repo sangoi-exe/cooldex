@@ -1651,7 +1651,7 @@ pub async fn start_websocket_server_with_headers(
                                 WebSocketResponseGate::Wait(gate) => { let _ = gate.await; }
                                 WebSocketResponseGate::Observe { mut release, reached, mut probe, finished, observed } => {
                                     let _ = reached.send(());
-                                    let mut probe_reply = None;
+                                    let mut probe_reply: Option<oneshot::Sender<()>> = None;
                                     let mut probe_pending = true;
                                     loop {
                                         tokio::select! {
@@ -1659,7 +1659,7 @@ pub async fn start_websocket_server_with_headers(
                                             message = ws_stream.next() => match message {
                                                 Some(Ok(Message::Pong(payload))) if payload.as_ref() == b"codex-gate" => {
                                                     if let Some(reply) = probe_reply.take() {
-                                                        let _: std::result::Result<(), ()> = reply.send(());
+                                                        let _ = reply.send(());
                                                     }
                                                 }
                                                 Some(Ok(message)) => {
