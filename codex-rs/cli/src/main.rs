@@ -94,6 +94,8 @@ use codex_core::build_models_manager;
 use codex_core::config::Config;
 use codex_core::config::ConfigBuilder;
 use codex_core::config::ConfigOverrides;
+#[cfg(target_os = "linux")]
+use codex_core::config::edit::ConfigEdit;
 use codex_core::config::edit::ConfigEditsBuilder;
 use codex_core::config::find_codex_home;
 use codex_core::config::resolve_profile_v2_config_path;
@@ -1079,21 +1081,21 @@ async fn dispatch_cli(
         subcommand,
     } = config_override_args::try_parse_from(std::env::args_os())
         .unwrap_or_else(|error| error.exit());
+    // Merge-safety anchor: the private channel reads and persists settings only in the physical base user config.
     #[cfg(target_os = "linux")]
     if matches!(&subcommand, Some(Subcommand::WppServer)) {
         let executable = arg0_paths.codex_self_exe.as_deref().ok_or_else(|| {
             anyhow::anyhow!("cannot determine the active Codex executable for wpp-server")
         })?;
         let codex_home = find_codex_home()?;
-        let config = codex_config::whatsapp::WhatsAppConfig::load_base(codex_home.as_path())?
-            .ok_or_else(|| {
-                anyhow::anyhow!("wpp-server requires [whatsapp] in the base user config")
-            })?;
+        let config = load_whatsapp_config(codex_home.as_path())?;
         codex_wpp_server::serve(
             executable,
             codex_home.as_path(),
             &config.chromium_path,
             &config.target_number,
+            whatsapp_channel_settings(&config),
+            whatsapp_setting_saver(codex_home.to_path_buf()),
         )
         .await?;
         return Ok(None);
@@ -2000,6 +2002,49 @@ async fn dispatch_cli(
     }
 
     Ok(None)
+}
+
+#[cfg(target_os = "linux")]
+fn load_whatsapp_config(
+    codex_home: &Path,
+) -> anyhow::Result<codex_config::whatsapp::WhatsAppConfig> {
+    let config = codex_config::whatsapp::WhatsAppConfig::load_base(codex_home)
+        .map_err(|_| anyhow::anyhow!("wpp-server could not load valid base [whatsapp] settings"))?;
+    config.ok_or_else(|| anyhow::anyhow!("wpp-server requires [whatsapp] in the base user config"))
+}
+
+#[cfg(target_os = "linux")]
+fn whatsapp_channel_settings(
+    config: &codex_config::whatsapp::WhatsAppConfig,
+) -> codex_wpp_server::ChannelSettings {
+    codex_wpp_server::ChannelSettings {
+        enabled: config.enabled,
+        include_subagent_messages: config.include_subagent_messages,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn whatsapp_setting_saver(codex_home: PathBuf) -> codex_wpp_server::SaveSetting {
+    Arc::new(move |setting| {
+        let codex_home = codex_home.clone();
+        Box::pin(async move {
+            let edit = match setting {
+                codex_wpp_server::SettingChange::Enabled(enabled) => {
+                    ConfigEdit::SetWhatsAppEnabled(enabled)
+                }
+                codex_wpp_server::SettingChange::IncludeSubagentMessages(enabled) => {
+                    ConfigEdit::SetWhatsAppIncludeSubagentMessages(enabled)
+                }
+            };
+            ConfigEditsBuilder::new(&codex_home)
+                .with_edits([edit])
+                .apply()
+                .await
+                .map_err(|_| {
+                    anyhow::anyhow!("Could not save WhatsApp settings; check the base user config.")
+                })
+        })
+    })
 }
 
 fn profile_v2_for_subcommand<'a>(
@@ -3676,6 +3721,143 @@ enabled = true
         ] {
             assert!(MultitoolCli::try_parse_from(args).is_err());
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn whatsapp_settings_persist_in_base_and_reload_after_restart() -> anyhow::Result<()> {
+        use codex_wpp_server::ChannelSettings;
+        use codex_wpp_server::SettingChange;
+
+        let home = tempfile::tempdir()?;
+        let config_path = home.path().join("config.toml");
+        let profile_path = home.path().join("profile.toml");
+        let appendix_path = home.path().join("config-extensions.toml");
+        let base = "# base comment\nmodel = 'local-model' # unrelated\n\n[whatsapp]\ntarget_number = '+15551234567' # destination\nchromium_path = '/usr/bin/chromium' # executable\nenabled = true # channel switch\ninclude_subagent_messages = false # agent switch\n";
+        let profile = "[whatsapp]\ntarget_number = '+442071838750'\nchromium_path = '/profile/chromium'\nenabled = true\n";
+        let appendix = "# unrelated appendix\n";
+        std::fs::write(&config_path, base)?;
+        std::fs::write(&profile_path, profile)?;
+        std::fs::write(&appendix_path, appendix)?;
+        let reload = || -> anyhow::Result<ChannelSettings> {
+            let config = load_whatsapp_config(home.path())?;
+            assert_eq!(config.target_number, "15551234567");
+            assert_eq!(config.chromium_path, Path::new("/usr/bin/chromium"));
+            Ok(whatsapp_channel_settings(&config))
+        };
+        assert_eq!(
+            reload()?,
+            ChannelSettings {
+                enabled: true,
+                include_subagent_messages: false,
+            }
+        );
+
+        let save = whatsapp_setting_saver(home.path().to_path_buf());
+        save(SettingChange::Enabled(false)).await?;
+        save(SettingChange::IncludeSubagentMessages(true)).await?;
+        assert_eq!(
+            reload()?,
+            ChannelSettings {
+                enabled: false,
+                include_subagent_messages: true,
+            }
+        );
+        save(SettingChange::Enabled(true)).await?;
+        save(SettingChange::IncludeSubagentMessages(false)).await?;
+        assert_eq!(
+            reload()?,
+            ChannelSettings {
+                enabled: true,
+                include_subagent_messages: false,
+            }
+        );
+        assert_eq!(std::fs::read_to_string(&config_path)?, base);
+        assert_eq!(std::fs::read_to_string(profile_path)?, profile);
+        assert_eq!(std::fs::read_to_string(appendix_path)?, appendix);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn whatsapp_setting_save_preserves_inline_table_and_comments() -> anyhow::Result<()> {
+        use codex_wpp_server::SettingChange;
+
+        let home = tempfile::tempdir()?;
+        let config_path = home.path().join("config.toml");
+        let save = whatsapp_setting_saver(home.path().to_path_buf());
+        let existing = "model = 'local-model' # unrelated\nwhatsapp = { target_number = '+15551234567', chromium_path = '/usr/bin/chromium', enabled = true, include_subagent_messages = false } # channel comment\n";
+        let old = "model = 'local-model' # unrelated\nwhatsapp = { target_number = '+15551234567', chromium_path = '/usr/bin/chromium' } # channel comment\n";
+        for base in [existing, old] {
+            std::fs::write(&config_path, base)?;
+            save(SettingChange::Enabled(false)).await?;
+            save(SettingChange::IncludeSubagentMessages(true)).await?;
+            let after = std::fs::read_to_string(&config_path)?;
+            assert!(after.contains("model = 'local-model' # unrelated"));
+            assert!(after.contains("whatsapp = {"));
+            assert!(after.contains("} # channel comment"));
+            assert!(after.contains("target_number = '+15551234567'"));
+            assert!(after.contains("chromium_path = '/usr/bin/chromium'"));
+            let config = codex_config::whatsapp::WhatsAppConfig::load_base(home.path())?.unwrap();
+            assert!(!config.enabled);
+            assert!(config.include_subagent_messages);
+            if base == existing {
+                assert_eq!(
+                    after,
+                    existing
+                        .replace("enabled = true", "enabled = false")
+                        .replace(
+                            "include_subagent_messages = false",
+                            "include_subagent_messages = true"
+                        )
+                );
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn whatsapp_setting_save_refuses_missing_or_incomplete_base() -> anyhow::Result<()> {
+        use codex_wpp_server::SettingChange;
+
+        let home = tempfile::tempdir()?;
+        let config_path = home.path().join("config.toml");
+        std::fs::write(
+            home.path().join("profile.toml"),
+            "[whatsapp]\ntarget_number = '+442071838750'\nchromium_path = '/profile/chromium'\n",
+        )?;
+        let save = whatsapp_setting_saver(home.path().to_path_buf());
+        std::fs::write(
+            &config_path,
+            "[whatsapp]\ntarget_number = '+15551234567'\nchromium_path = '/usr/bin/chromium'\n",
+        )?;
+        assert!(load_whatsapp_config(home.path()).is_ok());
+        std::fs::remove_file(&config_path)?;
+        assert!(save(SettingChange::Enabled(false)).await.is_err());
+        assert!(!config_path.exists());
+
+        for incomplete in [
+            "model = 'local-model'\n",
+            "[whatsapp]\ntarget_number = '+15551234567'\n",
+            "[whatsapp]\nchromium_path = '/usr/bin/chromium'\n",
+            "[whatsapp]\ntarget_number = '+15551234567'\nchromium_path = 'relative'\n",
+            "[whatsapp]\ntarget_number = '+15551234567'\nchromium_path = '/usr/bin/chromium'\nenabled = 'sensitive-do-not-display'\n",
+        ] {
+            std::fs::write(&config_path, incomplete)?;
+            let startup_error = load_whatsapp_config(home.path()).unwrap_err().to_string();
+            assert!(startup_error.starts_with("wpp-server"));
+            assert!(!startup_error.contains("sensitive-do-not-display"));
+            assert_eq!(
+                save(SettingChange::IncludeSubagentMessages(true))
+                    .await
+                    .unwrap_err()
+                    .to_string(),
+                "Could not save WhatsApp settings; check the base user config."
+            );
+            assert_eq!(std::fs::read_to_string(&config_path)?, incomplete);
+        }
+        Ok(())
     }
 
     #[test]

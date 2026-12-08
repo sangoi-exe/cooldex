@@ -358,6 +358,7 @@ impl MessageProcessor {
         let turn_start_admission: Arc<dyn TurnStartAdmission> = Arc::new(turn_admission.clone());
         let extension_event_sink =
             app_server_extension_event_sink(outgoing.clone(), thread_state_manager.clone());
+        // Merge-safety anchor: the personal channel attaches to eligible lifecycles without adding public RPCs.
         #[cfg(target_os = "linux")]
         let (whatsapp_config, config_warnings) = {
             let mut config_warnings = config_warnings;
@@ -423,7 +424,6 @@ impl MessageProcessor {
                                 config_manager.clone(),
                                 turn_admission.clone(),
                                 Arc::clone(&extension_event_sink),
-                                startup_warnings_tx.clone(),
                             ))
                         }),
                     },

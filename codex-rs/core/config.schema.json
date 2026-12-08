@@ -7303,6 +7303,11 @@
           "description": "Absolute path to the Chromium executable; existence is checked only when the service starts.",
           "type": "string"
         },
+        "enabled": {
+          "default": true,
+          "description": "Enable the configured channel. Defaults to true.",
+          "type": "boolean"
+        },
         "include_subagent_messages": {
           "default": false,
           "description": "Include spawned agents' assistant text. Defaults to false.",

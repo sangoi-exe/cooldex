@@ -12,11 +12,9 @@ use std::sync::Mutex as StdMutex;
 use std::sync::atomic::AtomicU64;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
-use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::bail;
-use base64::Engine;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -35,22 +33,18 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
-use crate::PairingNotice;
+use crate::protocol::LinkState;
 
 mod pairing;
-use pairing::PairingEvent;
-use pairing::PairingLink;
-use pairing::QrRequest;
-use pairing::QrResponse;
+mod session_control;
+use session_control::control_page;
 
 const WHATSAPP_URL: &str = "https://web.whatsapp.com/";
 const WHATSAPP_ORIGIN: &str = "https://web.whatsapp.com";
 const ADAPTER: &str = include_str!("browser/adapter.js");
-const QR_SCRIPT: &str = include_str!("browser/qr.js");
-const MAX_QR_PNG_BYTES: usize = 1024 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
-const POLL_INTERVAL: Duration = Duration::from_millis(500);
+const STATUS_TIMEOUT: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct IncomingQuote {
@@ -62,19 +56,37 @@ pub(crate) struct IncomingQuote {
 #[derive(Debug)]
 pub(crate) enum PageEvent {
     Quote(IncomingQuote),
-    Pairing(PairingNotice),
+    LinkState(LinkState),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum BrowserState {
-    Starting,
-    Ready(String),
-    Failed(String),
+    Checking,
+    Linked(String),
+    Unlinked,
+    Unavailable(String),
+}
+
+impl BrowserState {
+    fn link_state(&self) -> LinkState {
+        match self {
+            Self::Checking => LinkState::Checking,
+            Self::Linked(_) => LinkState::Linked,
+            Self::Unlinked => LinkState::Unlinked,
+            Self::Unavailable(_) => LinkState::Unavailable,
+        }
+    }
+}
+
+enum Control {
+    Pair(oneshot::Sender<anyhow::Result<String>>),
+    Logout(oneshot::Sender<anyhow::Result<()>>),
 }
 
 #[derive(Debug)]
 pub(crate) enum SendError {
     Failed(anyhow::Error),
+    Suppressed,
     // Dropping the CDP future does not cancel provider work; the worker must close the browser.
     Interrupted(anyhow::Error),
 }
@@ -89,6 +101,7 @@ pub(crate) struct Browser {
     process: BrowserProcess,
     cdp: Arc<Cdp>,
     state: watch::Receiver<BrowserState>,
+    commands: mpsc::UnboundedSender<Control>,
     controller: JoinHandle<()>,
     controller_stop: Option<oneshot::Sender<()>>,
     reader: JoinHandle<()>,
@@ -115,7 +128,8 @@ impl Browser {
             reader,
             writer,
         } = spawn_chromium(executable, profile_dir)?;
-        let (state_tx, state) = watch::channel(BrowserState::Starting);
+        let (state_tx, state) = watch::channel(BrowserState::Checking);
+        let (commands, command_rx) = mpsc::unbounded_channel();
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
         let (controller_stop, stop_rx) = oneshot::channel();
         let controller = tokio::spawn(control_page(
@@ -125,6 +139,7 @@ impl Browser {
             target_number.to_owned(),
             state_tx,
             incoming_tx,
+            command_rx,
             stop_rx,
         ));
         Ok((
@@ -132,6 +147,7 @@ impl Browser {
                 process,
                 cdp,
                 state,
+                commands,
                 controller,
                 controller_stop: Some(controller_stop),
                 reader,
@@ -142,22 +158,44 @@ impl Browser {
         ))
     }
 
-    pub(crate) async fn send_text(&mut self, text: &str) -> Result<String, SendError> {
-        let session = loop {
-            let state = self.state.borrow_and_update().clone();
-            match state {
-                BrowserState::Starting => self
-                    .state
-                    .changed()
-                    .await
-                    .context("Chromium controller stopped")?,
-                BrowserState::Ready(session) => break session,
-                BrowserState::Failed(error) => return Err(anyhow::anyhow!(error).into()),
+    pub(crate) async fn link_status(&mut self) -> LinkState {
+        let result = timeout(STATUS_TIMEOUT, async {
+            loop {
+                let status = self.state.borrow_and_update().link_state();
+                if status != LinkState::Checking {
+                    return status;
+                }
+                if self.state.changed().await.is_err() {
+                    return LinkState::Unavailable;
+                }
             }
-        };
-        let expression = send_expression(&self.origin, text)?;
-        let value = evaluate_send(&self.cdp, &session, expression, &mut self.state).await?;
-        parse_send_reply(value).map_err(SendError::Failed)
+        })
+        .await;
+        result.unwrap_or(LinkState::Checking)
+    }
+
+    pub(crate) async fn pair(&mut self) -> anyhow::Result<String> {
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Control::Pair(reply))
+            .map_err(|_| anyhow::anyhow!("Chromium controller stopped"))?;
+        result.await.context("Chromium controller stopped")?
+    }
+
+    pub(crate) async fn logout(&mut self) -> anyhow::Result<()> {
+        let (reply, result) = oneshot::channel();
+        self.commands
+            .send(Control::Logout(reply))
+            .map_err(|_| anyhow::anyhow!("Chromium controller stopped"))?;
+        result.await.context("Chromium controller stopped")?
+    }
+
+    pub(crate) async fn send_text(
+        &mut self,
+        text: &str,
+        permit: watch::Receiver<bool>,
+    ) -> Result<String, SendError> {
+        send_text(&self.cdp, &self.origin, &mut self.state, text, permit).await
     }
 
     pub(crate) async fn close(mut self) -> anyhow::Result<()> {
@@ -178,6 +216,72 @@ impl Browser {
         self.writer.abort();
         result
     }
+}
+
+async fn send_text(
+    cdp: &Cdp,
+    origin: &str,
+    state: &mut watch::Receiver<BrowserState>,
+    text: &str,
+    permit: watch::Receiver<bool>,
+) -> Result<String, SendError> {
+    send_text_with_prepare_timeout(cdp, origin, state, text, permit, SETUP_TIMEOUT).await
+}
+
+async fn send_text_with_prepare_timeout(
+    cdp: &Cdp,
+    origin: &str,
+    state: &mut watch::Receiver<BrowserState>,
+    text: &str,
+    mut permit: watch::Receiver<bool>,
+    prepare_timeout: Duration,
+) -> Result<String, SendError> {
+    {
+        let allowed = permit.borrow();
+        if !*allowed || !matches!(permit.has_changed(), Ok(false)) {
+            return Err(SendError::Suppressed);
+        }
+    }
+    let session = loop {
+        let current = state.borrow_and_update().clone();
+        match current {
+            BrowserState::Checking => tokio::select! {
+                _ = permit.changed() => return Err(SendError::Suppressed),
+                changed = state.changed() => changed.context("Chromium controller stopped")?,
+            },
+            BrowserState::Linked(session) => break session,
+            BrowserState::Unlinked => return Err(SendError::Suppressed),
+            BrowserState::Unavailable(error) => return Err(anyhow::anyhow!(error).into()),
+        }
+    };
+    let prepared = tokio::select! {
+        _ = permit.changed() => return Err(SendError::Suppressed),
+        _ = state.changed() => return Err(SendError::Suppressed),
+        result = timeout(prepare_timeout, evaluate(cdp, &session, prepare_expression(origin)?, true)) => {
+            result.context("timed out preparing WhatsApp target")??
+        },
+    };
+    parse_prepare_reply(prepared)?;
+    let expression = send_expression(origin, text)?;
+    let request = {
+        // Keep both observed policy versions stable until the complete CDP command is admitted.
+        let allowed = permit.borrow();
+        let current = state.borrow();
+        if !*allowed
+            || !matches!(permit.has_changed(), Ok(false))
+            || !matches!(state.has_changed(), Ok(false))
+            || !matches!(&*current, BrowserState::Linked(current) if current == &session)
+        {
+            return Err(SendError::Suppressed);
+        }
+        cdp.start_command(
+            "Runtime.evaluate",
+            json!({"expression": expression, "returnByValue": true, "awaitPromise": true}),
+            Some(&session),
+        )?
+    };
+    let value = evaluate_send(request).await?;
+    parse_send_reply(value).map_err(SendError::Failed)
 }
 
 struct ChromiumTransport {
@@ -350,6 +454,20 @@ struct PendingRequest {
     pending: Pending,
 }
 
+struct CdpRequest {
+    receiver: oneshot::Receiver<Reply>,
+    _pending: PendingRequest,
+}
+
+impl CdpRequest {
+    async fn response(self) -> anyhow::Result<Value> {
+        self.receiver
+            .await
+            .context("Chromium CDP connection closed")?
+            .map_err(anyhow::Error::msg)
+    }
+}
+
 impl Drop for PendingRequest {
     fn drop(&mut self) {
         if let Ok(mut pending) = self.pending.lock() {
@@ -383,6 +501,17 @@ impl Cdp {
         params: Value,
         session: Option<&str>,
     ) -> anyhow::Result<Value> {
+        self.start_command(method, params, session)?
+            .response()
+            .await
+    }
+
+    fn start_command(
+        &self,
+        method: &str,
+        params: Value,
+        session: Option<&str>,
+    ) -> anyhow::Result<CdpRequest> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (sender, receiver) = oneshot::channel();
         {
@@ -395,7 +524,7 @@ impl Cdp {
             }
             pending.requests.insert(id, sender);
         }
-        let _request = PendingRequest {
+        let request = PendingRequest {
             id,
             pending: Arc::clone(&self.pending),
         };
@@ -408,10 +537,10 @@ impl Cdp {
         self.writer
             .send(bytes)
             .map_err(|_| anyhow::anyhow!("Chromium CDP writer stopped"))?;
-        receiver
-            .await
-            .context("Chromium CDP connection closed")?
-            .map_err(anyhow::Error::msg)
+        Ok(CdpRequest {
+            receiver,
+            _pending: request,
+        })
     }
 
     fn is_closed(&self) -> bool {
@@ -508,7 +637,7 @@ impl ProviderError {
             "Error"
         };
         let stage = match self.stage.as_str() {
-            "load" | "initialize" | "quote" | "send" => self.stage.as_str(),
+            "load" | "initialize" | "quote" | "send" | "pair" | "logout" => self.stage.as_str(),
             _ => "operation",
         };
         match self.code {
@@ -519,15 +648,22 @@ impl ProviderError {
 }
 
 #[derive(Deserialize)]
-struct PollReply {
-    state: String,
+struct PrepareReply {
+    #[serde(default)]
+    ready: bool,
     error: Option<ProviderError>,
-    #[serde(default)]
-    synced: bool,
-    #[serde(default)]
-    unpaired: bool,
-    #[serde(default)]
-    messages: Vec<IncomingQuote>,
+}
+
+fn parse_prepare_reply(value: Value) -> anyhow::Result<()> {
+    let reply: PrepareReply = serde_json::from_value(value)
+        .map_err(|_| anyhow::anyhow!("invalid WhatsApp target initialization result"))?;
+    if let Some(error) = reply.error {
+        bail!("{}", error.describe());
+    }
+    if !reply.ready {
+        bail!("WhatsApp target was not initialized");
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -548,351 +684,16 @@ fn parse_send_reply(value: Value) -> anyhow::Result<String> {
     }
 }
 
-async fn control_page(
-    cdp: Arc<Cdp>,
-    url: String,
-    origin: String,
-    number: String,
-    state: watch::Sender<BrowserState>,
-    incoming: mpsc::UnboundedSender<PageEvent>,
-    mut stop: oneshot::Receiver<()>,
-) {
-    let mut pairing = PairingState::Waiting;
-    let result = tokio::select! {
-        result = run_page(&cdp, &url, &origin, &number, &state, &incoming, &mut pairing) => result,
-        _ = &mut stop => Ok(()),
-    };
-    finish_pairing(&mut pairing, PairingNotice::Unavailable, &incoming).await;
-    if let Err(error) = result {
-        let _ = state.send(BrowserState::Failed(error.to_string()));
-    }
-}
-
-enum PairingState {
-    Waiting,
-    Active(PairingLink),
-    Finished,
-}
-
-async fn finish_pairing(
-    pairing: &mut PairingState,
-    notice: PairingNotice,
-    incoming: &mpsc::UnboundedSender<PageEvent>,
-) {
-    let prior = std::mem::replace(pairing, PairingState::Finished);
-    match prior {
-        PairingState::Active(mut link) => {
-            link.close().await;
-            let _ = incoming.send(PageEvent::Pairing(notice));
-        }
-        PairingState::Waiting if matches!(notice, PairingNotice::Unavailable) => {
-            let _ = incoming.send(PageEvent::Pairing(notice));
-        }
-        PairingState::Waiting | PairingState::Finished => {}
-    }
-}
-
-async fn next_pairing_request(pairing: &mut PairingState) -> Option<PairingEvent> {
-    match pairing {
-        PairingState::Active(link) => link.next_request().await,
-        PairingState::Waiting | PairingState::Finished => std::future::pending().await,
-    }
-}
-
-async fn revoke_pairing(
-    pairing: &mut PairingState,
-    notice: PairingNotice,
-    incoming: &mpsc::UnboundedSender<PageEvent>,
-    cdp: &Cdp,
-    session: &str,
-    origin: &str,
-) {
-    let had_link = matches!(pairing, PairingState::Active(_));
-    finish_pairing(pairing, notice, incoming).await;
-    if had_link {
-        clear_pairing_qr(cdp, session, origin).await;
-    }
-}
-
-async fn run_page(
-    cdp: &Cdp,
-    url: &str,
-    origin: &str,
-    number: &str,
-    state: &watch::Sender<BrowserState>,
-    incoming: &mpsc::UnboundedSender<PageEvent>,
-    pairing: &mut PairingState,
-) -> anyhow::Result<()> {
-    let mut detached = cdp.detached.subscribe();
-    let create = timeout(
-        SETUP_TIMEOUT,
-        cdp.command(
-            "Target.createTarget",
-            json!({"url": url, "background": false}),
-            None,
-        ),
-    )
-    .await
-    .context("timed out creating the WhatsApp page")??;
-    let target = create
-        .get("targetId")
-        .and_then(Value::as_str)
-        .context("Chromium did not return the page target")?;
-    let attached = timeout(
-        SETUP_TIMEOUT,
-        cdp.command(
-            "Target.attachToTarget",
-            json!({"targetId": target, "flatten": true}),
-            None,
-        ),
-    )
-    .await
-    .context("timed out attaching the WhatsApp page")??;
-    let session = attached
-        .get("sessionId")
-        .and_then(Value::as_str)
-        .context("Chromium did not return the page session")?
-        .to_owned();
-    let expression = poll_expression(origin, number)?;
-    let mut failure_since = None;
-    let mut poll = tokio::time::interval(POLL_INTERVAL);
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    loop {
-        let result = tokio::select! {
-            event = next_pairing_request(pairing) => {
-                let Some(event) = event else {
-                    revoke_pairing(pairing, PairingNotice::Unavailable, incoming, cdp, &session, origin).await;
-                    bail!("WhatsApp pairing listener stopped");
-                };
-                match event {
-                    PairingEvent::Expired => revoke_pairing(pairing, PairingNotice::Unavailable, incoming, cdp, &session, origin).await,
-                    PairingEvent::Request(request) => {
-                        if respond_pairing_qr(cdp, &session, origin, request).await {
-                            finish_pairing(pairing, PairingNotice::Synchronized, incoming).await;
-                        }
-                    }
-                }
-                continue;
-            }
-            event = detached.recv() => {
-                match event {
-                    Ok(detached_session) if detached_session == session => bail!("WhatsApp page closed"),
-                    Ok(_) => continue,
-                    Err(_) => bail!("Chromium page lifecycle events unavailable"),
-                }
-            }
-            _ = poll.tick() => {
-                match timeout(SETUP_TIMEOUT, evaluate(cdp, &session, expression.clone(), false)).await {
-                    Ok(Ok(result)) => {
-                        failure_since = None;
-                        result
-                    }
-                    failure => {
-                        if cdp.is_closed() {
-                            bail!("Chromium CDP connection closed");
-                        }
-                        let since = failure_since.get_or_insert_with(Instant::now);
-                        if since.elapsed() >= Duration::from_secs(5) {
-                            let reason = match failure {
-                                Ok(Err(error)) => error.to_string(),
-                                Err(_) => "timed out contacting the WhatsApp page".to_owned(),
-                                Ok(Ok(_)) => unreachable!(),
-                            };
-                            revoke_pairing(pairing, PairingNotice::Unavailable, incoming, cdp, &session, origin).await;
-                            if state.send(BrowserState::Failed(reason)).is_err() {
-                                return Ok(());
-                            }
-                        }
-                        continue;
-                    }
-                }
-            }
-        };
-        let reply: PollReply = match serde_json::from_value(result) {
-            Ok(reply) => reply,
-            Err(_) => {
-                revoke_pairing(
-                    pairing,
-                    PairingNotice::Unavailable,
-                    incoming,
-                    cdp,
-                    &session,
-                    origin,
-                )
-                .await;
-                bail!("invalid WhatsApp adapter status");
-            }
-        };
-        if reply.synced {
-            revoke_pairing(
-                pairing,
-                PairingNotice::Synchronized,
-                incoming,
-                cdp,
-                &session,
-                origin,
-            )
-            .await;
-        } else if reply.unpaired
-            && reply.error.is_none()
-            && matches!(reply.state.as_str(), "loading" | "pairing")
-            && matches!(pairing, PairingState::Waiting)
-        {
-            let link = PairingLink::open()
-                .await
-                .context("cannot start WhatsApp pairing listener")?;
-            let url = link.url().to_owned();
-            *pairing = PairingState::Active(link);
-            if incoming
-                .send(PageEvent::Pairing(PairingNotice::Required { url }))
-                .is_err()
-            {
-                return Ok(());
-            }
-        }
-        for message in reply.messages {
-            if incoming.send(PageEvent::Quote(message)).is_err() {
-                return Ok(());
-            }
-        }
-        let next = if let Some(error) = reply.error {
-            BrowserState::Failed(error.describe())
-        } else {
-            match reply.state.as_str() {
-                "ready" if reply.synced => BrowserState::Ready(session.clone()),
-                "ready" => BrowserState::Starting,
-                "loading" | "pairing" => BrowserState::Starting,
-                "origin" => {
-                    BrowserState::Failed("WhatsApp page left the authorized origin".to_owned())
-                }
-                "error" => {
-                    BrowserState::Failed("WhatsApp adapter initialization failed".to_owned())
-                }
-                _ => BrowserState::Failed("unrecognized WhatsApp adapter state".to_owned()),
-            }
-        };
-        if matches!(&next, BrowserState::Failed(_)) {
-            revoke_pairing(
-                pairing,
-                PairingNotice::Unavailable,
-                incoming,
-                cdp,
-                &session,
-                origin,
-            )
-            .await;
-        }
-        if state.send(next).is_err() {
-            return Ok(());
-        }
-    }
-}
-
-#[derive(Deserialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum QrPageResult {
-    Image { data: String },
-    Pending,
-    Unavailable,
-    Interrupted,
-    Synced,
-}
-
-async fn respond_pairing_qr(cdp: &Cdp, session: &str, origin: &str, request: QrRequest) -> bool {
-    if request.is_closed() {
-        return false;
-    }
-    let result = timeout(CLOSE_TIMEOUT, read_pairing_qr(cdp, session, origin)).await;
-    let (response, synced) = match result {
-        Ok(Ok(QrPageResult::Synced)) => (QrResponse::Unavailable, true),
-        Ok(Ok(QrPageResult::Pending)) => (QrResponse::Pending, false),
-        Ok(Ok(QrPageResult::Unavailable)) => (QrResponse::Unavailable, false),
-        Ok(Ok(QrPageResult::Interrupted)) => (QrResponse::Interrupted, false),
-        Ok(Ok(QrPageResult::Image { data })) => (
-            decode_qr_png(&data).map_or(QrResponse::Interrupted, QrResponse::Image),
-            false,
-        ),
-        Ok(Err(_)) | Err(_) => (QrResponse::Interrupted, false),
-    };
-    let _ = request.send(response);
-    synced
-}
-
-async fn read_pairing_qr(cdp: &Cdp, session: &str, origin: &str) -> anyhow::Result<QrPageResult> {
-    let expression = qr_expression(origin)?;
-    let result = evaluate(cdp, session, expression, false).await?;
-    serde_json::from_value(result).map_err(|_| anyhow::anyhow!("invalid WhatsApp QR status"))
-}
-
-async fn clear_pairing_qr(cdp: &Cdp, session: &str, origin: &str) {
-    let Ok(origin) = serde_json::to_string(origin) else {
-        return;
-    };
-    let expression = format!(
-        "(() => {{ if (window === window.top && location.origin === {origin}) {{ const state = window.__cooldexPairingQr; if (state) {{ state.observer.disconnect(); state.previous = null; delete window.__cooldexPairingQr; }} }} return true; }})()"
-    );
-    let _ = timeout(CLOSE_TIMEOUT, evaluate(cdp, session, expression, false)).await;
-}
-
-fn qr_expression(origin: &str) -> anyhow::Result<String> {
-    let origin = serde_json::to_string(origin)?;
-    Ok(format!("({QR_SCRIPT})({origin})"))
-}
-
-fn decode_qr_png(data: &str) -> Option<Vec<u8>> {
-    let encoded = data.strip_prefix("data:image/png;base64,")?;
-    if encoded.len() > MAX_QR_PNG_BYTES.div_ceil(3) * 4 {
-        return None;
-    }
-    let png = base64::engine::general_purpose::STANDARD
-        .decode(encoded)
-        .ok()?;
-    if png.len() > MAX_QR_PNG_BYTES
-        || png.len() < 45
-        || !png.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
-        || !png.ends_with(b"\x00\x00\x00\x00IEND\xaeB`\x82")
-    {
-        return None;
-    }
-    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
-    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
-    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
-        return None;
-    }
-    Some(png)
-}
-
-async fn evaluate_send(
-    cdp: &Cdp,
-    session: &str,
-    expression: String,
-    state: &mut watch::Receiver<BrowserState>,
-) -> Result<Value, SendError> {
-    let sending = evaluate(cdp, session, expression, true);
-    tokio::pin!(sending);
-    loop {
-        // A provider response already available remains definitive despite a later page failure.
-        tokio::select! {
-            biased;
-            result = &mut sending => match result {
-                Ok(value) => return Ok(value),
-                Err(error) if cdp.is_closed() => return Err(SendError::Interrupted(error)),
-                Err(error) => return Err(error.into()),
-            },
-            changed = state.changed() => match changed {
-                Ok(()) => {
-                    if let BrowserState::Failed(error) = state.borrow_and_update().clone() {
-                        return Err(SendError::Interrupted(anyhow::anyhow!(
-                            "WhatsApp page failed during send: {error}"
-                        )));
-                    }
-                }
-                Err(_) => return Err(SendError::Interrupted(anyhow::anyhow!(
-                    "Chromium controller stopped during send"
-                ))),
-            },
-        }
-    }
+async fn evaluate_send(request: CdpRequest) -> Result<Value, SendError> {
+    let result = timeout(SETUP_TIMEOUT, request.response())
+        .await
+        .map_err(|_| {
+            SendError::Interrupted(anyhow::anyhow!(
+                "timed out waiting for WhatsApp send result"
+            ))
+        })?
+        .map_err(SendError::Interrupted)?;
+    evaluate_result(result).map_err(SendError::Interrupted)
 }
 
 async fn evaluate(
@@ -908,6 +709,10 @@ async fn evaluate(
             Some(session),
         )
         .await?;
+    evaluate_result(result)
+}
+
+fn evaluate_result(result: Value) -> anyhow::Result<Value> {
     if result.get("exceptionDetails").is_some() {
         bail!("WhatsApp page adapter raised an exception");
     }
@@ -924,12 +729,28 @@ fn poll_expression(origin: &str, target: &str) -> anyhow::Result<String> {
     Ok(format!(
         r#"(() => {{
         if (window !== window.top || location.origin !== {origin}) {{
-            return {{state: location.href === 'about:blank' ? 'loading' : 'origin', messages: []}};
+            return {{state: location.href === 'about:blank' ? 'checking' : 'origin', messages: []}};
         }}
         if (!window.__cooldexWhatsApp) window.__cooldexWhatsApp = ({ADAPTER})({target});
         return window.__cooldexWhatsApp.poll();
     }})()"#
     ))
+}
+
+fn adapter_operation_expression(origin: &str, operation: &str) -> anyhow::Result<String> {
+    let origin = serde_json::to_string(origin)?;
+    Ok(format!(
+        r#"(() => {{
+        if (window !== window.top || location.origin !== {origin} || !window.__cooldexWhatsApp) {{
+            return {{error: {{stage: 'load', name: 'PageNotReady', code: null}}}};
+        }}
+        return window.__cooldexWhatsApp.{operation};
+    }})()"#
+    ))
+}
+
+fn prepare_expression(origin: &str) -> anyhow::Result<String> {
+    adapter_operation_expression(origin, "prepare()")
 }
 
 fn send_expression(origin: &str, text: &str) -> anyhow::Result<String> {

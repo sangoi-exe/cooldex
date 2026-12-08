@@ -24,9 +24,9 @@ use tracing::warn;
 
 use crate::protocol::ClientMessage;
 use crate::protocol::Message;
-use crate::protocol::PairingNotice;
 use crate::protocol::ReplyHandler;
 use crate::protocol::ServerMessage;
+use crate::protocol::monotonic_time;
 use crate::protocol::read_frame;
 use crate::protocol::write_frame;
 
@@ -34,7 +34,12 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(15);
 const STARTUP_POLL_INTERVAL: Duration = Duration::from_millis(25);
 
 pub struct Client {
-    messages: mpsc::UnboundedSender<Message>,
+    messages: mpsc::UnboundedSender<Publication>,
+}
+
+struct Publication {
+    message: Message,
+    enqueued_at: u64,
 }
 
 impl Client {
@@ -43,7 +48,6 @@ impl Client {
         codex_home: PathBuf,
         on_answer: ReplyHandler,
         on_send_failure: Arc<dyn Fn(&str, &str) + Send + Sync>,
-        on_pairing: Arc<dyn Fn(PairingNotice) + Send + Sync>,
     ) -> Self {
         let (messages, receiver) = mpsc::unbounded_channel();
         tokio::spawn(run_client(
@@ -51,7 +55,6 @@ impl Client {
             codex_home,
             on_answer,
             on_send_failure,
-            on_pairing,
             receiver,
         ));
         Self { messages }
@@ -60,7 +63,10 @@ impl Client {
     /// Enqueue a publication without waiting for the local service or browser.
     pub fn publish(&self, message: Message) -> anyhow::Result<()> {
         self.messages
-            .send(message)
+            .send(Publication {
+                message,
+                enqueued_at: monotonic_time()?,
+            })
             .map_err(|_| anyhow::anyhow!("WhatsApp publication client has stopped"))
     }
 }
@@ -70,21 +76,19 @@ async fn run_client(
     codex_home: PathBuf,
     on_answer: ReplyHandler,
     on_send_failure: Arc<dyn Fn(&str, &str) + Send + Sync>,
-    on_pairing: Arc<dyn Fn(PairingNotice) + Send + Sync>,
-    mut messages: mpsc::UnboundedReceiver<Message>,
+    mut messages: mpsc::UnboundedReceiver<Publication>,
 ) {
     while let Some(first) = messages.recv().await {
         let (mut read, mut write) = match connect_or_start(&executable, &codex_home).await {
             Ok(connection) => connection,
             Err(error) => {
                 warn!(%error, "WhatsApp service connection failed; publication was not retried");
-                on_send_failure(&first.thread_id, &first.turn_id);
+                on_send_failure(&first.message.thread_id, &first.message.turn_id);
                 continue;
             }
         };
         let callback = on_answer.clone();
         let send_failure = on_send_failure.clone();
-        let pairing = on_pairing.clone();
         let (results_tx, mut results_rx) = mpsc::unbounded_channel();
         let mut reader = tokio::spawn(async move {
             loop {
@@ -108,8 +112,9 @@ async fn run_client(
                         warn!("WhatsApp publication failed or was not attempted");
                         send_failure(&thread_id, &turn_id);
                     }
-                    Ok(Some(ServerMessage::Pairing(notice))) => pairing(notice),
-                    Ok(Some(ServerMessage::Ready)) | Ok(None) | Err(_) => {
+                    Ok(Some(ServerMessage::Ready | ServerMessage::Control(_)))
+                    | Ok(None)
+                    | Err(_) => {
                         warn!("WhatsApp service connection ended");
                         break;
                     }
@@ -117,14 +122,20 @@ async fn run_client(
             }
         });
 
-        let mut next = Some(ClientMessage::Publish(first));
+        let mut next = Some(ClientMessage::Publish {
+            message: first.message,
+            enqueued_at: first.enqueued_at,
+        });
         loop {
             let frame = match next.take() {
                 Some(frame) => frame,
                 None => tokio::select! {
                     _ = &mut reader => break,
                     message = messages.recv() => match message {
-                        Some(message) => ClientMessage::Publish(message),
+                        Some(publication) => ClientMessage::Publish {
+                            message: publication.message,
+                            enqueued_at: publication.enqueued_at,
+                        },
                         None => {
                             reader.abort();
                             return;
@@ -134,8 +145,10 @@ async fn run_client(
                 },
             };
             let origin = match &frame {
-                ClientMessage::Publish(message) => Some((&message.thread_id, &message.turn_id)),
-                ClientMessage::ReplyResult { .. } => None,
+                ClientMessage::Publish { message, .. } => {
+                    Some((&message.thread_id, &message.turn_id))
+                }
+                ClientMessage::ReplyResult { .. } | ClientMessage::Control(_) => None,
             };
             let written = tokio::select! {
                 _ = &mut reader => false,
@@ -152,6 +165,9 @@ async fn run_client(
         }
     }
 }
+
+mod control;
+pub use control::Controller;
 
 #[derive(Clone)]
 pub(crate) struct RuntimePaths {

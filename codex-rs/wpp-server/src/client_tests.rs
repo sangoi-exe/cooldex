@@ -3,8 +3,14 @@ use std::sync::Arc;
 
 use super::*;
 use tempfile::tempdir;
-use tokio::io::AsyncWriteExt;
 use tokio::net::UnixListener;
+
+#[test]
+fn private_pairing_url_is_redacted_from_frame_debug() {
+    let url = "http://127.0.0.1:1234/private";
+    let frame = ServerMessage::Control(crate::protocol::ControlResponse::Pair(Ok(url.into())));
+    assert!(!format!("{frame:?}").contains(url));
+}
 
 #[tokio::test]
 async fn publishes_a_burst_in_order_before_the_service_is_ready() {
@@ -17,7 +23,6 @@ async fn publishes_a_burst_in_order_before_the_service_is_ready() {
         home.path().into(),
         Arc::new(|_| Box::pin(async { Ok(()) })),
         Arc::new(|_, _| panic!("publication failed")),
-        Arc::new(|_| panic!("unexpected pairing notice")),
     );
     for index in 0..300 {
         client
@@ -26,6 +31,7 @@ async fn publishes_a_burst_in_order_before_the_service_is_ready() {
                 turn_id: "turn".into(),
                 item_id: index.to_string(),
                 sender: "Lead".into(),
+                origin: crate::PublicationOrigin::Lead,
                 body: crate::MessageBody::Text("progress".into()),
             })
             .unwrap();
@@ -37,7 +43,8 @@ async fn publishes_a_burst_in_order_before_the_service_is_ready() {
             .unwrap();
         let mut input = BufReader::new(stream);
         for index in 0..300 {
-            let Some(ClientMessage::Publish(message)) = read_frame(&mut input).await.unwrap()
+            let Some(ClientMessage::Publish { message, .. }) =
+                read_frame(&mut input).await.unwrap()
             else {
                 panic!("expected a publication");
             };
@@ -119,7 +126,6 @@ async fn failed_start_reports_only_the_publication_origin() {
         Arc::new(move |thread, turn| {
             let _ = failures.send((thread.to_owned(), turn.to_owned()));
         }),
-        Arc::new(|_| panic!("unexpected pairing notice")),
     );
     client
         .publish(Message {
@@ -127,6 +133,7 @@ async fn failed_start_reports_only_the_publication_origin() {
             turn_id: "turn".into(),
             item_id: "item".into(),
             sender: "sender".into(),
+            origin: crate::PublicationOrigin::Lead,
             body: crate::protocol::MessageBody::Text("not part of the diagnostic".into()),
         })
         .unwrap();
@@ -137,54 +144,79 @@ async fn failed_start_reports_only_the_publication_origin() {
 }
 
 #[tokio::test]
-async fn pairing_frame_buffered_with_ready_reaches_the_callback() {
+async fn lost_control_connection_never_replays_logout() {
     let home = tempdir().unwrap();
     let executable = std::env::current_exe().unwrap();
     let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
     let listener = UnixListener::bind(paths.socket).unwrap();
-    let (notice_tx, mut notice_rx) = mpsc::unbounded_channel();
-    let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
     let server = tokio::spawn(async move {
         let (mut stream, _) = listener.accept().await.unwrap();
-        let mut frames = serde_json::to_vec(&ServerMessage::Ready).unwrap();
-        frames.push(b'\n');
-        frames.extend(
-            serde_json::to_vec(&ServerMessage::Pairing(PairingNotice::Required {
-                url: "http://127.0.0.1:12345/attempt".into(),
-            }))
-            .unwrap(),
-        );
-        frames.push(b'\n');
-        stream.write_all(&frames).await.unwrap();
-        let _ = stop_rx.await;
-    });
-    let client = Client::new(
-        executable,
-        home.path().into(),
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        Arc::new(|_, _| panic!("publication failed")),
-        Arc::new(move |notice| {
-            let _ = notice_tx.send(notice);
-        }),
-    );
-    client
-        .publish(Message {
-            thread_id: "thread".into(),
-            turn_id: "turn".into(),
-            item_id: "item".into(),
-            sender: "Lead".into(),
-            body: crate::MessageBody::Text("progress".into()),
-        })
-        .unwrap();
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(2), notice_rx.recv())
+        write_frame(&mut stream, &ServerMessage::Ready)
             .await
-            .unwrap(),
-        Some(PairingNotice::Required {
-            url: "http://127.0.0.1:12345/attempt".into()
-        })
-    );
-    drop(client);
-    let _ = stop_tx.send(());
+            .unwrap();
+        let mut input = BufReader::new(stream);
+        assert!(matches!(
+            read_frame::<ClientMessage>(&mut input).await.unwrap(),
+            Some(ClientMessage::Control(
+                crate::protocol::ControlRequest::Logout {
+                    expected_revision: 7
+                }
+            ))
+        ));
+        drop(input);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let mut controller = Controller::connect(&executable, home.path()).await.unwrap();
+    assert!(controller.logout(7).await.is_err());
+    assert!(controller.logout(7).await.is_err());
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn cancelled_control_request_closes_connection_before_another_action() {
+    let home = tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(paths.socket).unwrap();
+    let (request_seen_tx, request_seen_rx) = tokio::sync::oneshot::channel();
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        write_frame(&mut stream, &ServerMessage::Ready)
+            .await
+            .unwrap();
+        let mut input = BufReader::new(stream);
+        assert!(matches!(
+            read_frame::<ClientMessage>(&mut input).await.unwrap(),
+            Some(ClientMessage::Control(
+                crate::protocol::ControlRequest::Logout { .. }
+            ))
+        ));
+        request_seen_tx.send(()).unwrap();
+        assert!(
+            read_frame::<ClientMessage>(&mut input)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let mut controller = Controller::connect(&executable, home.path()).await.unwrap();
+    {
+        let request = controller.logout(7);
+        tokio::pin!(request);
+        tokio::select! {
+            _ = request_seen_rx => {}
+            result = &mut request => panic!("request unexpectedly completed: {result:?}"),
+        }
+    }
+    assert!(controller.status().await.is_err());
     server.await.unwrap();
 }

@@ -64,7 +64,11 @@ fn empty() -> TomlValue {
 fn only_the_base_user_layer_can_opt_in_or_change_settings() -> anyhow::Result<()> {
     let home = tempfile::tempdir()?;
     let chromium = home.path().join("chromium-not-installed");
-    let higher = document("+442071838750", &chromium, Some(true));
+    let mut higher = document("+442071838750", &chromium, Some(true));
+    higher["whatsapp"]
+        .as_table_mut()
+        .unwrap()
+        .insert("enabled".into(), false.into());
     for (profile, project, flags) in [
         (higher.clone(), empty(), empty()),
         (empty(), higher.clone(), empty()),
@@ -81,10 +85,15 @@ fn only_the_base_user_layer_can_opt_in_or_change_settings() -> anyhow::Result<()
         Some("+442071838750")
     );
     assert_eq!(
+        stack.effective_config()["whatsapp"]["enabled"].as_bool(),
+        Some(false)
+    );
+    assert_eq!(
         WhatsAppConfig::from_layers(&stack, home.path())?,
         Some(WhatsAppConfig {
             target_number: "15551234567".into(),
             chromium_path: chromium,
+            enabled: true,
             include_subagent_messages: false,
         })
     );
@@ -103,15 +112,25 @@ fn base_user_file_loading_and_visibility_default() -> anyhow::Result<()> {
     let expected = WhatsAppConfig {
         target_number: "15551234567".into(),
         chromium_path: chromium.clone(),
+        enabled: true,
         include_subagent_messages: false,
     };
     assert_eq!(WhatsAppConfig::load_base(home.path())?, Some(expected));
 
-    let user = document("+15551234567", &chromium, Some(true));
+    let mut user = document("+15551234567", &chromium, Some(true));
+    user["whatsapp"]
+        .as_table_mut()
+        .unwrap()
+        .insert("enabled".into(), false.into());
     fs::write(home.path().join("config.toml"), toml::to_string(&user)?)?;
     let loaded = WhatsAppConfig::load_base(home.path())?.expect("configured channel");
     assert_eq!(loaded.target_number, "15551234567");
+    assert!(!loaded.enabled);
     assert!(loaded.include_subagent_messages);
+
+    user["whatsapp"]["enabled"] = true.into();
+    fs::write(home.path().join("config.toml"), toml::to_string(&user)?)?;
+    assert!(WhatsAppConfig::load_base(home.path())?.unwrap().enabled);
 
     fs::write(home.path().join("config.toml"), "[whatsapp]\n")?;
     assert_eq!(
@@ -154,6 +173,7 @@ fn alternate_unprofiled_user_file_is_not_the_base() -> anyhow::Result<()> {
     )?;
     let selected = WhatsAppConfig::from_layers(&both, home.path())?.expect("base channel");
     assert_eq!(selected.target_number, "15551234567");
+    assert!(selected.enabled);
     assert!(!selected.include_subagent_messages);
     Ok(())
 }
@@ -164,7 +184,9 @@ fn schema_marks_base_setup_fields_required() {
     let required = &schema.schema.object.expect("object schema").required;
     assert!(required.contains("target_number"));
     assert!(required.contains("chromium_path"));
+    assert!(!required.contains("enabled"));
     assert!(!required.contains("include_subagent_messages"));
+    assert!(WhatsAppToml::default().enabled);
 }
 
 #[test]
@@ -200,6 +222,9 @@ fn invalid_base_opt_ins_are_errors_not_disabled_or_redirected() -> anyhow::Resul
         toml::from_str("[whatsapp]\nchromium_path = 'relative/chromium'\n")?,
         toml::from_str(
             "[whatsapp]\ntarget_number = '+15551234567'\nchromium_path = 'relative/chromium'\n",
+        )?,
+        toml::from_str(
+            "[whatsapp]\ntarget_number = '+15551234567'\nchromium_path = '/usr/bin/chromium'\nenabled = 'false'\n",
         )?,
         toml::from_str("whatsapp = 'not-a-table'")?,
     ] {

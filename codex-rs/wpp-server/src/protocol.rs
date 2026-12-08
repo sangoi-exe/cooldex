@@ -14,7 +14,41 @@ pub struct Message {
     pub turn_id: String,
     pub item_id: String,
     pub sender: String,
+    pub origin: PublicationOrigin,
     pub body: MessageBody,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PublicationOrigin {
+    Lead,
+    Subagent,
+}
+
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChannelSettings {
+    pub enabled: bool,
+    pub include_subagent_messages: bool,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum SettingChange {
+    Enabled(bool),
+    IncludeSubagentMessages(bool),
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum LinkState {
+    Checking,
+    Linked,
+    Unlinked,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct ChannelStatus {
+    pub settings: ChannelSettings,
+    pub link: LinkState,
+    pub revision: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -43,20 +77,40 @@ pub struct Answer {
     pub whatsapp_id: String,
 }
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
-pub enum PairingNotice {
-    Required { url: String },
-    Synchronized,
-    Unavailable,
+pub type ReplyHandler = Arc<dyn Fn(Answer) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
+pub type SaveSetting =
+    Arc<dyn Fn(SettingChange) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
+
+#[derive(Debug, Deserialize, Serialize)]
+pub(crate) enum ControlRequest {
+    Status,
+    Set(SettingChange),
+    Pair { expected_revision: u64 },
+    Logout { expected_revision: u64 },
 }
 
-pub type ReplyHandler = Arc<dyn Fn(Answer) -> BoxFuture<'static, anyhow::Result<()>> + Send + Sync>;
+#[derive(Deserialize, Serialize)]
+pub(crate) enum ControlResponse {
+    Status(Result<ChannelStatus, String>),
+    Pair(Result<String, String>),
+}
+
+impl std::fmt::Debug for ControlResponse {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Status(result) => f.debug_tuple("Status").field(result).finish(),
+            Self::Pair(Ok(_)) => f.write_str("Pair(Ok(<private URL>))"),
+            Self::Pair(Err(_)) => f.write_str("Pair(Err(<redacted>))"),
+        }
+    }
+}
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(tag = "type", content = "data", rename_all = "snake_case")]
 pub(crate) enum ClientMessage {
-    Publish(Message),
+    Publish { message: Message, enqueued_at: u64 },
     ReplyResult { whatsapp_id: String, accepted: bool },
+    Control(ControlRequest),
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -65,7 +119,24 @@ pub(crate) enum ServerMessage {
     Ready,
     Answer(Answer),
     SendFailed { thread_id: String, turn_id: String },
-    Pairing(PairingNotice),
+    Control(ControlResponse),
+}
+
+// Same-host peers share CLOCK_MONOTONIC, so a publication retains its admission time while connecting without persisting a forwarding interval.
+pub(crate) fn monotonic_time() -> anyhow::Result<u64> {
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // SAFETY: clock_gettime initializes the supplied timespec on success.
+    if unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, time.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().into());
+    }
+    // SAFETY: the successful call above initialized the value.
+    let time = unsafe { time.assume_init() };
+    let seconds = u64::try_from(time.tv_sec)?;
+    let nanos = u64::try_from(time.tv_nsec)?;
+    seconds
+        .checked_mul(1_000_000_000)
+        .and_then(|value| value.checked_add(nanos))
+        .ok_or_else(|| anyhow::anyhow!("monotonic clock value is out of range"))
 }
 
 pub(crate) async fn read_frame<T: serde::de::DeserializeOwned>(

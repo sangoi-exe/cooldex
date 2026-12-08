@@ -13,7 +13,7 @@ use serde::Serialize;
 use toml::Value as TomlValue;
 
 /// The mergeable TOML shape. Required fields are checked against the base user layer, not against a merged config.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(deny_unknown_fields)]
 pub struct WhatsAppToml {
     /// International phone number: 1–15 ASCII digits starting with a nonzero digit, optionally preceded by `+`.
@@ -22,9 +22,27 @@ pub struct WhatsAppToml {
     /// Absolute path to the Chromium executable; existence is checked only when the service starts.
     #[schemars(required)]
     pub chromium_path: Option<PathBuf>,
+    /// Enable the configured channel. Defaults to true.
+    #[serde(default = "default_enabled")]
+    pub enabled: bool,
     /// Include spawned agents' assistant text. Defaults to false.
     #[serde(default)]
     pub include_subagent_messages: bool,
+}
+
+const fn default_enabled() -> bool {
+    true
+}
+
+impl Default for WhatsAppToml {
+    fn default() -> Self {
+        Self {
+            target_number: None,
+            chromium_path: None,
+            enabled: default_enabled(),
+            include_subagent_messages: false,
+        }
+    }
 }
 
 /// Validated personal channel settings selected solely from the base user config.
@@ -32,11 +50,12 @@ pub struct WhatsAppToml {
 pub struct WhatsAppConfig {
     pub target_number: String,
     pub chromium_path: PathBuf,
+    pub enabled: bool,
     pub include_subagent_messages: bool,
 }
 
 impl WhatsAppConfig {
-    /// Select only the enabled `<codex_home>/config.toml` base user layer. Other layers cannot configure or redirect this channel.
+    /// Select only the `<codex_home>/config.toml` base user layer. Other layers cannot configure or redirect this channel.
     pub fn from_layers(stack: &ConfigLayerStack, codex_home: &Path) -> io::Result<Option<Self>> {
         let base_file =
             AbsolutePathBuf::from_absolute_path_checked(codex_home.join(crate::CONFIG_TOML_FILE))?;
@@ -57,7 +76,8 @@ impl WhatsAppConfig {
         Self::from_base_value(&crate::loader::read_local_base_user_config(codex_home)?)
     }
 
-    fn from_base_value(base: &TomlValue) -> io::Result<Option<Self>> {
+    /// Validate the channel in an already parsed base user configuration.
+    pub fn from_base_value(base: &TomlValue) -> io::Result<Option<Self>> {
         let Some(value) = base.get("whatsapp") else {
             return Ok(None);
         };
@@ -84,6 +104,7 @@ impl WhatsAppConfig {
         Ok(Some(Self {
             target_number: number.to_owned(),
             chromium_path,
+            enabled: config.enabled,
             include_subagent_messages: config.include_subagent_messages,
         }))
     }

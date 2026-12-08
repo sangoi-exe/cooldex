@@ -99,6 +99,10 @@ impl PairingLink {
         &self.url
     }
 
+    pub(super) fn is_expired(&self) -> bool {
+        Instant::now() >= self.deadline || self.server.is_finished()
+    }
+
     pub(super) async fn next_request(&mut self) -> Option<PairingEvent> {
         tokio::select! {
             biased;

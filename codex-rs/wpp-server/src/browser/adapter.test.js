@@ -29,8 +29,13 @@ function fixture({ phone = wid(phoneId), registered = phone, lid = wid(lidId), s
         queries: 0,
         expectedText: 'outgoing',
         sendError: null,
+        queryGate: null,
         add: null,
+        removed: 0,
+        refreshed: 0,
+        loggedOut: 0,
     };
+    socket.logout = () => { control.loggedOut++; };
     class MsgKey {
         constructor(value) {
             Object.assign(this, value, control.minted);
@@ -39,13 +44,15 @@ function fixture({ phone = wid(phoneId), registered = phone, lid = wid(lidId), s
     }
     const modules = {
         WAWebSocketModel: { Socket: socket },
+        WAWebCmd: { Cmd: { refreshQR: async () => { control.refreshed++; } } },
         WAWebWidFactory: { createWid: value => { assert.equal(value, phoneId); return phone; } },
-        WAWebQueryExistsJob: { queryWidExists: async value => { assert.equal(value, phone); control.queries++; return { wid: registered }; } },
+        WAWebQueryExistsJob: { queryWidExists: async value => { assert.equal(value, phone); control.queries++; if (control.queryGate) await control.queryGate; return { wid: registered }; } },
         WAWebApiContact: { getCurrentLid: value => { assert.equal(value, phone); return lid; } },
         WAWebCollections: {
             Chat: { get: value => { assert.equal(value, lid || registered); return chat; } },
             Msg: {
                 on: (event, listener) => { assert.equal(event, 'add'); control.add = listener; },
+                off: (event, listener) => { assert.equal(event, 'add'); assert.equal(listener, control.add); control.add = null; control.removed++; },
                 get: id => { control.lookupIds.push(id); return id === control.storageKey ? saved : undefined; },
             },
         },
@@ -74,8 +81,8 @@ function fixture({ phone = wid(phoneId), registered = phone, lid = wid(lidId), s
 
 async function ready({ adapter, socket }) {
     socket.hasSynced = true;
-    adapter.poll();
-    await new Promise(resolve => setImmediate(resolve));
+    assert.equal(adapter.poll().state, 'linked');
+    await adapter.prepare();
     return adapter.poll();
 }
 
@@ -85,7 +92,7 @@ async function main() {
     for (const status of ['OPENING', 'UNLAUNCHED', 'PAIRING', 'CONNECTED']) {
         socket.state = status;
         const poll = adapter.poll();
-        assert.equal(poll.state, 'pairing');
+        assert.equal(poll.state, 'checking');
         assert.equal(poll.synced, false);
         assert.equal(poll.unpaired, false);
     }
@@ -94,19 +101,27 @@ async function main() {
     assert.equal(adapter.poll().unpaired, true);
     socket.state = 'UNPAIRED_IDLE';
     assert.equal(adapter.poll().unpaired, true);
+    assert.equal(control.refreshed, 0);
+    assert.equal((await adapter.startPairing(true)).state, 'unpaired');
+    assert.equal(control.refreshed, 1);
+    assert.equal((await adapter.startPairing(false)).state, 'unpaired');
+    assert.equal(control.refreshed, 1);
     assert.equal((await adapter.send('outgoing')).error.name, 'NotReady');
     socket.hasSynced = true;
     const syncing = adapter.poll();
     assert.equal(syncing.synced, true);
     assert.equal(syncing.unpaired, false);
-    assert.equal(syncing.state, 'pairing');
-    await new Promise(resolve => setImmediate(resolve));
-    assert.equal(adapter.poll().state, 'ready');
+    assert.equal(syncing.state, 'linked');
+    assert.equal(control.queries, 0);
+    assert.equal((await adapter.prepare()).ready, true);
+    assert.equal(adapter.poll().state, 'linked');
     socket.hasSynced = false;
-    assert.equal(adapter.poll().state, 'pairing');
+    socket.state = 'OPENING';
+    assert.equal(adapter.poll().state, 'checking');
     assert.equal((await adapter.send('outgoing')).error.name, 'NotReady');
     socket.hasSynced = true;
-    assert.equal(adapter.poll().state, 'ready');
+    assert.equal(adapter.poll().state, 'linked');
+    assert.equal((await adapter.prepare()).ready, true);
 
     assert.equal((await adapter.send('outgoing')).id, sentId);
     assert.notEqual(sentId, 'PROVIDER_GENERATED');
@@ -166,14 +181,15 @@ async function main() {
     const incompatible = message(lid, { serialize() { throw new TypeError('private quote content'); } });
     add(incompatible);
     const status = adapter.poll();
-    assert.equal(status.state, 'error');
-    assert.equal(status.error.stage, 'quote');
-    assert.equal(status.error.name, 'TypeError');
+    assert.equal(status.state, 'linked');
+    assert.equal(status.target_error.stage, 'quote');
+    assert.equal(status.target_error.name, 'TypeError');
     assert.equal(JSON.stringify(status).includes('private quote content'), false);
 
     await representationCases();
     await unavailableSentIdCases();
     await targetIdentityCases();
+    await relinkCases();
 }
 
 async function representationCases() {
@@ -183,7 +199,7 @@ async function representationCases() {
             const registered = wid(phoneId, '$1');
             const lid = wid(lidId, '$1');
             const { adapter, socket, control } = fixture({ phone, registered, lid });
-            assert.equal((await ready({ adapter, socket })).state, 'ready');
+            assert.equal((await ready({ adapter, socket })).state, 'linked');
             control.minted = { [mintedField]: sentId };
             control.stored = { id: { [storedField]: sentId } };
             control.expectedText = 'Question 1: Continue?\n1. Yes\n2. No';
@@ -220,7 +236,7 @@ async function representationCases() {
 
 async function unavailableSentIdCases() {
     const { adapter, socket, control } = fixture();
-    assert.equal((await ready({ adapter, socket })).state, 'ready');
+    assert.equal((await ready({ adapter, socket })).state, 'linked');
     const invalid = [null, {}, { _serialized: '' }, { $1: '' }, { _serialized: 17 }, { $1: 17 }];
     for (const id of invalid) {
         control.minted = id;
@@ -285,17 +301,72 @@ async function targetIdentityCases() {
     ];
     for (const [options, name, queries] of cases) {
         const { adapter, socket, control } = fixture(options);
-        const status = await ready({ adapter, socket });
-        assert.equal(status.state, 'error');
+        socket.hasSynced = true;
+        assert.equal(adapter.poll().state, 'linked');
+        const status = await adapter.prepare();
         assert.equal(status.error.stage, 'initialize');
         assert.equal(status.error.name, name);
+        assert.equal(adapter.poll().state, 'linked');
         assert.equal(control.queries, queries);
         assert.equal(control.add, null);
     }
 
     const phone = wid(phoneId, '$1');
     const { adapter, socket } = fixture({ phone, lid: null, selected: phone });
-    assert.equal((await ready({ adapter, socket })).state, 'ready');
+    assert.equal((await ready({ adapter, socket })).state, 'linked');
+}
+
+async function relinkCases() {
+    const { adapter, socket, control, lid } = fixture();
+    await ready({ adapter, socket });
+    const oldListener = control.add;
+    let oldDecryption;
+    const quote = { id: { _serialized: sentId, fromMe: true, remote: lid } };
+    const message = {
+        isNewMsg: true, id: { _serialized: 'incoming', fromMe: false, remote: lid },
+        type: 'chat', body: 'old', quote,
+        serialize() { return { quotedMsg: this.quote }; },
+    };
+    oldListener(message);
+    oldListener({ ...message, type: 'ciphertext', once: (_, listener) => { oldDecryption = listener; } });
+    socket.hasSynced = false;
+    socket.state = 'UNPAIRED';
+    assert.equal(adapter.poll().state, 'unpaired');
+    assert.equal(control.removed, 1);
+    socket.hasSynced = true;
+    assert.equal(adapter.poll().state, 'linked');
+    assert.equal(adapter.poll().messages.length, 0);
+    assert.equal((await adapter.prepare()).ready, true);
+    oldListener(message);
+    oldDecryption(message);
+    assert.equal(adapter.poll().messages.length, 0);
+    control.add(message);
+    assert.equal(adapter.poll().messages.length, 1);
+    socket.hasSynced = false;
+    assert.equal(adapter.logout().error.name, 'NotReady');
+    assert.equal(control.loggedOut, 0);
+    socket.hasSynced = true;
+    assert.equal(adapter.logout().invoked, true);
+    assert.equal(control.loggedOut, 1);
+    assert.equal(control.removed, 2);
+    assert.equal(adapter.poll().messages.length, 0);
+
+    const delayed = fixture();
+    let resume;
+    delayed.control.queryGate = new Promise(resolve => { resume = resolve; });
+    delayed.socket.hasSynced = true;
+    const oldPrepare = delayed.adapter.prepare();
+    await new Promise(resolve => setImmediate(resolve));
+    delayed.socket.hasSynced = false;
+    delayed.socket.state = 'UNPAIRED';
+    assert.equal(delayed.adapter.poll().state, 'unpaired');
+    delayed.socket.hasSynced = true;
+    assert.equal(delayed.adapter.poll().state, 'linked');
+    delayed.control.queryGate = null;
+    resume();
+    assert.equal((await oldPrepare).error.name, 'NotReady');
+    assert.equal(delayed.control.add, null);
+    assert.equal((await delayed.adapter.prepare()).ready, true);
 }
 
 main().catch(error => { console.error(error); process.exitCode = 1; });

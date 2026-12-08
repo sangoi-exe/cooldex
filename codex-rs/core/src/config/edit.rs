@@ -72,6 +72,10 @@ pub enum ConfigEdit {
     SetSkillConfigByName { name: String, enabled: bool },
     /// Enable or disable TUI notifications without replacing custom event filters.
     SetTuiNotificationsEnabled { enabled: bool },
+    /// Set the configured personal channel's master switch.
+    SetWhatsAppEnabled(bool),
+    /// Set whether the configured personal channel includes spawned agents.
+    SetWhatsAppIncludeSubagentMessages(bool),
     /// Set `trust_level` for a project while preserving other project settings.
     SetProjectTrustLevel { path: PathBuf, level: TrustLevel },
     /// Set the value stored at the exact dotted path.
@@ -337,6 +341,12 @@ impl ConfigDocument {
                 }
                 Ok(self.write_value(&segments, value(*enabled)))
             }
+            ConfigEdit::SetWhatsAppEnabled(enabled) => {
+                self.set_whatsapp_setting("enabled", *enabled)
+            }
+            ConfigEdit::SetWhatsAppIncludeSubagentMessages(enabled) => {
+                self.set_whatsapp_setting("include_subagent_messages", *enabled)
+            }
             ConfigEdit::SetPath { segments, value } => {
                 if is_structured_feature_path(segments) && value.as_bool().is_some() {
                     let mut existing = Some(self.doc.as_item());
@@ -384,6 +394,26 @@ impl ConfigDocument {
                 Ok(true)
             }
         }
+    }
+
+    // Merge-safety anchor: personal-channel switches validate the existing table and preserve inline decoration in the base-user edit route.
+    fn set_whatsapp_setting(&mut self, key: &str, enabled: bool) -> anyhow::Result<bool> {
+        let base: toml::Value = toml::from_str(&self.doc.to_string())?;
+        codex_config::whatsapp::WhatsAppConfig::from_base_value(&base)?
+            .context("wpp-server requires [whatsapp] in the base user config")?;
+        let table = self
+            .doc
+            .get_mut("whatsapp")
+            .and_then(TomlItem::as_table_like_mut)
+            .context("[whatsapp] must be a table")?;
+        let mut replacement = value(enabled);
+        if let Some(existing) = table.get_mut(key) {
+            Self::preserve_decor(existing, &mut replacement);
+            *existing = replacement;
+        } else {
+            table.insert(key, replacement);
+        }
+        Ok(true)
     }
 
     fn write_optional_value(&mut self, segments: &[&str], value: Option<TomlItem>) -> bool {
@@ -800,6 +830,8 @@ fn apply_blocking_to_base_user(codex_home: &Path, edits: &[ConfigEdit]) -> anyho
             | ConfigEdit::ReplaceMcpServers(_)
             | ConfigEdit::AddToolSuggestDisabledTool(_)
             | ConfigEdit::SetTuiNotificationsEnabled { .. }
+            | ConfigEdit::SetWhatsAppEnabled(_)
+            | ConfigEdit::SetWhatsAppIncludeSubagentMessages(_)
             | ConfigEdit::SetProjectTrustLevel { .. } => UserConfigPathOwner::Main,
         };
         if edit_owner == UserConfigPathOwner::Mixed

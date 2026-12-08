@@ -4892,6 +4892,7 @@ dependencies = [
  "codex-utils-string",
  "codex-windows-sandbox",
  "codex-worktree",
+ "codex-wpp-server",
  "color-eyre",
  "core_test_support",
  "crossterm",

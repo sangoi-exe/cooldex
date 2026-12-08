@@ -240,6 +240,8 @@ mod model_defaults;
 mod new_session;
 mod quick_dials;
 mod turn_tips;
+#[cfg(target_os = "linux")]
+pub(crate) mod wpp_menu;
 pub(crate) use new_session::has_launch_setting;
 mod clipboard;
 mod footer_selection;
@@ -586,6 +588,8 @@ pub(crate) struct App {
     right_click_paste_environment: right_click_paste::PasteEnvironment,
     /// Set when the user confirms an update; propagated on exit.
     daemon_cli_executable: Option<AbsolutePathBuf>,
+    #[cfg(target_os = "linux")]
+    wpp_menu: wpp_menu::WppMenuState,
     pub(crate) pending_update_action: Option<UpdateAction>,
     /// Retained through all loop exits so shutdown cannot interrupt stop followed by start.
     daemon_restart: Option<JoinHandle<anyhow::Result<codex_app_server_daemon::LifecycleOutput>>>,

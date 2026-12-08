@@ -107,6 +107,8 @@ pub(crate) async fn make_test_app() -> Box<App> {
         },
         reconnect: Default::default(),
         daemon_cli_executable: None,
+        #[cfg(target_os = "linux")]
+        wpp_menu: Default::default(),
         pending_update_action: None,
         daemon_restart: None,
         pending_shutdown_exit_thread_id: None,

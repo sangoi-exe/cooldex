@@ -1,0 +1,593 @@
+//! Local controls for the one personal WhatsApp channel.
+//!
+//! The controller is retained for the TUI lifetime, including while a pairing page is open.
+//! Pairing capabilities never enter the app-event queue or a history cell.
+
+use std::future::Future;
+use std::net::Ipv4Addr;
+use std::path::Path;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use super::*;
+use codex_wpp_server::ChannelStatus;
+use codex_wpp_server::Controller;
+use codex_wpp_server::LinkState;
+use codex_wpp_server::SettingChange;
+use ratatui::buffer::Buffer;
+use ratatui::widgets::Paragraph;
+use tokio::sync::Mutex;
+
+const WPP_VIEW_ID: &str = "wpp-personal-channel";
+
+#[derive(Default)]
+pub(super) struct WppMenuState {
+    controller: Arc<Mutex<Option<WppConnection>>>,
+    status: Option<ChannelStatus>,
+    next_request_id: u64,
+    pending: Option<(u64, crate::backend_id::BackendId)>,
+}
+
+struct WppConnection {
+    home: PathBuf,
+    executable: PathBuf,
+    controller: Controller,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum WppAction {
+    Pair(u64),
+    ConfirmLogout(u64),
+    Logout(u64),
+    SetEnabled(bool),
+    SetSubagents(bool),
+}
+
+#[derive(Clone, Copy, Debug)]
+enum WppRequest {
+    Status,
+    Pair(u64),
+    Logout(u64),
+    Set(SettingChange),
+}
+
+#[derive(Debug)]
+pub(crate) struct WppOutcome {
+    status: ChannelStatus,
+    pairing_opened: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WppFailure {
+    Unconfigured,
+    InvalidConfig,
+    Unavailable,
+    ActionUncertain,
+    BrowserUnavailable,
+    OpenedStatusUnknown,
+    LocalIdentity,
+}
+
+struct WppHeader(Vec<Line<'static>>);
+
+impl Renderable for WppHeader {
+    fn render(&self, area: Rect, buf: &mut Buffer) {
+        Renderable::render(
+            &Paragraph::new(crate::wrapping::word_wrap_lines(
+                &self.0,
+                usize::from(area.width),
+            )),
+            area,
+            buf,
+        );
+    }
+
+    fn desired_height(&self, width: u16) -> u16 {
+        crate::wrapping::word_wrap_lines(&self.0, usize::from(width)).len() as u16
+    }
+}
+
+fn failure_message(failure: WppFailure) -> &'static str {
+    match failure {
+        WppFailure::Unconfigured => "Canal não configurado no config.toml do usuário.",
+        WppFailure::InvalidConfig => {
+            "Configuração do canal incompleta ou inválida no config.toml do usuário."
+        }
+        WppFailure::Unavailable => "Canal indisponível. Verifique a configuração e reabra /wpp.",
+        WppFailure::ActionUncertain => {
+            "A ação não pôde ser confirmada; o estado pode ter mudado. Reabra /wpp para verificar."
+        }
+        WppFailure::BrowserUnavailable => {
+            "Não foi possível abrir a página de vínculo no navegador. Reabra /wpp para verificar."
+        }
+        WppFailure::OpenedStatusUnknown => {
+            "Página aberta, mas o estado do vínculo não pôde ser confirmado. Reabra /wpp para verificar."
+        }
+        WppFailure::LocalIdentity => {
+            "Não foi possível confirmar a pasta local do servidor. Gerencie o canal no próprio host."
+        }
+    }
+}
+
+fn wpp_menu_params(
+    status: Option<ChannelStatus>,
+    message: Option<&'static str>,
+) -> SelectionViewParams {
+    let mut header = vec![Line::from("WhatsApp pessoal".bold())];
+    let link_text = match status.map(|status| status.link) {
+        Some(LinkState::Checking) => "Vínculo: verificando",
+        Some(LinkState::Linked) => "Vínculo: vinculado",
+        Some(LinkState::Unlinked) => "Vínculo: não vinculado",
+        Some(LinkState::Unavailable) => "Vínculo: indisponível (perfil ainda não está pronto)",
+        None => "Vínculo: estado desconhecido",
+    };
+    header.push(Line::from(link_text));
+    if let Some(message) = message {
+        header.push(Line::from(message.dim()));
+    }
+    header.push(Line::from(
+        "Desligar o canal bloqueia mensagens recebidas e enviadas, sem desvincular.".dim(),
+    ));
+    let mut items = Vec::new();
+    if let Some(status) = status {
+        match status.link {
+            LinkState::Unlinked => {
+                let revision = status.revision;
+                items.push(SelectionItem {
+                    name: "Vincular".to_string(),
+                    description: Some("Abrir o QR temporário no navegador".to_string()),
+                    actions: vec![Box::new(move |tx| {
+                        tx.send(AppEvent::WppAction(WppAction::Pair(revision)))
+                    })],
+                    ..Default::default()
+                });
+            }
+            LinkState::Linked => {
+                let revision = status.revision;
+                items.push(SelectionItem {
+                    name: "Desvincular".to_string(),
+                    description: Some("Desvincular somente este dispositivo".to_string()),
+                    actions: vec![Box::new(move |tx| {
+                        tx.send(AppEvent::WppAction(WppAction::ConfirmLogout(revision)))
+                    })],
+                    ..Default::default()
+                });
+            }
+            LinkState::Checking | LinkState::Unavailable => {
+                items.push(SelectionItem {
+                    name: "Vincular / Desvincular".to_string(),
+                    disabled_reason: Some(
+                        "Aguarde o perfil estar disponível e reabra /wpp".to_string(),
+                    ),
+                    ..Default::default()
+                });
+            }
+        }
+        let enabled = !status.settings.enabled;
+        items.push(SelectionItem {
+            name: format!(
+                "Canal: {}",
+                if status.settings.enabled {
+                    "Ligado"
+                } else {
+                    "Desligado"
+                }
+            ),
+            description: Some(if enabled { "Ligar" } else { "Desligar" }.to_string()),
+            actions: vec![Box::new(move |tx| {
+                tx.send(AppEvent::WppAction(WppAction::SetEnabled(enabled)))
+            })],
+            ..Default::default()
+        });
+        let include = !status.settings.include_subagent_messages;
+        items.push(SelectionItem {
+            name: format!(
+                "Incluir subagentes: {}",
+                if status.settings.include_subagent_messages {
+                    "Sim"
+                } else {
+                    "Não"
+                }
+            ),
+            description: Some(if include { "Incluir" } else { "Não incluir" }.to_string()),
+            actions: vec![Box::new(move |tx| {
+                tx.send(AppEvent::WppAction(WppAction::SetSubagents(include)))
+            })],
+            ..Default::default()
+        });
+    }
+    SelectionViewParams {
+        view_id: Some(WPP_VIEW_ID),
+        allow_input_when_disconnected: true,
+        header: Box::new(WppHeader(header)),
+        items,
+        ..SelectionViewParams::picker()
+    }
+}
+
+fn logout_confirmation(revision: u64) -> SelectionViewParams {
+    SelectionViewParams {
+        header: Box::new(WppHeader(vec![
+            Line::from("Desvincular este dispositivo?".bold()),
+            Line::from("A conta do WhatsApp não será apagada; somente este vínculo será removido."),
+        ])),
+        allow_input_when_disconnected: true,
+        items: vec![
+            SelectionItem {
+                name: "Cancelar".to_string(),
+                dismiss_on_select: true,
+                ..Default::default()
+            },
+            SelectionItem {
+                name: "Desvincular".to_string(),
+                actions: vec![Box::new(move |tx| {
+                    tx.send(AppEvent::WppAction(WppAction::Logout(revision)))
+                })],
+                require_explicit_confirmation: true,
+                dismiss_on_select: true,
+                ..Default::default()
+            },
+        ],
+        ..SelectionViewParams::confirmation()
+    }
+}
+
+impl App {
+    fn wpp_server_home(&self, app_server: &AppServerSession) -> Option<Option<PathBuf>> {
+        wpp_target_home(
+            &self.app_server_target,
+            app_server.uses_embedded_app_server(),
+            app_server.server_codex_home(),
+        )
+    }
+
+    pub(super) fn open_wpp_menu(&mut self, app_server: &AppServerSession) {
+        // Always show the menu first; opening it never opens the pairing page.
+        self.chat_widget
+            .show_selection_view(wpp_menu_params(None, Some("Verificando o canal...")));
+        let Some(server_home) = self.wpp_server_home(app_server) else {
+            self.wpp_menu.status = None;
+            self.replace_wpp_menu(None, Some("Não foi possível confirmar este servidor e a pasta local do Codex. Gerencie o canal no próprio host."));
+            return;
+        };
+        if self.daemon_cli_executable.is_none() {
+            self.wpp_menu.status = None;
+            self.replace_wpp_menu(None, Some("Execute o CLI local para gerenciar o canal."));
+        } else if self.wpp_menu.pending.is_none() {
+            self.begin_wpp_request(WppRequest::Status, server_home, app_server.backend_id());
+        }
+    }
+
+    fn replace_wpp_menu(&mut self, status: Option<ChannelStatus>, message: Option<&'static str>) {
+        self.chat_widget
+            .replace_selection_view_if_present(WPP_VIEW_ID, wpp_menu_params(status, message));
+    }
+
+    pub(super) fn handle_wpp_action(&mut self, app_server: &AppServerSession, action: WppAction) {
+        let Some(server_home) = self.wpp_server_home(app_server) else {
+            self.wpp_menu.status = None;
+            self.replace_wpp_menu(None, Some("Controle local indisponível. Reabra /wpp."));
+            return;
+        };
+        if self.daemon_cli_executable.is_none() {
+            self.wpp_menu.status = None;
+            self.replace_wpp_menu(None, Some("Controle local indisponível. Reabra /wpp."));
+            return;
+        }
+        if self.wpp_menu.pending.is_some() {
+            return;
+        }
+        let Some(status) = self.wpp_menu.status else {
+            self.replace_wpp_menu(
+                None,
+                Some("Estado desconhecido. Reabra /wpp para verificar."),
+            );
+            return;
+        };
+        match action {
+            WppAction::Pair(revision)
+                if status.link == LinkState::Unlinked && status.revision == revision =>
+            {
+                self.begin_wpp_request(
+                    WppRequest::Pair(revision),
+                    server_home,
+                    app_server.backend_id(),
+                );
+            }
+            WppAction::ConfirmLogout(revision)
+                if status.link == LinkState::Linked && status.revision == revision =>
+            {
+                self.chat_widget
+                    .show_selection_view(logout_confirmation(revision));
+            }
+            WppAction::Logout(revision)
+                if status.link == LinkState::Linked && status.revision == revision =>
+            {
+                self.begin_wpp_request(
+                    WppRequest::Logout(revision),
+                    server_home,
+                    app_server.backend_id(),
+                );
+            }
+            WppAction::SetEnabled(enabled) => self.begin_wpp_request(
+                WppRequest::Set(SettingChange::Enabled(enabled)),
+                server_home,
+                app_server.backend_id(),
+            ),
+            WppAction::SetSubagents(include) => self.begin_wpp_request(
+                WppRequest::Set(SettingChange::IncludeSubagentMessages(include)),
+                server_home,
+                app_server.backend_id(),
+            ),
+            _ => self.replace_wpp_menu(
+                Some(status),
+                Some("O estado do vínculo mudou. Reabra /wpp para verificar."),
+            ),
+        }
+    }
+
+    fn begin_wpp_request(
+        &mut self,
+        request: WppRequest,
+        server_home: Option<PathBuf>,
+        backend_id: crate::backend_id::BackendId,
+    ) {
+        let Some(executable) = self
+            .daemon_cli_executable
+            .as_ref()
+            .map(|path| path.to_path_buf())
+        else {
+            return;
+        };
+        let home = self.config.codex_home.to_path_buf();
+        self.wpp_menu.next_request_id = self.wpp_menu.next_request_id.wrapping_add(1);
+        let request_id = self.wpp_menu.next_request_id;
+        self.wpp_menu.pending = Some((request_id, backend_id));
+        self.wpp_menu.status = None;
+        self.replace_wpp_menu(None, Some("Aguarde..."));
+        let controller = Arc::clone(&self.wpp_menu.controller);
+        let tx = self.app_event_tx.clone();
+        tokio::spawn(async move {
+            let result =
+                perform_wpp_request(controller, executable, home, server_home, request).await;
+            tx.send(AppEvent::WppFinished { request_id, result });
+        });
+    }
+
+    pub(super) fn finish_wpp_request(
+        &mut self,
+        app_server: &AppServerSession,
+        request_id: u64,
+        result: std::result::Result<WppOutcome, WppFailure>,
+    ) {
+        let Some((pending_id, pending_backend)) = self.wpp_menu.pending else {
+            return;
+        };
+        if pending_id != request_id {
+            return;
+        }
+        self.wpp_menu.pending = None;
+        if pending_backend != app_server.backend_id() || self.wpp_server_home(app_server).is_none()
+        {
+            self.wpp_menu.status = None;
+            self.replace_wpp_menu(None, Some("Não foi possível confirmar este servidor e a pasta local do Codex. Gerencie o canal no próprio host."));
+            return;
+        }
+        match result {
+            Ok(outcome) => {
+                self.wpp_menu.status = Some(outcome.status);
+                self.replace_wpp_menu(Some(outcome.status), outcome.pairing_opened.then_some("Página aberta. Conclua o vínculo no navegador e reabra /wpp para atualizar."));
+            }
+            Err(failure) => {
+                self.wpp_menu.status = None;
+                self.replace_wpp_menu(None, Some(failure_message(failure)));
+            }
+        }
+    }
+}
+
+fn wpp_target_home(
+    target: &AppServerTarget,
+    embedded: bool,
+    server_home: Option<&str>,
+) -> Option<Option<PathBuf>> {
+    match target {
+        AppServerTarget::Embedded if embedded => Some(None),
+        AppServerTarget::LocalDaemon { .. } | AppServerTarget::InstanceChild => server_home
+            .filter(|home| !embedded && Path::new(home).is_absolute())
+            .map(|home| Some(PathBuf::from(home))),
+        AppServerTarget::Embedded | AppServerTarget::Remote { .. } => None,
+    }
+}
+
+async fn perform_wpp_request(
+    controller: Arc<Mutex<Option<WppConnection>>>,
+    executable: PathBuf,
+    home: PathBuf,
+    server_home: Option<PathBuf>,
+    request: WppRequest,
+) -> std::result::Result<WppOutcome, WppFailure> {
+    let home = tokio::fs::canonicalize(home)
+        .await
+        .map_err(|_| WppFailure::LocalIdentity)?;
+    if let Some(server_home) = server_home {
+        if !same_home(&home, &server_home).await {
+            return Err(WppFailure::LocalIdentity);
+        }
+    }
+    let mut slot = controller.lock().await;
+    if slot
+        .as_ref()
+        .is_some_and(|connection| connection.home != home || connection.executable != executable)
+    {
+        return Err(WppFailure::LocalIdentity);
+    }
+    if slot.is_none() {
+        if !matches!(request, WppRequest::Status) {
+            return Err(WppFailure::ActionUncertain);
+        }
+        let config_home = home.clone();
+        let config = tokio::task::spawn_blocking(move || {
+            codex_config::whatsapp::WhatsAppConfig::load_base(&config_home)
+        })
+        .await
+        .map_err(|_| WppFailure::InvalidConfig)?;
+        match config {
+            Ok(Some(_)) => {}
+            Ok(None) => return Err(WppFailure::Unconfigured),
+            Err(_) => return Err(WppFailure::InvalidConfig),
+        }
+        let controller = Controller::connect(&executable, &home)
+            .await
+            .map_err(|_| WppFailure::Unavailable)?;
+        *slot = Some(WppConnection {
+            home,
+            executable,
+            controller,
+        });
+    }
+    let control = &mut slot
+        .as_mut()
+        .expect("controller was just connected")
+        .controller;
+    let result = execute_wpp_request(control, request, |url| async move {
+        // The opener is synchronous and webbrowser logs its command at debug level.
+        // Suppress that thread's tracing subscriber only for this call, never globally.
+        tokio::task::spawn_blocking(move || {
+            open_pairing_link(&url, |url| {
+                tracing::subscriber::with_default(
+                    tracing::subscriber::NoSubscriber::default(),
+                    || webbrowser::open(url).is_ok(),
+                )
+            })
+        })
+        .await
+        .unwrap_or(false)
+    })
+    .await;
+    if result.is_err()
+        && !slot
+            .as_ref()
+            .is_some_and(|connection| connection.controller.is_connected())
+    {
+        // A transport error may follow an applied operation. Never reconnect or replay it automatically.
+        *slot = None;
+    }
+    result
+}
+
+async fn same_home(local: &Path, server: &Path) -> bool {
+    match (
+        tokio::fs::canonicalize(local).await,
+        tokio::fs::canonicalize(server).await,
+    ) {
+        (Ok(local), Ok(server)) => local == server,
+        _ => false,
+    }
+}
+
+trait WppControl {
+    fn status(&mut self) -> impl Future<Output = std::result::Result<ChannelStatus, ()>> + Send;
+    fn set(
+        &mut self,
+        change: SettingChange,
+    ) -> impl Future<Output = std::result::Result<ChannelStatus, ()>> + Send;
+    fn pair(
+        &mut self,
+        revision: u64,
+    ) -> impl Future<Output = std::result::Result<String, ()>> + Send;
+    fn logout(
+        &mut self,
+        revision: u64,
+    ) -> impl Future<Output = std::result::Result<ChannelStatus, ()>> + Send;
+}
+
+impl WppControl for Controller {
+    async fn status(&mut self) -> std::result::Result<ChannelStatus, ()> {
+        Controller::status(self).await.map_err(|_| ())
+    }
+    async fn set(&mut self, change: SettingChange) -> std::result::Result<ChannelStatus, ()> {
+        Controller::set(self, change).await.map_err(|_| ())
+    }
+    async fn pair(&mut self, revision: u64) -> std::result::Result<String, ()> {
+        Controller::pair(self, revision).await.map_err(|_| ())
+    }
+    async fn logout(&mut self, revision: u64) -> std::result::Result<ChannelStatus, ()> {
+        Controller::logout(self, revision).await.map_err(|_| ())
+    }
+}
+
+async fn execute_wpp_request<C, F, Fut>(
+    control: &mut C,
+    request: WppRequest,
+    open: F,
+) -> std::result::Result<WppOutcome, WppFailure>
+where
+    C: WppControl + Send,
+    F: FnOnce(String) -> Fut + Send,
+    Fut: Future<Output = bool> + Send,
+{
+    let outcome = |status| WppOutcome {
+        status,
+        pairing_opened: false,
+    };
+    match request {
+        WppRequest::Status => control
+            .status()
+            .await
+            .map(outcome)
+            .map_err(|_| WppFailure::Unavailable),
+        WppRequest::Set(change) => control
+            .set(change)
+            .await
+            .map(outcome)
+            .map_err(|_| WppFailure::ActionUncertain),
+        WppRequest::Logout(revision) => control
+            .logout(revision)
+            .await
+            .map(outcome)
+            .map_err(|_| WppFailure::ActionUncertain),
+        WppRequest::Pair(revision) => {
+            let url = control
+                .pair(revision)
+                .await
+                .map_err(|_| WppFailure::ActionUncertain)?;
+            if !open(url).await {
+                return Err(WppFailure::BrowserUnavailable);
+            }
+            control
+                .status()
+                .await
+                .map(|status| WppOutcome {
+                    status,
+                    pairing_opened: true,
+                })
+                .map_err(|_| WppFailure::OpenedStatusUnknown)
+        }
+    }
+}
+
+fn open_pairing_link(url: &str, opener: impl FnOnce(&str) -> bool) -> bool {
+    let Ok(parsed) = url::Url::parse(url) else {
+        return false;
+    };
+    let valid = parsed.scheme() == "http"
+        && parsed.host() == Some(url::Host::Ipv4(Ipv4Addr::LOCALHOST))
+        && parsed.port().is_some_and(|port| port != 0)
+        && parsed.username().is_empty()
+        && parsed.password().is_none()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed
+            .path()
+            .strip_prefix("/pair/")
+            .is_some_and(|token| uuid::Uuid::parse_str(token).is_ok());
+    if !valid {
+        return false;
+    }
+    opener(url)
+}
+
+#[cfg(test)]
+#[path = "wpp_menu_tests.rs"]
+mod tests;

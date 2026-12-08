@@ -1,7 +1,9 @@
 use super::*;
 use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::AsyncUserInputQuestion;
+use codex_protocol::items::FunctionCallOutputItem;
 use codex_protocol::items::ReasoningItem;
+use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::user_input::MAX_USER_INPUT_TEXT_CHARS;
 use codex_protocol::user_input::UserInput;
@@ -21,12 +23,17 @@ fn message(phase: Option<MessagePhase>) -> TurnItem {
     })
 }
 
-fn attached_thread() -> ExtensionData {
+fn attached_thread_with_source(source: &Source) -> ExtensionData {
     let thread = ExtensionData::new("thread-a");
-    thread.insert(ThreadPublication {
-        sender: "Lead · workspace".into(),
-    });
+    thread.insert(ThreadPublication::new(
+        source,
+        Path::new("/home/me/workspace"),
+    ));
     thread
+}
+
+fn attached_thread() -> ExtensionData {
+    attached_thread_with_source(&Source::Lead)
 }
 
 fn answer() -> Answer {
@@ -50,54 +57,25 @@ fn question_reply_payload(text: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn pairing_notices_become_global_warnings_with_distinct_statuses() {
-    use crate::outgoing_message::OutgoingEnvelope;
-    use crate::outgoing_message::OutgoingMessage;
-    use crate::outgoing_message::OutgoingMessageSender;
-    use codex_analytics::AnalyticsEventsClient;
-    use codex_app_server_protocol::ServerNotification;
-    use codex_app_server_protocol::WarningNotification;
-
-    let (warning_tx, mut warning_rx) = mpsc::unbounded_channel();
-    let (outgoing_tx, mut outgoing_rx) = mpsc::channel(4);
-    let outgoing = OutgoingMessageSender::new(outgoing_tx, AnalyticsEventsClient::disabled());
-    let cases = [
-        (
-            PairingNotice::Required {
-                url: "http://127.0.0.1:12345/pair".into(),
-            },
-            "Pair your secondary WhatsApp account: open http://127.0.0.1:12345/pair on this computer and scan the QR shown there.",
-        ),
-        (
-            PairingNotice::Synchronized,
-            "WhatsApp session synchronized. The pairing link is no longer available.",
-        ),
-        (
-            PairingNotice::Unavailable,
-            "The WhatsApp pairing link is no longer available. If pairing timed out, reopen the participating backend(s) to start a new pairing attempt.",
-        ),
-    ];
-    for (notice, expected) in cases {
-        send_pairing_notice(&warning_tx, notice);
-        let message = warning_rx.try_recv().expect("pairing notice queued");
-        crate::startup_warnings::send_warning(&outgoing, message).await;
-        let OutgoingEnvelope::Broadcast {
-            message: OutgoingMessage::AppServerNotification(envelope),
-        } = outgoing_rx.try_recv().expect("warning broadcast")
-        else {
-            panic!("expected a global app-server notification");
-        };
-        let ServerNotification::Warning(warning) = envelope.notification else {
-            panic!("expected warning notification");
-        };
-        assert_eq!(
-            warning,
-            WarningNotification {
-                thread_id: None,
-                message: expected.to_string(),
-            }
-        );
-    }
+async fn configured_channel_remains_available_when_disabled() -> anyhow::Result<()> {
+    let home = tempfile::tempdir()?;
+    std::fs::write(
+        home.path().join("config.toml"),
+        "[whatsapp]\ntarget_number = '+15551234567'\nchromium_path = '/usr/bin/chromium'\nenabled = false\n",
+    )?;
+    let config = codex_core::config::ConfigBuilder::default()
+        .codex_home(home.path().to_path_buf())
+        .loader_overrides(codex_config::LoaderOverrides::without_managed_config_for_tests())
+        .without_project_context()
+        .observe_user_config(true)
+        .build()
+        .await?;
+    let paths = Arg0DispatchPaths {
+        codex_self_exe: Some(std::env::current_exe()?.canonicalize()?),
+        ..Default::default()
+    };
+    assert!(prepare(&config, &paths).unwrap().is_some());
+    Ok(())
 }
 
 #[test]
@@ -110,35 +88,27 @@ fn source_filter_uses_spawn_and_thread_classification() {
         agent_role: Some("scout".into()),
     });
     assert_eq!(
-        eligible_source(&SessionSource::Unknown, None, false),
+        eligible_source(&SessionSource::Unknown, None),
         Some(Source::Lead)
     );
     assert_eq!(
-        eligible_source(&SessionSource::Cli, Some(&ThreadSource::User), false),
+        eligible_source(&SessionSource::Cli, Some(&ThreadSource::User)),
         Some(Source::Lead)
     );
-    assert_eq!(
-        eligible_source(&child, Some(&ThreadSource::Subagent), false),
-        None
-    );
-    let source = eligible_source(&child, Some(&ThreadSource::Subagent), true).unwrap();
+    let source = eligible_source(&child, Some(&ThreadSource::Subagent)).unwrap();
+    assert_eq!(eligible_source(&child, None).as_ref(), Some(&source));
     assert_eq!(
         sender_label(&source, Path::new("/home/me/my-repo")),
         "Agent researcher (scout) · my-repo"
     );
     assert_eq!(
-        eligible_source(
-            &SessionSource::SubAgent(SubAgentSource::Compact),
-            None,
-            true
-        ),
+        eligible_source(&SessionSource::SubAgent(SubAgentSource::Compact), None),
         None
     );
     assert_eq!(
         eligible_source(
             &SessionSource::SubAgent(SubAgentSource::Other("internal".into())),
             None,
-            true
         ),
         None
     );
@@ -146,12 +116,11 @@ fn source_filter_uses_spawn_and_thread_classification() {
         eligible_source(
             &SessionSource::Cli,
             Some(&ThreadSource::Feature("thread_title".into())),
-            true
         ),
         None
     );
     assert_eq!(
-        eligible_source(&SessionSource::Unknown, Some(&ThreadSource::Subagent), true),
+        eligible_source(&SessionSource::Unknown, Some(&ThreadSource::Subagent)),
         None
     );
     assert_eq!(
@@ -160,7 +129,6 @@ fn source_filter_uses_spawn_and_thread_classification() {
                 codex_protocol::protocol::InternalSessionSource::MemoryConsolidation
             ),
             None,
-            true,
         ),
         None
     );
@@ -183,6 +151,7 @@ fn all_completed_assistant_phases_are_selected_but_other_items_are_not() {
                 turn_id: "turn-a".into(),
                 item_id: "item-a".into(),
                 sender: "Lead · workspace".into(),
+                origin: PublicationOrigin::Lead,
                 body: MessageBody::Text("assistant text".into()),
             }]
         );
@@ -250,11 +219,56 @@ fn question_items_publish_one_quote_each_without_flattened_message() {
             options: vec![]
         }
     );
-    assert!(
-        actual
-            .iter()
-            .all(|message| message.item_id == "item-a" && message.turn_id == "turn-a")
+    assert!(actual.iter().all(|message| message.item_id == "item-a"
+        && message.turn_id == "turn-a"
+        && message.origin == PublicationOrigin::Lead));
+}
+
+#[test]
+fn spawned_assistant_text_and_questions_keep_origin_without_publishing_work_logs() {
+    let child = SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+        parent_thread_id: ThreadId::new(),
+        depth: 1,
+        agent_path: None,
+        agent_nickname: Some("researcher".into()),
+        agent_role: Some("scout".into()),
+    });
+    let source = eligible_source(&child, Some(&ThreadSource::Subagent)).unwrap();
+    let thread = attached_thread_with_source(&source);
+    let turn = ExtensionData::new("turn-a");
+    let text = messages_for_item(&thread, &turn, &message(Some(MessagePhase::Commentary)));
+    assert_eq!(text.len(), 1);
+    assert_eq!(text[0].sender, "Agent researcher (scout) · workspace");
+    assert_eq!(text[0].origin, PublicationOrigin::Subagent);
+    assert_eq!(text[0].body, MessageBody::Text("assistant text".into()));
+
+    let mut question = message(None);
+    let TurnItem::AgentMessage(item) = &mut question else {
+        unreachable!()
+    };
+    item.questions = Some(vec![AsyncUserInputQuestion {
+        title: "Continue?".into(),
+        options: None,
+    }]);
+    let questions = messages_for_item(&thread, &turn, &question);
+    assert_eq!(questions.len(), 1);
+    assert_eq!(questions[0].origin, PublicationOrigin::Subagent);
+    assert_eq!(
+        questions[0].body,
+        MessageBody::Question {
+            index: 0,
+            title: "Continue?".into(),
+            options: vec![],
+        }
     );
+
+    let work_log = TurnItem::FunctionCallOutput(FunctionCallOutputItem {
+        id: "tool-output".into(),
+        name: "tool".into(),
+        namespace: None,
+        output: FunctionCallOutputBody::Text("internal work log".into()),
+    });
+    assert!(messages_for_item(&thread, &turn, &work_log).is_empty());
 }
 
 #[test]

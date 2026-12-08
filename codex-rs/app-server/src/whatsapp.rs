@@ -38,9 +38,8 @@ use codex_wpp_server::Answer;
 use codex_wpp_server::Client;
 use codex_wpp_server::Message;
 use codex_wpp_server::MessageBody;
-use codex_wpp_server::PairingNotice;
+use codex_wpp_server::PublicationOrigin;
 use codex_wpp_server::ReplyHandler;
-use tokio::sync::mpsc;
 
 use crate::config_manager::ConfigManager;
 use crate::request_processors::TurnRequestProcessor;
@@ -50,14 +49,14 @@ use crate::turn_admission::TurnAdmission;
 pub(crate) struct Options {
     executable: PathBuf,
     codex_home: PathBuf,
-    include_subagent_messages: bool,
 }
 
 pub(crate) fn prepare(
     config: &Config,
     paths: &Arg0DispatchPaths,
 ) -> Result<Option<Options>, &'static str> {
-    let Some(channel) =
+    // The broker applies the live switch; a disabled channel still needs the contributor.
+    let Some(_) =
         WhatsAppConfig::from_layers(&config.config_layer_stack, config.codex_home.as_path())
             .map_err(|_| "WhatsApp is disabled because its base-user configuration is invalid.")?
     else {
@@ -71,7 +70,6 @@ pub(crate) fn prepare(
     Ok(Some(Options {
         executable: executable.clone(),
         codex_home: config.codex_home.to_path_buf(),
-        include_subagent_messages: channel.include_subagent_messages,
     }))
 }
 
@@ -85,7 +83,6 @@ pub(crate) struct WhatsApp {
     client: Client,
     thread_manager: Weak<ThreadManager>,
     event_sink: Arc<dyn ExtensionEventSink>,
-    include_subagent_messages: bool,
 }
 
 impl WhatsApp {
@@ -95,7 +92,6 @@ impl WhatsApp {
         config_manager: ConfigManager,
         admission: TurnAdmission,
         event_sink: Arc<dyn ExtensionEventSink>,
-        startup_warnings: mpsc::UnboundedSender<String>,
     ) -> Self {
         let answer_manager = thread_manager.clone();
         let on_answer: ReplyHandler = Arc::new(move |answer| {
@@ -112,35 +108,17 @@ impl WhatsApp {
                 message: "Could not confirm WhatsApp delivery; check the channel.".to_string(),
             });
         });
-        let on_pairing = Arc::new(move |notice| send_pairing_notice(&startup_warnings, notice));
         Self {
             client: Client::new(
                 options.executable.clone(),
                 options.codex_home.clone(),
                 on_answer,
                 on_failure,
-                on_pairing,
             ),
             thread_manager,
             event_sink,
-            include_subagent_messages: options.include_subagent_messages,
         }
     }
-}
-
-fn send_pairing_notice(warnings: &mpsc::UnboundedSender<String>, notice: PairingNotice) {
-    let message = match notice {
-        PairingNotice::Required { url } => format!(
-            "Pair your secondary WhatsApp account: open {url} on this computer and scan the QR shown there."
-        ),
-        PairingNotice::Synchronized => {
-            "WhatsApp session synchronized. The pairing link is no longer available.".to_string()
-        }
-        PairingNotice::Unavailable => {
-            "The WhatsApp pairing link is no longer available. If pairing timed out, reopen the participating backend(s) to start a new pairing attempt.".to_string()
-        }
-    };
-    let _ = warnings.send(message);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -152,11 +130,7 @@ enum Source {
     },
 }
 
-fn eligible_source(
-    source: &SessionSource,
-    thread_source: Option<&ThreadSource>,
-    include_agents: bool,
-) -> Option<Source> {
+fn eligible_source(source: &SessionSource, thread_source: Option<&ThreadSource>) -> Option<Source> {
     match (source, thread_source) {
         (
             SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -165,7 +139,7 @@ fn eligible_source(
                 ..
             }),
             None | Some(ThreadSource::Subagent),
-        ) if include_agents => Some(Source::Agent {
+        ) => Some(Source::Agent {
             nickname: agent_nickname.clone(),
             role: agent_role.clone(),
         }),
@@ -206,6 +180,19 @@ fn sender_label(source: &Source, workspace: &Path) -> String {
 
 struct ThreadPublication {
     sender: String,
+    origin: PublicationOrigin,
+}
+
+impl ThreadPublication {
+    fn new(source: &Source, workspace: &Path) -> Self {
+        Self {
+            sender: sender_label(source, workspace),
+            origin: match source {
+                Source::Lead => PublicationOrigin::Lead,
+                Source::Agent { .. } => PublicationOrigin::Subagent,
+            },
+        }
+    }
 }
 
 impl ThreadLifecycleContributor<Config> for WhatsApp {
@@ -224,16 +211,14 @@ impl ThreadLifecycleContributor<Config> for WhatsApp {
                 return;
             };
             let snapshot = thread.config_snapshot().await;
-            let Some(source) = eligible_source(
-                input.session_source,
-                snapshot.thread_source.as_ref(),
-                self.include_subagent_messages,
-            ) else {
+            let Some(source) =
+                eligible_source(input.session_source, snapshot.thread_source.as_ref())
+            else {
                 return;
             };
-            input.thread_store.insert(ThreadPublication {
-                sender: sender_label(&source, snapshot.cwd().as_path()),
-            });
+            input
+                .thread_store
+                .insert(ThreadPublication::new(&source, snapshot.cwd().as_path()));
         })
     }
 }
@@ -280,6 +265,7 @@ fn messages_for_item(
             turn_id: turn.level_id().to_string(),
             item_id: item.id.clone(),
             sender: publication.sender.clone(),
+            origin: publication.origin,
             body,
         })
         .collect()

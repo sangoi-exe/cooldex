@@ -6741,6 +6741,8 @@ async fn make_test_app() -> Box<App> {
             vscode: crate::tui::VscodeDetection::Other,
         },
         daemon_cli_executable: None,
+        #[cfg(target_os = "linux")]
+        wpp_menu: Default::default(),
         pending_update_action: None,
         daemon_restart: None,
         pending_shutdown_exit_thread_id: None,
@@ -6874,6 +6876,8 @@ pub(super) async fn make_test_app_with_channels() -> (
                 vscode: crate::tui::VscodeDetection::Other,
             },
             daemon_cli_executable: None,
+            #[cfg(target_os = "linux")]
+            wpp_menu: Default::default(),
             pending_update_action: None,
             daemon_restart: None,
             pending_shutdown_exit_thread_id: None,

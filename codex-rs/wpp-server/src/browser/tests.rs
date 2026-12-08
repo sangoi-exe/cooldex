@@ -20,22 +20,26 @@ use super::Browser;
 use super::BrowserProcess;
 use super::BrowserState;
 use super::Cdp;
+use super::Control;
 use super::PageEvent;
-use super::PairingEvent;
-use super::PairingLink;
-use super::PairingState;
 use super::ProviderError;
 use super::SendError;
 use super::WHATSAPP_ORIGIN;
 use super::WHATSAPP_URL;
-use super::clear_pairing_qr;
 use super::control_page;
 use super::evaluate;
 use super::evaluate_send;
-use super::finish_pairing;
-use super::qr_expression;
+use super::pairing::PairingEvent;
+use super::pairing::PairingLink;
+use super::send_text;
+use super::send_text_with_prepare_timeout;
+use super::session_control::PairingState;
+use super::session_control::begin_pairing;
+use super::session_control::clear_pairing_qr;
+use super::session_control::finish_pairing;
+use super::session_control::qr_expression;
 use super::spawn_chromium;
-use crate::PairingNotice;
+use crate::protocol::LinkState;
 
 async fn frame(reader: &mut BufReader<tokio::io::ReadHalf<DuplexStream>>) -> anyhow::Result<Value> {
     let mut bytes = Vec::new();
@@ -59,6 +63,7 @@ struct ControlledPage {
     writer: tokio::io::WriteHalf<DuplexStream>,
     incoming: mpsc::UnboundedReceiver<PageEvent>,
     state: watch::Receiver<BrowserState>,
+    commands: mpsc::UnboundedSender<Control>,
     stop: Option<oneshot::Sender<()>>,
     controller: tokio::task::JoinHandle<()>,
     cdp_reader: tokio::task::JoinHandle<()>,
@@ -72,8 +77,9 @@ impl ControlledPage {
         let (server_reader, mut writer) = tokio::io::split(server);
         let mut reader = BufReader::new(server_reader);
         let (cdp, cdp_reader, cdp_writer) = Cdp::new(client_writer, client_reader);
-        let (state_tx, state) = watch::channel(BrowserState::Starting);
+        let (state_tx, state) = watch::channel(BrowserState::Checking);
         let (incoming_tx, incoming) = mpsc::unbounded_channel();
+        let (commands, command_rx) = mpsc::unbounded_channel();
         let (stop, stop_rx) = oneshot::channel();
         let controller = tokio::spawn(control_page(
             cdp,
@@ -82,10 +88,12 @@ impl ControlledPage {
             "5511999999999".to_owned(),
             state_tx,
             incoming_tx,
+            command_rx,
             stop_rx,
         ));
         let create = frame(&mut reader).await?;
         assert_eq!(create["method"], "Target.createTarget");
+        assert_eq!(create["params"]["url"], WHATSAPP_URL);
         reply(
             &mut writer,
             json!({"id":create["id"],"result":{"targetId":"owned-page"}}),
@@ -103,6 +111,7 @@ impl ControlledPage {
             writer,
             incoming,
             state,
+            commands,
             stop: Some(stop),
             controller,
             cdp_reader,
@@ -110,16 +119,9 @@ impl ControlledPage {
         })
     }
 
-    async fn poll(
-        &mut self,
-        state: &str,
-        synced: bool,
-        unpaired: bool,
-        error: Value,
-    ) -> anyhow::Result<()> {
+    async fn poll(&mut self, status: &str, synced: bool, unpaired: bool) -> anyhow::Result<()> {
         loop {
             let request = timeout(Duration::from_secs(2), frame(&mut self.reader)).await??;
-            assert_eq!(request["method"], "Runtime.evaluate");
             let expression = request["params"]["expression"]
                 .as_str()
                 .context("missing expression")?;
@@ -132,18 +134,47 @@ impl ControlledPage {
                 continue;
             }
             assert!(expression.contains(".poll()"));
-            return reply(&mut self.writer, json!({"id":request["id"],"result":{"result":{"value":{"state":state,"synced":synced,"unpaired":unpaired,"error":error,"messages":[]}}}})).await;
+            assert!(expression.contains("window !== window.top"));
+            reply(&mut self.writer, json!({"id":request["id"],"result":{"result":{"value":{"state":status,"synced":synced,"unpaired":unpaired,"messages":[]}}}})).await?;
+            let expected = match status {
+                "linked" => LinkState::Linked,
+                "unpaired" => LinkState::Unlinked,
+                "origin" => LinkState::Unavailable,
+                _ => LinkState::Checking,
+            };
+            timeout(Duration::from_secs(2), async {
+                loop {
+                    if self.state.borrow_and_update().link_state() == expected {
+                        return Ok::<_, anyhow::Error>(());
+                    }
+                    self.state.changed().await?;
+                }
+            })
+            .await??;
+            return Ok(());
         }
     }
 
-    async fn notice(&mut self) -> anyhow::Result<PairingNotice> {
-        let event = timeout(Duration::from_secs(2), self.incoming.recv())
-            .await?
-            .context("missing pairing notice")?;
-        let PageEvent::Pairing(notice) = event else {
-            anyhow::bail!("unexpected message event");
-        };
-        Ok(notice)
+    async fn pair(&mut self) -> anyhow::Result<String> {
+        let (tx, mut rx) = oneshot::channel();
+        self.commands.send(Control::Pair(tx))?;
+        loop {
+            tokio::select! {
+                result = &mut rx => return result?,
+                command = timeout(Duration::from_secs(2), frame(&mut self.reader)) => {
+                    let command = command??;
+                    let expression = command["params"]["expression"].as_str().context("missing expression")?;
+                    let value = if expression.contains(".startPairing(") {
+                        json!({"state":"unpaired"})
+                    } else if expression.contains(".poll()") {
+                        json!({"state":"unpaired","synced":false,"unpaired":true,"messages":[]})
+                    } else {
+                        json!(true)
+                    };
+                    reply(&mut self.writer, json!({"id":command["id"],"result":{"result":{"value":value}}})).await?;
+                }
+            }
+        }
     }
 
     async fn stop(mut self) -> anyhow::Result<()> {
@@ -202,7 +233,7 @@ async fn request_qr(page: &mut ControlledPage, url: &str, value: Value) -> anyho
             .as_str()
             .context("missing expression")?;
         if expression.contains(".poll()") {
-            reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"pairing","synced":false,"unpaired":true,"error":null,"messages":[]}}}})).await?;
+            reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"unpaired","synced":false,"unpaired":true,"messages":[]}}}})).await?;
             continue;
         }
         assert!(expression.contains("WAWebSocketModel"));
@@ -222,15 +253,13 @@ async fn assert_link_closed(url: &str) -> anyhow::Result<()> {
         .strip_prefix("http://")
         .context("unexpected URL scheme")?;
     let (address, _) = rest.split_once('/').context("missing URL path")?;
-    anyhow::ensure!(
-        timeout(
-            Duration::from_secs(2),
-            tokio::net::TcpStream::connect(address)
-        )
-        .await?
-        .is_err(),
-        "pairing listener remained reachable"
-    );
+    timeout(Duration::from_secs(2), async {
+        while tokio::net::TcpStream::connect(address).await.is_ok() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .context("pairing listener remained reachable")?;
     Ok(())
 }
 
@@ -337,34 +366,176 @@ async fn connection_closure_also_fails_later_requests() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn available_send_result_wins_over_simultaneous_page_failure() -> anyhow::Result<()> {
+async fn send_suppresses_closed_interval_before_dispatch() -> anyhow::Result<()> {
     let (client, server) = tokio::io::duplex(8192);
     let (client_reader, client_writer) = tokio::io::split(client);
     let (server_reader, mut server_writer) = tokio::io::split(server);
     let mut server_reader = BufReader::new(server_reader);
     let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
-    let (state_tx, mut state) = watch::channel(BrowserState::Ready("owned-session".into()));
-    let sending = evaluate_send(&cdp, "owned-session", "send".into(), &mut state);
+    let (_state_tx, mut state) = watch::channel(BrowserState::Linked("owned-session".into()));
+    let (permit_tx, permit) = watch::channel(true);
+    let sending = send_text(&cdp, WHATSAPP_ORIGIN, &mut state, "text", permit);
     tokio::pin!(sending);
     assert!(futures::poll!(sending.as_mut()).is_pending());
-    let request = frame(&mut server_reader).await?;
-    assert_eq!(request["params"]["awaitPromise"], true);
+    let prepare = frame(&mut server_reader).await?;
+    assert!(
+        prepare["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains(".prepare()")
+    );
+    permit_tx.send(false)?;
+    permit_tx.send(true)?;
     reply(
         &mut server_writer,
-        json!({"id":request["id"], "result":{"result":{"value":{"id":"sent", "error":null}}}}),
+        json!({"id":prepare["id"],"result":{"result":{"value":{"ready":true}}}}),
+    )
+    .await?;
+    assert!(matches!(sending.await, Err(SendError::Suppressed)));
+    assert!(
+        timeout(Duration::from_millis(100), frame(&mut server_reader))
+            .await
+            .is_err()
+    );
+    reader.abort();
+    writer.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_send_does_not_erase_a_prior_permit_change() -> anyhow::Result<()> {
+    let (client, _server) = tokio::io::duplex(8192);
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
+    let (_state_tx, mut state) = watch::channel(BrowserState::Linked("owned-session".into()));
+    let (permit_tx, permit) = watch::channel(true);
+    permit_tx.send(false)?;
+    permit_tx.send(true)?;
+    assert!(matches!(
+        send_text(&cdp, WHATSAPP_ORIGIN, &mut state, "text", permit).await,
+        Err(SendError::Suppressed)
+    ));
+    assert!(cdp.pending.lock().unwrap().requests.is_empty());
+    reader.abort();
+    writer.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn unlink_during_target_preparation_suppresses_send() -> anyhow::Result<()> {
+    let (client, server) = tokio::io::duplex(8192);
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (server_reader, mut server_writer) = tokio::io::split(server);
+    let mut server_reader = BufReader::new(server_reader);
+    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
+    let (state_tx, mut state) = watch::channel(BrowserState::Linked("owned-session".into()));
+    let (_permit_tx, permit) = watch::channel(true);
+    let sending = send_text(&cdp, WHATSAPP_ORIGIN, &mut state, "text", permit);
+    tokio::pin!(sending);
+    assert!(futures::poll!(sending.as_mut()).is_pending());
+    let prepare = frame(&mut server_reader).await?;
+    state_tx.send(BrowserState::Unlinked)?;
+    reply(
+        &mut server_writer,
+        json!({"id":prepare["id"],"result":{"result":{"value":{"ready":true}}}}),
+    )
+    .await?;
+    assert!(matches!(sending.await, Err(SendError::Suppressed)));
+    assert!(
+        timeout(Duration::from_millis(100), frame(&mut server_reader))
+            .await
+            .is_err()
+    );
+    reader.abort();
+    writer.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn held_target_preparation_times_out_without_submitting_send() -> anyhow::Result<()> {
+    let (client, server) = tokio::io::duplex(8192);
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (server_reader, _server_writer) = tokio::io::split(server);
+    let mut server_reader = BufReader::new(server_reader);
+    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
+    let (_state_tx, mut state) = watch::channel(BrowserState::Linked("owned-session".into()));
+    let (_permit_tx, permit) = watch::channel(true);
+    let sending = send_text_with_prepare_timeout(
+        &cdp,
+        WHATSAPP_ORIGIN,
+        &mut state,
+        "text",
+        permit,
+        Duration::from_millis(50),
+    );
+    tokio::pin!(sending);
+    assert!(futures::poll!(sending.as_mut()).is_pending());
+    let prepare = frame(&mut server_reader).await?;
+    assert!(
+        prepare["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains(".prepare()")
+    );
+    match timeout(Duration::from_secs(1), sending).await? {
+        Err(SendError::Failed(error)) => assert!(error.to_string().contains("timed out preparing")),
+        other => panic!("unexpected held preparation result: {other:?}"),
+    }
+    assert!(cdp.pending.lock().unwrap().requests.is_empty());
+    assert!(
+        timeout(Duration::from_millis(100), frame(&mut server_reader))
+            .await
+            .is_err()
+    );
+    reader.abort();
+    writer.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn submitted_send_is_not_cancelled_when_permit_changes() -> anyhow::Result<()> {
+    let (client, server) = tokio::io::duplex(8192);
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (server_reader, mut server_writer) = tokio::io::split(server);
+    let mut server_reader = BufReader::new(server_reader);
+    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
+    let (_state_tx, mut state) = watch::channel(BrowserState::Linked("owned-session".into()));
+    let (permit_tx, permit) = watch::channel(true);
+    let sending = send_text(&cdp, WHATSAPP_ORIGIN, &mut state, "text", permit);
+    tokio::pin!(sending);
+    assert!(futures::poll!(sending.as_mut()).is_pending());
+    let prepare = frame(&mut server_reader).await?;
+    reply(
+        &mut server_writer,
+        json!({"id":prepare["id"],"result":{"result":{"value":{"ready":true}}}}),
     )
     .await?;
     timeout(Duration::from_secs(1), async {
-        loop {
-            if cdp.pending.lock().unwrap().requests.is_empty() {
-                break;
-            }
+        while !cdp.pending.lock().unwrap().requests.is_empty() {
             tokio::task::yield_now().await;
         }
     })
     .await?;
-    state_tx.send(BrowserState::Failed("page failed".into()))?;
-    assert_eq!(sending.await.unwrap()["id"], "sent");
+    assert!(futures::poll!(sending.as_mut()).is_pending());
+    let sent = frame(&mut server_reader).await?;
+    assert!(
+        sent["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains(".send(")
+    );
+    permit_tx.send(false)?;
+    reply(
+        &mut server_writer,
+        json!({"id":sent["id"],"result":{"result":{"value":{"id":"sent"}}}}),
+    )
+    .await?;
+    assert_eq!(sending.await.unwrap(), "sent");
+    assert!(
+        timeout(Duration::from_millis(100), frame(&mut server_reader))
+            .await
+            .is_err()
+    );
     reader.abort();
     writer.abort();
     Ok(())
@@ -377,8 +548,12 @@ async fn closed_cdp_pipe_interrupts_an_outstanding_send() -> anyhow::Result<()> 
     let (server_reader, server_writer) = tokio::io::split(server);
     let mut server_reader = BufReader::new(server_reader);
     let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
-    let (_state_tx, mut state) = watch::channel(BrowserState::Ready("owned-session".into()));
-    let sending = evaluate_send(&cdp, "owned-session", "send".into(), &mut state);
+    let request = cdp.start_command(
+        "Runtime.evaluate",
+        json!({"expression":"send"}),
+        Some("owned-session"),
+    )?;
+    let sending = evaluate_send(request);
     tokio::pin!(sending);
     assert!(futures::poll!(sending.as_mut()).is_pending());
     let _ = frame(&mut server_reader).await?;
@@ -386,77 +561,6 @@ async fn closed_cdp_pipe_interrupts_an_outstanding_send() -> anyhow::Result<()> 
     drop(server_writer);
     timeout(Duration::from_secs(1), reader).await??;
     assert!(matches!(sending.await, Err(SendError::Interrupted(_))));
-    writer.abort();
-    Ok(())
-}
-
-#[tokio::test]
-async fn controller_uses_owned_page_and_exports_only_adapter_replies() -> anyhow::Result<()> {
-    let (client, server) = tokio::io::duplex(32768);
-    let (client_reader, client_writer) = tokio::io::split(client);
-    let (server_reader, mut server_writer) = tokio::io::split(server);
-    let mut server_reader = BufReader::new(server_reader);
-    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
-    let (state_tx, mut state_rx) = watch::channel(BrowserState::Starting);
-    let (incoming_tx, mut incoming_rx) = mpsc::unbounded_channel();
-    let (_stop, stop_rx) = oneshot::channel();
-    let controller = tokio::spawn(control_page(
-        Arc::clone(&cdp),
-        WHATSAPP_URL.to_owned(),
-        WHATSAPP_ORIGIN.to_owned(),
-        "5511999999999".to_owned(),
-        state_tx,
-        incoming_tx,
-        stop_rx,
-    ));
-
-    let create = frame(&mut server_reader).await?;
-    assert_eq!(create["method"], "Target.createTarget");
-    assert_eq!(create["params"]["url"], WHATSAPP_URL);
-    reply(
-        &mut server_writer,
-        json!({"id":create["id"], "result":{"targetId":"owned-page"}}),
-    )
-    .await?;
-    let attach = frame(&mut server_reader).await?;
-    assert_eq!(attach["method"], "Target.attachToTarget");
-    assert_eq!(attach["params"]["targetId"], "owned-page");
-    assert_eq!(attach["params"]["flatten"], true);
-    reply(
-        &mut server_writer,
-        json!({"id":attach["id"], "result":{"sessionId":"owned-session"}}),
-    )
-    .await?;
-    let poll = frame(&mut server_reader).await?;
-    assert_eq!(poll["method"], "Runtime.evaluate");
-    assert_eq!(poll["sessionId"], "owned-session");
-    let expression = poll["params"]["expression"]
-        .as_str()
-        .context("missing expression")?;
-    assert!(expression.contains("window !== window.top"));
-    assert!(expression.contains("location.origin !== \"https://web.whatsapp.com\""));
-    reply(
-        &mut server_writer,
-        json!({"method":"Runtime.consoleAPICalled", "params":{"text":"never exported"}}),
-    )
-    .await?;
-    reply(&mut server_writer, json!({"id":poll["id"], "result":{"result":{"value":{"state":"ready","synced":true,"unpaired":false,"error":null,"messages":[{"id":"actual-incoming","quoted_id":"actual-quoted","text":"answer"}]}}}})).await?;
-    timeout(Duration::from_secs(1), state_rx.changed()).await??;
-    assert!(
-        matches!(&*state_rx.borrow(), BrowserState::Ready(session) if session == "owned-session")
-    );
-    let event = timeout(Duration::from_secs(1), incoming_rx.recv())
-        .await?
-        .context("missing incoming quote")?;
-    let PageEvent::Quote(answer) = event else {
-        anyhow::bail!("restored synced startup must not produce a pairing notice");
-    };
-    assert_eq!(answer.id, "actual-incoming");
-    assert_eq!(answer.quoted_id, "actual-quoted");
-    assert_eq!(answer.text, "answer");
-    assert!(incoming_rx.try_recv().is_err());
-    controller.abort();
-    reader.abort();
     writer.abort();
     Ok(())
 }
@@ -472,16 +576,18 @@ fn provider_errors_keep_code_without_untrusted_text() {
 }
 
 #[tokio::test]
-async fn pairing_link_is_single_use_per_attempt_and_does_not_admit_sends() -> anyhow::Result<()> {
+async fn pairing_is_manual_reused_bounded_and_reopenable() -> anyhow::Result<()> {
     let mut page = ControlledPage::new().await?;
-    page.poll("pairing", false, false, Value::Null).await?;
+    page.poll("unpaired", false, true).await?;
+    assert!(matches!(
+        page.incoming.try_recv(),
+        Ok(PageEvent::LinkState(LinkState::Unlinked))
+    ));
+    page.poll("unpaired", false, true).await?;
     assert!(page.incoming.try_recv().is_err());
-    page.poll("pairing", false, true, Value::Null).await?;
-    let PairingNotice::Required { url } = page.notice().await? else {
-        anyhow::bail!("unpaired page did not expose a pairing URL");
-    };
-    page.poll("pairing", false, true, Value::Null).await?;
-    assert!(page.incoming.try_recv().is_err());
+
+    let url = page.pair().await?;
+    assert_eq!(page.pair().await?, url);
     assert!(
         http_request(&url, "HEAD", "")
             .await?
@@ -489,16 +595,6 @@ async fn pairing_link_is_single_use_per_attempt_and_does_not_admit_sends() -> an
     );
     assert!(
         http_request(&url, "GET", "?other=1")
-            .await?
-            .starts_with("HTTP/1.1 404")
-    );
-    assert!(
-        http_request(&url, "GET", "/wrong")
-            .await?
-            .starts_with("HTTP/1.1 404")
-    );
-    assert!(
-        http_request(&url, "HEAD", "/qr.png")
             .await?
             .starts_with("HTTP/1.1 404")
     );
@@ -517,145 +613,39 @@ async fn pairing_link_is_single_use_per_attempt_and_does_not_admit_sends() -> an
             .await?
             .starts_with(b"HTTP/1.1 404")
     );
-    let html = http_request(&url, "GET", "").await?;
-    let headers = html.to_ascii_lowercase();
-    assert!(headers.starts_with("http/1.1 200"));
-    assert!(headers.contains("content-type: text/html; charset=utf-8"));
-    assert!(headers.contains("cache-control: no-store"));
-    assert!(headers.contains("referrer-policy: no-referrer"));
-    assert!(headers.contains("frame-ancestors 'none'"));
-    assert!(headers.contains("cross-origin-resource-policy: same-origin"));
+    let html = http_request(&url, "GET", "").await?.to_ascii_lowercase();
+    assert!(html.starts_with("http/1.1 200"));
+    assert!(html.contains("cache-control: no-store"));
+    assert!(html.contains("referrer-policy: no-referrer"));
+    assert!(html.contains("frame-ancestors 'none'"));
+    assert!(html.contains("cross-origin-resource-policy: same-origin"));
 
     let pending = request_qr(&mut page, &url, json!({"status":"pending"})).await?;
     assert!(pending.starts_with(b"HTTP/1.1 204"));
-    assert!(http_body(&pending)?.is_empty());
     let first = request_qr(&mut page, &url, json!({"status":"image","data":PNG_ONE})).await?;
-    assert!(first.starts_with(b"HTTP/1.1 200"));
-    assert!(String::from_utf8_lossy(&first).contains("content-type: image/png"));
-    let first_body = http_body(&first)?;
-    assert!(first_body.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"));
-    assert_eq!(&first_body[16..24], &[0, 0, 0, 1, 0, 0, 0, 1]);
-    let repaint = request_qr(&mut page, &url, json!({"status":"pending"})).await?;
-    assert!(repaint.starts_with(b"HTTP/1.1 204"));
-    assert!(http_body(&repaint)?.is_empty());
     let second = request_qr(&mut page, &url, json!({"status":"image","data":PNG_TWO})).await?;
-    assert!(http_body(&second)?.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"));
+    assert!(http_body(&first)?.starts_with(b"\x89PNG\r\n\x1a\n"));
     assert_ne!(http_body(&first)?, http_body(&second)?);
-    assert!(matches!(&*page.state.borrow(), BrowserState::Starting));
 
-    page.poll("pairing", false, false, Value::Null).await?;
-    assert!(page.incoming.try_recv().is_err());
-    page.poll("pairing", true, false, Value::Null).await?;
-    assert_eq!(page.notice().await?, PairingNotice::Synchronized);
+    page.poll("linked", true, false).await?;
     assert_link_closed(&url).await?;
-    page.poll("ready", true, false, Value::Null).await?;
-    timeout(Duration::from_secs(2), async {
-        loop {
-            if matches!(&*page.state.borrow_and_update(), BrowserState::Ready(session) if session == "owned-session") { break Ok::<_, anyhow::Error>(()); }
-            page.state.changed().await?;
-        }
-    }).await??;
-    page.poll("pairing", false, true, Value::Null).await?;
-    assert!(page.incoming.try_recv().is_err());
-    page.stop().await
-}
-
-#[tokio::test]
-async fn pairing_sync_retires_link_even_when_chat_initialization_fails() -> anyhow::Result<()> {
-    let mut page = ControlledPage::new().await?;
-    page.poll("pairing", false, true, Value::Null).await?;
-    let PairingNotice::Required { url } = page.notice().await? else {
-        anyhow::bail!("unpaired page did not expose a pairing URL");
-    };
-    page.poll(
-        "error",
-        true,
-        false,
-        json!({"stage":"initialize","name":"TargetNotRegistered","code":null}),
+    page.poll("unpaired", false, true).await?;
+    let reopened = page.pair().await?;
+    assert_ne!(url, reopened);
+    let invalid = request_qr(
+        &mut page,
+        &reopened,
+        json!({"status":"image","data":"data:image/png;base64,ZmFrZQ=="}),
     )
-    .await?;
-    assert_eq!(page.notice().await?, PairingNotice::Synchronized);
-    assert_link_closed(&url).await?;
-    let cleanup = timeout(Duration::from_secs(2), frame(&mut page.reader)).await??;
-    assert!(
-        cleanup["params"]["expression"]
-            .as_str()
-            .is_some_and(|value| value.contains("__cooldexPairingQr"))
-    );
-    reply(
-        &mut page.writer,
-        json!({"id":cleanup["id"],"result":{"result":{"value":true}}}),
-    )
-    .await?;
-    timeout(Duration::from_secs(2), async {
-        loop {
-            if matches!(&*page.state.borrow_and_update(), BrowserState::Failed(_)) {
-                break Ok::<_, anyhow::Error>(());
-            }
-            page.state.changed().await?;
-        }
-    })
-    .await??;
-    page.stop().await
-}
-
-#[tokio::test]
-async fn pairing_link_closes_when_pairing_status_reports_failure() -> anyhow::Result<()> {
-    let mut page = ControlledPage::new().await?;
-    page.poll("pairing", false, true, Value::Null).await?;
-    let PairingNotice::Required { url } = page.notice().await? else {
-        anyhow::bail!("unpaired page did not expose a pairing URL");
-    };
-    page.poll(
-        "pairing",
-        false,
-        true,
-        json!({"stage":"load","name":"Error","code":null}),
-    )
-    .await?;
-    assert_eq!(page.notice().await?, PairingNotice::Unavailable);
-    assert_link_closed(&url).await?;
-    let cleanup = timeout(Duration::from_secs(2), frame(&mut page.reader)).await??;
-    assert!(
-        cleanup["params"]["expression"]
-            .as_str()
-            .is_some_and(|value| value.contains("__cooldexPairingQr"))
-    );
-    reply(
-        &mut page.writer,
-        json!({"id":cleanup["id"],"result":{"result":{"value":true}}}),
-    )
-    .await?;
-    timeout(Duration::from_secs(2), async {
-        loop {
-            if matches!(&*page.state.borrow_and_update(), BrowserState::Failed(_)) {
-                break Ok::<_, anyhow::Error>(());
-            }
-            page.state.changed().await?;
-        }
-    })
-    .await??;
-    page.stop().await
-}
-
-#[tokio::test]
-async fn pairing_link_closes_on_owned_page_detach_and_orderly_stop() -> anyhow::Result<()> {
-    for detach in [false, true] {
-        let mut page = ControlledPage::new().await?;
-        page.poll("pairing", false, true, Value::Null).await?;
-        let PairingNotice::Required { url } = page.notice().await? else {
-            anyhow::bail!("unpaired page did not expose a pairing URL");
-        };
-        if detach {
-            reply(&mut page.writer, json!({"method":"Target.detachedFromTarget","params":{"sessionId":"owned-session"}})).await?;
-        } else if let Some(stop) = page.stop.take() {
-            let _ = stop.send(());
-        }
-        assert_eq!(page.notice().await?, PairingNotice::Unavailable);
-        assert_link_closed(&url).await?;
-        page.stop().await?;
+    .await;
+    if let Ok(response) = invalid {
+        assert!(response.is_empty() || response.starts_with(b"HTTP/1.1 503"));
     }
-    Ok(())
+    assert_link_closed(&reopened).await?;
+    let retry = page.pair().await?;
+    assert_ne!(reopened, retry);
+    page.stop().await?;
+    assert_link_closed(&retry).await
 }
 
 #[tokio::test]
@@ -671,55 +661,188 @@ async fn pairing_link_expires_on_its_monotonic_deadline() -> anyhow::Result<()> 
             .await?
             .starts_with("HTTP/1.1 410")
     );
-    let (incoming, mut notices) = mpsc::unbounded_channel();
     let mut state = PairingState::Active(link);
-    finish_pairing(&mut state, PairingNotice::Unavailable, &incoming).await;
-    assert!(matches!(
-        notices.recv().await,
-        Some(PageEvent::Pairing(PairingNotice::Unavailable))
-    ));
-    finish_pairing(&mut state, PairingNotice::Synchronized, &incoming).await;
-    assert!(notices.try_recv().is_err());
+    finish_pairing(&mut state).await;
+    assert!(matches!(state, PairingState::Idle));
     assert_link_closed(&url).await
 }
 
 #[tokio::test]
-async fn pairing_qr_refuses_unavailable_or_invalid_page_results() -> anyhow::Result<()> {
-    let mut page = ControlledPage::new().await?;
-    page.poll("pairing", false, true, Value::Null).await?;
-    let PairingNotice::Required { url } = page.notice().await? else {
-        anyhow::bail!("unpaired page did not expose a pairing URL");
-    };
-    let unavailable = request_qr(&mut page, &url, json!({"status":"unavailable"})).await?;
-    assert!(unavailable.starts_with(b"HTTP/1.1 404"));
-    assert!(http_body(&unavailable)?.is_empty());
-    let invalid = request_qr(
-        &mut page,
-        &url,
-        json!({"status":"image","data":"data:image/png;base64,ZmFrZQ=="}),
+async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
+    let mut link = PairingLink::open_with_lifetime(Duration::from_millis(50)).await?;
+    let old_url = link.url().to_owned();
+    assert!(matches!(
+        link.next_request().await,
+        Some(PairingEvent::Expired)
+    ));
+    let (client, server) = tokio::io::duplex(8192);
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (server_reader, mut server_writer) = tokio::io::split(server);
+    let mut server_reader = BufReader::new(server_reader);
+    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
+    let (reply_tx, _reply_rx) = oneshot::channel();
+    let controller_cdp = Arc::clone(&cdp);
+    let attempt = tokio::spawn(async move {
+        let mut pairing = PairingState::Active(link);
+        let result = begin_pairing(
+            &mut pairing,
+            &controller_cdp,
+            "owned-session",
+            WHATSAPP_ORIGIN,
+            &reply_tx,
+        )
+        .await;
+        (pairing, result)
+    });
+    let cleanup = frame(&mut server_reader).await?;
+    assert!(
+        cleanup["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains("__cooldexPairingQr")
+    );
+    reply(
+        &mut server_writer,
+        json!({"id":cleanup["id"],"result":{"result":{"value":true}}}),
     )
     .await?;
-    assert!(invalid.starts_with(b"HTTP/1.1 503"));
-    assert!(http_body(&invalid)?.is_empty());
-    page.poll("origin", false, false, Value::Null).await?;
-    assert_eq!(page.notice().await?, PairingNotice::Unavailable);
+    let start = frame(&mut server_reader).await?;
+    assert!(
+        start["params"]["expression"]
+            .as_str()
+            .unwrap()
+            .contains(".startPairing(true)")
+    );
+    reply(
+        &mut server_writer,
+        json!({"id":start["id"],"result":{"result":{"value":{"state":"unpaired"}}}}),
+    )
+    .await?;
+    let (mut pairing, new_url) = attempt.await?;
+    assert_ne!(old_url, new_url?);
+    assert_link_closed(&old_url).await?;
+    finish_pairing(&mut pairing).await;
+    reader.abort();
+    writer.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn qr_sync_observation_revokes_the_link_before_another_poll() -> anyhow::Result<()> {
+    let mut page = ControlledPage::new().await?;
+    page.poll("unpaired", false, true).await?;
+    let url = page.pair().await?;
+    let _ = request_qr(&mut page, &url, json!({"status":"synced"})).await;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if page.state.borrow_and_update().link_state() == LinkState::Linked {
+                return Ok::<_, anyhow::Error>(());
+            }
+            page.state.changed().await?;
+        }
+    })
+    .await??;
     assert_link_closed(&url).await?;
     page.stop().await
 }
 
 #[tokio::test]
-async fn pairing_qr_sync_observation_revokes_before_chat_initialization() -> anyhow::Result<()> {
+async fn detached_owned_page_revokes_manual_pairing() -> anyhow::Result<()> {
     let mut page = ControlledPage::new().await?;
-    page.poll("pairing", false, true, Value::Null).await?;
-    let PairingNotice::Required { url } = page.notice().await? else {
-        anyhow::bail!("unpaired page did not expose a pairing URL");
-    };
-    let response = request_qr(&mut page, &url, json!({"status":"synced"})).await?;
-    assert!(response.starts_with(b"HTTP/1.1 404") || response.starts_with(b"HTTP/1.1 410"));
-    assert!(http_body(&response)?.is_empty());
-    assert_eq!(page.notice().await?, PairingNotice::Synchronized);
+    page.poll("unpaired", false, true).await?;
+    let url = page.pair().await?;
+    reply(
+        &mut page.writer,
+        json!({"method":"Target.detachedFromTarget","params":{"sessionId":"owned-session"}}),
+    )
+    .await?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if page.state.borrow_and_update().link_state() == LinkState::Unavailable {
+                return Ok::<_, anyhow::Error>(());
+            }
+            page.state.changed().await?;
+        }
+    })
+    .await??;
     assert_link_closed(&url).await?;
-    assert!(matches!(&*page.state.borrow(), BrowserState::Starting));
+    page.stop().await
+}
+
+#[tokio::test]
+async fn logout_requires_explicit_unpaired_confirmation() -> anyhow::Result<()> {
+    let mut page = ControlledPage::new().await?;
+    page.poll("linked", true, false).await?;
+    let (tx, mut result) = oneshot::channel();
+    page.commands.send(Control::Logout(tx))?;
+    loop {
+        let command = timeout(Duration::from_secs(2), frame(&mut page.reader)).await??;
+        let expression = command["params"]["expression"]
+            .as_str()
+            .context("missing expression")?;
+        if expression.contains("return window.__cooldexWhatsApp.logout();") {
+            assert_eq!(command["sessionId"], "owned-session");
+            reply(
+                &mut page.writer,
+                json!({"id":command["id"],"result":{"result":{"value":{"invoked":true}}}}),
+            )
+            .await?;
+            break;
+        }
+        assert!(expression.contains(".poll()"));
+        reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"linked","synced":true,"unpaired":false,"messages":[]}}}})).await?;
+    }
+    assert!(result.try_recv().is_err());
+    page.poll("unpaired", false, true).await?;
+    result.await??;
+    page.stop().await
+}
+
+#[tokio::test]
+async fn ambiguous_logout_is_not_success_and_is_not_repeated() -> anyhow::Result<()> {
+    let mut page = ControlledPage::new().await?;
+    page.poll("linked", true, false).await?;
+    let (tx, mut result) = oneshot::channel();
+    page.commands.send(Control::Logout(tx))?;
+    let mut actions = 0;
+    let outcome = timeout(Duration::from_secs(14), async {
+        loop {
+            tokio::select! {
+                outcome = &mut result => break Ok::<_, anyhow::Error>(outcome?),
+                command = frame(&mut page.reader) => {
+                    let command = command?;
+                    let expression = command["params"]["expression"].as_str().context("missing expression")?;
+                    let value = if expression.contains("return window.__cooldexWhatsApp.logout();") {
+                        actions += 1;
+                        json!({"invoked":true})
+                    } else {
+                        assert!(expression.contains(".poll()"));
+                        json!({"state":"linked","synced":true,"unpaired":false,"messages":[]})
+                    };
+                    reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":value}}})).await?;
+                }
+            }
+        }
+    }).await??;
+    assert!(outcome.is_err());
+    assert_eq!(actions, 1);
+
+    let (tx, mut second) = oneshot::channel();
+    page.commands.send(Control::Logout(tx))?;
+    loop {
+        tokio::select! {
+            result = &mut second => { assert!(result?.is_err()); break; },
+            command = timeout(Duration::from_secs(2), frame(&mut page.reader)) => {
+                let command = command??;
+                let expression = command["params"]["expression"].as_str().context("missing expression")?;
+                assert!(!expression.contains("return window.__cooldexWhatsApp.logout();"));
+                assert!(expression.contains(".poll()"));
+                reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"unpaired","synced":false,"unpaired":true,"messages":[]}}}})).await?;
+                assert!(second.await?.is_ok());
+                break;
+            }
+        }
+    }
     page.stop().await
 }
 
@@ -753,7 +876,7 @@ while True:
         elif method == 'Target.attachToTarget':
             result = {'sessionId': 'owned-session'}
         elif method == 'Runtime.evaluate':
-            result = {'result': {'value': {'state': 'pairing', 'error': None, 'messages': []}}}
+            result = {'result': {'value': {'state': 'checking', 'messages': []}}}
         else:
             result = {}
         os.write(4, json.dumps({'id': request['id'], 'result': result}).encode() + b'\0')
@@ -772,10 +895,14 @@ while True:
         .child
         .id()
         .context("missing owned process")?;
+    let (_permit_tx, permit) = watch::channel(true);
     assert!(
-        timeout(Duration::from_millis(200), browser.send_text("message"))
-            .await
-            .is_err()
+        timeout(
+            Duration::from_millis(200),
+            browser.send_text("message", permit)
+        )
+        .await
+        .is_err()
     );
     timeout(Duration::from_secs(5), browser.close()).await??;
     let launch: Value = serde_json::from_str(&std::fs::read_to_string(

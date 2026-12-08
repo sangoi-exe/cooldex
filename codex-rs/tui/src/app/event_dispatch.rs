@@ -57,7 +57,12 @@ impl App {
         if self.reconnect.offline && matches!(event, AppEvent::Exit(ExitMode::ShutdownFirst)) {
             return Ok(AppRunControl::Exit(ExitReason::UserRequested));
         }
+        #[cfg(target_os = "linux")]
+        let wpp_event = matches!(&event, AppEvent::OpenWppMenu | AppEvent::WppAction(_) | AppEvent::WppFinished { .. });
+        #[cfg(not(target_os = "linux"))]
+        let wpp_event = false;
         if self.reconnect.offline
+            && !wpp_event
             && !matches!(
                 &event,
                 AppEvent::OpenDaemonMenu
@@ -79,6 +84,8 @@ impl App {
                     | AppEvent::TestConfigNotification
                     | AppEvent::SendConfigTestNotification { .. }
                     | AppEvent::SaveConfigPreference(_)
+                    | AppEvent::SettingsSelectionClosed
+                    | AppEvent::SettingsSelectionSettled
                     | AppEvent::CopyWarning(_)
                     | AppEvent::UpdateWarnings { .. }
                     | AppEvent::CopySelection { .. }
@@ -207,6 +214,12 @@ impl App {
         };
         match event {
             AppEvent::OpenDaemonMenu => self.open_daemon_menu(),
+            #[cfg(target_os = "linux")]
+            AppEvent::OpenWppMenu => self.open_wpp_menu(app_server),
+            #[cfg(target_os = "linux")]
+            AppEvent::WppAction(action) => self.handle_wpp_action(app_server, action),
+            #[cfg(target_os = "linux")]
+            AppEvent::WppFinished { request_id, result } => self.finish_wpp_request(app_server, request_id, result),
             AppEvent::ConfirmDaemonRestart => self.confirm_daemon_restart(),
             AppEvent::RunDaemonRestart => {
                 if self.chat_widget.remote_connection.as_ref().is_some_and(|connection| connection.is_managed_daemon)
@@ -2352,7 +2365,13 @@ impl App {
                 self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
             }
             AppEvent::SettingsSelectionSettled => {
-                self.settle_settings_selection(/*release_model_initial*/ false);
+                if self.reconnect.offline {
+                    if self.can_settle_settings_selection() {
+                        self.chat_widget.set_queue_autosend_suppressed(false);
+                    }
+                } else {
+                    self.settle_settings_selection(/*release_model_initial*/ false);
+                }
             }
             AppEvent::FetchPermissionProfiles { request_id, thread_cwd } => {
                 if self.chat_widget.permission_popup_request_is_current(request_id) {

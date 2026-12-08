@@ -4,14 +4,16 @@
 // The upstream client supports many message types; this adapter retains only direct text.
 (function createAdapter(targetNumber) {
     const pending = [];
-    const started = Date.now();
-    let state = 'loading';
+    let state = 'idle';
     let failure = null;
-    let initializing = false;
+    let initializing = null;
+    let generation = 0;
+    let wasUnpaired = false;
     let chat;
     let identities;
     let messages;
     let quotedMessages;
+    let listener;
 
     // Provider exception messages can contain message text or account data.
     function errorInfo(error, stage) {
@@ -31,7 +33,28 @@
         return typeof id === 'string' && /^(?:[0-9]+@c\.us|[0-9]+@lid)$/.test(id);
     }
 
-    function acceptMessage(msg) {
+    function isCurrent(epoch) {
+        try {
+            return generation === epoch && window.require('WAWebSocketModel').Socket.hasSynced === true;
+        } catch (_) {
+            return false;
+        }
+    }
+
+    function reset() {
+        generation++;
+        pending.length = 0;
+        if (messages && listener && typeof messages.off === 'function') {
+            try { messages.off('add', listener); } catch (_) {}
+        }
+        chat = identities = messages = quotedMessages = listener = undefined;
+        initializing = null;
+        failure = null;
+        state = 'idle';
+    }
+
+    function acceptMessage(msg, epoch) {
+        if (!isCurrent(epoch) || !identities) return;
         // Check the resolved chat and direction before examining message contents.
         const id = msg?.id;
         const remote = serialized(id?.remote);
@@ -57,25 +80,27 @@
         }
     }
 
-    function onAdd(msg) {
+    function onAdd(msg, epoch) {
+        if (!isCurrent(epoch) || !identities) return;
         if (!msg?.isNewMsg) return;
         // Ciphertext can become ordinary text later; never request a resend.
         if (msg.type === 'ciphertext') {
             if (msg.id?.fromMe === false && identities.has(serialized(msg.id?.remote))) {
-                msg.once('change:type', acceptMessage);
+                msg.once('change:type', value => acceptMessage(value, epoch));
             }
             return;
         }
-        acceptMessage(msg);
+        acceptMessage(msg, epoch);
     }
 
-    async function initialize() {
+    async function initialize(epoch) {
         try {
             const widFactory = window.require('WAWebWidFactory');
             const phone = widFactory.createWid(`${targetNumber}@c.us`);
             const phoneId = serialized(phone);
             if (!directId(phoneId)) throw Object.assign(new Error(), { name: 'InvalidTargetIdentity' });
             const result = await window.require('WAWebQueryExistsJob').queryWidExists(phone);
+            if (!isCurrent(epoch)) throw Object.assign(new Error(), { name: 'NotReady' });
             const registered = result?.wid;
             const registeredId = serialized(registered);
             if (!directId(registeredId)) throw Object.assign(new Error(), { name: 'TargetNotRegistered' });
@@ -93,20 +118,24 @@
             if (typeof quoteUtils?.getQuotedMsgObj !== 'function') throw Object.assign(new Error(), { name: 'UnsupportedQuoteInterface' });
             const selected = collections.Chat.get(target) ||
                 (await window.require('WAWebFindChatAction').findOrCreateLatestChat(target))?.chat;
+            if (!isCurrent(epoch)) throw Object.assign(new Error(), { name: 'NotReady' });
             if (!selected || !ids.has(serialized(selected.id))) throw Object.assign(new Error(), { name: 'TargetChatUnavailable' });
 
             chat = selected;
             identities = ids;
             messages = collections.Msg;
             quotedMessages = quoteUtils;
-            messages.on('add', onAdd);
+            listener = msg => onAdd(msg, epoch);
+            messages.on('add', listener);
             state = 'ready';
             failure = null;
         } catch (error) {
-            failure = errorInfo(error, 'initialize');
-            state = 'error';
+            if (generation === epoch) {
+                failure = errorInfo(error, 'initialize');
+                state = 'error';
+            }
         } finally {
-            initializing = false;
+            if (generation === epoch) initializing = null;
         }
     }
 
@@ -118,26 +147,54 @@
             synced = socket.hasSynced === true;
             unpaired = !synced && (socket.state === 'UNPAIRED' || socket.state === 'UNPAIRED_IDLE');
             if (!unpaired && typeof socket.hasSynced !== 'boolean') throw Object.assign(new Error(), { name: 'UnsupportedSocketInterface' });
-            if (state === 'loading' || state === 'pairing') {
-                state = 'pairing';
-                failure = null;
-                if (synced && !initializing) {
-                    initializing = true;
-                    void initialize();
-                }
+            if (unpaired && !wasUnpaired) {
+                reset();
+                wasUnpaired = true;
+            } else if (synced) {
+                wasUnpaired = false;
             }
-        } catch (error) {
-            if (state === 'loading' || state === 'pairing') {
-                if (Date.now() - started >= 30000) {
-                    // Keep probing: the page may simply have been slow to load.
-                    failure = errorInfo(error, 'load');
-                }
-            } else if (state === 'ready') {
-                failure = errorInfo(error, 'load');
-                state = 'error';
-            }
+        } catch (_) {
+            return { state: 'checking', synced: false, unpaired: false, messages: [] };
         }
-        return { state: state === 'ready' && !synced ? 'pairing' : state, synced, unpaired, error: failure, messages: pending.splice(0) };
+        return { state: synced ? 'linked' : unpaired ? 'unpaired' : 'checking', synced, unpaired, target_error: failure, messages: synced ? pending.splice(0) : [] };
+    }
+
+    async function prepare() {
+        if (state === 'error') reset();
+        const epoch = generation;
+        if (!isCurrent(epoch)) return { error: { stage: 'initialize', name: 'NotReady', code: null } };
+        if (state !== 'ready') {
+            if (!initializing) initializing = Promise.resolve().then(() => initialize(epoch));
+            await initializing;
+        }
+        if (!isCurrent(epoch)) return { error: { stage: 'initialize', name: 'NotReady', code: null } };
+        return state === 'ready' ? { ready: true } : { error: failure };
+    }
+
+    async function startPairing(refresh) {
+        try {
+            const socket = window.require('WAWebSocketModel').Socket;
+            if (socket.hasSynced === true) return { state: 'linked' };
+            if (socket.state !== 'UNPAIRED' && socket.state !== 'UNPAIRED_IDLE') return { state: 'checking' };
+            if (refresh && socket.state === 'UNPAIRED_IDLE') await window.require('WAWebCmd').Cmd.refreshQR();
+            if (socket.hasSynced === true) return { state: 'linked' };
+            return { state: socket.state === 'UNPAIRED' || socket.state === 'UNPAIRED_IDLE' ? 'unpaired' : 'checking' };
+        } catch (error) {
+            return { error: errorInfo(error, 'pair') };
+        }
+    }
+
+    function logout() {
+        try {
+            const socket = window.require('WAWebSocketModel').Socket;
+            if (socket.hasSynced !== true) return { error: { stage: 'logout', name: 'NotReady', code: null } };
+            const result = socket.logout();
+            if (result && typeof result.catch === 'function') result.catch(() => {});
+            reset();
+            return { invoked: true };
+        } catch (error) {
+            return { error: errorInfo(error, 'logout') };
+        }
     }
 
     async function send(text) {
@@ -174,5 +231,5 @@
         }
     }
 
-    return { poll, send };
+    return { poll, prepare, startPairing, logout, send };
 })

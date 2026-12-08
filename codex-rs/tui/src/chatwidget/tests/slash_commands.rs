@@ -4,6 +4,15 @@ use crate::bottom_pane::slash_commands::ServiceTierCommand;
 use pretty_assertions::assert_eq;
 use serial_test::serial;
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn wpp_slash_dispatches_only_the_local_menu_event() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    chat.dispatch_command(SlashCommand::Wpp);
+    assert!(matches!(rx.try_recv(), Ok(AppEvent::OpenWppMenu)));
+    assert!(rx.try_recv().is_err());
+}
+
 fn force_pet_image_support(chat: &mut ChatWidget) {
     chat.set_pet_image_support_for_tests(crate::pets::PetImageSupport::Supported(
         crate::pets::ImageProtocol::Kitty,
@@ -447,6 +456,17 @@ async fn assert_cancelled_queued_menu_drains_next_input(
         assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
         chat.open_permissions_popup();
     }
+    #[cfg(target_os = "linux")]
+    if command.trim() == "/wpp" {
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::OpenWppMenu))
+        );
+        chat.show_selection_view(crate::bottom_pane::SelectionViewParams {
+            title: Some("WhatsApp pessoal".to_string()),
+            ..crate::bottom_pane::SelectionViewParams::picker()
+        });
+    }
     let popup = render_bottom_popup(&chat, /*width*/ 80);
     assert!(
         popup.contains(expected_popup_text),
@@ -488,6 +508,13 @@ async fn queued_slash_menu_cancel_drains_next_input() {
         "/permissions   ",
         "Update Model Permissions",
         KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+    )
+    .await;
+    #[cfg(target_os = "linux")]
+    assert_cancelled_queued_menu_drains_next_input(
+        "/wpp",
+        "WhatsApp pessoal",
+        KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE),
     )
     .await;
 }

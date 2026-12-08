@@ -336,23 +336,26 @@ mod tests {
         .map(|(_, command)| command)
         .collect::<Vec<_>>();
 
-        assert_eq!(
-            commands,
-            vec![
-                SlashCommand::Ide,
-                SlashCommand::Agents,
-                SlashCommand::Copy,
-                SlashCommand::Export,
-                SlashCommand::Raw,
-                SlashCommand::Diff,
-                SlashCommand::Mention,
-                SlashCommand::Status,
-                SlashCommand::Daemon,
-                SlashCommand::Warnings,
-                SlashCommand::Pwd,
-                SlashCommand::Usage,
-            ]
-        );
+        let mut expected = vec![
+            SlashCommand::Ide,
+            SlashCommand::Agents,
+            SlashCommand::Copy,
+            SlashCommand::Export,
+            SlashCommand::Raw,
+            SlashCommand::Diff,
+            SlashCommand::Mention,
+            SlashCommand::Status,
+            SlashCommand::Daemon,
+        ];
+        if cfg!(target_os = "linux") {
+            expected.push(SlashCommand::Wpp);
+        }
+        expected.extend([
+            SlashCommand::Warnings,
+            SlashCommand::Pwd,
+            SlashCommand::Usage,
+        ]);
+        assert_eq!(commands, expected);
     }
 
     #[test]

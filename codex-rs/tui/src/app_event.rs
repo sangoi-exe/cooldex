@@ -323,6 +323,15 @@ pub(crate) enum AppEvent {
         notice: crate::security_setup::Notice,
     },
     OpenDaemonMenu,
+    #[cfg(target_os = "linux")]
+    OpenWppMenu,
+    #[cfg(target_os = "linux")]
+    WppAction(crate::app::wpp_menu::WppAction),
+    #[cfg(target_os = "linux")]
+    WppFinished {
+        request_id: u64,
+        result: Result<crate::app::wpp_menu::WppOutcome, crate::app::wpp_menu::WppFailure>,
+    },
     ConfirmDaemonRestart,
     RunDaemonRestart,
     ConfirmDaemonUpdate(crate::update_action::DaemonUpdateSource),

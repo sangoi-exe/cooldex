@@ -1,12 +1,63 @@
-use super::*;
+use std::os::unix::fs::PermissionsExt;
+use std::path::Path;
+use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::Mutex;
+use std::sync::atomic::AtomicBool;
+use std::sync::atomic::Ordering;
+use std::time::Duration;
+
 use tempfile::TempDir;
 use tempfile::tempdir;
+use tokio::io::BufReader;
+use tokio::net::UnixListener;
+use tokio::net::UnixStream;
 use tokio::net::unix::OwnedReadHalf;
 use tokio::net::unix::OwnedWriteHalf;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
 use tokio::time::timeout;
 
+use super::browser_worker::BrowserEvent;
+use super::browser_worker::BrowserJob;
+use super::browser_worker::BrowserResult;
+use super::browser_worker::BrowserWork;
+use super::browser_worker::browser_worker;
+use super::channel::run_broker;
+use crate::browser::IncomingQuote;
+use crate::browser::PageEvent;
+use crate::browser::SendError;
+use crate::client::RuntimePaths;
+use crate::protocol::Answer;
+use crate::protocol::ChannelSettings;
+use crate::protocol::ChannelStatus;
+use crate::protocol::ClientMessage;
+use crate::protocol::ControlRequest;
+use crate::protocol::ControlResponse;
+use crate::protocol::LinkState;
+use crate::protocol::Message;
+use crate::protocol::MessageBody;
+use crate::protocol::PublicationOrigin;
+use crate::protocol::SaveSetting;
+use crate::protocol::ServerMessage;
+use crate::protocol::SettingChange;
+use crate::protocol::monotonic_time;
+use crate::protocol::read_frame;
+use crate::protocol::write_frame;
+
 const WAIT: Duration = Duration::from_secs(2);
+const QUIET: Duration = Duration::from_millis(50);
+
+fn enabled() -> ChannelSettings {
+    ChannelSettings {
+        enabled: true,
+        include_subagent_messages: true,
+    }
+}
+
+fn save_ok() -> SaveSetting {
+    Arc::new(|_| Box::pin(async { Ok(()) }))
+}
 
 struct TestClient {
     read: BufReader<OwnedReadHalf>,
@@ -29,6 +80,41 @@ impl TestClient {
         write_frame(&mut self.write, &frame).await.unwrap();
     }
 
+    async fn publish(&mut self, message: Message) {
+        self.send(ClientMessage::Publish {
+            message,
+            enqueued_at: monotonic_time().unwrap(),
+        })
+        .await;
+    }
+
+    async fn control(&mut self, request: ControlRequest) -> ControlResponse {
+        self.send(ClientMessage::Control(request)).await;
+        match timeout(WAIT, read_frame::<ServerMessage>(&mut self.read))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            ServerMessage::Control(response) => response,
+            other => panic!("expected control response, got {other:?}"),
+        }
+    }
+
+    async fn status(&mut self) -> ChannelStatus {
+        match self.control(ControlRequest::Status).await {
+            ControlResponse::Status(Ok(status)) => status,
+            response => panic!("expected status, got {response:?}"),
+        }
+    }
+
+    async fn set(&mut self, change: SettingChange) -> Result<ChannelStatus, String> {
+        match self.control(ControlRequest::Set(change)).await {
+            ControlResponse::Status(status) => status,
+            response => panic!("expected status, got {response:?}"),
+        }
+    }
+
     async fn answer(&mut self) -> Answer {
         match timeout(WAIT, read_frame::<ServerMessage>(&mut self.read))
             .await
@@ -41,30 +127,40 @@ impl TestClient {
         }
     }
 
-    async fn pairing(&mut self) -> PairingNotice {
-        match timeout(WAIT, read_frame::<ServerMessage>(&mut self.read))
-            .await
-            .unwrap()
-            .unwrap()
-            .unwrap()
-        {
-            ServerMessage::Pairing(notice) => notice,
-            other => panic!("expected pairing notice, got {other:?}"),
-        }
+    async fn quiet(&mut self) {
+        assert!(
+            timeout(QUIET, read_frame::<ServerMessage>(&mut self.read))
+                .await
+                .is_err()
+        );
+    }
+
+    async fn wait_link(&mut self, expected: LinkState) -> ChannelStatus {
+        timeout(WAIT, async {
+            loop {
+                let status = self.status().await;
+                if status.link == expected {
+                    return status;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
     }
 }
 
 struct BrokerFixture {
-    _home: TempDir,
+    home: TempDir,
     socket: PathBuf,
     jobs: mpsc::UnboundedReceiver<BrowserJob>,
     browser: mpsc::UnboundedSender<BrowserEvent>,
     disconnected: mpsc::UnboundedReceiver<u64>,
-    broker: tokio::task::JoinHandle<anyhow::Result<File>>,
+    broker: tokio::task::JoinHandle<anyhow::Result<std::fs::File>>,
 }
 
 impl BrokerFixture {
-    fn new() -> Self {
+    fn new(settings: ChannelSettings, persist: SaveSetting) -> Self {
         let home = tempdir().unwrap();
         let executable = std::env::current_exe().unwrap();
         let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
@@ -74,10 +170,19 @@ impl BrokerFixture {
         let (browser, browser_rx) = mpsc::unbounded_channel();
         let (disconnected_tx, disconnected) = mpsc::unbounded_channel();
         let broker = tokio::spawn(async move {
-            run_broker(listener, &paths, jobs_tx, browser_rx, Some(disconnected_tx)).await
+            run_broker(
+                listener,
+                &paths,
+                jobs_tx,
+                browser_rx,
+                settings,
+                persist,
+                Some(disconnected_tx),
+            )
+            .await
         });
         Self {
-            _home: home,
+            home,
             socket,
             jobs,
             browser,
@@ -86,17 +191,44 @@ impl BrokerFixture {
         }
     }
 
+    async fn connect(&self) -> TestClient {
+        TestClient::connect(&self.socket).await
+    }
+
+    async fn initial_status(&mut self, client: &mut TestClient, link: LinkState) -> ChannelStatus {
+        client
+            .send(ClientMessage::Control(ControlRequest::Status))
+            .await;
+        let job = self.job().await;
+        assert!(matches!(job.work, BrowserWork::Probe));
+        self.finish(job.id, BrowserResult::Probe(link));
+        match timeout(WAIT, read_frame::<ServerMessage>(&mut client.read))
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap()
+        {
+            ServerMessage::Control(ControlResponse::Status(Ok(status))) => status,
+            other => panic!("expected initial status, got {other:?}"),
+        }
+    }
+
     async fn job(&mut self) -> BrowserJob {
         timeout(WAIT, self.jobs.recv()).await.unwrap().unwrap()
     }
 
-    fn sent(&self, job: &BrowserJob, id: &str) {
+    async fn quiet(&mut self) {
+        assert!(timeout(QUIET, self.jobs.recv()).await.is_err());
+    }
+
+    fn finish(&self, id: u64, result: BrowserResult) {
         self.browser
-            .send(BrowserEvent::Sent {
-                id: job.id,
-                result: Ok(id.to_owned()),
-            })
-            .unwrap();
+            .send(BrowserEvent::Finished { id, result })
+            .unwrap_or_else(|_| panic!("broker stopped"));
+    }
+
+    fn sent(&self, id: u64, sent_id: &str) {
+        self.finish(id, BrowserResult::Send(Ok(sent_id.to_owned())));
     }
 
     fn quote(&self, id: &str, quoted_id: &str, text: &str) {
@@ -106,13 +238,13 @@ impl BrokerFixture {
                 quoted_id: quoted_id.to_owned(),
                 text: text.to_owned(),
             })))
-            .unwrap();
+            .unwrap_or_else(|_| panic!("broker stopped"));
     }
 
-    fn pairing(&self, notice: PairingNotice) {
+    fn link(&self, link: LinkState) {
         self.browser
-            .send(BrowserEvent::Page(PageEvent::Pairing(notice)))
-            .unwrap();
+            .send(BrowserEvent::Page(PageEvent::LinkState(link)))
+            .unwrap_or_else(|_| panic!("broker stopped"));
     }
 
     async fn stop(self) {
@@ -127,6 +259,7 @@ fn question(thread: &str, index: usize, title: &str, options: &[&str]) -> Messag
         turn_id: format!("{thread}-turn"),
         item_id: format!("{thread}-item"),
         sender: format!("{thread}-sender"),
+        origin: PublicationOrigin::Lead,
         body: MessageBody::Question {
             index,
             title: title.to_owned(),
@@ -135,65 +268,49 @@ fn question(thread: &str, index: usize, title: &str, options: &[&str]) -> Messag
     }
 }
 
-#[tokio::test]
-async fn fifo_sends_complete_before_reversed_quotes_route_to_their_origins() {
-    let mut fixture = BrokerFixture::new();
-    let mut a = TestClient::connect(&fixture.socket).await;
-    let mut b = TestClient::connect(&fixture.socket).await;
-    let message_a = question("A", 0, "Proceed?", &["Yes", "No"]);
-    let message_b = question("B", 1, "Choose", &["First label", "Exact second label"]);
-    a.send(ClientMessage::Publish(message_a.clone())).await;
-    let first = fixture.job().await;
-    a.send(ClientMessage::Publish(message_a)).await;
-    b.send(ClientMessage::Publish(message_b)).await;
+fn send_parts(job: BrowserJob) -> (u64, String, tokio::sync::watch::Receiver<bool>) {
+    match job.work {
+        BrowserWork::Send { text, permit } => (job.id, text, permit),
+        _ => panic!("expected send job"),
+    }
+}
 
+#[tokio::test]
+async fn fifo_sends_and_reversed_quotes_keep_their_origins() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    fixture.initial_status(&mut a, LinkState::Linked).await;
+    let mut b = fixture.connect().await;
+    let message_a = question("A", 0, "Proceed?", &["Yes", "No"]);
+    a.publish(message_a.clone()).await;
+    let (first, text, _) = send_parts(fixture.job().await);
     assert_eq!(
-        first.text,
+        text,
         "Codex | A-sender\n\nQuestion 1: Proceed?\n1. Yes\n2. No"
     );
-    assert!(
-        timeout(Duration::from_millis(50), fixture.jobs.recv())
-            .await
-            .is_err()
-    );
-    fixture.sent(&first, "out-a");
-    let second = fixture.job().await;
+    a.publish(message_a).await;
+    b.publish(question("B", 1, "Choose", &["First", "Second"]))
+        .await;
+    fixture.quiet().await;
+    fixture.sent(first, "out-a");
+    let (second, text, _) = send_parts(fixture.job().await);
     assert_eq!(
-        second.text,
-        "Codex | B-sender\n\nQuestion 2: Choose\n1. First label\n2. Exact second label"
+        text,
+        "Codex | B-sender\n\nQuestion 2: Choose\n1. First\n2. Second"
     );
-    fixture.sent(&second, "out-b");
-
+    fixture.sent(second, "out-b");
     fixture.quote("in-b", "out-b", "2");
     fixture.quote("in-b", "out-b", "2");
-    fixture.quote("in-a", "out-a", "free form answer");
+    fixture.quote("in-a", "out-a", "free form");
+    let answer_b = b.answer().await;
     assert_eq!(
-        b.answer().await,
-        Answer {
-            thread_id: "B".into(),
-            turn_id: "B-turn".into(),
-            item_id: "B-item".into(),
-            question: Some(QuestionRef {
-                index: 1,
-                title: "Choose".into()
-            }),
-            text: "Exact second label".into(),
-            whatsapp_id: "in-b".into(),
-        }
+        (answer_b.thread_id.as_str(), answer_b.text.as_str()),
+        ("B", "Second")
     );
+    let answer_a = a.answer().await;
     assert_eq!(
-        a.answer().await,
-        Answer {
-            thread_id: "A".into(),
-            turn_id: "A-turn".into(),
-            item_id: "A-item".into(),
-            question: Some(QuestionRef {
-                index: 0,
-                title: "Proceed?".into()
-            }),
-            text: "free form answer".into(),
-            whatsapp_id: "in-a".into(),
-        }
+        (answer_a.thread_id.as_str(), answer_a.text.as_str()),
+        ("A", "free form")
     );
     b.send(ClientMessage::ReplyResult {
         whatsapp_id: "in-b".into(),
@@ -205,203 +322,481 @@ async fn fifo_sends_complete_before_reversed_quotes_route_to_their_origins() {
         accepted: true,
     })
     .await;
-    let refusal = fixture.job().await;
-    assert_eq!(refusal.text, REFUSAL_NOTICE);
-    fixture.sent(&refusal, "notice");
-    assert!(
-        timeout(Duration::from_millis(50), fixture.jobs.recv())
-            .await
-            .is_err()
+    let (refusal, text, _) = send_parts(fixture.job().await);
+    assert_eq!(
+        text,
+        "Codex could not deliver that reply to its originating session."
     );
+    fixture.sent(refusal, "notice");
+    fixture.quiet().await;
     drop((a, b));
     fixture.stop().await;
 }
 
 #[tokio::test]
-async fn disconnected_origin_is_not_reassigned_and_last_client_stops_broker() {
-    let mut fixture = BrokerFixture::new();
-    let mut a = TestClient::connect(&fixture.socket).await;
-    let mut b = TestClient::connect(&fixture.socket).await;
-    let origin = question("A", 0, "Proceed?", &["Yes", "No"]);
-    a.send(ClientMessage::Publish(origin.clone())).await;
-    let sent = fixture.job().await;
-    fixture.sent(&sent, "out-a");
+async fn early_quote_waits_for_its_id_and_disconnect_does_not_reassign_route() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    fixture.initial_status(&mut a, LinkState::Linked).await;
+    let mut b = fixture.connect().await;
+    a.publish(question("A", 0, "First", &["Yes"])).await;
+    let (first, _, _) = send_parts(fixture.job().await);
+    fixture.sent(first, "out-a");
+    b.publish(question("B", 0, "Second", &["Blue", "Green"]))
+        .await;
+    let (second, _, _) = send_parts(fixture.job().await);
+    fixture.quote("early", "out-b", "1");
+    fixture.quote("normal", "out-a", "hello");
+    assert_eq!(a.answer().await.text, "hello");
+    fixture.sent(second, "out-b");
+    assert_eq!(b.answer().await.text, "Blue");
     drop(a);
     assert_eq!(
         timeout(WAIT, fixture.disconnected.recv()).await.unwrap(),
         Some(0)
     );
-
-    let mut replacement = TestClient::connect(&fixture.socket).await;
-    replacement.send(ClientMessage::Publish(origin)).await;
-    b.send(ClientMessage::Publish(question("B", 0, "Barrier", &["Go"])))
-        .await;
-    let barrier = fixture.job().await;
-    assert!(barrier.text.contains("B-sender"));
-    fixture.sent(&barrier, "out-b");
-    fixture.quote("in-stale", "out-a", "1");
-    let notice = fixture.job().await;
-    assert_eq!(notice.text, REFUSAL_NOTICE);
-    fixture.sent(&notice, "notice");
-    fixture.quote("in-stale", "out-a", "1");
-    fixture.quote("unknown", "not-ours", "text");
-    assert!(
-        timeout(Duration::from_millis(50), fixture.jobs.recv())
-            .await
-            .is_err()
-    );
-    assert!(
-        timeout(
-            Duration::from_millis(50),
-            read_frame::<ServerMessage>(&mut b.read)
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        timeout(
-            Duration::from_millis(50),
-            read_frame::<ServerMessage>(&mut replacement.read)
-        )
-        .await
-        .is_err()
-    );
-    drop((b, replacement));
-    fixture.stop().await;
-}
-
-#[tokio::test]
-async fn accepted_publication_survives_origin_disconnect_while_another_client_is_sending() {
-    let mut fixture = BrokerFixture::new();
-    let mut a = TestClient::connect(&fixture.socket).await;
-    let mut b = TestClient::connect(&fixture.socket).await;
-    b.send(ClientMessage::Publish(question("B", 0, "Hold", &["Go"])))
-        .await;
-    let held = fixture.job().await;
-    assert_eq!(held.text, "Codex | B-sender\n\nQuestion 1: Hold\n1. Go");
-
-    a.send(ClientMessage::Publish(question(
-        "A",
-        0,
-        "Still accepted",
-        &["Yes"],
-    )))
-    .await;
-    drop(a);
-    assert_eq!(
-        timeout(WAIT, fixture.disconnected.recv()).await.unwrap(),
-        Some(0)
-    );
-    fixture.sent(&held, "out-b");
-
-    let accepted = fixture.job().await;
-    assert_eq!(
-        accepted.text,
-        "Codex | A-sender\n\nQuestion 1: Still accepted\n1. Yes"
-    );
-    fixture.sent(&accepted, "out-a");
-    fixture.quote("in-a", "out-a", "1");
-    let refusal = fixture.job().await;
-    assert_eq!(refusal.text, REFUSAL_NOTICE);
-    fixture.sent(&refusal, "notice");
-    assert!(
-        timeout(Duration::from_millis(50), fixture.jobs.recv())
-            .await
-            .is_err()
-    );
-    assert!(
-        timeout(
-            Duration::from_millis(50),
-            read_frame::<ServerMessage>(&mut b.read)
-        )
-        .await
-        .is_err()
-    );
+    fixture.quote("stale", "out-a", "1");
+    let (refusal, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("could not deliver"));
+    fixture.sent(refusal, "notice");
+    b.quiet().await;
     drop(b);
     fixture.stop().await;
 }
 
 #[tokio::test]
-async fn provider_failure_reports_origin_without_retrying() {
-    let mut fixture = BrokerFixture::new();
-    let mut client = TestClient::connect(&fixture.socket).await;
-    client
-        .send(ClientMessage::Publish(question(
-            "A",
-            0,
-            "Question",
-            &["One"],
-        )))
-        .await;
-    let job = fixture.job().await;
-    fixture
-        .browser
-        .send(BrowserEvent::Sent {
-            id: job.id,
-            result: Err(anyhow::anyhow!("provider detail is not sent to clients")),
-        })
-        .unwrap();
-    assert!(matches!(
-        timeout(WAIT, read_frame::<ServerMessage>(&mut client.read)).await.unwrap().unwrap(),
-        Some(ServerMessage::SendFailed { thread_id, turn_id }) if thread_id == "A" && turn_id == "A-turn"
-    ));
-    assert!(
-        timeout(Duration::from_millis(50), fixture.jobs.recv())
-            .await
-            .is_err()
+async fn admitted_queue_survives_origin_disconnect_but_is_not_reassigned() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    fixture.initial_status(&mut a, LinkState::Linked).await;
+    let mut b = fixture.connect().await;
+    b.publish(question("held", 0, "Held", &[])).await;
+    let (held, _, _) = send_parts(fixture.job().await);
+    a.publish(question("queued", 0, "Queued", &[])).await;
+    drop(a);
+    assert_eq!(
+        timeout(WAIT, fixture.disconnected.recv()).await.unwrap(),
+        Some(0)
     );
-    drop(client);
+    fixture.sent(held, "held-id");
+    let (queued, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("queued-sender"));
+    fixture.sent(queued, "queued-id");
+    fixture.quote("orphan-reply", "queued-id", "text");
+    let (refusal, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("could not deliver"));
+    fixture.sent(refusal, "refusal-id");
+    b.quiet().await;
+    drop(b);
     fixture.stop().await;
 }
 
 #[tokio::test]
-async fn quote_before_send_result_waits_for_id_without_blocking_earlier_routes() {
-    let mut fixture = BrokerFixture::new();
-    let mut a = TestClient::connect(&fixture.socket).await;
-    let mut b = TestClient::connect(&fixture.socket).await;
-    a.send(ClientMessage::Publish(question("A", 0, "First", &["Yes"])))
-        .await;
-    let first = fixture.job().await;
-    fixture.sent(&first, "out-a");
-    b.send(ClientMessage::Publish(question(
-        "B",
-        0,
-        "Qual cor?",
-        &["azul", "verde"],
-    )))
-    .await;
-    let second = fixture.job().await;
-
-    fixture.quote("early-b", "out-b", "1");
-    fixture.quote("early-b", "out-b", "1");
-    fixture.quote("reply-a", "out-a", "hello");
-    assert_eq!(a.answer().await.text, "hello");
-    fixture.sent(&second, "out-b");
-    let answer = b.answer().await;
-    assert_eq!(answer.thread_id, "B");
-    assert_eq!(answer.text, "azul");
-    assert_eq!(answer.whatsapp_id, "early-b");
-    assert!(
-        timeout(
-            Duration::from_millis(50),
-            read_frame::<ServerMessage>(&mut b.read)
-        )
-        .await
-        .is_err()
+async fn provider_failure_reports_origin_once_without_retry() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    fixture.initial_status(&mut a, LinkState::Linked).await;
+    a.publish(question("failed", 0, "Failure", &[])).await;
+    let (job, _, _) = send_parts(fixture.job().await);
+    fixture.finish(
+        job,
+        BrowserResult::Send(Err(SendError::Failed(anyhow::anyhow!("provider detail")))),
     );
+    assert!(
+        matches!(timeout(WAIT, read_frame::<ServerMessage>(&mut a.read)).await.unwrap().unwrap(), Some(ServerMessage::SendFailed { thread_id, turn_id }) if thread_id == "failed" && turn_id == "failed-turn")
+    );
+    fixture.quiet().await;
+    drop(a);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn master_off_invalidates_queues_replies_and_delayed_completion_for_both_peers() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    fixture.initial_status(&mut a, LinkState::Linked).await;
+    let mut b = fixture.connect().await;
+    a.publish(question("old", 0, "Old", &["Yes"])).await;
+    let (first, _, _) = send_parts(fixture.job().await);
+    fixture.sent(first, "old-id");
+    b.publish(question("active", 0, "Active", &["Yes"])).await;
+    let (active, _, permit) = send_parts(fixture.job().await);
+    a.publish(question("queued", 0, "Queued", &["Yes"])).await;
+    a.status().await;
+    let off = b.set(SettingChange::Enabled(false)).await.unwrap();
+    assert!(!off.settings.enabled);
+    assert!(!*permit.borrow());
+    fixture.quote("off-quote", "old-id", "1");
+    a.publish(question("off", 0, "Off", &["Yes"])).await;
+    a.status().await;
+    let on = b.set(SettingChange::Enabled(true)).await.unwrap();
+    assert!(on.settings.enabled);
+    fixture.sent(active, "late-id");
+    fixture.quote("old-quote", "old-id", "1");
+    fixture.quote("late-quote", "late-id", "1");
+    fixture.quiet().await;
+    a.quiet().await;
+    b.quiet().await;
+    a.publish(question("new", 0, "New", &["Yes"])).await;
+    let (fresh, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("new-sender"));
+    fixture.sent(fresh, "new-id");
+    fixture.quote("new-quote", "new-id", "1");
+    assert_eq!(a.answer().await.thread_id, "new");
     drop((a, b));
     fixture.stop().await;
 }
 
 #[tokio::test]
-async fn browser_start_failure_reports_first_and_subsequent_jobs_without_relaunch() {
+async fn failed_persistence_does_not_change_live_admission() {
+    let fail = Arc::new(AtomicBool::new(true));
+    let writes = Arc::new(Mutex::new(Vec::new()));
+    let persist: SaveSetting = {
+        let fail = fail.clone();
+        let writes = writes.clone();
+        Arc::new(move |change| {
+            let fail = fail.clone();
+            let writes = writes.clone();
+            Box::pin(async move {
+                if fail.load(Ordering::SeqCst) {
+                    anyhow::bail!("test persistence failure");
+                }
+                writes.lock().unwrap().push(change);
+                Ok(())
+            })
+        })
+    };
+    let mut fixture = BrokerFixture::new(enabled(), persist);
+    let mut a = fixture.connect().await;
+    let before = fixture.initial_status(&mut a, LinkState::Linked).await;
+    let mut b = fixture.connect().await;
+    assert!(a.set(SettingChange::Enabled(false)).await.is_err());
+    assert_eq!(b.status().await, before);
+    b.publish(question("still-on", 0, "Still on", &[])).await;
+    let (job, _, permit) = send_parts(fixture.job().await);
+    assert!(*permit.borrow());
+    fail.store(false, Ordering::SeqCst);
+    assert!(
+        !a.set(SettingChange::Enabled(false))
+            .await
+            .unwrap()
+            .settings
+            .enabled
+    );
+    assert!(!*permit.borrow());
+    assert_eq!(*writes.lock().unwrap(), vec![SettingChange::Enabled(false)]);
+    fixture.finish(job, BrowserResult::Send(Err(SendError::Suppressed)));
+    fixture.quiet().await;
+    drop((a, b));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn subagent_off_cancels_only_unsent_child_work_and_preserves_existing_routes() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    fixture.initial_status(&mut a, LinkState::Linked).await;
+    let mut child = question("child-old", 0, "Old child", &["Yes"]);
+    child.origin = PublicationOrigin::Subagent;
+    a.publish(child).await;
+    let (old, _, _) = send_parts(fixture.job().await);
+    fixture.sent(old, "child-old-id");
+    let mut active_child = question("child-active", 0, "Active child", &[]);
+    active_child.origin = PublicationOrigin::Subagent;
+    a.publish(active_child).await;
+    let (active, _, permit) = send_parts(fixture.job().await);
+    let mut queued_child = question("child-queued", 0, "Queued child", &[]);
+    queued_child.origin = PublicationOrigin::Subagent;
+    a.publish(queued_child).await;
+    a.publish(question("lead", 0, "Lead", &[])).await;
+    a.set(SettingChange::IncludeSubagentMessages(false))
+        .await
+        .unwrap();
+    assert!(!*permit.borrow());
+    fixture.finish(active, BrowserResult::Send(Err(SendError::Suppressed)));
+    let (lead, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("lead-sender"));
+    fixture.sent(lead, "lead-id");
+    fixture.quote("reply-child", "child-old-id", "1");
+    assert_eq!(a.answer().await.thread_id, "child-old");
+    fixture.quiet().await;
+    drop(a);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn restore_probe_keeps_first_message_and_unlinked_pair_is_private_and_explicit() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    let mut b = fixture.connect().await;
+    a.publish(question("first", 0, "First", &[])).await;
+    let probe = fixture.job().await;
+    assert!(matches!(probe.work, BrowserWork::Probe));
+    fixture.finish(probe.id, BrowserResult::Probe(LinkState::Linked));
+    let (first, _, _) = send_parts(fixture.job().await);
+    fixture.sent(first, "first-id");
+    fixture.link(LinkState::Unlinked);
+    let status = a.wait_link(LinkState::Unlinked).await;
+    assert!(status.settings.enabled);
+    b.publish(question("unlinked", 0, "No backlog", &[])).await;
+    b.status().await;
+    fixture.quiet().await;
+    a.send(ClientMessage::Control(ControlRequest::Pair {
+        expected_revision: status.revision,
+    }))
+    .await;
+    let pair = fixture.job().await;
+    assert!(matches!(pair.work, BrowserWork::Pair));
+    fixture.finish(
+        pair.id,
+        BrowserResult::Pair(Ok("http://127.0.0.1:1234/private".into())),
+    );
+    assert!(matches!(
+        timeout(WAIT, read_frame::<ServerMessage>(&mut a.read)).await.unwrap().unwrap(),
+        Some(ServerMessage::Control(ControlResponse::Pair(Ok(url)))) if url == "http://127.0.0.1:1234/private"
+    ));
+    b.quiet().await;
+    fixture.link(LinkState::Linked);
+    let status = a.wait_link(LinkState::Linked).await;
+    assert!(status.settings.enabled);
+    fixture.quote("stale", "first-id", "text");
+    fixture.quiet().await;
+    b.publish(question("fresh", 0, "Fresh", &[])).await;
+    let (fresh, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("fresh-sender"));
+    fixture.sent(fresh, "fresh-id");
+    drop((a, b));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn two_controllers_pair_without_any_publisher_and_only_requester_gets_url() {
+    let mut fixture = BrokerFixture::new(ChannelSettings::default(), save_ok());
+    let mut a = fixture.connect().await;
+    let status = fixture.initial_status(&mut a, LinkState::Unlinked).await;
+    let mut b = fixture.connect().await;
+    assert_eq!(b.status().await, status);
+    fixture.quiet().await;
+    a.send(ClientMessage::Control(ControlRequest::Pair {
+        expected_revision: status.revision,
+    }))
+    .await;
+    let job = fixture.job().await;
+    assert!(matches!(job.work, BrowserWork::Pair));
+    fixture.finish(
+        job.id,
+        BrowserResult::Pair(Ok("http://127.0.0.1:1234/private".into())),
+    );
+    assert!(matches!(
+        timeout(WAIT, read_frame::<ServerMessage>(&mut a.read))
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(ServerMessage::Control(ControlResponse::Pair(Ok(_))))
+    ));
+    b.quiet().await;
+    fixture.link(LinkState::Linked);
+    let linked = b.wait_link(LinkState::Linked).await;
+    assert!(!linked.settings.enabled);
+    fixture.quiet().await;
+    drop((a, b));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn disabled_publications_do_not_start_browser_or_reappear_after_enable() {
+    let mut fixture = BrokerFixture::new(ChannelSettings::default(), save_ok());
+    let mut client = fixture.connect().await;
+    client.publish(question("off", 0, "Off", &[])).await;
+    assert!(
+        !client
+            .set(SettingChange::Enabled(false))
+            .await
+            .unwrap()
+            .settings
+            .enabled
+    );
+    fixture.quiet().await;
+    client.set(SettingChange::Enabled(true)).await.unwrap();
+    client.publish(question("on", 0, "On", &[])).await;
+    let probe = fixture.job().await;
+    assert!(matches!(probe.work, BrowserWork::Probe));
+    fixture.finish(probe.id, BrowserResult::Probe(LinkState::Linked));
+    let (job, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("on-sender"));
+    assert!(!text.contains("off-sender"));
+    fixture.sent(job, "on-id");
+    fixture.quiet().await;
+    drop(client);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn disconnected_queued_logout_is_not_executed() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut publisher = fixture.connect().await;
+    let status = fixture
+        .initial_status(&mut publisher, LinkState::Linked)
+        .await;
+    let mut controller = fixture.connect().await;
+    publisher.publish(question("held", 0, "Held", &[])).await;
+    let (held, _, _) = send_parts(fixture.job().await);
+    controller
+        .send(ClientMessage::Control(ControlRequest::Logout {
+            expected_revision: status.revision,
+        }))
+        .await;
+    drop(controller);
+    assert_eq!(
+        timeout(WAIT, fixture.disconnected.recv()).await.unwrap(),
+        Some(1)
+    );
+    fixture.sent(held, "held-id");
+    fixture.quiet().await;
+    assert_eq!(publisher.status().await.link, LinkState::Linked);
+    drop(publisher);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn logout_requires_current_revision_and_ambiguous_operation_is_never_replayed() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    let status = fixture.initial_status(&mut a, LinkState::Linked).await;
+    assert!(matches!(
+        a.control(ControlRequest::Logout {
+            expected_revision: status.revision + 1
+        })
+        .await,
+        ControlResponse::Status(Err(_))
+    ));
+    fixture.quiet().await;
+    a.send(ClientMessage::Control(ControlRequest::Logout {
+        expected_revision: status.revision,
+    }))
+    .await;
+    let job = fixture.job().await;
+    assert!(matches!(job.work, BrowserWork::Logout));
+    fixture.finish(
+        job.id,
+        BrowserResult::Logout(Err(anyhow::anyhow!("ambiguous"))),
+    );
+    assert!(matches!(
+        timeout(WAIT, read_frame::<ServerMessage>(&mut a.read))
+            .await
+            .unwrap()
+            .unwrap(),
+        Some(ServerMessage::Control(ControlResponse::Status(Err(_))))
+    ));
+    assert_eq!(a.status().await.link, LinkState::Unavailable);
+    fixture.quiet().await;
+    drop(a);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn confirmed_logout_changes_link_once_and_does_not_disable_setting() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut a = fixture.connect().await;
+    let status = fixture.initial_status(&mut a, LinkState::Linked).await;
+    a.send(ClientMessage::Control(ControlRequest::Logout {
+        expected_revision: status.revision,
+    }))
+    .await;
+    let job = fixture.job().await;
+    assert!(matches!(job.work, BrowserWork::Logout));
+    fixture.finish(job.id, BrowserResult::Logout(Ok(())));
+    let Some(ServerMessage::Control(ControlResponse::Status(Ok(after)))) =
+        timeout(WAIT, read_frame::<ServerMessage>(&mut a.read))
+            .await
+            .unwrap()
+            .unwrap()
+    else {
+        panic!("missing logout result")
+    };
+    assert_eq!(after.link, LinkState::Unlinked);
+    assert!(after.settings.enabled);
+    assert!(after.revision > status.revision);
+    fixture.quiet().await;
+    drop(a);
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn publisher_burst_blocked_behind_connect_does_not_cross_off_on() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut control = fixture.connect().await;
+    fixture
+        .initial_status(&mut control, LinkState::Linked)
+        .await;
+    let executable = std::env::current_exe().unwrap();
+    let paths = RuntimePaths::prepare(&executable, fixture.home.path()).unwrap();
+    let lock = paths.try_lock().unwrap().unwrap();
+    let client = crate::Client::new(
+        executable,
+        fixture.home.path().to_path_buf(),
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+        Arc::new(|_, _| panic!("unexpected failure")),
+    );
+    client
+        .publish(question("before", 0, "Before", &[]))
+        .unwrap();
+    control.set(SettingChange::Enabled(false)).await.unwrap();
+    control.set(SettingChange::Enabled(true)).await.unwrap();
+    client.publish(question("after", 0, "After", &[])).unwrap();
+    drop(lock);
+    let (fresh, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("after-sender"));
+    assert!(!text.contains("before-sender"));
+    fixture.sent(fresh, "after-id");
+    fixture.quiet().await;
+    drop((client, control));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn publisher_blocked_behind_connect_does_not_cross_a_new_link() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut control = fixture.connect().await;
+    fixture
+        .initial_status(&mut control, LinkState::Linked)
+        .await;
+    let executable = std::env::current_exe().unwrap();
+    let paths = RuntimePaths::prepare(&executable, fixture.home.path()).unwrap();
+    let lock = paths.try_lock().unwrap().unwrap();
+    let client = crate::Client::new(
+        executable,
+        fixture.home.path().to_path_buf(),
+        Arc::new(|_| Box::pin(async { Ok(()) })),
+        Arc::new(|_, _| panic!("unexpected failure")),
+    );
+    client
+        .publish(question("before", 0, "Before", &[]))
+        .unwrap();
+    fixture.link(LinkState::Unlinked);
+    control.wait_link(LinkState::Unlinked).await;
+    fixture.link(LinkState::Linked);
+    control.wait_link(LinkState::Linked).await;
+    client.publish(question("after", 0, "After", &[])).unwrap();
+    drop(lock);
+    let (fresh, text, _) = send_parts(fixture.job().await);
+    assert!(text.contains("after-sender"));
+    assert!(!text.contains("before-sender"));
+    fixture.sent(fresh, "after-id");
+    fixture.quiet().await;
+    drop((client, control));
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn failed_browser_launch_stays_unavailable_without_relaunch() {
     let home = tempdir().unwrap();
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
     let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let worker = tokio::spawn(browser_worker(
         home.path().join("missing-chromium"),
-        home.path().join("chromium-profile"),
+        home.path().join("profile"),
         "15551234567".into(),
         jobs_rx,
         events_tx,
@@ -409,82 +804,36 @@ async fn browser_start_failure_reports_first_and_subsequent_jobs_without_relaunc
     ));
     jobs_tx
         .send(BrowserJob {
-            id: 4,
-            text: "first".into(),
+            id: 1,
+            work: BrowserWork::Probe,
         })
-        .unwrap();
-    match timeout(WAIT, events_rx.recv()).await.unwrap().unwrap() {
-        BrowserEvent::Sent { id, result } => {
-            assert_eq!(id, 4);
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "starting dedicated Chromium"
-            );
-        }
-        _ => panic!("expected initial launch failure"),
-    }
+        .unwrap_or_else(|_| panic!("browser worker stopped"));
+    assert!(matches!(
+        timeout(WAIT, events_rx.recv()).await.unwrap(),
+        Some(BrowserEvent::Finished {
+            id: 1,
+            result: BrowserResult::Probe(LinkState::Unavailable)
+        })
+    ));
     jobs_tx
         .send(BrowserJob {
-            id: 5,
-            text: "second".into(),
+            id: 2,
+            work: BrowserWork::Pair,
         })
-        .unwrap();
-    match timeout(WAIT, events_rx.recv()).await.unwrap().unwrap() {
-        BrowserEvent::Sent { id, result } => {
-            assert_eq!(id, 5);
-            assert_eq!(
-                result.unwrap_err().to_string(),
-                "WhatsApp browser is unavailable"
-            );
-        }
-        _ => panic!("expected retained unavailable state"),
-    }
+        .unwrap_or_else(|_| panic!("browser worker stopped"));
+    assert!(matches!(
+        timeout(WAIT, events_rx.recv()).await.unwrap(),
+        Some(BrowserEvent::Finished {
+            id: 2,
+            result: BrowserResult::Pair(Err(_))
+        })
+    ));
     shutdown_tx.send(()).unwrap();
     timeout(WAIT, worker).await.unwrap().unwrap();
 }
 
 #[tokio::test]
-async fn first_browser_start_failure_reaches_the_originating_socket() {
-    let home = tempdir().unwrap();
-    let executable = std::env::current_exe().unwrap();
-    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
-    let listener = UnixListener::bind(&paths.socket).unwrap();
-    let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
-    let (browser_tx, browser_rx) = mpsc::unbounded_channel();
-    let (shutdown_tx, shutdown_rx) = oneshot::channel();
-    let worker = tokio::spawn(browser_worker(
-        home.path().join("missing-chromium"),
-        paths.profile.clone(),
-        "15551234567".into(),
-        jobs_rx,
-        browser_tx,
-        shutdown_rx,
-    ));
-    let socket = paths.socket.clone();
-    let broker =
-        tokio::spawn(async move { run_broker(listener, &paths, jobs_tx, browser_rx, None).await });
-    let mut client = TestClient::connect(&socket).await;
-    client
-        .send(ClientMessage::Publish(question(
-            "A",
-            0,
-            "Question",
-            &["One"],
-        )))
-        .await;
-    assert!(matches!(
-        timeout(WAIT, read_frame::<ServerMessage>(&mut client.read)).await.unwrap().unwrap(),
-        Some(ServerMessage::SendFailed { thread_id, turn_id }) if thread_id == "A" && turn_id == "A-turn"
-    ));
-    drop(client);
-    let lock = timeout(WAIT, broker).await.unwrap().unwrap().unwrap();
-    let _ = shutdown_tx.send(());
-    timeout(WAIT, worker).await.unwrap().unwrap();
-    drop(lock);
-}
-
-#[tokio::test]
-async fn page_failure_interrupts_owned_send_and_fails_later_jobs_without_retry() {
+async fn interrupted_worker_send_fails_later_jobs_without_retry() {
     let home = tempdir().unwrap();
     let chromium = home.path().join("fake-chromium");
     std::fs::write(
@@ -493,12 +842,7 @@ async fn page_failure_interrupts_owned_send_and_fails_later_jobs_without_retry()
 import json
 import os
 
-def record(action):
-    with open(os.path.join(os.path.dirname(__file__), 'browser-actions'), 'a') as log:
-        print(action, file=log)
-
 pending = b''
-sends = 0
 while True:
     chunk = os.read(3, 65536)
     if not chunk:
@@ -512,208 +856,100 @@ while True:
             result = {'targetId': 'owned-page'}
         elif method == 'Target.attachToTarget':
             result = {'sessionId': 'owned-session'}
-        elif method == 'Runtime.evaluate' and request['params']['awaitPromise']:
-            sends += 1
-            record('send')
-            if sends != 1:
-                # Leave the provider promise unresolved and the CDP pipe open.
-                continue
-            result = {'result': {'value': {'id': None, 'error': {'stage': 'send', 'name': 'Rejected', 'code': 42}}}}
         elif method == 'Runtime.evaluate':
-            failure = {'stage': 'load', 'name': 'TypeError', 'code': None} if sends >= 2 else None
-            result = {'result': {'value': {'state': 'error' if failure else 'ready', 'synced': not failure, 'error': failure, 'messages': []}}}
+            expression = request['params']['expression']
+            if '.poll()' in expression:
+                value = {'state': 'linked', 'synced': True, 'unpaired': False, 'messages': []}
+            elif '.prepare()' in expression:
+                value = {'ready': True}
+            elif '.send(' in expression:
+                with open(os.path.join(os.path.dirname(__file__), 'actions'), 'a') as actions:
+                    print('send', file=actions)
+                os.close(4)
+                os._exit(0)
+            else:
+                value = True
+            result = {'result': {'value': value}}
         else:
             result = {}
-        if method == 'Browser.close':
-            record('close')
         os.write(4, json.dumps({'id': request['id'], 'result': result}).encode() + b'\0')
-        if method == 'Browser.close':
-            raise SystemExit(0)
 "#,
     )
     .unwrap();
     std::fs::set_permissions(&chromium, std::fs::Permissions::from_mode(0o700)).unwrap();
-    let executable = std::env::current_exe().unwrap();
-    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
-    let listener = UnixListener::bind(&paths.socket).unwrap();
-    let socket = paths.socket.clone();
     let (jobs_tx, jobs_rx) = mpsc::unbounded_channel();
-    let (browser_tx, browser_rx) = mpsc::unbounded_channel();
+    let (events_tx, mut events_rx) = mpsc::unbounded_channel();
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let worker = tokio::spawn(browser_worker(
         chromium,
-        paths.profile.clone(),
+        home.path().join("profile"),
         "15551234567".into(),
         jobs_rx,
-        browser_tx,
+        events_tx,
         shutdown_rx,
     ));
-    let broker =
-        tokio::spawn(async move { run_broker(listener, &paths, jobs_tx, browser_rx, None).await });
-    let mut client = TestClient::connect(&socket).await;
-    let threads = ["rejected-by-provider", "interrupted", "queued"];
-    for thread in threads {
-        client
-            .send(ClientMessage::Publish(question(thread, 0, "Ready?", &[])))
-            .await;
-    }
-    for thread in threads {
-        assert!(matches!(
-            timeout(Duration::from_secs(5), read_frame::<ServerMessage>(&mut client.read)).await.unwrap().unwrap(),
-            Some(ServerMessage::SendFailed { thread_id, turn_id }) if thread_id == thread && turn_id == format!("{thread}-turn")
-        ));
-    }
+    jobs_tx
+        .send(BrowserJob {
+            id: 1,
+            work: BrowserWork::Probe,
+        })
+        .unwrap_or_else(|_| panic!("worker stopped"));
+    assert!(matches!(
+        worker_result(&mut events_rx, 1).await,
+        BrowserResult::Probe(LinkState::Linked)
+    ));
+    let (_permit_tx, permit) = tokio::sync::watch::channel(true);
+    jobs_tx
+        .send(BrowserJob {
+            id: 2,
+            work: BrowserWork::Send {
+                text: "first".into(),
+                permit,
+            },
+        })
+        .unwrap_or_else(|_| panic!("worker stopped"));
+    assert!(matches!(
+        worker_result(&mut events_rx, 2).await,
+        BrowserResult::Send(Err(SendError::Failed(_) | SendError::Interrupted(_)))
+    ));
+    let (_permit_tx, permit) = tokio::sync::watch::channel(true);
+    jobs_tx
+        .send(BrowserJob {
+            id: 3,
+            work: BrowserWork::Send {
+                text: "later".into(),
+                permit,
+            },
+        })
+        .unwrap_or_else(|_| panic!("worker stopped"));
+    assert!(matches!(
+        worker_result(&mut events_rx, 3).await,
+        BrowserResult::Send(Err(SendError::Failed(_)))
+    ));
     assert_eq!(
-        std::fs::read_to_string(home.path().join("browser-actions")).unwrap(),
-        "send\nsend\nclose\n"
+        std::fs::read_to_string(home.path().join("actions")).unwrap(),
+        "send\n"
     );
-    drop(client);
-    let lock = timeout(WAIT, broker).await.unwrap().unwrap().unwrap();
-    let _ = shutdown_tx.send(());
+    shutdown_tx.send(()).unwrap();
     timeout(WAIT, worker).await.unwrap().unwrap();
-    drop(lock);
 }
 
-#[tokio::test]
-async fn current_pairing_link_reaches_both_clients_once_and_sync_retires_it() {
-    let mut fixture = BrokerFixture::new();
-    let mut a = TestClient::connect(&fixture.socket).await;
-    a.send(ClientMessage::Publish(question("A", 0, "First", &["Yes"])))
-        .await;
-    let first = fixture.job().await;
-    let required = PairingNotice::Required {
-        url: "http://127.0.0.1:12345/attempt".into(),
-    };
-    fixture.pairing(required.clone());
-    assert_eq!(a.pairing().await, required);
-    fixture.pairing(required.clone());
-
-    let mut b = TestClient::connect(&fixture.socket).await;
-    assert_eq!(b.pairing().await, required);
-    b.send(ClientMessage::Publish(question("B", 0, "Second", &["Yes"])))
-        .await;
-    fixture.pairing(PairingNotice::Synchronized);
-    assert_eq!(a.pairing().await, PairingNotice::Synchronized);
-    assert_eq!(b.pairing().await, PairingNotice::Synchronized);
-
-    let mut later = TestClient::connect(&fixture.socket).await;
-    assert!(
-        timeout(
-            Duration::from_millis(50),
-            read_frame::<ServerMessage>(&mut later.read)
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        timeout(Duration::from_millis(50), fixture.jobs.recv())
-            .await
-            .is_err()
-    );
-    fixture.sent(&first, "out-a");
-    let second = fixture.job().await;
-    assert_eq!(
-        second.text,
-        "Codex | B-sender\n\nQuestion 1: Second\n1. Yes"
-    );
-    fixture.sent(&second, "out-b");
-    assert!(
-        timeout(Duration::from_millis(50), fixture.jobs.recv())
-            .await
-            .is_err()
-    );
-    drop((a, b, later));
-    fixture.stop().await;
-}
-
-#[tokio::test]
-async fn real_clients_receive_current_link_while_first_browser_send_waits() {
-    let mut fixture = BrokerFixture::new();
-    let executable = std::env::current_exe().unwrap();
-    let home = fixture._home.path().to_path_buf();
-    let (a_tx, mut a_rx) = mpsc::unbounded_channel();
-    let a = crate::Client::new(
-        executable.clone(),
-        home.clone(),
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        Arc::new(|_, _| panic!("publication failed")),
-        Arc::new(move |notice| {
-            let _ = a_tx.send(notice);
-        }),
-    );
-    a.publish(question("A", 0, "First", &["Yes"])).unwrap();
-    let first = fixture.job().await;
-    let required = PairingNotice::Required {
-        url: "http://127.0.0.1:12345/attempt".into(),
-    };
-    fixture.pairing(required.clone());
-    assert_eq!(
-        timeout(WAIT, a_rx.recv()).await.unwrap(),
-        Some(required.clone())
-    );
-
-    let (b_tx, mut b_rx) = mpsc::unbounded_channel();
-    let b = crate::Client::new(
-        executable,
-        home,
-        Arc::new(|_| Box::pin(async { Ok(()) })),
-        Arc::new(|_, _| panic!("publication failed")),
-        Arc::new(move |notice| {
-            let _ = b_tx.send(notice);
-        }),
-    );
-    b.publish(question("B", 0, "Second", &["Yes"])).unwrap();
-    assert_eq!(timeout(WAIT, b_rx.recv()).await.unwrap(), Some(required));
-    assert!(
-        timeout(Duration::from_millis(50), fixture.jobs.recv())
-            .await
-            .is_err()
-    );
-    fixture.pairing(PairingNotice::Synchronized);
-    assert_eq!(
-        timeout(WAIT, a_rx.recv()).await.unwrap(),
-        Some(PairingNotice::Synchronized)
-    );
-    assert_eq!(
-        timeout(WAIT, b_rx.recv()).await.unwrap(),
-        Some(PairingNotice::Synchronized)
-    );
-    fixture.sent(&first, "out-a");
-    let second = fixture.job().await;
-    assert_eq!(
-        second.text,
-        "Codex | B-sender\n\nQuestion 1: Second\n1. Yes"
-    );
-    fixture.sent(&second, "out-b");
-    drop((a, b));
-    fixture.stop().await;
-}
-
-#[tokio::test]
-async fn unavailable_retires_link_and_initial_synced_start_has_no_notice() {
-    let mut fixture = BrokerFixture::new();
-    let mut a = TestClient::connect(&fixture.socket).await;
-    a.send(ClientMessage::Publish(question("A", 0, "First", &["Yes"])))
-        .await;
-    let _first = fixture.job().await;
-    fixture.pairing(PairingNotice::Synchronized);
-    fixture.pairing(PairingNotice::Unavailable);
-    let required = PairingNotice::Required {
-        url: "http://127.0.0.1:12345/attempt".into(),
-    };
-    fixture.pairing(required.clone());
-    assert_eq!(a.pairing().await, required);
-    fixture.pairing(PairingNotice::Unavailable);
-    assert_eq!(a.pairing().await, PairingNotice::Unavailable);
-    let mut later = TestClient::connect(&fixture.socket).await;
-    assert!(
-        timeout(
-            Duration::from_millis(50),
-            read_frame::<ServerMessage>(&mut later.read)
-        )
-        .await
-        .is_err()
-    );
-    drop((a, later));
-    fixture.stop().await;
+async fn worker_result(
+    events: &mut mpsc::UnboundedReceiver<BrowserEvent>,
+    expected: u64,
+) -> BrowserResult {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match events.recv().await.expect("worker event stream ended") {
+                BrowserEvent::Finished { id, result } => {
+                    assert_eq!(id, expected);
+                    return result;
+                }
+                BrowserEvent::Page(_) => {}
+                BrowserEvent::Exited => panic!("worker exited"),
+            }
+        }
+    })
+    .await
+    .unwrap()
 }

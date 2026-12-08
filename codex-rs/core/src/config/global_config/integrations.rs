@@ -344,6 +344,10 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
             "/usr/bin/chromium",
             "The personal channel requires an explicitly configured absolute Chromium path.",
         )?,
+        ["whatsapp", "enabled"] => commented(
+            true,
+            "The configured personal channel is enabled by default; omission alone does not configure it.",
+        )?,
         ["whatsapp", "include_subagent_messages"] => commented(
             false,
             "Spawned agents' assistant text is not mirrored unless explicitly enabled in the base user config.",
@@ -495,6 +499,7 @@ mod tests {
             &["realtime", "transport"],
             &["realtime", "voice"],
             &["tools", "web_search", "allowed_domains"],
+            &["whatsapp", "enabled"],
         ] {
             assert!(
                 matches!(policy(&policies, path), Policy::Commented { .. }),
@@ -507,6 +512,7 @@ mod tests {
         assert!(!table.contains_key("projects"));
         assert!(!table.contains_key("chatgpt_base_url"));
         assert!(!table.contains_key("mcp_oauth_callback_port"));
+        assert!(!table.contains_key("whatsapp"));
         assert!(!table["realtime"].as_table().unwrap().contains_key("voice"));
         Ok(())
     }

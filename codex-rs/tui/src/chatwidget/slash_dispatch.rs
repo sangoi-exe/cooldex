@@ -534,6 +534,17 @@ impl ChatWidget {
                 self.add_hooks_output();
             }
             SlashCommand::Daemon => self.app_event_tx.send(AppEvent::OpenDaemonMenu),
+            SlashCommand::Wpp => {
+                #[cfg(target_os = "linux")]
+                {
+                    self.set_queue_autosend_suppressed(true);
+                    self.app_event_tx.send(AppEvent::OpenWppMenu);
+                }
+                #[cfg(not(target_os = "linux"))]
+                self.add_error_message(
+                    "O canal pessoal do WhatsApp está disponível somente no Linux.".to_string(),
+                );
+            }
             SlashCommand::Warnings => self.app_event_tx.send(AppEvent::OpenWarnings),
             SlashCommand::Status => {
                 if self.should_prefetch_rate_limits() {
@@ -1269,6 +1280,13 @@ impl ChatWidget {
             },
             SlashCommand::Worktree => {
                 if self.managed_worktree_available() {
+                    QueueDrain::Stop
+                } else {
+                    QueueDrain::Continue
+                }
+            }
+            SlashCommand::Wpp => {
+                if cfg!(target_os = "linux") {
                     QueueDrain::Stop
                 } else {
                     QueueDrain::Continue
