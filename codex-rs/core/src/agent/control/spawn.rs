@@ -33,6 +33,53 @@ use std::time::Instant;
 
 const AGENT_NAMES: &str = include_str!("../../../assets/agent/agent_names.txt");
 
+#[cfg(test)]
+// Message submission can complete without yielding; tests pause only the selected parent after its real pin and submission.
+type MessageSpawnTestGate = (
+    tokio::sync::oneshot::Sender<()>,
+    tokio::sync::oneshot::Receiver<()>,
+);
+
+#[cfg(test)]
+fn message_spawn_test_gates()
+-> &'static std::sync::Mutex<std::collections::HashMap<ThreadId, MessageSpawnTestGate>> {
+    static GATES: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<ThreadId, MessageSpawnTestGate>>,
+    > = std::sync::OnceLock::new();
+    GATES.get_or_init(Default::default)
+}
+
+#[cfg(test)]
+pub(super) fn hold_message_spawn_for_test(
+    parent_thread_id: ThreadId,
+) -> (
+    tokio::sync::oneshot::Receiver<()>,
+    tokio::sync::oneshot::Sender<()>,
+) {
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let previous = message_spawn_test_gates()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(parent_thread_id, (arrived_tx, release_rx));
+    assert!(previous.is_none(), "message spawn test gate already exists");
+    (arrived_rx, release_tx)
+}
+
+#[cfg(test)]
+async fn wait_message_spawn_test_gate(parent_thread_id: Option<ThreadId>) {
+    let gate = parent_thread_id.and_then(|thread_id| {
+        message_spawn_test_gates()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&thread_id)
+    });
+    if let Some((arrived, release)) = gate {
+        let _ = arrived.send(());
+        let _ = release.await;
+    }
+}
+
 enum V2AgentMetadataRestoreError {
     MissingThreadSettingsSnapshot {
         thread_id: ThreadId,
@@ -806,7 +853,7 @@ impl LocalAgentControl {
                     }
                     let residency_pin = runtime.pin_v2_residency(&reloaded_thread.thread).await?;
                     runtime.registry.clear_evicted_environments(thread_id);
-                    residency_slot.commit(reloaded_thread.thread_id);
+                    residency_slot.commit();
                     // Register before listeners can forward events from the resumed thread.
                     if let Some(client_metadata) = subagent_analytics {
                         reloaded_thread
@@ -893,15 +940,10 @@ impl LocalAgentControl {
             && session_source
                 .as_ref()
                 .is_some_and(is_v2_resident_session_source);
-        let (residency_slot, residency_reservation) = if spawn_uses_v2_residency {
+        let (mut residency_slot, residency_reservation) = if spawn_uses_v2_residency {
             let residency_reservation_started_at = Instant::now();
             let residency_slot = self
-                .reserve_v2_residency_slot(
-                    &state,
-                    &config,
-                    &membership,
-                    /*protected_thread_id*/ None,
-                )
+                .reserve_v2_residency_slot(&state, &config, &membership, /*thread_id*/ None)
                 .await?;
             (
                 Some(residency_slot),
@@ -1016,12 +1058,15 @@ impl LocalAgentControl {
             ))
             .with_agent_context(AgentErrorContext::ChildStartup));
         }
+        if let Some(slot) = &mut residency_slot {
+            slot.bind(child_thread_id);
+        }
         start_options.reserved_thread_id = Some(child_thread_id);
         let mut pending_spawn = PendingSpawn::new(
             Arc::clone(&state),
             child_thread_id,
             membership,
-            SpawnOwner::Local,
+            SpawnOwner::Local(residency_slot),
         );
         let edge_write_started_at = Instant::now();
         let control = self.clone();
@@ -1112,6 +1157,8 @@ impl LocalAgentControl {
                 )
                 .await
                 .map_err(|err| err.with_agent_context(AgentErrorContext::InputAdmission))?;
+                #[cfg(test)]
+                wait_message_spawn_test_gate(parent_thread_id).await;
             }
         }
         let input_admission = input_admission_started_at.elapsed();
@@ -1125,9 +1172,6 @@ impl LocalAgentControl {
         // Merge-safety anchor: final-await cancellation owns the provisional child until its
         // captured birth identity and metadata can be committed atomically with acceptance.
         reservation.commit_with_identity_snapshot(agent_metadata.clone(), identity_snapshot);
-        if let Some(residency_slot) = residency_slot {
-            residency_slot.commit(new_thread.thread_id);
-        }
         let _membership = pending_spawn.disarm();
 
         // Notify a new thread has been created. This notification will be processed by clients

@@ -43,7 +43,6 @@ impl LocalAgentControl {
                 .await
         };
         let _ = state.remove_thread(&agent_id).await;
-        self.forget_v2_residency(agent_id);
         self.runtime.registry.release_spawned_thread(agent_id);
         self.runtime.mailboxes.remove(agent_id);
         result

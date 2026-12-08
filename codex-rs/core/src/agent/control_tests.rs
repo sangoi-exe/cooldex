@@ -719,7 +719,7 @@ async fn spawn_failure_context_distinguishes_execution_and_residency_capacity() 
             &state,
             &harness.config,
             &membership,
-            /*protected_thread_id*/ None,
+            /*thread_id*/ None,
         )
         .await
         .expect("first pending resident fits");
@@ -729,7 +729,7 @@ async fn spawn_failure_context_distinguishes_execution_and_residency_capacity() 
             &state,
             &harness.config,
             &membership,
-            /*protected_thread_id*/ None,
+            /*thread_id*/ None,
         )
         .await
     {
@@ -986,6 +986,147 @@ async fn cancelled_spawn_after_input_admission_discards_child() {
         vec![child_id],
         "cancelled startup must close its published edge"
     );
+}
+
+#[tokio::test]
+async fn v2_message_spawn_counts_once_until_cancelled_cleanup_finishes() {
+    let mut harness = AgentControlHarness::new().await;
+    harness
+        .config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .unwrap();
+    // The root leaves two slots for resident children.
+    harness
+        .config
+        .multi_agent_v2
+        .max_concurrent_threads_per_session = 3;
+    let state = harness.control.runtime.upgrade().expect("live manager");
+    let parent_id = ThreadId::new();
+    let (arrived, release) = spawn::hold_message_spawn_for_test(parent_id);
+    let mut spawn = harness.control.spawn(SpawnRequest {
+        caller: parent_id,
+        config: harness.config.clone(),
+        input: AgentInput::Message {
+            message: AgentMessage::Plaintext("child task".to_string()),
+            mode: MessageDeliveryMode::TriggerTurn,
+        },
+        source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: parent_id,
+            depth: 1,
+            agent_path: Some(AgentPath::try_from("/root/worker").unwrap()),
+            agent_nickname: None,
+            agent_role: None,
+        }),
+        options: SpawnAgentOptions::default(),
+    });
+    let mut arrived = Box::pin(arrived);
+    poll_fn(|cx| {
+        assert!(spawn.as_mut().poll(cx).is_pending());
+        match arrived.as_mut().poll(cx) {
+            Poll::Ready(result) => {
+                Poll::Ready(result.expect("message submission reached the gate"))
+            }
+            Poll::Pending => Poll::Pending,
+        }
+    })
+    .await;
+    let child = state
+        .threads
+        .read()
+        .await
+        .values()
+        .next()
+        .cloned()
+        .expect("message recipient is registered");
+    let child_id = child.session.thread_id();
+    child
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await
+        .expect("the initial message was admitted before this FIFO barrier");
+
+    let membership = harness.control.runtime.admit_start().unwrap();
+    let other = harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+        .await
+        .expect("the initial message pin and spawn reservation count the same child");
+    let same_child = harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, Some(child_id))
+        .await
+        .expect("another claim on the same child fits at capacity");
+    let error = harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+        .await
+        .err()
+        .expect("a distinct third reservation exceeds capacity");
+    assert!(matches!(
+        error.details(),
+        CodexErrorDetails::AgentLimitReached { .. }
+    ));
+    drop(same_child);
+
+    // Shutdown must acquire this lock, so cleanup can remove the child while its
+    // runtime is still being stopped and the spawn reservation must remain owned.
+    let active_turn_guard = child.session.active_turn.lock().await;
+    assert!(child.is_running());
+    drop(spawn);
+    drop(release);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if !state.threads.read().await.contains_key(&child_id) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cancelled cleanup removes the registered child");
+    let error = harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+        .await
+        .err()
+        .expect("the removed child still occupies its slot while shutdown is blocked");
+    assert!(matches!(
+        error.details(),
+        CodexErrorDetails::AgentLimitReached { .. }
+    ));
+    drop(active_turn_guard);
+    child.wait_until_terminated().await;
+    assert_thread_not_loaded(&harness.manager, child_id).await;
+    assert!(harness.control.get_agent_metadata(child_id).is_none());
+    let released = timeout(Duration::from_secs(5), async {
+        loop {
+            match harness
+                .control
+                .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+                .await
+            {
+                Ok(slot) => break slot,
+                Err(err)
+                    if matches!(err.details(), CodexErrorDetails::AgentLimitReached { .. }) =>
+                {
+                    tokio::task::yield_now().await;
+                }
+                Err(err) => panic!("unexpected residency error: {err}"),
+            }
+        }
+    })
+    .await
+    .expect("cancelled cleanup eventually releases the reservation");
+    drop(released);
+    drop(other);
+    drop(membership);
+    harness
+        .control
+        .runtime
+        .request_shutdown()
+        .wait()
+        .await
+        .expect("provisional cleanup releases tree membership");
 }
 
 #[tokio::test]
@@ -2651,6 +2792,13 @@ enabled = false
                 .input_queue
                 .drain_mailbox_input_items()
                 .await;
+            // Removal freed the child's slot; fill it so reload must evict the parent.
+            let state = control.runtime.upgrade().unwrap();
+            let membership = control.runtime.admit_start().unwrap();
+            let _pending = control
+                .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+                .await
+                .expect("occupy the freed child slot");
             harness
                 .manager
                 .ensure_multi_agent_v2_child_loaded(spawned_agent.thread_id)

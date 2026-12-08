@@ -1,3 +1,5 @@
+use super::ThreadEvictionOutcome;
+use super::V2Residency;
 use crate::StartThreadOptions;
 use crate::ThreadManager;
 use crate::agent::LocalAgentControl;
@@ -22,6 +24,44 @@ use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use pretty_assertions::assert_eq;
 use std::sync::Arc;
+
+#[test]
+fn known_reservations_share_capacity_but_keep_independent_lifetimes() {
+    let residency = Arc::new(V2Residency::default());
+    let child_id = ThreadId::new();
+    let mut first = residency
+        .try_reserve_pending_slot(2, None)
+        .expect("first anonymous reservation fits");
+    let anonymous = residency
+        .try_reserve_pending_slot(2, None)
+        .expect("second anonymous reservation fits");
+    assert!(residency.try_reserve_pending_slot(2, None).is_none());
+    drop(anonymous);
+
+    first.bind(child_id);
+    residency.touch(child_id);
+    let other = residency
+        .try_reserve_pending_slot(2, None)
+        .expect("resident and its bound reservation count once");
+    let second = residency
+        .try_reserve_pending_slot(2, Some(child_id))
+        .expect("an additional claim on the same child fits at capacity");
+    let third = residency
+        .try_reserve_pending_slot(2, Some(child_id))
+        .expect("another claim on the same child also fits");
+    drop(second);
+    assert!(residency.try_reserve_pending_slot(2, None).is_none());
+
+    first.commit();
+    residency.remove(child_id);
+    assert!(
+        residency.try_reserve_pending_slot(2, None).is_none(),
+        "the remaining claim still owns the child slot after resident removal"
+    );
+    drop(third);
+    assert!(residency.try_reserve_pending_slot(2, None).is_some());
+    drop(other);
+}
 
 #[tokio::test]
 async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
@@ -48,19 +88,34 @@ async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
         .expect("thread manager should be live");
     let membership = control.runtime.admit_start().expect("admit residency work");
 
+    let first_id = ThreadId::new();
     let first_slot = control
-        .reserve_v2_residency_slot(
-            &state,
-            &config,
-            &membership,
-            /*protected_thread_id*/ None,
-        )
+        .reserve_v2_residency_slot(&state, &config, &membership, Some(first_id))
         .await
         .expect("first resident slot");
-    let first =
-        spawn_v2_subagent(&control, &state, config.clone(), root.thread_id, "worker-1").await;
-    first_slot.commit(first.thread_id);
+    let first = spawn_v2_subagent(
+        &control,
+        &state,
+        config.clone(),
+        root.thread_id,
+        first_id,
+        "worker-1",
+    )
+    .await;
+    first_slot.commit();
     mark_thread_completed(first.thread.as_ref()).await;
+    let pending = control
+        .reserve_v2_residency_slot(&state, &config, &membership, Some(first_id))
+        .await
+        .expect("a claim on the resident child fits at capacity");
+    assert_eq!(
+        manager
+            .try_evict_v2_thread(Arc::clone(&first.thread))
+            .await
+            .expect("attempt eviction while a claim is pending"),
+        ThreadEvictionOutcome::Busy,
+    );
+    drop(pending);
 
     // Public message submission must honor the same eviction gate as MAv2 sends.
     let eviction_gate = Arc::clone(&first.thread.residency_gate).write_owned().await;
@@ -85,13 +140,9 @@ async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
         .await
         .expect("dispatch queued notice before eviction");
 
+    let second_id = ThreadId::new();
     let second_slot = control
-        .reserve_v2_residency_slot(
-            &state,
-            &config,
-            &membership,
-            /*protected_thread_id*/ None,
-        )
+        .reserve_v2_residency_slot(&state, &config, &membership, Some(second_id))
         .await
         .expect("second resident slot should evict the first idle agent");
     match manager.get_thread(first.thread_id).await {
@@ -109,8 +160,16 @@ async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
         .mailboxes
         .take(first.thread_id);
     assert_eq!(retained, vec![communication.into()]);
-    let second = spawn_v2_subagent(&control, &state, config, root.thread_id, "worker-2").await;
-    second_slot.commit(second.thread_id);
+    let second = spawn_v2_subagent(
+        &control,
+        &state,
+        config,
+        root.thread_id,
+        second_id,
+        "worker-2",
+    )
+    .await;
+    second_slot.commit();
 
     assert!(manager.get_thread(root.thread_id).await.is_ok());
     assert!(manager.get_thread(second.thread_id).await.is_ok());
@@ -141,27 +200,26 @@ async fn interrupted_v2_agent_is_lost_after_residency_eviction() {
         .expect("thread manager should be live");
     let membership = control.runtime.admit_start().expect("admit residency work");
 
+    let first_id = ThreadId::new();
     let first_slot = control
-        .reserve_v2_residency_slot(
-            &state,
-            &config,
-            &membership,
-            /*protected_thread_id*/ None,
-        )
+        .reserve_v2_residency_slot(&state, &config, &membership, Some(first_id))
         .await
         .expect("first resident slot");
-    let first =
-        spawn_v2_subagent(&control, &state, config.clone(), root.thread_id, "worker-1").await;
-    first_slot.commit(first.thread_id);
+    let first = spawn_v2_subagent(
+        &control,
+        &state,
+        config.clone(),
+        root.thread_id,
+        first_id,
+        "worker-1",
+    )
+    .await;
+    first_slot.commit();
     mark_thread_interrupted(first.thread.as_ref()).await;
 
+    let second_id = ThreadId::new();
     let second_slot = control
-        .reserve_v2_residency_slot(
-            &state,
-            &config,
-            &membership,
-            /*protected_thread_id*/ None,
-        )
+        .reserve_v2_residency_slot(&state, &config, &membership, Some(second_id))
         .await
         .expect("second resident slot should evict the first interrupted idle agent");
     match manager.get_thread(first.thread_id).await {
@@ -171,9 +229,16 @@ async fn interrupted_v2_agent_is_lost_after_residency_eviction() {
         },
         Ok(_) => panic!("expected evicted thread to be missing"),
     }
-    let second =
-        spawn_v2_subagent(&control, &state, config.clone(), root.thread_id, "worker-2").await;
-    second_slot.commit(second.thread_id);
+    let second = spawn_v2_subagent(
+        &control,
+        &state,
+        config.clone(),
+        root.thread_id,
+        second_id,
+        "worker-2",
+    )
+    .await;
+    second_slot.commit();
     mark_thread_completed(second.thread.as_ref()).await;
 
     let err = control
@@ -201,6 +266,7 @@ async fn spawn_v2_subagent(
     state: &Arc<ThreadManagerState>,
     config: Config,
     parent_thread_id: ThreadId,
+    thread_id: ThreadId,
     label: &str,
 ) -> crate::thread_manager::NewThread {
     state
@@ -210,6 +276,7 @@ async fn spawn_v2_subagent(
                     label.to_string(),
                 ))),
                 thread_source: Some(ThreadSource::Subagent),
+                reserved_thread_id: Some(thread_id),
                 ..crate::thread_manager::StartThreadOptions::new(config)
             },
             control.clone(),

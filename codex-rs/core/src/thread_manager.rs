@@ -169,6 +169,18 @@ pub(crate) fn default_thread_id_generator() -> ThreadIdGenerator {
     Arc::new(ThreadId::new)
 }
 
+/// Remove residency while the live-thread map is still exclusively locked.
+pub(crate) fn remove_registered_thread(
+    threads: &mut HashMap<ThreadId, Arc<CodexThread>>,
+    thread_id: &ThreadId,
+) -> Option<Arc<CodexThread>> {
+    threads.remove(thread_id).inspect(|thread| {
+        let services = &thread.session.services;
+        services.local_agent_runtime.forget_v2_residency(*thread_id);
+        services.mcp_runtime.revoke_ema();
+    })
+}
+
 pub(crate) fn set_thread_manager_test_mode_for_tests(enabled: bool) {
     FORCE_TEST_THREAD_MANAGER_BEHAVIOR.store(enabled, Ordering::Relaxed);
 }
@@ -1530,9 +1542,7 @@ impl ThreadManager {
                 "live internal threads can only be removed by their owner".to_owned(),
             ));
         }
-        Ok(threads.remove(thread_id).inspect(|thread| {
-            thread.session.services.mcp_runtime.revoke_ema();
-        }))
+        Ok(remove_registered_thread(&mut threads, thread_id))
     }
 
     /// Removes a thread only if `thread_id` still maps to `expected`.
@@ -1549,9 +1559,7 @@ impl ThreadManager {
             .get(thread_id)
             .is_some_and(|thread| Arc::ptr_eq(thread, expected))
         {
-            threads.remove(thread_id).inspect(|thread| {
-                thread.session.services.mcp_runtime.revoke_ema();
-            })
+            remove_registered_thread(&mut threads, thread_id)
         } else {
             None
         }
@@ -1593,9 +1601,7 @@ impl ThreadManager {
 
         let mut tracked_threads = self.state.threads.write().await;
         for thread_id in &report.completed {
-            if let Some(thread) = tracked_threads.remove(thread_id) {
-                thread.session.services.mcp_runtime.revoke_ema();
-            }
+            remove_registered_thread(&mut tracked_threads, thread_id);
         }
 
         report
@@ -1984,13 +1990,8 @@ impl ThreadManagerState {
 
     /// Remove a thread from the manager by ID, returning it when present.
     pub(crate) async fn remove_thread(&self, thread_id: &ThreadId) -> Option<Arc<CodexThread>> {
-        self.threads
-            .write()
-            .await
-            .remove(thread_id)
-            .inspect(|thread| {
-                thread.session.services.mcp_runtime.revoke_ema();
-            })
+        let mut threads = self.threads.write().await;
+        remove_registered_thread(&mut threads, thread_id)
     }
 
     pub(crate) async fn effective_multi_agent_version_for_spawn(
@@ -2464,8 +2465,7 @@ impl ThreadManagerState {
                         thread,
                     });
                 }
-                threads.remove(&resumed.conversation_id);
-                thread.session.services.mcp_runtime.revoke_ema();
+                remove_registered_thread(&mut threads, &resumed.conversation_id);
             }
         }
         let supplied_thread_instructions =
