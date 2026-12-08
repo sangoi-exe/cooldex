@@ -607,6 +607,50 @@ mod tests {
             Some((None, None))
         );
     }
+
+    #[tokio::test]
+    async fn observed_websocket_gate_replays_buffered_request_once() -> Result<()> {
+        let held = serde_json::json!({"type": "response.output_item.done", "item": {"type": "message", "role": "assistant", "content": []}});
+        let acknowledgement =
+            serde_json::json!({"type": "response.interrupt.accepted", "response_id": "response"});
+        let server = start_websocket_server(vec![vec![
+            vec![held.clone()],
+            vec![acknowledgement.clone()],
+        ]])
+        .await;
+        let mut gate = server.observe_response_event(&held);
+        let (mut client, _) =
+            tokio_tungstenite::connect_async(format!("{}/v1/responses", server.uri())).await?;
+        let create = serde_json::json!({"type": "response.create"});
+        client
+            .send(Message::Text(create.to_string().into()))
+            .await?;
+        gate.wait_until_reached().await?;
+        let early = serde_json::json!({"type": "response.interrupt", "response_id": "response"});
+        client.send(Message::Text(early.to_string().into())).await?;
+        let (probe_result, client_result) = tokio::join!(gate.probe(), async {
+            assert!(matches!(client.next().await, Some(Ok(Message::Ping(_)))));
+            client.flush().await
+        });
+        probe_result?;
+        client_result?;
+        assert_eq!(gate.release().await?, vec![early.clone()]);
+        let first = client.next().await.expect("held event")?;
+        let second = client.next().await.expect("acknowledgement")?;
+        assert_eq!(parse_ws_request_body(first), Some(held));
+        assert_eq!(parse_ws_request_body(second), Some(acknowledgement));
+        assert!(
+            server
+                .wait_for_closed_connections(1, Duration::from_secs(5))
+                .await
+        );
+        let requests = server.single_connection();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(requests[0].body_json(), create);
+        assert_eq!(requests[1].body_json(), early);
+        server.shutdown().await;
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -655,9 +699,56 @@ pub struct WebSocketConnectionConfig {
     pub close_after_requests: bool,
 }
 
+enum WebSocketResponseGate {
+    Wait(oneshot::Receiver<()>),
+    Observe {
+        release: oneshot::Receiver<()>,
+        reached: oneshot::Sender<()>,
+        probe: oneshot::Receiver<oneshot::Sender<()>>,
+        finished: oneshot::Sender<()>,
+        observed: Arc<Mutex<Vec<Value>>>,
+    },
+}
+
+/// Observes inbound request frames while one outbound event is held.
+pub struct WebSocketGateObserver {
+    release: oneshot::Sender<()>,
+    reached: oneshot::Receiver<()>,
+    probe: Option<oneshot::Sender<oneshot::Sender<()>>>,
+    finished: oneshot::Receiver<()>,
+    observed: Arc<Mutex<Vec<Value>>>,
+}
+
+impl WebSocketGateObserver {
+    pub async fn wait_until_reached(&mut self) -> Result<()> {
+        (&mut self.reached).await?;
+        Ok(())
+    }
+
+    /// A ping/pong exchange observes frames received before the peer's pong, without releasing the event.
+    pub async fn probe(&mut self) -> Result<()> {
+        let (reply, received) = oneshot::channel();
+        let probe = self.probe.take().expect("gate can only be probed once");
+        probe
+            .send(reply)
+            .map_err(|_| anyhow::anyhow!("gate observer stopped before probe"))?;
+        received.await?;
+        Ok(())
+    }
+
+    pub async fn release(self) -> Result<Vec<Value>> {
+        self.release
+            .send(())
+            .map_err(|_| anyhow::anyhow!("gate observer stopped before release"))?;
+        self.finished.await?;
+        let observed = self.observed.lock().unwrap().clone();
+        Ok(observed)
+    }
+}
+
 pub struct WebSocketTestServer {
     uri: String,
-    response_gates: Arc<Mutex<HashMap<String, oneshot::Receiver<()>>>>,
+    response_gates: Arc<Mutex<HashMap<String, WebSocketResponseGate>>>,
     connections: Arc<Mutex<Vec<Vec<WebSocketRequest>>>>,
     handshakes: Arc<Mutex<Vec<WebSocketHandshake>>>,
     request_log_updated: Arc<Notify>,
@@ -675,10 +766,42 @@ impl WebSocketTestServer {
             self.response_gates
                 .lock()
                 .unwrap()
-                .insert(event.to_string(), gate)
+                .insert(event.to_string(), WebSocketResponseGate::Wait(gate))
                 .is_none()
         );
         release
+    }
+
+    /// Buffer inbound frames during the gate, then process each once in the normal request loop.
+    pub fn observe_response_event(&self, event: &Value) -> WebSocketGateObserver {
+        let (release, gate) = oneshot::channel();
+        let (reached, reached_rx) = oneshot::channel();
+        let (probe, probe_rx) = oneshot::channel();
+        let (finished, finished_rx) = oneshot::channel();
+        let observed = Arc::new(Mutex::new(Vec::new()));
+        assert!(
+            self.response_gates
+                .lock()
+                .unwrap()
+                .insert(
+                    event.to_string(),
+                    WebSocketResponseGate::Observe {
+                        release: gate,
+                        reached,
+                        probe: probe_rx,
+                        finished,
+                        observed: Arc::clone(&observed),
+                    }
+                )
+                .is_none()
+        );
+        WebSocketGateObserver {
+            release,
+            reached: reached_rx,
+            probe: Some(probe),
+            finished: finished_rx,
+            observed,
+        }
     }
 
     pub fn uri(&self) -> &str {
@@ -1455,8 +1578,12 @@ pub async fn start_websocket_server_with_headers(
                 let close_after_requests = connection.close_after_requests;
                 let mut response_complete = false;
                 let mut batches = connection.requests.into_iter().peekable();
+                let mut buffered_messages = VecDeque::new();
                 while let Some(request_events) = batches.peek() {
-                    let message = ws_stream.next().await;
+                    let message = match buffered_messages.pop_front() {
+                        Some(message) => Some(Ok(message)),
+                        None => ws_stream.next().await,
+                    };
                     let Some(Ok(message)) = message else {
                         break;
                     };
@@ -1520,7 +1647,42 @@ pub async fn start_websocket_server_with_headers(
                         };
                         let gate = gates.lock().unwrap().remove(&payload);
                         if let Some(gate) = gate {
-                            let _ = gate.await;
+                            match gate {
+                                WebSocketResponseGate::Wait(gate) => { let _ = gate.await; }
+                                WebSocketResponseGate::Observe { mut release, reached, mut probe, finished, observed } => {
+                                    let _ = reached.send(());
+                                    let mut probe_reply = None;
+                                    let mut probe_pending = true;
+                                    loop {
+                                        tokio::select! {
+                                            biased;
+                                            message = ws_stream.next() => match message {
+                                                Some(Ok(Message::Pong(payload))) if payload.as_ref() == b"codex-gate" => {
+                                                    if let Some(reply) = probe_reply.take() {
+                                                        let _: std::result::Result<(), ()> = reply.send(());
+                                                    }
+                                                }
+                                                Some(Ok(message)) => {
+                                                    if let Some(body) = parse_ws_request_body(message.clone()) {
+                                                        observed.lock().unwrap().push(body);
+                                                    }
+                                                    let closed = matches!(message, Message::Close(_));
+                                                    buffered_messages.push_back(message);
+                                                    if closed { break; }
+                                                }
+                                                _ => break,
+                                            },
+                                            Ok(reply) = &mut probe, if probe_pending => {
+                                                probe_pending = false;
+                                                if ws_stream.send(Message::Ping(b"codex-gate".to_vec().into())).await.is_err() { break; }
+                                                probe_reply = Some(reply);
+                                            }
+                                            _ = &mut release => break,
+                                        }
+                                    }
+                                    let _ = finished.send(());
+                                }
+                            }
                         }
                         if ws_stream.send(Message::Text(payload.into())).await.is_err() {
                             break;

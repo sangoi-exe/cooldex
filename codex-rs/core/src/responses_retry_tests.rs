@@ -1,6 +1,8 @@
 use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
+use super::SamplingRetry;
 use super::handle_response_stream_error;
+use super::handle_sampling_stream_error;
 use super::log_retry;
 use super::should_report_first_websocket_retry;
 use crate::realtime_history::RealtimeHistoryState;
@@ -15,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing_test::internal::MockWriter;
 
 // Debug builds also notify on short reconnects, so exercise the release decision directly.
@@ -216,4 +219,62 @@ async fn stream_retry_preserves_deadline_across_delayed_notification(
         (advice.deadline()..=advice.deadline() + Duration::from_millis(1)).contains(&resumed_at),
         "retry resumed at {resumed_at:?}, expected {advice:?}"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn filter_guidance_is_recorded_before_retry_wait_can_yield() {
+    let (session, turn_context) = make_session_and_context().await;
+    let step_context = StepContext::for_test(Arc::new(turn_context));
+    let mut client_session = session.services.model_client.new_session();
+    let mut retry_state = ResponsesStreamRetryState::default();
+    let human_input = CancellationToken::new();
+    human_input.cancel();
+
+    let outcome = handle_sampling_stream_error(
+        &mut retry_state,
+        2,
+        CodexErr::ContentFilter,
+        &mut client_session,
+        &session,
+        &step_context,
+        &human_input,
+    )
+    .await
+    .expect("retry should yield to human input");
+
+    assert_eq!(outcome, SamplingRetry::YieldForHuman);
+    let history = session.clone_history().await;
+    assert!(history.raw_items().any(|item| {
+        serde_json::to_string(item)
+            .expect("history item")
+            .contains("<content_filter_guidance>")
+    }));
+}
+
+#[tokio::test(start_paused = true)]
+async fn human_input_does_not_cut_server_advised_retry_wait() {
+    let (session, turn_context) = make_session_and_context().await;
+    let step_context = StepContext::for_test(Arc::new(turn_context));
+    let mut client_session = session.services.model_client.new_session();
+    let mut retry_state = ResponsesStreamRetryState::default();
+    let advice = RetryAfter::from_delay(Duration::from_secs(15)).expect("retry deadline");
+    let human_input = CancellationToken::new();
+    human_input.cancel();
+    let retry = handle_sampling_stream_error(
+        &mut retry_state,
+        2,
+        CodexErr::ServerOverloaded.with_retry_after(advice),
+        &mut client_session,
+        &session,
+        &step_context,
+        &human_input,
+    );
+    tokio::pin!(retry);
+    assert!(futures::poll!(&mut retry).is_pending());
+    tokio::time::advance(Duration::from_secs(15)).await;
+    assert_eq!(
+        retry.await.expect("retry should complete"),
+        SamplingRetry::Retry
+    );
+    assert!(Instant::now() >= advice.deadline());
 }

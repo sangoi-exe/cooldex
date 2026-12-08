@@ -2611,30 +2611,42 @@ throw 'boom';"#,
     Ok(())
 }
 
+// Merge-safety anchor: human steering waits for a started message and excludes unopened actions from the obsolete response.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn astra_continues_after_a_stream_is_interrupted() -> Result<()> {
+async fn astra_continues_after_a_started_message_before_steering() -> Result<()> {
     skip_if_no_network!(Ok(()));
+    core_test_support::skip_if_remote!(Ok(()), "the stale patch sentinel is host-local");
 
-    // Keep the first response unfinished until after the replacement request.
-    let (release_interrupted_response, interrupted_response_gate) = oneshot::channel();
+    let (release_message, message_gate) = oneshot::channel();
     let mut commentary = ev_assistant_message("commentary", "I will draft the update.");
     commentary["item"]["phase"] = json!("commentary");
+    let mut started_message = ev_message_item_added("started-message", "");
+    started_message["item"]["phase"] = json!("commentary");
+    let mut finished_message = ev_assistant_message("started-message", "The launch is tomorrow.");
+    finished_message["item"]["phase"] = json!("commentary");
+    let stale_patch = "*** Begin Patch\n*** Add File: stale-marker.txt\n+unexpected\n*** End Patch";
     let (streaming, _completions) = start_streaming_sse_server(vec![
         vec![
             StreamingSseChunk {
                 gate: None,
                 body: sse(vec![
-                    ev_response_created("interrupted-response"),
+                    ev_response_created("original-response"),
                     commentary,
-                    ev_message_item_added("unfinished-message", ""),
+                    started_message,
                     ev_output_text_delta("The launch is "),
                 ]),
             },
             StreamingSseChunk {
-                gate: Some(interrupted_response_gate),
+                gate: Some(message_gate),
                 body: sse(vec![
-                    ev_assistant_message("unfinished-message", "The launch is tomorrow."),
-                    ev_completed("interrupted-response"),
+                    ev_output_text_delta("tomorrow."),
+                    finished_message,
+                    json!({
+                        "type": "response.output_item.added",
+                        "item": {"type": "custom_tool_call", "call_id": "stale-patch", "name": "apply_patch", "input": ""}
+                    }),
+                    ev_custom_tool_call("stale-patch", "apply_patch", stale_patch),
+                    ev_completed("original-response"),
                 ]),
             },
         ],
@@ -2650,7 +2662,7 @@ async fn astra_continues_after_a_stream_is_interrupted() -> Result<()> {
     .await;
     let config_server = start_mock_server().await;
     let base_url = format!("{}/v1", streaming.uri());
-    let test = test_codex()
+    let mut builder = test_codex()
         .with_model("gpt-6-astra")
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
@@ -2665,47 +2677,82 @@ async fn astra_continues_after_a_stream_is_interrupted() -> Result<()> {
                 .features
                 .disable(Feature::EnableRequestCompression)
                 .expect("disable compression for the streaming test server");
-        })
-        .build_with_auto_env(&config_server)
-        .await?;
+        });
+    let test = builder.build_with_auto_env(&config_server).await?;
 
     test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![text(
             "Draft a launch update.",
         )]))
         .await?;
+    let turn_id = wait_for_event_match(&test.codex, |event| match event {
+        EventMsg::TurnStarted(event) => Some(event.turn_id.clone()),
+        _ => None,
+    })
+    .await;
     tokio::time::timeout(
         Duration::from_secs(10),
         wait_for_event(&test.codex, |event| {
             matches!(event, EventMsg::AgentMessageContentDelta(delta)
-                if delta.item_id == "unfinished-message" && delta.delta == "The launch is ")
+                if delta.turn_id == turn_id && delta.item_id == "started-message" && delta.delta == "The launch is ")
         }),
     )
     .await?;
-    test.codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![text(
-            "Make it a customer update.",
-        )]))
-        .await?;
-    // A replacement request must arrive while the original stream is still held open.
-    tokio::time::timeout(
-        Duration::from_secs(10),
-        streaming.wait_for_request_count(/*count*/ 2),
-    )
-    .await?;
+    let answer = AnsweredQuestion::new("audience-question", "Who is the update for?", "Customers")
+        .render()
+        .expect_text();
+    for (input, source) in [
+        ("Make it a customer update.", None),
+        (
+            answer.as_str(),
+            Some(codex_protocol::turn_input::TurnInputSource::AsyncQuestionAnswer),
+        ),
+    ] {
+        let accepted = test
+            .codex
+            .steer_turn(
+                TurnInputRequest::user_input(vec![text(input)]).with_input_source(source),
+                turn_id.clone(),
+            )
+            .await?;
+        assert_eq!(
+            accepted,
+            codex_core::SteerSubmission::Steered {
+                turn_id: turn_id.clone()
+            }
+        );
+    }
+    assert_eq!(streaming.requests().await.len(), 1);
+    release_message.send(()).expect("release started message");
+    let mut saw_suffix = false;
     let completed = tokio::time::timeout(
         Duration::from_secs(10),
-        wait_for_event_match(&test.codex, |event| match event {
-            EventMsg::TurnComplete(completed) => Some(completed.clone()),
-            _ => None,
+        wait_for_event(&test.codex, |event| {
+            assert!(!matches!(event, EventMsg::PatchApplyBegin(_) | EventMsg::PatchApplyUpdated(_) | EventMsg::PatchApplyEnd(_)));
+            assert!(!matches!(event, EventMsg::RawResponseItem(raw)
+                if matches!(&raw.item, ResponseItem::CustomToolCall { call_id, .. } if call_id == "stale-patch")));
+            if matches!(event, EventMsg::AgentMessageContentDelta(delta)
+                if delta.item_id == "started-message" && delta.delta == "tomorrow.") {
+                saw_suffix = true;
+            }
+            matches!(event, EventMsg::TurnComplete(_))
         }),
     )
     .await?;
+    let EventMsg::TurnComplete(completed) = completed else {
+        unreachable!("predicate only accepts turn completion");
+    };
     assert!(
         completed.error.is_none(),
         "turn failed: {:?}",
         completed.error
     );
+    assert_eq!(completed.turn_id, turn_id);
+    assert!(
+        saw_suffix,
+        "the started message must finish before the steer"
+    );
+    assert!(!test.workspace_path("stale-marker.txt").exists());
 
     let requests = streaming
         .requests()
@@ -2714,19 +2761,84 @@ async fn astra_continues_after_a_stream_is_interrupted() -> Result<()> {
         .map(|body| serde_json::from_slice(body))
         .collect::<serde_json::Result<Vec<serde_json::Value>>>()?;
     assert_eq!(requests.len(), 2);
-    let replacement = serde_json::to_string(&requests[1])?;
-    assert!(replacement.contains("I will draft the update."));
-    assert!(replacement.contains("Make it a customer update."));
-    assert!(!replacement.contains("The launch is "));
+    assert_eq!(requests[1]["client_metadata"]["turn_id"], turn_id);
+    let relevant = requests[1]["input"]
+        .as_array()
+        .expect("follow-up input")
+        .iter()
+        .filter_map(|item| {
+            let content = item["content"].as_array()?;
+            let text = content.first()?.get("text")?.as_str()?;
+            match text {
+                "The launch is tomorrow." | "Make it a customer update." => Some(text),
+                text if text == answer => Some(text),
+                _ => None,
+            }
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        relevant,
+        [
+            "The launch is tomorrow.",
+            "Make it a customer update.",
+            answer.as_str()
+        ]
+    );
+    assert!(!serde_json::to_string(&requests[1])?.contains("stale-patch"));
+
+    test.codex.flush_rollout().await?;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    builder = builder
+        .with_model("gpt-6-astra")
+        .with_config(configure_scenario_catalog);
+    let reloaded = builder.restart_with_auto_env(&config_server, &test).await?;
+    let reloaded_history = reloaded
+        .codex
+        .load_history(/*include_archived*/ false)
+        .await?;
+    for history in [&history, &reloaded_history] {
+        let relevant = history
+            .items
+            .iter()
+            .filter_map(|item| {
+                let RolloutItem::ResponseItem(envelope) = item else {
+                    return None;
+                };
+                let ResponseItem::Message { content, .. } = &envelope.item else {
+                    return None;
+                };
+                let text = match content.as_slice() {
+                    [ContentItem::OutputText { text, .. }] | [ContentItem::InputText { text }] => {
+                        text.as_str()
+                    }
+                    _ => return None,
+                };
+                match text {
+                    "The launch is tomorrow." | "Make it a customer update." => {
+                        Some((text, envelope.item.turn_id()))
+                    }
+                    text if text == answer => Some((text, envelope.item.turn_id())),
+                    _ => None,
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            relevant,
+            [
+                ("The launch is tomorrow.", Some(turn_id.as_str())),
+                ("Make it a customer update.", Some(turn_id.as_str())),
+                (answer.as_str(), Some(turn_id.as_str())),
+            ]
+        );
+    }
     let entries = requests.iter().map(SnapshotEntry::body).collect::<Vec<_>>();
     let snapshot = context_snapshot::format_context_snapshot(
-        "Astra receives new user input after its unfinished response is interrupted.",
+        "Astra finishes a started message before receiving queued human inputs and excludes the stale patch.",
         &entries,
         &ContextSnapshotOptions::default().rewrite_known_segments(),
     );
     insta::assert_snapshot!("astra_input_interrupts_response", snapshot);
-    test.codex.shutdown_and_wait().await?;
-    drop(release_interrupted_response);
+    reloaded.codex.shutdown_and_wait().await?;
     streaming.shutdown().await;
     Ok(())
 }

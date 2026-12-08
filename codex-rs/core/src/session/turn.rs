@@ -38,12 +38,13 @@ use crate::mentions::collect_tool_mentions_from_messages;
 use crate::plugins::build_plugin_injections;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
-use crate::responses_retry::ResponsesStreamRequest;
 use crate::responses_retry::ResponsesStreamRetryState;
-use crate::responses_retry::handle_response_stream_error;
+use crate::responses_retry::SamplingRetry;
+use crate::responses_retry::handle_sampling_stream_error;
 use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
 use crate::session::daemon_recovery::RecordedTurnInput;
+use crate::session::human_steer::StartedItems;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::step_settings::validate_live_approval_review;
@@ -62,7 +63,6 @@ use crate::tasks::emit_compact_metric;
 use crate::tools::ToolRouter;
 use crate::tools::context::SharedTurnDiffTracker;
 use crate::tools::parallel::ToolCallRuntime;
-use crate::tools::registry::ToolArgumentDiffConsumer;
 use crate::tools::router::ToolSuggestCandidates;
 use crate::tools::router::ToolSuggestPresentation;
 use crate::tools::router::record_registration_metrics;
@@ -423,7 +423,7 @@ pub(crate) async fn run_turn(
     // Pending input is drained into history before building the next model request.
     // However, we defer that drain until after sampling in two cases:
     // 1. At the start of a turn, so the fresh turn input in `input` gets sampled first.
-    // 2. After auto-compact, while a model/tool continuation is pending and no async answer is queued.
+    // 2. After auto-compact, while a model/tool continuation is pending and no human input is queued.
 
     let mut next_step_context = Some(first_step_context);
     loop {
@@ -660,8 +660,7 @@ pub(crate) async fn run_turn(
                             if run_pending_session_start_hooks(&sess, &turn_context).await {
                                 return Ok(None);
                             }
-                            // After a signaled step, drain the steer even if compaction leaves the estimated context above the token limit.
-                            // Merge-safety anchor: after compaction, deliver an already queued async answer before the first ordinary continuation, without cancelling the completed step.
+                            // Merge-safety anchor: queued human input precedes the first ordinary continuation after compaction.
                             can_drain_pending_input = !model_needs_follow_up
                                 || step_context
                                     .preempt
@@ -669,7 +668,7 @@ pub(crate) async fn run_turn(
                                     .is_some_and(CancellationToken::is_cancelled)
                                 || sess
                                     .input_queue
-                                    .has_pending_async_question_answer(
+                                    .has_pending_human_input(
                                         &sess.active_turn,
                                         &turn_context.sub_id,
                                     )
@@ -1724,14 +1723,18 @@ async fn run_sampling_request(
     cancellation_token: CancellationToken,
 ) -> CodexResult<(SamplingRequestResult, Vec<String>)> {
     let turn_context = Arc::clone(&step_context.turn);
-    let preempt = step_context.preempt.clone().unwrap_or_default();
-    let _input_watch = if let Some(preempt) = &step_context.preempt {
-        sess.input_queue
-            .watch_user_input(&sess.active_turn, &turn_context.sub_id, preempt.clone())
-            .await
-    } else {
-        None
-    };
+    let human_input = CancellationToken::new();
+    let other_preempt = CancellationToken::new();
+    let _input_watch = sess
+        .input_queue
+        .watch_user_input(
+            &sess.active_turn,
+            &turn_context.sub_id,
+            human_input.clone(),
+            step_context.preempt.clone(),
+            other_preempt.clone(),
+        )
+        .await;
     let base_instructions = sess.get_prompt_base_instructions().await;
 
     let tool_runtime = ToolCallRuntime::new(
@@ -1810,6 +1813,8 @@ async fn run_sampling_request(
             post_compact_recovery.as_ref(),
             input_item_count,
             cancellation_token.child_token(),
+            &human_input,
+            &other_preempt,
             &mut draining_for_mailbox,
         )
         .await;
@@ -1836,24 +1841,33 @@ async fn run_sampling_request(
             },
         };
 
-        let retry = handle_response_stream_error(
+        let retry = handle_sampling_stream_error(
             &mut retry_state,
             max_retries,
             err,
             client_session,
             &sess,
             &step_context,
-            ResponsesStreamRequest::Sampling,
+            &human_input,
         )
-        .or_cancel(&preempt)
+        .or_cancel(&other_preempt)
         .or_cancel(&cancellation_token)
-        .await?;
+        .await;
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
+        let retry_completed = match retry {
+            Ok(Ok(Ok(SamplingRetry::Retry))) => true,
+            Ok(Ok(Ok(SamplingRetry::YieldForHuman))) => false,
+            Ok(Ok(Err(err))) => return Err(err),
+            _ => false,
+        };
         // Recover typed errors (including filter guidance) before handing queued mail back
         // to the turn loop. Terminal errors and exhausted retries must still propagate.
-        if preempt.is_cancelled() || (draining_for_mailbox && matches!(retry, Ok(Ok(())))) {
+        if human_input.is_cancelled()
+            || other_preempt.is_cancelled()
+            || (draining_for_mailbox && retry_completed)
+        {
             return Ok((
                 SamplingRequestResult {
                     needs_follow_up: true,
@@ -1862,7 +1876,9 @@ async fn run_sampling_request(
                 notify_messages,
             ));
         }
-        retry??;
+        if !retry_completed {
+            return Err(CodexErr::TurnAborted);
+        }
         turn_context.turn_timing_state.record_sampling_retry();
     }
 }
@@ -2315,6 +2331,8 @@ async fn try_run_sampling_request(
     post_compact_recovery: Option<&PostCompactRecoveryIdentity>,
     input_item_count: usize,
     cancellation_token: CancellationToken,
+    human_input: &CancellationToken,
+    other_preempt: &CancellationToken,
     draining_for_mailbox: &mut bool,
 ) -> CodexResult<SamplingRequestResult> {
     let turn_context = Arc::clone(&step_context.turn);
@@ -2351,7 +2369,7 @@ async fn try_run_sampling_request(
         .features
         .enabled(Feature::ConcurrentReasoningSummaries)
         && turn_context.provider.info().is_openai();
-    let mut preempt = step_context.preempt.clone().unwrap_or_default();
+    let mut other_preempt = other_preempt.clone();
     let effort = sess
         .reasoning_effort_for_request(&step_context.settings, super::RequestEffortUsage::Sampling)
         .await;
@@ -2413,21 +2431,46 @@ async fn try_run_sampling_request(
     let mut response_completed = false;
     let mut request_token_usage = None;
     let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
-    let stream = client_session
-        .stream(
-            &prompt,
-            &step_context.settings.model_info,
-            &step_context.session_telemetry,
-            effort,
-            step_context.settings.reasoning_summary,
-            step_context.settings.service_tier.clone(),
-            responses_metadata,
-            &inference_trace,
-        )
-        .instrument(trace_span!("stream_request"))
-        .or_cancel(&cancellation_token)
-        .await?;
+    let human_already_pending = human_input.is_cancelled()
+        || sess
+            .input_queue
+            .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
+            .await;
+    let stream = if human_already_pending {
+        None
+    } else {
+        tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
+            _ = human_input.cancelled() => None,
+            stream = client_session.stream(
+                &prompt,
+                &step_context.settings.model_info,
+                &step_context.session_telemetry,
+                effort,
+                step_context.settings.reasoning_summary,
+                step_context.settings.service_tier.clone(),
+                responses_metadata,
+                &inference_trace,
+            ).instrument(trace_span!("stream_request")) => Some(stream),
+        }
+    };
     drop(prompt);
+    let Some(stream) = stream else {
+        client_session.discard_response_continuation();
+        if let Some(finish_post_request) = finish_post_request {
+            finish_post_request(PostModelRequest {
+                status: ModelRequestStatus::Cancelled,
+                error: None,
+                token_usage: None,
+            })
+            .await;
+        }
+        return Ok(SamplingRequestResult {
+            needs_follow_up: true,
+            last_agent_message: None,
+        });
+    };
     let mut stream = match stream {
         Ok(stream) => stream,
         Err(error) => {
@@ -2454,11 +2497,14 @@ async fn try_run_sampling_request(
     let mut in_flight: FuturesOrdered<InFlightFuture<'static>> = FuturesOrdered::new();
     let mut needs_follow_up = false;
     let mut last_agent_message: Option<String> = None;
-    let mut active_item: Option<TurnItem> = None;
-    let mut active_tool_argument_diff_consumer: Option<(
-        String,
-        Box<dyn ToolArgumentDiffConsumer>,
-    )> = None;
+    let mut started_items = StartedItems::default();
+    let mut draining_for_human = false;
+    let mut ready_events_to_check = None;
+    let mut human_boundary = sess
+        .input_queue
+        .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
+        .await;
+    let mut abandoned_response = false;
     let mut should_emit_turn_diff = false;
     let mut should_emit_token_count = false;
     let mut post_compact_recovery_application_error = None;
@@ -2477,9 +2523,29 @@ async fn try_run_sampling_request(
     let mut assistant_message_stream_parsers = AssistantMessageStreamParsers::new();
     let defer_streamed_turn_items_for_contributors =
         !sess.services.extensions.turn_item_contributors().is_empty();
-    let mut active_item_is_streaming_to_client = false;
     let receiving_span = trace_span!("receiving_stream");
     let outcome: CodexResult<SamplingRequestResult> = loop {
+        if !draining_for_human
+            && started_items.is_empty()
+            && (human_boundary || human_input.is_cancelled())
+        {
+            needs_follow_up = true;
+            abandoned_response = true;
+            if *draining_for_mailbox {
+                // The existing Lite mail drain already owns the interrupt; receive its terminal response while rejecting the suffix.
+                draining_for_human = true;
+            } else if step_context.settings.model_info.use_responses_lite
+                && let Some(interrupt) = stream.interrupt.take()
+            {
+                // Lite's interrupt discards partial items, so request it only after all locally admitted items reached their genuine done boundary.
+                let _ = interrupt.send(codex_api::ResponseInterrupt::Drain);
+                draining_for_human = true;
+            } else {
+                // Snapshot only events already buffered; no later provider input can extend this nonblocking terminal-accounting check.
+                ready_events_to_check = Some(stream.rx_event.len());
+                draining_for_human = true;
+            }
+        }
         let handle_responses = trace_span!(
             parent: &receiving_span,
             "handle_responses",
@@ -2497,12 +2563,47 @@ async fn try_run_sampling_request(
         );
 
         let receive_started = Instant::now();
-        let event = stream
-            .next()
-            .instrument(trace_span!(parent: &handle_responses, "receiving"))
-            .or_cancel(&preempt)
-            .or_cancel(&cancellation_token)
-            .await;
+        let event = if let Some(remaining) = ready_events_to_check.as_mut() {
+            if cancellation_token.is_cancelled() {
+                Err(())
+            } else if *remaining == 0 {
+                break Ok(SamplingRequestResult {
+                    needs_follow_up,
+                    last_agent_message,
+                });
+            } else {
+                *remaining -= 1;
+                match stream.rx_event.try_recv() {
+                    Ok(event) => Ok(Ok(Some(event))),
+                    Err(_) => {
+                        break Ok(SamplingRequestResult {
+                            needs_follow_up,
+                            last_agent_message,
+                        });
+                    }
+                }
+            }
+        } else {
+            tokio::select! {
+                biased;
+                _ = cancellation_token.cancelled() => Err(()),
+                _ = human_input.cancelled(), if started_items.is_empty() && !draining_for_human => {
+                    human_boundary = true;
+                    continue;
+                }
+                _ = other_preempt.cancelled() => {
+                    if human_input.is_cancelled() || sess.input_queue.has_pending_human_input(
+                        &sess.active_turn, &turn_context.sub_id,
+                    ).await {
+                        human_boundary = true;
+                        other_preempt = CancellationToken::new();
+                        continue;
+                    }
+                    Ok(Err(()))
+                },
+                event = stream.next().instrument(trace_span!(parent: &handle_responses, "receiving")) => Ok(Ok(event)),
+            }
+        };
         // Split the existing iteration span without adding another span per streamed delta.
         handle_responses.record(
             "codex.response.receive_wait_ms",
@@ -2514,7 +2615,7 @@ async fn try_run_sampling_request(
             Ok(Ok(event)) => event,
             Ok(Err(_)) => {
                 if *draining_for_mailbox {
-                    preempt = CancellationToken::new();
+                    other_preempt = CancellationToken::new();
                     continue;
                 }
                 if let Some(interrupt) = stream.interrupt.take() {
@@ -2522,7 +2623,7 @@ async fn try_run_sampling_request(
                         let _ = interrupt.send(codex_api::ResponseInterrupt::Drain);
                     }
                     // Drain the response normally before reusing its connection and history.
-                    preempt = CancellationToken::new();
+                    other_preempt = CancellationToken::new();
                     needs_follow_up = true;
                     continue;
                 }
@@ -2571,6 +2672,10 @@ async fn try_run_sampling_request(
             }
         };
 
+        if ready_events_to_check.is_some() && !matches!(&event, ResponseEvent::Completed { .. }) {
+            continue;
+        }
+
         sess.services
             .session_telemetry
             .record_responses(&handle_responses, &event);
@@ -2585,7 +2690,28 @@ async fn try_run_sampling_request(
                 }
             }
             ResponseEvent::OutputItemDone(mut item) => {
-                assign_missing_streamed_response_item_id(&mut item, active_item.as_ref());
+                let mut started = started_items.take(&item);
+                if started.is_none()
+                    && (draining_for_human
+                        || human_input.is_cancelled()
+                        || sess
+                            .input_queue
+                            .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
+                            .await)
+                {
+                    human_boundary = true;
+                    abandoned_response = true;
+                    continue;
+                }
+                if let Some(started) = &started {
+                    started.restore_id(&mut item);
+                }
+                assign_missing_streamed_response_item_id(
+                    &mut item,
+                    started
+                        .as_ref()
+                        .and_then(|started| started.turn_item.as_ref()),
+                );
                 sess.reserve_assistant_message_order(&turn_context, &item)
                     .await;
                 if analytics_tool_call_ids.len() < MAX_ANALYTICS_TOOL_CALL_IDS_PER_RESPONSE {
@@ -2604,18 +2730,14 @@ async fn try_run_sampling_request(
                         analytics_tool_call_ids.push(call_id.to_string());
                     }
                 }
-                if let Some((_, mut consumer)) = active_tool_argument_diff_consumer.take()
+                if let Some(mut consumer) =
+                    started.as_mut().and_then(|started| started.consumer.take())
                     && let Ok(Some(event)) = consumer.finish()
                 {
                     sess.send_event(&turn_context, event).await;
                 }
-                let previously_active_item = active_item.take();
-                let previously_streamed_item = if active_item_is_streaming_to_client {
-                    previously_active_item
-                } else {
-                    None
-                };
-                active_item_is_streaming_to_client = false;
+                let previously_streamed_item = started
+                    .and_then(|started| started.streaming.then_some(started.turn_item).flatten());
                 if let Some(previous) = previously_streamed_item.as_ref()
                     && matches!(previous, TurnItem::AgentMessage(_))
                 {
@@ -2628,15 +2750,21 @@ async fn try_run_sampling_request(
                     )
                     .await;
                 }
+                human_boundary |= human_input.is_cancelled()
+                    || sess
+                        .input_queue
+                        .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
+                        .await;
+                let cancel_for_mailbox = *draining_for_mailbox && !human_boundary;
                 let mut ctx = HandleOutputCtx {
                     sess: sess.clone(),
                     step_context: Arc::clone(&step_context),
                     turn_store: Arc::clone(&turn_store),
                     tool_runtime: tool_runtime.clone(),
-                    defer_tool_dispatch: defer_tool_dispatch || *draining_for_mailbox,
+                    defer_tool_dispatch: defer_tool_dispatch || cancel_for_mailbox,
                     cancellation_token: cancellation_token.child_token(),
                 };
-                if *draining_for_mailbox {
+                if cancel_for_mailbox {
                     // Retain buffered calls in history, but use the existing pre-dispatch
                     // cancellation path so they cannot run ahead of the queued mail.
                     ctx.cancellation_token.cancel();
@@ -2684,10 +2812,16 @@ async fn try_run_sampling_request(
                     last_agent_message = Some(agent_message);
                 }
                 needs_follow_up |= output_result.needs_follow_up;
+                human_boundary |= human_input.is_cancelled()
+                    || sess
+                        .input_queue
+                        .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
+                        .await;
                 // Hosts can keep the current response intact and deliver mail before the next
                 // model request instead of cutting off its remaining tool calls.
                 if preempt_for_mailbox_mail
                     && !*draining_for_mailbox
+                    && !human_boundary
                     && !turn_context
                         .config
                         .features
@@ -2724,23 +2858,35 @@ async fn try_run_sampling_request(
                 }
             }
             ResponseEvent::OutputItemAdded(mut item) => {
+                let already_started = started_items.contains(&item);
+                if !already_started
+                    && (draining_for_human
+                        || human_input.is_cancelled()
+                        || sess
+                            .input_queue
+                            .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
+                            .await)
+                {
+                    human_boundary = true;
+                    abandoned_response = true;
+                    started_items.reject_current();
+                    continue;
+                }
+                if already_started && !started_items.was_started_by_delta(&item) {
+                    continue;
+                }
                 assign_missing_streamed_response_item_id(&mut item, /*active_item*/ None);
+                let started_index = started_items.start(&item);
                 sess.reserve_assistant_message_order(&turn_context, &item)
                     .await;
                 if !*draining_for_mailbox
                     && let ResponseItem::CustomToolCall {
-                        call_id,
-                        name,
-                        namespace,
-                        ..
+                        name, namespace, ..
                     } = &item
                 {
                     let tool_name = ToolName::new(namespace.clone(), name.as_str());
-                    active_tool_argument_diff_consumer = tool_runtime
-                        .create_diff_consumer(&tool_name)
-                        .map(|consumer| (call_id.clone(), consumer));
-                } else if matches!(&item, ResponseItem::FunctionCall { .. }) {
-                    active_tool_argument_diff_consumer = None;
+                    started_items.get_mut(started_index).consumer =
+                        tool_runtime.create_diff_consumer(&tool_name);
                 }
                 if let Some(turn_item) = handle_non_tool_response_item(
                     sess.as_ref(),
@@ -2771,8 +2917,9 @@ async fn try_run_sampling_request(
                     if stream_item_to_client {
                         sess.emit_turn_item_started(&turn_context, &turn_item).await;
                     }
-                    active_item = Some(turn_item);
-                    active_item_is_streaming_to_client = stream_item_to_client;
+                    let started = started_items.get_mut(started_index);
+                    started.turn_item = Some(turn_item);
+                    started.streaming = stream_item_to_client;
                 }
             }
             ResponseEvent::ServerModel(server_model) => {
@@ -2838,6 +2985,9 @@ async fn try_run_sampling_request(
                 usage_metadata,
                 end_turn,
             } => {
+                if human_boundary && !started_items.is_empty() {
+                    abandoned_response = true;
+                }
                 response_completed = true;
                 request_token_usage = token_usage.clone();
                 sess.services
@@ -2906,10 +3056,13 @@ async fn try_run_sampling_request(
                 });
             }
             ResponseEvent::OutputTextDelta(delta) => {
-                if let Some(active) = active_item.as_ref() {
-                    if !active_item_is_streaming_to_client {
+                if let Some(started) = started_items.current() {
+                    if !started.streaming {
                         continue;
                     }
+                    let Some(active) = started.turn_item.as_ref() else {
+                        continue;
+                    };
                     let item_id = active.id();
                     if matches!(active, TurnItem::AgentMessage(_)) {
                         let parsed = assistant_message_stream_parsers.parse_delta(&item_id, &delta);
@@ -2925,23 +3078,46 @@ async fn try_run_sampling_request(
                         sess.send_event(&turn_context, EventMsg::AgentMessageContentDelta(event))
                             .await;
                     }
-                } else {
+                } else if started_items.is_empty()
+                    && !human_boundary
+                    && !human_input.is_cancelled()
+                    && !draining_for_human
+                {
                     error_or_panic("OutputTextDelta without active item".to_string());
                 }
             }
             ResponseEvent::ToolCallInputDelta {
-                item_id: _,
+                item_id,
                 call_id,
                 delta,
             } => {
-                let Some((active_call_id, consumer)) = active_tool_argument_diff_consumer.as_mut()
-                else {
+                if started_items
+                    .call_delta_mut(&item_id, call_id.as_deref())
+                    .is_none()
+                {
+                    if draining_for_human
+                        || human_input.is_cancelled()
+                        || sess
+                            .input_queue
+                            .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
+                            .await
+                    {
+                        human_boundary = true;
+                        abandoned_response = true;
+                        started_items.reject_current();
+                    } else {
+                        started_items.start_call_delta(&item_id, call_id.as_deref());
+                    }
+                    continue;
+                }
+                let started = started_items
+                    .call_delta_mut(&item_id, call_id.as_deref())
+                    .expect("matching started item");
+                let Some(call_id) = call_id.or_else(|| started.call_id.clone()) else {
                     continue;
                 };
-                let call_id = match call_id {
-                    Some(call_id) if call_id.as_str() != active_call_id.as_str() => continue,
-                    Some(call_id) => call_id,
-                    None => active_call_id.clone(),
+                let Some(consumer) = started.consumer.as_mut() else {
+                    continue;
                 };
                 if let Some(event) = consumer.consume_diff(turn_context.as_ref(), call_id, &delta) {
                     sess.send_event(&turn_context, event).await;
@@ -2954,10 +3130,13 @@ async fn try_run_sampling_request(
                 if uses_sequential_cutoff_reasoning_summaries {
                     continue;
                 }
-                if let Some(active) = active_item.as_ref() {
-                    if !active_item_is_streaming_to_client {
+                if let Some(started) = started_items.current() {
+                    if !started.streaming {
                         continue;
                     }
+                    let Some(active) = started.turn_item.as_ref() else {
+                        continue;
+                    };
                     let event = ReasoningContentDeltaEvent {
                         thread_id: sess.thread_id.to_string(),
                         turn_id: turn_context.sub_id.clone(),
@@ -2967,7 +3146,11 @@ async fn try_run_sampling_request(
                     };
                     sess.send_event(&turn_context, EventMsg::ReasoningContentDelta(event))
                         .await;
-                } else {
+                } else if started_items.is_empty()
+                    && !human_boundary
+                    && !human_input.is_cancelled()
+                    && !draining_for_human
+                {
                     error_or_panic("ReasoningSummaryDelta without active item".to_string());
                 }
             }
@@ -2975,17 +3158,24 @@ async fn try_run_sampling_request(
                 if uses_sequential_cutoff_reasoning_summaries {
                     continue;
                 }
-                if let Some(active) = active_item.as_ref() {
-                    if !active_item_is_streaming_to_client {
+                if let Some(started) = started_items.current() {
+                    if !started.streaming {
                         continue;
                     }
+                    let Some(active) = started.turn_item.as_ref() else {
+                        continue;
+                    };
                     let event =
                         EventMsg::AgentReasoningSectionBreak(AgentReasoningSectionBreakEvent {
                             item_id: active.id(),
                             summary_index,
                         });
                     sess.send_event(&turn_context, event).await;
-                } else {
+                } else if started_items.is_empty()
+                    && !human_boundary
+                    && !human_input.is_cancelled()
+                    && !draining_for_human
+                {
                     error_or_panic("ReasoningSummaryPartAdded without active item".to_string());
                 }
             }
@@ -2997,10 +3187,13 @@ async fn try_run_sampling_request(
                 if !uses_sequential_cutoff_reasoning_summaries {
                     continue;
                 }
-                let Some(active) = active_item.as_ref() else {
+                let Some(started) = started_items.current() else {
                     continue;
                 };
-                if !active_item_is_streaming_to_client || active.id() != item_id {
+                let Some(active) = started.turn_item.as_ref() else {
+                    continue;
+                };
+                if !started.streaming || active.id() != item_id {
                     continue;
                 }
                 if summary_index > 0 {
@@ -3027,10 +3220,13 @@ async fn try_run_sampling_request(
                 delta,
                 content_index,
             } => {
-                if let Some(active) = active_item.as_ref() {
-                    if !active_item_is_streaming_to_client {
+                if let Some(started) = started_items.current() {
+                    if !started.streaming {
                         continue;
                     }
+                    let Some(active) = started.turn_item.as_ref() else {
+                        continue;
+                    };
                     let event = ReasoningRawContentDeltaEvent {
                         thread_id: sess.thread_id.to_string(),
                         turn_id: turn_context.sub_id.clone(),
@@ -3040,7 +3236,11 @@ async fn try_run_sampling_request(
                     };
                     sess.send_event(&turn_context, EventMsg::ReasoningRawContentDelta(event))
                         .await;
-                } else {
+                } else if started_items.is_empty()
+                    && !human_boundary
+                    && !human_input.is_cancelled()
+                    && !draining_for_human
+                {
                     error_or_panic("ReasoningRawContentDelta without active item".to_string());
                 }
             }
@@ -3053,6 +3253,10 @@ async fn try_run_sampling_request(
         }
     }
     drop(stream);
+    if abandoned_response {
+        // Merge-safety anchor: a locally excluded suffix must not become a WebSocket continuation prefix.
+        client_session.discard_response_continuation();
+    }
     drop(sampling_span);
     drop(sampling_timing_guard);
     if let Some(finish_post_request) = finish_post_request {

@@ -186,7 +186,7 @@ Canonical V2 terminal errors have a transient queue-only wake exception for an e
 
 Immediate user-message admission acknowledges a start or steer separately from the client-ID, persistent-thread path that waits for durable persistence. Do not assume every UI ingress waits for persistence or that queued work must enter a finishing turn. Preserve the atomic final-input check and finishing decision, the finishing slot through ordinary terminal delivery, and existing ownership checks and exceptions. See [thread admission](codex-rs/core/src/codex_thread.rs), [admission state](codex-rs/core/src/user_message_admission.rs), and [task completion](codex-rs/core/src/tasks/mod.rs).
 
-The optional async-question answer delivery hint on `turn/start` and `turn/steer` is described in the [App Server guide](codex-rs/app-server/README.md#asynchronous-question-answers); ordinary steering remains distinct.
+Manual human steering and tagged async-question answers are distinct sources in the same FIFO. Core delivers them between locally admitted actions: finish a started message or tool call and record its actual outcome; do not start another stale action before the queued human input. An explicit interrupt remains a separate immediate stop. See the [input queue](codex-rs/core/src/session/input_queue.rs), [sampling boundary](codex-rs/core/src/session/turn.rs), and [App Server guide](codex-rs/app-server/README.md#asynchronous-question-answers).
 
 ### Root instructions, effective configuration and profiles
 

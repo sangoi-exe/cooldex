@@ -1497,6 +1497,11 @@ impl<'a> ResponsesHttpExecutor<'a> {
 }
 
 impl ModelClientSession {
+    /// An abandoned response must not supply a socket or continuation prefix to the next request.
+    pub(crate) fn discard_response_continuation(&mut self) {
+        self.websocket_session.reset(Some("other"));
+    }
+
     pub(crate) fn turn_state_with_auth_owner(&self) -> (Option<String>, Option<u64>) {
         let owner = self.client.auth_owner_generation();
         let turn_state = (self.websocket_session.auth_owner_generation == owner)

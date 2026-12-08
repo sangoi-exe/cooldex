@@ -1855,60 +1855,65 @@ async fn injected_response_item_reopens_turn_after_final_answer() {
     server.shutdown().await;
 }
 
-#[test_case(false, Some("response.interrupt.accepted"); "completed_reasoning")]
-#[test_case(true, Some("response.interrupt.accepted"); "discarded_reasoning")]
+// Merge-safety anchor: Lite may drain only after the admitted item finishes, and cannot continue from an excluded provider tail.
+#[test_case(false, Some("response.interrupt.accepted"); "accepted_with_late_tool")]
+#[test_case(true, Some("response.interrupt.accepted"); "accepted_with_discarded_partial")]
 #[test_case(false, Some("response.interrupt.failed"); "rejected_interrupt")]
 #[test_case(false, None; "missing_acknowledgement")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steer_interrupts_and_drains_websocket(
+async fn steer_drains_lite_after_started_item(
     discard_partial: bool,
     acknowledgement: Option<&str>,
 ) -> anyhow::Result<()> {
     core_test_support::skip_if_no_network!(Ok(()));
 
+    let reasoning = ev_reasoning_item("reason-1", &["thinking"], &[]);
     let mut interrupted = ev_completed_with_tokens("resp-interrupted", /*total_tokens*/ 42);
     if acknowledgement == Some("response.interrupt.accepted") {
         interrupted["type"] = json!("response.incomplete");
         interrupted["response"]["status"] = json!("incomplete");
         interrupted["response"]["incomplete_details"] = json!({"reason": "interrupted"});
     }
-    let server = responses::start_websocket_server(vec![vec![
-        vec![ev_response_created("warm-1"), ev_completed("warm-1")],
+    let follow_up_events = vec![
+        ev_response_created("resp-follow-up"),
+        ev_completed("resp-follow-up"),
+    ];
+    let server = responses::start_websocket_server(vec![
         vec![
-            ev_response_created("resp-interrupted"),
-            ev_reasoning_item_added("reason-1", &["thinking"]),
+            vec![ev_response_created("warm-1"), ev_completed("warm-1")],
+            vec![
+                ev_response_created("resp-interrupted"),
+                ev_reasoning_item_added("reason-1", &["thinking"]),
+                reasoning.clone(),
+            ],
+            [
+                acknowledgement.map(|kind| {
+                    json!({
+                        "type": kind, "response_id": "resp-interrupted", "sequence_number": 3,
+                    })
+                }),
+                Some(if discard_partial {
+                    json!({
+                        "type": "response.output_item.interrupted",
+                        "response_id": "resp-interrupted",
+                        "item_id": "stale-item",
+                        "output_index": 1,
+                        "sequence_number": 4,
+                    })
+                } else {
+                    ev_function_call("stale-call", "exec_command", r#"{"cmd":"echo stale"}"#)
+                }),
+                Some(interrupted),
+            ]
+            .into_iter()
+            .flatten()
+            .collect(),
+            follow_up_events.clone(),
         ],
-        // Finish the active response only after receiving response.interrupt.
-        [
-            acknowledgement.map(|kind| {
-                json!({
-                    "type": kind,
-                    "response_id": "resp-interrupted",
-                    "sequence_number": 3,
-                })
-            }),
-            Some(if discard_partial {
-                json!({
-                    "type": "response.output_item.interrupted",
-                    "response_id": "resp-interrupted",
-                    "item_id": "reason-1",
-                    "output_index": 0,
-                    "sequence_number": 4,
-                })
-            } else {
-                ev_reasoning_item("reason-1", &["thinking"], &[])
-            }),
-            Some(interrupted),
-        ]
-        .into_iter()
-        .flatten()
-        .collect(),
-        vec![
-            ev_response_created("resp-follow-up"),
-            ev_completed("resp-follow-up"),
-        ],
-    ]])
+        vec![follow_up_events],
+    ])
     .await;
+    let mut gate = server.observe_response_event(&reasoning);
     let test = test_codex()
         .with_model("gpt-5.4")
         .with_model_info_override("gpt-5.4", |model_info| {
@@ -1932,36 +1937,161 @@ async fn steer_interrupts_and_drains_websocket(
         .body_json();
     assert_eq!(initial_request["previous_response_id"], "warm-1");
 
+    gate.wait_until_reached().await?;
     steer_user_input(codex, "second prompt").await;
-    let follow_up = tokio::time::timeout(
-        std::time::Duration::from_secs(10),
-        server.wait_for_request(/*connection_index*/ 0, /*request_index*/ 3),
+    tokio::time::timeout(Duration::from_secs(10), gate.probe()).await??;
+    let observed = gate.release().await?;
+    assert!(
+        observed.is_empty(),
+        "inbound frames observed while reasoning was held: {observed:?}"
+    );
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(codex, |event| {
+            matches!(event, EventMsg::ItemCompleted(completed)
+            if matches!(&completed.item, TurnItem::Reasoning(item) if item.id == "reason-1"))
+        }),
     )
-    .await
-    .expect("steer should interrupt, drain, and reuse the first socket")
-    .body_json();
+    .await?;
+    let interrupt = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(0, 2))
+        .await?
+        .body_json();
     assert_eq!(
-        server.single_connection()[2].body_json(),
+        interrupt,
         json!({"type": "response.interrupt", "response_id": "resp-interrupted", "mode": "discard_partial_items"}),
     );
-    // Incremental continuation is only possible when the drained output made it into history.
-    assert_eq!(follow_up["previous_response_id"], "resp-interrupted");
+    let follow_up = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            request = server.wait_for_request(0, 3) => request.body_json(),
+            request = server.wait_for_request(1, 0) => request.body_json(),
+        }
+    })
+    .await?;
+    if !discard_partial {
+        assert_ne!(
+            follow_up["previous_response_id"], "resp-interrupted",
+            "a completed excluded provider tail cannot be reused"
+        );
+    }
     let prompts = message_input_texts(&follow_up, "user")
         .into_iter()
         .filter(|text| text == "first prompt" || text == "second prompt")
         .collect::<Vec<_>>();
-    assert_eq!(prompts, vec!["second prompt"]);
-    wait_for_event(codex, |event| {
-        matches!(
-            event,
-            EventMsg::TokenCount(count)
-                if count.info.as_ref().is_some_and(|info| info.last_token_usage.total_tokens == 42)
-        )
-    })
-    .await;
-    wait_for_successful_turn(codex).await;
+    if follow_up["previous_response_id"] == "resp-interrupted" {
+        assert_eq!(prompts, vec!["second prompt"]);
+    } else {
+        assert_eq!(prompts, vec!["first prompt", "second prompt"]);
+        assert!(
+            follow_up["input"]
+                .as_array()
+                .expect("input")
+                .iter()
+                .any(|item| item["type"] == "reasoning")
+        );
+    }
+    assert!(!follow_up.to_string().contains("stale-call"));
+    let mut saw_usage = false;
+    tokio::time::timeout(Duration::from_secs(10), wait_for_event(codex, |event| {
+        assert!(!matches!(event, EventMsg::RawResponseItem(raw)
+            if matches!(&raw.item, ResponseItem::FunctionCall { call_id, .. } if call_id == "stale-call")));
+        assert!(!matches!(event, EventMsg::ExecCommandBegin(begin) if begin.call_id == "stale-call"));
+        if matches!(event, EventMsg::TokenCount(count)
+            if count.info.as_ref().is_some_and(|info| info.last_token_usage.total_tokens == 42)) {
+            saw_usage = true;
+        }
+        matches!(event, EventMsg::TurnComplete(completed) if completed.error.is_none())
+    })).await?;
+    assert!(saw_usage, "drain must retain genuine usage");
+    codex.flush_rollout().await?;
+    let history = codex.load_history(/*include_archived*/ false).await?;
+    assert_eq!(history.items.iter().filter(|item| matches!(item,
+        RolloutItem::ResponseItem(envelope) if matches!(&envelope.item,
+            ResponseItem::Reasoning { id, .. } if id.as_ref().is_some_and(|id| id.as_str() == "reason-1")))).count(), 1);
+    codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
+}
 
-    assert_eq!(server.connections().len(), 1);
+// Merge-safety anchor: full Responses WebSockets reset the unfinished response instead of sending a Lite-only interrupt or reusing its excluded tail.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_resets_full_websocket_after_started_item() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    let reasoning = ev_reasoning_item("reason-1", &["thinking"], &[]);
+    let server = responses::start_websocket_server(vec![
+        vec![
+            vec![ev_response_created("warm-1"), ev_completed("warm-1")],
+            vec![
+                ev_response_created("resp-old"),
+                ev_reasoning_item_added("reason-1", &["thinking"]),
+                reasoning.clone(),
+                ev_function_call("stale-call", "exec_command", r#"{"cmd":"echo stale"}"#),
+                ev_completed("resp-old"),
+            ],
+            vec![],
+        ],
+        vec![vec![
+            ev_response_created("resp-follow-up"),
+            ev_completed("resp-follow-up"),
+        ]],
+    ])
+    .await;
+    let mut gate = server.observe_response_event(&reasoning);
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model_info| {
+            model_info.use_responses_lite = false
+        })
+        .with_config(|config| config.features.enable(Feature::InstantInterrupt).unwrap())
+        .build_with_websocket_server(&server)
+        .await?;
+    let codex = &test.codex;
+    submit_user_input(codex, "first prompt").await;
+    wait_for_reasoning_item_started(codex).await;
+    gate.wait_until_reached().await?;
+    steer_user_input(codex, "second prompt").await;
+    tokio::time::timeout(Duration::from_secs(10), gate.probe()).await??;
+    let observed = gate.release().await?;
+    assert!(
+        observed.is_empty(),
+        "inbound frames observed while reasoning was held: {observed:?}"
+    );
+
+    let follow_up = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(1, 0))
+        .await?
+        .body_json();
+    assert_eq!(follow_up["previous_response_id"], Value::Null);
+    assert_eq!(
+        message_input_texts(&follow_up, "user")
+            .into_iter()
+            .filter(|text| text == "first prompt" || text == "second prompt")
+            .collect::<Vec<_>>(),
+        vec!["first prompt", "second prompt"]
+    );
+    assert!(
+        follow_up["input"]
+            .as_array()
+            .expect("input")
+            .iter()
+            .any(|item| item["type"] == "reasoning")
+    );
+    assert!(!follow_up.to_string().contains("stale-call"));
+    tokio::time::timeout(Duration::from_secs(10), wait_for_event(codex, |event| {
+        assert!(!matches!(event, EventMsg::RawResponseItem(raw)
+            if matches!(&raw.item, ResponseItem::FunctionCall { call_id, .. } if call_id == "stale-call")));
+        assert!(!matches!(event, EventMsg::ExecCommandBegin(begin) if begin.call_id == "stale-call"));
+        matches!(event, EventMsg::TurnComplete(completed) if completed.error.is_none())
+    })).await?;
+    assert!(
+        server
+            .wait_for_closed_connections(1, Duration::from_secs(5))
+            .await
+    );
+    assert!(
+        server.connections()[0]
+            .iter()
+            .all(|request| request.body_json()["type"] != "response.interrupt")
+    );
     codex.shutdown_and_wait().await?;
     server.shutdown().await;
     Ok(())
@@ -1969,7 +2099,7 @@ async fn steer_interrupts_and_drains_websocket(
 
 #[test_case(false, false; "feature disabled")]
 #[test_case(true, false; "interrupt during inference")]
-#[test_case(true, true; "interrupt while steering drains")]
+#[test_case(true, true; "interrupt while steer waits for item")]
 #[tokio::test]
 async fn turn_interrupt_stops_websocket_inference(
     interrupt_on_cancel: bool,
@@ -2023,11 +2153,7 @@ async fn turn_interrupt_stops_websocket_inference(
 
     if steer_first {
         steer_user_input(codex, "second prompt").await;
-        tokio::time::timeout(
-            std::time::Duration::from_secs(10),
-            server.wait_for_request(/*connection_index*/ 0, /*request_index*/ 2),
-        )
-        .await?;
+        assert_eq!(server.single_connection().len(), 2);
     }
     // Freeze the cleanup deadline so waiting for it cannot make replacement succeed.
     tokio::time::pause();
@@ -2233,6 +2359,23 @@ async fn steers_during_tool_drain_preserve_tool_output_and_each_input() {
     );
     let result = function_call_output_text(&second, TOOL_CALL_ID).expect("real tool output");
     assert!(result.contains("held tool result"), "tool output: {result}");
+    let input = second["input"]
+        .as_array()
+        .expect("request input is an array");
+    let result_position = input
+        .iter()
+        .position(|item| item["type"] == "function_call_output" && item["call_id"] == TOOL_CALL_ID)
+        .expect("actual tool output");
+    let steer_positions = ["second prompt", "third prompt"].map(|text| {
+        input
+            .iter()
+            .position(|item| {
+                item["role"] == "user"
+                    && item["content"] == json!([{"type": "input_text", "text": text}])
+            })
+            .expect("queued steer")
+    });
+    assert!(result_position < steer_positions[0] && steer_positions[0] < steer_positions[1]);
     assert_eq!(
         second["input"]
             .as_array()
@@ -2534,7 +2677,11 @@ async fn steer_during_compaction_is_sent_after_compaction() {
                 .count()
         })
         .collect::<Vec<_>>();
-    assert!(steer_counts.contains(&1), "steer counts: {steer_counts:?}");
+    assert_eq!(
+        steer_counts.first(),
+        Some(&1),
+        "steer counts: {steer_counts:?}"
+    );
     assert!(steer_counts.iter().all(|count| *count <= 1));
 
     codex
@@ -2693,8 +2840,9 @@ fn call_output_text(body: &Value, output_type: &str, call_id: &str) -> Option<St
     }
 }
 
+// Merge-safety anchor: disabling InstantInterrupt cannot admit a later action ahead of queued human input.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn user_input_does_not_preempt_after_reasoning_item() {
+async fn user_input_follows_started_reasoning_before_later_actions() {
     let (gate_reasoning_done_tx, gate_reasoning_done_rx) = oneshot::channel();
 
     let first_chunks = vec![
@@ -2705,13 +2853,13 @@ async fn user_input_does_not_preempt_after_reasoning_item() {
             vec![
                 ev_reasoning_item("reason-1", &["thinking"], &[]),
                 ev_function_call(
-                    "call-preserved",
+                    "call-stale",
                     "shell",
-                    r#"{"command":"echo preserved tool call"}"#,
+                    r#"{"command":"echo stale tool call"}"#,
                 ),
                 ev_message_item_added("msg-1", ""),
-                ev_output_text_delta("first answer"),
-                ev_message_item_done("msg-1", "first answer"),
+                ev_output_text_delta("stale answer"),
+                ev_message_item_done("msg-1", "stale answer"),
                 ev_completed("resp-1"),
             ],
         ),
@@ -2739,11 +2887,25 @@ async fn user_input_does_not_preempt_after_reasoning_item() {
 
     let _ = gate_reasoning_done_tx.send(());
 
-    wait_for_agent_message(&codex, "first answer").await;
-
     wait_for_turn_complete(&codex).await;
 
     let requests = server.requests().await;
+    let second: Value = from_slice(&requests[1]).expect("parse follow-up request");
+    let input = second["input"].as_array().expect("follow-up input");
+    let reasoning = input
+        .iter()
+        .position(|item| item["type"] == "reasoning")
+        .expect("completed reasoning");
+    let steer = input
+        .iter()
+        .position(|item| {
+            item["role"] == "user"
+                && item["content"] == json!([{"type": "input_text", "text": "second prompt"}])
+        })
+        .expect("queued steer");
+    assert!(reasoning < steer);
+    assert!(!second.to_string().contains("call-stale"));
+    assert!(!second.to_string().contains("stale answer"));
     assert_two_responses_input_snapshot(
         "pending_input_user_input_no_preempt_after_reasoning",
         &requests,
@@ -3108,7 +3270,8 @@ async fn terminal_compaction_error_does_not_retry_pending_input(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steered_user_input_waits_for_model_continuation_after_mid_turn_compact() {
+async fn steered_user_input_precedes_model_continuation_after_mid_turn_compact() {
+    let (release_compact, compact_gate) = oneshot::channel();
     let first_chunks = vec![
         chunk(ev_response_created("resp-1")),
         chunk(ev_function_call("call-1", "test_tool", "{}")),
@@ -3119,22 +3282,13 @@ async fn steered_user_input_waits_for_model_continuation_after_mid_turn_compact(
 
     let compact_chunks = vec![
         chunk(ev_response_created("resp-compact")),
-        chunk(ev_message_item_done("msg-compact", "AUTO_COMPACT_SUMMARY")),
-        chunk(ev_completed_with_tokens(
-            "resp-compact",
-            /*total_tokens*/ 50,
-        )),
-    ];
-
-    let post_compact_continuation_chunks = vec![
-        chunk(ev_response_created("resp-post-compact")),
-        chunk(ev_message_item_added("msg-post-compact", "")),
-        chunk(ev_output_text_delta("resumed old task")),
-        chunk(ev_message_item_done("msg-post-compact", "resumed old task")),
-        chunk(ev_completed_with_tokens(
-            "resp-post-compact",
-            /*total_tokens*/ 60,
-        )),
+        gated_chunk(
+            compact_gate,
+            vec![
+                ev_message_item_done("msg-compact", "AUTO_COMPACT_SUMMARY"),
+                ev_completed_with_tokens("resp-compact", /*total_tokens*/ 50),
+            ],
+        ),
     ];
 
     let steered_follow_up_chunks = vec![
@@ -3153,7 +3307,6 @@ async fn steered_user_input_waits_for_model_continuation_after_mid_turn_compact(
         first_chunks,
         pre_compact_handoff_chunks(),
         compact_chunks,
-        post_compact_continuation_chunks,
         steered_follow_up_chunks,
     ])
     .await;
@@ -3172,31 +3325,26 @@ async fn steered_user_input_waits_for_model_continuation_after_mid_turn_compact(
         .codex;
 
     submit_user_input(&codex, "first prompt").await;
-    submit_user_input(&codex, "second prompt").await;
+    tokio::time::timeout(Duration::from_secs(10), server.wait_for_request_count(3))
+        .await
+        .expect("compaction request should begin");
+    steer_user_input(&codex, "second prompt").await;
+    release_compact.send(()).expect("finish compaction");
 
-    wait_for_agent_message(&codex, "resumed old task").await;
+    wait_for_agent_message(&codex, "processed steered prompt").await;
     wait_for_turn_complete(&codex).await;
 
     let requests = server.requests().await;
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 4);
 
-    let post_compact_body: Value = from_slice(&requests[3]).expect("parse post-compact request");
-    let steered_body: Value = from_slice(&requests[4]).expect("parse steered request");
-
-    let post_compact_user_texts = message_input_texts(&post_compact_body, "user");
-    assert!(
-        !post_compact_user_texts
-            .iter()
-            .any(|text| text == "second prompt"),
-        "steered input should stay pending until the model resumes after compaction"
-    );
+    let steered_body: Value = from_slice(&requests[3]).expect("parse post-compact request");
 
     let steered_user_texts = message_input_texts(&steered_body, "user");
     assert!(
         steered_user_texts
             .iter()
             .any(|text| text == "second prompt"),
-        "steered input should be recorded on the request after the post-compact continuation"
+        "steered input should be recorded on the first ordinary request after compaction"
     );
 
     server.shutdown().await;
@@ -3295,7 +3443,7 @@ async fn steered_user_input_follows_compact_when_only_the_steer_needs_follow_up(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steered_user_input_waits_when_tool_output_triggers_compact_before_next_request() {
+async fn steered_user_input_precedes_continuation_when_tool_output_triggers_compact() {
     let (gate_first_completed_tx, gate_first_completed_rx) = oneshot::channel();
 
     let large_output_command = if cfg!(windows) {
@@ -3334,18 +3482,6 @@ async fn steered_user_input_waits_when_tool_output_triggers_compact_before_next_
         )),
     ];
 
-    let post_compact_continuation_chunks = vec![
-        chunk(ev_response_created("resp-post-compact")),
-        chunk(ev_message_item_done(
-            "msg-post-compact",
-            "resumed after compacting tool output",
-        )),
-        chunk(ev_completed_with_tokens(
-            "resp-post-compact",
-            /*total_tokens*/ 60,
-        )),
-    ];
-
     let steered_follow_up_chunks = vec![
         chunk(ev_response_created("resp-steered")),
         chunk(ev_message_item_done(
@@ -3362,7 +3498,6 @@ async fn steered_user_input_waits_when_tool_output_triggers_compact_before_next_
         first_chunks,
         pre_compact_handoff_chunks(),
         compact_chunks,
-        post_compact_continuation_chunks,
         steered_follow_up_chunks,
     ])
     .await;
@@ -3381,18 +3516,25 @@ async fn steered_user_input_waits_when_tool_output_triggers_compact_before_next_
     let codex = test.codex.clone();
 
     submit_danger_full_access_user_turn(&test, "first prompt").await;
-    wait_for_event(&codex, |event| matches!(event, EventMsg::TurnStarted(_))).await;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&codex, |event| {
+            matches!(event, EventMsg::ExecCommandEnd(end)
+            if end.call_id == "call-1" && end.exit_code == 0 && end.aggregated_output.len() >= 4000)
+        }),
+    )
+    .await
+    .expect("the admitted command should complete before steering");
     steer_user_input(&codex, "second prompt").await;
     let _ = gate_first_completed_tx.send(());
 
     wait_for_turn_complete(&codex).await;
 
     let requests = server.requests().await;
-    assert_eq!(requests.len(), 5);
+    assert_eq!(requests.len(), 4);
 
     let compact_body: Value = from_slice(&requests[2]).expect("parse compact request");
-    let post_compact_body: Value = from_slice(&requests[3]).expect("parse post-compact request");
-    let steered_body: Value = from_slice(&requests[4]).expect("parse steered request");
+    let steered_body: Value = from_slice(&requests[3]).expect("parse post-compact request");
 
     let compact_user_texts = message_input_texts(&compact_body, "user");
     assert!(
@@ -3402,20 +3544,12 @@ async fn steered_user_input_waits_when_tool_output_triggers_compact_before_next_
         "steered input should not be included in the compaction request"
     );
 
-    let post_compact_user_texts = message_input_texts(&post_compact_body, "user");
-    assert!(
-        !post_compact_user_texts
-            .iter()
-            .any(|text| text == "second prompt"),
-        "steered input should stay pending until after the compacted continuation"
-    );
-
     let steered_user_texts = message_input_texts(&steered_body, "user");
     assert!(
         steered_user_texts
             .iter()
             .any(|text| text == "second prompt"),
-        "steered input should be recorded on the request after the post-compact continuation"
+        "steered input should be recorded on the first ordinary request after compaction"
     );
 
     server.shutdown().await;

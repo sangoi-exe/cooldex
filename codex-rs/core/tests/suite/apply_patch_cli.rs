@@ -22,12 +22,14 @@ use codex_exec_server::LOCAL_ENVIRONMENT_ID;
 use codex_exec_server::REMOTE_ENVIRONMENT_ID;
 use codex_exec_server::RemoveOptions;
 use codex_features::Feature;
+use codex_history::RolloutItem;
 #[cfg(unix)]
 use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Settings;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
 use codex_protocol::permissions::FileSystemSandboxEntry;
@@ -37,7 +39,6 @@ use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
-#[cfg(unix)]
 use codex_protocol::protocol::Op;
 #[cfg(unix)]
 use codex_protocol::protocol::ReviewDecision;
@@ -67,6 +68,8 @@ use core_test_support::skip_if_no_remote_env;
 use core_test_support::skip_if_remote;
 use core_test_support::skip_if_target_windows;
 use core_test_support::skip_if_wine_exec;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::TestCodexHarness;
 use core_test_support::test_codex::executor_path_uri;
@@ -78,6 +81,7 @@ use core_test_support::wait_for_event;
 use core_test_support::wait_for_event_with_timeout;
 use serde_json::json;
 use test_case::test_case;
+use tokio::sync::oneshot;
 use wiremock::Mock;
 use wiremock::Respond;
 use wiremock::ResponseTemplate;
@@ -1771,6 +1775,200 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
         harness.read_file_text("streamed.txt").await?,
         "hello\nworld\n"
     );
+    Ok(())
+}
+
+// Merge-safety anchor: a started tool call completes once before a steer, while explicit interruption still aborts it.
+#[test_case(false; "steer")]
+#[test_case(true; "explicit_interrupt")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn started_patch_arguments_finish_before_steer_unless_interrupted(
+    interrupt: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_remote!(
+        Ok(()),
+        "the patch effects are checked in a host-local temporary workspace"
+    );
+
+    let (release_patch, patch_gate) = oneshot::channel();
+    let patch = "*** Begin Patch\n*** Update File: active.txt\n@@\n-before\n+before\n+applied\n*** End Patch";
+    let stale_patch = "*** Begin Patch\n*** Add File: stale.txt\n+unexpected\n*** End Patch";
+    let (streaming, mut completions) = start_streaming_sse_server(vec![
+        vec![
+            StreamingSseChunk {
+                gate: None,
+                body: sse(vec![
+                    ev_response_created("patch-response"),
+                    json!({
+                        "type": "response.output_item.added",
+                        "item": {"type": "custom_tool_call", "call_id": "active-patch", "name": "apply_patch", "input": ""}
+                    }),
+                    json!({
+                        "type": "response.custom_tool_call_input.delta",
+                        "call_id": "active-patch",
+                        "delta": "*** Begin Patch\n*** Update File: active.txt\n@@\n-before\n+before\n",
+                    }),
+                ]),
+            },
+            StreamingSseChunk {
+                gate: Some(patch_gate),
+                body: sse(vec![
+                    json!({
+                        "type": "response.custom_tool_call_input.delta",
+                        "call_id": "active-patch",
+                        "delta": "+applied\n*** End Patch",
+                    }),
+                    ev_apply_patch_custom_tool_call("active-patch", patch),
+                    json!({
+                        "type": "response.output_item.added",
+                        "item": {"type": "custom_tool_call", "call_id": "stale-patch", "name": "apply_patch", "input": ""}
+                    }),
+                    ev_apply_patch_custom_tool_call("stale-patch", stale_patch),
+                    ev_completed("patch-response"),
+                ]),
+            },
+        ],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![ev_assistant_message("final", "Steer received."), ev_completed("follow-up")]),
+        }],
+    ])
+    .await;
+    let base_url = format!("{}/v1", streaming.uri());
+    let harness = apply_patch_harness_with(|builder| {
+        builder.with_config(move |config| {
+            config.model_provider.base_url = Some(base_url);
+            config.model_provider.supports_websockets = false;
+            config
+                .features
+                .enable(Feature::ApplyPatchStreamingEvents)
+                .unwrap();
+            config.features.enable(Feature::InstantInterrupt).unwrap();
+            config
+                .features
+                .disable(Feature::EnableRequestCompression)
+                .unwrap();
+        })
+    })
+    .await?;
+    harness.write_file("active.txt", "before\n").await?;
+    let codex = &harness.test().codex;
+    submit_without_wait(&harness, "Update active.txt.").await?;
+    tokio::time::timeout(Duration::from_secs(10), wait_for_event(codex, |event| {
+        matches!(event, EventMsg::PatchApplyUpdated(update)
+            if update.call_id == "active-patch" && update.changes.contains_key(&PathBuf::from("active.txt")))
+    })).await?;
+
+    if interrupt {
+        codex.submit(Op::Interrupt).await?;
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            wait_for_event(codex, |event| {
+                assert!(!matches!(
+                    event,
+                    EventMsg::PatchApplyBegin(_)
+                        | EventMsg::PatchApplyEnd(_)
+                        | EventMsg::TurnComplete(_)
+                ));
+                matches!(event, EventMsg::TurnAborted(_))
+            }),
+        )
+        .await?;
+        assert_eq!(harness.read_file_text("active.txt").await?, "before\n");
+        release_patch.send(()).expect("release aborted response");
+        let _ = tokio::time::timeout(Duration::from_secs(10), completions.remove(0)).await?;
+        codex.flush_rollout().await?;
+        let history = codex.load_history(/*include_archived*/ false).await?;
+        assert!(!history.items.iter().any(|item| matches!(item,
+            RolloutItem::ResponseItem(envelope) if matches!(&envelope.item,
+                ResponseItem::CustomToolCall { call_id, .. } | ResponseItem::CustomToolCallOutput { call_id, .. }
+                    if call_id == "active-patch" || call_id == "stale-patch"))));
+        assert!(!harness.path("stale.txt").exists());
+        codex.shutdown_and_wait().await?;
+        streaming.shutdown().await;
+        return Ok(());
+    }
+
+    let submission = codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Keep the completed patch, then change direction.".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    assert!(matches!(
+        submission,
+        codex_core::TurnInputSubmission::Steered { .. }
+    ));
+    assert_eq!(streaming.requests().await.len(), 1);
+    release_patch.send(()).expect("release started patch");
+    let mut begins = 0;
+    let mut ends = 0;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(codex, |event| {
+            match event {
+                EventMsg::PatchApplyBegin(begin) => {
+                    assert_eq!(begin.call_id, "active-patch");
+                    begins += 1;
+                }
+                EventMsg::PatchApplyEnd(end) => {
+                    assert_eq!(end.call_id, "active-patch");
+                    assert!(end.success, "real patch failed: {}", end.stderr);
+                    assert!(end.stdout.contains("Success. Updated the following files:"));
+                    ends += 1;
+                }
+                EventMsg::TurnAborted(_) | EventMsg::StreamError(_) => {
+                    panic!("turn did not finish normally: {event:?}")
+                }
+                EventMsg::TurnComplete(completed) => {
+                    assert!(
+                        completed.error.is_none(),
+                        "turn failed: {:?}",
+                        completed.error
+                    );
+                    return true;
+                }
+                _ => {}
+            }
+            false
+        }),
+    )
+    .await?;
+    assert_eq!((begins, ends), (1, 1));
+    assert_eq!(
+        harness.read_file_text("active.txt").await?,
+        "before\napplied\n"
+    );
+    assert!(!harness.path("stale.txt").exists());
+
+    let requests = streaming.requests().await;
+    assert_eq!(requests.len(), 2);
+    let follow_up: serde_json::Value = serde_json::from_slice(&requests[1])?;
+    let input = follow_up["input"].as_array().expect("follow-up input");
+    let call = input
+        .iter()
+        .position(|item| item["type"] == "custom_tool_call" && item["call_id"] == "active-patch")
+        .expect("completed call");
+    let outputs = input
+        .iter()
+        .enumerate()
+        .filter(|(_, item)| {
+            item["type"] == "custom_tool_call_output" && item["call_id"] == "active-patch"
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(outputs.len(), 1);
+    let (output, item) = outputs[0];
+    assert!(
+        item["output"]
+            .to_string()
+            .contains("Success. Updated the following files:")
+    );
+    let steer = input.iter().position(|item| item["role"] == "user" && item["content"] == json!([{"type": "input_text", "text": "Keep the completed patch, then change direction."}])).expect("steer");
+    assert!(call < output && output < steer);
+    assert!(!follow_up.to_string().contains("stale-patch"));
+    codex.shutdown_and_wait().await?;
+    streaming.shutdown().await;
     Ok(())
 }
 

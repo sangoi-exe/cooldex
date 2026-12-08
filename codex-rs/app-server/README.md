@@ -211,7 +211,9 @@ later. Existing trust decisions and permission checks for projects are unchanged
 <!-- Merge-safety anchor: async question answers retain their delivery source across both turn submission methods. -->
 # Asynchronous question answers
 
-A client answering a `request_user_input_async` question can set `inputSource: "asyncQuestionAnswer"` on `turn/start` or `turn/steer`. When a turn is active, the answer is accepted as human input without the answer itself interrupting the current model response. The response finishes and is recorded before the answer is included in the next ordinary model step of the same turn, even if there is no further tool call. An independent interrupt, cancellation, or failure can still prevent this.
+A client answering a `request_user_input_async` question can set `inputSource: "asyncQuestionAnswer"` on `turn/start` or `turn/steer`. During an active turn, ordinary human steers and tagged answers use the same FIFO delivery boundary. If an assistant message is streaming, Codex finishes and records that message first. If a tool call has already started producing arguments, Codex finishes the call and runs it once under the usual permission and execution rules. The actual tool result precedes the queued input. An unstarted action from the old response does not run ahead of that input. The next model step can take the queued input in the same turn; the client need not wait for the whole turn to end.
+
+Steering does not abort an admitted action. Use `turn/interrupt` to request an immediate stop instead. A provider error, explicit cancellation or tool failure can still prevent successful completion; Codex does not fabricate missing output. An acknowledgement of queued input is not proof that it has already been recorded in history.
 
 When idle, `turn/start` uses its ordinary start path; `turn/steer` still requires the expected active turn. Omit the field or use `null` for ordinary input; unknown values are rejected. This is a delivery hint, not proof of human authorization, a generic priority control, or turn or provider metadata. It has no effect on tool output.
 

@@ -336,26 +336,40 @@ impl InputQueue {
         .then(|| Arc::clone(&active_turn.turn_state))
     }
 
-    /// Signal once preempting user input is queued for this sampling request.
+    /// Wake the action-boundary scheduler for human input and retain the existing preemption signal for code-mode waits and non-human heartbeat input.
     pub(crate) async fn watch_user_input(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
         sub_id: &str,
-        interrupt: CancellationToken,
+        human_input: CancellationToken,
+        preempt: Option<CancellationToken>,
+        other_preempt: CancellationToken,
     ) -> Option<AbortOnDropHandle<()>> {
         let turn_state = self.turn_state_for_sub_id(active_turn, sub_id).await?;
         // Subscribe before inspecting the queue so an arrival cannot be missed.
         let mut activity = self.activity_tx.subscribe();
         Some(AbortOnDropHandle::new(tokio::spawn(async move {
             loop {
-                // Merge-safety anchor: async answers remain in the human FIFO without interrupting the current response; any ordinary steer still preempts.
-                if turn_state
-                    .lock()
-                    .await
-                    .pending_input
-                    .has_preempting_user_input()
+                let (has_human, has_other_preempt) = {
+                    let state = turn_state.lock().await;
+                    (
+                        state.pending_input.has_human_input(),
+                        state.pending_input.has_other_preempting_input(),
+                    )
+                };
+                // Merge-safety anchor: human inputs share the FIFO and wake a safe action boundary, not an in-progress provider item.
+                if has_human {
+                    human_input.cancel();
+                    if let Some(preempt) = &preempt {
+                        preempt.cancel();
+                    }
+                }
+                if has_other_preempt && let Some(preempt) = &preempt {
+                    preempt.cancel();
+                    other_preempt.cancel();
+                }
+                if human_input.is_cancelled() && (preempt.is_none() || other_preempt.is_cancelled())
                 {
-                    interrupt.cancel();
                     return;
                 }
                 if activity.changed().await.is_err() {
@@ -537,7 +551,7 @@ impl InputQueue {
         self.has_pending_mailbox_items().await
     }
 
-    pub(crate) async fn has_pending_async_question_answer(
+    pub(crate) async fn has_pending_human_input(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
         sub_id: &str,
@@ -546,20 +560,20 @@ impl InputQueue {
             return false;
         };
         let turn_state = turn_state.lock().await;
-        turn_state.pending_input.has_async_question_answer()
+        turn_state.pending_input.has_human_input()
     }
 }
 
 impl TurnInputQueue {
-    fn has_preempting_user_input(&self) -> bool {
+    fn has_human_input(&self) -> bool {
         self.items.iter().any(|input| {
-            matches!(input, TurnInput::UserInput { metadata, .. } if metadata.input_source != Some(TurnInputSource::AsyncQuestionAnswer))
+            matches!(input, TurnInput::UserInput { metadata, .. } if metadata.origin.is_user())
         })
     }
 
-    fn has_async_question_answer(&self) -> bool {
+    fn has_other_preempting_input(&self) -> bool {
         self.items.iter().any(|input| {
-            matches!(input, TurnInput::UserInput { metadata, .. } if metadata.input_source == Some(TurnInputSource::AsyncQuestionAnswer))
+            matches!(input, TurnInput::UserInput { metadata, .. } if !metadata.origin.is_user() && metadata.input_source != Some(TurnInputSource::AsyncQuestionAnswer))
         })
     }
 
@@ -690,7 +704,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn async_answer_notifies_without_preempting_but_later_steer_does() {
+    async fn async_answer_and_manual_steer_remain_in_the_human_fifo() {
         let input_queue = InputQueue::new();
         let turn_state = Mutex::new(TurnState::default());
         let (mut activity_rx, _) = input_queue.subscribe_activity(Some(&turn_state)).await;
@@ -713,8 +727,8 @@ mod tests {
         assert_eq!(*activity_rx.borrow_and_update(), InputQueueActivity::Steer);
         {
             let state = turn_state.lock().await;
-            assert!(state.pending_input.has_async_question_answer());
-            assert!(!state.pending_input.has_preempting_user_input());
+            assert!(state.pending_input.has_human_input());
+            assert!(!state.pending_input.has_other_preempting_input());
         }
 
         let steer = user_input(None);
@@ -723,19 +737,36 @@ mod tests {
             .await;
         activity_rx.changed().await.expect("steer update");
         assert_eq!(*activity_rx.borrow_and_update(), InputQueueActivity::Steer);
-        assert!(
-            turn_state
-                .lock()
-                .await
-                .pending_input
-                .has_preempting_user_input()
-        );
+        assert!(turn_state.lock().await.pending_input.has_human_input());
         assert_eq!(
             input_queue
                 .take_pending_input_for_turn_state(&turn_state)
                 .await,
             vec![answer, steer]
         );
+    }
+
+    #[test]
+    fn heartbeat_and_non_user_items_are_not_human_steering() {
+        let queue = TurnInputQueue {
+            items: vec![
+                TurnInput::ResponseItem(ResponseItem::Other.into()),
+                TurnInput::UserInput {
+                    content: vec![UserInput::Text {
+                        text: "heartbeat".to_string(),
+                        text_elements: Vec::new(),
+                    }],
+                    client_id: None,
+                    metadata: UserInputMetadata {
+                        origin: codex_history::UserInputOrigin::Heartbeat,
+                        ..Default::default()
+                    },
+                },
+            ],
+            ..Default::default()
+        };
+        assert!(!queue.has_human_input());
+        assert!(queue.has_other_preempting_input());
     }
 
     #[tokio::test]

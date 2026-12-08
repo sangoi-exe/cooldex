@@ -20,6 +20,7 @@ use codex_protocol::protocol::StreamErrorEvent;
 use codex_protocol::protocol::WarningEvent;
 use http::StatusCode;
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 use tracing::warn;
 
 const LONG_RETRY_WAIT: Duration = Duration::from_secs(10);
@@ -60,6 +61,61 @@ pub(crate) async fn handle_response_stream_error(
     step_context: &StepContext,
     request: ResponsesStreamRequest,
 ) -> Result<(), CodexErr> {
+    handle_response_stream_error_inner(
+        retry_state,
+        max_retries,
+        err,
+        client_session,
+        sess,
+        step_context,
+        request,
+        None,
+    )
+    .await
+    .map(|_| ())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SamplingRetry {
+    Retry,
+    YieldForHuman,
+}
+
+pub(crate) async fn handle_sampling_stream_error(
+    retry_state: &mut ResponsesStreamRetryState,
+    max_retries: u64,
+    err: CodexErr,
+    client_session: &mut ModelClientSession,
+    sess: &Session,
+    step_context: &StepContext,
+    human_input: &CancellationToken,
+) -> Result<SamplingRetry, CodexErr> {
+    handle_response_stream_error_inner(
+        retry_state,
+        max_retries,
+        err,
+        client_session,
+        sess,
+        step_context,
+        ResponsesStreamRequest::Sampling,
+        Some(human_input),
+    )
+    .await
+}
+
+/// Classify and report an error before allowing human input to end a local retry wait.
+#[allow(clippy::too_many_arguments)]
+#[tracing::instrument(level = "trace", skip_all, fields(request = ?request))]
+async fn handle_response_stream_error_inner(
+    retry_state: &mut ResponsesStreamRetryState,
+    max_retries: u64,
+    err: CodexErr,
+    client_session: &mut ModelClientSession,
+    sess: &Session,
+    step_context: &StepContext,
+    request: ResponsesStreamRequest,
+    human_input: Option<&CancellationToken>,
+) -> Result<SamplingRetry, CodexErr> {
     let turn_context = &step_context.turn;
     if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
@@ -107,11 +163,14 @@ pub(crate) async fn handle_response_stream_error(
             .await;
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         codex_client::record_retry!(retry_state.connection_retries, retry_delay, operation);
-        tokio::time::sleep(retry_delay).await;
+        let retry_at = Instant::now() + retry_delay;
+        if !wait_for_retry(retry_at, human_input.filter(|_| retry_after.is_none())).await {
+            return Ok(SamplingRetry::YieldForHuman);
+        }
         retry_state.connection_retry_delay = retry_delay
             .saturating_mul(2)
             .min(MAX_CONNECTION_RETRY_DELAY);
-        return Ok(());
+        return Ok(SamplingRetry::Retry);
     }
 
     if retry_state.retries >= max_retries
@@ -132,7 +191,7 @@ pub(crate) async fn handle_response_stream_error(
         )
         .await;
         retry_state.retries = 0;
-        return Ok(());
+        return Ok(SamplingRetry::Retry);
     }
 
     if retry_state.retries < max_retries {
@@ -168,11 +227,28 @@ pub(crate) async fn handle_response_stream_error(
         let retry_at = retry_after.map(RetryAfter::deadline).unwrap_or(now + delay);
         let delay = retry_at.saturating_duration_since(now);
         codex_client::record_retry!(retry_count, delay, operation);
-        tokio::time::sleep_until(retry_at).await;
-        return Ok(());
+        return Ok(
+            if wait_for_retry(retry_at, human_input.filter(|_| retry_after.is_none())).await {
+                SamplingRetry::Retry
+            } else {
+                SamplingRetry::YieldForHuman
+            },
+        );
     }
 
     Err(err)
+}
+
+async fn wait_for_retry(retry_at: Instant, human_input: Option<&CancellationToken>) -> bool {
+    if let Some(human_input) = human_input {
+        tokio::select! {
+            _ = human_input.cancelled() => false,
+            _ = tokio::time::sleep_until(retry_at) => true,
+        }
+    } else {
+        tokio::time::sleep_until(retry_at).await;
+        true
+    }
 }
 
 fn should_report_first_websocket_retry(
