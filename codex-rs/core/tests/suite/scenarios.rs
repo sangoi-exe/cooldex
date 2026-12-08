@@ -2837,7 +2837,7 @@ async fn astra_continues_after_a_started_message_before_steering() -> Result<()>
         &entries,
         &ContextSnapshotOptions::default().rewrite_known_segments(),
     );
-    insta::assert_snapshot!("astra_input_interrupts_response", snapshot);
+    insta::assert_snapshot!("astra_steer_after_started_message", snapshot);
     reloaded.codex.shutdown_and_wait().await?;
     streaming.shutdown().await;
     Ok(())

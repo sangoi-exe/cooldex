@@ -2907,7 +2907,7 @@ async fn user_input_follows_started_reasoning_before_later_actions() {
     assert!(!second.to_string().contains("call-stale"));
     assert!(!second.to_string().contains("stale answer"));
     assert_two_responses_input_snapshot(
-        "pending_input_user_input_no_preempt_after_reasoning",
+        "pending_input_steer_after_started_reasoning",
         &requests,
     );
 
