@@ -624,10 +624,8 @@ mod image_tests {
     #[test]
     fn cancelled_image_keeps_shared_worker_busy_until_backend_returns() {
         let (requests, receiver) = mpsc::channel();
-        let mut worker = ClipboardWorker {
-            requests: Some(requests),
-            ..Default::default()
-        };
+        let mut worker = ClipboardWorker::default();
+        worker.requests = Some(requests);
         let frames = FrameRequester::test_dummy();
         let job = worker.read_image(frames.clone()).unwrap().unwrap();
         let Request::ReadImage { cancel, done, .. } = receiver.try_recv().unwrap() else {
