@@ -68,6 +68,7 @@ pub(crate) struct FooterProps {
     pub(crate) esc_backtrack_hint: bool,
     pub(crate) is_task_running: bool,
     pub(crate) queue_submissions: bool,
+    #[cfg(test)]
     pub(crate) is_wsl: bool,
     /// Which key the user must press again to quit.
     ///
@@ -98,6 +99,7 @@ const FOOTER_CONTEXT_GAP_COLS: u16 = 1;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) struct FooterKeyHints {
+    pub(crate) paste_image: Option<ShortcutHint>,
     pub(crate) agents: Option<ShortcutHint>,
     pub(crate) toggle_shortcuts: Option<ShortcutHint>,
     pub(crate) queue: Option<ShortcutHint>,
@@ -117,6 +119,7 @@ impl FooterKeyHints {
     #[cfg(test)]
     pub(crate) fn default_bindings() -> Self {
         Self {
+            paste_image: Some(key_hint::ctrl(KeyCode::Char('v')).into()),
             agents: None,
             toggle_shortcuts: Some(key_hint::plain(KeyCode::Char('?')).into()),
             queue: Some(key_hint::plain(KeyCode::Tab).into()),

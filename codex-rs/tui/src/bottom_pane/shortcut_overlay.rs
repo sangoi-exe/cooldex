@@ -34,14 +34,7 @@ pub(super) fn lines(props: &FooterProps, width: u16) -> Vec<Line<'static>> {
         ],
     };
     compose.push(hints.insert_newline, "New line");
-    compose.entries.push(Shortcut::new(
-        if props.is_wsl {
-            key_hint::ctrl_alt(KeyCode::Char('v'))
-        } else {
-            key_hint::ctrl(KeyCode::Char('v'))
-        },
-        "Paste image",
-    ));
+    compose.push(hints.paste_image, "Paste image");
     compose.push(hints.external_editor, "External editor");
     compose.push(hints.history_search, "Search history");
     if let Some(key) = hints.edit_previous {

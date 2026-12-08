@@ -14,6 +14,7 @@
 //! search, or blocking view. The app reads clipboard text asynchronously and delivers a normal
 //! paste only while the same thread, draft, and cursor remain eligible. Intervening input or focus
 //! loss cancels the pending paste; a late clipboard result cannot overwrite newer input.
+//! Pending WSL images preserve their original insertion target across disjoint edits and block submission.
 //! The live voice strip renders after effort ignition, followed by the Astra sparkle when eligible.
 //! Owned transcripts keep persistent status below the composer and hints on a separate final row.
 //! Shortcut help expands above the composer, with its close hint replacing the final shortcuts row
@@ -160,8 +161,6 @@
 //! their original image paths, mention targets, and collapsed-paste contents. Pasted objects receive
 //! fresh identities and labels, including in Replace mode, where Backspace removes them atomically.
 //!
-//! The numeric auto-submit path used by the slash popup performs the same pending-paste expansion
-//! and attachment pruning, and clears pending paste state on success.
 //! Slash commands with arguments (like `/rename`) reuse the same preparation path so
 //! pasted content and text elements are preserved when extracting args.
 //! Commands requiring dispatch validation retain their draft and defer busy-state checks to
@@ -403,6 +402,7 @@ mod composer_layout;
 mod draft_state;
 mod footer_state;
 mod history_search;
+mod image_paste;
 mod inline_input;
 mod mouse;
 pub(crate) use mouse::ClipboardPasteTarget;
@@ -786,6 +786,7 @@ impl ChatComposer {
             command_center_enabled: false,
             agents_command_hidden: false,
             footer: Box::new(FooterState {
+                image_paste_keymap: default_keymap.clone(),
                 quit_shortcut_expires_at: None,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 esc_backtrack_hint: false,
@@ -1106,6 +1107,7 @@ impl ChatComposer {
     /// the same snapshot's editor bindings so a live remap cannot leave submit
     /// keys updated while cursor/editing keys still use old defaults.
     pub(crate) fn set_keymap_bindings(&mut self, keymap: &RuntimeKeymap) {
+        self.footer.image_paste_keymap = keymap.clone();
         self.submit_keys = keymap.composer.submit.clone();
         self.queue_keys = keymap.composer.queue.clone();
         self.toggle_shortcuts_keys = keymap.composer.toggle_shortcuts.clone();
@@ -1923,11 +1925,15 @@ impl ChatComposer {
 
     /// Insert an attachment placeholder and track it for the next submission.
     pub fn attach_image(&mut self, path: PathBuf) {
+        self.attach_image_at(path, self.draft.textarea.edit_target());
+    }
+
+    fn attach_image_at(&mut self, path: PathBuf, target: super::textarea::EditTarget) {
         self.dismiss_sparkle();
         let started_vim_edit = self.begin_direct_vim_edit();
         let elements_before = self.draft.textarea.element_payloads();
         self.attachments
-            .attach_image(&mut self.draft.textarea, path);
+            .attach_image(&mut self.draft.textarea, path, target);
         self.reconcile_deleted_elements(elements_before);
         if started_vim_edit {
             self.finish_vim_edit();
@@ -3265,6 +3271,10 @@ impl ChatComposer {
             return (InputResult::None, true);
         }
 
+        if self.guard_pending_image() {
+            return (InputResult::None, true);
+        }
+
         if let Some(result) = self.handle_parent_owned_submission() {
             return result;
         }
@@ -3909,6 +3919,11 @@ impl ChatComposer {
         if self.config.shell_commands_enabled
             && !self.draft.is_bash_mode
             && self.draft.textarea.text().starts_with('!')
+            && self
+                .draft
+                .textarea
+                .pending_image_target()
+                .is_none_or(|target| target.start() != 0)
         {
             self.draft.textarea.absorb_prompt_prefix(/*prefix_len*/ 1);
             self.draft.is_bash_mode = true;
@@ -3960,6 +3975,7 @@ impl ChatComposer {
         if key_event.kind == KeyEventKind::Press
             && self.footer.hint_override.is_none()
             && self.toggle_shortcuts_keys.is_pressed(*key_event)
+            && self.draft.textarea.pending_image_target().is_none()
             && self.is_empty()
             && !self.is_in_paste_burst()
         {

@@ -28,10 +28,13 @@ impl App {
                 {
                     return;
                 }
-                // Finish paste before the next key, but never wait on the copy worker's lock.
+                // Merge-safety anchor: image reads share the existing copy/text/PRIMARY arbitration.
                 if tui.clipboard.is_busy() || self.pending_right_click_paste.is_some() {
                     self.chat_widget
                         .add_info_message("Clipboard busy; try again".into(), /*hint*/ None);
+                } else if crate::clipboard_copy::is_wsl_session() {
+                    self.chat_widget
+                        .start_image_paste(|frames| tui.clipboard.read_image(frames));
                 } else {
                     match self.chat_widget.paste_image() {
                         Ok(()) => {}
@@ -83,6 +86,8 @@ impl App {
                 self.backtrack.select_exit_key = pending_exit_key;
             }
         }
+        self.chat_widget
+            .finish_image_paste(event, self.overlay.is_none());
         if !current || matches!(event, TuiEvent::FocusLost | TuiEvent::Resume) {
             self.transcript_view.cancel_primary();
             self.chat_widget.cancel_composer_primary();

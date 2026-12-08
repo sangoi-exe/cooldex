@@ -4,7 +4,8 @@
 //! latest selection publication and one PRIMARY read can wait, with publication ordered
 //! first. Their UI owners cancel by dropping their scopes. Once delivery starts it must
 //! finish. Text reads have the same budget for the whole operation; late results are
-//! discarded. Terminal escape sequences are emitted by the UI.
+//! discarded. Image reads share the same arbitration and remain busy until the native call
+//! actually returns, even if their draft cancels. Terminal escape sequences are emitted by the UI.
 
 use super::ClipboardLease;
 use super::CopyFormat;
@@ -109,6 +110,12 @@ enum Request {
         deadline: Instant,
         response: mpsc::Sender<Result<String, String>>,
     },
+    ReadImage {
+        deadline: Instant,
+        cancel: tokio_util::sync::CancellationToken,
+        response: mpsc::Sender<crate::clipboard_paste::image_job::Progress>,
+        done: mpsc::Sender<()>,
+    },
 }
 
 struct PendingRead {
@@ -150,11 +157,13 @@ pub(crate) struct ClipboardWorker {
     primary: Option<(Arc<str>, Weak<()>)>,
     pending_read: Option<PendingRead>,
     read_result: Option<(Instant, Weak<()>, Result<String, String>)>,
+    pending_image: Option<mpsc::Receiver<()>>,
 }
 
 impl ClipboardWorker {
     pub(crate) fn is_busy(&self) -> bool {
         self.pending.is_some()
+            || self.pending_image.is_some()
             || self
                 .pending_read
                 .as_ref()
@@ -245,6 +254,33 @@ impl ClipboardWorker {
             .ok_or("clipboard worker stopped")?
             .send(Request::WarmTextReader)
             .map_err(|_| "clipboard worker stopped".to_string())
+    }
+
+    /// Merge-safety anchor: image reads use the same worker as copy, text, and PRIMARY and never queue behind them.
+    pub(crate) fn read_image(
+        &mut self,
+        frames: FrameRequester,
+    ) -> Result<Option<crate::clipboard_paste::image_job::ImageJob>, String> {
+        if self.is_busy() {
+            return Ok(None);
+        }
+        self.ensure_started(frames.clone())?;
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        let (job, response) = crate::clipboard_paste::image_job::ImageJob::new(deadline);
+        let (done, running) = mpsc::channel();
+        self.requests
+            .as_ref()
+            .ok_or("clipboard worker stopped")?
+            .send(Request::ReadImage {
+                deadline,
+                cancel: job.cancel.clone(),
+                response,
+                done,
+            })
+            .map_err(|_| "clipboard worker stopped".to_string())?;
+        self.pending_image = Some(running);
+        frames.schedule_frame_in(SETUP_TIMEOUT);
+        Ok(Some(job))
     }
 
     fn ensure_started(&mut self, frames: FrameRequester) -> Result<(), String> {
@@ -432,6 +468,17 @@ impl ClipboardWorker {
                             frames.schedule_frame();
                             continue;
                         }
+                        Request::ReadImage {
+                            deadline,
+                            cancel,
+                            response,
+                            done,
+                        } => {
+                            crate::clipboard_paste::image_job::read(deadline, &cancel, response);
+                            drop(done);
+                            frames.schedule_frame();
+                            continue;
+                        }
                     };
                     let result = outcome.map(|outcome| outcome.store(&mut lease));
                     if outgoing
@@ -465,6 +512,13 @@ impl ClipboardWorker {
         &mut self,
         write_osc52: impl FnOnce(&str) -> Result<(), String>,
     ) -> Option<&(u64, CopyResult)> {
+        if self
+            .pending_image
+            .as_ref()
+            .is_some_and(|done| !matches!(done.try_recv(), Err(mpsc::TryRecvError::Empty)))
+        {
+            self.pending_image = None;
+        }
         if let Some(read) = &mut self.pending_read {
             if read.owner.strong_count() == 0 {
                 read.expired = true;
@@ -562,3 +616,39 @@ impl Drop for ClipboardWorker {
 #[cfg(test)]
 #[path = "worker_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+
+    #[test]
+    fn cancelled_image_keeps_shared_worker_busy_until_backend_returns() {
+        let (requests, receiver) = mpsc::channel();
+        let mut worker = ClipboardWorker {
+            requests: Some(requests),
+            ..Default::default()
+        };
+        let frames = FrameRequester::test_dummy();
+        let job = worker.read_image(frames.clone()).unwrap().unwrap();
+        let Request::ReadImage { cancel, done, .. } = receiver.try_recv().unwrap() else {
+            panic!("expected image request");
+        };
+        assert!(worker.is_busy());
+        assert!(
+            worker
+                .read_text(PasteSource::Clipboard, frames.clone())
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            worker.copy("copy".into(), CopyFormat::PlainText, frames),
+            Ok(CopyStatus::Busy)
+        );
+        drop(job);
+        assert!(cancel.is_cancelled());
+        assert!(worker.is_busy());
+        drop(done);
+        worker.poll_with(|_| Ok(()));
+        assert!(!worker.is_busy());
+    }
+}

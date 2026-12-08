@@ -77,10 +77,15 @@ impl AttachmentState {
         self.relabel_local_images(textarea);
     }
 
-    pub(super) fn attach_image(&mut self, textarea: &mut TextArea, path: PathBuf) {
+    pub(super) fn attach_image(
+        &mut self,
+        textarea: &mut TextArea,
+        path: PathBuf,
+        target: crate::bottom_pane::textarea::EditTarget,
+    ) {
         let image_number = self.remote_image_urls.len() + self.local_images.len() + 1;
         let placeholder = local_image_label_text(image_number);
-        textarea.insert_element(&placeholder);
+        textarea.insert_image_at(target, &placeholder);
         self.local_images
             .push(LocalImageAttachment { placeholder, path });
     }

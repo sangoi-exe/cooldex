@@ -127,10 +127,30 @@ impl super::ChatComposer {
             is_task_running: self.is_task_running,
             queue_submissions: self.queue_submissions,
             quit_shortcut_key: self.footer.quit_shortcut_key,
+            #[cfg(test)]
             is_wsl,
             status_line_value: self.footer.status_line_value.clone(),
             status_line_enabled: self.footer.status_line_enabled,
             key_hints: FooterKeyHints {
+                paste_image: {
+                    #[cfg(test)]
+                    let host = if self.shortcut_overlay_wsl_override == Some(true) {
+                        Some(crate::tui::VscodeDetection::Other)
+                    } else {
+                        is_wsl.then(crate::tui::detect_vscode_terminal)
+                    };
+                    #[cfg(not(test))]
+                    let host = is_wsl.then(crate::tui::detect_vscode_terminal);
+                    let key = crate::clipboard_paste::image_paste_shortcut_for(host);
+                    let (code, modifiers) = key.parts();
+                    self.footer
+                        .image_paste_keymap
+                        .allows_image_paste(
+                            crossterm::event::KeyEvent::new(code, modifiers),
+                            self.keymap_contexts(),
+                        )
+                        .then_some(key.into())
+                },
                 agents: self
                     .agents_navigation_available()
                     .then_some(key_hint::plain(KeyCode::Left).into()),
@@ -368,6 +388,7 @@ impl super::ChatComposer {
 }
 
 pub(super) struct FooterState {
+    pub(super) image_paste_keymap: crate::keymap::RuntimeKeymap,
     pub(super) quit_shortcut_expires_at: Option<Instant>,
     pub(super) quit_shortcut_key: KeyBinding,
     pub(super) esc_backtrack_hint: bool,

@@ -646,6 +646,18 @@ macro_rules! default_bindings {
 }
 
 impl RuntimeKeymap {
+    /// Merge-safety anchor: image paste yields to active bindings and chord prefixes, including Vim overrides.
+    pub(crate) fn allows_image_paste(&self, event: KeyEvent, contexts: KeymapContextSet) -> bool {
+        let contexts = contexts
+            .with(KeymapContext::Global)
+            .with(KeymapContext::Chat);
+        !runtime_action_bindings(self)
+            .any(|action| contexts.contains_action(action.id) && action.bindings.is_pressed(event))
+            && !self.chords.bindings.iter().any(|binding| {
+                contexts.contains_action(binding.action)
+                    && chord_stroke_matches(binding.chord.prefix, event)
+            })
+    }
     /// Return built-in defaults.
     ///
     /// This is a convenience for tests and bootstrapping UI state before user
@@ -2909,6 +2921,32 @@ mod tests {
         let err = RuntimeKeymap::from_config(keymap).expect_err("expected conflict");
         assert!(err.contains(first));
         assert!(err.contains(second));
+    }
+
+    #[test]
+    fn alt_image_paste_yields_only_to_active_bindings_and_chords() {
+        let event = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        let composer = KeymapContextSet::new(KeymapContext::Composer).with(KeymapContext::Editor);
+        let mut config = TuiKeymap::default();
+        config.pager.page_up = Some(one("alt-v"));
+        let keymap = RuntimeKeymap::from_config(&config).unwrap();
+        assert!(keymap.allows_image_paste(event, composer));
+
+        config.composer.queue = Some(one("alt-v q"));
+        let keymap = RuntimeKeymap::from_config(&config).unwrap();
+        assert!(!keymap.allows_image_paste(event, composer));
+
+        let mut config = TuiKeymap::default();
+        config.vim_normal.move_left = Some(one("alt-v"));
+        let keymap = RuntimeKeymap::from_config(&config).unwrap();
+        assert!(keymap.allows_image_paste(event, composer));
+        assert!(!keymap.allows_image_paste(event, composer.with(KeymapContext::VimNormal)));
+
+        config.vim_normal.move_left = Some(one("ctrl-v"));
+        let keymap = RuntimeKeymap::from_config(&config).unwrap();
+        let ctrl_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::CONTROL);
+        assert!(keymap.allows_image_paste(ctrl_v, composer));
+        assert!(!keymap.allows_image_paste(ctrl_v, composer.with(KeymapContext::VimNormal)));
     }
 
     #[test]

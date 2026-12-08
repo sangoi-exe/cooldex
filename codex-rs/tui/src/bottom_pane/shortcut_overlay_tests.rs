@@ -69,6 +69,7 @@ fn shortcut_overlay_uses_runtime_bindings_and_wsl_paste() {
     let mut props = props();
     props.is_task_running = false;
     props.is_wsl = true;
+    props.key_hints.paste_image = Some(key_hint::ctrl_alt(KeyCode::Char('v')).into());
     props.esc_backtrack_hint = true;
     props.key_hints.external_editor = Some(ShortcutHint::Chord {
         prefix: key_hint::ctrl(KeyCode::Char('x')),
@@ -97,4 +98,15 @@ fn shortcut_overlay_clipping_preserves_customization_in_small_areas() {
         /*height*/ Some(1),
         &props(),
     );
+}
+
+#[test]
+fn image_hint_can_be_hidden_when_alt_v_is_owned_by_a_binding() {
+    let mut props = props();
+    props.key_hints.paste_image = Some(key_hint::alt(KeyCode::Char('v')).into());
+    let shown = ratatui::text::Text::from(lines(&props, 80)).to_string();
+    assert!(shown.contains("Paste image"));
+    props.key_hints.paste_image = None;
+    let hidden = ratatui::text::Text::from(lines(&props, 80)).to_string();
+    assert!(!hidden.contains("Paste image"));
 }

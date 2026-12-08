@@ -1,10 +1,51 @@
-//! Read clipboard images and text on the TUI host. Text reads run on the clipboard worker.
+//! Read clipboard images and text on the TUI host. WSL image and text reads use the shared worker.
 
+pub(crate) mod image_job;
 pub(crate) mod text;
+#[cfg(target_os = "linux")]
+mod wsl_image;
 
 use std::path::Path;
 use std::path::PathBuf;
 use tempfile::Builder;
+
+const MAX_PASTED_IMAGE_BYTES: u64 = 1024 * 1024 * 1024;
+
+/// The displayed WSL shortcut avoids Windows VS Code's Ctrl+Alt/AltGr interception.
+pub(crate) fn image_paste_shortcut_for(
+    wsl_host: Option<crate::tui::VscodeDetection>,
+) -> crate::key_hint::KeyBinding {
+    use crate::key_hint;
+    use crate::tui::VscodeDetection;
+    use crossterm::event::KeyCode;
+    let key = KeyCode::Char('v');
+    match wsl_host {
+        None => key_hint::ctrl(key),
+        Some(VscodeDetection::Other) => key_hint::ctrl_alt(key),
+        Some(VscodeDetection::VsCode | VscodeDetection::Unknown) => key_hint::alt(key),
+    }
+}
+
+#[cfg(test)]
+mod image_shortcut_tests {
+    use super::*;
+    use crate::key_hint;
+    use crate::tui::VscodeDetection;
+    use crossterm::event::KeyCode;
+
+    #[test]
+    fn image_shortcut_matches_terminal_probe() {
+        let key = KeyCode::Char('v');
+        for (host, expected) in [
+            (None, key_hint::ctrl(key)),
+            (Some(VscodeDetection::Other), key_hint::ctrl_alt(key)),
+            (Some(VscodeDetection::VsCode), key_hint::alt(key)),
+            (Some(VscodeDetection::Unknown), key_hint::alt(key)),
+        ] {
+            assert_eq!(image_paste_shortcut_for(host), expected);
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub enum PasteImageError {
@@ -12,6 +53,8 @@ pub enum PasteImageError {
     NoImage(String),
     EncodeFailed(String),
     IoError(String),
+    TimedOut,
+    Cancelled,
 }
 
 impl std::fmt::Display for PasteImageError {
@@ -21,10 +64,18 @@ impl std::fmt::Display for PasteImageError {
             PasteImageError::NoImage(msg) => write!(f, "no image on clipboard: {msg}"),
             PasteImageError::EncodeFailed(msg) => write!(f, "could not encode image: {msg}"),
             PasteImageError::IoError(msg) => write!(f, "io error: {msg}"),
+            PasteImageError::TimedOut => write!(f, "clipboard image read timed out"),
+            PasteImageError::Cancelled => write!(f, "clipboard image paste cancelled"),
         }
     }
 }
 impl std::error::Error for PasteImageError {}
+
+impl From<std::io::Error> for PasteImageError {
+    fn from(error: std::io::Error) -> Self {
+        Self::IoError(error.to_string())
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EncodedImageFormat {
@@ -127,113 +178,73 @@ pub fn paste_image_as_png() -> Result<(Vec<u8>, PastedImageInfo), PasteImageErro
 /// Convenience: write to a temp file and return its path + info.
 #[cfg(not(target_os = "android"))]
 pub fn paste_image_to_temp_png() -> Result<(PathBuf, PastedImageInfo), PasteImageError> {
-    // First attempt: read image from system clipboard via arboard (native paths or image data).
-    match paste_image_as_png() {
-        Ok((png, info)) => {
-            // Create a unique temporary file with a .png suffix to avoid collisions.
-            let tmp = Builder::new()
-                .prefix("codex-clipboard-")
-                .suffix(".png")
-                .tempfile()
-                .map_err(|e| PasteImageError::IoError(e.to_string()))?;
-            std::fs::write(tmp.path(), &png)
-                .map_err(|e| PasteImageError::IoError(e.to_string()))?;
-            // Persist the file (so it remains after the handle is dropped) and return its PathBuf.
-            let (_file, path) = tmp
-                .keep()
-                .map_err(|e| PasteImageError::IoError(e.error.to_string()))?;
-            Ok((path, info))
-        }
-        Err(e) => {
-            #[cfg(target_os = "linux")]
-            {
-                try_wsl_clipboard_fallback(&e).or(Err(e))
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                Err(e)
-            }
-        }
-    }
+    let (png, info) = paste_image_as_png()?;
+    let tmp = Builder::new()
+        .prefix("codex-clipboard-")
+        .suffix(".png")
+        .tempfile()
+        .map_err(|e| PasteImageError::IoError(e.to_string()))?;
+    std::fs::write(tmp.path(), &png).map_err(|e| PasteImageError::IoError(e.to_string()))?;
+    // Accepted images retain their established path lifetime.
+    let (_file, path) = tmp
+        .keep()
+        .map_err(|e| PasteImageError::IoError(e.error.to_string()))?;
+    Ok((path, info))
 }
 
-/// Attempt WSL fallback for clipboard image paste.
-///
-/// If clipboard is unavailable (common under WSL because arboard cannot access
-/// the Windows clipboard), attempt a WSL fallback that calls PowerShell on the
-/// Windows side to write the clipboard image to a temporary file, then return
-/// the corresponding WSL path.
+/// Read PNG bytes directly from Windows without creating a Windows temporary file.
 #[cfg(target_os = "linux")]
 fn try_wsl_clipboard_fallback(
-    error: &PasteImageError,
-) -> Result<(PathBuf, PastedImageInfo), PasteImageError> {
+    error: PasteImageError,
+    deadline: std::time::Instant,
+    cancel: &tokio_util::sync::CancellationToken,
+) -> Result<(Vec<u8>, PastedImageInfo), PasteImageError> {
     use PasteImageError::ClipboardUnavailable;
     use PasteImageError::NoImage;
 
     if !is_probably_wsl() || !matches!(error, ClipboardUnavailable(_) | NoImage(_)) {
-        return Err(error.clone());
+        return Err(error);
     }
+    // Merge-safety anchor: WSL helper discovery uses the trusted system-command owner, not ambient PATH.
+    let bytes = wsl_image::read(deadline, cancel)?.ok_or(error)?;
+    wsl_png(bytes)
+}
 
-    tracing::debug!("attempting Windows PowerShell clipboard fallback");
-    let Some(win_path) = try_dump_windows_clipboard_image() else {
-        return Err(error.clone());
-    };
-
-    tracing::debug!("powershell produced path: {}", win_path);
-    let Some(mapped_path) = convert_windows_path_to_wsl(&win_path) else {
-        return Err(error.clone());
-    };
-
-    let Ok((w, h)) = image::image_dimensions(&mapped_path) else {
-        return Err(error.clone());
-    };
-
-    // Return the mapped path directly without copying.
-    // The file will be read and base64-encoded during serialization.
+#[cfg(target_os = "linux")]
+fn wsl_png(bytes: Vec<u8>) -> Result<(Vec<u8>, PastedImageInfo), PasteImageError> {
+    let (width, height) =
+        image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
+            .into_dimensions()
+            .map_err(|error| PasteImageError::IoError(error.to_string()))?;
     Ok((
-        mapped_path,
+        bytes,
         PastedImageInfo {
-            width: w,
-            height: h,
+            width,
+            height,
             encoded_format: EncodedImageFormat::Png,
         },
     ))
 }
 
-/// Try to call a Windows PowerShell command (several common names) to save the
-/// clipboard image to a temporary PNG and return the Windows path to that file.
-/// Returns None if no command succeeded or no image was present.
-#[cfg(target_os = "linux")]
-fn try_dump_windows_clipboard_image() -> Option<String> {
-    // Powershell script: save image from clipboard to a temp png and print the path.
-    // Force UTF-8 output to avoid encoding issues between powershell.exe (UTF-16LE default)
-    // and pwsh (UTF-8 default).
-    let script = r#"[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; $img = Get-Clipboard -Format Image; if ($img -ne $null) { $p=[System.IO.Path]::GetTempFileName(); $p = [System.IO.Path]::ChangeExtension($p,'png'); $img.Save($p,[System.Drawing.Imaging.ImageFormat]::Png); Write-Output $p } else { exit 1 }"#;
+#[cfg(all(test, target_os = "linux"))]
+mod wsl_png_tests {
+    use super::*;
 
-    for cmd in ["powershell.exe", "pwsh", "powershell"] {
-        match std::process::Command::new(cmd)
-            .args(["-NoProfile", "-Command", script])
-            .output()
-        {
-            // Executing PowerShell command
-            Ok(output) => {
-                if output.status.success() {
-                    // Decode as UTF-8 (forced by the script above).
-                    let win_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
-                    if !win_path.is_empty() {
-                        tracing::debug!("{} saved clipboard image to {}", cmd, win_path);
-                        return Some(win_path);
-                    }
-                } else {
-                    tracing::debug!("{} returned non-zero status", cmd);
-                }
-            }
-            Err(err) => {
-                tracing::debug!("{} not executable: {}", cmd, err);
-            }
-        }
+    #[test]
+    fn accepts_png_dimensions_and_rejects_non_png_output() {
+        let png = vec![
+            137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2,
+            0, 0, 5, 0, 1, 122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
+        ];
+        let (actual, info) = wsl_png(png.clone()).unwrap();
+        assert_eq!(actual, png);
+        assert_eq!(
+            (info.width, info.height, info.encoded_format),
+            (1, 1, EncodedImageFormat::Png)
+        );
+        assert!(wsl_png(b"not a PNG".to_vec()).is_err());
     }
-    None
 }
 
 #[cfg(target_os = "android")]

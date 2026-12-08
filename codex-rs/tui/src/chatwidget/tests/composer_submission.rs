@@ -14,6 +14,79 @@ use pretty_assertions::assert_eq;
 use std::collections::VecDeque;
 
 #[tokio::test]
+async fn pending_image_allows_typing_blocks_submission_and_discards_stale_drafts() {
+    use crate::clipboard_paste::image_job::ImageJob;
+    use crate::clipboard_paste::image_job::Progress;
+    use crate::tui::TuiEvent;
+
+    let (mut chat, _events, mut operations) = make_chatwidget_manual(None).await;
+    chat.thread_id = Some(ThreadId::new());
+    chat.apply_external_edit("before ".into());
+    let (job, complete) = ImageJob::new(Instant::now() + Duration::from_secs(30));
+    chat.start_image_paste(|_| Ok(Some(job)));
+    chat.handle_paste("after".into());
+    chat.handle_key_event(KeyCode::Enter.into());
+    assert!(
+        std::iter::from_fn(|| operations.try_recv().ok())
+            .all(|op| !matches!(op, Op::UserTurn { .. }))
+    );
+    assert_eq!(chat.composer_text_with_pending(), "before after");
+
+    let staged = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+    let accepted = staged.to_path_buf();
+    complete.send(Progress::Writing(staged)).unwrap();
+    complete.send(Progress::Done(Ok(()))).unwrap();
+    chat.finish_image_paste(&TuiEvent::Draw, true);
+    assert_eq!(chat.composer_text_with_pending(), "before [Image #1]after");
+    assert!(accepted.exists());
+    std::fs::remove_file(accepted).unwrap();
+
+    for scenario in 0..3 {
+        let (job, complete) = ImageJob::new(Instant::now() + Duration::from_secs(30));
+        chat.start_image_paste(|_| Ok(Some(job)));
+        let staged = tempfile::NamedTempFile::new().unwrap().into_temp_path();
+        let discarded = staged.to_path_buf();
+        complete.send(Progress::Writing(staged)).unwrap();
+        if scenario == 1 {
+            chat.apply_external_edit("new draft".into());
+        } else if scenario == 2 {
+            chat.thread_id = Some(ThreadId::new());
+        }
+        let event = if scenario == 0 {
+            TuiEvent::FocusLost
+        } else {
+            TuiEvent::Draw
+        };
+        chat.finish_image_paste(&event, true);
+        assert!(complete.send(Progress::Done(Ok(()))).is_err());
+        assert!(!discarded.exists());
+    }
+    assert_eq!(chat.composer_text_with_pending(), "new draft");
+}
+
+#[tokio::test]
+async fn alt_v_yields_to_active_composer_binding_but_not_inactive_pager_binding() {
+    let (mut chat, _events, mut operations) = make_chatwidget_manual(None).await;
+    chat.thread_id = Some(ThreadId::new());
+    let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+    let config = toml::from_str(r#"pager.page_up = "alt-v""#).unwrap();
+    let keymap = RuntimeKeymap::from_config(&config).unwrap();
+    chat.apply_keymap_update(config, &keymap);
+    assert_matches!(
+        chat.handle_key_event(alt_v),
+        KeyEventAction::PasteImage { .. }
+    );
+
+    let config = toml::from_str(r#"composer.queue = "alt-v""#).unwrap();
+    let keymap = RuntimeKeymap::from_config(&config).unwrap();
+    chat.apply_keymap_update(config, &keymap);
+    chat.apply_external_edit("draft".into());
+    assert_matches!(chat.handle_key_event(alt_v), KeyEventAction::None);
+    assert_matches!(next_submit_op(&mut operations), Op::UserTurn { .. });
+    assert_eq!(chat.composer_text_with_pending(), "");
+}
+
+#[tokio::test]
 async fn composer_submission_sends_once_and_requests_latest() {
     let (mut chat, mut events, mut operations) =
         make_chatwidget_manual(/*model_override*/ None).await;

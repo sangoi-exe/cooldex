@@ -265,7 +265,11 @@ impl ChatWidget {
                 && ((matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
                     && key
                         .modifiers
-                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT))
+                        .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT)
+                    && self
+                        .bottom_pane
+                        .keymap()
+                        .allows_image_paste(key, self.keymap_contexts()))
                     || (cfg!(windows) && key_hint::shift(KeyCode::Insert).is_press(key))) =>
             {
                 if Instant::now() < self.suppress_image_paste_until {
@@ -356,17 +360,24 @@ impl ChatWidget {
     /// When the model does not advertise image support, we keep the draft unchanged and surface a
     /// warning event so users can switch models or remove attachments.
     pub(crate) fn attach_image(&mut self, path: PathBuf) {
-        if !self.current_model_supports_images() {
-            self.add_to_history(history_cell::new_warning_event(
-                self.image_inputs_not_supported_message(),
-            ));
-            self.request_redraw();
+        if !self.can_attach_clipboard_image() {
             return;
         }
         tracing::info!("attach_image path={path:?}");
         self.bottom_pane.attach_image(path);
         self.refresh_startup_recovery();
         self.request_redraw();
+    }
+
+    pub(super) fn can_attach_clipboard_image(&mut self) -> bool {
+        if !self.current_model_supports_images() {
+            self.add_to_history(history_cell::new_warning_event(
+                self.image_inputs_not_supported_message(),
+            ));
+            self.request_redraw();
+            return false;
+        }
+        true
     }
 
     pub(crate) fn composer_text_with_pending(&self) -> String {

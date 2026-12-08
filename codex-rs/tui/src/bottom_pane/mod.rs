@@ -2320,6 +2320,28 @@ impl BottomPane {
         self.composer.flush_pending_paste_burst();
     }
 
+    pub(crate) fn reserve_image_paste(&mut self, cancel: tokio_util::sync::CancellationToken) {
+        self.prepare_composer_clipboard_paste();
+        self.composer.reserve_image_paste(cancel);
+    }
+
+    pub(crate) fn image_paste_is_current(&self) -> bool {
+        !self.has_active_view()
+            && !self.questions.as_ref().is_some_and(|q| q.expanded)
+            && self.composer.image_paste_is_current()
+    }
+
+    pub(crate) fn cancel_image_paste(&mut self) {
+        self.composer.cancel_image_paste();
+    }
+
+    pub(crate) fn finish_image_paste(
+        &mut self,
+        path: tempfile::TempPath,
+    ) -> Result<(), std::io::Error> {
+        self.composer.finish_image_paste(path)
+    }
+
     pub(crate) fn is_in_paste_burst(&self) -> bool {
         self.view_stack
             .last()
