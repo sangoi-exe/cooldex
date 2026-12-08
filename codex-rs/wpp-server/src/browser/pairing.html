@@ -1,0 +1,212 @@
+<!doctype html>
+<html lang="pt-BR">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Vincular o WhatsApp ao Cooldex</title>
+    <style>
+      :root {
+        color-scheme: light;
+        font-family: system-ui, sans-serif;
+        --canvas: #f5f5f0;
+        --paper: #fff;
+        --ink: #202722;
+        --secondary: #454f49;
+        --accent: #235f60;
+        --edge: #c7cec7;
+        --page-gutter: clamp(1.25rem, 5vw, 3rem);
+        --region-gap: clamp(2rem, 5vw, 4rem);
+        --qr-size: 24rem;
+        --qr-quiet-zone: 14%;
+        background: var(--canvas);
+        color: var(--ink);
+      }
+
+      * {
+        box-sizing: border-box;
+      }
+
+      body {
+        display: grid;
+        place-items: center;
+        min-block-size: 100svh;
+        margin: 0;
+        padding: var(--page-gutter);
+      }
+
+      main {
+        display: grid;
+        grid-template-columns: minmax(0, 1fr) var(--qr-size);
+        align-items: center;
+        gap: var(--region-gap);
+        inline-size: min(100%, 54rem);
+      }
+
+      h1 {
+        margin: 0;
+        font-size: clamp(2rem, 4vw, 2.875rem);
+        font-weight: 650;
+        line-height: 1.1;
+        letter-spacing: -0.035em;
+        text-wrap: balance;
+        overflow-wrap: anywhere;
+      }
+
+      .instruction {
+        margin: 1rem 0 0;
+        color: var(--secondary);
+        font-size: 1.125rem;
+        line-height: 1.55;
+      }
+
+      .instruction strong {
+        color: var(--accent);
+        font-weight: 650;
+      }
+
+      .qr-frame {
+        display: grid;
+        grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+        place-items: center;
+        inline-size: 100%;
+        aspect-ratio: 1;
+        border: 1px solid var(--edge);
+        background: var(--paper);
+      }
+
+      .qr-frame > * {
+        grid-area: 1 / 1;
+      }
+
+      .qr-frame img {
+        inline-size: 100%;
+        block-size: 100%;
+        padding: var(--qr-quiet-zone);
+        object-fit: contain;
+        image-rendering: pixelated;
+        background: var(--paper);
+        forced-color-adjust: none;
+      }
+
+      .qr-status {
+        margin: 0;
+        padding-inline: 1.5rem;
+        color: var(--secondary);
+        line-height: 1.5;
+        text-align: center;
+        text-wrap: balance;
+      }
+
+      @media (max-width: 46rem) {
+        main {
+          grid-template-columns: minmax(0, 1fr);
+          inline-size: min(100%, var(--qr-size));
+        }
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <header>
+        <h1>Vincular o WhatsApp ao Cooldex</h1>
+        <p class="instruction">No celular da conta secundária, abra <strong>Aparelhos conectados → Conectar um aparelho</strong> e escaneie o código</p>
+      </header>
+      <div class="qr-frame" role="status">
+        <p class="qr-status">Aguardando o QR…</p>
+      </div>
+    </main>
+    <script>
+      const frame = document.querySelector(".qr-frame");
+      const message = frame.querySelector(".qr-status");
+      const instruction = document.querySelector(".instruction");
+      const waiting = message.textContent;
+      const code = new Image();
+      code.alt = "Código QR para vincular o WhatsApp ao Cooldex";
+      let view;
+      let timer;
+      let linkClosed = false;
+
+      function replaceCodeSource(url) {
+        const previous = code.getAttribute("src");
+        if (url) {
+          code.src = url;
+        } else {
+          code.remove();
+          code.removeAttribute("src");
+        }
+        if (previous) URL.revokeObjectURL(previous);
+      }
+
+      function showMessage(text) {
+        replaceCodeSource(null);
+        instruction.hidden = text !== waiting;
+        if (message.textContent !== text) message.textContent = text;
+      }
+
+      async function showCode(response, signal) {
+        const png = await response.blob();
+        signal.throwIfAborted();
+        replaceCodeSource(URL.createObjectURL(png));
+        await code.decode();
+        signal.throwIfAborted();
+        if (!code.isConnected) {
+          message.textContent = "";
+          instruction.hidden = false;
+          frame.append(code);
+        }
+      }
+
+      async function poll(signal) {
+        let delay = 2000;
+        try {
+          const response = await fetch(location.pathname + "/qr.png", {
+            mode: "same-origin",
+            redirect: "error",
+            cache: "no-store",
+            credentials: "omit",
+            signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+          });
+          signal.throwIfAborted();
+          if (response.status === 404 || response.status === 410) {
+            linkClosed = true;
+            showMessage("Link encerrado. Confira o estado no Cooldex");
+            return;
+          }
+          if (response.status === 204) {
+            showMessage(waiting);
+          } else if (response.status === 200 && response.headers.get("Content-Type") === "image/png") {
+            await showCode(response, signal);
+          } else {
+            throw new Error("Expected a pairing status or PNG");
+          }
+        } catch {
+          if (signal.aborted) return;
+          showMessage("Não foi possível consultar o QR");
+          delay = 5000;
+        }
+        timer = setTimeout(() => poll(signal), delay);
+      }
+
+      function pause() {
+        view?.abort();
+        view = undefined;
+        clearTimeout(timer);
+        if (!linkClosed) showMessage(waiting);
+      }
+
+      function syncVisibility() {
+        if (document.hidden) {
+          pause();
+        } else if (!linkClosed && !view) {
+          view = new AbortController();
+          poll(view.signal);
+        }
+      }
+
+      document.addEventListener("visibilitychange", syncVisibility);
+      window.addEventListener("pagehide", pause);
+      window.addEventListener("pageshow", syncVisibility);
+      syncVisibility();
+    </script>
+  </body>
+</html>

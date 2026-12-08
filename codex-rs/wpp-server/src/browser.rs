@@ -16,6 +16,7 @@ use std::time::Instant;
 
 use anyhow::Context;
 use anyhow::bail;
+use base64::Engine;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::json;
@@ -37,11 +38,16 @@ use tokio::time::timeout;
 use crate::PairingNotice;
 
 mod pairing;
+use pairing::PairingEvent;
 use pairing::PairingLink;
+use pairing::QrRequest;
+use pairing::QrResponse;
 
 const WHATSAPP_URL: &str = "https://web.whatsapp.com/";
 const WHATSAPP_ORIGIN: &str = "https://web.whatsapp.com";
 const ADAPTER: &str = include_str!("browser/adapter.js");
+const QR_SCRIPT: &str = include_str!("browser/qr.js");
+const MAX_QR_PNG_BYTES: usize = 1024 * 1024;
 const SETUP_TIMEOUT: Duration = Duration::from_secs(20);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 const POLL_INTERVAL: Duration = Duration::from_millis(500);
@@ -196,9 +202,13 @@ fn spawn_chromium(executable: &Path, profile_dir: &Path) -> anyhow::Result<Chrom
     command
         .arg(profile_arg)
         .arg("--remote-debugging-pipe")
+        .arg("--headless=new")
         .arg("--no-first-run")
         .arg("--no-default-browser-check")
         .arg("about:blank")
+        .env_remove("DISPLAY")
+        .env_remove("XAUTHORITY")
+        .env_remove("WAYLAND_DISPLAY")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -582,10 +592,25 @@ async fn finish_pairing(
     }
 }
 
-async fn next_pairing_request(pairing: &mut PairingState) -> Option<oneshot::Sender<bool>> {
+async fn next_pairing_request(pairing: &mut PairingState) -> Option<PairingEvent> {
     match pairing {
         PairingState::Active(link) => link.next_request().await,
         PairingState::Waiting | PairingState::Finished => std::future::pending().await,
+    }
+}
+
+async fn revoke_pairing(
+    pairing: &mut PairingState,
+    notice: PairingNotice,
+    incoming: &mpsc::UnboundedSender<PageEvent>,
+    cdp: &Cdp,
+    session: &str,
+    origin: &str,
+) {
+    let had_link = matches!(pairing, PairingState::Active(_));
+    finish_pairing(pairing, notice, incoming).await;
+    if had_link {
+        clear_pairing_qr(cdp, session, origin).await;
     }
 }
 
@@ -634,12 +659,19 @@ async fn run_page(
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let result = tokio::select! {
-            request = next_pairing_request(pairing) => {
-                let Some(request) = request else {
+            event = next_pairing_request(pairing) => {
+                let Some(event) = event else {
+                    revoke_pairing(pairing, PairingNotice::Unavailable, incoming, cdp, &session, origin).await;
                     bail!("WhatsApp pairing listener stopped");
                 };
-                let focused = matches!(timeout(CLOSE_TIMEOUT, focus_page(cdp, &session, origin)).await, Ok(Ok(())));
-                let _ = request.send(focused);
+                match event {
+                    PairingEvent::Expired => revoke_pairing(pairing, PairingNotice::Unavailable, incoming, cdp, &session, origin).await,
+                    PairingEvent::Request(request) => {
+                        if respond_pairing_qr(cdp, &session, origin, request).await {
+                            finish_pairing(pairing, PairingNotice::Synchronized, incoming).await;
+                        }
+                    }
+                }
                 continue;
             }
             event = detached.recv() => {
@@ -666,6 +698,7 @@ async fn run_page(
                                 Err(_) => "timed out contacting the WhatsApp page".to_owned(),
                                 Ok(Ok(_)) => unreachable!(),
                             };
+                            revoke_pairing(pairing, PairingNotice::Unavailable, incoming, cdp, &session, origin).await;
                             if state.send(BrowserState::Failed(reason)).is_err() {
                                 return Ok(());
                             }
@@ -675,13 +708,34 @@ async fn run_page(
                 }
             }
         };
-        let reply: PollReply = serde_json::from_value(result)
-            .map_err(|_| anyhow::anyhow!("invalid WhatsApp adapter status"))?;
+        let reply: PollReply = match serde_json::from_value(result) {
+            Ok(reply) => reply,
+            Err(_) => {
+                revoke_pairing(
+                    pairing,
+                    PairingNotice::Unavailable,
+                    incoming,
+                    cdp,
+                    &session,
+                    origin,
+                )
+                .await;
+                bail!("invalid WhatsApp adapter status");
+            }
+        };
         if reply.synced {
-            finish_pairing(pairing, PairingNotice::Synchronized, incoming).await;
+            revoke_pairing(
+                pairing,
+                PairingNotice::Synchronized,
+                incoming,
+                cdp,
+                &session,
+                origin,
+            )
+            .await;
         } else if reply.unpaired
             && reply.error.is_none()
-            && !matches!(reply.state.as_str(), "origin" | "error")
+            && matches!(reply.state.as_str(), "loading" | "pairing")
             && matches!(pairing, PairingState::Waiting)
         {
             let link = PairingLink::open()
@@ -695,9 +749,6 @@ async fn run_page(
             {
                 return Ok(());
             }
-        }
-        if matches!(reply.state.as_str(), "origin" | "error") {
-            finish_pairing(pairing, PairingNotice::Unavailable, incoming).await;
         }
         for message in reply.messages {
             if incoming.send(PageEvent::Quote(message)).is_err() {
@@ -720,24 +771,95 @@ async fn run_page(
                 _ => BrowserState::Failed("unrecognized WhatsApp adapter state".to_owned()),
             }
         };
+        if matches!(&next, BrowserState::Failed(_)) {
+            revoke_pairing(
+                pairing,
+                PairingNotice::Unavailable,
+                incoming,
+                cdp,
+                &session,
+                origin,
+            )
+            .await;
+        }
         if state.send(next).is_err() {
             return Ok(());
         }
     }
 }
 
-async fn focus_page(cdp: &Cdp, session: &str, origin: &str) -> anyhow::Result<()> {
+#[derive(Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+enum QrPageResult {
+    Image { data: String },
+    Pending,
+    Unavailable,
+    Interrupted,
+    Synced,
+}
+
+async fn respond_pairing_qr(cdp: &Cdp, session: &str, origin: &str, request: QrRequest) -> bool {
+    if request.is_closed() {
+        return false;
+    }
+    let result = timeout(CLOSE_TIMEOUT, read_pairing_qr(cdp, session, origin)).await;
+    let (response, synced) = match result {
+        Ok(Ok(QrPageResult::Synced)) => (QrResponse::Unavailable, true),
+        Ok(Ok(QrPageResult::Pending)) => (QrResponse::Pending, false),
+        Ok(Ok(QrPageResult::Unavailable)) => (QrResponse::Unavailable, false),
+        Ok(Ok(QrPageResult::Interrupted)) => (QrResponse::Interrupted, false),
+        Ok(Ok(QrPageResult::Image { data })) => (
+            decode_qr_png(&data).map_or(QrResponse::Interrupted, QrResponse::Image),
+            false,
+        ),
+        Ok(Err(_)) | Err(_) => (QrResponse::Interrupted, false),
+    };
+    let _ = request.send(response);
+    synced
+}
+
+async fn read_pairing_qr(cdp: &Cdp, session: &str, origin: &str) -> anyhow::Result<QrPageResult> {
+    let expression = qr_expression(origin)?;
+    let result = evaluate(cdp, session, expression, false).await?;
+    serde_json::from_value(result).map_err(|_| anyhow::anyhow!("invalid WhatsApp QR status"))
+}
+
+async fn clear_pairing_qr(cdp: &Cdp, session: &str, origin: &str) {
+    let Ok(origin) = serde_json::to_string(origin) else {
+        return;
+    };
+    let expression = format!(
+        "(() => {{ if (window === window.top && location.origin === {origin}) {{ const state = window.__cooldexPairingQr; if (state) {{ state.observer.disconnect(); state.previous = null; delete window.__cooldexPairingQr; }} }} return true; }})()"
+    );
+    let _ = timeout(CLOSE_TIMEOUT, evaluate(cdp, session, expression, false)).await;
+}
+
+fn qr_expression(origin: &str) -> anyhow::Result<String> {
     let origin = serde_json::to_string(origin)?;
-    let check = format!("window === window.top && location.origin === {origin}");
-    if evaluate(cdp, session, check.clone(), false).await? != Value::Bool(true) {
-        bail!("WhatsApp page left the authorized origin");
+    Ok(format!("({QR_SCRIPT})({origin})"))
+}
+
+fn decode_qr_png(data: &str) -> Option<Vec<u8>> {
+    let encoded = data.strip_prefix("data:image/png;base64,")?;
+    if encoded.len() > MAX_QR_PNG_BYTES.div_ceil(3) * 4 {
+        return None;
     }
-    cdp.command("Page.bringToFront", json!({}), Some(session))
-        .await?;
-    if evaluate(cdp, session, check, false).await? != Value::Bool(true) {
-        bail!("WhatsApp page left the authorized origin");
+    let png = base64::engine::general_purpose::STANDARD
+        .decode(encoded)
+        .ok()?;
+    if png.len() > MAX_QR_PNG_BYTES
+        || png.len() < 45
+        || !png.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR")
+        || !png.ends_with(b"\x00\x00\x00\x00IEND\xaeB`\x82")
+    {
+        return None;
     }
-    Ok(())
+    let width = u32::from_be_bytes(png[16..20].try_into().ok()?);
+    let height = u32::from_be_bytes(png[20..24].try_into().ok()?);
+    if !(1..=2048).contains(&width) || !(1..=2048).contains(&height) {
+        return None;
+    }
+    Some(png)
 }
 
 async fn evaluate_send(

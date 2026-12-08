@@ -66,7 +66,7 @@ async fn pairing_notices_become_global_warnings_with_distinct_statuses() {
             PairingNotice::Required {
                 url: "http://127.0.0.1:12345/pair".into(),
             },
-            "Pair your secondary WhatsApp account: open http://127.0.0.1:12345/pair on this computer and scan the QR in the Cooldex Chromium window.",
+            "Pair your secondary WhatsApp account: open http://127.0.0.1:12345/pair on this computer and scan the QR shown there.",
         ),
         (
             PairingNotice::Synchronized,
@@ -74,7 +74,7 @@ async fn pairing_notices_become_global_warnings_with_distinct_statuses() {
         ),
         (
             PairingNotice::Unavailable,
-            "The WhatsApp pairing link is no longer available; check the channel.",
+            "The WhatsApp pairing link is no longer available. If pairing timed out, reopen the participating backend(s) to start a new pairing attempt.",
         ),
     ];
     for (notice, expected) in cases {

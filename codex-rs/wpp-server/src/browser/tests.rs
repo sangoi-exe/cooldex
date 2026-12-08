@@ -21,12 +21,19 @@ use super::BrowserProcess;
 use super::BrowserState;
 use super::Cdp;
 use super::PageEvent;
+use super::PairingEvent;
+use super::PairingLink;
+use super::PairingState;
 use super::ProviderError;
 use super::SendError;
 use super::WHATSAPP_ORIGIN;
 use super::WHATSAPP_URL;
+use super::clear_pairing_qr;
 use super::control_page;
+use super::evaluate;
 use super::evaluate_send;
+use super::finish_pairing;
+use super::qr_expression;
 use super::spawn_chromium;
 use crate::PairingNotice;
 
@@ -110,14 +117,23 @@ impl ControlledPage {
         unpaired: bool,
         error: Value,
     ) -> anyhow::Result<()> {
-        let request = timeout(Duration::from_secs(2), frame(&mut self.reader)).await??;
-        assert_eq!(request["method"], "Runtime.evaluate");
-        assert!(
-            request["params"]["expression"]
+        loop {
+            let request = timeout(Duration::from_secs(2), frame(&mut self.reader)).await??;
+            assert_eq!(request["method"], "Runtime.evaluate");
+            let expression = request["params"]["expression"]
                 .as_str()
-                .is_some_and(|expression| expression.contains(".poll()"))
-        );
-        reply(&mut self.writer, json!({"id":request["id"],"result":{"result":{"value":{"state":state,"synced":synced,"unpaired":unpaired,"error":error,"messages":[]}}}})).await
+                .context("missing expression")?;
+            if expression.contains("__cooldexPairingQr") && !expression.contains(".poll()") {
+                reply(
+                    &mut self.writer,
+                    json!({"id":request["id"],"result":{"result":{"value":true}}}),
+                )
+                .await?;
+                continue;
+            }
+            assert!(expression.contains(".poll()"));
+            return reply(&mut self.writer, json!({"id":request["id"],"result":{"result":{"value":{"state":state,"synced":synced,"unpaired":unpaired,"error":error,"messages":[]}}}})).await;
+        }
     }
 
     async fn notice(&mut self) -> anyhow::Result<PairingNotice> {
@@ -141,16 +157,64 @@ impl ControlledPage {
     }
 }
 
-async fn http_request(url: &str, method: &str, path_suffix: &str) -> anyhow::Result<String> {
+const PNG_ONE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aN90AAAAASUVORK5CYII=";
+const PNG_TWO: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=";
+
+async fn http_bytes(
+    url: &str,
+    method: &str,
+    path_suffix: &str,
+    extra_headers: &str,
+) -> anyhow::Result<Vec<u8>> {
     let rest = url
         .strip_prefix("http://")
         .context("unexpected URL scheme")?;
     let (address, path) = rest.split_once('/').context("missing URL path")?;
     let mut stream = tokio::net::TcpStream::connect(address).await?;
-    stream.write_all(format!("{method} /{path}{path_suffix} HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n").as_bytes()).await?;
+    stream.write_all(format!("{method} /{path}{path_suffix} HTTP/1.1\r\nHost: {address}\r\n{extra_headers}Connection: close\r\n\r\n").as_bytes()).await?;
     let mut response = Vec::new();
     timeout(Duration::from_secs(3), stream.read_to_end(&mut response)).await??;
-    Ok(String::from_utf8(response)?)
+    Ok(response)
+}
+
+async fn http_request(url: &str, method: &str, path_suffix: &str) -> anyhow::Result<String> {
+    Ok(String::from_utf8(
+        http_bytes(url, method, path_suffix, "").await?,
+    )?)
+}
+
+fn http_body(response: &[u8]) -> anyhow::Result<&[u8]> {
+    let end = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .context("missing HTTP header terminator")?;
+    Ok(&response[end + 4..])
+}
+
+async fn request_qr(page: &mut ControlledPage, url: &str, value: Value) -> anyhow::Result<Vec<u8>> {
+    let url = url.to_owned();
+    let get = tokio::spawn(async move { http_bytes(&url, "GET", "/qr.png", "").await });
+    loop {
+        let command = timeout(Duration::from_secs(2), frame(&mut page.reader)).await??;
+        assert_eq!(command["method"], "Runtime.evaluate");
+        assert_eq!(command["sessionId"], "owned-session");
+        let expression = command["params"]["expression"]
+            .as_str()
+            .context("missing expression")?;
+        if expression.contains(".poll()") {
+            reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"pairing","synced":false,"unpaired":true,"error":null,"messages":[]}}}})).await?;
+            continue;
+        }
+        assert!(expression.contains("WAWebSocketModel"));
+        assert!(expression.contains("https://web.whatsapp.com"));
+        reply(
+            &mut page.writer,
+            json!({"id":command["id"],"result":{"result":{"value":value}}}),
+        )
+        .await?;
+        break;
+    }
+    timeout(Duration::from_secs(2), get).await??
 }
 
 async fn assert_link_closed(url: &str) -> anyhow::Result<()> {
@@ -428,43 +492,55 @@ async fn pairing_link_is_single_use_per_attempt_and_does_not_admit_sends() -> an
             .await?
             .starts_with("HTTP/1.1 404")
     );
-
-    let click_url = url.clone();
-    let click = tokio::spawn(async move { http_request(&click_url, "GET", "").await });
-    loop {
-        let command = timeout(Duration::from_secs(2), frame(&mut page.reader)).await??;
-        assert_eq!(command["method"], "Runtime.evaluate");
-        assert_eq!(command["sessionId"], "owned-session");
-        let expression = command["params"]["expression"]
-            .as_str()
-            .context("missing expression")?;
-        if expression.contains(".poll()") {
-            reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"pairing","synced":false,"unpaired":true,"error":null,"messages":[]}}}})).await?;
-            continue;
-        }
-        assert!(expression.contains("location.origin === \"https://web.whatsapp.com\""));
-        reply(
-            &mut page.writer,
-            json!({"id":command["id"],"result":{"result":{"value":true}}}),
+    assert!(
+        http_request(&url, "GET", "/wrong")
+            .await?
+            .starts_with("HTTP/1.1 404")
+    );
+    assert!(
+        http_request(&url, "HEAD", "/qr.png")
+            .await?
+            .starts_with("HTTP/1.1 404")
+    );
+    assert!(
+        http_bytes(
+            &url,
+            "GET",
+            "/qr.png",
+            "Origin: https://elsewhere.invalid\r\n"
         )
-        .await?;
-        break;
-    }
-    let focus = frame(&mut page.reader).await?;
-    assert_eq!(focus["method"], "Page.bringToFront");
-    assert_eq!(focus["sessionId"], "owned-session");
-    reply(&mut page.writer, json!({"id":focus["id"],"result":{}})).await?;
-    let recheck = frame(&mut page.reader).await?;
-    assert_eq!(recheck["method"], "Runtime.evaluate");
-    assert_eq!(recheck["sessionId"], "owned-session");
-    reply(
-        &mut page.writer,
-        json!({"id":recheck["id"],"result":{"result":{"value":true}}}),
-    )
-    .await?;
-    let response = timeout(Duration::from_secs(2), click).await???;
-    assert!(response.starts_with("HTTP/1.1 204"));
-    assert!(response.ends_with("\r\n\r\n"));
+        .await?
+        .starts_with(b"HTTP/1.1 404")
+    );
+    assert!(
+        http_bytes(&url, "GET", "/qr.png", "Sec-Fetch-Site: cross-site\r\n")
+            .await?
+            .starts_with(b"HTTP/1.1 404")
+    );
+    let html = http_request(&url, "GET", "").await?;
+    let headers = html.to_ascii_lowercase();
+    assert!(headers.starts_with("http/1.1 200"));
+    assert!(headers.contains("content-type: text/html; charset=utf-8"));
+    assert!(headers.contains("cache-control: no-store"));
+    assert!(headers.contains("referrer-policy: no-referrer"));
+    assert!(headers.contains("frame-ancestors 'none'"));
+    assert!(headers.contains("cross-origin-resource-policy: same-origin"));
+
+    let pending = request_qr(&mut page, &url, json!({"status":"pending"})).await?;
+    assert!(pending.starts_with(b"HTTP/1.1 204"));
+    assert!(http_body(&pending)?.is_empty());
+    let first = request_qr(&mut page, &url, json!({"status":"image","data":PNG_ONE})).await?;
+    assert!(first.starts_with(b"HTTP/1.1 200"));
+    assert!(String::from_utf8_lossy(&first).contains("content-type: image/png"));
+    let first_body = http_body(&first)?;
+    assert!(first_body.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"));
+    assert_eq!(&first_body[16..24], &[0, 0, 0, 1, 0, 0, 0, 1]);
+    let repaint = request_qr(&mut page, &url, json!({"status":"pending"})).await?;
+    assert!(repaint.starts_with(b"HTTP/1.1 204"));
+    assert!(http_body(&repaint)?.is_empty());
+    let second = request_qr(&mut page, &url, json!({"status":"image","data":PNG_TWO})).await?;
+    assert!(http_body(&second)?.starts_with(b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"));
+    assert_ne!(http_body(&first)?, http_body(&second)?);
     assert!(matches!(&*page.state.borrow(), BrowserState::Starting));
 
     page.poll("pairing", false, false, Value::Null).await?;
@@ -500,6 +576,56 @@ async fn pairing_sync_retires_link_even_when_chat_initialization_fails() -> anyh
     .await?;
     assert_eq!(page.notice().await?, PairingNotice::Synchronized);
     assert_link_closed(&url).await?;
+    let cleanup = timeout(Duration::from_secs(2), frame(&mut page.reader)).await??;
+    assert!(
+        cleanup["params"]["expression"]
+            .as_str()
+            .is_some_and(|value| value.contains("__cooldexPairingQr"))
+    );
+    reply(
+        &mut page.writer,
+        json!({"id":cleanup["id"],"result":{"result":{"value":true}}}),
+    )
+    .await?;
+    timeout(Duration::from_secs(2), async {
+        loop {
+            if matches!(&*page.state.borrow_and_update(), BrowserState::Failed(_)) {
+                break Ok::<_, anyhow::Error>(());
+            }
+            page.state.changed().await?;
+        }
+    })
+    .await??;
+    page.stop().await
+}
+
+#[tokio::test]
+async fn pairing_link_closes_when_pairing_status_reports_failure() -> anyhow::Result<()> {
+    let mut page = ControlledPage::new().await?;
+    page.poll("pairing", false, true, Value::Null).await?;
+    let PairingNotice::Required { url } = page.notice().await? else {
+        anyhow::bail!("unpaired page did not expose a pairing URL");
+    };
+    page.poll(
+        "pairing",
+        false,
+        true,
+        json!({"stage":"load","name":"Error","code":null}),
+    )
+    .await?;
+    assert_eq!(page.notice().await?, PairingNotice::Unavailable);
+    assert_link_closed(&url).await?;
+    let cleanup = timeout(Duration::from_secs(2), frame(&mut page.reader)).await??;
+    assert!(
+        cleanup["params"]["expression"]
+            .as_str()
+            .is_some_and(|value| value.contains("__cooldexPairingQr"))
+    );
+    reply(
+        &mut page.writer,
+        json!({"id":cleanup["id"],"result":{"result":{"value":true}}}),
+    )
+    .await?;
     timeout(Duration::from_secs(2), async {
         loop {
             if matches!(&*page.state.borrow_and_update(), BrowserState::Failed(_)) {
@@ -533,39 +659,67 @@ async fn pairing_link_closes_on_owned_page_detach_and_orderly_stop() -> anyhow::
 }
 
 #[tokio::test]
-async fn pairing_click_refuses_a_page_that_left_the_allowed_origin() -> anyhow::Result<()> {
+async fn pairing_link_expires_on_its_monotonic_deadline() -> anyhow::Result<()> {
+    let mut link = PairingLink::open_with_lifetime(Duration::from_millis(50)).await?;
+    let url = link.url().to_owned();
+    assert!(matches!(
+        link.next_request().await,
+        Some(PairingEvent::Expired)
+    ));
+    assert!(
+        http_request(&url, "GET", "/qr.png")
+            .await?
+            .starts_with("HTTP/1.1 410")
+    );
+    let (incoming, mut notices) = mpsc::unbounded_channel();
+    let mut state = PairingState::Active(link);
+    finish_pairing(&mut state, PairingNotice::Unavailable, &incoming).await;
+    assert!(matches!(
+        notices.recv().await,
+        Some(PageEvent::Pairing(PairingNotice::Unavailable))
+    ));
+    finish_pairing(&mut state, PairingNotice::Synchronized, &incoming).await;
+    assert!(notices.try_recv().is_err());
+    assert_link_closed(&url).await
+}
+
+#[tokio::test]
+async fn pairing_qr_refuses_unavailable_or_invalid_page_results() -> anyhow::Result<()> {
     let mut page = ControlledPage::new().await?;
     page.poll("pairing", false, true, Value::Null).await?;
     let PairingNotice::Required { url } = page.notice().await? else {
         anyhow::bail!("unpaired page did not expose a pairing URL");
     };
-    let click_url = url.clone();
-    let click = tokio::spawn(async move { http_request(&click_url, "GET", "").await });
-    loop {
-        let command = timeout(Duration::from_secs(2), frame(&mut page.reader)).await??;
-        assert_eq!(command["method"], "Runtime.evaluate");
-        let expression = command["params"]["expression"]
-            .as_str()
-            .context("missing expression")?;
-        if expression.contains(".poll()") {
-            reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"pairing","synced":false,"unpaired":true,"error":null,"messages":[]}}}})).await?;
-            continue;
-        }
-        reply(
-            &mut page.writer,
-            json!({"id":command["id"],"result":{"result":{"value":false}}}),
-        )
-        .await?;
-        break;
-    }
-    assert!(
-        timeout(Duration::from_secs(2), click)
-            .await???
-            .starts_with("HTTP/1.1 503")
-    );
+    let unavailable = request_qr(&mut page, &url, json!({"status":"unavailable"})).await?;
+    assert!(unavailable.starts_with(b"HTTP/1.1 404"));
+    assert!(http_body(&unavailable)?.is_empty());
+    let invalid = request_qr(
+        &mut page,
+        &url,
+        json!({"status":"image","data":"data:image/png;base64,ZmFrZQ=="}),
+    )
+    .await?;
+    assert!(invalid.starts_with(b"HTTP/1.1 503"));
+    assert!(http_body(&invalid)?.is_empty());
     page.poll("origin", false, false, Value::Null).await?;
     assert_eq!(page.notice().await?, PairingNotice::Unavailable);
     assert_link_closed(&url).await?;
+    page.stop().await
+}
+
+#[tokio::test]
+async fn pairing_qr_sync_observation_revokes_before_chat_initialization() -> anyhow::Result<()> {
+    let mut page = ControlledPage::new().await?;
+    page.poll("pairing", false, true, Value::Null).await?;
+    let PairingNotice::Required { url } = page.notice().await? else {
+        anyhow::bail!("unpaired page did not expose a pairing URL");
+    };
+    let response = request_qr(&mut page, &url, json!({"status":"synced"})).await?;
+    assert!(response.starts_with(b"HTTP/1.1 404") || response.starts_with(b"HTTP/1.1 410"));
+    assert!(http_body(&response)?.is_empty());
+    assert_eq!(page.notice().await?, PairingNotice::Synchronized);
+    assert_link_closed(&url).await?;
+    assert!(matches!(&*page.state.borrow(), BrowserState::Starting));
     page.stop().await
 }
 
@@ -578,7 +732,11 @@ async fn owned_pipe_process_closes_while_pairing_is_pending() -> anyhow::Result<
         r#"#!/usr/bin/env python3
 import json
 import os
+import sys
 import time
+
+with open(os.path.join(os.path.dirname(__file__), 'launch-evidence'), 'w') as evidence:
+    json.dump({'args': sys.argv[1:], 'display': {key: os.environ.get(key) for key in ['DISPLAY', 'XAUTHORITY', 'WAYLAND_DISPLAY']}}, evidence)
 
 pending = b''
 while True:
@@ -620,6 +778,17 @@ while True:
             .is_err()
     );
     timeout(Duration::from_secs(5), browser.close()).await??;
+    let launch: Value = serde_json::from_str(&std::fs::read_to_string(
+        directory.path().join("launch-evidence"),
+    )?)?;
+    assert!(
+        launch["args"]
+            .as_array()
+            .is_some_and(|args| args.iter().any(|arg| arg == "--headless=new"))
+    );
+    for key in ["DISPLAY", "XAUTHORITY", "WAYLAND_DISPLAY"] {
+        assert!(launch["display"][key].is_null());
+    }
     assert_eq!(
         std::fs::read_to_string(directory.path().join("close-marker"))?,
         "flushed"
@@ -696,7 +865,7 @@ async fn real_chromium_pipe_works_offline() -> anyhow::Result<()> {
     std::fs::write(
         &launcher,
         format!(
-            "#!/bin/sh\nexec unshare --user --map-current-user --net -- '{quoted}' --headless=new --disable-background-networking \"$@\"\n"
+            "#!/bin/sh\nexec unshare --user --map-current-user --net -- '{quoted}' --disable-background-networking \"$@\"\n"
         ),
     )?;
     std::fs::set_permissions(&launcher, std::fs::Permissions::from_mode(0o700))?;
@@ -730,12 +899,6 @@ async fn real_chromium_pipe_works_offline() -> anyhow::Result<()> {
     let session = attached["sessionId"]
         .as_str()
         .context("missing session ID")?;
-    let focus = timeout(
-        Duration::from_secs(20),
-        cdp.command("Page.bringToFront", json!({}), Some(session)),
-    )
-    .await??;
-    assert!(focus.is_object());
     let navigated = timeout(Duration::from_secs(20), cdp.command("Page.navigate", json!({"url":"data:text/html,<title>cooldex-offline</title><script>window.fixtureValue=73</script>"}), Some(session))).await??;
     assert!(
         navigated["frameId"]
@@ -755,6 +918,12 @@ async fn real_chromium_pipe_works_offline() -> anyhow::Result<()> {
             tokio::time::sleep(Duration::from_millis(50)).await;
         }
     }).await.context("Chromium did not evaluate the offline page")?;
+    timeout(
+        Duration::from_secs(20),
+        assert_offline_qr_page(cdp, session),
+    )
+    .await
+    .context("Chromium did not complete the synthetic QR checks")??;
     let _ = timeout(
         Duration::from_secs(2),
         cdp.command("Browser.close", json!({}), None),
@@ -763,5 +932,160 @@ async fn real_chromium_pipe_works_offline() -> anyhow::Result<()> {
     transport.process.terminate().await?;
     transport.reader.abort();
     transport.writer.abort();
+    Ok(())
+}
+
+async fn assert_offline_qr_page(cdp: &Cdp, session: &str) -> anyhow::Result<()> {
+    evaluate(cdp, session, r#"(() => {
+        window.fixtureSocket = { state: 'UNPAIRED' };
+        window.require = name => name === 'WAWebSocketModel' ? { Socket: window.fixtureSocket } : null;
+        const unrelated = document.createElement('canvas');
+        unrelated.width = unrelated.height = 16;
+        unrelated.getContext('2d').fillRect(0, 0, 16, 16);
+        document.body.append(unrelated);
+        window.fixtureHolder = document.createElement('div');
+        window.fixtureHolder.setAttribute('data-ref', 'inert-first');
+        window.fixtureCanvas = document.createElement('canvas');
+        window.fixtureCanvas.width = window.fixtureCanvas.height = 16;
+        window.fixtureHolder.append(window.fixtureCanvas);
+        document.body.append(window.fixtureHolder);
+        return true;
+    })()"#.to_owned(), false).await?;
+    let qr = qr_expression("null")?;
+    let iframe_qr = format!(
+        "(() => {{ const frame = document.createElement('iframe'); document.body.append(frame); const result = frame.contentWindow.eval({}); frame.remove(); return result; }})()",
+        serde_json::to_string(&qr)?
+    );
+    assert_eq!(
+        evaluate(cdp, session, iframe_qr, false).await?["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        evaluate(
+            cdp,
+            session,
+            qr_expression("https://not-the-page.invalid")?,
+            false
+        )
+        .await?["status"],
+        "unavailable"
+    );
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "pending"
+    );
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureCanvas.getContext('2d').fillRect(0, 0, 8, 8); return true; })()"
+            .to_owned(),
+        false,
+    )
+    .await?;
+    let first = evaluate(cdp, session, qr.clone(), false).await?;
+    assert_eq!(first["status"], "image");
+    let expected = evaluate(
+        cdp,
+        session,
+        "window.fixtureCanvas.toDataURL('image/png')".to_owned(),
+        false,
+    )
+    .await?;
+    assert_eq!(first["data"], expected);
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureSocket.state = 'UNPAIRED_IDLE'; return true; })()".to_owned(),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "image"
+    );
+    evaluate(cdp, session, "(() => { window.fixtureHolder.title = 'cosmetic'; window.fixtureCanvas.style.opacity = '0.8'; return true; })()".to_owned(), false).await?;
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["data"],
+        first["data"]
+    );
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureHolder.setAttribute('data-ref', 'inert-second'); return true; })()"
+            .to_owned(),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "pending"
+    );
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureCanvas.getContext('2d').clearRect(0, 0, 16, 16); return true; })()"
+            .to_owned(),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "pending"
+    );
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureCanvas.getContext('2d').fillRect(8, 8, 8, 8); return true; })()"
+            .to_owned(),
+        false,
+    )
+    .await?;
+    let second = evaluate(cdp, session, qr.clone(), false).await?;
+    assert_eq!(second["status"], "image");
+    assert_ne!(first["data"], second["data"]);
+    clear_pairing_qr(cdp, session, "null").await;
+    assert_eq!(
+        evaluate(
+            cdp,
+            session,
+            "!('__cooldexPairingQr' in window)".to_owned(),
+            false
+        )
+        .await?,
+        Value::Bool(true)
+    );
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "image"
+    );
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureSocket.state = 'OPENING'; return true; })()".to_owned(),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "unavailable"
+    );
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureSocket.hasSynced = true; return true; })()".to_owned(),
+        false,
+    )
+    .await?;
+    assert_eq!(evaluate(cdp, session, qr, false).await?["status"], "synced");
+    assert_eq!(
+        evaluate(
+            cdp,
+            session,
+            "!('__cooldexPairingQr' in window)".to_owned(),
+            false
+        )
+        .await?,
+        Value::Bool(true)
+    );
     Ok(())
 }

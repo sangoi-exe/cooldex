@@ -1,6 +1,7 @@
 // Text-only adaptation of whatsapp-web.js 1.34.7 (Copyright 2019 Pedro S Lopez,
-// Apache-2.0; https://github.com/wwebjs/whatsapp-web.js). The upstream client
-// supports many message types; this adapter deliberately retains only direct text.
+// Apache-2.0; https://github.com/wwebjs/whatsapp-web.js), with full-ID handling
+// adapted from its v1.34.8 fix (commit 58ddf1561cd783d6a548fa812eb70a05944604b4).
+// The upstream client supports many message types; this adapter retains only direct text.
 (function createAdapter(targetNumber) {
     const pending = [];
     const started = Date.now();
@@ -21,7 +22,9 @@
     }
 
     function serialized(value) {
-        return typeof value?._serialized === 'string' ? value._serialized : null;
+        if (typeof value?._serialized === 'string' && value._serialized) return value._serialized;
+        if (typeof value?.$1 === 'string' && value.$1) return value.$1;
+        return null;
     }
 
     function directId(id) {
@@ -70,15 +73,19 @@
         try {
             const widFactory = window.require('WAWebWidFactory');
             const phone = widFactory.createWid(`${targetNumber}@c.us`);
+            const phoneId = serialized(phone);
+            if (!directId(phoneId)) throw Object.assign(new Error(), { name: 'InvalidTargetIdentity' });
             const result = await window.require('WAWebQueryExistsJob').queryWidExists(phone);
             const registered = result?.wid;
-            if (!directId(serialized(registered))) throw Object.assign(new Error(), { name: 'TargetNotRegistered' });
+            const registeredId = serialized(registered);
+            if (!directId(registeredId)) throw Object.assign(new Error(), { name: 'TargetNotRegistered' });
 
             const lid = window.require('WAWebApiContact').getCurrentLid(phone);
-            const ids = new Set([serialized(phone), serialized(registered)]);
+            const ids = new Set([phoneId, registeredId]);
             if (lid) {
-                if (!directId(serialized(lid))) throw Object.assign(new Error(), { name: 'InvalidTargetIdentity' });
-                ids.add(serialized(lid));
+                const lidId = serialized(lid);
+                if (!directId(lidId)) throw Object.assign(new Error(), { name: 'InvalidTargetIdentity' });
+                ids.add(lidId);
             }
             const target = lid || registered;
             const collections = window.require('WAWebCollections');
@@ -157,7 +164,8 @@
             const [local, submitted] = window.require('WAWebSendMsgChatAction').addAndSendMsgToChat(chat, message);
             await local;
             await submitted;
-            const actual = messages.get(key._serialized);
+            const keyId = serialized(key);
+            const actual = keyId ? messages.get(keyId) : null;
             const id = serialized(actual?.id);
             if (!id) throw Object.assign(new Error(), { name: 'SentMessageUnavailable' });
             return { id };

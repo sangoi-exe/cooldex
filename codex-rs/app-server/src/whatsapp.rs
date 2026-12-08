@@ -131,13 +131,13 @@ impl WhatsApp {
 fn send_pairing_notice(warnings: &mpsc::UnboundedSender<String>, notice: PairingNotice) {
     let message = match notice {
         PairingNotice::Required { url } => format!(
-            "Pair your secondary WhatsApp account: open {url} on this computer and scan the QR in the Cooldex Chromium window."
+            "Pair your secondary WhatsApp account: open {url} on this computer and scan the QR shown there."
         ),
         PairingNotice::Synchronized => {
             "WhatsApp session synchronized. The pairing link is no longer available.".to_string()
         }
         PairingNotice::Unavailable => {
-            "The WhatsApp pairing link is no longer available; check the channel.".to_string()
+            "The WhatsApp pairing link is no longer available. If pairing timed out, reopen the participating backend(s) to start a new pairing attempt.".to_string()
         }
     };
     let _ = warnings.send(message);
