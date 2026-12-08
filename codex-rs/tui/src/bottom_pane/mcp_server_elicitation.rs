@@ -1996,6 +1996,14 @@ mod tests {
         snapshot_buffer(&buf)
     }
 
+    fn without_right_padding(snapshot: &str) -> String {
+        snapshot
+            .lines()
+            .map(str::trim_end)
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
     #[test]
     fn parses_boolean_form_request() {
         let thread_id = ThreadId::default();
@@ -2621,16 +2629,12 @@ mod tests {
             /*disable_paste_burst*/ true, keymap,
         );
 
-        let snapshot = render_snapshot(
+        let snapshot = without_right_padding(&render_snapshot(
             &overlay,
             Rect::new(
                 /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 10,
             ),
-        )
-        .lines()
-        .map(str::trim_end)
-        .collect::<Vec<_>>()
-        .join("\n");
+        ));
         insta::assert_snapshot!(
             "mcp_server_elicitation_text_configured_key_chords",
             snapshot
@@ -2982,7 +2986,10 @@ mod tests {
             })
             .collect::<String>();
         assert_eq!(linked, url);
-        insta::assert_snapshot!("mcp_form_wrapped_url", snapshot_buffer(&buf));
+        insta::assert_snapshot!(
+            "mcp_form_wrapped_url",
+            without_right_padding(&snapshot_buffer(&buf))
+        );
     }
 
     #[test]
@@ -3018,7 +3025,7 @@ mod tests {
         );
         insta::assert_snapshot!(
             "mcp_server_elicitation_boolean_form",
-            render_snapshot(&overlay, Rect::new(0, 0, 120, 16))
+            without_right_padding(&render_snapshot(&overlay, Rect::new(0, 0, 120, 16)))
         );
     }
 

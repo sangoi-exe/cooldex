@@ -610,9 +610,10 @@ fn isolated_instance_launch(home: &Path) -> Result<InstanceChildLaunch> {
         .write(true)
         .mode(0o700)
         .open(&wrapper)?;
+    // The child enters the app-server through libtest. Keep the runner's stack budget while removing account and provider environment.
     writeln!(
         file,
-        "#!/bin/sh\nexec /usr/bin/env -i HOME={home_arg} CODEX_HOME={home_arg} XDG_CONFIG_HOME={home_arg} XDG_CACHE_HOME={home_arg} XDG_DATA_HOME={home_arg} TMPDIR={home_arg} PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null CODEX_TEST_INSTANCE_ENDPOINT=\"$CODEX_TEST_INSTANCE_ENDPOINT\" CODEX_TEST_INSTANCE_ISOLATED=1 {test_exe} --exact app_server_instance::tests::app_server_child_helper --ignored --nocapture"
+        "#!/bin/sh\nexec /usr/bin/env -i HOME={home_arg} CODEX_HOME={home_arg} XDG_CONFIG_HOME={home_arg} XDG_CACHE_HOME={home_arg} XDG_DATA_HOME={home_arg} TMPDIR={home_arg} PATH=/usr/bin:/bin RUST_MIN_STACK=\"${{RUST_MIN_STACK:-8388608}}\" GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null CODEX_TEST_INSTANCE_ENDPOINT=\"$CODEX_TEST_INSTANCE_ENDPOINT\" CODEX_TEST_INSTANCE_ISOLATED=1 {test_exe} --exact app_server_instance::tests::app_server_child_helper --ignored --nocapture"
     )?;
     file.sync_all()?;
     instance_launch_for_exe(home, wrapper)
