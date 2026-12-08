@@ -70,7 +70,9 @@ Both `target_number` and `chromium_path` are required. `include_subagent_message
 
 Before changing `target_number` or `chromium_path`, close **all** participating backends and wait for their shared `wpp-server` and its Chromium process to exit. Then edit the base configuration and reopen Cooldex. Restarting windows one at a time can keep the old service alive and send messages to the previous number.
 
-When needed, an eligible assistant message causes the running lane to start its private native `wpp-server` on demand and open Chromium, so a working graphical display is required. On first login, an app-server warning provides a temporary loopback link: open it on the same computer to bring the service-controlled official WhatsApp Web page to the front, then scan its QR using your **secondary** WhatsApp account's normal linked-device flow. The QR and browser credentials remain in that Chromium window. The link expires when pairing finishes or becomes unavailable; opening it alone does not log you in or release a message. The service waits for the actual WhatsApp session to synchronize and the configured **primary** direct chat to become ready before sending. A restored profile normally starts without a new pairing link. The dedicated profile is under `$CODEX_HOME/whatsapp/chromium`, not your ordinary browser profile or old Node authentication. No separate Node server, `npm start`, or public port is needed.
+An eligible assistant message starts the lane's native `wpp-server` and headless Chromium on demand. No WSLg window or separate Node server is required. On first login, open the temporary localhost URL from the app-server notice on the same computer. In WhatsApp on your **secondary** phone account, open **Linked devices → Link a device** and scan the displayed QR. Anyone with the link on that computer can view the pairing code while it is valid. Do not share the link. It expires after ten minutes and closes when the session synchronizes or the service fails or stops. Closing your browser tab does not stop the channel.
+
+Opening the link does not release a message. The service waits for WhatsApp to synchronize and for the configured **primary** direct chat to become ready. Check the pairing status in Cooldex; losing the localhost connection is not proof of success. The dedicated Chromium profile at `$CODEX_HOME/whatsapp/chromium` retains the login for later runs.
 
 Each lane owns its service namespace, and participating windows in the same lane reuse that service. Run `codex` and `cdx-dev` sequentially, not concurrently: they share the dedicated Chromium profile. If a window closes after the service accepts its message, the message stays in the queue while another backend keeps the service running. When the last connected backend goes away, the service and browser close rather than continuing to hold a package generation open.
 
@@ -81,6 +83,12 @@ From the configured primary account, reply by quoting the specific channel messa
 If the service detects that the WhatsApp page failed during a send, it closes its Chromium and cannot confirm whether the message arrived. Check the primary chat before sending the message yourself. The service does not resend it automatically. Close all participating backends and reopen Cooldex to start a new service.
 
 The channel uses unofficial WhatsApp Web interfaces. They can change, and the [reference client](https://github.com/wwebjs/whatsapp-web.js#disclaimer) warns that WhatsApp can block accounts that use them. The channel does not guarantee delivery or replay history. Offline checks do not establish that a real message reached a phone.
+
+### Cached stdio MCP servers
+
+By default, a new regular session can advertise a configured stdio MCP server's tools from a matching local catalog without starting its process. The first targeted tool or resource request starts the server. If the catalog is missing, incompatible or contains no usable tools, startup must obtain a live catalog. A server that requires a live connection at startup also starts immediately. Set `[features].mcp_lazy_stdio_startup = false` to disable this optimization for regular sessions. This setting does not enable MCP connection sharing.
+
+When the model lists resources or templates across servers, the result distinguishes deferred server names from resources available now. To query a deferred server, specify its name. The operator's explicit `/mcp` status inspection requests live information; it is not a passive count of running servers.
 
 ### Project trust and permissions
 
