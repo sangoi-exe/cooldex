@@ -2414,8 +2414,7 @@ async fn future_pending_environment_can_finish_without_retargeting_the_active_tu
         }])
     };
     thread.start_or_steer_turn(request("wait")).await?;
-    // The HTTP request can arrive before its tool call is recorded. Steering
-    // at that point can preempt the response and discard the wait call.
+    // A received model request does not mean the environment wait has started. Steer the running wait, not the gap before its tool call.
     wait_for_event(&thread, |event| {
         matches!(event, EventMsg::RawResponseItem(raw)
             if matches!(&raw.item, ResponseItem::FunctionCall { call_id, .. }
