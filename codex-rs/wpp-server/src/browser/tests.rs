@@ -638,8 +638,12 @@ async fn pairing_is_manual_reused_bounded_and_reopenable() -> anyhow::Result<()>
         json!({"status":"image","data":"data:image/png;base64,ZmFrZQ=="}),
     )
     .await;
-    if let Ok(response) = invalid {
-        assert!(response.is_empty() || response.starts_with(b"HTTP/1.1 503"));
+    if let Ok(response) = invalid
+        && !response.is_empty()
+    {
+        // The HTTP task can observe revocation before it consumes the interrupted request result.
+        assert!(response.starts_with(b"HTTP/1.1 410 ") || response.starts_with(b"HTTP/1.1 503 "));
+        assert!(http_body(&response)?.is_empty());
     }
     assert_link_closed(&reopened).await?;
     let retry = page.pair().await?;
