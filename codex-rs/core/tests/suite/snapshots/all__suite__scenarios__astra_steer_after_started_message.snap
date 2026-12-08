@@ -2,7 +2,7 @@
 source: core/tests/suite/scenarios.rs
 expression: snapshot
 ---
-Scenario: Astra receives new user input after its unfinished response is interrupted.
+Scenario: Astra finishes a started message before receiving queued human inputs and excludes the stale patch.
 
 ## Window 1
 -- request 1 (request) --
@@ -23,5 +23,11 @@ Scenario: Astra receives new user input after its unfinished response is interru
 -- request 2 (request) --
 07:message/assistant:
     I will draft the update.
-08:message/user:
+08:message/assistant:
+    The launch is tomorrow.
+09:message/user:
     Make it a customer update.
+10:message/user:
+    <send_user_message_question_reply>
+    [{"answer":"Customers","question":"Who is the update for?","questionItemId":"audience-question"}]
+    </send_user_message_question_reply>
