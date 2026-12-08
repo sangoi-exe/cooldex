@@ -8,6 +8,7 @@ use std::sync::Arc;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_protocol::ThreadId;
+use codex_protocol::items::UserMessageItem;
 use codex_protocol::models::local_image_label_text;
 
 use super::App;
@@ -21,6 +22,7 @@ use crate::history_cell::PlainHistoryCell;
 use crate::history_cell::ReasoningSummaryCell;
 use crate::history_cell::SessionInfoCell;
 use crate::history_cell::UserHistoryCell;
+use crate::history_cell::new_user_prompt;
 use crate::history_cell::raw_lines_from_source;
 use crate::legacy_core::config::Config;
 use crate::thread_transcript::RawReasoningVisibility;
@@ -125,7 +127,22 @@ pub(super) async fn load_export_transcript(
         .flat_map(|turn| turn.items)
         .map(|item| item.payload)
     {
-        if let Some(cell) = export_activity_cell(&item) {
+        // Merge-safety anchor: export retains stored Markdown while display decodes task links.
+        if let ThreadItemPayload::UserMessage {
+            id,
+            client_id,
+            content,
+        } = item
+        {
+            let user = UserMessageItem {
+                id,
+                client_id,
+                content: content.into_iter().map(|input| input.into_core()).collect(),
+            };
+            if let Some(cell) = export_user_cell(user) {
+                cells.push(Arc::new(cell));
+            }
+        } else if let Some(cell) = export_activity_cell(&item) {
             cells.push(Arc::new(cell));
         } else {
             cells.extend(thread_items_to_transcript_cells(
@@ -138,6 +155,25 @@ pub(super) async fn load_export_transcript(
         }
     }
     Ok(cells)
+}
+
+fn export_user_cell(user: UserMessageItem) -> Option<UserHistoryCell> {
+    let message = user.message();
+    let (request, _) = crate::user_prompt::extract_prompt_request_with_offset(&message);
+    let message = crate::async_question_reply::display_text(&message)
+        .or_else(|| crate::async_question_reply::display_text(request))
+        .unwrap_or_else(|| request.to_string());
+    let local_images = user.local_image_paths();
+    let remote_images = user.image_urls();
+    if message.trim().is_empty() && local_images.is_empty() && remote_images.is_empty() {
+        return None;
+    }
+    Some(new_user_prompt(
+        message,
+        Vec::new(),
+        local_images,
+        remote_images,
+    ))
 }
 
 fn export_activity_cell(item: &ThreadItemPayload) -> Option<PlainHistoryCell> {

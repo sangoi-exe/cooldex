@@ -41,7 +41,10 @@ fn agent_item(id: &str, text: &str) -> TurnItem {
     })
 }
 
-fn drain_insertions(app: &mut App, events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>) {
+pub(super) fn drain_insertions(
+    app: &mut App,
+    events: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) {
     while let Ok(event) = events.try_recv() {
         if let AppEvent::InsertHistoryCell(cell) = event {
             app.transcript_cells.push(Arc::from(cell));
@@ -63,7 +66,7 @@ async fn drain_native_insertions(
     Ok(())
 }
 
-fn user_cells(app: &App) -> Vec<&UserHistoryCell> {
+pub(super) fn user_cells(app: &App) -> Vec<&UserHistoryCell> {
     app.transcript_cells
         .iter()
         .filter_map(|cell| cell.as_any().downcast_ref::<UserHistoryCell>())
@@ -362,6 +365,17 @@ async fn warm_duplicate_scenario(later_count: usize) -> Result<()> {
             .count(),
         1
     );
+    let prefix = app
+        .transcript_cells
+        .iter()
+        .filter(|cell| crate::history_cell::is_session_history_prefix_cell(cell.as_ref()))
+        .cloned()
+        .collect::<Vec<_>>();
+    assert!(
+        prefix
+            .iter()
+            .any(|cell| cell.as_any().is::<crate::history_cell::SessionInfoCell>())
+    );
     let before = server
         .thread_read(thread_id, /*include_turns*/ true)
         .await?;
@@ -424,6 +438,22 @@ async fn warm_duplicate_scenario(later_count: usize) -> Result<()> {
             Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
         }
     }
+    assert_eq!(
+        server.thread_history_window(thread_id),
+        Some(window.clone())
+    );
+    let surviving_prefix = app
+        .transcript_cells
+        .iter()
+        .filter(|cell| crate::history_cell::is_session_history_prefix_cell(cell.as_ref()))
+        .collect::<Vec<_>>();
+    assert_eq!(surviving_prefix.len(), prefix.len());
+    assert!(
+        surviving_prefix
+            .iter()
+            .zip(&prefix)
+            .all(|(actual, original)| Arc::ptr_eq(actual, original))
+    );
     let after = server
         .thread_read(thread_id, /*include_turns*/ true)
         .await?;
@@ -440,6 +470,29 @@ async fn warm_duplicate_scenario(later_count: usize) -> Result<()> {
     }
     expected.extend(later_turns.iter().map(String::as_str));
     assert_eq!(ids, expected);
+    if later_count >= 5 {
+        let request_id = server.next_request_id();
+        let page: codex_app_server_protocol::ThreadTurnsListResponse = server
+            .request_handle()
+            .request_typed(codex_app_server_protocol::ClientRequest::ThreadTurnsList {
+                request_id,
+                params: codex_app_server_protocol::ThreadTurnsListParams {
+                    thread_id: thread_id.to_string(),
+                    cursor: None,
+                    limit: Some(5),
+                    sort_direction: Some(codex_app_server_protocol::SortDirection::Desc),
+                    items_view: Some(codex_app_server_protocol::TurnItemsView::Full),
+                    history_window: Some(window),
+                },
+            })
+            .await?;
+        assert_eq!(page.data.len(), 5);
+        assert!(page.next_cursor.is_some());
+        assert_eq!(user_cells(&app).len(), later_count);
+    }
+    assert!(!server.has_older_history(thread_id));
+    assert!(!app.scrollback_has_older_history);
+    assert!(!app.request_older_history_page(&mut server, thread_id));
     if later_count == 0 {
         assert!(
             after.turns[0]

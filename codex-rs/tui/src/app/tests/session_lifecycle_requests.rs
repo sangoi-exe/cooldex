@@ -3193,6 +3193,109 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
 }
 
 #[tokio::test]
+async fn persisted_export_keeps_task_link_markdown_while_display_decodes_it() -> Result<()> {
+    let (mut app, _events, _) = make_test_app_with_channels().await;
+    let config = app.config.clone();
+    let request = concat!(
+        "## Referenced chats with Codex:\nPrivate request context\n",
+        "## My request for Codex:\n",
+        "Inspect [@Migration](thread://task-123) and **docs** \u{1b}[31mnow\u{1b}[0m\n[Image #1]"
+    );
+    let link = "[@Migration](thread://task-123)";
+    let start = request.find(link).expect("task reference");
+    let elements = [TextElement::new(
+        (start..start + link.len()).into(),
+        Some("@Migration".to_string()),
+    )];
+    let async_reply = concat!(
+        "# Context from my IDE setup:\nHidden answer context\n",
+        "## My request for Codex:\n",
+        "<send_user_message_question_reply>",
+        "{\"questionItemId\":\"one\",\"question\":\"Which environment?\",\"answer\":\"Staging **now**\"}",
+        "</send_user_message_question_reply>"
+    );
+    let (thread_id, _) = super::prompt_edit_tests::create_prompt_edit_rollout(
+        &config,
+        &[
+            (
+                "task",
+                request,
+                true,
+                false,
+                Some("Assistant **answer**."),
+                &elements,
+            ),
+            ("reply", async_reply, false, false, None, &[]),
+            ("image-only", "", true, false, None, &[]),
+        ],
+        None,
+    )
+    .await?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
+    let started = server
+        .resume_thread(
+            &app.local_settings,
+            config.clone(),
+            thread_id,
+            crate::app_server_session::ResumeModelSettings::OverrideFromCurrentConfig,
+        )
+        .await?;
+    let cells = crate::thread_transcript::thread_items_to_transcript_cells(
+        Some(thread_id),
+        &config.cwd,
+        started.turns.iter().flat_map(Turn::item_payloads).cloned(),
+        crate::thread_transcript::RawReasoningVisibility::Hidden,
+        Some(&config),
+    );
+    let displayed = cells
+        .iter()
+        .filter_map(|cell| cell.as_any().downcast_ref::<UserHistoryCell>())
+        .find(|cell| cell.message.contains("@Migration"))
+        .expect("displayed task reference")
+        .display_lines(/*width*/ 120)
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(displayed.contains("@Migration"), "{displayed}");
+    assert!(!displayed.contains("thread://task-123"), "{displayed}");
+    assert!(
+        !displayed.contains("Private request context"),
+        "{displayed}"
+    );
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await?;
+    app.transcript_cells = cells;
+
+    let directory = tempdir()?;
+    let export_path = directory.path().join("conversation.md");
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::ExportTranscript {
+            destination: TranscriptExportDestination::File(export_path.clone()),
+        },
+    ))
+    .await?;
+    let markdown = std::fs::read_to_string(export_path)?;
+    assert_eq!(
+        markdown,
+        concat!(
+            "# Codex conversation\n",
+            "\n## User\n\n",
+            "Inspect [@Migration](thread://task-123) and **docs** now\n",
+            "[Image #1]\n\n[Image #2]\n",
+            "\n## Assistant\n\nAssistant **answer**.\n",
+            "\n## User\n\n> Which environment?\n\nStaging **now**\n",
+            "\n## User\n\n[Image #1]\n[Image #2]\n"
+        )
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn remote_legacy_history_start_negotiates_once_for_resume_and_fork() -> Result<()> {
     let (app, _codex_home) = make_history_test_app().await?;
     let legacy_thread_id =

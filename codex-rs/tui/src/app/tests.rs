@@ -9055,6 +9055,8 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place() -> Res
 mod prompt_edit_regression_tests;
 #[path = "tests/prompt_edit_tests.rs"]
 mod prompt_edit_tests;
+#[path = "tests/prompt_edit_window_tests.rs"]
+mod prompt_edit_window_tests;
 
 #[tokio::test]
 async fn replay_thread_snapshot_replays_turn_history_in_order() {

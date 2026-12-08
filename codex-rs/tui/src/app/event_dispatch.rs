@@ -822,24 +822,36 @@ impl App {
                     .refresh_history_after_prompt_edit(&self.local_settings, self.config.clone(), thread_id)
                     .await
                     .wrap_err("history was reverted, but refreshing the session failed; resume this session to reload it")?;
-                let changed_window = history_window != app_server.thread_history_window(thread_id);
-                let refreshed_turns = if changed_window {
-                    refreshed.as_ref().map_or(&[][..], |started| started.turns.as_slice())
-                } else { &[] };
-                app_server.refresh_retained_history_after_prompt_edit(
-                    thread_id, &reverted, &mut retained_turns, refreshed_turns, had_older_history,
-                ).await
-                    .wrap_err("history was reverted, but refreshing retained items failed; resume this session to reload it")?;
-                // A same-view replay replaces turn items. Its session header and lineage are not turn items.
-                let session_prefix = if refreshed.is_none() {
-                    self.transcript_cells.iter()
-                        .filter(|cell| history_cell::is_session_history_prefix_cell(cell.as_ref()))
-                        .cloned()
-                        .collect()
-                } else {
-                    Vec::new()
+                let (rollout_path, retained_turns, session_prefix) = match refreshed {
+                    // A new checkpoint defines a new view; only its resumed seed and pagination apply.
+                    Some(started) if history_window != app_server.thread_history_window(thread_id) => {
+                        (started.session.rollout_path, started.turns, Vec::new())
+                    }
+                    same_view => {
+                        app_server.refresh_retained_history_after_prompt_edit(
+                            thread_id, &reverted, &mut retained_turns, had_older_history,
+                        ).await
+                            .wrap_err("history was reverted, but refreshing retained items failed; resume this session to reload it")?;
+                        // A same-view replay replaces turn items, not its session header or lineage.
+                        let session_prefix = self.transcript_cells.iter()
+                            .filter(|cell| history_cell::is_session_history_prefix_cell(cell.as_ref()))
+                            .cloned()
+                            .collect();
+                        let rollout_path = same_view.map_or(reverted.thread.path, |started| started.session.rollout_path);
+                        (rollout_path, retained_turns, session_prefix)
+                    }
                 };
-                let rollout_path = refreshed.map_or(reverted.thread.path, |started| started.session.rollout_path);
+                app_server.select_older_page_after_prompt_edit(thread_id, &retained_turns).await
+                    .wrap_err("history was reverted, but resolving older history failed; resume this session to reload it")?;
+                let latest_turn_id = match reverted.turns_backwards_cursor {
+                    Some(cursor) => {
+                        let page = app_server.thread_turns_page(thread_id, Some(cursor), 1).await
+                            .wrap_err("history was reverted, but reading the replacement tail failed; resume this session to reload it")?;
+                        Some(page.data.into_iter().next()
+                            .ok_or_else(|| color_eyre::eyre::eyre!("the replacement tail cursor did not identify a turn"))?.id)
+                    }
+                    None => None,
+                };
                 // Preserve the widget and unrelated threads; only replace this replay store.
                 self.chat_widget.restore_thread_input_state(
                     /*input_state*/ None,
@@ -884,8 +896,13 @@ impl App {
                 self.app_event_tx.send(AppEvent::ResetTranscriptForThreadSwitch);
                 self.chat_widget.replay_thread_turns(retained_turns.clone(), ReplayKind::ThreadSnapshot);
                 self.chat_widget.restore_user_message_to_composer(prompt);
-                self.ensure_thread_channel(thread_id).store.lock().await
-                    .set_session(session, retained_turns);
+                {
+                    let channel = self.ensure_thread_channel(thread_id);
+                    let mut store = channel.store.lock().await;
+                    store.set_session(session, retained_turns);
+                    // Display clipping must not replace the unwindowed lifecycle tail.
+                    store.latest_turn_id = latest_turn_id;
+                }
                 self.activate_thread_channel(thread_id).await;
                 // Finish after shutdown inserts and any fresh replay; the reset barrier keeps input blocked.
                 self.pending_thread_switch_resets += 1;

@@ -574,7 +574,7 @@ impl AppServerSession {
             if windowed && state.next_item_cursor.is_none() {
                 break;
             }
-            let page = self
+            let mut page = self
                 .thread_items_page_in_window(
                     thread_id,
                     /*turn_id*/ None,
@@ -586,6 +586,15 @@ impl AppServerSession {
             if page.data.is_empty() {
                 state.next_item_cursor = None;
                 break;
+            }
+            // A regular fork has no resume cursor. The first descending page identifies its attachment tip.
+            if config.is_some() && state.attachment_item_cursor.is_none() {
+                state.attachment_item_cursor =
+                    Some(page.backwards_cursor.take().ok_or_else(|| {
+                        color_eyre::eyre::eyre!(
+                            "nonempty attachment item page omitted its backwards cursor"
+                        )
+                    })?);
             }
             scanned_items = scanned_items.saturating_add(page.data.len());
             let items = self

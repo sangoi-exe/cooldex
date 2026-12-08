@@ -748,7 +748,10 @@ async fn prompt_edit_preserves_fixed_beginning_full_turn_seed() -> Result<()> {
             Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
         }
     }
-    assert_eq!(server.thread_history_window(thread_id), Some(window));
+    assert_eq!(
+        server.thread_history_window(thread_id),
+        Some(window.clone())
+    );
     assert_eq!(
         server
             .thread_read(thread_id, /*include_turns*/ true)
@@ -760,6 +763,70 @@ async fn prompt_edit_preserves_fixed_beginning_full_turn_seed() -> Result<()> {
         vec!["turn-0", "turn-1"]
     );
     assert!(server.has_older_history(thread_id));
+    assert_eq!(crate::app_backtrack::user_count(&app.transcript_cells), 0);
+    assert!(app.request_older_history_page(&mut server, thread_id));
+    let older = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let event = events.recv().await.expect("older history page");
+            if matches!(event, AppEvent::OlderThreadHistoryLoaded { .. }) {
+                break event;
+            }
+        }
+    })
+    .await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, older)).await?;
+    let prompts = app
+        .transcript_cells
+        .iter()
+        .filter_map(|cell| cell.as_any().downcast_ref::<UserHistoryCell>())
+        .map(|cell| cell.message.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(prompts, vec!["older 0", "older 1"]);
+    assert!(!server.has_older_history(thread_id));
+    assert_eq!(
+        server.thread_history_window(thread_id),
+        Some(window.clone())
+    );
+    app.chat_widget.restore_thread_input_state(
+        /*input_state*/ None,
+        crate::chatwidget::ThreadInputStateRestoreMode {
+            preserve_in_flight_turn: false,
+        },
+    );
+    let selected_cell =
+        Arc::clone(&app.transcript_cells[nth_user_position(&app.transcript_cells, 1).unwrap()]);
+    Box::pin(app.handle_event(
+        &mut tui,
+        &mut server,
+        AppEvent::RevertSessionForPromptEdit {
+            thread_id,
+            selected_cell,
+            prompt: "older 1".into(),
+        },
+    ))
+    .await?;
+    while let Ok(event) = events.try_recv() {
+        if matches!(
+            event,
+            AppEvent::ResetTranscriptForThreadSwitch
+                | AppEvent::InsertHistoryCell(_)
+                | AppEvent::FinishPromptRevert { .. }
+        ) {
+            Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
+        }
+    }
+    assert_eq!(server.thread_history_window(thread_id), Some(window));
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "older 1");
+    assert_eq!(
+        server
+            .thread_read(thread_id, /*include_turns*/ true)
+            .await?
+            .turns
+            .iter()
+            .map(|turn| turn.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["turn-0"]
+    );
     server.shutdown().await?;
     Ok(())
 }
