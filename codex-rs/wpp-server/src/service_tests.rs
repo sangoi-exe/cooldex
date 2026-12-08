@@ -366,20 +366,20 @@ async fn quote_before_send_result_waits_for_id_without_blocking_earlier_routes()
     b.send(ClientMessage::Publish(question(
         "B",
         0,
-        "Second",
-        &["Alpha", "Beta"],
+        "Qual cor?",
+        &["azul", "verde"],
     )))
     .await;
     let second = fixture.job().await;
 
-    fixture.quote("early-b", "out-b", "2");
-    fixture.quote("early-b", "out-b", "2");
+    fixture.quote("early-b", "out-b", "1");
+    fixture.quote("early-b", "out-b", "1");
     fixture.quote("reply-a", "out-a", "hello");
     assert_eq!(a.answer().await.text, "hello");
     fixture.sent(&second, "out-b");
     let answer = b.answer().await;
     assert_eq!(answer.thread_id, "B");
-    assert_eq!(answer.text, "Beta");
+    assert_eq!(answer.text, "azul");
     assert_eq!(answer.whatsapp_id, "early-b");
     assert!(
         timeout(
