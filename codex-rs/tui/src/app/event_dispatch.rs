@@ -830,6 +830,15 @@ impl App {
                     thread_id, &reverted, &mut retained_turns, refreshed_turns, had_older_history,
                 ).await
                     .wrap_err("history was reverted, but refreshing retained items failed; resume this session to reload it")?;
+                // A same-view replay replaces turn items. Its session header and lineage are not turn items.
+                let session_prefix = if refreshed.is_none() {
+                    self.transcript_cells.iter()
+                        .filter(|cell| history_cell::is_session_history_prefix_cell(cell.as_ref()))
+                        .cloned()
+                        .collect()
+                } else {
+                    Vec::new()
+                };
                 let rollout_path = refreshed.map_or(reverted.thread.path, |started| started.session.rollout_path);
                 // Preserve the widget and unrelated threads; only replace this replay store.
                 self.chat_widget.restore_thread_input_state(
@@ -882,11 +891,13 @@ impl App {
                 self.pending_thread_switch_resets += 1;
                 self.app_event_tx.send(AppEvent::FinishPromptRevert {
                     thread_id,
+                    session_prefix,
                 });
             }
-            AppEvent::FinishPromptRevert { thread_id } => {
+            AppEvent::FinishPromptRevert { thread_id, session_prefix } => {
                 self.pending_thread_switch_resets -= 1;
                 if self.chat_widget.thread_id() == Some(thread_id) {
+                    self.transcript_cells.splice(..0, session_prefix);
                     self.transcript_view = Default::default();
                     self.scrollback_has_older_history = app_server.has_older_history(thread_id);
                     self.deferred_history_lines.clear();

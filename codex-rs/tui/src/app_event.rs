@@ -716,6 +716,7 @@ pub(crate) enum AppEvent {
     },
     FinishPromptRevert {
         thread_id: ThreadId,
+        session_prefix: Vec<Arc<dyn HistoryCell>>,
     },
 
     /// Request to exit the application.
