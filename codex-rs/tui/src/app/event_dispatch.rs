@@ -84,8 +84,6 @@ impl App {
                     | AppEvent::TestConfigNotification
                     | AppEvent::SendConfigTestNotification { .. }
                     | AppEvent::SaveConfigPreference(_)
-                    | AppEvent::SettingsSelectionClosed
-                    | AppEvent::SettingsSelectionSettled
                     | AppEvent::CopyWarning(_)
                     | AppEvent::UpdateWarnings { .. }
                     | AppEvent::CopySelection { .. }
@@ -2365,13 +2363,7 @@ impl App {
                 self.app_event_tx.send(AppEvent::SettingsSelectionSettled);
             }
             AppEvent::SettingsSelectionSettled => {
-                if self.reconnect.offline {
-                    if self.can_settle_settings_selection() {
-                        self.chat_widget.set_queue_autosend_suppressed(false);
-                    }
-                } else {
-                    self.settle_settings_selection(/*release_model_initial*/ false);
-                }
+                self.settle_settings_selection(/*release_model_initial*/ false);
             }
             AppEvent::FetchPermissionProfiles { request_id, thread_cwd } => {
                 if self.chat_widget.permission_popup_request_is_current(request_id) {

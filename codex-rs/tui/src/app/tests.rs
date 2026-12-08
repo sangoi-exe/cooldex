@@ -4095,6 +4095,71 @@ async fn server_only_profile_selection_keeps_turns_on_the_selected_profile() -> 
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn dismissing_wpp_offline_preserves_queued_input_without_submitting() -> Result<()> {
+    let (mut app, mut events, mut ops) = make_test_app_with_channels().await;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let thread_id = ThreadId::new();
+    app.active_thread_id = Some(thread_id);
+    app.primary_thread_id = Some(thread_id);
+    app.chat_widget
+        .handle_thread_session(test_thread_session(thread_id, app.config.cwd.to_path_buf()));
+    app.app_server_target = AppServerTarget::LocalDaemon {
+        endpoint: crate::RemoteAppServerEndpoint::UnixSocket {
+            socket_path: AbsolutePathBuf::relative_to_current_dir("test-daemon.sock")?,
+        },
+        allow_embedded_fallback: false,
+    };
+    while events.try_recv().is_ok() {}
+
+    app.chat_widget.set_queue_autosend_suppressed(true);
+    app.chat_widget
+        .restore_user_message_to_composer("queued instruction".into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    app.chat_widget
+        .restore_user_message_to_composer("/wpp".into());
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let mut opened = false;
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(&event, AppEvent::CodexOp(Op::UserTurn { .. })));
+        if matches!(&event, AppEvent::OpenWppMenu) {
+            opened = true;
+            app.handle_event(&mut tui, &mut server, event).await?;
+        }
+    }
+    assert!(opened);
+    assert!(
+        app.chat_widget
+            .active_view_accepts_input_when_disconnected()
+    );
+    assert!(render_bottom_popup(&app.chat_widget, 100).contains("WhatsApp pessoal"));
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        vec!["queued instruction"]
+    );
+
+    assert!(app.begin_reconnect());
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+        .await?;
+    assert!(app.reconnect.offline);
+    assert!(!app.chat_widget.has_active_view());
+    while let Ok(event) = events.try_recv() {
+        assert!(!matches!(&event, AppEvent::CodexOp(Op::UserTurn { .. })));
+        app.handle_event(&mut tui, &mut server, event).await?;
+    }
+    assert!(
+        !std::iter::from_fn(|| ops.try_recv().ok()).any(|op| matches!(op, Op::UserTurn { .. }))
+    );
+    assert_eq!(
+        app.chat_widget.queued_user_message_texts(),
+        vec!["queued instruction"]
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn remote_resume_rejects_explicit_permission_override() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
