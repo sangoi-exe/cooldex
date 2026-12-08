@@ -233,7 +233,7 @@ async fn filter_guidance_is_recorded_before_retry_wait_can_yield() {
     let outcome = handle_sampling_stream_error(
         &mut retry_state,
         2,
-        CodexErr::ContentFilter,
+        CodexErr::new(CodexErrorDetails::ContentFilter),
         &mut client_session,
         &session,
         &step_context,
