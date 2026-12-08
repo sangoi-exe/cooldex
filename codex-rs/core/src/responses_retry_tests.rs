@@ -2,17 +2,76 @@ use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
 use super::handle_response_stream_error;
 use super::log_retry;
+use super::should_report_first_websocket_retry;
 use crate::realtime_history::RealtimeHistoryState;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use codex_http_client::RetryAfter;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
+use codex_protocol::error::RetryLimitReachedError;
+use http::StatusCode;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Mutex;
 use tokio::time::Instant;
 use tracing_test::internal::MockWriter;
+
+// Debug builds also notify on short reconnects, so exercise the release decision directly.
+#[tokio::test(start_paused = true)]
+async fn first_websocket_notice_requires_long_sampling_overload_or_rate_limit_advice() {
+    let limit = |status| {
+        CodexErr::RetryLimit(RetryLimitReachedError {
+            status,
+            request_id: None,
+        })
+    };
+    let sampling = ResponsesStreamRequest::Sampling;
+    let threshold = Duration::from_secs(10);
+    let advice = RetryAfter::from_delay(threshold).expect("retry deadline");
+    for err in [
+        CodexErr::ServerOverloaded,
+        limit(StatusCode::TOO_MANY_REQUESTS),
+    ] {
+        assert!(!should_report_first_websocket_retry(
+            sampling, &err, threshold
+        ));
+        let err = err.with_retry_after(advice);
+        assert!(should_report_first_websocket_retry(
+            sampling,
+            &err,
+            err.retry_delay(1).expect("server advice")
+        ));
+        assert!(!should_report_first_websocket_retry(
+            ResponsesStreamRequest::RemoteCompactionV2,
+            &err,
+            threshold
+        ));
+        assert!(!should_report_first_websocket_retry(
+            sampling,
+            &err,
+            threshold - Duration::from_millis(1)
+        ));
+    }
+    for err in [
+        limit(StatusCode::SERVICE_UNAVAILABLE),
+        CodexErr::new(CodexErrorDetails::PolicyCapacityUnavailable),
+        CodexErr::QuotaExceeded,
+    ] {
+        assert!(!should_report_first_websocket_retry(
+            sampling,
+            &err.with_retry_after(advice),
+            threshold
+        ));
+    }
+    tokio::time::advance(Duration::from_millis(1)).await;
+    let err = CodexErr::ServerOverloaded.with_retry_after(advice);
+    assert!(!should_report_first_websocket_retry(
+        sampling,
+        &err,
+        err.retry_delay(1).expect("remaining server advice")
+    ));
+}
 
 #[test_case::test_case(0; "disabled")]
 #[test_case::test_case(2; "configured_budget")]
@@ -105,26 +164,30 @@ async fn sampling_retry_logs_stream_error_context() {
 }
 
 /// Time spent reporting a retry must count toward the server's original deadline.
-#[test_case::test_case(CodexErr::InternalServerError; "internal_server_error")]
-#[test_case::test_case(CodexErr::ServerOverloaded; "overload")]
+#[test_case::test_case(CodexErr::InternalServerError, 1; "internal_server_error")]
+#[test_case::test_case(CodexErr::ServerOverloaded, 1; "overload")]
+#[test_case::test_case(CodexErr::ServerOverloaded, 0; "first_long_overload")]
 #[tokio::test]
 #[expect(
     clippy::await_holding_invalid_type,
     reason = "test holds the event-delivery lock to delay notification while virtual time advances"
 )]
-async fn stream_retry_preserves_deadline_across_delayed_notification(error: CodexErr) {
+async fn stream_retry_preserves_deadline_across_delayed_notification(
+    error: CodexErr,
+    previous_retries: u64,
+) {
     let (mut session, turn_context) = make_session_and_context().await;
     let step_context = StepContext::for_test(Arc::new(turn_context));
     session.realtime_history = Some(Mutex::new(RealtimeHistoryState::default()));
     let mut client_session = session.services.model_client.new_session();
-    // The second retry emits a notification even when release builds hide the first.
+    assert!(session.services.model_client.responses_websocket_enabled());
     let mut retry_state = ResponsesStreamRetryState {
-        retries: 1,
+        retries: previous_retries,
         ..Default::default()
     };
 
     tokio::time::pause();
-    let advice = RetryAfter::from_delay(Duration::from_secs(10)).expect("retry deadline");
+    let advice = RetryAfter::from_delay(Duration::from_secs(15)).expect("retry deadline");
     tokio::time::advance(Duration::from_secs(4)).await;
 
     // Hold the event-delivery lock so reporting the error consumes part of the deadline.

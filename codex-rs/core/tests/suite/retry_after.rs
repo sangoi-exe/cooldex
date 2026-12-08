@@ -2072,6 +2072,131 @@ async fn websocket_rate_limit_without_retry_after_is_terminal() -> Result<()> {
     Ok(())
 }
 
+/// A long first overload or rate-limit wait is visible before the retry and can be interrupted.
+#[test_case::test_case(503, "server_is_overloaded", CodexErrorInfo::ServerOverloaded; "overload")]
+#[test_case::test_case(429, "rate_limit_exceeded", CodexErrorInfo::ResponseStreamDisconnected { http_status_code: Some(429) }; "rate_limit")]
+#[tokio::test(flavor = "current_thread")]
+async fn websocket_reports_first_long_retry(
+    status: u16,
+    code: &str,
+    expected: CodexErrorInfo,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_websocket_server(vec![vec![
+        vec![
+            responses::ev_response_created("prewarm"),
+            responses::ev_completed("prewarm"),
+        ],
+        vec![json!({
+            "type": "error",
+            "status": status,
+            "error": {"code": code, "headers": {"Retry-After": "360"}}
+        })],
+    ]])
+    .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_catalog = Some(bundled_models_response().expect("bundled models"));
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(5);
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    let warmup = server
+        .wait_for_request(/*connection_index*/ 0, /*request_index*/ 0)
+        .await;
+    assert_eq!(warmup.body_json()["generate"].as_bool(), Some(false));
+    submit_user_input(&test, "wait for capacity").await?;
+
+    let EventMsg::StreamError(error) =
+        wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::StreamError(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.message, "Reconnecting... 1/5");
+    assert_eq!(error.codex_error_info, Some(expected));
+
+    test.codex.submit(Op::Interrupt).await?;
+    wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::TurnAborted(_))).await;
+    assert_eq!(
+        server
+            .connections()
+            .iter()
+            .map(Vec::len)
+            .collect::<Vec<_>>(),
+        vec![2],
+        "only prewarm and the initial sampling request should be sent"
+    );
+    server.shutdown().await;
+    Ok(())
+}
+
+/// Upgrade overloads use the same first-retry notice without starting another request.
+#[tokio::test(flavor = "current_thread")]
+async fn websocket_upgrade_reports_first_long_overload_retry() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let prewarm_rejection = Mock::given(method("GET"))
+        .and(path("/v1/responses"))
+        .respond_with(ResponseTemplate::new(/*s*/ 503))
+        .with_priority(/*p*/ 1)
+        .up_to_n_times(/*n*/ 1)
+        .expect(/*r*/ 1)
+        .mount_as_scoped(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/v1/responses"))
+        .respond_with(
+            ResponseTemplate::new(/*s*/ 503)
+                .insert_header("Retry-After", "360")
+                .set_body_json(json!({"error": {"code": "server_is_overloaded"}})),
+        )
+        .with_priority(/*p*/ 7)
+        .expect(/*r*/ 1)
+        .mount(&server)
+        .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_catalog = Some(bundled_models_response().expect("bundled models"));
+            config.model_provider.supports_websockets = true;
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(5);
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        prewarm_rejection.wait_until_satisfied(),
+    )
+    .await?;
+    drop(prewarm_rejection);
+    submit_user_input(&test, "wait for capacity during upgrade").await?;
+    let EventMsg::StreamError(error) =
+        wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::StreamError(_))).await
+    else {
+        unreachable!()
+    };
+    assert_eq!(error.message, "Reconnecting... 1/5");
+    assert_eq!(
+        error.codex_error_info,
+        Some(CodexErrorInfo::ServerOverloaded)
+    );
+
+    test.codex.submit(Op::Interrupt).await?;
+    wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::TurnAborted(_))).await;
+    let requests = server.received_requests().await.expect("recorded requests");
+    let methods = requests
+        .iter()
+        .filter(|request| request.url.path() == "/v1/responses")
+        .map(|request| request.method.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(methods, vec!["GET", "GET"]);
+    Ok(())
+}
+
 // Merge-safety anchor: wrapped overloads retry within the existing stream budget; nested server advice remains authoritative and headerless overloads use local backoff.
 /// Wrapped WebSocket overloads recover with server advice or local backoff.
 #[test_case::test_case(None; "without_advice")]
