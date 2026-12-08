@@ -190,8 +190,20 @@ async fn mcp_startup_summary_counts_servers_and_sign_in_subset() -> Result<()> {
     let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.chat_widget
-        .set_mcp_startup_expected_servers(["alpha", "beta", "gamma"].map(str::to_owned));
+        .set_initial_mcp_startup_expected_servers(["alpha", "beta", "gamma"].map(str::to_owned));
     insert_splash(&mut app, &mut tui);
+    for name in ["alpha", "beta", "gamma"] {
+        app.chat_widget.handle_server_notification(
+            ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
+                thread_id: None,
+                name: name.into(),
+                status: McpServerStartupState::Starting,
+                error: None,
+                failure_reason: None,
+            }),
+            /*replay_kind*/ None,
+        );
+    }
     let sign_in = Some(McpServerStartupFailureReason::ReauthenticationRequired);
     for (name, failure_reason) in [("alpha", sign_in), ("beta", sign_in), ("gamma", None)] {
         app.chat_widget.handle_server_notification(

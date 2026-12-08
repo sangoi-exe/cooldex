@@ -5,12 +5,13 @@ use codex_tools::ToolSpec;
 use codex_tools::with_catalog_tool_message;
 use std::collections::BTreeMap;
 
+// Merge-safety anchor: aggregate listings leave dormant servers unqueried; named operations may start them.
 pub fn create_list_mcp_resources_tool(messages: Option<&ToolMessage>) -> ToolSpec {
     let properties = BTreeMap::from([
         (
             "server".to_string(),
             JsonSchema::string(Some(
-                "MCP server name. Omit to list resources from every configured server.".to_string(),
+                "MCP server name. Omit to list resources from ready servers; deferredServers names dormant servers not queried. Specifying a server may start it.".to_string(),
             )),
         ),
         (
@@ -38,7 +39,7 @@ pub fn create_list_mcp_resource_templates_tool(messages: Option<&ToolMessage>) -
         (
             "server".to_string(),
             JsonSchema::string(Some(
-                "MCP server name. Omit to list resource templates from every configured server."
+                "MCP server name. Omit to list resource templates from ready servers; deferredServers names dormant servers not queried. Specifying a server may start it."
                     .to_string(),
             )),
         ),
@@ -83,7 +84,7 @@ pub fn create_read_mcp_resource_tool(messages: Option<&ToolMessage>) -> ToolSpec
     let tool = ResponsesApiTool {
         name: "read_mcp_resource".to_string(),
         description:
-            "Read a specific resource from an MCP server given the server name and resource URI."
+            "Read a specific resource from an MCP server given the server name and resource URI. This may start a deferred server."
                 .to_string(),
         strict: false,
         defer_loading: None,

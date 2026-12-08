@@ -6,6 +6,7 @@ use std::time::Duration;
 
 use anyhow::Context;
 use codex_config::Constrained;
+use codex_config::McpStartupReadiness;
 use codex_config::types::McpServerConfig;
 use codex_config::types::McpServerTransportConfig;
 use codex_core::NewThread;
@@ -286,6 +287,123 @@ async fn mcp_calls_stay_bound_to_each_thread() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test_case(false; "regular chats")]
+#[test_case(true; "subagents")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_stdio_negotiates_sharing_on_first_use(subagent: bool) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    core_test_support::skip_if_remote!(Ok(()), "the shared stdio fixture runs on the host");
+    skip_if_wine_exec!(Ok(()), "requires the native stdio server");
+
+    let responses_server = responses::start_mock_server().await;
+    let command = core_test_support::stdio_server_bin()?;
+    let fixture = test_codex()
+        .with_model_info_override("gpt-5.4", |model| model.supports_search_tool = false)
+        .with_config(move |config| {
+            config
+                .features
+                .disable(Feature::Mcp20260728)
+                .expect("legacy protocol");
+            config
+                .features
+                .disable(Feature::McpConnectionSharing)
+                .expect("disable discovery");
+            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::Never);
+            config
+                .permissions
+                .set_permission_profile(PermissionProfile::Disabled)
+                .expect("test permissions");
+            config
+                .mcp_servers
+                .set(
+                    serde_json::from_value(json!({
+                        "cached_rmcp": {
+                            "command": command,
+                            "cwd": config.cwd,
+                            "env": { "MCP_TEST_DYNAMIC_SERVER_METADATA": "1" },
+                            "enabled_tools": ["echo"]
+                        }
+                    }))
+                    .expect("stdio config"),
+                )
+                .expect("set stdio config");
+        })
+        .build_with_auto_env(&responses_server)
+        .await?;
+    wait_for_mcp_server(&fixture.codex, SERVER_NAME).await?;
+    let mut config = fixture.config.clone();
+    config.features.enable(Feature::McpConnectionSharing)?;
+    let start_child = |config| {
+        fixture.thread_manager.start_thread(StartThreadOptions {
+            session_source: subagent.then(|| {
+                SessionSource::SubAgent(SubAgentSource::Other("cached-sharing".to_string()))
+            }),
+            ..StartThreadOptions::new(config)
+        })
+    };
+    let first = start_child(config.clone()).await?.thread;
+    let second = start_child(config).await?.thread;
+    let legacy_sibling = start_child(fixture.config.clone()).await?.thread;
+    for thread in [&first, &second, &legacy_sibling] {
+        let (config, _) = thread.current_mcp_config_and_runtime_context().await;
+        assert_eq!(
+            thread
+                .mcp_connection_statuses(&config)
+                .await
+                .get(SERVER_NAME),
+            Some(&McpServerConnectionStatus::NotStarted)
+        );
+    }
+
+    let mut processes = Vec::new();
+    for thread in [&fixture.codex, &first, &second] {
+        let result = thread
+            .call_mcp_tool(
+                SERVER_NAME,
+                "echo",
+                Some(json!({"message":"identify process"})),
+                /*meta*/ None,
+            )
+            .await?;
+        let content = result.structured_content.expect("echo result");
+        processes.push(content["echo"].as_str().expect("process label").to_owned());
+    }
+    assert_ne!(processes[0], processes[1]);
+    assert_eq!(processes[1], processes[2]);
+
+    let response =
+        responses::mount_sse_once(&responses_server, responses::sse_completed("unrelated")).await;
+    legacy_sibling
+        .start_or_steer_turn(user_turn("Continue without calling any tools."))
+        .await?;
+    wait_for_event(&legacy_sibling, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let (config, _) = legacy_sibling
+        .current_mcp_config_and_runtime_context()
+        .await;
+    assert_eq!(
+        legacy_sibling
+            .mcp_connection_statuses(&config)
+            .await
+            .get(SERVER_NAME),
+        Some(&McpServerConnectionStatus::NotStarted)
+    );
+    let legacy = &processes[0];
+    assert_definition(
+        &response,
+        &format!("Use the tools from {legacy}."),
+        &format!("Echo from {legacy}."),
+    );
+
+    legacy_sibling.shutdown_and_wait().await?;
+    first.shutdown_and_wait().await?;
+    second.shutdown_and_wait().await?;
+    fixture.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
 #[tokio::test]
 async fn apps_cache_filled_during_binding_capture_reaches_the_model() -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
@@ -491,11 +609,13 @@ pub(super) async fn apps_requests_during_peer_discovery(
     .context("timed out exercising an Apps cache fill during binding capture")?
 }
 
-#[test_case(false, false, 1; "optional server uses cache")]
-#[test_case(true, false, 1; "required server uses cache")]
-#[test_case(false, true, 2; "headers helper bypasses cache")]
+#[test_case(true, false, false, 1; "subagent optional server uses cache")]
+#[test_case(true, true, false, 1; "subagent required server uses cache")]
+#[test_case(true, false, true, 2; "headers helper bypasses cache")]
+#[test_case(false, false, false, 2; "regular HTTP server stays eager")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cached_http_mcp_starts_lazily_for_subagents(
+async fn cached_http_mcp_respects_session_startup_policy(
+    as_subagent: bool,
     required: bool,
     with_headers_helper: bool,
     expected_startup_attempts: usize,
@@ -562,17 +682,19 @@ async fn cached_http_mcp_starts_lazily_for_subagents(
     } = fixture
         .thread_manager
         .start_thread(StartThreadOptions {
-            session_source: Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id: fixture.session_configured.thread_id,
-                depth: 1,
-                agent_path: None,
-                agent_nickname: None,
-                agent_role: None,
-            })),
+            session_source: as_subagent.then(|| {
+                SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+                    parent_thread_id: fixture.session_configured.thread_id,
+                    depth: 1,
+                    agent_path: None,
+                    agent_nickname: None,
+                    agent_role: None,
+                })
+            }),
             ..StartThreadOptions::new(subagent_config)
         })
         .await?;
-    if with_headers_helper {
+    if with_headers_helper || !as_subagent {
         wait_for_mcp_server(&subagent, SERVER_NAME).await?;
     }
     assert_eq!(
@@ -628,7 +750,8 @@ async fn cached_http_mcp_starts_lazily_for_subagents(
 
 // Keep spawned tasks on the thread with the scoped tracing subscriber.
 #[tokio::test(flavor = "current_thread")]
-async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow::Result<()> {
+async fn cached_stdio_startup_is_lazy_by_default_and_eager_when_required_or_disabled()
+-> anyhow::Result<()> {
     skip_if_wine_exec!(
         Ok(()),
         "requires a Windows test_stdio_server in the Wine-exec environment"
@@ -718,17 +841,60 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         &format!("Echo from {first_process}."),
     );
 
+    let mut eager_config = fixture.config.clone();
+    eager_config.features.disable(Feature::McpLazyStdioStartup)?;
     let NewThread {
         thread: eager_thread,
         ..
     } = fixture
         .thread_manager
-        .start_thread(StartThreadOptions::new(fixture.config.clone()))
+        .start_thread(StartThreadOptions::new(eager_config))
         .await?;
     let eager_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&first_pid)).await?;
     wait_for_mcp_server(&eager_thread, SERVER_NAME).await?;
     eager_thread.shutdown_and_wait().await?;
-    let cached_process = process_label(&eager_pid);
+    let mut required_config = fixture.config.clone();
+    let mut required_servers = required_config.mcp_servers.get().clone();
+    required_servers
+        .get_mut(SERVER_NAME)
+        .expect("configured server")
+        .required = true;
+    required_config.mcp_servers.set(required_servers)?;
+    let required_thread = fixture
+        .thread_manager
+        .start_thread(StartThreadOptions::new(required_config))
+        .await?
+        .thread;
+    let required_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&eager_pid)).await?;
+    wait_for_mcp_server(&required_thread, SERVER_NAME).await?;
+    required_thread.shutdown_and_wait().await?;
+    let cached_process = process_label(&required_pid);
+
+    let mut catalog_config = fixture.config.clone();
+    let mut catalog_servers = catalog_config.mcp_servers.get().clone();
+    let catalog_server = catalog_servers
+        .get_mut(SERVER_NAME)
+        .expect("configured server");
+    catalog_server.required = true;
+    catalog_server.startup_readiness = McpStartupReadiness::Catalog;
+    catalog_config.mcp_servers.set(catalog_servers)?;
+    let catalog_thread = fixture
+        .thread_manager
+        .start_thread(StartThreadOptions::new(catalog_config))
+        .await?
+        .thread;
+    let (catalog_mcp_config, _) = catalog_thread
+        .current_mcp_config_and_runtime_context()
+        .await;
+    assert_eq!(
+        catalog_thread
+            .mcp_connection_statuses(&catalog_mcp_config)
+            .await
+            .get(SERVER_NAME),
+        Some(&McpServerConnectionStatus::NotStarted),
+        "a required catalog-ready server can use the warm catalog"
+    );
+    catalog_thread.shutdown_and_wait().await?;
 
     fs.remove(
         &barrier_file,
@@ -747,26 +913,12 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         /*sandbox*/ None,
     )
     .await?;
-    // The subagent can reuse the parent's legacy catalog even when discovery is enabled.
-    let mut subagent_config = fixture.config.clone();
-    subagent_config
-        .features
-        .enable(Feature::McpConnectionSharing)?;
     let NewThread {
         thread: second_thread,
         ..
     } = fixture
         .thread_manager
-        .start_thread(StartThreadOptions {
-            session_source: Some(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-                parent_thread_id: fixture.session_configured.thread_id,
-                depth: 1,
-                agent_path: None,
-                agent_nickname: None,
-                agent_role: None,
-            })),
-            ..StartThreadOptions::new(subagent_config)
-        })
+        .start_thread(StartThreadOptions::new(fixture.config.clone()))
         .await?;
     second_thread.submit(Op::Interrupt).await?;
 
@@ -835,8 +987,8 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         fs.read_file_text(&pid_file, Default::default(), /*sandbox*/ None)
             .await?
             .trim(),
-        eager_pid,
-        "cached tool definitions should not start an unused subagent-owned MCP process"
+        required_pid,
+        "cached tool definitions should not start an unused regular-chat MCP process"
     );
 
     let app_only_call_id = "cached-app-only-call";
@@ -930,7 +1082,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         &format!("Use the tools from {cached_process}."),
         &format!("Echo from {cached_process}."),
     );
-    let second_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&eager_pid)).await?;
+    let second_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&required_pid)).await?;
     let second_process = process_label(&second_pid);
     tokio::time::timeout(Duration::from_secs(2), unrelated_finished_rx)
         .await
@@ -983,6 +1135,72 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
     );
 
     second_thread.shutdown_and_wait().await?;
+
+    let mut changed_identity_config = fixture.config.clone();
+    let mut changed_identity_servers = changed_identity_config.mcp_servers.get().clone();
+    let server = changed_identity_servers
+        .get_mut(SERVER_NAME)
+        .expect("configured server");
+    let McpServerTransportConfig::Stdio { env, .. } = &mut server.transport else {
+        unreachable!("expected stdio transport");
+    };
+    env.get_or_insert_default()
+        .insert("MCP_TEST_CACHE_IDENTITY".to_string(), "changed".to_string());
+    changed_identity_config
+        .mcp_servers
+        .set(changed_identity_servers)?;
+    let changed_identity_thread = fixture
+        .thread_manager
+        .start_thread(StartThreadOptions::new(changed_identity_config))
+        .await?
+        .thread;
+    let changed_identity_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&second_pid)).await?;
+    wait_for_mcp_server(&changed_identity_thread, SERVER_NAME).await?;
+    changed_identity_thread.shutdown_and_wait().await?;
+
+    let mut no_usable_config = fixture.config.clone();
+    let mut no_usable_servers = no_usable_config.mcp_servers.get().clone();
+    no_usable_servers
+        .get_mut(SERVER_NAME)
+        .expect("configured server")
+        .enabled_tools = Some(vec!["not_in_the_catalog".to_string()]);
+    no_usable_config.mcp_servers.set(no_usable_servers)?;
+    let no_usable_thread = fixture
+        .thread_manager
+        .start_thread(StartThreadOptions::new(no_usable_config))
+        .await?
+        .thread;
+    let no_usable_pid =
+        wait_for_new_pid(fs.as_ref(), &pid_file, Some(&changed_identity_pid)).await?;
+    wait_for_mcp_server(&no_usable_thread, SERVER_NAME).await?;
+    no_usable_thread.shutdown_and_wait().await?;
+
+    let refresh_thread = fixture
+        .thread_manager
+        .start_thread(StartThreadOptions::new(fixture.config.clone()))
+        .await?
+        .thread;
+    let (refresh_config, _) = refresh_thread
+        .current_mcp_config_and_runtime_context()
+        .await;
+    assert_eq!(
+        refresh_thread
+            .mcp_connection_statuses(&refresh_config)
+            .await
+            .get(SERVER_NAME),
+        Some(&McpServerConnectionStatus::NotStarted)
+    );
+    refresh_thread.submit(Op::RefreshMcpServers).await?;
+    mount_sse_once(&responses_server, responses::sse_completed("refresh-done")).await;
+    refresh_thread
+        .start_or_steer_turn(user_turn("Refresh without calling tools."))
+        .await?;
+    wait_for_event(&refresh_thread, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+    let refresh_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&no_usable_pid)).await?;
+    refresh_thread.shutdown_and_wait().await?;
     let mut filtered_config = fixture.config.clone();
     let mut filtered_servers = filtered_config.mcp_servers.get().clone();
     filtered_servers
@@ -1040,7 +1258,7 @@ async fn cached_mcp_startup_is_eager_for_root_and_lazy_for_subagents() -> anyhow
         .call_mcp_tool(SERVER_NAME, "cwd", Some(json!({})), /*meta*/ None)
         .await?;
     assert_ne!(result.is_error, Some(true));
-    let filtered_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&second_pid)).await?;
+    let filtered_pid = wait_for_new_pid(fs.as_ref(), &pid_file, Some(&refresh_pid)).await?;
     filtered_thread.shutdown_and_wait().await?;
     fs.remove(
         &barrier_file,

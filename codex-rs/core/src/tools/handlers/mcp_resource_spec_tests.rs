@@ -16,7 +16,7 @@ fn list_mcp_resources_tool_matches_expected_spec() {
                     (
                         "server".to_string(),
                         JsonSchema::string(Some(
-                                "MCP server name. Omit to list resources from every configured server."
+                                "MCP server name. Omit to list resources from ready servers; deferredServers names dormant servers not queried. Specifying a server may start it."
                                     .to_string(),
                             ),),
                     ),
@@ -46,7 +46,7 @@ fn list_mcp_resource_templates_tool_matches_expected_spec() {
                     (
                         "server".to_string(),
                         JsonSchema::string(Some(
-                                "MCP server name. Omit to list resource templates from every configured server."
+                                "MCP server name. Omit to list resource templates from ready servers; deferredServers names dormant servers not queried. Specifying a server may start it."
                                     .to_string(),
                             ),),
                     ),
@@ -70,7 +70,7 @@ fn read_mcp_resource_tool_matches_expected_spec() {
         ToolSpec::Function(ResponsesApiTool {
             name: "read_mcp_resource".to_string(),
             description:
-                "Read a specific resource from an MCP server given the server name and resource URI."
+                "Read a specific resource from an MCP server given the server name and resource URI. This may start a deferred server."
                     .to_string(),
             strict: false,
             defer_loading: None,

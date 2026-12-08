@@ -63,31 +63,30 @@ impl App {
     }
 
     pub(super) fn refresh_mcp_startup_expected_servers_from_config(&mut self) {
-        if self
+        let is_subagent = self
             .current_displayed_thread_id()
             .zip(self.primary_thread_id)
             .is_some_and(|(thread_id, primary_thread_id)| {
                 self.agent_navigation.is_parent_owned(thread_id)
                     || (thread_id != primary_thread_id
                         && !self.side_threads.contains_key(&thread_id))
-            })
-        {
-            // Subagents can defer cached servers indefinitely, so only servers
-            // that actually report startup should keep their status running.
-            self.chat_widget
-                .set_mcp_startup_expected_servers(std::iter::empty());
+            });
+        // Merge-safety anchor: cached stdio deferral is default, and InstanceChild uses observed startup notifications.
+        if is_subagent || !matches!(self.app_server_target, crate::AppServerTarget::Embedded) {
+            // Attached backends may have started before subscription or use different config.
+            self.chat_widget.track_reported_mcp_startup_servers();
             return;
         }
 
-        let enabled_config_mcp_servers: Vec<String> = self
+        let eager_servers = self
             .config
             .mcp_servers
             .get()
             .iter()
-            .filter_map(|(name, server)| server.enabled.then_some(name.clone()))
-            .collect();
+            .filter(|(_, server)| server.enabled && !server.can_defer_stdio_startup())
+            .map(|(name, _)| name.clone());
         self.chat_widget
-            .set_mcp_startup_expected_servers(enabled_config_mcp_servers);
+            .set_initial_mcp_startup_expected_servers(eager_servers);
     }
 
     pub(super) async fn handle_app_server_event(

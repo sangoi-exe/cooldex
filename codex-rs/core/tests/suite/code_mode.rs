@@ -1228,6 +1228,7 @@ async fn code_mode_excludes_mcp_servers_using_their_configured_identity(
                 .expect("test config should allow MCP servers");
         });
     let base_test = builder.build_with_auto_env(&server).await?;
+    wait_for_mcp_server(&base_test.codex, "rmcp").await?;
     let namespace = if non_prefixed_mcp_tool_names {
         "rmcp"
     } else {
@@ -1258,7 +1259,7 @@ async fn code_mode_excludes_mcp_servers_using_their_configured_identity(
     let mut test = base_test;
     test.codex = new_thread.thread;
     test.session_configured = new_thread.session_configured;
-    wait_for_mcp_server(&test.codex, "rmcp").await?;
+    // The warmed catalog lets this thread expose tools without starting its server.
     test.submit_turn("inspect the directly callable MCP tool")
         .await?;
 

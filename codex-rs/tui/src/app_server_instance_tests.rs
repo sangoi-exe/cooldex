@@ -9,7 +9,24 @@ use std::process::Command;
 use std::process::Stdio;
 use std::time::Duration;
 
+use app_test_support::MockResponsesConfig;
+use codex_app_server_client::AppServerClient;
+use codex_app_server_client::AppServerEvent;
 use codex_app_server_client::RemoteAppServerEndpoint;
+use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::McpServerToolCallParams;
+use codex_app_server_protocol::McpServerToolCallResponse;
+use codex_app_server_protocol::RequestId;
+use codex_app_server_protocol::ServerNotification;
+use codex_app_server_protocol::SessionSource;
+use codex_app_server_protocol::ThreadSource;
+use codex_app_server_protocol::ThreadStartParams;
+use codex_app_server_protocol::ThreadStartResponse;
+use codex_app_server_protocol::TurnStartParams;
+use codex_app_server_protocol::TurnStartResponse;
+use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::UserInput;
+use codex_features::Feature;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_cargo_bin::cargo_bin;
 use codex_utils_process::ProcessIdentity;
@@ -17,7 +34,9 @@ use codex_utils_process::ProcessSignal;
 use codex_utils_process::send_signal;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::WrapErr;
+use core_test_support::responses;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use serial_test::serial;
 use tempfile::TempDir;
 use tokio::time::Instant;
@@ -32,6 +51,7 @@ const PARENT_HELPER_READY_ENV: &str = "CODEX_TEST_INSTANCE_PARENT_HELPER_READY";
 const SIGNAL_HELPER_READY_ENV: &str = "CODEX_TEST_INSTANCE_SIGNAL_HELPER_READY";
 const SIGNAL_HELPER_IGNORE_TERM_ENV: &str = "CODEX_TEST_INSTANCE_SIGNAL_HELPER_IGNORE_TERM";
 const TEST_INSTANCE_ENDPOINT_ENV: &str = "CODEX_TEST_INSTANCE_ENDPOINT";
+const TEST_INSTANCE_ISOLATED_ENV: &str = "CODEX_TEST_INSTANCE_ISOLATED";
 
 fn absolute(path: &Path) -> Result<AbsolutePathBuf> {
     AbsolutePathBuf::from_absolute_path(path).map_err(color_eyre::Report::new)
@@ -162,6 +182,15 @@ async fn app_server_child_helper() -> Result<()> {
     let Some(socket_path) = std::env::var_os(TEST_INSTANCE_ENDPOINT_ENV).map(PathBuf::from) else {
         return Ok(());
     };
+    let loader_overrides = if std::env::var_os(TEST_INSTANCE_ISOLATED_ENV).is_some() {
+        codex_config::LoaderOverrides {
+            ignore_project_config: true,
+            ignore_user_and_project_exec_policy_rules: true,
+            ..codex_config::LoaderOverrides::without_managed_config_for_tests()
+        }
+    } else {
+        codex_config::LoaderOverrides::default()
+    };
     codex_app_server::run_main_with_transport_options(
         codex_arg0::Arg0DispatchPaths {
             codex_self_exe: Some(std::env::current_exe()?),
@@ -169,7 +198,7 @@ async fn app_server_child_helper() -> Result<()> {
             main_execve_wrapper_exe: None,
         },
         codex_utils_cli::CliConfigOverrides::default(),
-        codex_config::LoaderOverrides::default(),
+        loader_overrides,
         /*strict_config*/ false,
         /*default_analytics_enabled*/ false,
         codex_app_server::AppServerTransport::UnixSocket {
@@ -566,6 +595,247 @@ async fn two_instance_children_use_distinct_endpoints_and_reap_cleanly() -> Resu
 
     let root = home.path().join("tmp/app-server-instances");
     assert!(owner_entries(&root)?.is_empty());
+    Ok(())
+}
+
+fn isolated_instance_launch(home: &Path) -> Result<InstanceChildLaunch> {
+    let test_exe = std::env::current_exe()?;
+    let test_exe = test_exe.to_string_lossy();
+    let test_exe = shlex::try_quote(test_exe.as_ref())?;
+    let home_arg = home.to_string_lossy();
+    let home_arg = shlex::try_quote(home_arg.as_ref())?;
+    let wrapper = home.join("isolated-instance-wrapper.sh");
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o700)
+        .open(&wrapper)?;
+    writeln!(
+        file,
+        "#!/bin/sh\nexec /usr/bin/env -i HOME={home_arg} CODEX_HOME={home_arg} XDG_CONFIG_HOME={home_arg} XDG_CACHE_HOME={home_arg} XDG_DATA_HOME={home_arg} TMPDIR={home_arg} PATH=/usr/bin:/bin GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null CODEX_TEST_INSTANCE_ENDPOINT=\"$CODEX_TEST_INSTANCE_ENDPOINT\" CODEX_TEST_INSTANCE_ISOLATED=1 {test_exe} --exact app_server_instance::tests::app_server_child_helper --ignored --nocapture"
+    )?;
+    file.sync_all()?;
+    instance_launch_for_exe(home, wrapper)
+}
+
+fn stdio_start_ledger(home: &Path) -> Result<(PathBuf, PathBuf, PathBuf, PathBuf)> {
+    let ledger = home.join("stdio-starts.txt");
+    let stderr = home.join("stdio-stderr.txt");
+    let wrapper = home.join("stdio-fixture.sh");
+    let server = std::fs::canonicalize(core_test_support::stdio_server_bin()?)?;
+    let server_arg = server.to_string_lossy();
+    let server_arg = shlex::try_quote(server_arg.as_ref())?;
+    let ledger_arg = ledger.to_string_lossy();
+    let ledger_arg = shlex::try_quote(ledger_arg.as_ref())?;
+    let stderr_arg = stderr.to_string_lossy();
+    let stderr_arg = shlex::try_quote(stderr_arg.as_ref())?;
+    let mut file = OpenOptions::new()
+        .create_new(true)
+        .write(true)
+        .mode(0o700)
+        .open(&wrapper)?;
+    writeln!(
+        file,
+        "#!/bin/sh\nprintf '%s\\n' \"$$\" >> {ledger_arg} || exit 1\nexec {server_arg} 2>> {stderr_arg}"
+    )?;
+    file.sync_all()?;
+    Ok((wrapper, ledger, stderr, server))
+}
+
+fn observed_stdio_starts(ledger: &Path, stderr: &Path) -> Result<Vec<u32>> {
+    let pids = std::fs::read_to_string(ledger)?
+        .lines()
+        .map(str::parse)
+        .collect::<std::result::Result<Vec<u32>, _>>()?;
+    let banners = std::fs::read_to_string(stderr)?
+        .lines()
+        .filter(|line| *line == "starting rmcp test server")
+        .count();
+    assert_eq!(
+        pids.len(),
+        banners,
+        "every recorded launch must reach the fixture"
+    );
+    Ok(pids)
+}
+
+async fn complete_fixture_turn(
+    client: &mut AppServerClient,
+    thread_id: &str,
+    id: i64,
+) -> Result<()> {
+    let started: TurnStartResponse = client
+        .request_typed(ClientRequest::TurnStart {
+            request_id: RequestId::Integer(id),
+            params: TurnStartParams {
+                thread_id: thread_id.to_string(),
+                input: vec![UserInput::Text {
+                    text: "Inspect the available tools.".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            },
+        })
+        .await?;
+    timeout(Duration::from_secs(30), async {
+        loop {
+            let event = client
+                .next_event()
+                .await
+                .ok_or_else(|| color_eyre::eyre::eyre!("instance event stream closed"))?;
+            if let AppServerEvent::ServerNotification(notification) = event
+                && let ServerNotification::TurnCompleted(completed) = *notification
+                && completed.thread_id == thread_id
+                && completed.turn.id == started.turn.id
+            {
+                assert_eq!(
+                    completed.turn.status,
+                    TurnStatus::Completed,
+                    "{:?}",
+                    completed.turn.error
+                );
+                return Ok::<(), color_eyre::Report>(());
+            }
+        }
+    })
+    .await
+    .wrap_err("timed out waiting for the fixture turn")??;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial(app_server_instance)]
+async fn private_instance_defers_warm_stdio_until_first_tool_call() -> Result<()> {
+    let home = TempDir::new()?;
+    let (wrapper, ledger, stderr, fixture_exe) = stdio_start_ledger(home.path())?;
+    let model = app_test_support::create_mock_responses_server_repeating_assistant("Ready").await;
+    assert!(model.address().ip().is_loopback());
+    app_test_support::write_models_cache(home.path()).await?;
+    MockResponsesConfig::new(&model.uri())
+        .with_provider_config("requires_openai_auth = false\nsupports_websockets = false")
+        .with_root_config(&format!("chatgpt_base_url = {:?}", model.uri()))
+        .enable_feature(Feature::McpLazyStdioStartup)
+        .disable_feature(Feature::McpConnectionSharing)
+        .with_extra_config(&format!(
+            "[tui]\napp_server_mode = \"instance_child\"\n[mcp_servers.fixture]\ncommand = {}\nenabled_tools = [\"echo\"]\n[mcp_servers.fixture.env]\nMCP_TEST_DYNAMIC_SERVER_METADATA = \"1\"\n",
+            toml::Value::String(wrapper.to_string_lossy().into_owned())
+        ))
+        .write(home.path())?;
+
+    let started = AppServerInstance::start(isolated_instance_launch(home.path())?).await?;
+    let backend = started
+        .supervisor
+        .child_identity()
+        .await?
+        .expect("backend PID");
+    let helper_exe = std::fs::canonicalize(std::env::current_exe()?)?;
+    assert_eq!(
+        std::fs::read_link(format!("/proc/{}/exe", backend.pid()))?,
+        helper_exe
+    );
+    println!("instance_helper={}", helper_exe.display());
+    println!("stdio_fixture={}", fixture_exe.display());
+    let mut client = started.client;
+    let mut threads = Vec::new();
+    for index in 0..2 {
+        let response: ThreadStartResponse = client
+            .request_typed(ClientRequest::ThreadStart {
+                request_id: RequestId::Integer(index * 2 + 1),
+                params: ThreadStartParams {
+                    thread_source: Some(ThreadSource::User),
+                    ..Default::default()
+                },
+            })
+            .await?;
+        assert_eq!(response.thread.source, SessionSource::Cli);
+        assert_eq!(response.thread.thread_source, Some(ThreadSource::User));
+        assert_eq!(response.thread.parent_thread_id, None);
+        complete_fixture_turn(&mut client, &response.thread.id, index * 2 + 2).await?;
+        threads.push(response.thread);
+        let pids = observed_stdio_starts(&ledger, &stderr)?;
+        assert_eq!(
+            pids.len(),
+            1,
+            "cold and warm enumeration should have one process"
+        );
+        let requests = responses::received_responses_requests(&model).await;
+        assert_eq!(requests.len(), threads.len());
+        let request = requests
+            .last()
+            .expect("completed turn sent a request")
+            .body_json();
+        let expected_description = format!("Echo from rmcp-test-process-{}.", pids[0]);
+        let tool = responses::namespace_child_tool(&request, "mcp__fixture", "echo")
+            .or_else(|| {
+                request["tools"]
+                    .as_array()?
+                    .iter()
+                    .find(|tool| tool["name"] == "mcp__fixture__echo")
+            })
+            .expect("model request should advertise the fixture echo tool");
+        assert_eq!(
+            tool["description"].as_str(),
+            Some(expected_description.as_str())
+        );
+        println!(
+            "backend={} phase={} starts={pids:?}",
+            backend.pid(),
+            if index == 0 { "cold" } else { "warm" }
+        );
+    }
+    assert_ne!(threads[0].id, threads[1].id);
+    assert_ne!(threads[0].session_id, threads[1].session_id);
+    assert_eq!(
+        started.supervisor.child_identity().await?,
+        Some(backend.clone())
+    );
+
+    let result: McpServerToolCallResponse = client
+        .request_typed(ClientRequest::McpServerToolCall {
+            request_id: RequestId::Integer(5),
+            params: McpServerToolCallParams {
+                thread_id: threads[1].id.clone(),
+                server: "fixture".to_string(),
+                tool: "echo".to_string(),
+                arguments: Some(json!({"message": "fixture ping"})),
+                meta: None,
+            },
+        })
+        .await?;
+    let pids = observed_stdio_starts(&ledger, &stderr)?;
+    assert_eq!(
+        pids.len(),
+        2,
+        "first warm tool call should launch one process"
+    );
+    assert_ne!(pids[0], pids[1]);
+    assert_eq!(result.is_error, Some(false));
+    assert_eq!(
+        result.structured_content,
+        Some(json!({"echo": format!("rmcp-test-process-{}", pids[1]), "env": null}))
+    );
+    assert_eq!(
+        started.supervisor.child_identity().await?,
+        Some(backend.clone())
+    );
+    let cold_process = ProcessIdentity::capture(pids[0])
+        .await
+        .map_err(|err| color_eyre::eyre::eyre!("failed to capture cold fixture identity: {err}"))?;
+    let warm_process = ProcessIdentity::capture(pids[1])
+        .await
+        .map_err(|err| color_eyre::eyre::eyre!("failed to capture warm fixture identity: {err}"))?;
+    assert!(identity_is_active(&cold_process).await?);
+    assert!(identity_is_active(&warm_process).await?);
+    for pid in &pids {
+        assert_eq!(std::fs::read_link(format!("/proc/{pid}/exe"))?, fixture_exe);
+    }
+    println!("backend={} phase=first-call starts={pids:?}", backend.pid());
+
+    client.shutdown().await?;
+    started.supervisor.shutdown().await?;
+    assert!(!identity_is_active(&backend).await?);
+    wait_for_process_exit(&cold_process, Duration::from_secs(5)).await?;
+    wait_for_process_exit(&warm_process, Duration::from_secs(5)).await?;
     Ok(())
 }
 

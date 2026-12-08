@@ -284,6 +284,8 @@ pub enum Feature {
     McpToolListChanged,
     /// Discover and share eligible local stdio connections across chats.
     McpConnectionSharing,
+    /// Defer eligible stdio startup in regular chats with a warm tool catalog.
+    McpLazyStdioStartup,
     /// Enable MCP protocol version 2026-07-28 for the host-owned Codex Apps server.
     CodexAppsMcp20260728,
     /// Let host-owned Apps catalog reads overlap the initial tool inventory.
@@ -1076,6 +1078,7 @@ pub const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &[
     "codex_apps_mcp_2026_07_28",
     "mcp_2026_07_28",
     "mcp_connection_sharing",
+    "mcp_lazy_stdio_startup",
     "memories",
     "mentions_v2",
     "remote_control",
@@ -1716,6 +1719,12 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "mcp_connection_sharing",
         stage: Stage::UnderDevelopment,
         default_enabled: false,
+    },
+    FeatureSpec {
+        id: Feature::McpLazyStdioStartup,
+        key: "mcp_lazy_stdio_startup",
+        stage: Stage::Stable,
+        default_enabled: true,
     },
     FeatureSpec {
         id: Feature::AppsEarlyResourceDiscovery,

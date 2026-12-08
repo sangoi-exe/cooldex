@@ -6,7 +6,8 @@
 //! Initial and runtime diagnostics remain in retained history and the warnings viewer;
 //! compact history hides their full text behind the persistent warning notice.
 
-use std::collections::BTreeSet;
+use std::collections::HashMap;
+use std::collections::HashSet;
 
 use codex_app_server_protocol::McpServerStartupFailureReason;
 use codex_app_server_protocol::McpServerStartupState;
@@ -28,6 +29,30 @@ pub(crate) enum McpStartupStatus {
     Cancelled,
 }
 
+impl McpStartupStatus {
+    fn is_diagnostic(&self) -> bool {
+        matches!(self, Self::Failed { .. } | Self::Cancelled)
+    }
+}
+
+pub(super) enum ExpectedMcpServers {
+    InitialRound(HashSet<String>),
+    ReportedOnly {
+        last_diagnostics: HashMap<String, McpStartupStatus>,
+    },
+}
+
+impl ExpectedMcpServers {
+    fn iter(&self) -> impl Iterator<Item = &String> {
+        match self {
+            Self::InitialRound(names) => Some(names),
+            Self::ReportedOnly { .. } => None,
+        }
+        .into_iter()
+        .flatten()
+    }
+}
+
 impl ChatWidget {
     /// Record one MCP startup update, promoting it into either the active startup
     /// round or a buffered "next" round.
@@ -44,6 +69,33 @@ impl ChatWidget {
         status: McpStartupStatus,
         complete_when_settled: bool,
     ) {
+        let mut report_diagnostic = true;
+        if let Some(ExpectedMcpServers::ReportedOnly { last_diagnostics }) =
+            &mut self.mcp_startup_expected_servers
+        {
+            report_diagnostic = if status.is_diagnostic() {
+                last_diagnostics
+                    .insert(server.clone(), status.clone())
+                    .as_ref()
+                    != Some(&status)
+            } else {
+                last_diagnostics.remove(&server);
+                false
+            };
+            // A subscriber may have missed the corresponding Starting notification.
+            if self.mcp_startup_status.is_none() && !matches!(status, McpStartupStatus::Starting) {
+                if report_diagnostic {
+                    self.report_mcp_startup_failure(&server, &status);
+                    let (failed, cancelled) = match status {
+                        McpStartupStatus::Failed { .. } => (vec![server], Vec::new()),
+                        McpStartupStatus::Cancelled => (Vec::new(), vec![server]),
+                        McpStartupStatus::Starting | McpStartupStatus::Ready => unreachable!(),
+                    };
+                    self.report_mcp_startup_summary(failed, cancelled);
+                }
+                return;
+            }
+        }
         let mut activated_pending_round = false;
         let startup_status = if self.mcp_startup_ignore_updates_until_next_start {
             // Ignore-mode buffers the next plausible round so stale post-finish
@@ -63,10 +115,9 @@ impl ChatWidget {
             let Some(expected_servers) = &self.mcp_startup_expected_servers else {
                 return;
             };
-            let saw_full_round = expected_servers.is_empty()
-                || expected_servers
-                    .iter()
-                    .all(|name| self.mcp_startup_pending_next_round.contains_key(name));
+            let saw_full_round = expected_servers
+                .iter()
+                .all(|name| self.mcp_startup_pending_next_round.contains_key(name));
             let saw_starting = self
                 .mcp_startup_pending_next_round
                 .values()
@@ -88,17 +139,8 @@ impl ChatWidget {
             // Normal path: fold the update into the active round and surface
             // per-server failures immediately.
             let mut startup_status = self.mcp_startup_status.take().unwrap_or_default();
-            if let McpStartupStatus::Failed {
-                error,
-                failure_reason,
-            } = &status
-                && startup_status.get(&server) != Some(&status)
-            {
-                self.add_mcp_startup_warning(
-                    vec![error.clone()],
-                    [server.clone()],
-                    *failure_reason,
-                );
+            if report_diagnostic && startup_status.get(&server) != Some(&status) {
+                self.report_mcp_startup_failure(&server, &status);
             }
             startup_status.insert(server, status);
             startup_status
@@ -106,17 +148,7 @@ impl ChatWidget {
         if activated_pending_round {
             // A promoted buffered round may already contain terminal failures.
             for (server, state) in &startup_status {
-                if let McpStartupStatus::Failed {
-                    error,
-                    failure_reason,
-                } = state
-                {
-                    self.add_mcp_startup_warning(
-                        vec![error.clone()],
-                        [server.clone()],
-                        *failure_reason,
-                    );
-                }
+                self.report_mcp_startup_failure(server, state);
             }
         }
         self.mcp_startup_status = Some(startup_status);
@@ -146,8 +178,6 @@ impl ChatWidget {
                     McpStartupStatus::Starting => {}
                 }
             }
-            failed.sort();
-            cancelled.sort();
             self.finish_mcp_startup(failed, cancelled);
             return;
         }
@@ -192,15 +222,45 @@ impl ChatWidget {
         })
     }
 
-    pub(crate) fn set_mcp_startup_expected_servers<I>(&mut self, server_names: I)
-    where
-        I: IntoIterator<Item = String>,
-    {
-        self.mcp_startup_expected_servers = Some(server_names.into_iter().collect());
+    pub(crate) fn track_reported_mcp_startup_servers(&mut self) {
+        if !matches!(
+            self.mcp_startup_expected_servers,
+            Some(ExpectedMcpServers::ReportedOnly { .. })
+        ) {
+            self.mcp_startup_expected_servers = Some(ExpectedMcpServers::ReportedOnly {
+                last_diagnostics: HashMap::new(),
+            });
+        }
     }
 
-    pub(super) fn finish_mcp_startup(&mut self, failed: Vec<String>, cancelled: Vec<String>) {
+    /// A dormant server can start its own round after the initial eager batch.
+    pub(crate) fn set_initial_mcp_startup_expected_servers(
+        &mut self,
+        names: impl IntoIterator<Item = String>,
+    ) {
+        if !matches!(
+            self.mcp_startup_expected_servers,
+            Some(ExpectedMcpServers::ReportedOnly { .. })
+        ) {
+            self.mcp_startup_expected_servers = Some(ExpectedMcpServers::InitialRound(
+                names.into_iter().collect(),
+            ));
+        }
+    }
+
+    fn report_mcp_startup_failure(&mut self, server: &str, status: &McpStartupStatus) {
+        if let McpStartupStatus::Failed {
+            error,
+            failure_reason,
+        } = status
+        {
+            self.add_mcp_startup_warning(vec![error.clone()], [server.to_owned()], *failure_reason);
+        }
+    }
+
+    fn report_mcp_startup_summary(&mut self, mut failed: Vec<String>, mut cancelled: Vec<String>) {
         if !cancelled.is_empty() {
+            cancelled.sort();
             self.add_mcp_startup_warning(
                 vec![format!(
                     "MCP startup interrupted. The following servers were not initialized: {}",
@@ -210,20 +270,32 @@ impl ChatWidget {
                 /*failure_reason*/ None,
             );
         }
-        let mut parts = Vec::new();
         if !failed.is_empty() {
-            parts.push(format!("failed: {}", failed.join(", ")));
-        }
-        if !parts.is_empty() {
+            failed.sort();
             self.add_mcp_startup_warning(
-                vec![format!("MCP startup incomplete ({})", parts.join("; "))],
+                vec![format!(
+                    "MCP startup incomplete (failed: {})",
+                    failed.join(", ")
+                )],
                 failed,
                 /*failure_reason*/ None,
             );
         }
+    }
 
+    pub(super) fn finish_mcp_startup(&mut self, failed: Vec<String>, cancelled: Vec<String>) {
+        self.report_mcp_startup_summary(failed, cancelled);
         let mcp_startup_owned_status = self.status_header_is_mcp_startup_owned();
-        self.mcp_startup_status = None;
+        let mut settled = self.mcp_startup_status.take().unwrap_or_default();
+        if matches!(
+            self.mcp_startup_expected_servers,
+            Some(ExpectedMcpServers::InitialRound(_))
+        ) {
+            settled.retain(|_, status| status.is_diagnostic());
+            self.mcp_startup_expected_servers = Some(ExpectedMcpServers::ReportedOnly {
+                last_diagnostics: settled,
+            });
+        }
         self.mcp_startup_ignore_updates_until_next_start = true;
         self.mcp_startup_allow_terminal_only_next_round = false;
         self.mcp_startup_pending_next_round.clear();
@@ -247,32 +319,28 @@ impl ChatWidget {
             self.mcp_startup_allow_terminal_only_next_round = true;
         }
 
-        let Some(current) = &self.mcp_startup_status else {
-            return;
-        };
+        if let Some(current) = &self.mcp_startup_status {
+            let mut failed = Vec::new();
+            let mut cancelled = Vec::new();
 
-        let mut failed = Vec::new();
-        let mut cancelled = Vec::new();
-
-        let mut server_names: BTreeSet<String> = current.keys().cloned().collect();
-        if let Some(expected_servers) = &self.mcp_startup_expected_servers {
-            server_names.extend(expected_servers.iter().cloned());
-        }
-
-        for name in server_names {
-            match current.get(&name) {
-                Some(McpStartupStatus::Failed { .. }) => failed.push(name),
-                Some(McpStartupStatus::Cancelled) => cancelled.push(name),
-                Some(McpStartupStatus::Ready | McpStartupStatus::Starting) | None => {}
+            for (name, status) in current {
+                match status {
+                    McpStartupStatus::Failed { .. } => failed.push(name.clone()),
+                    McpStartupStatus::Cancelled => cancelled.push(name.clone()),
+                    McpStartupStatus::Ready | McpStartupStatus::Starting => {}
+                }
             }
+
+            self.finish_mcp_startup(failed, cancelled);
+            self.mcp_startup_allow_terminal_only_next_round = true;
         }
 
-        failed.sort();
-        failed.dedup();
-        cancelled.sort();
-        cancelled.dedup();
-        self.finish_mcp_startup(failed, cancelled);
-        self.mcp_startup_allow_terminal_only_next_round = true;
+        if let Some(ExpectedMcpServers::ReportedOnly { last_diagnostics }) =
+            &mut self.mcp_startup_expected_servers
+        {
+            // A missed Starting may have begun a new attempt with the same outcome.
+            last_diagnostics.clear();
+        }
     }
 
     pub(super) fn status_header_is_mcp_startup_owned(&self) -> bool {

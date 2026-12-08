@@ -3,9 +3,10 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 fn notify_mcp_status(chat: &mut ChatWidget, name: &str, status: McpServerStartupState) {
+    let thread_id = chat.thread_id().map(|thread_id| thread_id.to_string());
     chat.handle_server_notification(
         ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
-            thread_id: Some("thread-1".to_string()),
+            thread_id,
             name: name.to_string(),
             status,
             error: None,
@@ -16,9 +17,10 @@ fn notify_mcp_status(chat: &mut ChatWidget, name: &str, status: McpServerStartup
 }
 
 fn notify_mcp_status_error(chat: &mut ChatWidget, name: &str, error: &str) {
+    let thread_id = chat.thread_id().map(|thread_id| thread_id.to_string());
     chat.handle_server_notification(
         ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
-            thread_id: Some("thread-1".to_string()),
+            thread_id,
             name: name.to_string(),
             status: McpServerStartupState::Failed,
             error: Some(error.to_string()),
@@ -32,7 +34,7 @@ fn notify_mcp_status_error(chat: &mut ChatWidget, name: &str, error: &str) {
 async fn mcp_startup_ignores_status_for_other_thread() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["sentry".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["sentry".to_string()]);
     let parent_thread_id = ThreadId::new();
     let child_thread_id = ThreadId::new();
     chat.thread_id = Some(parent_thread_id);
@@ -73,6 +75,7 @@ async fn mcp_startup_ignores_status_for_other_thread() {
 #[tokio::test]
 async fn mcp_apps_readiness_retries_an_in_flight_installed_mention_lookup() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.track_reported_mcp_startup_servers();
     chat.thread_id = Some(ThreadId::new());
     set_chatgpt_auth(&mut chat);
     chat.set_feature_enabled(Feature::Apps, /*enabled*/ true);
@@ -96,9 +99,10 @@ async fn mcp_apps_readiness_retries_an_in_flight_installed_mention_lookup() {
 async fn mcp_startup_dedupes_same_round_duplicate_failure_warning() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     notify_mcp_status_error(
         &mut chat,
         "alpha",
@@ -132,6 +136,7 @@ async fn mcp_startup_dedupes_same_round_duplicate_failure_warning() {
 async fn mcp_startup_header_booting_snapshot() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string()]);
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
 
@@ -152,7 +157,7 @@ async fn mcp_startup_header_booting_snapshot() {
 #[tokio::test]
 async fn mcp_startup_updates_preserve_streaming_status_suppression() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_mcp_startup_expected_servers(["alpha".into(), "beta".into()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".into(), "beta".into()]);
     handle_turn_started(&mut chat, "turn-1");
     chat.on_agent_message_delta("Partial response\n".into());
     chat.on_commit_tick();
@@ -186,7 +191,7 @@ async fn mcp_startup_warning_identity_survives_resume_and_task_switch() {
             replay_kind,
         );
         while rx.try_recv().is_ok() {}
-        chat.set_mcp_startup_expected_servers(["alpha".into()]);
+        chat.set_initial_mcp_startup_expected_servers(["alpha".into()]);
         notify_mcp_status_error(&mut chat, "alpha", "connection failed");
         let mut compact_cells = Vec::new();
         while let Ok(event) = rx.try_recv() {
@@ -207,7 +212,7 @@ async fn mcp_startup_complete_does_not_clear_running_task() {
     assert!(chat.bottom_pane.is_task_running());
     assert!(chat.bottom_pane.status_indicator_visible());
 
-    chat.set_mcp_startup_expected_servers(["schaltwerk".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["schaltwerk".to_string()]);
     notify_mcp_status(&mut chat, "schaltwerk", McpServerStartupState::Starting);
     notify_mcp_status(&mut chat, "schaltwerk", McpServerStartupState::Ready);
 
@@ -223,7 +228,7 @@ async fn fork_during_mcp_startup_preserves_drafts_when_foreground_work_is_pendin
             let command = draft.split_whitespace().next().unwrap();
             let (mut chat, mut rx, mut op_rx) =
                 make_chatwidget_manual(/*model_override*/ None).await;
-            chat.set_mcp_startup_expected_servers(["slow".to_string()]);
+            chat.set_initial_mcp_startup_expected_servers(["slow".to_string()]);
             notify_mcp_status(&mut chat, "slow", McpServerStartupState::Starting);
             match activity {
                 "turn" => handle_turn_started(&mut chat, "turn-1"),
@@ -268,7 +273,7 @@ async fn fork_during_mcp_startup_preserves_drafts_when_foreground_work_is_pendin
 #[tokio::test]
 async fn pending_mcp_startup_does_not_block_queued_follow_up() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_mcp_startup_expected_servers(["slow".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["slow".to_string()]);
     notify_mcp_status(&mut chat, "slow", McpServerStartupState::Starting);
     chat.thread_id = Some(ThreadId::new());
     handle_turn_started(&mut chat, "turn-1");
@@ -286,7 +291,7 @@ async fn pending_mcp_startup_does_not_block_queued_follow_up() {
         }
     ]);
 
-    chat.finish_mcp_startup(Vec::new(), Vec::new());
+    notify_mcp_status(&mut chat, "slow", McpServerStartupState::Ready);
 
     assert!(chat.input_queue.user_turn_pending_start);
 }
@@ -295,7 +300,7 @@ async fn pending_mcp_startup_does_not_block_queued_follow_up() {
 async fn pending_mcp_startup_dispatches_queued_slash_commands() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.empty_state_animation.borrow_mut().start_fresh();
-    chat.set_mcp_startup_expected_servers(["slow".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["slow".to_string()]);
     notify_mcp_status(&mut chat, "slow", McpServerStartupState::Starting);
     chat.thread_id = Some(ThreadId::new());
     chat.bottom_pane
@@ -324,7 +329,7 @@ async fn pending_mcp_startup_dispatches_queued_slash_commands() {
 #[tokio::test]
 async fn pending_mcp_startup_does_not_reject_queued_compaction() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_mcp_startup_expected_servers(["slow".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["slow".to_string()]);
     notify_mcp_status(&mut chat, "slow", McpServerStartupState::Starting);
     chat.thread_id = Some(ThreadId::new());
     handle_turn_started(&mut chat, "turn-1");
@@ -343,7 +348,7 @@ async fn pending_mcp_startup_does_not_reject_queued_compaction() {
 #[tokio::test]
 async fn pending_mcp_startup_does_not_unblock_foreground_shell() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_mcp_startup_expected_servers(["slow".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["slow".to_string()]);
     notify_mcp_status(&mut chat, "slow", McpServerStartupState::Starting);
     chat.thread_id = Some(ThreadId::new());
 
@@ -360,7 +365,7 @@ async fn pending_mcp_startup_does_not_unblock_foreground_shell() {
     assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
     assert_no_submit_op(&mut op_rx);
 
-    chat.finish_mcp_startup(Vec::new(), Vec::new());
+    notify_mcp_status(&mut chat, "slow", McpServerStartupState::Ready);
     assert!(chat.bottom_pane.is_task_running());
     assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
     assert_no_submit_op(&mut op_rx);
@@ -374,7 +379,7 @@ async fn pending_mcp_startup_does_not_unblock_foreground_shell() {
 async fn pending_mcp_startup_does_not_unblock_foreground_compaction() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.dispatch_command(crate::slash_command::SlashCommand::Compact);
-    chat.set_mcp_startup_expected_servers(["slow".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["slow".to_string()]);
     notify_mcp_status(&mut chat, "slow", McpServerStartupState::Starting);
     chat.thread_id = Some(ThreadId::new());
 
@@ -387,7 +392,7 @@ async fn pending_mcp_startup_does_not_unblock_foreground_compaction() {
 #[tokio::test]
 async fn turn_start_preserves_active_mcp_startup_header() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_mcp_startup_expected_servers(["schaltwerk".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["schaltwerk".to_string()]);
 
     notify_mcp_status(&mut chat, "schaltwerk", McpServerStartupState::Starting);
     handle_turn_started(&mut chat, "turn-1");
@@ -406,7 +411,7 @@ async fn turn_start_preserves_active_mcp_startup_header() {
 #[tokio::test]
 async fn turn_start_replaces_idle_completed_mcp_startup_header() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.set_mcp_startup_expected_servers(["schaltwerk".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["schaltwerk".to_string()]);
 
     notify_mcp_status(&mut chat, "schaltwerk", McpServerStartupState::Starting);
     notify_mcp_status(&mut chat, "schaltwerk", McpServerStartupState::Ready);
@@ -427,9 +432,10 @@ async fn turn_start_replaces_idle_completed_mcp_startup_header() {
 async fn app_server_mcp_startup_failure_renders_warning_history() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
 
     assert!(drain_insert_history(&mut rx).is_empty());
     assert!(chat.bottom_pane.is_task_running());
@@ -452,11 +458,6 @@ async fn app_server_mcp_startup_failure_renders_warning_history() {
         .collect::<String>();
     assert!(failure_text.contains("MCP client for `alpha` failed to start: handshake failed"));
     assert!(!failure_text.contains("MCP startup incomplete"));
-    assert!(chat.bottom_pane.is_task_running());
-
-    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
-
-    assert!(drain_insert_history(&mut rx).is_empty());
     assert!(chat.bottom_pane.is_task_running());
 
     notify_mcp_status(&mut chat, "beta", McpServerStartupState::Ready);
@@ -498,7 +499,7 @@ async fn app_server_mcp_startup_failure_renders_warning_history() {
 async fn mcp_startup_failure_restores_running_status_header() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
     handle_turn_started(&mut chat, "turn-1");
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
@@ -534,7 +535,7 @@ async fn mcp_startup_failure_restores_running_status_header() {
 async fn mcp_startup_complete_preserves_review_status() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string()]);
     handle_turn_started(&mut chat, "turn-1");
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
@@ -582,23 +583,22 @@ async fn mcp_startup_complete_preserves_review_status() {
 }
 
 #[tokio::test]
-async fn app_server_mcp_startup_lag_settles_startup_and_ignores_late_updates() {
+async fn app_server_mcp_startup_lag_settles_then_tracks_an_observed_start() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers([
+    chat.set_initial_mcp_startup_expected_servers([
         "alpha".to_string(),
         "beta".to_string(),
         "gamma".to_string(),
     ]);
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     notify_mcp_status_error(
         &mut chat,
         "alpha",
         "MCP client for `alpha` failed to start: handshake failed",
     );
-    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
-
     let _ = drain_insert_history(&mut rx);
     assert!(chat.bottom_pane.is_task_running());
 
@@ -616,7 +616,7 @@ async fn app_server_mcp_startup_lag_settles_startup_and_ignores_late_updates() {
     notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
 
     assert!(drain_insert_history(&mut rx).is_empty());
-    assert!(!chat.bottom_pane.is_task_running());
+    assert!(chat.bottom_pane.is_task_running());
 
     notify_mcp_status(&mut chat, "beta", McpServerStartupState::Ready);
 
@@ -628,15 +628,15 @@ async fn app_server_mcp_startup_lag_settles_startup_and_ignores_late_updates() {
 async fn app_server_mcp_startup_lag_reports_only_explicit_cancellations() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers([
+    chat.set_initial_mcp_startup_expected_servers([
         "alpha".to_string(),
         "beta".to_string(),
         "gamma".to_string(),
     ]);
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
-    notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Cancelled);
     notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Cancelled);
 
     let _ = drain_insert_history(&mut rx);
     assert!(chat.bottom_pane.is_task_running());
@@ -658,7 +658,7 @@ async fn app_server_mcp_startup_lag_reports_only_explicit_cancellations() {
 async fn app_server_mcp_startup_reports_failure_after_lag() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string()]);
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
 
     chat.finish_mcp_startup_after_lag();
@@ -680,10 +680,52 @@ async fn app_server_mcp_startup_reports_failure_after_lag() {
 }
 
 #[tokio::test]
+async fn reported_startup_handles_missing_starts_retry_and_lag() {
+    let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.show_welcome_banner = false;
+    chat.track_reported_mcp_startup_servers();
+
+    notify_mcp_status(&mut chat, "ready", McpServerStartupState::Ready);
+    assert!(!chat.bottom_pane.is_task_running());
+    assert!(drain_insert_history(&mut rx).is_empty());
+    notify_mcp_status_error(&mut chat, "alpha", "handshake failed");
+    let first = drain_insert_history(&mut rx);
+    let text = first
+        .iter()
+        .map(|lines| lines_to_single_string(lines))
+        .collect::<String>();
+    assert!(text.contains("handshake failed"));
+    assert!(text.contains("MCP startup incomplete (failed: alpha)"));
+    assert!(!chat.bottom_pane.is_task_running());
+
+    notify_mcp_status_error(&mut chat, "alpha", "handshake failed");
+    assert!(drain_insert_history(&mut rx).is_empty());
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Cancelled);
+    let cancelled = drain_insert_history(&mut rx)
+        .iter()
+        .map(|lines| lines_to_single_string(lines))
+        .collect::<String>();
+    assert!(cancelled.contains("MCP startup interrupted"));
+    assert!(cancelled.contains("beta"));
+    assert!(!chat.bottom_pane.is_task_running());
+
+    notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
+    assert!(chat.bottom_pane.is_task_running());
+    notify_mcp_status_error(&mut chat, "alpha", "handshake failed");
+    assert_eq!(drain_insert_history(&mut rx), first);
+    assert!(!chat.bottom_pane.is_task_running());
+
+    chat.finish_mcp_startup_after_lag();
+    notify_mcp_status_error(&mut chat, "alpha", "handshake failed");
+    assert_eq!(drain_insert_history(&mut rx), first);
+    assert!(!chat.bottom_pane.is_task_running());
+}
+
+#[tokio::test]
 async fn app_server_mcp_startup_reports_cancellation_after_lag() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string()]);
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
 
     chat.finish_mcp_startup_after_lag();
@@ -705,7 +747,7 @@ async fn app_server_mcp_startup_reports_cancellation_after_lag() {
 async fn app_server_mcp_startup_after_lag_can_settle_without_starting_updates() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
 
     chat.finish_mcp_startup_after_lag();
 
@@ -733,75 +775,87 @@ async fn app_server_mcp_startup_after_lag_can_settle_without_starting_updates() 
 }
 
 #[tokio::test]
-async fn app_server_mcp_startup_after_lag_preserves_partial_terminal_only_round() {
+async fn embedded_mcp_startup_after_lag_reports_a_terminal_without_its_start() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
-    notify_mcp_status_error(
-        &mut chat,
-        "alpha",
-        "MCP client for `alpha` failed to start: handshake failed",
-    );
     notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
-    let _ = drain_insert_history(&mut rx);
-
-    chat.finish_mcp_startup_after_lag();
-    let _ = drain_insert_history(&mut rx);
-    assert!(!chat.bottom_pane.is_task_running());
-
     notify_mcp_status_error(
         &mut chat,
         "alpha",
         "MCP client for `alpha` failed to start: handshake failed",
     );
-
-    assert!(drain_insert_history(&mut rx).is_empty());
-    assert!(!chat.bottom_pane.is_task_running());
+    let _ = drain_insert_history(&mut rx);
 
     chat.finish_mcp_startup_after_lag();
-
-    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Ready);
-
-    let summary_text = drain_insert_history(&mut rx)
+    let summary = drain_insert_history(&mut rx)
         .iter()
         .map(|lines| lines_to_single_string(lines))
         .collect::<String>();
-    assert!(summary_text.contains("MCP client for `alpha` failed to start: handshake failed"));
-    assert!(summary_text.contains("MCP startup incomplete (failed: alpha)"));
+    assert_eq!(summary, "⚠ MCP startup incomplete (failed: alpha)\n");
+    assert!(!chat.bottom_pane.is_task_running());
+
+    notify_mcp_status_error(
+        &mut chat,
+        "alpha",
+        "MCP client for `alpha` failed to start: handshake failed",
+    );
+
+    let repeated = drain_insert_history(&mut rx)
+        .iter()
+        .map(|lines| lines_to_single_string(lines))
+        .collect::<String>();
+    assert!(repeated.contains("MCP client for `alpha` failed to start: handshake failed"));
+    assert!(repeated.contains("MCP startup incomplete (failed: alpha)"));
+    assert!(!chat.bottom_pane.is_task_running());
+
+    notify_mcp_status_error(
+        &mut chat,
+        "alpha",
+        "MCP client for `alpha` failed to start: handshake failed",
+    );
+    assert!(drain_insert_history(&mut rx).is_empty());
+
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Ready);
+    assert!(drain_insert_history(&mut rx).is_empty());
     assert!(!chat.bottom_pane.is_task_running());
 }
 
 #[tokio::test]
-async fn app_server_mcp_startup_next_round_discards_stale_terminal_updates() {
+async fn embedded_mcp_startup_dedupes_its_outcome_and_tracks_later_start() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     notify_mcp_status_error(
         &mut chat,
         "alpha",
         "MCP client for `alpha` failed to start: handshake failed",
     );
-    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     let _ = drain_insert_history(&mut rx);
 
-    chat.finish_mcp_startup_after_lag();
-    let _ = drain_insert_history(&mut rx);
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Ready);
+    let summary = drain_insert_history(&mut rx)
+        .iter()
+        .map(|lines| lines_to_single_string(lines))
+        .collect::<String>();
+    assert_eq!(summary, "⚠ MCP startup incomplete (failed: alpha)\n");
     assert!(!chat.bottom_pane.is_task_running());
 
     notify_mcp_status_error(
         &mut chat,
         "alpha",
-        "MCP client for `alpha` failed to start: stale handshake failed",
+        "MCP client for `alpha` failed to start: handshake failed",
     );
     assert!(drain_insert_history(&mut rx).is_empty());
 
     notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     assert!(drain_insert_history(&mut rx).is_empty());
-    assert!(!chat.bottom_pane.is_task_running());
+    assert!(chat.bottom_pane.is_task_running());
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Ready);
     assert!(drain_insert_history(&mut rx).is_empty());
@@ -818,14 +872,17 @@ async fn app_server_mcp_startup_next_round_discards_stale_terminal_updates() {
 }
 
 #[tokio::test]
-async fn app_server_mcp_startup_next_round_keeps_terminal_statuses_after_starting() {
+async fn app_server_mcp_startup_later_round_keeps_terminal_statuses_after_starting() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["eager".to_string()]);
 
-    chat.finish_mcp_startup_after_lag();
+    notify_mcp_status(&mut chat, "eager", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "eager", McpServerStartupState::Ready);
+    assert!(!chat.bottom_pane.is_task_running());
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     assert!(drain_insert_history(&mut rx).is_empty());
 
     notify_mcp_status_error(
@@ -840,7 +897,6 @@ async fn app_server_mcp_startup_next_round_keeps_terminal_statuses_after_startin
         .collect::<String>();
     assert!(failure_text.contains("MCP client for `alpha` failed to start: handshake failed"));
 
-    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     assert!(drain_insert_history(&mut rx).is_empty());
     assert!(chat.bottom_pane.is_task_running());
 
@@ -855,11 +911,13 @@ async fn app_server_mcp_startup_next_round_keeps_terminal_statuses_after_startin
 }
 
 #[tokio::test]
-async fn app_server_mcp_startup_next_round_with_empty_expected_servers_reactivates() {
+async fn embedded_mcp_startup_followed_by_deferred_failure_reports_both_phases() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(std::iter::empty::<String>());
-    chat.finish_mcp_startup(Vec::new(), Vec::new());
+    chat.set_initial_mcp_startup_expected_servers(["eager".to_string()]);
+    notify_mcp_status(&mut chat, "eager", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "eager", McpServerStartupState::Ready);
+    assert!(!chat.bottom_pane.is_task_running());
 
     notify_mcp_status(&mut chat, "runtime", McpServerStartupState::Starting);
     assert!(drain_insert_history(&mut rx).is_empty());
@@ -884,7 +942,7 @@ async fn app_server_mcp_startup_next_round_with_empty_expected_servers_reactivat
 async fn app_server_mcp_startup_after_lag_includes_runtime_servers_with_expected_set() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string()]);
 
     notify_mcp_status_error(
         &mut chat,
@@ -910,18 +968,18 @@ async fn app_server_mcp_startup_after_lag_includes_runtime_servers_with_expected
 }
 
 #[tokio::test]
-async fn app_server_mcp_startup_next_round_after_lag_can_settle_without_starting_updates() {
+async fn reported_mcp_startup_includes_repeated_failure_in_active_round_summary() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.show_welcome_banner = false;
-    chat.set_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
+    chat.set_initial_mcp_startup_expected_servers(["alpha".to_string(), "beta".to_string()]);
 
     notify_mcp_status(&mut chat, "alpha", McpServerStartupState::Starting);
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     notify_mcp_status_error(
         &mut chat,
         "alpha",
         "MCP client for `alpha` failed to start: handshake failed",
     );
-    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
     let _ = drain_insert_history(&mut rx);
 
     chat.finish_mcp_startup_after_lag();
@@ -931,24 +989,25 @@ async fn app_server_mcp_startup_next_round_after_lag_can_settle_without_starting
     notify_mcp_status_error(
         &mut chat,
         "alpha",
-        "MCP client for `alpha` failed to start: stale handshake failed",
-    );
-    assert!(drain_insert_history(&mut rx).is_empty());
-
-    chat.finish_mcp_startup_after_lag();
-
-    notify_mcp_status_error(
-        &mut chat,
-        "alpha",
         "MCP client for `alpha` failed to start: handshake failed",
     );
-
-    let failure_text = drain_insert_history(&mut rx)
+    let terminal_warning = drain_insert_history(&mut rx)
         .iter()
         .map(|lines| lines_to_single_string(lines))
         .collect::<String>();
-    assert!(failure_text.is_empty());
+    assert!(terminal_warning.contains("MCP client for `alpha` failed to start: handshake failed"));
+    assert!(terminal_warning.contains("MCP startup incomplete (failed: alpha)"));
     assert!(!chat.bottom_pane.is_task_running());
+
+    notify_mcp_status(&mut chat, "beta", McpServerStartupState::Starting);
+    assert!(chat.bottom_pane.is_task_running());
+    notify_mcp_status_error(
+        &mut chat,
+        "alpha",
+        "MCP client for `alpha` failed to start: handshake failed",
+    );
+    assert!(drain_insert_history(&mut rx).is_empty());
+    assert!(chat.bottom_pane.is_task_running());
 
     notify_mcp_status(&mut chat, "beta", McpServerStartupState::Ready);
 
@@ -956,7 +1015,6 @@ async fn app_server_mcp_startup_next_round_after_lag_can_settle_without_starting
         .iter()
         .map(|lines| lines_to_single_string(lines))
         .collect::<String>();
-    assert!(summary_text.contains("MCP client for `alpha` failed to start: handshake failed"));
-    assert!(summary_text.contains("MCP startup incomplete (failed: alpha)"));
+    assert_eq!(summary_text, "⚠ MCP startup incomplete (failed: alpha)\n");
     assert!(!chat.bottom_pane.is_task_running());
 }

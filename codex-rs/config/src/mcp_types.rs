@@ -219,7 +219,7 @@ pub enum McpStartupReadiness {
     /// Use the live connection to determine startup readiness.
     #[default]
     Connection,
-    /// Allow a valid cached tool catalog while the live connection starts.
+    /// Allow a valid cached tool catalog without requiring a live connection for readiness.
     /// Tool execution still requires the current connection.
     Catalog,
 }
@@ -327,6 +327,12 @@ impl McpServerConfig {
         } else {
             McpServerDisabledReason::Requirements { source }
         });
+    }
+
+    /// Whether a regular chat may defer this server when its tool catalog is cached.
+    pub fn can_defer_stdio_startup(&self) -> bool {
+        matches!(&self.transport, McpServerTransportConfig::Stdio { .. })
+            && (!self.required || self.startup_readiness == McpStartupReadiness::Catalog)
     }
 
     pub fn is_local_environment(&self) -> bool {

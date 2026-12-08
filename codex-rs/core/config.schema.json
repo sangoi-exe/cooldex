@@ -1140,6 +1140,9 @@
             "mcp_connection_sharing": {
               "type": "boolean"
             },
+            "mcp_lazy_stdio_startup": {
+              "type": "boolean"
+            },
             "mcp_oauth_refresh_coordination": {
               "type": "boolean"
             },
@@ -2671,7 +2674,7 @@
           "type": "string"
         },
         {
-          "description": "Allow a valid cached tool catalog while the live connection starts. Tool execution still requires the current connection.",
+          "description": "Allow a valid cached tool catalog without requiring a live connection for readiness. Tool execution still requires the current connection.",
           "enum": [
             "catalog"
           ],
@@ -7837,6 +7840,9 @@
           "type": "boolean"
         },
         "mcp_connection_sharing": {
+          "type": "boolean"
+        },
+        "mcp_lazy_stdio_startup": {
           "type": "boolean"
         },
         "mcp_oauth_refresh_coordination": {

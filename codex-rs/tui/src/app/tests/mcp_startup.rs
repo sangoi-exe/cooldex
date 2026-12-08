@@ -2,16 +2,18 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 fn configure_mcp_servers(app: &mut App) {
-    let config: codex_config::types::McpServerConfig =
+    let mut eager: codex_config::types::McpServerConfig =
         toml::from_str::<toml::Value>("command = 'true'")
             .expect("test MCP config should parse")
             .try_into()
             .expect("test MCP config should deserialize");
+    let deferred = eager.clone();
+    eager.required = true;
     app.config
         .mcp_servers
         .set(HashMap::from([
-            ("eager".to_string(), config.clone()),
-            ("deferred".to_string(), config),
+            ("eager".to_string(), eager),
+            ("deferred".to_string(), deferred),
         ]))
         .expect("test MCP servers should accept any configuration");
 }
@@ -125,7 +127,7 @@ async fn resumed_subagent_mcp_startup_settles_while_cached_servers_remain_deferr
 }
 
 #[tokio::test]
-async fn side_conversations_wait_for_every_configured_mcp_server() {
+async fn side_conversations_do_not_wait_for_deferred_configured_servers() {
     let mut app = make_test_app().await;
     configure_mcp_servers(&mut app);
     let root_thread_id = ThreadId::new();
@@ -152,5 +154,107 @@ async fn side_conversations_wait_for_every_configured_mcp_server() {
         );
     }
 
-    assert!(app.chat_widget.is_task_running_for_test());
+    assert!(!app.chat_widget.is_task_running_for_test());
+}
+
+#[tokio::test]
+async fn embedded_startup_waits_for_eager_servers_but_not_dormant_servers() {
+    let mut app = make_test_app().await;
+    app.app_server_target = AppServerTarget::Embedded;
+    configure_mcp_servers(&mut app);
+    let id = ThreadId::new();
+    app.primary_thread_id = Some(id);
+    app.active_thread_id = Some(id);
+    app.refresh_mcp_startup_expected_servers_from_config();
+
+    for (name, status, running) in [
+        ("uncached", McpServerStartupState::Starting, true),
+        ("uncached", McpServerStartupState::Ready, true),
+        ("eager", McpServerStartupState::Starting, true),
+        ("eager", McpServerStartupState::Ready, false),
+        ("deferred", McpServerStartupState::Starting, true),
+        ("deferred", McpServerStartupState::Ready, false),
+    ] {
+        app.refresh_mcp_startup_expected_servers_from_config();
+        app.chat_widget.handle_server_notification(
+            ServerNotification::McpServerStatusUpdated(McpServerStatusUpdatedNotification {
+                thread_id: Some(id.to_string()),
+                name: name.to_string(),
+                status,
+                error: None,
+                failure_reason: None,
+            }),
+            /*replay_kind*/ None,
+        );
+        assert_eq!(
+            app.chat_widget.is_task_running_for_test(),
+            running,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn attached_backend_startup_tracks_only_observed_servers() -> Result<()> {
+    use codex_app_server_client::AppServerEvent;
+
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    for target in [
+        AppServerTarget::InstanceChild,
+        AppServerTarget::Remote {
+            endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
+        },
+    ] {
+        // Attach before startup, during startup, and after all starts were missed.
+        for (skip, expected) in [
+            (0, vec![true, true, true, false]),
+            (1, vec![true, true, false]),
+            (2, vec![false, false]),
+        ] {
+            let (mut app, _events, _ops) = make_test_app_with_channels().await;
+            let app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+            app.app_server_target = target.clone();
+            configure_mcp_servers(&mut app);
+            let id = ThreadId::new();
+            app.enqueue_primary_thread_session(
+                test_thread_session(id, app.config.cwd.to_path_buf()),
+                Vec::new(),
+            )
+            .await?;
+            for ((name, status), running) in [
+                ("remote-a", McpServerStartupState::Starting),
+                ("remote-b", McpServerStartupState::Starting),
+                ("remote-a", McpServerStartupState::Ready),
+                ("remote-b", McpServerStartupState::Ready),
+            ]
+            .into_iter()
+            .skip(skip)
+            .zip(expected)
+            {
+                app.handle_app_server_event(
+                    &app_server,
+                    AppServerEvent::ServerNotification(Box::new(
+                        ServerNotification::McpServerStatusUpdated(
+                            McpServerStatusUpdatedNotification {
+                                thread_id: Some(id.to_string()),
+                                name: name.to_string(),
+                                status,
+                                error: None,
+                                failure_reason: None,
+                            },
+                        ),
+                    )),
+                )
+                .await;
+                app.drain_active_thread_events(&mut tui).await?;
+                assert_eq!(
+                    app.chat_widget.is_task_running_for_test(),
+                    running,
+                    "{target:?}, skip {skip}, {name}"
+                );
+            }
+            app_server.shutdown().await?;
+        }
+    }
+    Ok(())
 }

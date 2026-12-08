@@ -2345,7 +2345,10 @@ async fn resource_template_listings_skip_only_hosted_apps() -> anyhow::Result<()
             expected
         );
         let all = binding.list_all_resource_templates(|_| true).await;
-        assert_eq!(all.get(name), (!expected.is_empty()).then_some(&expected));
+        assert_eq!(
+            all.by_server.get(name),
+            (!expected.is_empty()).then_some(&expected)
+        );
     }
     Ok(())
 }
@@ -2846,6 +2849,9 @@ async fn tool_catalog_cache_sanitizes_tools_and_tracks_environment_generation() 
 
     let older = first_context.begin_fetch();
     let newer = first_context.begin_fetch();
+    let mut discovery = first_context.clone();
+    discovery.before_stdio_discovery = true;
+    discovery.record_modern_stdio_discovery(&discovery.begin_fetch());
     first_context.publish_if_newest(
         newer,
         &[create_test_tool("docs", "new")],
@@ -2859,6 +2865,10 @@ async fn tool_catalog_cache_sanitizes_tools_and_tracks_environment_generation() 
     assert_eq!(
         first_context.current_tools().expect("cached tools")[0].callable_name,
         "new"
+    );
+    assert!(
+        !discovery.has_tools(),
+        "older legacy fetches cannot undo modern discovery"
     );
 
     tokio::time::advance(Duration::from_secs(30 * 60 + 1)).await;
@@ -3661,6 +3671,7 @@ async fn capture_binding_retains_cached_tools_that_expire_while_waiting_for_anot
     assert!(futures::poll!(&mut binding).is_pending());
     started_b.await.expect("server B startup should begin");
     assert!(manager.servers["server_a"].connection.startup_is_dormant());
+    assert_eq!(manager.deferred_server_names(), vec!["server_a".to_string()]);
 
     // Expire A's catalog while capture is waiting for B's required startup.
     tokio::time::advance(Duration::from_secs(/*secs*/ 2)).await;
@@ -3678,6 +3689,12 @@ async fn capture_binding_retains_cached_tools_that_expire_while_waiting_for_anot
         ])
     );
     assert!(manager.servers["server_a"].connection.startup_is_dormant());
+    manager.servers["server_a"]
+        .connection
+        .client
+        .cancel_token
+        .cancel();
+    assert!(manager.deferred_server_names().is_empty());
 }
 
 #[tokio::test]
@@ -4501,15 +4518,17 @@ async fn later_tool_list_retries_after_failed_reconnect_and_keeps_cached_tools()
 
     let failed_binding = capture_binding(&manager).await;
     assert_eq!(failed_binding.tools(), tools);
-    assert!(
-        manager
-            .prepare_call_for_tool(
-                Arc::clone(failed_binding.config()),
-                &failed_binding.tools()[0],
-            )
-            .await
-            .is_none()
-    );
+    let error = manager
+        .prepare_call_for_tool(
+            Arc::clone(failed_binding.config()),
+            &failed_binding.tools()[0],
+        )
+        .await
+        .err()
+        .expect("cached call must preserve the startup failure");
+    let error = format!("{error:#}");
+    assert!(error.contains(&format!("Could not start MCP server `{CODEX_APPS_MCP_SERVER_NAME}`")));
+    assert!(error.contains("startup failed"));
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
     let tools = manager.list_all_tools().await;
@@ -4651,7 +4670,7 @@ async fn tool_lists_do_not_block_and_share_codex_apps_startup_reconnect() {
         manager
             .prepare_call_for_tool(Arc::clone(pending_step.config()), &pending_step.tools()[0])
             .await
-            .is_some()
+            .is_ok()
     );
     let tools = manager.list_all_tools().await;
     assert_eq!(
@@ -6130,11 +6149,11 @@ async fn reconciliation_reuses_connection_without_relisting_regular_tools() -> a
         .expect("refresh must use the reconciled timeout");
     assert_eq!(failed.tools(), old_step.tools());
     assert_eq!(
-        failed.list_all_resources(|_| true).await,
+        failed.list_all_resources(|_| true).await.by_server,
         HashMap::from([("docs".to_string(), vec![])])
     );
     assert_eq!(
-        failed.list_all_resource_templates(|_| true).await,
+        failed.list_all_resource_templates(|_| true).await.by_server,
         HashMap::from([("docs".to_string(), vec![])])
     );
     let retry_started = tokio::time::Instant::now();
@@ -6164,7 +6183,7 @@ async fn reconciliation_reuses_connection_without_relisting_regular_tools() -> a
         reconciled
             .prepare_call_for_tool(Arc::clone(old_step.config()), &old_step.tools()[0],)
             .await
-            .is_none()
+            .is_err()
     );
     let refreshed = previous.test_client("docs").client().await?;
     assert_eq!(
