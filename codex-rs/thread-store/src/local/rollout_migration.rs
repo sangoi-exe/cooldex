@@ -1220,6 +1220,9 @@ impl LocalThreadStore {
                     } else {
                         project_rollout_line(&line)
                     },
+                    // Merge-safety anchor: staged projection certifies local compactions in the same transaction as its batch.
+                    is_compacted: !is_inherited_subagent_history
+                        && matches!(&line.item, RolloutItem::Compacted(_)),
                     realtime_item: match line.item {
                         RolloutItem::RealtimeItem(item) if !is_inherited_subagent_history => {
                             Some(item)
@@ -1440,3 +1443,91 @@ fn migration_error(error: impl std::fmt::Display) -> ThreadStoreError {
 #[cfg(test)]
 #[path = "rollout_migration_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod checkpoint_tests {
+    use std::io::Write;
+
+    use codex_protocol::protocol::SessionMeta;
+    use codex_protocol::protocol::SessionMetaLine;
+    use codex_rollout::CompactedItem;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::local::test_support::test_config;
+
+    #[tokio::test]
+    async fn staged_projection_records_only_admitted_local_compacts() {
+        let home = TempDir::new().expect("temp dir");
+        let config = test_config(home.path());
+        let state = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state database");
+        let store = LocalThreadStore::new(config, Some(state));
+        let thread_id = ThreadId::new();
+        let path = home.path().join("staged.jsonl");
+        let mut file = std::fs::File::create(&path).expect("staged rollout");
+        let meta = SessionMeta {
+            id: thread_id,
+            session_id: thread_id.into(),
+            history_mode: ThreadHistoryMode::Paginated,
+            subagent_history_start_ordinal: Some(2),
+            ..SessionMeta::default()
+        };
+        let compact = |message: &str| {
+            RolloutItem::Compacted(Box::new(CompactedItem {
+                message: message.to_string(),
+                replacement_history: None,
+                guardian_history: None,
+                retained_context: None,
+                mcp_resource_origins: None,
+                window_number: None,
+                first_window_id: None,
+                previous_window_id: None,
+                window_id: None,
+                post_compact_recovery: None,
+                compaction_response_id: None,
+                latest_token_usage_record: None,
+                resume_metadata: None,
+            }))
+        };
+        for (ordinal, item) in [
+            (
+                0,
+                RolloutItem::SessionMeta(Box::new(SessionMetaLine { meta, git: None })),
+            ),
+            (1, compact("copied")),
+            (2, compact("local")),
+        ] {
+            writeln!(
+                file,
+                "{}",
+                serde_json::to_string(&RolloutLine {
+                    timestamp: "2025-01-01T00:00:00Z".to_string(),
+                    ordinal: Some(ordinal),
+                    item,
+                })
+                .expect("encode record")
+            )
+            .expect("write record");
+        }
+        drop(file);
+        let end = std::fs::metadata(&path).expect("staged size").len();
+        let mut limiter = RolloutMigrationRateLimiter::new(None).expect("limiter");
+        store
+            .project_rollout_in_batches(thread_id, &path, &mut limiter)
+            .await
+            .expect("project staged rollout");
+        let proof = thread_history::compaction_snapshot(&store, thread_id)
+            .await
+            .expect("snapshot")
+            .unwrap()
+            .proof
+            .unwrap();
+        assert_eq!(proof.latest, Some((2, end)));
+        assert_eq!((proof.checked_through, proof.next_ordinal), (end, 3));
+    }
+}

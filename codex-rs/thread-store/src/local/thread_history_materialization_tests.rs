@@ -1,5 +1,8 @@
 use std::cell::Cell;
 use std::fs;
+use std::io::Read;
+use std::io::Seek;
+use std::io::SeekFrom;
 use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
@@ -106,6 +109,515 @@ async fn zero_checkpoint_frontier_does_not_materialize_a_lazy_writer() {
     );
     assert!(!path.exists());
     store.shutdown_thread(thread_id).await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn upgraded_checkpoint_uses_turn_anchor_then_certified_lookup_reads_no_body() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    let prefix = format!(
+        "{}{}\n",
+        rollout_line(Some(1), turn_started("old")),
+        " ".repeat(1024 * 1024)
+    );
+    let anchor_offset = fs::metadata(&path).expect("metadata").len() + prefix.len() as u64;
+    let anchor = format!("{}\n", rollout_line(Some(2), turn_started("recent")));
+    let compact = format!("{}\n", rollout_line(Some(3), compacted("indexed")));
+    append_suffix(&path, &format!("{prefix}{anchor}{compact}"));
+    let end = fs::metadata(&path).expect("source metadata").len();
+    let expected = Some(ThreadHistoryCheckpoint {
+        rollout_id: thread_id,
+        byte_offset: end,
+        ordinal: Some(3),
+    });
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project source");
+    let pool = store.thread_history_db().await.expect("history db");
+    sqlx::query("UPDATE thread_history_projection_state SET latest_compaction_ordinal = NULL, latest_compaction_end_byte_offset = NULL, compaction_checked_through_byte_offset = NULL, compaction_next_ordinal = NULL WHERE thread_id = ?")
+        .bind(thread_id.to_string()).execute(pool).await.expect("simulate pre-upgrade projection");
+
+    let (actual, bytes) =
+        count_checkpoint_reads(&path, thread_id, end, None, vec![(anchor_offset, 2)]);
+    assert_eq!(actual, expected);
+    assert!(bytes < 4096, "anchored lookup read {bytes} bytes");
+    let frontier = RolloutBytePosition {
+        rollout_id: thread_id,
+        byte_offset: end,
+    };
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(thread_id, frontier)
+            .await
+            .expect("upgrade lookup"),
+        expected
+    );
+    let proof = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("read certificate")
+        .expect("projection row")
+        .proof
+        .expect("certificate persisted");
+    let (actual, bytes) = count_checkpoint_reads(&path, thread_id, end, Some(proof), Vec::new());
+    assert_eq!(actual, expected);
+    assert_eq!(bytes, 0, "certified lookup must not read projection body");
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(thread_id, frontier)
+            .await
+            .expect("repeat lookup"),
+        expected
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_certificate_crosses_old_writer_gap_only_when_justified() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(1), compacted("first"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project first");
+    let old = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .unwrap()
+        .proof
+        .unwrap();
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(2), compacted("old writer"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project old writer suffix");
+    let pool = store.thread_history_db().await.expect("history db");
+    restore_certificate(pool, thread_id, old).await;
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(3), turn_started("after-gap"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project compact-free disjoint batch");
+    assert_eq!(
+        super::super::thread_history::compaction_snapshot(&store, thread_id)
+            .await
+            .expect("snapshot")
+            .unwrap()
+            .proof,
+        Some(old)
+    );
+    let end = fs::metadata(&path).expect("source metadata").len();
+    let (_, compact_end) = rollout_line_byte_offsets(&path, 2);
+    let (suffix_answer, suffix_bytes) =
+        count_checkpoint_reads(&path, thread_id, end, Some(old), Vec::new());
+    assert_eq!(
+        suffix_answer,
+        Some(ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: compact_end as u64,
+            ordinal: Some(2),
+        })
+    );
+    assert_eq!(suffix_bytes as u64, end - old.checked_through);
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(
+                thread_id,
+                RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: end
+                }
+            )
+            .await
+            .expect("scan old-writer gap"),
+        Some(ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: compact_end as u64,
+            ordinal: Some(2)
+        })
+    );
+    let caught_up = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .unwrap()
+        .proof
+        .unwrap();
+    assert_eq!(caught_up.checked_through, end);
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(4), turn_started("legacy-gap"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project legacy gap");
+    restore_certificate(pool, thread_id, caught_up).await;
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(5), compacted("newer"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project new compact after gap");
+    let newer_end = fs::metadata(&path).expect("source metadata").len();
+    let newer = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .unwrap()
+        .proof
+        .unwrap();
+    assert_eq!(newer.latest, Some((5, newer_end)));
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(5), compacted("duplicate"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("skip duplicate");
+    let after_duplicate = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .unwrap()
+        .proof
+        .unwrap();
+    assert_eq!(after_duplicate.latest, newer.latest);
+}
+
+#[tokio::test]
+async fn frozen_partial_second_compact_cannot_replace_first_or_regress_certificate() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    append_suffix(
+        &path,
+        &format!(
+            "{}\n{}\n",
+            rollout_line(Some(1), turn_started("turn")),
+            rollout_line(Some(2), compacted("first"))
+        ),
+    );
+    let first_end = fs::metadata(&path).expect("first end").len();
+    let second = rollout_line(Some(3), compacted("second"));
+    append_suffix(&path, &second);
+    let frozen = fs::metadata(&path).expect("frozen source").len();
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project complete prefix");
+    let stale_snapshot = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .expect("projection");
+    append_suffix(&path, "\n");
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project completed second");
+    super::super::thread_history::publish_compaction_proof(
+        &store,
+        thread_id,
+        stale_snapshot,
+        stale_snapshot.proof.expect("first certificate"),
+    )
+    .await
+    .expect("ignore stale publication");
+    let expected = Some(ThreadHistoryCheckpoint {
+        rollout_id: thread_id,
+        byte_offset: first_end,
+        ordinal: Some(2),
+    });
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(
+                thread_id,
+                RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: frozen
+                }
+            )
+            .await
+            .expect("frozen lookup"),
+        expected
+    );
+    let proof = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .unwrap()
+        .proof
+        .unwrap();
+    assert_eq!(proof.latest, Some((3, frozen + 1)));
+}
+
+#[tokio::test]
+async fn frozen_cut_inside_projected_turn_does_not_publish_guessed_next_ordinal() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    append_suffix(
+        &path,
+        &format!(
+            "{}\n{}\n",
+            rollout_line(Some(1), turn_started("first")),
+            rollout_line(Some(2), compacted("before cut"))
+        ),
+    );
+    let compact_end = fs::metadata(&path).expect("first end").len();
+    append_suffix(
+        &path,
+        &rollout_line(Some(10), turn_started("future anchor")),
+    );
+    let frozen = fs::metadata(&path).expect("frozen source").len();
+    append_suffix(
+        &path,
+        &format!("\n{}\n", rollout_line(Some(11), compacted("after cut"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project complete source");
+    let pool = store.thread_history_db().await.expect("history db");
+    sqlx::query("UPDATE thread_history_projection_state SET latest_compaction_ordinal = NULL, latest_compaction_end_byte_offset = NULL, compaction_checked_through_byte_offset = NULL, compaction_next_ordinal = NULL WHERE thread_id = ?")
+        .bind(thread_id.to_string()).execute(pool).await.expect("simulate pre-upgrade row");
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(
+                thread_id,
+                RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: frozen
+                }
+            )
+            .await
+            .expect("frozen lookup"),
+        Some(ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: compact_end,
+            ordinal: Some(2)
+        })
+    );
+    assert!(
+        super::super::thread_history::compaction_snapshot(&store, thread_id)
+            .await
+            .expect("snapshot")
+            .unwrap()
+            .proof
+            .is_none(),
+        "partial anchor did not establish its preceding expected ordinal"
+    );
+    let end = fs::metadata(&path).expect("source metadata").len();
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(
+                thread_id,
+                RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: end
+                }
+            )
+            .await
+            .expect("current lookup"),
+        Some(ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: end,
+            ordinal: Some(11)
+        })
+    );
+}
+
+#[tokio::test]
+async fn checkpoint_absence_requires_a_source_wide_scan_and_is_then_cached() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(1), turn_started("first"))),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project source");
+    let pool = store.thread_history_db().await.expect("history db");
+    sqlx::query("UPDATE thread_history_projection_state SET latest_compaction_ordinal = NULL, latest_compaction_end_byte_offset = NULL, compaction_checked_through_byte_offset = NULL, compaction_next_ordinal = NULL WHERE thread_id = ?")
+        .bind(thread_id.to_string()).execute(pool).await.expect("simulate old projection");
+    let end = fs::metadata(&path).expect("source metadata").len();
+    let frontier = RolloutBytePosition {
+        rollout_id: thread_id,
+        byte_offset: end,
+    };
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(thread_id, frontier)
+            .await
+            .expect("cold absence"),
+        None
+    );
+    let proof = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .unwrap()
+        .proof
+        .unwrap();
+    assert_eq!(proof.latest, None);
+    assert_eq!(proof.checked_through, end);
+    let (answer, bytes) = count_checkpoint_reads(&path, thread_id, end, Some(proof), Vec::new());
+    assert_eq!(answer, None);
+    assert_eq!(bytes, 0);
+
+    append_suffix(
+        &path,
+        &format!(
+            "{}\n{}\n",
+            rollout_line(Some(2), compacted("outside segment")),
+            rollout_line(Some(3), turn_started("visible"))
+        ),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project compact and visible turn");
+    sqlx::query("UPDATE thread_history_projection_state SET latest_compaction_ordinal = NULL, latest_compaction_end_byte_offset = NULL, compaction_checked_through_byte_offset = NULL, compaction_next_ordinal = NULL WHERE thread_id = ?")
+        .bind(thread_id.to_string()).execute(pool).await.expect("forget certificate");
+    let end = fs::metadata(&path).expect("source metadata").len();
+    assert_eq!(
+        super::latest_paginated_compacted_checkpoint(
+            &store,
+            thread_id,
+            &path,
+            &Default::default(),
+            3,
+            None,
+            Some(end)
+        )
+        .await
+        .expect("segment-filtered lookup"),
+        None
+    );
+    let proof = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .unwrap()
+        .proof
+        .unwrap();
+    let (_, compact_end) = rollout_line_byte_offsets(&path, 2);
+    assert_eq!(
+        proof.latest,
+        Some((2, compact_end as u64)),
+        "segment absence is not source absence"
+    );
+}
+
+#[tokio::test]
+async fn missing_projection_is_materialized_once_by_the_existing_page_owner() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    append_suffix(
+        &path,
+        &format!(
+            "{}\n{}\n",
+            rollout_line(Some(1), turn_started("page-turn")),
+            rollout_line(Some(2), compacted("first page"))
+        ),
+    );
+    super::super::thread_history::delete_thread(&store, thread_id)
+        .await
+        .expect("remove the rebuildable projection");
+    assert!(
+        super::super::thread_history::compaction_snapshot(&store, thread_id)
+            .await
+            .expect("snapshot")
+            .is_none()
+    );
+    let end = fs::metadata(&path).expect("source metadata").len();
+    let frontier = RolloutBytePosition {
+        rollout_id: thread_id,
+        byte_offset: end,
+    };
+    let expected = Some(ThreadHistoryCheckpoint {
+        rollout_id: thread_id,
+        byte_offset: end,
+        ordinal: Some(2),
+    });
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(thread_id, frontier)
+            .await
+            .expect("materialize missing projection"),
+        expected
+    );
+    let proof = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .expect("ordinary projection created")
+        .proof
+        .expect("certificate created with projection");
+    assert_eq!(proof.latest, Some((2, end)));
+    let count = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ? AND turn_id = 'page-turn'",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(store.thread_history_db().await.expect("history db"))
+    .await
+    .expect("projected turn");
+    assert_eq!(count, 1);
+    let (_, bytes) = count_checkpoint_reads(&path, thread_id, end, Some(proof), Vec::new());
+    assert_eq!(bytes, 0);
 }
 
 #[tokio::test]
@@ -2715,6 +3227,7 @@ async fn accepted_record_observer_preserves_projection_batches() {
                         observed.fallback_created_at_ms
                     );
                     assert_eq!(baseline.changes, observed.changes);
+                    assert_eq!(baseline.is_compacted, observed.is_compacted);
                     assert_eq!(
                         serde_json::to_value(baseline.realtime_item).expect("serialize baseline"),
                         serde_json::to_value(observed.realtime_item).expect("serialize observed"),
@@ -3526,6 +4039,93 @@ fn turn_started(turn_id: &str) -> RolloutItem {
         model_context_window: None,
         collaboration_mode_kind: Default::default(),
     }))
+}
+
+fn compacted(message: &str) -> RolloutItem {
+    RolloutItem::Compacted(Box::new(CompactedItem {
+        message: message.to_string(),
+        replacement_history: None,
+        guardian_history: None,
+        retained_context: None,
+        mcp_resource_origins: None,
+        window_number: None,
+        first_window_id: None,
+        previous_window_id: None,
+        window_id: None,
+        post_compact_recovery: None,
+        compaction_response_id: None,
+        latest_token_usage_record: None,
+        resume_metadata: None,
+    }))
+}
+
+async fn restore_certificate(
+    pool: &sqlx::SqlitePool,
+    thread_id: ThreadId,
+    proof: super::super::thread_history::CompactionProof,
+) {
+    sqlx::query("UPDATE thread_history_projection_state SET latest_compaction_ordinal = ?, latest_compaction_end_byte_offset = ?, compaction_checked_through_byte_offset = ?, compaction_next_ordinal = ? WHERE thread_id = ?")
+        .bind(proof.latest.map(|(ordinal, _)| ordinal as i64))
+        .bind(proof.latest.map(|(_, offset)| offset as i64))
+        .bind(proof.checked_through as i64)
+        .bind(proof.next_ordinal as i64)
+        .bind(thread_id.to_string())
+        .execute(pool)
+        .await
+        .expect("simulate an old writer preserving only the old certificate");
+}
+
+struct CountingFile {
+    file: fs::File,
+    bytes_read: usize,
+}
+
+impl Read for CountingFile {
+    fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+        let count = self.file.read(buffer)?;
+        self.bytes_read += count;
+        Ok(count)
+    }
+}
+
+impl Seek for CountingFile {
+    fn seek(&mut self, from: SeekFrom) -> std::io::Result<u64> {
+        self.file.seek(from)
+    }
+}
+
+fn count_checkpoint_reads(
+    path: &Path,
+    thread_id: ThreadId,
+    end: u64,
+    proof: Option<super::super::thread_history::CompactionProof>,
+    anchors: Vec<(u64, u64)>,
+) -> (Option<ThreadHistoryCheckpoint>, usize) {
+    let rollout = super::ProjectionRollout {
+        path: path.to_owned(),
+        reads: Default::default(),
+    };
+    let mut file = CountingFile {
+        file: fs::File::open(path).expect("open fixture"),
+        bytes_read: 0,
+    };
+    let result = super::checkpoint::search_open_file(
+        &mut file,
+        &rollout,
+        super::checkpoint::Search {
+            rollout_id: thread_id,
+            initial_ordinal: 0,
+            subagent_start: None,
+            start_ordinal: 1,
+            end: None,
+            byte_cap: Some(end),
+            proof,
+            anchors,
+        },
+        &|| false,
+    )
+    .expect("search fixture");
+    (result.checkpoint, file.bytes_read)
 }
 
 fn turn_started_with_root(turn_id: &str, root_turn_id: &str) -> RolloutItem {

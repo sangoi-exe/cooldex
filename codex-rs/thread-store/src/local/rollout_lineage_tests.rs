@@ -156,6 +156,7 @@ async fn latest_checkpoint_respects_ancestor_cutoff_and_source_rollout_identity(
     for end in [ordinal_cutoff, byte_cutoff] {
         assert_eq!(
             super::super::thread_history_materialization::latest_paginated_compacted_checkpoint(
+                &store,
                 source_rollout,
                 &source,
                 &reads,
@@ -186,10 +187,13 @@ async fn latest_checkpoint_respects_ancestor_cutoff_and_source_rollout_identity(
             .resolve_rollout_lineage_for_history_page(child)
             .await
             .expect("resolve history-page lineage")
-            .latest_paginated_compacted_checkpoint(RolloutBytePosition {
-                rollout_id: source_rollout,
-                byte_offset: expected.expect("source checkpoint").byte_offset,
-            })
+            .latest_paginated_compacted_checkpoint(
+                &store,
+                RolloutBytePosition {
+                    rollout_id: source_rollout,
+                    byte_offset: expected.expect("source checkpoint").byte_offset,
+                }
+            )
             .await
             .expect("scan only through the captured ancestor"),
         expected
@@ -225,10 +229,13 @@ async fn latest_checkpoint_hides_attached_parent_and_inherited_abort() {
         .expect("resolve complete lineage");
     assert_eq!(
         existing
-            .latest_paginated_compacted_checkpoint(RolloutBytePosition {
-                rollout_id: child,
-                byte_offset: fs::metadata(&child_path).expect("child metadata").len(),
-            })
+            .latest_paginated_compacted_checkpoint(
+                &store,
+                RolloutBytePosition {
+                    rollout_id: child,
+                    byte_offset: fs::metadata(&child_path).expect("child metadata").len(),
+                }
+            )
             .await
             .expect("scan visible lineage"),
         None
@@ -1003,12 +1010,15 @@ async fn latest_checkpoint(
         .expect("resolve history-page lineage");
     let leaf = lineage.segments().last().expect("visible source");
     lineage
-        .latest_paginated_compacted_checkpoint(RolloutBytePosition {
-            rollout_id: leaf.rollout_id(),
-            byte_offset: fs::metadata(&leaf.rollout_path)
-                .expect("source metadata")
-                .len(),
-        })
+        .latest_paginated_compacted_checkpoint(
+            store,
+            RolloutBytePosition {
+                rollout_id: leaf.rollout_id(),
+                byte_offset: fs::metadata(&leaf.rollout_path)
+                    .expect("source metadata")
+                    .len(),
+            },
+        )
         .await
         .expect("scan visible checkpoints")
 }

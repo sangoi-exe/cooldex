@@ -24,6 +24,7 @@ use super::thread_history::RolloutProjectionStep;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
+mod checkpoint;
 #[path = "thread_history_materialization_pipeline.rs"]
 mod pipeline;
 
@@ -137,6 +138,7 @@ async fn materialize_to_sqlite_with_state_db(
 
 /// Find the last admitted checkpoint within one visible rollout segment.
 pub(super) async fn latest_paginated_compacted_checkpoint(
+    store: &LocalThreadStore,
     rollout_id: ThreadId,
     rollout_path: &Path,
     reads: &AncestorReads,
@@ -144,67 +146,16 @@ pub(super) async fn latest_paginated_compacted_checkpoint(
     end: Option<HistoryPosition>,
     source_byte_cap: Option<u64>,
 ) -> ThreadStoreResult<Option<ThreadHistoryCheckpoint>> {
-    let session_meta = codex_rollout::read_session_meta_line(rollout_path)
-        .await
-        .map_err(|err| {
-            reads.record_failure(rollout_path);
-            ThreadStoreError::Internal {
-                message: format!(
-                    "failed to read rollout metadata {}: {err}",
-                    rollout_path.display()
-                ),
-            }
-        })?
-        .meta;
-    let initial_ordinal = session_meta
-        .history_base
-        .map_or(0, |base| base.end_ordinal_exclusive);
-    let subagent_start = session_meta.subagent_history_start_ordinal;
-    let rollout = ProjectionRollout {
-        path: rollout_path.to_owned(),
-        reads: reads.clone(),
-    };
-    let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
-    let result = tokio::task::spawn_blocking(move || {
-        let mut checkpoint = None;
-        read_projection_batches(
-            &rollout,
-            ProjectionRead {
-                start_offset: 0,
-                expected_ordinal: initial_ordinal,
-                thread_id: rollout_id,
-                subagent_history_start_ordinal: subagent_start,
-                end_byte_offset: match (end, source_byte_cap) {
-                    (Some(end), Some(cap)) => Some(end.end_byte_offset.min(cap)),
-                    (Some(end), None) => Some(end.end_byte_offset),
-                    (None, cap) => cap,
-                },
-                purpose: ProjectionReadPurpose::CheckpointQuery,
-            },
-            || stop.is_closed(),
-            |ordinal, byte_offset, item| {
-                if matches!(item, RolloutItem::Compacted(_))
-                    && ordinal >= start_ordinal
-                    && subagent_start.is_none_or(|start| ordinal >= start)
-                    && end.is_none_or(|end| ordinal < end.end_ordinal_exclusive)
-                {
-                    checkpoint = Some(ThreadHistoryCheckpoint {
-                        rollout_id,
-                        byte_offset,
-                        ordinal: Some(ordinal),
-                    });
-                }
-            },
-            |_batch, _next_offset| Ok(()),
-        )?;
-        Ok(checkpoint)
-    })
+    checkpoint::resolve(
+        store,
+        rollout_id,
+        rollout_path,
+        reads,
+        start_ordinal,
+        end,
+        source_byte_cap,
+    )
     .await
-    .map_err(|err| ThreadStoreError::Internal {
-        message: format!("failed to join paginated checkpoint scan: {err}"),
-    })?;
-    drop(keep_running);
-    result
 }
 
 /// Read and project the complete durable prefix in one blocking task.
@@ -215,14 +166,8 @@ fn read_projection_batches(
     mut observe: impl FnMut(u64, u64, &RolloutItem),
     mut emit: impl FnMut(Vec<RolloutProjectionStep>, u64) -> ThreadStoreResult<()>,
 ) -> ThreadStoreResult<()> {
-    let ProjectionRead {
-        start_offset,
-        expected_ordinal,
-        thread_id,
-        subagent_history_start_ordinal,
-        end_byte_offset,
-        purpose,
-    } = read;
+    let start_offset = read.start_offset;
+    let purpose = read.purpose;
     let rollout_path = &rollout.path;
     let mut file = match rollout.reads.open(rollout_path, &is_cancelled) {
         Ok(file) => file,
@@ -240,11 +185,46 @@ fn read_projection_batches(
         .reads
         .cutoff(rollout_path)
         .map(|end| end.end_byte_offset);
-    let file_end_offset = match (end_byte_offset, inherited_end) {
+    let file_end_offset = match (read.end_byte_offset, inherited_end) {
         (Some(end), Some(inherited)) => end.min(inherited),
         (Some(end), None) | (None, Some(end)) => end,
         (None, None) => file.seek(SeekFrom::End(0)).map_err(thread_store_io_error)?,
     };
+    read_projection_range(
+        &mut file,
+        rollout,
+        read,
+        file_end_offset,
+        &is_cancelled,
+        &mut observe,
+        &mut emit,
+    )
+    .map(|_| ())
+}
+
+struct ProjectionProgress {
+    next_offset: u64,
+    next_ordinal: u64,
+}
+
+fn read_projection_range(
+    file: &mut (impl Read + Seek),
+    rollout: &ProjectionRollout,
+    read: ProjectionRead,
+    file_end_offset: u64,
+    is_cancelled: &impl Fn() -> bool,
+    mut observe: impl FnMut(u64, u64, &RolloutItem),
+    mut emit: impl FnMut(Vec<RolloutProjectionStep>, u64) -> ThreadStoreResult<()>,
+) -> ThreadStoreResult<ProjectionProgress> {
+    let ProjectionRead {
+        start_offset,
+        expected_ordinal,
+        thread_id,
+        subagent_history_start_ordinal,
+        purpose,
+        ..
+    } = read;
+    let rollout_path = &rollout.path;
     let byte_count = file_end_offset.checked_sub(start_offset).ok_or_else(|| {
         rollout.reads.record_failure(rollout_path);
         ThreadStoreError::Internal {
@@ -459,7 +439,7 @@ fn read_projection_batches(
                 .ok_or_else(|| ThreadStoreError::Internal {
                     message: "rollout ordinal exceeds SQLite integer range".to_string(),
                 })?;
-        // Merge-safety anchor: checkpoint observation reports the accepted record end after the same completed-line, ordinal, and timestamp admission as SQLite projection.
+        // Merge-safety anchor: checkpoint observation and projection agree on admitted local compactions and their completed-line, ordinal, and timestamp admission.
         observe(ordinal, line_end_offset, &line.item);
         batch.push(RolloutProjectionStep::Line(Box::new(
             ProjectedRolloutLine {
@@ -468,6 +448,8 @@ fn read_projection_batches(
                 end_byte_offset: line_end_offset,
                 fallback_created_at_ms,
                 changes,
+                is_compacted: !is_inherited_subagent_history
+                    && matches!(&line.item, RolloutItem::Compacted(_)),
                 realtime_item: match line.item {
                     RolloutItem::RealtimeItem(item) if !is_inherited_subagent_history => Some(item),
                     _ => None,
@@ -487,7 +469,10 @@ fn read_projection_batches(
     if next_offset != batch_start_offset {
         emit(batch, next_offset)?;
     }
-    Ok(())
+    Ok(ProjectionProgress {
+        next_offset,
+        next_ordinal,
+    })
 }
 
 #[derive(Clone, Copy)]

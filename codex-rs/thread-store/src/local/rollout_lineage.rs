@@ -550,6 +550,7 @@ impl RolloutLineage {
     // Merge-safety anchor: resume checkpoints use page-visible lineage and captured source bytes while retaining original rollout identity and ordinal.
     pub(super) async fn latest_paginated_compacted_checkpoint(
         &self,
+        store: &LocalThreadStore,
         source_frontier: RolloutBytePosition,
     ) -> ThreadStoreResult<Option<ThreadHistoryCheckpoint>> {
         if source_frontier.byte_offset == 0 {
@@ -566,6 +567,7 @@ impl RolloutLineage {
         for (index, segment) in lineage.segments()[..=source_index].iter().enumerate().rev() {
             if let Some(checkpoint) =
                 super::thread_history_materialization::latest_paginated_compacted_checkpoint(
+                    store,
                     segment.rollout_id,
                     &segment.rollout_path,
                     &lineage.reads,

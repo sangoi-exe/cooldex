@@ -33,6 +33,7 @@ pub(super) struct ProjectedRolloutLine {
     pub fallback_created_at_ms: Option<i64>,
     pub changes: ThreadHistoryChangeSet,
     pub realtime_item: Option<RealtimeItem>,
+    pub is_compacted: bool,
 }
 
 /// One ordered update to apply while advancing a rollout projection checkpoint.
@@ -50,6 +51,141 @@ pub(super) enum RolloutProjectionStep {
 pub(super) struct RolloutProjectionState {
     pub next_byte_offset: u64,
     pub next_ordinal: u64,
+}
+
+/// A latest compact and the complete source prefix checked after it. Without a compact,
+/// the checked prefix is known to contain none from the beginning of this rollout.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CompactionProof {
+    pub latest: Option<(u64, u64)>,
+    pub checked_through: u64,
+    pub next_ordinal: u64,
+}
+
+impl CompactionProof {
+    fn from_columns(
+        ordinal: Option<i64>,
+        end: Option<i64>,
+        checked: Option<i64>,
+        next: Option<i64>,
+    ) -> Option<Self> {
+        let checked_through = u64::try_from(checked?).ok()?;
+        let next_ordinal = u64::try_from(next?).ok()?;
+        let latest = match (ordinal, end) {
+            (None, None) => None,
+            (Some(ordinal), Some(end)) => {
+                let ordinal = u64::try_from(ordinal).ok()?;
+                let end = u64::try_from(end).ok()?;
+                if ordinal >= next_ordinal || end > checked_through {
+                    return None;
+                }
+                Some((ordinal, end))
+            }
+            _ => return None,
+        };
+        Some(Self {
+            latest,
+            checked_through,
+            next_ordinal,
+        })
+    }
+}
+
+type ProjectionColumns = (i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
+#[derive(Clone, Copy)]
+pub(super) struct CompactionSnapshot {
+    columns: ProjectionColumns,
+    pub proof: Option<CompactionProof>,
+}
+
+pub(super) async fn compaction_snapshot(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+) -> ThreadStoreResult<Option<CompactionSnapshot>> {
+    if store.state_db.is_none() {
+        return Ok(None);
+    }
+    let path = store.config.sqlite.thread_history_db_path();
+    if !tokio::fs::try_exists(path)
+        .await
+        .map_err(thread_history_error)?
+    {
+        return Ok(None);
+    }
+    let pool = store.thread_history_db().await?;
+    let columns = sqlx::query_as::<_, ProjectionColumns>(
+        "SELECT next_rollout_byte_offset, next_rollout_ordinal, latest_compaction_ordinal, latest_compaction_end_byte_offset, compaction_checked_through_byte_offset, compaction_next_ordinal FROM thread_history_projection_state WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .fetch_optional(pool)
+    .await
+    .map_err(thread_history_error)?;
+    Ok(columns.map(|columns| CompactionSnapshot {
+        proof: CompactionProof::from_columns(columns.2, columns.3, columns.4, columns.5),
+        columns,
+    }))
+}
+
+pub(super) async fn publish_compaction_proof(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    snapshot: CompactionSnapshot,
+    proof: CompactionProof,
+) -> ThreadStoreResult<()> {
+    if snapshot.proof.is_some_and(|old| {
+        old.checked_through > proof.checked_through
+            || old.next_ordinal > proof.next_ordinal
+            || match (old.latest, proof.latest) {
+                (Some(_), None) => true,
+                (Some(old), Some(new)) => {
+                    old.0 > new.0 || (old.0 == new.0 && old.1 != new.1) || old.1 > new.1
+                }
+                (None, Some(new)) => new.1 <= old.checked_through,
+                (None, None) => false,
+            }
+    }) {
+        return Ok(());
+    }
+    // A read can observe a rollout ordinal that SQLite cannot represent. The lookup remains
+    // valid even when its optional projection certificate cannot be stored.
+    let (Ok(checked), Ok(next)) = (
+        i64::try_from(proof.checked_through),
+        i64::try_from(proof.next_ordinal),
+    ) else {
+        return Ok(());
+    };
+    let (latest_ordinal, latest_end) = if let Some((ordinal, end)) = proof.latest {
+        let (Ok(ordinal), Ok(end)) = (i64::try_from(ordinal), i64::try_from(end)) else {
+            return Ok(());
+        };
+        (Some(ordinal), Some(end))
+    } else {
+        (None, None)
+    };
+    let pool = store.thread_history_db().await?;
+    let mut transaction = pool.begin_immediate().await.map_err(thread_history_error)?;
+    let current = sqlx::query_as::<_, ProjectionColumns>(
+        "SELECT next_rollout_byte_offset, next_rollout_ordinal, latest_compaction_ordinal, latest_compaction_end_byte_offset, compaction_checked_through_byte_offset, compaction_next_ordinal FROM thread_history_projection_state WHERE thread_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(thread_history_error)?;
+    if current == Some(snapshot.columns) {
+        sqlx::query(
+            "UPDATE thread_history_projection_state SET latest_compaction_ordinal = ?, latest_compaction_end_byte_offset = ?, compaction_checked_through_byte_offset = ?, compaction_next_ordinal = ? WHERE thread_id = ?",
+        )
+        .bind(latest_ordinal)
+        .bind(latest_end)
+        .bind(checked)
+        .bind(next)
+        .bind(thread_id.to_string())
+        .execute(&mut *transaction)
+        .await
+        .map_err(thread_history_error)?;
+    }
+    transaction.commit().await.map_err(thread_history_error)
 }
 
 pub(super) async fn projection_state(
@@ -115,19 +251,37 @@ pub(super) async fn apply_projection(
     // materialize.
     let mut transaction = pool.begin_immediate().await.map_err(thread_history_error)?;
     let thread_id = thread_id.to_string();
-    let projection_state = sqlx::query_as::<_, (i64, i64)>(
-        r#"
-SELECT next_rollout_byte_offset, next_rollout_ordinal
+    let projection_state =
+        sqlx::query_as::<_, (i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>)>(
+            r#"
+SELECT next_rollout_byte_offset, next_rollout_ordinal,
+       latest_compaction_ordinal, latest_compaction_end_byte_offset,
+       compaction_checked_through_byte_offset, compaction_next_ordinal
 FROM thread_history_projection_state
 WHERE thread_id = ?
         "#,
-    )
-    .bind(thread_id.as_str())
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(thread_history_error)?;
-    let (expected_offset, mut next_ordinal) =
-        projection_state.unwrap_or((0, sqlite_integer(initial_ordinal, "rollout ordinal")?));
+        )
+        .bind(thread_id.as_str())
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(thread_history_error)?;
+    let initial_ordinal = sqlite_integer(initial_ordinal, "rollout ordinal")?;
+    let (expected_offset, mut next_ordinal, mut proof) = match projection_state {
+        Some((offset, ordinal, compact_ordinal, compact_end, checked, next)) => (
+            offset,
+            ordinal,
+            CompactionProof::from_columns(compact_ordinal, compact_end, checked, next),
+        ),
+        None => (
+            0,
+            initial_ordinal,
+            Some(CompactionProof {
+                latest: None,
+                checked_through: 0,
+                next_ordinal: u64::try_from(initial_ordinal).expect("nonnegative initial ordinal"),
+            }),
+        ),
+    };
     let start_offset = sqlite_integer(start_offset, "rollout byte offset")?;
     if expected_offset != start_offset {
         return Err(ThreadStoreError::Internal {
@@ -135,6 +289,12 @@ WHERE thread_id = ?
         });
     }
 
+    // Merge-safety anchor: compaction proof advances with admitted batches, not an older writer's general projection progress.
+    let contiguous = proof.is_some_and(|proof| {
+        i64::try_from(proof.checked_through).ok() == Some(start_offset)
+            && i64::try_from(proof.next_ordinal).ok() == Some(next_ordinal)
+    });
+    let mut batch_latest = None;
     for projection in projections {
         match projection {
             RolloutProjectionStep::Line(projection) => {
@@ -145,6 +305,9 @@ WHERE thread_id = ?
                             "thread history projection for {thread_id} expected ordinal {next_ordinal}, got {ordinal}"
                         ),
                     });
+                }
+                if projection.is_compacted {
+                    batch_latest = Some((projection.ordinal, projection.end_byte_offset));
                 }
                 apply_change_set(
                     &mut transaction,
@@ -218,21 +381,75 @@ ON CONFLICT(thread_id, item_id) DO NOTHING
         }
     }
 
+    let next_offset_i64 = sqlite_integer(next_offset, "rollout byte offset")?;
+    let next_ordinal_u64 = u64::try_from(next_ordinal).map_err(|_| ThreadStoreError::Internal {
+        message: format!("thread history projection for {thread_id} has a negative ordinal"),
+    })?;
+    if contiguous {
+        let current = proof.as_mut().expect("contiguous proof exists");
+        current.latest = batch_latest.or(current.latest);
+        current.checked_through = next_offset;
+        current.next_ordinal = next_ordinal_u64;
+    } else if let Some(latest) = batch_latest
+        && proof.is_none_or(|current| {
+            latest.1 > current.checked_through
+                && latest.0 >= current.next_ordinal
+                && current.latest.is_none_or(|old| latest.0 > old.0)
+        })
+    {
+        // A newly admitted compact establishes the latest answer even across an old-writer gap.
+        proof = Some(CompactionProof {
+            latest: Some(latest),
+            checked_through: next_offset,
+            next_ordinal: next_ordinal_u64,
+        });
+    }
+    let (latest_ordinal, latest_end, checked, proof_next) = match proof {
+        Some(proof) => (
+            proof
+                .latest
+                .map(|latest| sqlite_integer(latest.0, "rollout ordinal"))
+                .transpose()?,
+            proof
+                .latest
+                .map(|latest| sqlite_integer(latest.1, "rollout byte offset"))
+                .transpose()?,
+            Some(sqlite_integer(
+                proof.checked_through,
+                "rollout byte offset",
+            )?),
+            Some(sqlite_integer(proof.next_ordinal, "rollout ordinal")?),
+        ),
+        None => (None, None, None, None),
+    };
+
     sqlx::query(
         r#"
 INSERT INTO thread_history_projection_state (
     thread_id,
     next_rollout_byte_offset,
-    next_rollout_ordinal
-) VALUES (?, ?, ?)
+    next_rollout_ordinal,
+    latest_compaction_ordinal,
+    latest_compaction_end_byte_offset,
+    compaction_checked_through_byte_offset,
+    compaction_next_ordinal
+) VALUES (?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(thread_id) DO UPDATE SET
     next_rollout_byte_offset = excluded.next_rollout_byte_offset,
-    next_rollout_ordinal = excluded.next_rollout_ordinal
+    next_rollout_ordinal = excluded.next_rollout_ordinal,
+    latest_compaction_ordinal = excluded.latest_compaction_ordinal,
+    latest_compaction_end_byte_offset = excluded.latest_compaction_end_byte_offset,
+    compaction_checked_through_byte_offset = excluded.compaction_checked_through_byte_offset,
+    compaction_next_ordinal = excluded.compaction_next_ordinal
         "#,
     )
     .bind(thread_id.as_str())
-    .bind(sqlite_integer(next_offset, "rollout byte offset")?)
+    .bind(next_offset_i64)
     .bind(next_ordinal)
+    .bind(latest_ordinal)
+    .bind(latest_end)
+    .bind(checked)
+    .bind(proof_next)
     .execute(&mut *transaction)
     .await
     .map_err(thread_history_error)?;

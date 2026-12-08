@@ -124,7 +124,7 @@ impl LocalThreadStore {
         .await?;
         self.resolve_rollout_lineage_for_history_page(thread_id)
             .await?
-            .latest_paginated_compacted_checkpoint(source_frontier)
+            .latest_paginated_compacted_checkpoint(self, source_frontier)
             .await
     }
 }

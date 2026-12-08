@@ -1,0 +1,4 @@
+ALTER TABLE thread_history_projection_state ADD COLUMN latest_compaction_ordinal INTEGER;
+ALTER TABLE thread_history_projection_state ADD COLUMN latest_compaction_end_byte_offset INTEGER;
+ALTER TABLE thread_history_projection_state ADD COLUMN compaction_checked_through_byte_offset INTEGER;
+ALTER TABLE thread_history_projection_state ADD COLUMN compaction_next_ordinal INTEGER;
