@@ -125,6 +125,7 @@ async fn upgraded_checkpoint_uses_turn_anchor_then_certified_lookup_reads_no_bod
         .live_rollout_path(thread_id)
         .await
         .expect("rollout path");
+    register_paginated_thread(&store, thread_id, &path).await;
     let prefix = format!(
         "{}{}\n",
         rollout_line(Some(1), turn_started("old")),
@@ -194,6 +195,7 @@ async fn checkpoint_certificate_crosses_old_writer_gap_only_when_justified() {
         .live_rollout_path(thread_id)
         .await
         .expect("rollout path");
+    register_paginated_thread(&store, thread_id, &path).await;
     append_suffix(
         &path,
         &format!("{}\n", rollout_line(Some(1), compacted("first"))),
@@ -321,6 +323,7 @@ async fn frozen_partial_second_compact_cannot_replace_first_or_regress_certifica
         .live_rollout_path(thread_id)
         .await
         .expect("rollout path");
+    register_paginated_thread(&store, thread_id, &path).await;
     append_suffix(
         &path,
         &format!(
@@ -393,6 +396,7 @@ async fn frozen_cut_inside_projected_turn_does_not_publish_guessed_next_ordinal(
         .live_rollout_path(thread_id)
         .await
         .expect("rollout path");
+    register_paginated_thread(&store, thread_id, &path).await;
     append_suffix(
         &path,
         &format!(
@@ -477,6 +481,7 @@ async fn checkpoint_absence_requires_a_source_wide_scan_and_is_then_cached() {
         .live_rollout_path(thread_id)
         .await
         .expect("rollout path");
+    register_paginated_thread(&store, thread_id, &path).await;
     append_suffix(
         &path,
         &format!("{}\n", rollout_line(Some(1), turn_started("first"))),
@@ -567,6 +572,7 @@ async fn missing_projection_is_materialized_once_by_the_existing_page_owner() {
         .live_rollout_path(thread_id)
         .await
         .expect("rollout path");
+    register_paginated_thread(&store, thread_id, &path).await;
     append_suffix(
         &path,
         &format!(
@@ -3967,6 +3973,23 @@ async fn projection_store(codex_home: &Path) -> LocalThreadStore {
     .await
     .expect("initialize state database for paginated history");
     LocalThreadStore::new(config, Some(state_db))
+}
+
+async fn register_paginated_thread(store: &LocalThreadStore, thread_id: ThreadId, path: &Path) {
+    let mut metadata = codex_state::ThreadMetadataBuilder::new(
+        thread_id,
+        path.to_path_buf(),
+        Utc::now(),
+        SessionSource::Exec,
+    );
+    metadata.history_mode = ThreadHistoryMode::Paginated;
+    store
+        .state_db()
+        .await
+        .expect("state database")
+        .upsert_thread(&metadata.build(store.config.default_model_provider_id.as_str()))
+        .await
+        .expect("register paginated thread metadata");
 }
 
 async fn create_paginated_thread(store: &LocalThreadStore, thread_id: ThreadId) {
