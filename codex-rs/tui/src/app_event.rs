@@ -716,7 +716,6 @@ pub(crate) enum AppEvent {
     },
     FinishPromptRevert {
         thread_id: ThreadId,
-        nth_user_message: Option<usize>,
     },
 
     /// Request to exit the application.

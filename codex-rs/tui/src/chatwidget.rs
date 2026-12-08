@@ -1331,7 +1331,7 @@ impl ChatWidget {
                     mention_bindings: mention_bindings_from_user_inputs(items, &display.message),
                     pending_pastes: Vec::new(),
                 });
-            self.on_user_message_display(display, Some((turn_id, item_id)));
+            self.on_user_message_display(display, Some((turn_id, item_id)), client_id);
             return;
         }
 
@@ -1355,7 +1355,7 @@ impl ChatWidget {
                 self.refresh_pending_input_preview();
                 let pending_display =
                     user_message_display_for_history(pending.user_message, &pending.history_record);
-                self.on_user_message_display(pending_display, Some((turn_id, item_id)));
+                self.on_user_message_display(pending_display, Some((turn_id, item_id)), client_id);
                 // Later receipts carry the wire media, which may differ from the local attachment.
                 self.last_rendered_user_message_display = Some(display);
                 self.last_rendered_user_message_client_id = Some(pending.client_id);
@@ -1363,10 +1363,10 @@ impl ChatWidget {
                 tracing::warn!(
                     "pending steer matched receipt but queue was empty when rendering committed user message"
                 );
-                self.on_user_message_display(display, Some((turn_id, item_id)));
+                self.on_user_message_display(display, Some((turn_id, item_id)), client_id);
             }
         } else if self.last_rendered_user_message_display.as_ref() != Some(&display) {
-            self.on_user_message_display(display, Some((turn_id, item_id)));
+            self.on_user_message_display(display, Some((turn_id, item_id)), client_id);
         }
         if let Some(client_id) = client_id
             && self.input_queue.queued_user_messages.iter().any(|message| {
@@ -1382,8 +1382,9 @@ impl ChatWidget {
         &mut self,
         display: UserMessageDisplay,
         source: Option<(&str, &str)>,
+        client_id: Option<&str>,
     ) {
-        let effects = self.prepare_user_message_display(display, source);
+        let effects = self.prepare_user_message_display(display, source, client_id);
         self.send_history_effects(effects);
     }
 
@@ -1391,27 +1392,15 @@ impl ChatWidget {
         &mut self,
         display: UserMessageDisplay,
         source: Option<(&str, &str)>,
+        client_id: Option<&str>,
     ) -> Vec<PickerHistoryEffect> {
         self.transcript.last_status_copy_targets = None;
         self.last_rendered_user_message_display = Some(display.clone());
         self.last_rendered_user_message_client_id = None;
         let mut effects = Vec::new();
-        if !display.message.trim().is_empty()
-            || !display.text_elements.is_empty()
-            || !display.local_images.is_empty()
-            || !display.remote_image_urls.is_empty()
-        {
-            let cell: Box<dyn HistoryCell> = Box::new(
-                history_cell::new_user_prompt(
-                    display.message,
-                    display.text_elements,
-                    display.local_images,
-                    display.remote_image_urls,
-                )
-                .with_source(source)
-                .with_async_replies(display.replies, self.config.cwd.as_path()),
-            );
-            effects.extend(self.prepare_boxed_history(cell));
+        if let Some(mut cell) = display.into_history_cell(source, self.config.cwd.as_path()) {
+            cell.client_id = client_id.map(str::to_string);
+            effects.extend(self.prepare_boxed_history(Box::new(cell)));
         }
         effects
     }

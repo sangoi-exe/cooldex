@@ -155,10 +155,9 @@ flowchart LR
     Conversation --> InteractionEdge
 ```
 
-This distinction is the reason the model has both raw payload references and
-semantic objects. A code-mode nested tool call, for example, has JSON input and
-output at the JavaScript runtime boundary, but the model-visible transcript only
-contains the surrounding `exec` custom tool call and its eventual output.
+For a nested Code Mode tool call, the trace records the JSON input and a diagnostic result. That result can be shorter than the value JavaScript received. The model sees the surrounding `exec` call and its output.
+
+Each recorded cell response keeps its status and timing. Emitted content and error text share the output budget for that `exec` or `wait` observation. If a separate diagnostic would exceed the budget, the trace keeps the bounded content and uses an empty `error_text` to distinguish failure from success.
 
 The reducer keeps those facts separate:
 

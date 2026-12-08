@@ -60,6 +60,7 @@ async fn deprecation_delivery_deduplicates_retained_transcript() -> Result<()> {
         &mut tui,
         Box::new(UserHistoryCell {
             source: None,
+            client_id: None,
             message: "Hello\nPlease say hello.".into(),
             text_elements: Vec::new(),
             local_image_paths: Vec::new(),
@@ -146,6 +147,7 @@ async fn startup_warnings_preserve_stream_repair_and_backtrack_selection() -> Re
     ));
     app.transcript_cells = vec![Arc::new(UserHistoryCell {
         source: None,
+        client_id: None,
         message: "Selected prompt".into(),
         text_elements: Vec::new(),
         local_image_paths: Vec::new(),

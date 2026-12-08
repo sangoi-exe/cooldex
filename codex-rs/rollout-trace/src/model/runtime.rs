@@ -44,7 +44,9 @@ pub struct CodeCell {
     pub initial_response_at_unix_ms: Option<i64>,
     pub initial_response_seq: Option<RawEventSeq>,
     pub initial_response_status: Option<CodeCellRuntimeStatus>,
+    /// Observation-budgeted initial runtime response.
     pub raw_initial_response_payload_id: Option<RawPayloadId>,
+    /// Observation-budgeted terminal runtime response.
     pub raw_result_payload_id: Option<RawPayloadId>,
     pub yielded_at_unix_ms: Option<i64>,
     pub yielded_seq: Option<RawEventSeq>,
@@ -141,10 +143,11 @@ pub struct ToolCall {
     /// Runtime protocol events are deliberately kept separate below because
     /// they describe how Codex executed the request, not what the caller sent.
     pub raw_invocation_payload_id: Option<RawPayloadId>,
-    /// Result returned to the immediate requester.
+    /// Diagnostic projection of the result at the dispatch boundary.
     ///
     /// For direct tools this is the tool output item returned to the model; for
-    /// code-mode nested tools this is the value returned to JavaScript.
+    /// code-mode nested tools it is a borrowed projection that can differ from
+    /// the authoritative value returned to JavaScript.
     pub raw_result_payload_id: Option<RawPayloadId>,
     /// Runtime/protocol payloads observed while executing the tool.
     ///

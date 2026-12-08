@@ -8,6 +8,7 @@ mod tool_definitions;
 mod wait_handler;
 pub(crate) mod wait_spec;
 
+use std::borrow::Cow;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
@@ -54,7 +55,9 @@ use delegate::CodeModeDispatchBroker;
 use delegate::CodeModeDispatchWorker;
 pub(crate) use execute_handler::CodeModeExecuteHandler;
 use output::CodeModeToolOutput;
+use response_adapter::into_code_mode_content_items;
 use response_adapter::into_function_call_output_content_items;
+use response_adapter::into_trace_content_items;
 pub(crate) use tool_definitions::prepare_code_mode_tool_definitions;
 pub(crate) use wait_handler::CodeModeWaitHandler;
 
@@ -311,6 +314,59 @@ fn handle_runtime_response(
     )
 }
 
+// Merge-safety anchor: optional cell traces retain only the observation-budgeted output, not the unbounded runtime response or diagnostic.
+fn trace_runtime_response(
+    response: &RuntimeResponse,
+    max_output_tokens: Option<usize>,
+    output_truncation: CodeModeOutputTruncation,
+) -> RuntimeResponse {
+    let mut response = response.clone();
+    let (content_items, mut error_text) = match &mut response {
+        RuntimeResponse::Yielded { content_items, .. }
+        | RuntimeResponse::Terminated { content_items, .. } => (content_items, None),
+        RuntimeResponse::Result {
+            content_items,
+            error_text,
+            ..
+        } => (content_items, Some(error_text)),
+    };
+    let mut items = into_trace_content_items(std::mem::take(content_items));
+    let mut diagnostic = error_text.as_mut().and_then(|error_text| error_text.take());
+    match output_truncation {
+        CodeModeOutputTruncation::Client => {
+            if let Some(error) = &diagnostic {
+                items.push(FunctionCallOutputContentItem::InputText {
+                    text: format!("Script error:\n{error}"),
+                });
+            }
+            let bounded = truncate_code_mode_result(items.as_slice(), max_output_tokens);
+            if diagnostic.is_some() && bounded == items {
+                // This is the exact item appended above, not a search through script output.
+                let _ = items.pop();
+            } else {
+                items = bounded;
+                diagnostic = diagnostic.map(|_| String::new());
+            }
+        }
+        CodeModeOutputTruncation::Server => {
+            if let Some(error) = diagnostic.take() {
+                items.push(FunctionCallOutputContentItem::InputText { text: error });
+                let fits = truncate_code_mode_result(items.as_slice(), max_output_tokens) == items;
+                let Some(FunctionCallOutputContentItem::InputText { text: error }) = items.pop()
+                else {
+                    unreachable!("the diagnostic was just appended");
+                };
+                diagnostic = Some(if fits { error } else { String::new() });
+            }
+        }
+    }
+    if let Some(error_text) = error_text {
+        *error_text = diagnostic;
+    }
+    *content_items = into_code_mode_content_items(items);
+    response
+}
+
 fn format_script_status(response: &RuntimeResponse) -> String {
     match response {
         RuntimeResponse::Yielded { cell_id, .. } => {
@@ -327,8 +383,8 @@ fn format_script_status(response: &RuntimeResponse) -> String {
     }
 }
 
-fn truncate_code_mode_result(
-    items: Vec<FunctionCallOutputContentItem>,
+fn truncate_code_mode_result<'a>(
+    items: impl Into<Cow<'a, [FunctionCallOutputContentItem]>>,
     max_output_tokens: Option<usize>,
 ) -> Vec<FunctionCallOutputContentItem> {
     let max_output_tokens = resolve_max_tokens(max_output_tokens);
@@ -580,3 +636,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "trace_tests.rs"]
+mod trace_tests;

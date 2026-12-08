@@ -739,52 +739,40 @@ impl App {
                     tui.frame_requester().schedule_frame();
                     return Ok(AppRunControl::Continue);
                 }
-                let Some(index) = self.transcript_cells.iter().position(|cell| Arc::ptr_eq(cell, &selected_cell)) else {
+                if !self.transcript_cells.iter().any(|cell| Arc::ptr_eq(cell, &selected_cell)) {
+                    self.restore_backtrack_prompt_after_revert_error(prompt, "the selected prompt is no longer visible");
+                    tui.frame_requester().schedule_frame();
+                    return Ok(AppRunControl::Continue);
+                }
+                let Some(selected_user) = selected_cell.as_any()
+                    .downcast_ref::<crate::history_cell::UserHistoryCell>() else {
                     self.restore_backtrack_prompt_after_revert_error(prompt, "the selected prompt is no longer visible");
                     tui.frame_requester().schedule_frame();
                     return Ok(AppRunControl::Continue);
                 };
-                let nth_user_message = crate::app_backtrack::user_count(&self.transcript_cells[..index]);
-                let selected_source = selected_cell.as_any()
-                    .downcast_ref::<crate::history_cell::UserHistoryCell>()
-                    .and_then(|cell| cell.source.clone());
-                let visible_sources = crate::app_backtrack::visible_user_sources(&self.transcript_cells);
                 let history_window = app_server.thread_history_window(thread_id);
                 let selection: Result<(String, Vec<Turn>)> = async {
                     let channel = self.thread_event_channels.get(&thread_id)
                         .ok_or_else(|| color_eyre::eyre::eyre!("the selected thread is no longer available"))?;
-                    let (loaded, latest_turn_id) = {
+                    let (stored_turns, latest_turn_id) = {
                         let store = channel.store.lock().await;
-                        (
-                            crate::app_backtrack::loaded_prompt_turns(&store.turns),
-                            store.latest_turn_id.clone(),
-                        )
+                        (store.turns.clone(), store.latest_turn_id.clone())
                     };
-                    let mut thread = app_server.thread_read(thread_id, /*include_turns*/ false).await?;
-                    app_server.hydrate_initial_thread_history(
-                        &mut thread,
-                        /*turn_cursor*/ None,
-                        /*item_cursor*/ None,
-                        /*config*/ None,
-                        /*local_settings*/ None,
-                        crate::app_backtrack::LoadedPromptTurn::anchor(&loaded).map_or(
-                            crate::app_server_session::HistoryHydrationScope::Complete,
-                            |turn_id| crate::app_server_session::HistoryHydrationScope::ThroughTurn(turn_id),
-                        ),
-                    ).await?;
-                    if thread.turns.last().map(|turn| &turn.id) != latest_turn_id.as_ref() {
-                        color_eyre::eyre::bail!("thread history changed; reload the session before editing this prompt");
+                    let thread = app_server.thread_read(thread_id, /*include_turns*/ false).await?;
+                    if thread.history_mode == codex_app_server_protocol::ThreadHistoryMode::Legacy {
+                        color_eyre::eyre::bail!("the app server does not support editing prompts in legacy history");
                     }
-                    let before_turn_id = crate::app_backtrack::backtrack_revert_before_turn_id(
-                        &mut thread.turns,
-                        &loaded,
-                        nth_user_message,
-                        selected_source.as_ref(),
-                        &visible_sources,
-                        history_window.as_ref().map_or(&[], |window| window.excluded_items.as_slice()),
-                        &mut prompt,
+                    let visible_sources = crate::app_backtrack::visible_user_sources(&self.transcript_cells);
+                    let mut turns = app_server.history_with_live_items(thread_id, &stored_turns, latest_turn_id.as_deref(), &visible_sources).await?;
+                    let (selected_turn_id, selected_item_id) = crate::app_backtrack::prompt_edit_item_identity(
+                        selected_user, &turns,
                     )?;
-                    Ok((before_turn_id, thread.turns))
+                    let cut = turns.iter().position(|turn| turn.id == selected_turn_id)
+                        .ok_or_else(|| color_eyre::eyre::eyre!("the selected turn disappeared"))?;
+                    let raw_items = app_server.prompt_edit_raw_turn_items(thread_id, &selected_turn_id, &selected_item_id).await?;
+                    crate::app_backtrack::validate_prompt_edit_target(&turns[cut], &raw_items, &selected_item_id, &mut prompt)?;
+                    turns.truncate(cut);
+                    Ok((selected_turn_id, turns))
                 }.await;
                 let (before_turn_id, mut retained_turns) = match selection {
                     Ok(selection) => selection,
@@ -829,19 +817,20 @@ impl App {
                 }).await
                     .wrap_err("history was reverted, but refreshing the session timed out; resume this session to reload it")??;
                 // Merge-safety anchor: a removed compaction must re-anchor the display after the committed edit, not during ordinary reattachment.
+                let had_older_history = app_server.has_older_history(thread_id);
                 let refreshed = app_server
                     .refresh_history_after_prompt_edit(&self.local_settings, self.config.clone(), thread_id)
                     .await
                     .wrap_err("history was reverted, but refreshing the session failed; resume this session to reload it")?;
-                if refreshed.is_none() {
-                    app_server.refresh_retained_history_after_prompt_edit(thread_id, &reverted, &mut retained_turns)
-                        .await
-                        .wrap_err("history was reverted, but refreshing retained items failed; resume this session to reload it")?;
-                }
-                let (rollout_path, retained_turns, replay_refreshed) = match refreshed {
-                    Some(started) => (started.session.rollout_path, started.turns, true),
-                    None => (reverted.thread.path, retained_turns, false),
-                };
+                let changed_window = history_window != app_server.thread_history_window(thread_id);
+                let refreshed_turns = if changed_window {
+                    refreshed.as_ref().map_or(&[][..], |started| started.turns.as_slice())
+                } else { &[] };
+                app_server.refresh_retained_history_after_prompt_edit(
+                    thread_id, &reverted, &mut retained_turns, refreshed_turns, had_older_history,
+                ).await
+                    .wrap_err("history was reverted, but refreshing retained items failed; resume this session to reload it")?;
+                let rollout_path = refreshed.map_or(reverted.thread.path, |started| started.session.rollout_path);
                 // Preserve the widget and unrelated threads; only replace this replay store.
                 self.chat_widget.restore_thread_input_state(
                     /*input_state*/ None,
@@ -880,13 +869,11 @@ impl App {
                 self.forget_realtime_replay_thread(thread_id);
                 self.chat_widget.reset_after_prompt_revert(
                     rollout_path,
-                    if replay_refreshed { &[] } else { &retained_turns },
+                    &[],
                 );
-                if replay_refreshed {
-                    self.pending_thread_switch_resets += 1;
-                    self.app_event_tx.send(AppEvent::ResetTranscriptForThreadSwitch);
-                    self.chat_widget.replay_thread_turns(retained_turns.clone(), ReplayKind::ThreadSnapshot);
-                }
+                self.pending_thread_switch_resets += 1;
+                self.app_event_tx.send(AppEvent::ResetTranscriptForThreadSwitch);
+                self.chat_widget.replay_thread_turns(retained_turns.clone(), ReplayKind::ThreadSnapshot);
                 self.chat_widget.restore_user_message_to_composer(prompt);
                 self.ensure_thread_channel(thread_id).store.lock().await
                     .set_session(session, retained_turns);
@@ -894,17 +881,12 @@ impl App {
                 // Finish after shutdown inserts and any fresh replay; the reset barrier keeps input blocked.
                 self.pending_thread_switch_resets += 1;
                 self.app_event_tx.send(AppEvent::FinishPromptRevert {
-                    thread_id, nth_user_message: (!replay_refreshed).then_some(nth_user_message),
+                    thread_id,
                 });
             }
-            AppEvent::FinishPromptRevert { thread_id, nth_user_message } => {
+            AppEvent::FinishPromptRevert { thread_id } => {
                 self.pending_thread_switch_resets -= 1;
                 if self.chat_widget.thread_id() == Some(thread_id) {
-                    if let Some(nth_user_message) = nth_user_message
-                        && let Some(index) = crate::app_backtrack::nth_user_position(&self.transcript_cells, nth_user_message) {
-                        self.transcript_cells.truncate(index);
-                        self.native_history.retain(&self.transcript_cells);
-                    }
                     self.transcript_view = Default::default();
                     self.scrollback_has_older_history = app_server.has_older_history(thread_id);
                     self.deferred_history_lines.clear();

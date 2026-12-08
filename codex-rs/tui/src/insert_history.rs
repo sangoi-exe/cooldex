@@ -878,6 +878,7 @@ mod tests {
         let url = "https://example.test/forwarded/threads/10930?page=1&queue=customer_support_unprocessed&forwardedScope=all";
         let cell = UserHistoryCell {
             source: None,
+            client_id: None,
             presentation: Default::default(),
             message: url.to_string(),
             text_elements: Vec::new(),

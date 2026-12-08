@@ -572,11 +572,17 @@ impl ChatWidget {
             let display =
                 user_message_display_for_history(submitted_message.clone(), &history_record);
             if let Some(ready) = ready.as_deref_mut() {
-                ready
-                    .effects
-                    .extend(self.prepare_user_message_display(display, /*source*/ None));
+                ready.effects.extend(self.prepare_user_message_display(
+                    display,
+                    /*source*/ None,
+                    Some(&client_user_message_id),
+                ));
             } else {
-                self.on_user_message_display(display, /*source*/ None);
+                self.on_user_message_display(
+                    display,
+                    /*source*/ None,
+                    Some(&client_user_message_id),
+                );
             }
         }
 
@@ -651,6 +657,7 @@ impl ChatWidget {
                 self.on_user_message_display(
                     user_message_display_for_history(submitted_message, &history_record),
                     /*source*/ None,
+                    Some(&client_user_message_id),
                 );
             }
         }

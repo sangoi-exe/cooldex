@@ -387,6 +387,57 @@ async fn output_collection_stays_bounded_across_repeated_drains() {
     assert_eq!(output.output_buffer.lock().await.transcript, expected);
 }
 
+#[test_case::test_case(false; "deadline")]
+#[test_case::test_case(true; "post_exit_deadline")]
+#[tokio::test(start_paused = true)]
+async fn output_collection_drains_pending_bytes_at_deadline(post_exit: bool) {
+    let output = OutputHandles {
+        output_buffer: Arc::new(tokio::sync::Mutex::new(OutputBuffers::<10>::default())),
+        output_notify: Arc::new(Notify::new()),
+        output_closed: CancellationToken::new(),
+        cancellation_token: CancellationToken::new(),
+        collection_finished: CancellationToken::new(),
+        drain_policy: OutputDrainPolicy::BoundedAfterExit,
+    };
+    output
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"01234567");
+    if post_exit {
+        output.cancellation_token.cancel();
+    }
+    let deadline = Instant::now()
+        + if post_exit {
+            Duration::from_secs(5)
+        } else {
+            Duration::from_millis(50)
+        };
+    let collect = UnifiedExecProcessManager::collect_output_until_deadline(
+        &output, /*pause_state*/ None, deadline,
+    );
+    tokio::pin!(collect);
+    assert!(futures::poll!(collect.as_mut()).is_pending());
+    assert_eq!(output.output_buffer.lock().await.pending.total_bytes(), 0);
+
+    // Do not notify: the timer is the only ready branch when collection resumes.
+    output
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"89ABCDEF");
+    tokio::time::advance(Duration::from_millis(51)).await;
+    let collected = match futures::poll!(collect.as_mut()) {
+        std::task::Poll::Ready(collected) => collected,
+        std::task::Poll::Pending => panic!("collector should finish at its deadline"),
+    };
+
+    assert_eq!(collected.to_bytes(), b"01234BCDEF");
+    assert_eq!(collected.omitted_bytes(), 6);
+    assert_eq!(collected.total_bytes(), 16);
+    assert_eq!(output.output_buffer.lock().await.pending.total_bytes(), 0);
+}
+
 #[tokio::test]
 async fn output_collection_preserves_omissions_from_drained_buffer() {
     let mut buffered_output = OutputBuffers::<10>::default();

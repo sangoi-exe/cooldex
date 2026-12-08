@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::HistoryHydrationScope;
+use crate::chatwidget::ChatWidget;
 use crate::git_action_directives::parse_assistant_markdown;
 use crate::history_cell::AgentMarkdownCell;
 use crate::history_cell::HistoryCell;
@@ -17,9 +18,7 @@ use crate::inline_visualization::InlineVisualizationContext;
 use crate::legacy_core::config::Config;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadItemPayload;
-use codex_app_server_protocol::UserInput;
 use codex_protocol::ThreadId;
-use codex_protocol::items::UserMessageItem;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use ratatui::style::Stylize as _;
 
@@ -275,45 +274,12 @@ fn item_to_cells(
             client_id,
             content,
         } => {
-            if content.iter().any(|input| {
-                matches!(
-                    input,
-                    UserInput::Audio { .. } | UserInput::LocalAudio { .. }
-                )
-            }) {
-                tracing::warn!(
-                    user_message_id = id,
-                    "audio user inputs are not supported by the TUI and will be omitted"
-                );
+            if let Some(mut cell) = ChatWidget::user_message_display_from_inputs(&content)
+                .into_history_cell(turn_id.map(|turn_id| (turn_id, id.as_str())), cwd.as_path())
+            {
+                cell.client_id = client_id;
+                cells.push(Arc::new(cell));
             }
-            let item = UserMessageItem {
-                id,
-                client_id,
-                content: content
-                    .into_iter()
-                    .map(codex_app_server_protocol::UserInput::into_core)
-                    .collect(),
-            };
-            let message = item.message();
-            let replies = crate::async_question_reply::parse(&message).unwrap_or_default();
-            let (message, elements) = if replies.is_empty() {
-                (message, item.text_elements())
-            } else {
-                (
-                    crate::async_question_reply::display_replies(&replies),
-                    Vec::new(),
-                )
-            };
-            let cell = crate::history_cell::new_user_prompt(
-                message,
-                elements,
-                item.local_image_paths(),
-                item.image_urls(),
-            );
-            cells.push(Arc::new(
-                cell.with_source(turn_id.map(|turn_id| (turn_id, item.id.as_str())))
-                    .with_async_replies(replies, cwd.as_path()),
-            ));
         }
         ThreadItemPayload::AgentMessage {
             text, questions, ..

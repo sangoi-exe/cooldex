@@ -82,6 +82,7 @@ impl App {
         let input_state = self.chat_widget.capture_thread_input_state();
         let AppCommand::UserTurn {
             items,
+            client_user_message_id,
             cwd,
             active_permission_profile,
             approval_policy,
@@ -97,6 +98,7 @@ impl App {
             );
             return;
         };
+        let retry_client_id = client_user_message_id.clone();
         let permissions_override = Self::turn_permissions_override_from_config(
             &retry_config,
             active_permission_profile.as_ref(),
@@ -278,7 +280,7 @@ impl App {
             return;
         }
         self.chat_widget
-            .commit_safety_buffered_retry_submission(retry_display);
+            .commit_safety_buffered_retry_submission(retry_display, &retry_client_id);
     }
 
     fn fail_safety_buffered_branch(

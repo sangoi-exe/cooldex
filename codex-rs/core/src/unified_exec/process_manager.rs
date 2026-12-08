@@ -1628,6 +1628,15 @@ impl UnifiedExecProcessManager {
             }
         };
 
+        if matches!(
+            &stop_reason,
+            StopReason::Deadline | StopReason::PostExitDeadline
+        ) {
+            // Capture bytes already pending without extending the collection deadline.
+            let pending = std::mem::take(&mut output_buffer.lock().await.pending);
+            collected.push_buffer(pending);
+        }
+
         let span = tracing::Span::current();
         span.record(
             "stop_reason",

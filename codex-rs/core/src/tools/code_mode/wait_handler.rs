@@ -20,6 +20,7 @@ use super::WAIT_TOOL_NAME;
 use super::handle_runtime_response;
 use super::telemetry::CodeModeToolCallGuard;
 use super::telemetry::trace_id;
+use super::trace_runtime_response;
 use super::wait_spec::create_wait_tool;
 
 pub struct CodeModeWaitHandler {
@@ -174,14 +175,22 @@ impl CodeModeWaitHandler {
                                     .unwrap_or_default(),
                             },
                         );
-                        exec.session
-                            .services
-                            .rollout_thread_trace
-                            .code_cell_trace_context(
-                                exec.turn.sub_id.as_str(),
-                                runtime_cell_id.as_str(),
-                            )
-                            .record_ended(response);
+                        // Merge-safety anchor: terminal cell traces use the wait observation budget, including diagnostics.
+                        if exec.session.services.rollout_thread_trace.is_enabled() {
+                            let trace_response = trace_runtime_response(
+                                response,
+                                args.max_tokens,
+                                exec.session.services.code_mode_service.output_truncation(),
+                            );
+                            exec.session
+                                .services
+                                .rollout_thread_trace
+                                .code_cell_trace_context(
+                                    exec.turn.sub_id.as_str(),
+                                    runtime_cell_id.as_str(),
+                                )
+                                .record_ended(&trace_response);
+                        }
                         exec.session
                             .services
                             .code_mode_service

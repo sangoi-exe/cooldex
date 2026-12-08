@@ -41,12 +41,13 @@ struct EnabledCodeCellTraceContext {
     runtime_cell_id: String,
 }
 
-/// Raw code-mode response captured at the runtime boundary.
+/// Budgeted code-mode observation captured at the runtime boundary.
 ///
 /// This is not the model-visible custom-tool output. The reducer links that
 /// output through `CodeCell.output_item_ids` once the conversation item appears.
-/// Keeping the raw runtime payload here preserves stored-value and lifecycle
-/// evidence without duplicating the model-facing transcript.
+/// The response keeps lifecycle and timing fields, while the observation's
+/// output policy also governs any separate diagnostic. A failure retains an
+/// empty diagnostic marker when that field cannot fit within the budget.
 #[derive(Serialize)]
 struct CodeCellResponseTracePayload<'a> {
     response: &'a RuntimeResponse,

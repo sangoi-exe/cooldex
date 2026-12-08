@@ -100,6 +100,7 @@ impl App {
         let items = app_server
             .apply_older_history_page(thread_id, cursor, page, &mut turns)
             .await?;
+        let overlap_only = items.is_empty();
         let visibility = if self.config.show_raw_agent_reasoning {
             RawReasoningVisibility::Visible
         } else {
@@ -116,6 +117,13 @@ impl App {
         }
         merge_older_turns(&mut store.lock().await.turns, turns);
         self.scrollback_has_older_history = app_server.has_older_history(thread_id);
+        if overlap_only
+            && self.scrollback_has_older_history
+            && app_server.has_rebased_history(thread_id)
+            && self.request_older_history_page(app_server, thread_id)
+        {
+            return Ok(());
+        }
         if self.backtrack.overlay_preview_active
             && self.backtrack.nth_user_message == usize::MAX
             && !self.scrollback_has_older_history
@@ -277,22 +285,38 @@ impl App {
 }
 
 /// Preserve events received while the request was in flight and deduplicate overlapping pages.
-fn merge_older_turns(current_turns: &mut Vec<Turn>, mut older_turns: Vec<Turn>) {
-    older_turns.retain_mut(|turn| {
-        let Some(current) = current_turns
-            .iter_mut()
-            .find(|current| current.id == turn.id)
-        else {
-            return true;
-        };
-        let items = std::mem::take(&mut turn.items)
-            .into_iter()
-            .filter(|item| !current.items.iter().any(|known| known.id() == item.id()))
-            .collect::<Vec<_>>();
-        current.items.splice(0..0, items);
-        false
-    });
-    current_turns.splice(0..0, older_turns);
+fn merge_older_turns(current_turns: &mut Vec<Turn>, older_turns: Vec<Turn>) {
+    let overlaps = older_turns
+        .iter()
+        .any(|turn| current_turns.iter().any(|current| current.id == turn.id));
+    let mut insertion = if overlaps { current_turns.len() } else { 0 };
+    for turn in older_turns.into_iter().rev() {
+        if let Some(index) = current_turns
+            .iter()
+            .position(|current| current.id == turn.id)
+        {
+            let current = &mut current_turns[index];
+            let overlaps = turn
+                .items
+                .iter()
+                .any(|item| current.items.iter().any(|known| known.id() == item.id()));
+            let mut item_insertion = if overlaps { current.items.len() } else { 0 };
+            for item in turn.items.into_iter().rev() {
+                if let Some(index) = current
+                    .items
+                    .iter()
+                    .position(|known| known.id() == item.id())
+                {
+                    item_insertion = index;
+                } else {
+                    current.items.insert(item_insertion, item);
+                }
+            }
+            insertion = index;
+        } else {
+            current_turns.insert(insertion, turn);
+        }
+    }
 }
 
 #[cfg(test)]

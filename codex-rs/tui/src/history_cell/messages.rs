@@ -22,6 +22,8 @@ pub(crate) struct UserHistoryCell {
     pub(crate) presentation: UserMessagePresentation,
     /// Merge-safety anchor: review visibility uses transient turn/item identity, not content matching.
     pub(crate) source: Option<(String, String)>,
+    /// Submission identity for an optimistic prompt, without a fabricated item source.
+    pub(crate) client_id: Option<String>,
 }
 
 #[derive(Debug, Default)]
@@ -822,6 +824,7 @@ pub(crate) fn new_user_prompt(
         remote_image_urls,
         presentation: UserMessagePresentation::Plain,
         source: None,
+        client_id: None,
     }
 }
 

@@ -192,8 +192,21 @@ async fn user_submission_does_not_commit_recap_loading_to_history() {
 async fn committed_pending_steer_keeps_source_but_optimistic_receipt_is_not_rebadged() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
+    chat.codex_op_target = CodexOpTarget::AppEvent;
     chat.submit_user_message(UserMessage::from("optimistic"));
-    let optimistic = std::iter::from_fn(|| rx.try_recv().ok())
+    let events = std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+    let submitted_id = events
+        .iter()
+        .find_map(|event| match event {
+            AppEvent::CodexOp(AppCommand::UserTurn {
+                client_user_message_id,
+                ..
+            }) => Some(client_user_message_id),
+            _ => None,
+        })
+        .expect("submitted user turn");
+    let optimistic = events
+        .iter()
         .find_map(|event| match event {
             AppEvent::InsertHistoryCell(cell) if cell.as_any().is::<UserHistoryCell>() => {
                 Some(cell)
@@ -210,6 +223,16 @@ async fn committed_pending_steer_keeps_source_but_optimistic_receipt_is_not_reba
         None
     );
     let client_id = chat.last_rendered_user_message_client_id.clone().unwrap();
+    assert_eq!(submitted_id, &client_id);
+    assert_eq!(
+        optimistic
+            .as_any()
+            .downcast_ref::<UserHistoryCell>()
+            .unwrap()
+            .client_id
+            .as_deref(),
+        Some(client_id.as_str())
+    );
     chat.on_committed_user_message(
         &[UserInput::Text {
             text: "optimistic".to_string(),
@@ -258,6 +281,46 @@ async fn committed_pending_steer_keeps_source_but_optimistic_receipt_is_not_reba
         })
         .expect("committed pending steer cell");
     assert_eq!(source, Some(("pending-turn".into(), "pending-item".into())));
+
+    chat.commit_safety_buffered_retry_submission(
+        ChatWidget::user_message_display_from_inputs(&[UserInput::Text {
+            text: "retry".into(),
+            text_elements: Vec::new(),
+        }]),
+        "retry-client",
+    );
+    let retry = std::iter::from_fn(|| rx.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => cell
+                .as_any()
+                .downcast_ref::<UserHistoryCell>()
+                .map(|cell| (cell.source.clone(), cell.client_id.clone())),
+            _ => None,
+        })
+        .expect("retry user cell");
+    assert_eq!(retry, (None, Some("retry-client".into())));
+
+    let (mut direct, mut direct_events, mut direct_ops) =
+        make_chatwidget_manual(/*model_override*/ None).await;
+    direct.thread_id = Some(ThreadId::new());
+    direct.submit_user_message(UserMessage::from("direct"));
+    let direct_cell = std::iter::from_fn(|| direct_events.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => cell
+                .as_any()
+                .downcast_ref::<UserHistoryCell>()
+                .map(|cell| (cell.source.clone(), cell.client_id.clone())),
+            _ => None,
+        })
+        .expect("direct optimistic user cell");
+    let Op::UserTurn {
+        client_user_message_id,
+        ..
+    } = next_submit_op(&mut direct_ops)
+    else {
+        panic!("expected direct user turn")
+    };
+    assert_eq!(direct_cell, (None, Some(client_user_message_id)));
 }
 
 #[tokio::test]

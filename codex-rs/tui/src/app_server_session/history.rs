@@ -19,8 +19,6 @@ use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListParams;
 use codex_app_server_protocol::ThreadItemsListResponse;
-use codex_app_server_protocol::ThreadRevertParams;
-use codex_app_server_protocol::ThreadRevertResponse;
 use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
@@ -30,15 +28,17 @@ use codex_protocol::ThreadId;
 use color_eyre::eyre::Result;
 use color_eyre::eyre::WrapErr;
 
+#[path = "prompt_edit_history.rs"]
+mod prompt_edit_history;
+
 pub(crate) const INITIAL_HISTORY_TURN_LIMIT: u32 = 5;
 pub(crate) const HISTORY_ITEM_PAGE_LIMIT: u32 = 100;
 pub(crate) const HISTORY_ITEM_SCAN_LIMIT: usize = 4 * HISTORY_ITEM_PAGE_LIMIT as usize;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum HistoryHydrationScope<'a> {
+pub(crate) enum HistoryHydrationScope {
     Initial,
     Complete,
-    ThroughTurn(&'a str),
 }
 
 /// Limits initial hydration independently from the number of items retained by later paging.
@@ -49,7 +49,7 @@ struct HistoryLoadBudget {
 
 impl HistoryLoadBudget {
     fn new(
-        scope: HistoryHydrationScope<'_>,
+        scope: HistoryHydrationScope,
         config: Option<&Config>,
         local_settings: Option<&crate::local_settings::LocalSettings>,
         terminal_height: u16,
@@ -71,7 +71,6 @@ impl HistoryLoadBudget {
             .and_then(|settings| resize_reflow_max_rows(settings.terminal_resize_reflow()));
         let items = match (scope, config, rows) {
             (HistoryHydrationScope::Complete, _, _)
-            | (HistoryHydrationScope::ThroughTurn(_), _, _)
             | (HistoryHydrationScope::Initial, Some(_), None) => None,
             (HistoryHydrationScope::Initial, Some(_), Some(max_rows)) => {
                 Some(max_rows.saturating_add(HISTORY_ITEM_SCAN_LIMIT))
@@ -135,8 +134,13 @@ pub(crate) struct ThreadHistoryPagination {
     pub(super) history_mode: ThreadHistoryMode,
     // Merge-safety anchor: every transcript page reuses the resume-resolved window, including a fixed beginning.
     history_window: Option<ThreadHistoryWindow>,
+    // Merge-safety anchor: the attachment boundary stays fixed while older-page cursors advance.
+    attachment_item_cursor: Option<String>,
     next_turn_cursor: Option<String>,
     next_item_cursor: Option<String>,
+    // A replacement cursor starts at the tip and can overlap already loaded headers.
+    rebased_turn_scan: bool,
+    turn_scan_frontier: Option<String>,
     seen_turn_cursors: HashSet<String>,
     seen_item_cursors: HashSet<String>,
     loading_older: bool,
@@ -195,132 +199,16 @@ impl AppServerSession {
             .and_then(|page| page.history_window.clone())
     }
 
-    pub(crate) async fn revert_thread(
-        &mut self,
-        thread_id: ThreadId,
-        before_turn_id: String,
-    ) -> std::result::Result<ThreadRevertResponse, codex_app_server_client::TypedRequestError> {
-        let request_id = self.next_request_id();
-        self.request_handle
-            .request_typed(ClientRequest::ThreadRevert {
-                request_id,
-                params: ThreadRevertParams {
-                    thread_id: thread_id.to_string(),
-                    before_turn_id,
-                },
-            })
-            .await
-    }
-
-    /// Refresh only loaded items in retained turns: a late result from an earlier turn can
-    /// disappear when the later selected turn is removed from the recording.
-    pub(crate) async fn refresh_retained_history_after_prompt_edit(
-        &mut self,
-        thread_id: ThreadId,
-        response: &ThreadRevertResponse,
-        retained_turns: &mut [Turn],
-    ) -> Result<()> {
-        let history_window = self.thread_history_window(thread_id);
-        for turn in retained_turns
-            .iter_mut()
-            .filter(|turn| !turn.items.is_empty())
-        {
-            let mut remaining = turn
-                .items
-                .iter()
-                .map(|item| item.id().to_string())
-                .collect::<HashSet<_>>();
-            let mut surviving = Vec::new();
-            let mut cursor = None;
-            let mut seen_cursors = HashSet::new();
-            loop {
-                let page = self
-                    .thread_items_page_in_window(
-                        thread_id,
-                        Some(&turn.id),
-                        cursor.clone(),
-                        HISTORY_ITEM_PAGE_LIMIT,
-                        history_window.clone(),
-                    )
-                    .await?;
-                for entry in page.data {
-                    if entry.turn_id != turn.id {
-                        color_eyre::eyre::bail!(
-                            "a retained turn item page returned a different turn"
-                        );
-                    }
-                    if remaining.remove(entry.item.id()) {
-                        surviving.push(ThreadItem::from(entry));
-                    }
-                }
-                if remaining.is_empty() {
-                    break;
-                }
-                let Some(next) = page.next_cursor else {
-                    break;
-                };
-                if !seen_cursors.insert(next.clone()) {
-                    color_eyre::eyre::bail!("a retained turn item page repeated its cursor");
-                }
-                cursor = Some(next);
-            }
-            surviving.reverse();
-            let is_prompt =
-                |item: &&ThreadItem| matches!(item.payload, ThreadItemPayload::UserMessage { .. });
-            if !turn
-                .items
-                .iter()
-                .filter(is_prompt)
-                .map(ThreadItem::id)
-                .eq(surviving.iter().filter(is_prompt).map(ThreadItem::id))
-            {
-                color_eyre::eyre::bail!("retained prompts no longer match the reverted thread");
-            }
-            turn.items = surviving;
-        }
-        // Older cursors in the retained prefix remain valid. If the displayed prefix
-        // disappeared, restart from the replacement history in its own display window.
-        if retained_turns.iter().all(|turn| turn.items.is_empty()) {
-            let (next_turn_cursor, next_item_cursor) = if history_window.is_some() {
-                let turns = self
-                    .thread_turns_page_in_window(
-                        thread_id,
-                        None,
-                        1,
-                        TurnItemsView::NotLoaded,
-                        history_window.clone(),
-                    )
-                    .await?;
-                let items = self
-                    .thread_items_page_in_window(thread_id, None, None, 1, history_window.clone())
-                    .await?;
-                (turns.backwards_cursor, items.backwards_cursor)
-            } else {
-                (
-                    response.turns_backwards_cursor.clone(),
-                    response.items_backwards_cursor.clone(),
-                )
-            };
-            self.history_pagination.insert(
-                thread_id,
-                ThreadHistoryPagination {
-                    history_mode: ThreadHistoryMode::Paginated,
-                    history_window,
-                    next_turn_cursor,
-                    next_item_cursor,
-                    ..ThreadHistoryPagination::default()
-                },
-            );
-        } else if let Some(page) = self.history_pagination.get_mut(&thread_id) {
-            page.loading_older = false;
-        }
-        Ok(())
-    }
-
     pub(crate) fn has_older_history(&self, thread_id: ThreadId) -> bool {
         self.history_pagination
             .get(&thread_id)
             .is_some_and(|page| page.next_item_cursor.is_some())
+    }
+
+    pub(crate) fn has_rebased_history(&self, thread_id: ThreadId) -> bool {
+        self.history_pagination
+            .get(&thread_id)
+            .is_some_and(|page| page.rebased_turn_scan)
     }
 
     pub(crate) fn begin_older_history_page(&mut self, thread_id: ThreadId) -> Option<String> {
@@ -393,12 +281,32 @@ impl AppServerSession {
         limit: u32,
         history_window: Option<ThreadHistoryWindow>,
     ) -> Result<ThreadItemsListResponse> {
+        self.thread_items_page_ordered(
+            thread_id,
+            turn_id,
+            cursor,
+            limit,
+            history_window,
+            SortDirection::Desc,
+        )
+        .await
+    }
+
+    async fn thread_items_page_ordered(
+        &mut self,
+        thread_id: ThreadId,
+        turn_id: Option<&str>,
+        cursor: Option<String>,
+        limit: u32,
+        history_window: Option<ThreadHistoryWindow>,
+        direction: SortDirection,
+    ) -> Result<ThreadItemsListResponse> {
         let request_id = self.next_request_id();
+        let mut params =
+            thread_items_page_params(thread_id, turn_id, cursor, limit, history_window);
+        params.sort_direction = Some(direction);
         self.request_handle
-            .request_typed(ClientRequest::ThreadItemsList {
-                request_id,
-                params: thread_items_page_params(thread_id, turn_id, cursor, limit, history_window),
-            })
+            .request_typed(ClientRequest::ThreadItemsList { request_id, params })
             .await
             .wrap_err("failed to load a bounded thread item page")
     }
@@ -479,10 +387,27 @@ impl AppServerSession {
                     page.next_cursor,
                     &mut state.seen_turn_cursors,
                 );
-                for turn in &page.data {
-                    missing_turn_ids.remove(&turn.id);
+                if state.rebased_turn_scan {
+                    let mut insertion = state
+                        .turn_scan_frontier
+                        .as_ref()
+                        .and_then(|id| turns.iter().position(|turn| &turn.id == id))
+                        .unwrap_or(turns.len());
+                    for turn in page.data {
+                        missing_turn_ids.remove(&turn.id);
+                        state.turn_scan_frontier = Some(turn.id.clone());
+                        if let Some(index) = turns.iter().position(|known| known.id == turn.id) {
+                            insertion = index;
+                        } else {
+                            turns.insert(insertion, turn);
+                        }
+                    }
+                } else {
+                    for turn in &page.data {
+                        missing_turn_ids.remove(&turn.id);
+                    }
+                    turns.splice(0..0, page.data.into_iter().rev());
                 }
-                turns.splice(0..0, page.data.into_iter().rev());
             }
             if let Some(turn) = turns.iter_mut().find(|turn| turn.id == entry.turn_id)
                 && !turn.items.iter().any(|item| item.id() == entry.item.id())
@@ -507,7 +432,7 @@ impl AppServerSession {
         item_cursor: Option<String>,
         config: Option<&Config>,
         local_settings: Option<&crate::local_settings::LocalSettings>,
-        scope: HistoryHydrationScope<'_>,
+        scope: HistoryHydrationScope,
     ) -> Result<()> {
         self.hydrate_thread_history(
             thread,
@@ -532,7 +457,7 @@ impl AppServerSession {
         item_cursor: Option<String>,
         config: Option<&Config>,
         local_settings: Option<&crate::local_settings::LocalSettings>,
-        scope: HistoryHydrationScope<'_>,
+        scope: HistoryHydrationScope,
         seed: Option<WindowedHistorySeed>,
     ) -> Result<()> {
         let thread_id = ThreadId::from_string(&thread.id)
@@ -606,6 +531,7 @@ impl AppServerSession {
             )
         };
         let windowed = history_window.is_some();
+        let attachment_item_cursor = item_cursor.clone();
         let next_item_cursor = if windowed && page.next_cursor.is_none() {
             None
         } else {
@@ -615,6 +541,7 @@ impl AppServerSession {
         let mut state = ThreadHistoryPagination {
             history_mode: ThreadHistoryMode::Paginated,
             history_window,
+            attachment_item_cursor,
             next_turn_cursor: page.next_cursor,
             next_item_cursor,
             ..ThreadHistoryPagination::default()
@@ -664,16 +591,6 @@ impl AppServerSession {
             let items = self
                 .merge_thread_item_page(thread_id, page, &mut state, &mut thread.turns)
                 .await?;
-            // Finish the anchor turn so prompt editing can detect earlier steers,
-            // but do not scan history older than the displayed transcript.
-            if let HistoryHydrationScope::ThroughTurn(anchor) = scope
-                && let Some(index) = thread.turns.iter().position(|turn| turn.id == anchor)
-                && thread.turns[..index]
-                    .iter()
-                    .any(|turn| !turn.items.is_empty())
-            {
-                break;
-            }
             if state.next_item_cursor.is_none() {
                 break;
             }

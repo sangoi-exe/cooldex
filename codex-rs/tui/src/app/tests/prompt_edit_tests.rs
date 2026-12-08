@@ -10,7 +10,86 @@ use codex_protocol::user_input::TextElement;
 use codex_protocol::user_input::UserInput;
 use pretty_assertions::assert_eq;
 
-async fn create_prompt_edit_rollout(
+pub(super) async fn append_item(
+    path: &Path,
+    thread_id: ThreadId,
+    turn_id: &str,
+    item: TurnItem,
+) -> Result<()> {
+    codex_rollout::append_rollout_item_to_path(
+        path,
+        &RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            content_token_count: None,
+            thread_id,
+            turn_id: turn_id.to_string(),
+            item,
+            started_at_ms: None,
+            completed_at_ms: 0,
+        })),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn append_turn_start(path: &Path, turn_id: &str) -> Result<()> {
+    codex_rollout::append_rollout_item_to_path(
+        path,
+        &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
+            turn_attribution: None,
+            turn_id: turn_id.to_string(),
+            root_turn_id: None,
+            trace_id: None,
+            started_at: None,
+            model_context_window: None,
+            collaboration_mode_kind: ModeKind::default(),
+        })),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn append_turn_complete(path: &Path, turn_id: &str) -> Result<()> {
+    codex_rollout::append_rollout_item_to_path(
+        path,
+        &RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
+            root_turn_id: None,
+            turn_id: turn_id.to_string(),
+            last_agent_message: None,
+            error: None,
+            started_at: None,
+            completed_at: None,
+            duration_ms: None,
+            time_to_first_token_ms: None,
+        })),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn append_checkpoint(path: &Path) -> Result<()> {
+    codex_rollout::append_rollout_item_to_path(
+        path,
+        &RolloutItem::Compacted(Box::new(codex_rollout::CompactedItem {
+            message: String::new(),
+            replacement_history: Some(Vec::new()),
+            retained_context: None,
+            guardian_history: None,
+            mcp_resource_origins: None,
+            window_number: None,
+            first_window_id: None,
+            previous_window_id: None,
+            window_id: None,
+            post_compact_recovery: None,
+            compaction_response_id: None,
+            latest_token_usage_record: None,
+            resume_metadata: None,
+        })),
+    )
+    .await?;
+    Ok(())
+}
+
+pub(super) async fn create_prompt_edit_rollout(
     config: &Config,
     turns: &[(&str, &str, bool, bool, Option<&str>, &[TextElement])],
     late_reasoning_after: Option<&str>,
@@ -50,53 +129,27 @@ async fn create_prompt_edit_rollout(
                 detail: None,
             });
         }
-        let started = RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
-            turn_attribution: None,
-            turn_id: turn_id.to_string(),
-            root_turn_id: None,
-            trace_id: None,
-            started_at: None,
-            model_context_window: None,
-            collaboration_mode_kind: ModeKind::default(),
-        }));
-        codex_rollout::append_rollout_item_to_path(&path, &started).await?;
+        append_turn_start(&path, turn_id).await?;
         if checkpoint {
-            let compacted = RolloutItem::Compacted(Box::new(codex_rollout::CompactedItem {
-                message: String::new(),
-                replacement_history: Some(Vec::new()),
-                retained_context: None,
-                guardian_history: None,
-                mcp_resource_origins: None,
-                window_number: None,
-                first_window_id: None,
-                previous_window_id: None,
-                window_id: None,
-                post_compact_recovery: None,
-                compaction_response_id: None,
-                latest_token_usage_record: None,
-                resume_metadata: None,
-            }));
-            codex_rollout::append_rollout_item_to_path(&path, &compacted).await?;
+            append_checkpoint(&path).await?;
         }
-        let user_item = RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
-            content_token_count: None,
+        append_item(
+            &path,
             thread_id,
-            turn_id: turn_id.to_string(),
-            item: TurnItem::UserMessage(UserMessageItem {
+            turn_id,
+            TurnItem::UserMessage(UserMessageItem {
                 id: format!("user-{turn_id}"),
                 client_id: None,
                 content,
             }),
-            started_at_ms: None,
-            completed_at_ms: 0,
-        }));
-        codex_rollout::append_rollout_item_to_path(&path, &user_item).await?;
+        )
+        .await?;
         if let Some(answer) = answer {
-            let item = RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
-                content_token_count: None,
+            append_item(
+                &path,
                 thread_id,
-                turn_id: turn_id.to_string(),
-                item: TurnItem::AgentMessage(AgentMessageItem {
+                turn_id,
+                TurnItem::AgentMessage(AgentMessageItem {
                     id: format!("answer-{turn_id}"),
                     content: vec![AgentMessageContent::Text {
                         text: answer.to_string(),
@@ -106,36 +159,22 @@ async fn create_prompt_edit_rollout(
                     delivery: None,
                     questions: None,
                 }),
-                started_at_ms: None,
-                completed_at_ms: 0,
-            }));
-            codex_rollout::append_rollout_item_to_path(&path, &item).await?;
+            )
+            .await?;
         }
-        let completed = RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
-            root_turn_id: None,
-            turn_id: turn_id.to_string(),
-            last_agent_message: None,
-            error: None,
-            started_at: None,
-            completed_at: None,
-            duration_ms: None,
-            time_to_first_token_ms: None,
-        }));
-        codex_rollout::append_rollout_item_to_path(&path, &completed).await?;
+        append_turn_complete(&path, turn_id).await?;
         if late_reasoning_after == Some(turn_id) {
-            let late = RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
-                content_token_count: None,
+            append_item(
+                &path,
                 thread_id,
-                turn_id: "turn-0".into(),
-                item: TurnItem::Reasoning(codex_protocol::items::ReasoningItem {
+                "turn-0",
+                TurnItem::Reasoning(codex_protocol::items::ReasoningItem {
                     id: "late-result".into(),
                     summary_text: Vec::new(),
                     raw_content: Vec::new(),
                 }),
-                started_at_ms: None,
-                completed_at_ms: 0,
-            }));
-            codex_rollout::append_rollout_item_to_path(&path, &late).await?;
+            )
+            .await?;
         }
     }
     Ok((thread_id, path))
@@ -376,8 +415,9 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
 
     while let Ok(event) = app_event_rx.try_recv() {
         match event {
-            AppEvent::InsertHistoryCell(cell) => app.transcript_cells.push(Arc::from(cell)),
-            event @ AppEvent::FinishPromptRevert { .. } => {
+            event @ (AppEvent::ResetTranscriptForThreadSwitch
+            | AppEvent::InsertHistoryCell(_)
+            | AppEvent::FinishPromptRevert { .. }) => {
                 Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
             }
             _ => {}
@@ -514,7 +554,12 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
     ))
     .await?;
     while let Ok(event) = app_event_rx.try_recv() {
-        if matches!(event, AppEvent::FinishPromptRevert { .. }) {
+        if matches!(
+            event,
+            AppEvent::ResetTranscriptForThreadSwitch
+                | AppEvent::InsertHistoryCell(_)
+                | AppEvent::FinishPromptRevert { .. }
+        ) {
             Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
         }
     }
@@ -636,7 +681,12 @@ async fn prompt_edit_preserves_fixed_beginning_full_turn_seed() -> Result<()> {
     ))
     .await?;
     while let Ok(event) = events.try_recv() {
-        if matches!(event, AppEvent::FinishPromptRevert { .. }) {
+        if matches!(
+            event,
+            AppEvent::ResetTranscriptForThreadSwitch
+                | AppEvent::InsertHistoryCell(_)
+                | AppEvent::FinishPromptRevert { .. }
+        ) {
             Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
         }
     }
@@ -689,7 +739,12 @@ async fn prompt_edit_preserves_fixed_beginning_full_turn_seed() -> Result<()> {
     ))
     .await?;
     while let Ok(event) = events.try_recv() {
-        if matches!(event, AppEvent::FinishPromptRevert { .. }) {
+        if matches!(
+            event,
+            AppEvent::ResetTranscriptForThreadSwitch
+                | AppEvent::InsertHistoryCell(_)
+                | AppEvent::FinishPromptRevert { .. }
+        ) {
             Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
         }
     }
@@ -870,17 +925,11 @@ async fn prompt_edit_reanchors_checkpoint_and_replays_retained_history_scenario(
                 saw_reset = true;
                 Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
             }
-            event @ AppEvent::FinishPromptRevert {
-                nth_user_message: None,
-                ..
-            } => {
+            event @ AppEvent::FinishPromptRevert { .. } => {
                 assert!(saw_reset);
                 assert!(replay_insertions > 0);
                 saw_finish = true;
                 Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
-            }
-            AppEvent::FinishPromptRevert { .. } => {
-                panic!("fresh replay must not use the old prompt ordinal")
             }
             event @ AppEvent::InsertHistoryCell(_) => {
                 if saw_reset && !saw_finish {

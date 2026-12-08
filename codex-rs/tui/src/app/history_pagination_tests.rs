@@ -54,9 +54,42 @@ fn overlapping_history_keeps_live_turn_state_and_newer_items() {
     );
 }
 
+#[test]
+fn rebased_history_merges_overlapping_turns_and_items_in_order() {
+    let mut current = vec![
+        turn("one", TurnStatus::Completed, &["before", "after"]),
+        turn("three", TurnStatus::Completed, &["last"]),
+    ];
+    let page = vec![
+        turn("zero", TurnStatus::Completed, &["first"]),
+        turn(
+            "one",
+            TurnStatus::Completed,
+            &["before", "between", "after"],
+        ),
+        turn("two", TurnStatus::Completed, &["middle"]),
+        turn("three", TurnStatus::Completed, &["last"]),
+    ];
+    merge_older_turns(&mut current, page);
+    assert_eq!(
+        current,
+        vec![
+            turn("zero", TurnStatus::Completed, &["first"]),
+            turn(
+                "one",
+                TurnStatus::Completed,
+                &["before", "between", "after"]
+            ),
+            turn("two", TurnStatus::Completed, &["middle"]),
+            turn("three", TurnStatus::Completed, &["last"]),
+        ],
+    );
+}
+
 fn user_cell(message: &str) -> Arc<dyn HistoryCell> {
     Arc::new(UserHistoryCell {
         source: None,
+        client_id: None,
         presentation: Default::default(),
         message: message.to_string(),
         text_elements: Vec::new(),

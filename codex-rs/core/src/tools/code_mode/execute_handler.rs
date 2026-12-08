@@ -19,6 +19,7 @@ use super::output::CodeModeToolOutput;
 use super::prepare_code_mode_tool_definitions;
 use super::telemetry::CodeModeToolCallGuard;
 use super::telemetry::trace_id;
+use super::trace_runtime_response;
 
 type CodeModeNestedTool = (Arc<ToolSpec>, Option<Arc<dyn CoreToolRuntime>>);
 
@@ -131,10 +132,22 @@ impl CodeModeExecuteHandler {
         if let Some(code_mode_host_duration) = response.code_mode_host_duration() {
             telemetry.record_code_mode_host_duration(code_mode_host_duration);
         }
-        // Record the raw runtime boundary. The model-visible custom-tool output
-        // is produced by `handle_runtime_response` and later linked through
-        // `CodeCell.output_item_ids` in the reduced trace.
-        code_cell_trace.record_initial_response(&response);
+        // Merge-safety anchor: cell traces record a bounded observation and do no projection work when disabled.
+        let trace_response = exec
+            .session
+            .services
+            .rollout_thread_trace
+            .is_enabled()
+            .then(|| {
+                trace_runtime_response(
+                    &response,
+                    args.max_output_tokens,
+                    exec.session.services.code_mode_service.output_truncation(),
+                )
+            });
+        if let Some(trace_response) = &trace_response {
+            code_cell_trace.record_initial_response(trace_response);
+        }
         // Yielded cells keep running, so terminal lifecycle is only emitted
         // here when the first response also ended the runtime.
         if matches!(response, codex_code_mode::RuntimeResponse::Yielded { .. }) {
@@ -143,7 +156,9 @@ impl CodeModeExecuteHandler {
                 codex_extension_api::CodeModeCellTiming::ExecYielded,
             );
         } else {
-            code_cell_trace.record_ended(&response);
+            if let Some(trace_response) = &trace_response {
+                code_cell_trace.record_ended(trace_response);
+            }
             exec.session
                 .services
                 .code_mode_service

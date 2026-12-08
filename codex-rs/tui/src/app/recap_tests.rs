@@ -59,6 +59,7 @@ fn turn(status: TurnStatus) -> Turn {
 fn user_history_cell(message: &str) -> Arc<dyn HistoryCell> {
     Arc::new(UserHistoryCell {
         source: None,
+        client_id: None,
         message: message.to_string(),
         presentation: Default::default(),
         text_elements: Vec::new(),

@@ -9,12 +9,15 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::VecDeque;
 use std::ops::Deref;
+use std::path::Path;
 use std::path::PathBuf;
 
 use crate::backend_id::BackendId;
 use crate::bottom_pane::LocalImageAttachment;
 use crate::bottom_pane::MentionBinding;
 use crate::bottom_pane::QueuedInputAction;
+use crate::history_cell::UserHistoryCell;
+use crate::history_cell::new_user_prompt;
 use codex_app_server_protocol::ImageReference;
 use codex_app_server_protocol::TextElement as AppServerTextElement;
 use codex_app_server_protocol::UserInput;
@@ -630,6 +633,33 @@ pub(crate) struct UserMessageDisplay {
     pub(crate) remote_image_urls: Vec<String>,
     pub(crate) local_images: Vec<PathBuf>,
     pub(crate) text_elements: Vec<TextElement>,
+}
+
+impl UserMessageDisplay {
+    // Merge-safety anchor: a paged prompt and a live prompt must expose the same text and ranges to editing.
+    pub(crate) fn into_history_cell(
+        self,
+        source: Option<(&str, &str)>,
+        cwd: &Path,
+    ) -> Option<UserHistoryCell> {
+        if self.message.trim().is_empty()
+            && self.text_elements.is_empty()
+            && self.local_images.is_empty()
+            && self.remote_image_urls.is_empty()
+        {
+            return None;
+        }
+        Some(
+            new_user_prompt(
+                self.message,
+                self.text_elements,
+                self.local_images,
+                self.remote_image_urls,
+            )
+            .with_source(source)
+            .with_async_replies(self.replies, cwd),
+        )
+    }
 }
 
 pub(crate) fn mention_bindings_from_user_inputs(

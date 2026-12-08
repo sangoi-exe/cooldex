@@ -26,7 +26,6 @@ mod legacy_input;
 mod prompt_navigation;
 
 use std::any::TypeId;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::app::App;
@@ -40,12 +39,11 @@ use crate::chatwidget::mention_bindings_from_user_inputs;
 use crate::history_cell::AgentMessageCell;
 use crate::history_cell::SessionInfoCell;
 use crate::history_cell::UserHistoryCell;
-use crate::history_cell::sanitize_user_text;
 use crate::pager_overlay::Overlay;
 use crate::pager_overlay::TranscriptHistoryState;
 use crate::tui;
 use crate::tui::TuiEvent;
-use codex_app_server_protocol::ThreadHistoryExcludedItem;
+use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnStatus;
@@ -558,199 +556,96 @@ impl App {
     }
 }
 
-/// Capture each loaded turn separately: item pages can contain a late item from an older turn.
-pub(crate) struct LoadedPromptTurn {
-    turn_id: String,
-    first_item_id: Option<String>,
-    item_ids: HashSet<String>,
-}
-
-pub(crate) fn loaded_prompt_turns(turns: &[Turn]) -> Vec<LoadedPromptTurn> {
-    // A prompt arriving after attachment to an empty active tail is live history.
-    let turns = match turns.split_last() {
-        Some((tail, earlier)) if tail.status == TurnStatus::InProgress && tail.items.is_empty() => {
-            earlier
-        }
-        _ => turns,
-    };
-    turns
-        .iter()
-        .map(|turn| LoadedPromptTurn {
-            turn_id: turn.id.clone(),
-            first_item_id: turn.items.first().map(|item| item.id().to_string()),
-            item_ids: turn
-                .items
-                .iter()
-                .map(|item| item.id().to_string())
-                .collect(),
-        })
-        .collect()
-}
-
-impl LoadedPromptTurn {
-    pub(crate) fn anchor(turns: &[Self]) -> Option<&str> {
-        turns
-            .iter()
-            .find(|turn| turn.first_item_id.is_some())
-            .or_else(|| turns.last())
-            .map(|turn| turn.turn_id.as_str())
-    }
-}
-
-/// Find the persisted turn that contains a selected transcript prompt.
-///
-/// Replay hides display-empty inputs, so the selected ordinal must be resolved against the same
-/// visible projection before restoring its canonical mention bindings.
-/// Each loaded turn has its own boundary. Earlier raw inputs establish whether a selected
-/// input was a mid-turn steer, but do not contribute to the displayed ordinal.
-///
-/// A turn can contain multiple user messages when it was steered. Only its initial prompt can be
-/// reopened independently because app-server cannot revert in the middle of a turn.
-// Merge-safety anchor: resolve retained inputs without reconstructing retired native Review turns.
-pub(crate) fn backtrack_revert_before_turn_id(
-    turns: &mut Vec<Turn>,
-    loaded: &[LoadedPromptTurn],
-    nth_user_message: usize,
-    selected_source: Option<&(String, String)>,
-    visible_sources: &HashSet<(String, String)>,
-    excluded_items: &[ThreadHistoryExcludedItem],
-    prompt: &mut UserMessage,
-) -> Result<String> {
-    let boundary_missing =
-        || color_eyre::eyre::eyre!("the loaded history boundary no longer exists");
-    let mut offsets = vec![0; turns.len()];
-    if let Some(tail) = loaded.last() {
-        let tail_index = turns
-            .iter()
-            .position(|turn| turn.id == tail.turn_id)
-            .ok_or_else(boundary_missing)?;
-        for (offset, turn) in offsets[..=tail_index].iter_mut().zip(&turns[..=tail_index]) {
-            *offset = turn.items.len();
-        }
-        let mut next = 0;
-        for loaded_turn in loaded {
-            let position = (next <= tail_index)
-                .then(|| {
-                    turns[next..=tail_index]
-                        .iter()
-                        .position(|turn| turn.id == loaded_turn.turn_id)
-                })
-                .flatten();
-            let Some(relative) = position else {
-                // Window filtering can omit an empty metadata-only turn from raw navigation.
-                if loaded_turn.first_item_id.is_none() {
-                    continue;
-                }
-                return Err(boundary_missing());
-            };
-            let index = next + relative;
-            if let Some(item_id) = &loaded_turn.first_item_id {
-                offsets[index] = turns[index]
-                    .items
-                    .iter()
-                    .position(|item| item.id() == item_id)
-                    .ok_or_else(boundary_missing)?;
-            }
-            next = index + 1;
-        }
-    }
-    let is_excluded = |turn_id: &str, item_id: &str| {
-        let key = (turn_id.to_string(), item_id.to_string());
-        excluded_items
-            .iter()
-            .any(|excluded| excluded.turn_id == turn_id && excluded.item_id == item_id)
-            && !loaded
-                .iter()
-                .any(|entry| entry.turn_id == turn_id && entry.item_ids.contains(item_id))
-            && !visible_sources.contains(&key)
-    };
-    let mut visible_user_messages_seen = 0_usize;
-    let mut selected = None;
-    for (turn_index, turn) in turns.iter().enumerate() {
-        let first_item = offsets[turn_index];
-        // Clipped items affect whether an input is a steer, but not the displayed ordinal.
-        let mut user_messages_in_turn = turn
-            .item_payloads()
-            .take(first_item)
-            .filter(|item| matches!(item, ThreadItemPayload::UserMessage { .. }))
-            .count();
-        for item in turn.items.iter().skip(first_item) {
-            let content = match &item.payload {
-                ThreadItemPayload::UserMessage { content, .. } => content,
-                _ => continue,
-            };
-            let is_steer = user_messages_in_turn > 0;
-            user_messages_in_turn = user_messages_in_turn.saturating_add(/*rhs*/ 1);
-            if is_excluded(&turn.id, item.id()) {
-                continue;
-            }
-            let display = ChatWidget::user_message_display_from_inputs(content);
-            if sanitize_user_text((&display.message).into())
-                .trim()
-                .is_empty()
-                && display.text_elements.is_empty()
-                && display.local_images.is_empty()
-                && display.remote_image_urls.is_empty()
-            {
-                continue;
-            }
-            let source = (turn.id.clone(), item.id().to_string());
-            let selected_local_images = prompt.local_images.iter().map(|image| &image.path);
-            let matches_prompt = prompt.text == display.message
-                && prompt.text_elements == display.text_elements
-                && prompt.remote_image_urls == display.remote_image_urls
-                && selected_local_images.eq(display.local_images.iter());
-            if visible_user_messages_seen != nth_user_message {
-                visible_user_messages_seen =
-                    visible_user_messages_seen.saturating_add(/*rhs*/ 1);
-                continue;
-            }
-
-            if is_steer {
-                bail!("the selected prompt is a steer and cannot be edited independently");
-            }
-            if matches!(turn.status, TurnStatus::InProgress) {
-                bail!("the selected prompt belongs to a turn that is still in progress");
-            }
-
-            if !matches_prompt || selected_source.is_some_and(|expected| expected != &source) {
-                bail!("the selected transcript prompt no longer matches the persisted thread");
-            }
-            selected = Some((
-                turn_index,
-                mention_bindings_from_user_inputs(content, &display.message),
-            ));
-            visible_user_messages_seen = visible_user_messages_seen.saturating_add(/*rhs*/ 1);
-        }
-    }
-    let Some((turn_index, mention_bindings)) = selected else {
-        bail!("the selected prompt was not found in the persisted thread");
-    };
-    prompt.mention_bindings = mention_bindings;
-    let before_turn_id = turns[turn_index].id.clone();
-    turns.truncate(turn_index);
-    for (turn, offset) in turns.iter_mut().zip(offsets) {
-        turn.items.drain(..offset);
-        turn.items.retain(|item| !is_excluded(&turn.id, item.id()));
-    }
-    Ok(before_turn_id)
-}
-
 pub(crate) fn user_count(cells: &[Arc<dyn crate::history_cell::HistoryCell>]) -> usize {
     user_positions_iter(cells).count()
 }
 
 pub(crate) fn visible_user_sources(
     cells: &[Arc<dyn crate::history_cell::HistoryCell>],
-) -> HashSet<(String, String)> {
+) -> Vec<(String, String)> {
     user_positions_iter(cells)
-        .filter_map(|index| {
-            cells[index]
-                .as_any()
-                .downcast_ref::<UserHistoryCell>()
-                .and_then(|cell| cell.source.clone())
-        })
+        .filter_map(|index| cells[index].as_any().downcast_ref::<UserHistoryCell>())
+        .filter_map(|cell| cell.source.clone())
         .collect()
+}
+
+/// Resolve the visible cell against items actually loaded at attachment or delivered since it.
+// Merge-safety anchor: resolve retained inputs without reconstructing retired native Review turns.
+pub(crate) fn prompt_edit_item_identity(
+    selected: &UserHistoryCell,
+    turns: &[Turn],
+) -> Result<(String, String)> {
+    if selected.source.is_none() && selected.client_id.is_none() {
+        bail!("the selected prompt has no reliable history identity");
+    }
+    let items = turns
+        .iter()
+        .flat_map(|turn| turn.items.iter().map(move |item| (turn.id.as_str(), item)));
+    let mut matches = items.filter(|(turn_id, item)| {
+        let ThreadItemPayload::UserMessage { client_id, .. } = &item.payload else {
+            return false;
+        };
+        if let Some((selected_turn, selected_item)) = &selected.source {
+            return *turn_id == selected_turn.as_str() && item.id() == selected_item.as_str();
+        }
+        if let Some(selected_client) = &selected.client_id {
+            return client_id.as_ref() == Some(selected_client);
+        }
+        false
+    });
+    let (turn_id, item) = matches.next().ok_or_else(|| {
+        color_eyre::eyre::eyre!("the selected prompt was not found in the displayed history")
+    })?;
+    if matches.next().is_some() {
+        bail!("the selected prompt is ambiguous in the displayed history");
+    }
+    Ok((turn_id.to_string(), item.id().to_string()))
+}
+
+fn prompt_matches_inputs(
+    prompt: &UserMessage,
+    content: &[codex_app_server_protocol::UserInput],
+) -> bool {
+    let display = ChatWidget::user_message_display_from_inputs(content);
+    prompt.text == display.message
+        && prompt.text_elements == display.text_elements
+        && prompt.remote_image_urls == display.remote_image_urls
+        && prompt
+            .local_images
+            .iter()
+            .map(|image| &image.path)
+            .eq(display.local_images.iter())
+}
+
+/// Validate the selected item against the raw first input, including inputs hidden by the window.
+pub(crate) fn validate_prompt_edit_target(
+    turn: &Turn,
+    raw_items: &[ThreadItem],
+    item_id: &str,
+    prompt: &mut UserMessage,
+) -> Result<()> {
+    let mut prior_user = false;
+    for item in raw_items {
+        let ThreadItemPayload::UserMessage { content, .. } = &item.payload else {
+            continue;
+        };
+        if item.id() != item_id {
+            prior_user = true;
+            continue;
+        }
+        if prior_user {
+            bail!("the selected prompt is a steer and cannot be edited independently");
+        }
+        if turn.status == TurnStatus::InProgress {
+            bail!("the selected prompt belongs to a turn that is still in progress");
+        }
+        if !prompt_matches_inputs(prompt, content) {
+            bail!("the selected transcript prompt no longer matches the persisted thread");
+        }
+        prompt.mention_bindings = mention_bindings_from_user_inputs(content, &prompt.text);
+        return Ok(());
+    }
+    bail!("the selected prompt was not found in the persisted turn")
 }
 
 fn has_backtrack_target(cells: &[Arc<dyn crate::history_cell::HistoryCell>]) -> bool {
@@ -906,434 +801,133 @@ mod tests {
         }
     }
 
-    fn backtrack_revert_before_turn_id(
-        turns: &[Turn],
-        start_item: Option<&(String, String)>,
-        nth_user_message: usize,
-        prompt: &mut UserMessage,
-    ) -> Result<String> {
-        let mut snapshot = turns.to_vec();
-        if let Some((turn_id, item_id)) = start_item {
-            let mut boundary = false;
-            for turn in &mut snapshot {
-                if turn.id == *turn_id {
-                    let index = turn
-                        .items
-                        .iter()
-                        .position(|item| item.id() == item_id)
-                        .unwrap();
-                    turn.items.drain(..index);
-                    boundary = true;
-                } else if !boundary {
-                    turn.items.clear();
-                }
-            }
-        }
-        let loaded = start_item.map_or_else(Vec::new, |_| loaded_prompt_turns(&snapshot));
-        super::backtrack_revert_before_turn_id(
-            &mut turns.to_vec(),
-            &loaded,
-            nth_user_message,
-            None,
-            &HashSet::new(),
-            &[],
-            prompt,
-        )
-    }
-
     #[test]
-    fn backtrack_resolves_loaded_turn_gaps() -> Result<()> {
-        let mut turns = vec![
-            turn("first", TurnStatus::Completed, 1),
-            turn("unloaded", TurnStatus::Completed, 1),
-            turn("partial", TurnStatus::Completed, 1),
-            turn("selected", TurnStatus::Completed, 1),
-        ];
-        turns[3].items[0].payload = ThreadItemPayload::UserMessage {
-            id: "selected-user".into(),
-            client_id: None,
-            content: vec![UserInput::Text {
-                text: "unloaded-prompt-0".into(),
-                text_elements: Vec::new(),
-            }],
-        };
-        for index in [0, 2] {
-            turns[index]
-                .items
-                .push(ThreadItem::untimed(ThreadItemPayload::ContextCompaction {
-                    id: "late".into(),
-                }));
-        }
-        let mut snapshot = turns[..3].to_vec();
-        for turn in &mut snapshot {
-            turn.items.remove(0);
-        }
-        snapshot.push(turn("selected", TurnStatus::InProgress, 0));
-        let loaded = loaded_prompt_turns(&snapshot);
-        let selected_source = ("selected".into(), "selected-user".into());
-        let visible_sources = HashSet::from([selected_source.clone()]);
-        assert_eq!(
-            super::backtrack_revert_before_turn_id(
-                &mut turns,
-                &loaded,
-                0,
-                Some(&selected_source),
-                &visible_sources,
-                &[],
-                &mut prompt("unloaded-prompt-0"),
-            )?,
-            "selected"
-        );
-        assert_eq!(turns, snapshot[..3]);
-        Ok(())
-    }
-
-    #[test]
-    fn backtrack_ignores_excluded_inputs_but_not_their_steer_effect() -> Result<()> {
-        let mut first = turn("first", TurnStatus::Completed, 1);
-        first.items.insert(
-            0,
-            ThreadItem::untimed(ThreadItemPayload::ContextCompaction {
-                id: "marker".into(),
-            }),
-        );
-        let selected = turn("selected", TurnStatus::Completed, 1);
-        let mut snapshot = vec![first.clone(), selected.clone()];
-        snapshot[0].items.remove(1);
-        let loaded = loaded_prompt_turns(&snapshot);
-        let excluded = [ThreadHistoryExcludedItem {
-            rollout_id: ThreadId::new(),
-            turn_id: "first".into(),
-            item_id: "user-0".into(),
-        }];
-        let selected_source = ("selected".into(), "user-0".into());
-        let visible_sources = HashSet::from([selected_source.clone()]);
-        let mut turns = vec![first.clone(), selected];
-        assert_eq!(
-            super::backtrack_revert_before_turn_id(
-                &mut turns,
-                &loaded,
-                0,
-                Some(&selected_source),
-                &visible_sources,
-                &excluded,
-                &mut prompt("selected-prompt-0"),
-            )?,
-            "selected"
-        );
-        assert_eq!(turns[0].items.len(), 1);
-
-        let mut steered = first;
-        steered
-            .items
-            .push(ThreadItem::untimed(ThreadItemPayload::UserMessage {
-                id: "steer".into(),
-                client_id: None,
+    fn prompt_edit_identity_distinguishes_repeated_submissions() -> Result<()> {
+        let item = |id: &str, client: Option<&str>| {
+            ThreadItem::untimed(ThreadItemPayload::UserMessage {
+                id: id.into(),
+                client_id: client.map(str::to_string),
                 content: vec![UserInput::Text {
-                    text: "steer".into(),
+                    text: "same".into(),
                     text_elements: Vec::new(),
                 }],
-            }));
-        let steer_source = ("first".into(), "steer".into());
-        let error = super::backtrack_revert_before_turn_id(
-            &mut vec![steered],
-            &loaded_prompt_turns(&snapshot[..1]),
-            0,
-            Some(&steer_source),
-            &HashSet::from([steer_source.clone()]),
-            &excluded,
-            &mut prompt("steer"),
-        )
-        .expect_err("an excluded earlier input must still make this a steer");
+            })
+        };
+        let mut first = turn("first", TurnStatus::Completed, 0);
+        first.items.push(item("one", None));
+        let mut second = turn("second", TurnStatus::Completed, 0);
+        second.items.push(item("two", Some("client-two")));
+        let turns = [first, second];
+        let mut selected =
+            crate::history_cell::new_user_prompt("same".into(), Vec::new(), Vec::new(), Vec::new());
+        selected.client_id = Some("client-two".into());
         assert_eq!(
-            error.to_string(),
-            "the selected prompt is a steer and cannot be edited independently"
+            prompt_edit_item_identity(&selected, &turns)?,
+            ("second".into(), "two".into())
         );
+        selected.client_id = None;
+        selected.source = Some(("first".into(), "one".into()));
+        assert_eq!(
+            prompt_edit_item_identity(&selected, &turns)?,
+            ("first".into(), "one".into())
+        );
+        selected.source = None;
+        assert!(prompt_edit_item_identity(&selected, &turns).is_err());
+        assert!(prompt_edit_item_identity(&selected, &turns[..1]).is_err());
         Ok(())
     }
 
     #[test]
-    fn backtrack_resolves_repeated_unowned_optimistic_prompts_by_ordinal() -> Result<()> {
-        let first = turn("first", TurnStatus::Completed, 1);
-        let mut second = turn("second", TurnStatus::Completed, 1);
-        second.items[0].payload = ThreadItemPayload::UserMessage {
-            id: "second-user".into(),
-            client_id: None,
-            content: vec![UserInput::Text {
-                text: "first-prompt-0".into(),
-                text_elements: Vec::new(),
-            }],
-        };
-        let original = vec![first, second];
-        let first_source = ("first".into(), "user-0".into());
-        assert_eq!(
-            super::backtrack_revert_before_turn_id(
-                &mut original.clone(),
-                &[],
-                1,
-                None,
-                &HashSet::from([first_source]),
-                &[],
-                &mut prompt("first-prompt-0"),
-            )?,
-            "second"
-        );
-        assert_eq!(
-            super::backtrack_revert_before_turn_id(
-                &mut original.clone(),
-                &[],
-                1,
-                None,
-                &HashSet::new(),
-                &[],
-                &mut prompt("first-prompt-0"),
-            )?,
-            "second"
-        );
-        let mut unchanged = original.clone();
-        let wrong_source = ("first".into(), "user-0".into());
+    fn prompt_edit_validates_raw_first_input_status_and_attachment() -> Result<()> {
+        let steered = turn("turn", TurnStatus::Completed, 2);
+        let error = validate_prompt_edit_target(
+            &steered,
+            &steered.items,
+            "user-1",
+            &mut prompt("turn-prompt-1"),
+        )
+        .expect_err("a clipped first input still makes this a steer");
+        assert!(error.to_string().contains("steer"));
+        let running = turn("turn", TurnStatus::InProgress, 1);
         assert!(
-            super::backtrack_revert_before_turn_id(
-                &mut unchanged,
-                &[],
-                1,
-                Some(&wrong_source),
-                &HashSet::from([wrong_source.clone()]),
-                &[],
-                &mut prompt("first-prompt-0"),
+            validate_prompt_edit_target(
+                &running,
+                &running.items,
+                "user-0",
+                &mut prompt("turn-prompt-0")
             )
             .is_err()
         );
-        assert_eq!(unchanged, original);
+        let mut completed = turn("turn", TurnStatus::Completed, 1);
+        let ThreadItemPayload::UserMessage { content, .. } = &mut completed.items[0].payload else {
+            unreachable!()
+        };
+        content.push(UserInput::LocalImage {
+            path: PathBuf::from("/tmp/image.png"),
+            detail: None,
+        });
+        let mut selected = prompt("turn-prompt-0");
+        selected.local_images.push(LocalImageAttachment {
+            placeholder: "[Image #1]".into(),
+            path: PathBuf::from("/tmp/image.png"),
+        });
+        validate_prompt_edit_target(&completed, &completed.items, "user-0", &mut selected)?;
+        selected.local_images[0].path = PathBuf::from("/tmp/other.png");
+        assert!(
+            validate_prompt_edit_target(&completed, &completed.items, "user-0", &mut selected)
+                .is_err()
+        );
+        assert!(
+            validate_prompt_edit_target(&completed, &completed.items, "missing", &mut selected)
+                .is_err()
+        );
         Ok(())
     }
 
     #[test]
-    fn backtrack_revert_before_turn_id_resolves_first_and_later_prompts() {
-        let mut hidden = turn("hidden", TurnStatus::Completed, /*user_messages*/ 1);
-        let ThreadItemPayload::UserMessage { content, .. } = &mut hidden.items[0].payload else {
-            unreachable!()
-        };
-        *content = vec![UserInput::Text {
-            text: "\u{0007}".into(),
-            text_elements: Vec::new(),
-        }];
-        let turns = vec![
-            hidden,
-            turn("turn-1", TurnStatus::Completed, /*user_messages*/ 1),
-            turn(
-                "turn-compaction",
-                TurnStatus::Completed,
-                /*user_messages*/ 0,
-            ),
-            turn("turn-2", TurnStatus::Completed, /*user_messages*/ 1),
-        ];
-
-        assert_eq!(
-            backtrack_revert_before_turn_id(
-                &turns,
-                /*start_item*/ None,
-                /*nth_user_message*/ 0,
-                &mut prompt("turn-1-prompt-0"),
-            )
-            .expect("first prompt should resolve"),
-            "turn-1".to_string()
-        );
-        assert_eq!(
-            backtrack_revert_before_turn_id(
-                &turns,
-                /*start_item*/ None,
-                /*nth_user_message*/ 1,
-                &mut prompt("turn-2-prompt-0"),
-            )
-            .expect("later prompt should resolve"),
-            "turn-2".to_string()
-        );
-    }
-
-    #[test]
-    fn backtrack_revert_before_turn_id_rejects_mid_turn_steers() {
-        let turns = vec![turn(
-            "turn-1",
-            TurnStatus::Completed,
-            /*user_messages*/ 2,
-        )];
-
-        let error = backtrack_revert_before_turn_id(
-            &turns,
-            /*start_item*/ None,
-            /*nth_user_message*/ 1,
-            &mut prompt("turn-1-prompt-1"),
-        )
-        .expect_err("a steer cannot be edited independently");
-
-        assert_eq!(
-            error.to_string(),
-            "the selected prompt is a steer and cannot be edited independently"
-        );
-    }
-
-    #[test]
-    fn backtrack_revert_partial_history_does_not_make_a_steer_editable() {
-        let turns = vec![turn(
-            "turn-1",
-            TurnStatus::Completed,
-            /*user_messages*/ 2,
-        )];
-        let start_item = (turns[0].id.clone(), turns[0].items[1].id().to_string());
-        let error = backtrack_revert_before_turn_id(
-            &turns,
-            Some(&start_item),
-            /*nth_user_message*/ 0,
-            &mut prompt("turn-1-prompt-1"),
-        )
-        .expect_err("the loaded page starts mid-turn");
-        assert_eq!(
-            error.to_string(),
-            "the selected prompt is a steer and cannot be edited independently"
-        );
-    }
-
-    #[test]
-    fn backtrack_revert_before_turn_id_rejects_in_progress_and_missing_prompts() {
-        let turns = vec![turn(
-            "turn-1",
-            TurnStatus::InProgress,
-            /*user_messages*/ 1,
-        )];
-
-        assert_eq!(
-            backtrack_revert_before_turn_id(
-                &turns,
-                /*start_item*/ None,
-                /*nth_user_message*/ 0,
-                &mut prompt("turn-1-prompt-0"),
-            )
-            .expect_err("in-progress prompt cannot be edited")
-            .to_string(),
-            "the selected prompt belongs to a turn that is still in progress"
-        );
-        assert_eq!(
-            backtrack_revert_before_turn_id(
-                &turns,
-                /*start_item*/ None,
-                /*nth_user_message*/ 1,
-                &mut prompt("missing prompt"),
-            )
-            .expect_err("missing prompt cannot be edited")
-            .to_string(),
-            "the selected prompt was not found in the persisted thread"
-        );
-
-        let completed_turns = vec![turn(
-            "turn-1",
-            TurnStatus::Completed,
-            /*user_messages*/ 1,
-        )];
-        assert_eq!(
-            backtrack_revert_before_turn_id(
-                &completed_turns,
-                /*start_item*/ None,
-                /*nth_user_message*/ 0,
-                &mut prompt("different prompt"),
-            )
-            .expect_err("a stale transcript prompt cannot be edited")
-            .to_string(),
-            "the selected transcript prompt no longer matches the persisted thread"
-        );
-    }
-
-    #[test]
-    fn backtrack_revert_partial_history_uses_loaded_prompt_ordinals() {
-        let turns = vec![
-            turn("turn-1", TurnStatus::Completed, /*user_messages*/ 1),
-            turn("turn-2", TurnStatus::Completed, /*user_messages*/ 1),
-            turn("turn-3", TurnStatus::Completed, /*user_messages*/ 1),
-        ];
-        let start_item = (turns[1].id.clone(), turns[1].items[0].id().to_string());
-        assert_eq!(
-            backtrack_revert_before_turn_id(
-                &turns,
-                Some(&start_item),
-                /*nth_user_message*/ 0,
-                &mut prompt("turn-2-prompt-0"),
-            )
-            .expect("the first loaded prompt should resolve"),
-            "turn-2"
-        );
-        assert_eq!(
-            backtrack_revert_before_turn_id(
-                &turns,
-                Some(&start_item),
-                /*nth_user_message*/ 1,
-                &mut prompt("turn-3-prompt-0"),
-            )
-            .expect("ordinal must match the clipped transcript"),
-            "turn-3"
-        );
-    }
-
-    #[test]
-    fn backtrack_revert_before_turn_id_restores_canonical_mention_bindings() {
-        let mut selected_turn = turn("turn-2", TurnStatus::Completed, /*user_messages*/ 1);
-        selected_turn.items = vec![ThreadItem::untimed(ThreadItemPayload::UserMessage {
-            id: "selected-prompt".to_string(),
+    fn prompt_edit_restores_canonical_mention_bindings() -> Result<()> {
+        let mut selected_turn = turn("turn", TurnStatus::Completed, 1);
+        selected_turn.items[0].payload = ThreadItemPayload::UserMessage {
+            id: "selected".into(),
             client_id: None,
             content: vec![
                 UserInput::Text {
-                    text: "use $skill @sample $google-calendar".to_string(),
+                    text: "use $skill @sample".into(),
                     text_elements: Vec::new(),
                 },
                 UserInput::Skill {
-                    name: "skill".to_string(),
+                    name: "skill".into(),
                     path: PathBuf::from("/tmp/skills/skill/SKILL.md"),
                 },
                 UserInput::Mention {
-                    name: "Sample Plugin".to_string(),
-                    path: "plugin://sample@test".to_string(),
-                },
-                UserInput::Mention {
-                    name: "Google Calendar".to_string(),
-                    path: "app://google_calendar".to_string(),
+                    name: "Sample Plugin".into(),
+                    path: "plugin://sample@test".into(),
                 },
             ],
-        })];
-        let turns = vec![
-            turn("turn-1", TurnStatus::Completed, /*user_messages*/ 1),
-            selected_turn,
-        ];
-        let mut selected_prompt = prompt("use $skill @sample $google-calendar");
-
+        };
+        let mut selected = prompt("use $skill @sample");
+        validate_prompt_edit_target(
+            &selected_turn,
+            &selected_turn.items,
+            "selected",
+            &mut selected,
+        )?;
         assert_eq!(
-            backtrack_revert_before_turn_id(
-                &turns,
-                /*start_item*/ None,
-                /*nth_user_message*/ 1,
-                &mut selected_prompt,
-            )
-            .expect("the selected prompt should resolve"),
-            "turn-2".to_string()
-        );
-        assert_eq!(
-            selected_prompt.mention_bindings,
+            selected.mention_bindings,
             vec![
                 MentionBinding {
                     sigil: '$',
-                    mention: "skill".to_string(),
-                    path: "/tmp/skills/skill/SKILL.md".to_string(),
+                    mention: "skill".into(),
+                    path: "/tmp/skills/skill/SKILL.md".into()
                 },
                 MentionBinding {
                     sigil: '@',
-                    mention: "sample".to_string(),
-                    path: "plugin://sample@test".to_string(),
-                },
-                MentionBinding {
-                    sigil: '$',
-                    mention: "google-calendar".to_string(),
-                    path: "app://google_calendar".to_string(),
+                    mention: "sample".into(),
+                    path: "plugin://sample@test".into()
                 },
             ]
         );
+        Ok(())
     }
 
     #[test]
@@ -1373,6 +967,7 @@ mod tests {
 
         cells.push(Arc::new(UserHistoryCell {
             source: None,
+            client_id: None,
             presentation: Default::default(),
             message: "hello".to_string(),
             text_elements: Vec::new(),
