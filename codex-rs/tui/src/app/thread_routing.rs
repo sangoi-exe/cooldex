@@ -360,9 +360,14 @@ impl App {
                     match &params.request {
                         codex_app_server_protocol::McpServerElicitationRequest::Form {
                             message,
+                            requested_schema,
                             ..
                         } => Some(ThreadInteractiveRequest::Approval(
                             ApprovalRequest::McpElicitation(McpElicitationApprovalRequest {
+                                has_required_fields: requested_schema
+                                    .required
+                                    .as_ref()
+                                    .is_some_and(|fields| !fields.is_empty()),
                                 thread_id,
                                 thread_label,
                                 server_name: params.server_name.clone(),
@@ -2238,8 +2243,91 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::app_command::AppCommand as Op;
     use codex_protocol::models::ActivePermissionProfile;
     use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
+
+    #[tokio::test]
+    async fn inactive_thread_numeric_elicitation_routes_and_submits_exact_default() {
+        let (mut app, mut events, _ops) = super::super::tests::make_test_app_with_channels().await;
+        let thread_id = ThreadId::new();
+        let exact = 9_007_199_254_740_993_i64;
+        let request = ServerRequest::McpServerElicitationRequest {
+            request_id: codex_app_server_protocol::RequestId::Integer(71),
+            params: codex_app_server_protocol::McpServerElicitationRequestParams {
+                thread_id: thread_id.to_string(),
+                turn_id: None,
+                server_name: "numeric-server".to_string(),
+                request: codex_app_server_protocol::McpServerElicitationRequest::Form {
+                    meta: None,
+                    message: "Confirm count".to_string(),
+                    requested_schema: serde_json::from_value(serde_json::json!({
+                        "type": "object",
+                        "properties": {"count": {"type": "integer", "minimum": exact, "maximum": exact, "default": exact}},
+                        "required": ["count"],
+                    })).unwrap(),
+                },
+            },
+        };
+        let routed = app
+            .interactive_request_for_thread_request(thread_id, &request)
+            .await
+            .unwrap()
+            .expect("routed request");
+        assert!(matches!(
+            routed,
+            ThreadInteractiveRequest::McpServerElicitation(_)
+        ));
+        app.push_thread_interactive_request(routed);
+        app.chat_widget
+            .handle_key_event(crossterm::event::KeyCode::Enter.into());
+        let result = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|event| matches!(event, AppEvent::SubmitThreadOp { .. }));
+        assert!(matches!(result, Some(AppEvent::SubmitThreadOp {
+            thread_id: resolved_thread_id,
+            op: Op::ResolveElicitation {
+                request_id: codex_app_server_protocol::RequestId::Integer(71),
+                decision: codex_app_server_protocol::McpServerElicitationAction::Accept,
+                content: Some(content), ..
+            },
+        }) if resolved_thread_id == thread_id && content == serde_json::json!({"count": exact})));
+    }
+
+    #[tokio::test]
+    async fn inactive_thread_unsupported_required_form_routes_without_accept() {
+        let (app, _events, _ops) = super::super::tests::make_test_app_with_channels().await;
+        let thread_id = ThreadId::new();
+        let request = ServerRequest::McpServerElicitationRequest {
+            request_id: codex_app_server_protocol::RequestId::Integer(72),
+            params: codex_app_server_protocol::McpServerElicitationRequestParams {
+                thread_id: thread_id.to_string(),
+                turn_id: None,
+                server_name: "unsupported-server".to_string(),
+                request: codex_app_server_protocol::McpServerElicitationRequest::Form {
+                    meta: None,
+                    message: "Choose values".to_string(),
+                    requested_schema: serde_json::from_value(serde_json::json!({
+                        "type": "object",
+                        "properties": {"choices": {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}},
+                        "required": ["choices"],
+                    })).unwrap(),
+                },
+            },
+        };
+        let routed = app
+            .interactive_request_for_thread_request(thread_id, &request)
+            .await
+            .unwrap();
+        assert!(matches!(
+            routed,
+            Some(ThreadInteractiveRequest::Approval(
+                ApprovalRequest::McpElicitation(McpElicitationApprovalRequest {
+                    has_required_fields: true,
+                    ..
+                })
+            ))
+        ));
+    }
 
     async fn config_with_workspace_profile() -> Config {
         let temp_dir = tempfile::tempdir().expect("tempdir");

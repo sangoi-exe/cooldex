@@ -361,8 +361,16 @@ impl ChatWidget {
                 .push_mcp_server_elicitation_request(request);
         } else {
             match params.request {
-                McpServerElicitationRequest::Form { message, .. } => {
+                McpServerElicitationRequest::Form {
+                    message,
+                    requested_schema,
+                    ..
+                } => {
                     let request = ApprovalRequest::McpElicitation(McpElicitationApprovalRequest {
+                        has_required_fields: requested_schema
+                            .required
+                            .as_ref()
+                            .is_some_and(|fields| !fields.is_empty()),
                         thread_id,
                         thread_label: None,
                         server_name: params.server_name,
@@ -480,5 +488,84 @@ impl ChatWidget {
             /*body*/ None,
         );
         self.request_redraw();
+    }
+}
+#[cfg(test)]
+mod numeric_elicitation_tests {
+    use super::*;
+    use crate::app_command::AppCommand as Op;
+    use crate::app_event::AppEvent;
+    use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
+    use codex_app_server_protocol::McpServerElicitationAction;
+    use crossterm::event::KeyCode;
+
+    #[tokio::test]
+    async fn foreground_numeric_elicitation_submits_exact_default() {
+        let (mut chat, _sender, mut events, _ops) = make_chatwidget_manual_with_sender().await;
+        let thread_id = ThreadId::new();
+        let exact = 9_007_199_254_740_993_i64;
+        chat.handle_elicitation_request_now(
+            AppServerRequestId::Integer(73),
+            McpServerElicitationRequestParams {
+                thread_id: thread_id.to_string(),
+                turn_id: None,
+                server_name: "numeric-server".to_string(),
+                request: McpServerElicitationRequest::Form {
+                    meta: None,
+                    message: "Confirm count".to_string(),
+                    requested_schema: serde_json::from_value(serde_json::json!({
+                        "type": "object",
+                        "properties": {"count": {"type": "integer", "minimum": exact, "maximum": exact, "default": exact}},
+                        "required": ["count"],
+                    })).unwrap(),
+                },
+            },
+        );
+        chat.handle_key_event(KeyCode::Enter.into());
+        let result = std::iter::from_fn(|| events.try_recv().ok())
+            .find(|event| matches!(event, AppEvent::SubmitThreadOp { .. }));
+        assert!(matches!(result, Some(AppEvent::SubmitThreadOp {
+            thread_id: resolved_thread_id,
+            op: Op::ResolveElicitation {
+                request_id: AppServerRequestId::Integer(73),
+                decision: McpServerElicitationAction::Accept,
+                content: Some(content), ..
+            },
+        }) if resolved_thread_id == thread_id && content == serde_json::json!({"count": exact})));
+    }
+
+    #[tokio::test]
+    async fn foreground_unsupported_required_form_cannot_accept_empty() {
+        let (mut chat, _sender, mut events, _ops) = make_chatwidget_manual_with_sender().await;
+        let thread_id = ThreadId::new();
+        chat.handle_elicitation_request_now(
+            AppServerRequestId::Integer(74),
+            McpServerElicitationRequestParams {
+                thread_id: thread_id.to_string(),
+                turn_id: None,
+                server_name: "unsupported-server".to_string(),
+                request: McpServerElicitationRequest::Form {
+                    meta: None,
+                    message: "Choose values".to_string(),
+                    requested_schema: serde_json::from_value(serde_json::json!({
+                        "type": "object",
+                        "properties": {"choices": {"type": "array", "items": {"type": "string", "enum": ["a", "b"]}}},
+                        "required": ["choices"],
+                    })).unwrap(),
+                },
+            },
+        );
+        chat.handle_key_event(KeyCode::Char('y').into());
+        chat.handle_key_event(KeyCode::Esc.into());
+        let decisions = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::SubmitThreadOp {
+                    op: Op::ResolveElicitation { decision, .. },
+                    ..
+                } => Some(decision),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(decisions, vec![McpServerElicitationAction::Cancel]);
     }
 }

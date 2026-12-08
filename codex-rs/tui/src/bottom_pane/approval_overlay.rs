@@ -114,6 +114,7 @@ pub(crate) struct ApplyPatchApprovalRequest {
 
 #[derive(Clone, Debug)]
 pub(crate) struct McpElicitationApprovalRequest {
+    pub has_required_fields: bool,
     pub thread_id: ThreadId,
     pub thread_label: Option<String>,
     pub server_name: String,
@@ -302,8 +303,11 @@ impl ApprovalOverlay {
                 "Would you like to make the following edits?".to_string(),
             ),
             ApprovalRequest::McpElicitation(request) => (
-                elicitation_options(approval_keymap),
-                format!("{} needs your approval.", request.server_name),
+                elicitation_options(approval_keymap, request.has_required_fields),
+                format!(
+                    "Codex cannot display this form from {}.",
+                    request.server_name
+                ),
             ),
         };
 
@@ -319,7 +323,12 @@ impl ApprovalOverlay {
             .iter()
             .map(|opt| SelectionItem {
                 name: opt.label.clone(),
-                display_shortcut: approval_keymap.hint_for_bindings(&opt.shortcuts),
+                display_shortcut: match opt.decision {
+                    ApprovalDecision::McpElicitation(McpServerElicitationAction::Decline) => {
+                        approval_keymap.primary_hint("decline", &opt.shortcuts)
+                    }
+                    _ => approval_keymap.hint_for_bindings(&opt.shortcuts),
+                },
                 dismiss_on_select: false,
                 ..Default::default()
             })
@@ -1087,7 +1096,7 @@ fn permissions_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
 /// dismissal remains a safe abort path and never silently maps to "continue
 /// without requested info." Any decline/cancel overlap is removed from the
 /// decline option in elicitation mode to preserve this invariant.
-fn elicitation_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
+fn elicitation_options(keymap: &ApprovalKeymap, has_required_fields: bool) -> Vec<ApprovalOption> {
     let mut cancel_shortcuts = vec![key_hint::plain(KeyCode::Esc)];
     for shortcut in &keymap.cancel {
         if !cancel_shortcuts.contains(shortcut) {
@@ -1102,14 +1111,17 @@ fn elicitation_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
         .filter(|shortcut| !cancel_shortcuts.contains(shortcut))
         .collect();
 
-    vec![
-        ApprovalOption {
-            label: "Yes, provide the requested info".to_string(),
+    let mut options = Vec::new();
+    if !has_required_fields {
+        options.push(ApprovalOption {
+            label: "Accept without optional fields".to_string(),
             decision: ApprovalDecision::McpElicitation(McpServerElicitationAction::Accept),
             shortcuts: keymap.approve.clone(),
-        },
+        });
+    }
+    options.extend([
         ApprovalOption {
-            label: "No, but continue without it".to_string(),
+            label: "Decline and continue".to_string(),
             decision: ApprovalDecision::McpElicitation(McpServerElicitationAction::Decline),
             shortcuts: decline_shortcuts,
         },
@@ -1118,7 +1130,8 @@ fn elicitation_options(keymap: &ApprovalKeymap) -> Vec<ApprovalOption> {
             decision: ApprovalDecision::McpElicitation(McpServerElicitationAction::Cancel),
             shortcuts: cancel_shortcuts,
         },
-    ]
+    ]);
+    options
 }
 
 #[cfg(test)]
@@ -1260,6 +1273,7 @@ mod tests {
 
     fn make_elicitation_request() -> ApprovalRequest {
         ApprovalRequest::McpElicitation(McpElicitationApprovalRequest {
+            has_required_fields: false,
             thread_id: ThreadId::new(),
             thread_label: None,
             server_name: "test-server".to_string(),
@@ -2493,6 +2507,59 @@ mod tests {
                     .to_string(),
             ]
         );
+    }
+
+    #[test]
+    fn unsupported_optional_elicitation_can_accept_without_fields() {
+        let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
+        let mut view = make_overlay(
+            make_elicitation_request(),
+            AppEventSender::new(tx_raw),
+            Features::with_defaults(),
+        );
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        let decision = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+            AppEvent::SubmitThreadOp {
+                op:
+                    Op::ResolveElicitation {
+                        decision, content, ..
+                    },
+                ..
+            } => Some((decision, content)),
+            _ => None,
+        });
+        assert_eq!(decision, Some((McpServerElicitationAction::Accept, None)));
+    }
+
+    #[test]
+    fn unsupported_required_elicitation_never_offers_accept() {
+        let (tx_raw, mut rx) = unbounded_channel::<AppEvent>();
+        let mut request = make_elicitation_request();
+        if let ApprovalRequest::McpElicitation(form) = &mut request {
+            form.has_required_fields = true;
+        }
+        let mut view = make_overlay(
+            request,
+            AppEventSender::new(tx_raw),
+            Features::with_defaults(),
+        );
+        view.handle_key_event(KeyEvent::new(KeyCode::Char('y'), KeyModifiers::NONE));
+        assert!(!view.is_complete());
+        view.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        let decisions = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| {
+                if let AppEvent::SubmitThreadOp {
+                    op: Op::ResolveElicitation { decision, .. },
+                    ..
+                } = event
+                {
+                    Some(decision)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(decisions, vec![McpServerElicitationAction::Cancel]);
     }
 
     #[test]

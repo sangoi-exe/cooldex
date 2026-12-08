@@ -5,6 +5,8 @@ use std::path::PathBuf;
 #[cfg(test)]
 use crate::app_command::AppCommand as Op;
 use codex_app_server_protocol::McpElicitationEnumSchema;
+use codex_app_server_protocol::McpElicitationNumberSchema;
+use codex_app_server_protocol::McpElicitationNumberType;
 use codex_app_server_protocol::McpElicitationPrimitiveSchema;
 use codex_app_server_protocol::McpElicitationSingleSelectEnumSchema;
 use codex_app_server_protocol::McpServerElicitationAction;
@@ -34,6 +36,7 @@ use ratatui::style::Stylize;
 use ratatui::text::Line;
 use ratatui::widgets::Paragraph;
 use ratatui::widgets::Widget;
+use serde_json::Number;
 use serde_json::Value;
 use unicode_width::UnicodeWidthStr;
 
@@ -52,6 +55,8 @@ use crate::bottom_pane::selection_popup_common::menu_surface_padding_height;
 use crate::bottom_pane::selection_popup_common::render_menu_surface;
 use crate::bottom_pane::selection_popup_common::render_rows;
 use crate::footer_hint::shortcut;
+use crate::key_hint::KeyBinding;
+use crate::key_hint::KeyBindingListExt;
 use crate::key_hint::ShortcutHint;
 use crate::keymap::KeymapContext;
 use crate::keymap::ListAction;
@@ -62,6 +67,7 @@ use crate::terminal_program_status::ProgramStatusKind;
 use crate::text_formatting::format_json_compact;
 use crate::text_formatting::truncate_text;
 
+const DECLINE_FORM: KeyBinding = crate::key_hint::plain(KeyCode::F(6));
 const ANSWER_PLACEHOLDER: &str = "Type your answer";
 const OPTIONAL_ANSWER_PLACEHOLDER: &str = "Type your answer (optional)";
 const FOOTER_SEPARATOR: &str = " | ";
@@ -120,6 +126,7 @@ enum McpServerElicitationFieldInput {
         options: Vec<McpServerElicitationOption>,
         default_idx: Option<usize>,
     },
+    Number(McpElicitationNumberSchema),
     Text {
         secret: bool,
     },
@@ -228,6 +235,18 @@ impl McpServerElicitationFormRequest {
         message: String,
         requested_schema: Value,
     ) -> Option<Self> {
+        if let Some(schema) = requested_schema.as_object() {
+            let properties = schema.get("properties").and_then(Value::as_object);
+            let required = schema.get("required").and_then(Value::as_array);
+            if required
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .any(|id| !properties.is_some_and(|properties| properties.contains_key(id)))
+            {
+                return None;
+            }
+        }
         let tool_suggestion = parse_tool_suggestion_request(meta);
         let is_tool_approval = meta
             .and_then(Value::as_object)
@@ -620,9 +639,85 @@ fn parse_field(
         McpElicitationPrimitiveSchema::Enum(McpElicitationEnumSchema::SingleSelect(schema)) => {
             parse_single_select_field(id, schema, required)
         }
-        McpElicitationPrimitiveSchema::Number(_)
-        | McpElicitationPrimitiveSchema::Enum(McpElicitationEnumSchema::MultiSelect(_)) => None,
+        McpElicitationPrimitiveSchema::Number(mut schema) => {
+            let label = schema.title.take().unwrap_or_else(|| id.to_string());
+            let prompt = schema.description.take().unwrap_or_else(|| label.clone());
+            Some(McpServerElicitationField {
+                id: id.to_string(),
+                label,
+                prompt,
+                required,
+                input: McpServerElicitationFieldInput::Number(schema),
+            })
+        }
+        McpElicitationPrimitiveSchema::Enum(McpElicitationEnumSchema::MultiSelect(_)) => None,
     }
+}
+
+fn format_schema_number(number: &Number) -> String {
+    if number.is_f64()
+        && let Some(value) = number.as_f64()
+    {
+        // Shortest float formatting can change the digits of an exact integer.
+        if value.fract() == 0.0 {
+            return format!("{value:.0}");
+        }
+        return value.to_string();
+    }
+    number.to_string()
+}
+
+// Round only the floating-point operand when comparing it with an exact integer.
+fn less_than(left: &Number, right: &Number) -> Result<bool, String> {
+    let float = |number: &Number| number.as_f64().ok_or("Enter a finite number.");
+    Ok(match (left.as_i128(), right.as_i128()) {
+        (Some(a), Some(b)) => a < b,
+        // Float-to-integer casts saturate. The upper limit, 2^127, is exclusive.
+        (Some(a), None) => {
+            let b = float(right)?;
+            b >= -(i128::MIN as f64) || a < b.ceil() as i128
+        }
+        (None, Some(b)) => {
+            let a = float(left)?;
+            a < i128::MIN as f64 || (a.floor() as i128) < b
+        }
+        (None, None) => float(left)? < float(right)?,
+    })
+}
+
+fn numeric_answer(schema: &McpElicitationNumberSchema, text: &str) -> Result<Value, String> {
+    let number = match schema.type_ {
+        McpElicitationNumberType::Integer => text
+            .parse::<i64>()
+            .map(Number::from)
+            .or_else(|_| text.parse::<u64>().map(Number::from))
+            .map_err(|_| "Enter a whole number.")?,
+        McpElicitationNumberType::Number => {
+            text.parse::<Number>().map_err(|_| "Enter a number.")?
+        }
+    };
+    if let Some(minimum) = &schema.minimum
+        && less_than(&number, minimum)?
+    {
+        return Err(format!(
+            "Enter a value of at least {}.",
+            format_schema_number(minimum)
+        ));
+    }
+    if let Some(maximum) = &schema.maximum
+        && less_than(maximum, &number)?
+    {
+        return Err(format!(
+            "Enter a value of at most {}.",
+            format_schema_number(maximum)
+        ));
+    }
+    // Send the same value we checked, even with arbitrary-precision JSON enabled.
+    Ok(if number.as_i128().is_some() {
+        Value::Number(number)
+    } else {
+        Value::from(number.as_f64().ok_or("Enter a finite number.")?)
+    })
 }
 
 fn parse_single_select_field(
@@ -700,6 +795,7 @@ pub(crate) struct McpServerElicitationOverlay {
     done: bool,
     validation_error: Option<String>,
     list_keymap: ListKeymap,
+    composer_submit_keys: Vec<KeyBinding>,
     composer_submit_hint: Option<ShortcutHint>,
 }
 
@@ -751,6 +847,7 @@ impl McpServerElicitationOverlay {
             done: false,
             validation_error: None,
             list_keymap: keymap.list,
+            composer_submit_keys: keymap.composer.submit,
             composer_submit_hint,
         };
         overlay.reset_for_request();
@@ -770,6 +867,17 @@ impl McpServerElicitationOverlay {
                         selection.selected_idx = default_idx.or(Some(0));
                         (ComposerDraft::default(), default_idx.is_some())
                     }
+                    McpServerElicitationFieldInput::Number(schema) => (
+                        ComposerDraft {
+                            text: schema
+                                .default
+                                .as_ref()
+                                .map(format_schema_number)
+                                .unwrap_or_default(),
+                            ..ComposerDraft::default()
+                        },
+                        schema.default.is_some(),
+                    ),
                     McpServerElicitationFieldInput::Text { .. } => {
                         (ComposerDraft::default(), false)
                     }
@@ -845,8 +953,14 @@ impl McpServerElicitationOverlay {
             return;
         }
         let draft = self.capture_composer_draft();
-        if let Some(answer) = self.current_answer_mut() {
-            if answer.answer_committed && answer.draft != draft {
+        let idx = self.current_index();
+        if let Some(answer) = self.answers.get_mut(idx) {
+            if matches!(
+                self.request.fields[idx].input,
+                McpServerElicitationFieldInput::Number(_)
+            ) {
+                answer.answer_committed = !draft.text_with_pending().trim().is_empty();
+            } else if answer.answer_committed && answer.draft != draft {
                 answer.answer_committed = false;
             }
             answer.draft = draft;
@@ -868,7 +982,14 @@ impl McpServerElicitationOverlay {
 
     fn answer_placeholder(&self) -> &'static str {
         self.current_field().map_or(ANSWER_PLACEHOLDER, |field| {
-            if field.required {
+            if let McpServerElicitationFieldInput::Number(schema) = &field.input {
+                match (schema.type_, field.required) {
+                    (McpElicitationNumberType::Integer, true) => "Enter a whole number",
+                    (McpElicitationNumberType::Integer, false) => "Enter a whole number (optional)",
+                    (McpElicitationNumberType::Number, true) => "Enter a number",
+                    (McpElicitationNumberType::Number, false) => "Enter a number (optional)",
+                }
+            } else if field.required {
                 ANSWER_PLACEHOLDER
             } else {
                 OPTIONAL_ANSWER_PLACEHOLDER
@@ -951,10 +1072,13 @@ impl McpServerElicitationOverlay {
     }
 
     fn current_prompt_text(&self) -> String {
-        let request_message = format_tool_approval_display_message(
+        let mut request_message = format_tool_approval_display_message(
             &self.request.message,
             &self.request.approval_display_params,
         );
+        if self.request.response_mode == McpServerElicitationResponseMode::FormContent {
+            request_message = format!("Server: {}\n\n{request_message}", self.request.server_name);
+        }
         let Some(field) = self.current_field() else {
             return request_message;
         };
@@ -1010,6 +1134,9 @@ impl McpServerElicitationOverlay {
                     "change field",
                 ));
             }
+        }
+        if self.request.response_mode == McpServerElicitationResponseMode::FormContent {
+            tips.push(shortcut(&DECLINE_FORM.display_label(), "to decline"));
         }
         tips.push(shortcut("esc", "to cancel"));
         tips
@@ -1075,26 +1202,30 @@ impl McpServerElicitationOverlay {
         self.restore_current_draft();
     }
 
-    fn field_value(&self, idx: usize) -> Option<Value> {
-        let field = self.request.fields.get(idx)?;
-        let answer = self.answers.get(idx)?;
-        match &field.input {
-            McpServerElicitationFieldInput::Select { options, .. } => {
-                if !answer.answer_committed {
-                    return None;
-                }
-                let selected_idx = answer.selection.selected_idx?;
-                options.get(selected_idx).map(|option| option.value.clone())
-            }
+    fn field_value(&self, idx: usize) -> Result<Option<Value>, String> {
+        let Some(answer) = self
+            .answers
+            .get(idx)
+            .filter(|answer| answer.answer_committed)
+        else {
+            return Ok(None);
+        };
+        Ok(match &self.request.fields[idx].input {
+            McpServerElicitationFieldInput::Number(schema) => Some(numeric_answer(
+                schema,
+                answer.draft.text_with_pending().trim(),
+            )?),
+            McpServerElicitationFieldInput::Select { options, .. } => answer
+                .selection
+                .selected_idx
+                .and_then(|idx| options.get(idx))
+                .map(|option| option.value.clone()),
             McpServerElicitationFieldInput::Text { .. } => {
-                if !answer.answer_committed {
-                    return None;
-                }
                 let text = answer.draft.text_with_pending();
                 let text = text.trim();
                 (!text.is_empty()).then(|| Value::String(text.to_string()))
             }
-        }
+        })
     }
 
     fn required_unanswered_count(&self) -> usize {
@@ -1102,21 +1233,12 @@ impl McpServerElicitationOverlay {
             .fields
             .iter()
             .enumerate()
-            .filter(|(idx, field)| field.required && self.field_value(*idx).is_none())
+            .filter(|(idx, field)| field.required && !matches!(self.field_value(*idx), Ok(Some(_))))
             .count()
     }
 
-    fn first_required_unanswered_index(&self) -> Option<usize> {
-        self.request
-            .fields
-            .iter()
-            .enumerate()
-            .find(|(idx, field)| field.required && self.field_value(*idx).is_none())
-            .map(|(idx, _)| idx)
-    }
-
     fn is_current_field_answered(&self) -> bool {
-        self.field_value(self.current_index()).is_some()
+        matches!(self.field_value(self.current_index()), Ok(Some(_)))
     }
 
     fn option_index_for_digit(&self, ch: char) -> Option<usize> {
@@ -1143,14 +1265,16 @@ impl McpServerElicitationOverlay {
         }
     }
 
-    fn dispatch_cancel(&self) {
+    fn dismiss(&self, decision: McpServerElicitationAction) {
+        let cancel_tool =
+            self.request.is_tool_approval && decision == McpServerElicitationAction::Cancel;
         self.app_event_tx.resolve_elicitation(
             self.request.thread_id,
             self.request.server_name.clone(),
             self.request.request_id.clone(),
-            McpServerElicitationAction::Cancel,
+            decision,
             /*content*/ None,
-            self.request.is_tool_approval.then(|| {
+            cancel_tool.then(|| {
                 serde_json::json!({
                     CANCELLATION_REASON_KEY: McpApprovalCancellationReason::User,
                 })
@@ -1170,39 +1294,48 @@ impl McpServerElicitationOverlay {
 
     fn submit_answers(&mut self) {
         self.save_current_draft();
-        if let Some(idx) = self.first_required_unanswered_index() {
-            self.validation_error = Some("Answer required fields before submitting.".to_string());
+        let mut content = serde_json::Map::new();
+        for (idx, field) in self.request.fields.iter().enumerate() {
+            let error = match self.field_value(idx) {
+                Ok(Some(value)) => {
+                    content.insert(field.id.clone(), value);
+                    continue;
+                }
+                Ok(None) if !field.required => continue,
+                Ok(None) => "Answer required fields before submitting.".to_string(),
+                Err(error) => error,
+            };
             self.jump_to_field(idx);
+            self.validation_error = Some(error);
             return;
         }
         self.validation_error = None;
         if self.request.response_mode == McpServerElicitationResponseMode::ApprovalAction {
-            let (decision, meta) =
-                match self.field_value(/*idx*/ 0).as_ref().and_then(Value::as_str) {
-                    Some(APPROVAL_ACCEPT_ONCE_VALUE) => (McpServerElicitationAction::Accept, None),
-                    Some(APPROVAL_ACCEPT_SESSION_VALUE) => (
-                        McpServerElicitationAction::Accept,
-                        Some(serde_json::json!({
-                            APPROVAL_PERSIST_KEY: APPROVAL_PERSIST_SESSION_VALUE,
-                        })),
-                    ),
-                    Some(APPROVAL_ACCEPT_ALWAYS_VALUE) => (
-                        McpServerElicitationAction::Accept,
-                        Some(serde_json::json!({
-                            APPROVAL_PERSIST_KEY: APPROVAL_PERSIST_ALWAYS_VALUE,
-                        })),
-                    ),
-                    Some(APPROVAL_DECLINE_VALUE) => (McpServerElicitationAction::Decline, None),
-                    Some(APPROVAL_CANCEL_VALUE) => (
-                        McpServerElicitationAction::Cancel,
-                        self.request.is_tool_approval.then(|| {
-                            serde_json::json!({
-                                CANCELLATION_REASON_KEY: McpApprovalCancellationReason::User,
-                            })
-                        }),
-                    ),
-                    _ => (McpServerElicitationAction::Cancel, None),
-                };
+            let (decision, meta) = match content.get(APPROVAL_FIELD_ID).and_then(Value::as_str) {
+                Some(APPROVAL_ACCEPT_ONCE_VALUE) => (McpServerElicitationAction::Accept, None),
+                Some(APPROVAL_ACCEPT_SESSION_VALUE) => (
+                    McpServerElicitationAction::Accept,
+                    Some(serde_json::json!({
+                        APPROVAL_PERSIST_KEY: APPROVAL_PERSIST_SESSION_VALUE,
+                    })),
+                ),
+                Some(APPROVAL_ACCEPT_ALWAYS_VALUE) => (
+                    McpServerElicitationAction::Accept,
+                    Some(serde_json::json!({
+                        APPROVAL_PERSIST_KEY: APPROVAL_PERSIST_ALWAYS_VALUE,
+                    })),
+                ),
+                Some(APPROVAL_DECLINE_VALUE) => (McpServerElicitationAction::Decline, None),
+                Some(APPROVAL_CANCEL_VALUE) => (
+                    McpServerElicitationAction::Cancel,
+                    self.request.is_tool_approval.then(|| {
+                        serde_json::json!({
+                            CANCELLATION_REASON_KEY: McpApprovalCancellationReason::User,
+                        })
+                    }),
+                ),
+                _ => (McpServerElicitationAction::Cancel, None),
+            };
             self.app_event_tx.resolve_elicitation(
                 self.request.thread_id,
                 self.request.server_name.clone(),
@@ -1214,13 +1347,6 @@ impl McpServerElicitationOverlay {
             self.advance_queue_or_complete();
             return;
         }
-        let content = self
-            .request
-            .fields
-            .iter()
-            .enumerate()
-            .filter_map(|(idx, field)| self.field_value(idx).map(|value| (field.id.clone(), value)))
-            .collect::<serde_json::Map<_, _>>();
         self.app_event_tx.resolve_elicitation(
             self.request.thread_id,
             self.request.server_name.clone(),
@@ -1290,8 +1416,10 @@ impl McpServerElicitationOverlay {
                 ..
             } => {
                 self.apply_submission_to_draft(text, text_elements);
-                self.validation_error = None;
-                self.go_next_or_submit();
+                self.validation_error = self.field_value(self.current_index()).err();
+                if self.validation_error.is_none() {
+                    self.go_next_or_submit();
+                }
                 true
             }
             _ => false,
@@ -1528,11 +1656,20 @@ impl BottomPaneView for McpServerElicitationOverlay {
             return;
         }
 
+        if self.request.response_mode == McpServerElicitationResponseMode::FormContent
+            && key_event.kind == KeyEventKind::Press
+            && DECLINE_FORM.is_press(key_event)
+        {
+            self.dismiss(McpServerElicitationAction::Decline);
+            self.advance_queue_or_complete();
+            return;
+        }
+
         if matches!(key_event.code, KeyCode::Esc)
             || self.current_field_is_select()
                 && self.list_keymap.action_for(key_event) == Some(ListAction::Cancel)
         {
-            self.dispatch_cancel();
+            self.dismiss(McpServerElicitationAction::Cancel);
             self.done = true;
             return;
         }
@@ -1622,6 +1759,7 @@ impl BottomPaneView for McpServerElicitationOverlay {
                     }
                 }
                 (_, KeyCode::Backspace | KeyCode::Delete) => self.clear_selection(),
+                _ if key_event.kind == KeyEventKind::Repeat => {}
                 (_, KeyCode::Char(' ')) => self.select_current_option(/*committed*/ true),
                 (Some(ListAction::Accept), _) | (_, KeyCode::Enter) => {
                     if self.selected_option_index().is_some() {
@@ -1650,6 +1788,16 @@ impl BottomPaneView for McpServerElicitationOverlay {
             return;
         }
         let after = self.capture_composer_draft();
+        // The composer suppresses empty submissions, but optional fields can be skipped.
+        if key_event.kind == KeyEventKind::Press
+            && self.composer_submit_keys.is_pressed(key_event)
+            && after.text_with_pending().trim().is_empty()
+            && !self.composer.is_in_paste_burst()
+            && self.current_field().is_some_and(|field| !field.required)
+        {
+            self.go_next_or_submit();
+            return;
+        }
         if before != after {
             self.validation_error = None;
             if let Some(answer) = self.current_answer_mut() {
@@ -1675,7 +1823,7 @@ impl BottomPaneView for McpServerElicitationOverlay {
             self.clear_current_draft();
             return CancellationEvent::Handled;
         }
-        self.dispatch_cancel();
+        self.dismiss(McpServerElicitationAction::Cancel);
         self.done = true;
         CancellationEvent::Handled
     }
@@ -1908,25 +2056,192 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_numeric_form_falls_back() {
+    fn missing_required_property_cannot_be_treated_as_message_only() {
+        for properties in [
+            serde_json::json!({}),
+            serde_json::json!({"other": {"type": "boolean"}}),
+        ] {
+            let request = from_form_request(
+                ThreadId::default(),
+                form_request(
+                    "Required property is missing",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": properties,
+                        "required": ["missing"],
+                    }),
+                    /*meta*/ None,
+                ),
+            );
+
+            assert_eq!(request, None);
+        }
+    }
+
+    #[test]
+    fn numeric_form_validates_exact_bounds_and_submits_typed_answers() {
+        let (tx, mut rx) = test_sender();
+        let thread_id = ThreadId::new();
+        let exact = 9_007_199_254_740_993_i64;
         let request = from_form_request(
-            ThreadId::default(),
+            thread_id,
             form_request(
-                "Pick a number",
+                "Complete the form",
                 serde_json::json!({
                     "type": "object",
                     "properties": {
-                        "count": {
-                            "type": "integer",
-                            "title": "Count",
-                        }
+                        "amount": {"type": "integer", "minimum": exact, "maximum": exact},
+                        "price": {"type": "number", "minimum": 0.5, "maximum": 2.0, "default": 1.5},
+                        "reference": {"type": "integer", "default": exact},
+                        "skip": {"type": "string"},
+                        "tip": {"type": "number"},
+                    },
+                    "required": ["amount"],
+                }),
+                None,
+            ),
+        )
+        .expect("numeric form is supported");
+        let mut overlay = McpServerElicitationOverlay::new(
+            request, tx, /*has_input_focus*/ true, /*enhanced_keys_supported*/ false,
+            /*disable_paste_burst*/ true,
+        );
+        let enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE);
+        for (invalid, expected_error) in [
+            (
+                "9007199254740992",
+                "Enter a value of at least 9007199254740993.",
+            ),
+            (
+                "9007199254740994",
+                "Enter a value of at most 9007199254740993.",
+            ),
+            ("1.5", "Enter a whole number."),
+        ] {
+            overlay.clear_current_draft();
+            overlay.handle_paste(invalid.to_string());
+            overlay.handle_key_event(enter);
+            assert!(rx.try_recv().is_err());
+            assert_eq!(overlay.validation_error.as_deref(), Some(expected_error));
+        }
+        overlay.clear_current_draft();
+        overlay.handle_paste(exact.to_string());
+        overlay.handle_key_event(enter);
+        assert_eq!(overlay.composer.current_text(), "1.5");
+        overlay.handle_key_event(enter);
+        assert_eq!(overlay.composer.current_text(), exact.to_string());
+        overlay.handle_key_event(enter);
+        overlay.handle_key_event(enter);
+        overlay.handle_key_event(enter);
+
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::SubmitThreadOp {
+                thread_id: resolved_thread_id,
+                op: Op::ResolveElicitation {
+                    decision: McpServerElicitationAction::Accept,
+                    content: Some(content),
+                    ..
+                },
+            }) if resolved_thread_id == thread_id && content == serde_json::json!({
+                "amount": exact,
+                "price": 1.5,
+                "reference": exact,
+            })
+        ));
+    }
+
+    #[test]
+    fn numeric_validation_compares_integer_and_fractional_bounds() {
+        let integer: McpElicitationNumberSchema = serde_json::from_value(serde_json::json!({
+            "type": "integer", "minimum": -1.5, "maximum": 2.5,
+        }))
+        .unwrap();
+        assert!(numeric_answer(&integer, "-2").is_err());
+        assert_eq!(
+            numeric_answer(&integer, "-1").unwrap(),
+            serde_json::json!(-1)
+        );
+        assert_eq!(numeric_answer(&integer, "2").unwrap(), serde_json::json!(2));
+        assert!(numeric_answer(&integer, "3").is_err());
+
+        let decimal: McpElicitationNumberSchema = serde_json::from_value(serde_json::json!({
+            "type": "number", "minimum": -2, "maximum": 2,
+        }))
+        .unwrap();
+        assert!(numeric_answer(&decimal, "-2.5").is_err());
+        assert_eq!(
+            numeric_answer(&decimal, "1.5").unwrap(),
+            serde_json::json!(1.5)
+        );
+        assert!(numeric_answer(&decimal, "2.5").is_err());
+    }
+
+    #[test]
+    fn invalid_optional_numeric_default_blocks_submission_after_navigation() {
+        let (tx, mut rx) = test_sender();
+        let request = from_form_request(
+            ThreadId::new(),
+            form_request(
+                "Complete the form",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {
+                        "amount": {"type": "number", "maximum": 0.5, "default": 1},
+                        "skip": {"type": "string"},
                     },
                 }),
-                /*meta*/ None,
+                None,
             ),
+        )
+        .expect("numeric form is supported");
+        let mut overlay = McpServerElicitationOverlay::new(
+            request, tx, /*has_input_focus*/ true, /*enhanced_keys_supported*/ false,
+            /*disable_paste_burst*/ true,
         );
+        overlay.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+        overlay.handle_key_event(KeyCode::Enter.into());
+        assert!(rx.try_recv().is_err());
+        assert_eq!(
+            overlay.validation_error.as_deref(),
+            Some("Enter a value of at most 0.5.")
+        );
+        assert_eq!(overlay.current_idx, 0);
+    }
 
-        assert_eq!(request, None);
+    #[test]
+    fn decline_form_advances_queue() {
+        let (tx, mut rx) = test_sender();
+        let thread_id = ThreadId::new();
+        let form = || {
+            form_request(
+                "Count",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"count": {"type": "integer"}},
+                }),
+                None,
+            )
+        };
+        let first = from_form_request(thread_id, form()).unwrap();
+        let second = McpServerElicitationFormRequest::from_app_server_request(
+            thread_id,
+            request_id("request-2"),
+            &form(),
+        )
+        .unwrap();
+        let mut overlay = McpServerElicitationOverlay::new(
+            first, tx, /*has_input_focus*/ true, /*enhanced_keys_supported*/ false,
+            /*disable_paste_burst*/ true,
+        );
+        overlay.try_consume_mcp_server_elicitation_request(second);
+        overlay.handle_key_event(KeyCode::F(6).into());
+        assert!(matches!(rx.try_recv(), Ok(AppEvent::SubmitThreadOp {
+            thread_id: resolved_thread_id,
+            op: Op::ResolveElicitation { decision: McpServerElicitationAction::Decline, content: None, .. },
+        }) if resolved_thread_id == thread_id));
+        assert!(!overlay.is_complete());
+        assert_eq!(overlay.request.request_id, request_id("request-2"));
     }
 
     #[test]
