@@ -372,7 +372,8 @@ impl ManagedClientStartup {
                     Err(_) => {
                         return Err(StartupOutcomeError::from(anyhow!(
                             "MCP client startup timed out after {startup_timeout:?}"
-                        )));
+                        ))
+                        .with_kind(StartupFailureKind::Timeout));
                     }
                 };
                 if client.protocol_mode() == McpProtocolMode::DiscoverLocalStdio {
@@ -781,6 +782,18 @@ impl AsyncManagedClient {
     }
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) enum StartupFailureKind {
+    #[default]
+    Other,
+    Timeout,
+    EnvironmentResolution,
+    CredentialResolution,
+    ExecutorCredentialResolution,
+    Initialization,
+    ToolCatalog,
+}
+
 #[derive(Debug, Clone, thiserror::Error)]
 pub(crate) enum StartupOutcomeError {
     #[error("MCP startup cancelled")]
@@ -790,6 +803,7 @@ pub(crate) enum StartupOutcomeError {
     #[error("MCP startup failed: {error}")]
     Failed {
         error: String,
+        kind: StartupFailureKind,
         is_authentication_required: bool,
         is_ema_authentication_required: bool,
         shutdown: Option<StartupShutdown>,
@@ -797,6 +811,13 @@ pub(crate) enum StartupOutcomeError {
 }
 
 impl StartupOutcomeError {
+    fn with_kind(mut self, new_kind: StartupFailureKind) -> Self {
+        if let Self::Failed { kind, .. } = &mut self {
+            *kind = new_kind;
+        }
+        self
+    }
+
     pub(crate) async fn wait_for_shutdown(&self) {
         if let Self::Failed {
             shutdown: Some(shutdown),
@@ -820,11 +841,33 @@ impl StartupOutcomeError {
     }
 }
 
+/// Returns a bounded model-facing startup reason while retaining the original local error.
+pub fn model_safe_startup_error(error: &anyhow::Error) -> Option<&'static str> {
+    // Merge-safety anchor: startup diagnostics stay local; only a typed categorical reason crosses the model tool-result boundary.
+    error.downcast_ref::<StartupOutcomeError>().map(|error| match error {
+        StartupOutcomeError::Cancelled => "MCP server startup was cancelled; retry the tool call.",
+        StartupOutcomeError::Failed {
+            is_authentication_required: true,
+            ..
+        } => "MCP server authentication is required; sign in or update credentials.",
+        StartupOutcomeError::Failed { kind, .. } => match kind {
+            StartupFailureKind::Other => "MCP server could not start; check its configuration and local diagnostics.",
+            StartupFailureKind::Timeout => "MCP server startup timed out; check its configuration and retry.",
+            StartupFailureKind::EnvironmentResolution => "MCP server execution environment could not be resolved; check its configuration.",
+            StartupFailureKind::CredentialResolution => "MCP server credentials could not be resolved; check its configuration.",
+            StartupFailureKind::ExecutorCredentialResolution => "MCP server requires executor-side environment credential resolution; update the executor to a version that supports it (host fallback is disabled).",
+            StartupFailureKind::Initialization => "MCP server initialization failed; check its configuration and local diagnostics.",
+            StartupFailureKind::ToolCatalog => "MCP server tool catalog could not be loaded; check its configuration and local diagnostics.",
+        },
+    })
+}
+
 impl From<anyhow::Error> for StartupOutcomeError {
     fn from(error: anyhow::Error) -> Self {
         let is_authentication_required = is_authentication_required_error(&error);
         Self::Failed {
             error: format!("{error:#}"),
+            kind: StartupFailureKind::Other,
             is_authentication_required,
             is_ema_authentication_required: is_authentication_required
                 && (error.downcast_ref::<EmaTokenSourceError>().is_some()
@@ -1185,7 +1228,9 @@ async fn start_server_task(
         started_at,
         &initialize_result,
     );
-    let initialize_result = initialize_result.map_err(StartupOutcomeError::from)?;
+    let initialize_result = initialize_result.map_err(|error| {
+        StartupOutcomeError::from(error).with_kind(StartupFailureKind::Initialization)
+    })?;
     if client.protocol_mode() == McpProtocolMode::DiscoverLocalStdio
         && !initialize_result.protocol_version.has_initialize()
         && let Some(context) = tool_catalog_cache_context.take()
@@ -1266,7 +1311,7 @@ async fn start_server_task(
         initialize_result.instructions.as_deref(),
     )
     .await
-    .map_err(StartupOutcomeError::from)?;
+    .map_err(|error| StartupOutcomeError::from(error).with_kind(StartupFailureKind::ToolCatalog))?;
     let client_tools: Arc<[ToolInfo]> =
         match (codex_apps_tools_cache_context.as_ref(), fetch_ticket) {
             (Some(context), Some(ticket)) if server_disables_tool_catalog_cache => {
@@ -1484,8 +1529,9 @@ pub(crate) async fn make_rmcp_client(
             "executor-owned MCP server `{server_name}` cannot use hosted ChatGPT authentication; configure executor-owned credentials instead"
         )));
     }
-    let resolved_environment =
-        resolved_environment.map_err(|err| StartupOutcomeError::from(anyhow!(err)))?;
+    let resolved_environment = resolved_environment.map_err(|err| {
+        StartupOutcomeError::from(anyhow!(err)).with_kind(StartupFailureKind::EnvironmentResolution)
+    })?;
     let is_local_environment = config.is_local_environment();
     let oauth_credential_name = config.oauth_credential_name(server_name);
     let McpServerConfig { transport, .. } = config;
@@ -1580,7 +1626,14 @@ pub(crate) async fn make_rmcp_client(
                     bearer_token_env_var.as_deref(),
                     server.credential_policy(),
                 )
-                .map_err(StartupOutcomeError::from)?
+                .map_err(|error| {
+                    let kind = if server.credential_policy() == McpCredentialPolicy::ExecutorOnly {
+                        StartupFailureKind::ExecutorCredentialResolution
+                    } else {
+                        StartupFailureKind::CredentialResolution
+                    };
+                    StartupOutcomeError::from(error).with_kind(kind)
+                })?
                 .map(StreamableHttpBearerToken::Resolved);
                 (http_client, token)
             };
@@ -1628,6 +1681,45 @@ mod tests {
         let error = StartupOutcomeError::from(error);
 
         assert!(error.is_authentication_required());
+    }
+
+    #[test]
+    fn model_startup_reason_is_typed_and_keeps_diagnostics_local() {
+        let source = anyhow!("diagnostic-only-marker");
+        let error = StartupOutcomeError::from(source).with_kind(StartupFailureKind::Initialization);
+        let error = anyhow::Error::new(error).context("Could not start MCP server");
+        assert!(format!("{error:#}").contains("diagnostic-only-marker"));
+        assert_eq!(
+            model_safe_startup_error(&error),
+            Some(
+                "MCP server initialization failed; check its configuration and local diagnostics."
+            )
+        );
+
+        let executor_error = StartupOutcomeError::from(anyhow!("private environment name"))
+            .with_kind(StartupFailureKind::ExecutorCredentialResolution);
+        let executor_error = anyhow::Error::new(executor_error);
+        assert!(
+            model_safe_startup_error(&executor_error)
+                .unwrap()
+                .contains("requires executor-side environment credential resolution")
+        );
+        assert!(
+            !model_safe_startup_error(&executor_error)
+                .unwrap()
+                .contains("private")
+        );
+        let cancelled = anyhow::Error::new(StartupOutcomeError::Cancelled);
+        assert_eq!(
+            model_safe_startup_error(&cancelled),
+            Some("MCP server startup was cancelled; retry the tool call.")
+        );
+        let auth = StartupOutcomeError::from(anyhow::Error::new(AuthError::AuthorizationRequired));
+        assert_eq!(
+            model_safe_startup_error(&anyhow::Error::new(auth)),
+            Some("MCP server authentication is required; sign in or update credentials.")
+        );
+        assert_eq!(model_safe_startup_error(&anyhow!("unrelated")), None);
     }
 
     #[test]

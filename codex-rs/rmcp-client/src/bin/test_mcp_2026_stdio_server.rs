@@ -49,6 +49,11 @@ fn main() -> Result<()> {
             | "legacy-reject-and-exit"
             | "legacy-init-first"
             | "legacy-reject-late-initialize"
+            | "legacy-tool-error"
+            | "legacy-tool-success"
+            | "legacy-operational-error"
+            | "legacy-cached-tool-error"
+            | "legacy-cached-init-error"
             | "legacy-late"
             | "legacy-silent"
             | "legacy-versions"
@@ -136,6 +141,28 @@ fn main() -> Result<()> {
                     }),
                 )?;
             }
+            "server/discover"
+                if matches!(
+                    mode.as_str(),
+                    "legacy-tool-error" | "legacy-tool-success" | "legacy-cached-tool-error"
+                ) =>
+            {
+                write_message(
+                    &mut stdout,
+                    json!({"jsonrpc": "2.0", "id": message["id"], "result": {
+                        "isError": mode != "legacy-tool-success",
+                        "content": [{"type": "text", "text": "Unknown method"}]
+                    }}),
+                )?;
+            }
+            "server/discover" if mode == "legacy-operational-error" => {
+                write_message(
+                    &mut stdout,
+                    json!({"jsonrpc": "2.0", "id": message["id"], "error": {
+                        "code": -32603, "message": "discovery operational failure"
+                    }}),
+                )?;
+            }
             "server/discover" if is_legacy => {
                 write_message(
                     &mut stdout,
@@ -174,11 +201,30 @@ fn main() -> Result<()> {
                     }),
                 )?;
             }
-            "initialize" if mode == "legacy-reject-late-initialize" && index != 0 => {
+            "initialize"
+                if matches!(
+                    mode.as_str(),
+                    "legacy-reject-late-initialize"
+                        | "legacy-tool-error"
+                        | "legacy-cached-tool-error"
+                ) && index != 0 =>
+            {
                 write_message(
                     &mut stdout,
                     json!({"jsonrpc": "2.0", "id": message["id"], "error": {
                         "code": -32600, "message": "initialize must be the first request"
+                    }}),
+                )?;
+            }
+            "initialize"
+                if mode == "legacy-cached-init-error"
+                    && std::path::Path::new("fail-initialize").try_exists()? =>
+            {
+                write_message(
+                    &mut stdout,
+                    json!({"jsonrpc": "2.0", "id": message["id"], "error": {
+                        "code": -32603, "message": "controlled initialize failure",
+                        "data": {"diagnostic": "initialization-diagnostic-only-canary"}
                     }}),
                 )?;
             }
@@ -239,6 +285,15 @@ fn main() -> Result<()> {
                 write_message(
                     &mut stdout,
                     json!({"jsonrpc": "2.0", "id": message["id"], "result": result}),
+                )?;
+            }
+            "tools/call" if mode.starts_with("legacy-cached-") => {
+                assert!(initialized);
+                write_message(
+                    &mut stdout,
+                    json!({"jsonrpc": "2.0", "id": message["id"], "result": {
+                        "content": [{"type": "text", "text": "cached legacy echo"}]
+                    }}),
                 )?;
             }
             "tools/call" if is_legacy => {

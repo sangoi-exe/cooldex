@@ -129,6 +129,7 @@ async fn ema_auth_statuses_do_not_wait_for_account_refresh() -> anyhow::Result<(
 async fn status_snapshot_only_downgrades_oauth_and_ema_authentication_failures() {
     let auth_failure = StartupOutcomeError::Failed {
         error: "OAuth refresh token was rejected".to_string(),
+        kind: Default::default(),
         is_authentication_required: true,
         is_ema_authentication_required: false,
         shutdown: None,
@@ -147,6 +148,7 @@ async fn status_snapshot_only_downgrades_oauth_and_ema_authentication_failures()
             McpAuthState::OAuth,
             Some(StartupOutcomeError::Failed {
                 error: "provider temporarily unavailable".to_string(),
+                kind: Default::default(),
                 is_authentication_required: false,
                 is_ema_authentication_required: false,
                 shutdown: None,

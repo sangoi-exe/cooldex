@@ -1715,6 +1715,7 @@ pub const FEATURES: &[FeatureSpec] = &[
         default_enabled: false,
     },
     FeatureSpec {
+        // Merge-safety anchor: cached stdio startup is lazy by default; sharing a live MCP connection is a separate opt-in.
         id: Feature::McpConnectionSharing,
         key: "mcp_connection_sharing",
         stage: Stage::UnderDevelopment,

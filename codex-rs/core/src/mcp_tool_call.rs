@@ -184,13 +184,16 @@ pub(crate) async fn handle_mcp_tool_call(
         Err(error) => {
             let item_metadata =
                 McpToolCallItemMetadata::from_tool_metadata(&server, /*metadata*/ None);
+            let reason = codex_mcp::model_safe_startup_error(&error)
+                .map(|reason| format!("Could not start MCP server `{server}`: {reason}"))
+                .unwrap_or_else(|| format!("{error:#}"));
             let result = notify_mcp_tool_call_skip(
                 sess.as_ref(),
                 turn_context.as_ref(),
                 &call_id,
                 invocation,
                 item_metadata,
-                format!("{error:#}"),
+                reason,
                 /*already_started*/ false,
             )
             .await;

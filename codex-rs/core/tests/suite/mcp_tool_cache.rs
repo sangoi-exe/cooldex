@@ -47,6 +47,7 @@ use core_test_support::skip_if_wine_exec;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::test_env;
 use core_test_support::wait_for_event;
+use core_test_support::wait_for_event_with_timeout;
 use core_test_support::wait_for_mcp_server;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
@@ -400,6 +401,169 @@ async fn cached_stdio_negotiates_sharing_on_first_use(subagent: bool) -> anyhow:
     legacy_sibling.shutdown_and_wait().await?;
     first.shutdown_and_wait().await?;
     second.shutdown_and_wait().await?;
+    fixture.codex.shutdown_and_wait().await?;
+    Ok(())
+}
+
+#[test_case(false; "initialization diagnostic stays local")]
+#[test_case(true; "opted-in legacy discovery error retries")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cached_stdio_first_use_handles_startup_failures(legacy_retry: bool) -> anyhow::Result<()> {
+    skip_if_no_network!(Ok(()));
+    core_test_support::skip_if_remote!(Ok(()), "the stdio fixture runs on the host");
+    skip_if_wine_exec!(Ok(()), "requires the native stdio server");
+
+    const CANARY: &str = "initialization-diagnostic-only-canary";
+    const CALL_ID: &str = "cached-first-call";
+    let responses_server = responses::start_mock_server().await;
+    let command = codex_utils_cargo_bin::cargo_bin("test_mcp_2026_stdio_server")?;
+    let mode = if legacy_retry {
+        "legacy-cached-tool-error"
+    } else {
+        "legacy-cached-init-error"
+    };
+    let fixture = test_codex()
+        .with_model_info_override("gpt-5.4", |model| model.supports_search_tool = false)
+        .with_config(move |config| {
+            config.features.disable(Feature::Mcp20260728).unwrap();
+            config
+                .features
+                .disable(Feature::McpConnectionSharing)
+                .unwrap();
+            config.permissions.approval_policy = Constrained::allow_any(AskForApproval::Never);
+            config
+                .permissions
+                .set_permission_profile(PermissionProfile::Disabled)
+                .unwrap();
+            config
+                .mcp_servers
+                .set(
+                    serde_json::from_value(json!({
+                        "cached_rmcp": {
+                            "command": command,
+                            "args": [mode],
+                            "cwd": config.cwd,
+                            "enabled_tools": ["echo"]
+                        }
+                    }))
+                    .unwrap(),
+                )
+                .unwrap();
+        })
+        .build_with_auto_env(&responses_server)
+        .await?;
+    wait_for_mcp_server(&fixture.codex, SERVER_NAME).await?;
+    let mut config = fixture.config.clone();
+    if legacy_retry {
+        config.features.enable(Feature::McpConnectionSharing)?;
+    } else {
+        std::fs::write(fixture.config.cwd.join("fail-initialize"), [])?;
+    }
+    let warm = fixture
+        .thread_manager
+        .start_thread(StartThreadOptions::new(config))
+        .await?
+        .thread;
+    let declaration = mount_sse_once(&responses_server, responses::sse_completed("declare")).await;
+    warm.start_or_steer_turn(user_turn("Do not call the echo tool yet."))
+        .await?;
+    wait_for_event(&warm, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    assert!(
+        declaration
+            .single_request()
+            .tool_by_name(NAMESPACE, "echo")
+            .is_some()
+    );
+    let (warm_config, _) = warm.current_mcp_config_and_runtime_context().await;
+    assert_eq!(
+        warm.mcp_connection_statuses(&warm_config)
+            .await
+            .get(SERVER_NAME),
+        Some(&McpServerConnectionStatus::NotStarted),
+    );
+
+    let call = mount_sse_once(
+        &responses_server,
+        responses::sse(vec![
+            responses::ev_response_created("first-call"),
+            responses::ev_function_call_with_namespace(CALL_ID, NAMESPACE, "echo", "{}"),
+            responses::ev_completed("first-call"),
+        ]),
+    )
+    .await;
+    let completion = mount_sse_once(
+        &responses_server,
+        responses::sse(vec![
+            responses::ev_response_created("first-call-done"),
+            responses::ev_assistant_message("done", "done"),
+            responses::ev_completed("first-call-done"),
+        ]),
+    )
+    .await;
+    warm.start_or_steer_turn(user_turn("Call the echo tool."))
+        .await?;
+    let mut startup_status = None;
+    let mut tool_result = None;
+    let mut turn_complete = false;
+    wait_for_event_with_timeout(
+        &warm,
+        |event| {
+            if let EventMsg::McpStartupUpdate(update) = event
+                && update.server == SERVER_NAME
+                && !matches!(update.status, McpStartupStatus::Starting)
+            {
+                startup_status = Some(update.status.clone());
+            }
+            if let EventMsg::McpToolCallEnd(end) = event
+                && end.call_id == CALL_ID
+            {
+                tool_result = Some(format!("{:?}", end.result));
+            }
+            turn_complete |= matches!(event, EventMsg::TurnComplete(_));
+            startup_status.is_some() && tool_result.is_some() && turn_complete
+        },
+        Duration::from_secs(15),
+    )
+    .await;
+    assert!(
+        call.single_request()
+            .tool_by_name(NAMESPACE, "echo")
+            .is_some()
+    );
+    let output = completion
+        .single_request()
+        .function_call_output(CALL_ID)
+        .to_string();
+    let event_result = tool_result.expect("first call should publish a tool result");
+    if legacy_retry {
+        assert!(matches!(startup_status, Some(McpStartupStatus::Ready)));
+        assert!(output.contains("cached legacy echo"), "{output}");
+        assert!(
+            event_result.contains("cached legacy echo"),
+            "{event_result}"
+        );
+    } else {
+        assert!(
+            matches!(startup_status, Some(McpStartupStatus::Failed { error, .. }) if error.contains(CANARY))
+        );
+        assert!(
+            output.contains("MCP server initialization failed"),
+            "{output}"
+        );
+        assert!(
+            event_result.contains("MCP server initialization failed"),
+            "{event_result}"
+        );
+        assert!(!event_result.contains(CANARY), "{event_result}");
+        assert!(
+            !completion
+                .single_request()
+                .body_json()
+                .to_string()
+                .contains(CANARY)
+        );
+    }
+    warm.shutdown_and_wait().await?;
     fixture.codex.shutdown_and_wait().await?;
     Ok(())
 }
@@ -842,7 +1006,9 @@ async fn cached_stdio_startup_is_lazy_by_default_and_eager_when_required_or_disa
     );
 
     let mut eager_config = fixture.config.clone();
-    eager_config.features.disable(Feature::McpLazyStdioStartup)?;
+    eager_config
+        .features
+        .disable(Feature::McpLazyStdioStartup)?;
     let NewThread {
         thread: eager_thread,
         ..

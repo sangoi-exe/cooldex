@@ -8,7 +8,9 @@ use std::time::Duration;
 
 use futures::FutureExt;
 use rmcp::model::ClientRequest;
+use rmcp::model::DiscoverRequestMethod;
 use rmcp::model::ErrorCode;
+use rmcp::model::ErrorData;
 use rmcp::model::JsonRpcMessage;
 use rmcp::model::RequestId;
 use rmcp::model::ServerResult;
@@ -104,6 +106,19 @@ impl Discovery {
         // protocol error can be classified as a discovery reply without an ID.
         if matches_probe || (idless && (!legacy || modern)) {
             self.probe_id = None;
+            // Merge-safety anchor: only the correlated discovery tool-error response uses the legacy retry; unrelated or successful results retain their normal behavior.
+            if matches_probe
+                && !matches!(self.outcome, Some(DiscoveryOutcome::Reply))
+                && let JsonRpcMessage::Response(response) = reply
+                && matches!(&response.result, ServerResult::CallToolResult(result) if result.is_error == Some(true))
+            {
+                *message = Some(JsonRpcMessage::error(
+                    ErrorData::method_not_found::<DiscoverRequestMethod>(),
+                    Some(response.id.clone()),
+                ));
+                self.outcome = Some(DiscoveryOutcome::RetryLegacy);
+                return legacy;
+            }
             if legacy {
                 // Auto sent initialize before receiving the reply to its earlier probe.
                 if !modern && matches!(reply, JsonRpcMessage::Error(_)) {
@@ -292,5 +307,58 @@ impl Transport<RoleClient> for LocalStdioTransport {
             Ok(status) => status.map(|_| ()),
             Err(_) => child.kill().await,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn tool_reply(id: i64, is_error: bool) -> Option<RxJsonRpcMessage<RoleClient>> {
+        Some(
+            serde_json::from_value(json!({
+                "jsonrpc": "2.0", "id": id,
+                "result": {"isError": is_error, "content": [{"type": "text", "text": "result"}]}
+            }))
+            .expect("tool reply"),
+        )
+    }
+
+    #[test]
+    fn only_correlated_discovery_tool_errors_trigger_legacy_retry() {
+        for legacy in [false, true] {
+            let mut discovery = Discovery {
+                finished: None,
+                outcome: None,
+                retry_at: None,
+                probe_id: Some(RequestId::Number(1)),
+                initialize_id: legacy.then_some(RequestId::Number(2)),
+            };
+            let mut unrelated = tool_reply(3, true);
+            assert!(discovery.handle_reply(&mut unrelated));
+            assert!(discovery.outcome.is_none());
+            let mut error = tool_reply(1, true);
+            assert_eq!(discovery.handle_reply(&mut error), legacy);
+            assert!(matches!(
+                discovery.outcome,
+                Some(DiscoveryOutcome::RetryLegacy)
+            ));
+            assert!(
+                matches!(error, Some(JsonRpcMessage::Error(error)) if error.error.code == ErrorCode::METHOD_NOT_FOUND)
+            );
+        }
+
+        let mut discovery = Discovery {
+            finished: None,
+            outcome: None,
+            retry_at: None,
+            probe_id: Some(RequestId::Number(1)),
+            initialize_id: None,
+        };
+        let mut success = tool_reply(1, false);
+        assert!(!discovery.handle_reply(&mut success));
+        assert!(discovery.outcome.is_none());
+        assert!(matches!(success, Some(JsonRpcMessage::Response(_))));
     }
 }

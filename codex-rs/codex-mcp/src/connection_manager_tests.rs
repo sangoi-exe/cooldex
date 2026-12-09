@@ -675,6 +675,7 @@ async fn connection_statuses_observe_clients_without_starting_them() {
             "failed",
             StartupOutcomeError::Failed {
                 error: "broken".to_string(),
+                kind: Default::default(),
                 is_authentication_required: false,
                 is_ema_authentication_required: false,
                 shutdown: None,
@@ -684,6 +685,7 @@ async fn connection_statuses_observe_clients_without_starting_them() {
             "auth",
             StartupOutcomeError::Failed {
                 error: "login".to_string(),
+                kind: Default::default(),
                 is_authentication_required: true,
                 is_ema_authentication_required: false,
                 shutdown: None,
@@ -760,6 +762,7 @@ async fn connection_statuses_follow_latest_reconnect_outcome() {
                 match attempt {
                     0 | 1 => Err(StartupOutcomeError::Failed {
                         error: "retry failed".to_string(),
+                        kind: Default::default(),
                         is_authentication_required: attempt == 0,
                         is_ema_authentication_required: false,
                         shutdown: None,
@@ -931,6 +934,7 @@ fn create_test_manager_with_failed_apps_startup(
 ) -> McpConnectionSet {
     let client: ManagedClientFuture = futures::future::ready(Err(StartupOutcomeError::Failed {
         error: "startup failed".to_string(),
+        kind: Default::default(),
         is_authentication_required: false,
         is_ema_authentication_required: false,
         shutdown: None,
@@ -3348,6 +3352,7 @@ async fn stable_catalog_revisions_ignore_terminal_optional_server_failures() {
     failed.client = futures::future::ready::<Result<ManagedClient, StartupOutcomeError>>(Err(
         StartupOutcomeError::Failed {
             error: "optional startup failed".to_string(),
+            kind: Default::default(),
             is_authentication_required: false,
             is_ema_authentication_required: false,
             shutdown: None,
@@ -3671,7 +3676,10 @@ async fn capture_binding_retains_cached_tools_that_expire_while_waiting_for_anot
     assert!(futures::poll!(&mut binding).is_pending());
     started_b.await.expect("server B startup should begin");
     assert!(manager.servers["server_a"].connection.startup_is_dormant());
-    assert_eq!(manager.deferred_server_names(), vec!["server_a".to_string()]);
+    assert_eq!(
+        manager.deferred_server_names(),
+        vec!["server_a".to_string()]
+    );
 
     // Expire A's catalog while capture is waiting for B's required startup.
     tokio::time::advance(Duration::from_secs(/*secs*/ 2)).await;
@@ -4321,6 +4329,7 @@ async fn list_all_tools_uses_shared_codex_apps_cache_when_client_startup_fails()
     let failed_client = futures::future::ready::<Result<ManagedClient, StartupOutcomeError>>(Err(
         StartupOutcomeError::Failed {
             error: "startup failed".to_string(),
+            kind: Default::default(),
             is_authentication_required: false,
             is_ema_authentication_required: false,
             shutdown: None,
@@ -4483,6 +4492,7 @@ async fn later_tool_list_retries_after_failed_reconnect_and_keeps_cached_tools()
             let result = if attempt < 2 {
                 Err(StartupOutcomeError::Failed {
                     error: "recreated startup failed".to_string(),
+                    kind: Default::default(),
                     is_authentication_required: false,
                     is_ema_authentication_required: false,
                     shutdown: None,
@@ -4527,7 +4537,9 @@ async fn later_tool_list_retries_after_failed_reconnect_and_keeps_cached_tools()
         .err()
         .expect("cached call must preserve the startup failure");
     let error = format!("{error:#}");
-    assert!(error.contains(&format!("Could not start MCP server `{CODEX_APPS_MCP_SERVER_NAME}`")));
+    assert!(error.contains(&format!(
+        "Could not start MCP server `{CODEX_APPS_MCP_SERVER_NAME}`"
+    )));
     assert!(error.contains("startup failed"));
     assert_eq!(attempts.load(Ordering::SeqCst), 1);
 
@@ -5292,6 +5304,7 @@ fn mcp_init_error_display_prompts_for_login_when_auth_required() {
         anyhow::anyhow!("Auth required for server").into(),
         StartupOutcomeError::Failed {
             error: "OAuth refresh token was rejected: invalid_grant".to_string(),
+            kind: Default::default(),
             is_authentication_required: true,
             is_ema_authentication_required: false,
             shutdown: None,
@@ -5325,6 +5338,7 @@ fn mcp_init_error_display_identifies_oauth_reauthentication() {
     let server_name = "example";
     let error = StartupOutcomeError::Failed {
         error: "authorization required: Bearer error=\"invalid_token\"".to_string(),
+        kind: Default::default(),
         is_authentication_required: true,
         is_ema_authentication_required: false,
         shutdown: None,
@@ -5390,6 +5404,7 @@ fn mcp_startup_failure_reason_requires_existing_oauth_and_auth_failure() {
     ] {
         let error = StartupOutcomeError::Failed {
             error: "startup failed".to_string(),
+            kind: Default::default(),
             is_authentication_required,
             is_ema_authentication_required: false,
             shutdown: None,
@@ -6324,6 +6339,7 @@ async fn reconciliation_retries_non_oauth_authentication_failures() {
             .expect("test server has one connection owner");
     connection.client.client = futures::future::ready(Err(StartupOutcomeError::Failed {
         error: "bearer token rejected".to_string(),
+        kind: Default::default(),
         is_authentication_required: true,
         is_ema_authentication_required: false,
         shutdown: None,
