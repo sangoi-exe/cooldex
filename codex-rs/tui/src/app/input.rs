@@ -121,9 +121,13 @@ impl App {
             self.handle_clipboard_key_action(tui, action);
             return None;
         }
-        // Merge-safety anchor: a foreground inline popup handles its own keys before editor chords.
+        // Merge-safety anchor: a foreground inline popup handles its own keys before editor chords, except restricted editing and pending-chord Escape.
         if self.overlay.is_none()
             && !self.reconnect.offline
+            && !self.should_handle_unavailable_thread_key(key_event)
+            && !(self.key_chord_matcher.is_pending()
+                && key_event.code == KeyCode::Esc
+                && key_event.modifiers.is_empty())
             && self
                 .chat_widget
                 .inline_popup_owns_physical_key_event(key_event)

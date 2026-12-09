@@ -10,7 +10,9 @@ async fn inline_popup_navigation_precedes_editor_chord_at_app_dispatch() -> Resu
     let config = toml::from_str(r#"editor.move_line_start = ["ctrl-up h", "alt-v h"]"#)?;
     app.keymap = RuntimeKeymap::from_config(&config).expect("valid editor chords");
     app.chat_widget.apply_keymap_update(config, &app.keymap);
-    app.chat_widget.handle_paste("/".to_string());
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste("/".to_string()))
+        .await?;
     assert!(!app.chat_widget.no_modal_or_popup_active());
 
     let selected_row = |app: &App| {
@@ -22,7 +24,6 @@ async fn inline_popup_navigation_precedes_editor_chord_at_app_dispatch() -> Resu
             .expect("selected slash command row")
             .to_string()
     };
-    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
     let ctrl_up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
     let before = selected_row(&app);
     app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(ctrl_up))
@@ -39,6 +40,29 @@ async fn inline_popup_navigation_precedes_editor_chord_at_app_dispatch() -> Resu
         .await?;
     assert_ne!(selected_row(&app), before);
     assert!(!app.key_chord_matcher.is_pending());
+
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(alt_v))
+        .await?;
+    assert!(app.key_chord_matcher.is_pending());
+    let before = selected_row(&app);
+    for kind in [KeyEventKind::Repeat, KeyEventKind::Release] {
+        let mut escape = KeyEvent::from(KeyCode::Esc);
+        escape.kind = kind;
+        app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(escape))
+            .await?;
+        assert!(app.key_chord_matcher.is_pending());
+        assert_eq!(selected_row(&app), before);
+    }
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+        .await?;
+    assert!(!app.key_chord_matcher.is_pending());
+    assert_eq!(selected_row(&app), before);
+    assert!(!app.chat_widget.no_modal_or_popup_active());
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Esc.into()))
+        .await?;
+    assert!(app.chat_widget.no_modal_or_popup_active());
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste("m".to_string()))
+        .await?;
     assert!(
         app.chat_widget
             .inline_popup_owns_physical_key_event(ctrl_up)
@@ -50,6 +74,54 @@ async fn inline_popup_navigation_precedes_editor_chord_at_app_dispatch() -> Resu
         !app.chat_widget
             .inline_popup_owns_physical_key_event(ctrl_up)
     );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn replay_only_editor_chord_takes_precedence_over_retained_popup() -> Result<()> {
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let id = ThreadId::new();
+    app.active_thread_id = Some(id);
+    app.primary_thread_id = Some(id);
+    app.app_server_target = AppServerTarget::Remote {
+        endpoint: crate::resolve_remote_addr("ws://127.0.0.1:1")?,
+    };
+    app.chat_widget
+        .handle_thread_session(crate::app::tests::test_thread_session(
+            id,
+            app.config.cwd.to_path_buf(),
+        ));
+    app.ensure_thread_channel(id).mark_replay_only();
+    app.chat_widget.pause_unavailable_thread();
+    assert!(!app.reconnect.offline);
+    assert!(app.thread_unavailable(id));
+
+    let config = toml::from_str(r#"editor.move_line_start = "ctrl-up h""#)?;
+    app.keymap = RuntimeKeymap::from_config(&config).expect("valid editor chord");
+    app.chat_widget.apply_keymap_update(config, &app.keymap);
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste("/model".to_string()))
+        .await?;
+    assert!(!app.chat_widget.no_modal_or_popup_active());
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "/model");
+
+    let ctrl_up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(ctrl_up))
+        .await?;
+    assert!(app.key_chord_matcher.is_pending());
+    app.handle_tui_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyCode::Char('h').into()),
+    )
+    .await?;
+    assert!(!app.key_chord_matcher.is_pending());
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "/model");
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste("x".to_string()))
+        .await?;
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "x/model");
     server.shutdown().await?;
     Ok(())
 }
