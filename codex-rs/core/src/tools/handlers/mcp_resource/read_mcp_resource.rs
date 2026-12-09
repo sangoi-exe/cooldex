@@ -17,6 +17,7 @@ use super::ResourceOperation;
 use super::ensure_model_can_access_mcp_server;
 use super::resource_arguments;
 use super::resource_environments;
+use super::resource_operation_error;
 use super::run_resource_operation;
 
 pub struct ReadMcpResourceHandler {
@@ -79,9 +80,7 @@ impl ReadMcpResourceHandler {
             let result = mcp
                 .read_resource(&server, ReadResourceRequestParams::new(uri.clone()))
                 .await
-                .map_err(|err| {
-                    FunctionCallError::RespondToModel(format!("resources/read failed: {err:#}"))
-                })?;
+                .map_err(|err| resource_operation_error("resources/read", err))?;
 
             Ok(ReadResourcePayload {
                 server,

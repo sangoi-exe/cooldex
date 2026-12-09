@@ -47,6 +47,14 @@ pub use list_mcp_resource_templates::ListMcpResourceTemplatesHandler;
 pub use list_mcp_resources::ListMcpResourcesHandler;
 pub use read_mcp_resource::ReadMcpResourceHandler;
 
+fn resource_operation_error(operation: &str, error: anyhow::Error) -> FunctionCallError {
+    // Merge-safety anchor: named-resource startup diagnostics remain local while only their typed safe reason reaches tool output and history.
+    let reason = codex_mcp::model_safe_startup_error(&error)
+        .map(str::to_owned)
+        .unwrap_or_else(|| format!("{error:#}"));
+    FunctionCallError::RespondToModel(format!("{operation} failed: {reason}"))
+}
+
 fn model_can_access_mcp_server(turn: &TurnContext, server: &str) -> bool {
     turn.config.orchestrator_mcp_enabled || server != CODEX_APPS_MCP_SERVER_NAME
 }

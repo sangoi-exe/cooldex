@@ -184,6 +184,7 @@ pub(crate) async fn handle_mcp_tool_call(
         Err(error) => {
             let item_metadata =
                 McpToolCallItemMetadata::from_tool_metadata(&server, /*metadata*/ None);
+            // Merge-safety anchor: model-visible tool failures carry only the typed safe startup reason, not local server diagnostics.
             let reason = codex_mcp::model_safe_startup_error(&error)
                 .map(|reason| format!("Could not start MCP server `{server}`: {reason}"))
                 .unwrap_or_else(|| format!("{error:#}"));

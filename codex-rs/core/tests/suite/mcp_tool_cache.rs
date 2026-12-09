@@ -22,6 +22,8 @@ use codex_extension_api::McpServerContributionContext;
 use codex_extension_api::McpServerContributor;
 use codex_features::Feature;
 use codex_mcp::CODEX_APPS_MCP_SERVER_NAME;
+use codex_protocol::items::McpToolCallStatus;
+use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::McpServerConnectionStatus;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
@@ -405,10 +407,16 @@ async fn cached_stdio_negotiates_sharing_on_first_use(subagent: bool) -> anyhow:
     Ok(())
 }
 
-#[test_case(false; "initialization diagnostic stays local")]
-#[test_case(true; "opted-in legacy discovery error retries")]
+#[test_case(false, None; "initialization diagnostic stays local")]
+#[test_case(true, None; "opted-in legacy discovery error retries")]
+#[test_case(false, Some("list_mcp_resources"); "named resource list initialization diagnostic stays local")]
+#[test_case(false, Some("list_mcp_resource_templates"); "named template list initialization diagnostic stays local")]
+#[test_case(false, Some("read_mcp_resource"); "named resource read initialization diagnostic stays local")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cached_stdio_first_use_handles_startup_failures(legacy_retry: bool) -> anyhow::Result<()> {
+async fn cached_stdio_first_use_handles_startup_failures(
+    legacy_retry: bool,
+    resource_tool: Option<&str>,
+) -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
     core_test_support::skip_if_remote!(Ok(()), "the stdio fixture runs on the host");
     skip_if_wine_exec!(Ok(()), "requires the native stdio server");
@@ -482,11 +490,21 @@ async fn cached_stdio_first_use_handles_startup_failures(legacy_retry: bool) -> 
         Some(&McpServerConnectionStatus::NotStarted),
     );
 
+    let call_event = if let Some(tool) = resource_tool {
+        let arguments = if tool == "read_mcp_resource" {
+            json!({"server": SERVER_NAME, "uri": "memo://test/example"})
+        } else {
+            json!({"server": SERVER_NAME})
+        };
+        responses::ev_function_call(CALL_ID, tool, &arguments.to_string())
+    } else {
+        responses::ev_function_call_with_namespace(CALL_ID, NAMESPACE, "echo", "{}")
+    };
     let call = mount_sse_once(
         &responses_server,
         responses::sse(vec![
             responses::ev_response_created("first-call"),
-            responses::ev_function_call_with_namespace(CALL_ID, NAMESPACE, "echo", "{}"),
+            call_event,
             responses::ev_completed("first-call"),
         ]),
     )
@@ -500,10 +518,15 @@ async fn cached_stdio_first_use_handles_startup_failures(legacy_retry: bool) -> 
         ]),
     )
     .await;
-    warm.start_or_steer_turn(user_turn("Call the echo tool."))
-        .await?;
+    let prompt = if resource_tool.is_some() {
+        "Call the named resource tool."
+    } else {
+        "Call the echo tool."
+    };
+    warm.start_or_steer_turn(user_turn(prompt)).await?;
     let mut startup_status = None;
     let mut tool_result = None;
+    let mut resource_item = None;
     let mut turn_complete = false;
     wait_for_event_with_timeout(
         &warm,
@@ -519,8 +542,19 @@ async fn cached_stdio_first_use_handles_startup_failures(legacy_retry: bool) -> 
             {
                 tool_result = Some(format!("{:?}", end.result));
             }
+            if let EventMsg::ItemCompleted(event) = event
+                && let TurnItem::McpToolCall(item) = &event.item
+                && item.id == CALL_ID
+            {
+                resource_item = Some(item.clone());
+            }
             turn_complete |= matches!(event, EventMsg::TurnComplete(_));
-            startup_status.is_some() && tool_result.is_some() && turn_complete
+            let call_finished = if resource_tool.is_some() {
+                resource_item.is_some()
+            } else {
+                tool_result.is_some()
+            };
+            startup_status.is_some() && call_finished && turn_complete
         },
         Duration::from_secs(15),
     )
@@ -534,8 +568,50 @@ async fn cached_stdio_first_use_handles_startup_failures(legacy_retry: bool) -> 
         .single_request()
         .function_call_output(CALL_ID)
         .to_string();
-    let event_result = tool_result.expect("first call should publish a tool result");
-    if legacy_retry {
+    if let Some(tool) = resource_tool {
+        assert!(
+            call.single_request().body_json()["tools"]
+                .as_array()
+                .is_some_and(|tools| tools.iter().any(|entry| entry["name"] == tool))
+        );
+        assert!(
+            matches!(startup_status, Some(McpStartupStatus::Failed { error, .. }) if error.contains(CANARY))
+        );
+        let prefix = match tool {
+            "list_mcp_resources" => "resources/list",
+            "list_mcp_resource_templates" => "resources/templates/list",
+            "read_mcp_resource" => "resources/read",
+            _ => unreachable!("known resource test operation"),
+        };
+        let expected = format!(
+            "{prefix} failed: MCP server initialization failed; check its configuration and local diagnostics."
+        );
+        let item = resource_item.expect("named resource call should publish a completed item");
+        assert_eq!(item.status, McpToolCallStatus::Failed);
+        assert_eq!(item.server, SERVER_NAME);
+        assert_eq!(item.tool, tool);
+        assert!(item.result.is_none());
+        assert_eq!(
+            item.error.as_ref().map(|error| error.message.as_str()),
+            Some(expected.as_str())
+        );
+        assert!(!format!("{item:?}").contains(CANARY), "{item:?}");
+        assert_eq!(
+            completion
+                .single_request()
+                .function_call_output_text(CALL_ID),
+            Some(expected)
+        );
+        assert!(!output.contains(CANARY), "{output}");
+        assert!(
+            !completion
+                .single_request()
+                .body_json()
+                .to_string()
+                .contains(CANARY)
+        );
+    } else if legacy_retry {
+        let event_result = tool_result.expect("first call should publish a tool result");
         assert!(matches!(startup_status, Some(McpStartupStatus::Ready)));
         assert!(output.contains("cached legacy echo"), "{output}");
         assert!(
@@ -543,6 +619,7 @@ async fn cached_stdio_first_use_handles_startup_failures(legacy_retry: bool) -> 
             "{event_result}"
         );
     } else {
+        let event_result = tool_result.expect("first call should publish a tool result");
         assert!(
             matches!(startup_status, Some(McpStartupStatus::Failed { error, .. }) if error.contains(CANARY))
         );

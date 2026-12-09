@@ -15,6 +15,7 @@ use super::ResourceOperation;
 use super::model_can_access_mcp_server;
 use super::resource_arguments;
 use super::resource_environments;
+use super::resource_operation_error;
 use super::run_resource_operation;
 
 pub struct ListMcpResourceTemplatesHandler {
@@ -77,11 +78,7 @@ impl ListMcpResourceTemplatesHandler {
                 let result = mcp
                     .list_resource_templates(&server_name, params)
                     .await
-                    .map_err(|err| {
-                        FunctionCallError::RespondToModel(format!(
-                            "resources/templates/list failed: {err:#}"
-                        ))
-                    })?;
+                    .map_err(|err| resource_operation_error("resources/templates/list", err))?;
                 Ok(ListResourceTemplatesPayload::from_single_server(
                     server_name,
                     result,

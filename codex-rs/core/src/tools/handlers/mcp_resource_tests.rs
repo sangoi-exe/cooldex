@@ -3,6 +3,20 @@ use pretty_assertions::assert_eq;
 use rmcp::model::ResourceContents;
 use serde_json::json;
 
+#[test]
+fn non_startup_resource_error_keeps_the_operation_and_cause() {
+    let error = anyhow::anyhow!("resource not found").context("could not read memo://missing");
+    let FunctionCallError::RespondToModel(message) =
+        resource_operation_error("resources/read", error)
+    else {
+        panic!("a resource error must reach the model");
+    };
+    assert_eq!(
+        message,
+        "resources/read failed: could not read memo://missing: resource not found"
+    );
+}
+
 fn resource(uri: &str, name: &str) -> Resource {
     Resource::new(uri, name)
 }
