@@ -455,6 +455,16 @@ impl ListKeymap {
         self.chord_hints
             .primary_hint(action_id, self.bindings_for(action))
     }
+
+    pub(crate) fn first_matching_hint(
+        &self,
+        action: ListAction,
+        matches: impl FnMut(ShortcutHint) -> bool,
+    ) -> Option<ShortcutHint> {
+        let action_id = keymap_action_id(KeymapContext::List.config_name(), action.config_name())?;
+        self.chord_hints
+            .first_matching_hint(action_id, self.bindings_for(action), matches)
+    }
 }
 
 /// Task-management shortcuts specific to the agents dashboard.

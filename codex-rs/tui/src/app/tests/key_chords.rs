@@ -379,6 +379,211 @@ async fn mcp_select_form_f6_conflicts_do_not_change_other_lists() -> Result<()> 
 }
 
 #[tokio::test]
+async fn mcp_select_form_cancel_decline_and_submit_are_distinct() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let mut take_resolutions = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                AppEvent::SubmitThreadOp {
+                    thread_id,
+                    op:
+                        Op::ResolveElicitation {
+                            request_id,
+                            decision,
+                            content,
+                            ..
+                        },
+                } => Some((thread_id, request_id, decision, content)),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    let thread_id = ThreadId::new();
+    let config: TuiKeymap = toml::from_str("[list]\naccept = 'f6'\ncancel = 'enter'")?;
+    let runtime = RuntimeKeymap::from_config(&config).expect("valid list bindings");
+    app.chat_widget.apply_keymap_update(config, &runtime);
+    app.keymap = runtime;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let schema = serde_json::json!({
+        "type": "object", "properties": {"enabled": {"type": "boolean"}},
+        "required": ["enabled"],
+    });
+
+    for (request_id, key, expected_action, expected_content) in [
+        (
+            51,
+            KeyCode::Enter.into(),
+            McpServerElicitationAction::Cancel,
+            None,
+        ),
+        (
+            52,
+            KeyCode::F(6).into(),
+            McpServerElicitationAction::Decline,
+            None,
+        ),
+        (
+            53,
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+            McpServerElicitationAction::Accept,
+            Some(serde_json::json!({"enabled": true})),
+        ),
+    ] {
+        open_test_mcp_form(&mut app, thread_id, request_id, schema.clone());
+        let screen = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+        assert!(screen.contains("⌥enter to submit"), "{screen}");
+        assert!(screen.contains("f6 to decline"), "{screen}");
+        press(&mut app, &mut tui, &mut server, key).await?;
+        assert_eq!(
+            take_resolutions(),
+            vec![(
+                thread_id,
+                AppServerRequestId::Integer(request_id),
+                expected_action,
+                expected_content
+            )]
+        );
+    }
+
+    let choices: Vec<_> = (0..12).map(|index| format!("option-{index}")).collect();
+    open_test_mcp_form(
+        &mut app,
+        thread_id,
+        54,
+        serde_json::json!({
+            "type": "object", "properties": {"choice": {"type": "string", "enum": choices}},
+        }),
+    );
+    let screen = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    assert!(screen.contains("⌥enter to submit"), "{screen}");
+    press(&mut app, &mut tui, &mut server, KeyCode::Backspace.into()).await?;
+    press(
+        &mut app,
+        &mut tui,
+        &mut server,
+        KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+    )
+    .await?;
+    assert_eq!(
+        take_resolutions(),
+        vec![(
+            thread_id,
+            AppServerRequestId::Integer(54),
+            McpServerElicitationAction::Accept,
+            Some(serde_json::json!({}))
+        )]
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_select_form_prefers_reachable_configured_accept_chord() -> Result<()> {
+    let (mut app, mut events, _) = make_test_app_with_channels().await;
+    let thread_id = ThreadId::new();
+    let config: TuiKeymap =
+        toml::from_str("[list]\naccept = ['f6', 'ctrl-x enter']\ncancel = 'enter'")?;
+    let runtime = RuntimeKeymap::from_config(&config).expect("valid list bindings");
+    app.chat_widget.apply_keymap_update(config, &runtime);
+    app.keymap = runtime;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    open_test_mcp_form(
+        &mut app,
+        thread_id,
+        55,
+        serde_json::json!({
+            "type": "object", "properties": {"enabled": {"type": "boolean"}},
+            "required": ["enabled"],
+        }),
+    );
+    let screen = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    assert!(screen.contains("⌃x enter to submit"), "{screen}");
+    assert!(!screen.contains("⌥enter to submit"), "{screen}");
+    press(&mut app, &mut tui, &mut server, ctrl('x')).await?;
+    assert!(app.key_chord_matcher.is_pending());
+    press(&mut app, &mut tui, &mut server, KeyCode::Enter.into()).await?;
+    assert!(!app.key_chord_matcher.is_pending());
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+            AppEvent::SubmitThreadOp {
+                thread_id: resolved_thread_id,
+                op: Op::ResolveElicitation {
+                    request_id: AppServerRequestId::Integer(55),
+                    decision: McpServerElicitationAction::Accept, content: Some(content), ..
+                },
+            } if resolved_thread_id == thread_id && content == serde_json::json!({"enabled": true})
+        ))
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn mcp_select_form_submit_hint_yields_to_list_actions_and_chord_prefixes() -> Result<()> {
+    for (config, expected_hint, navigation, submit) in [
+        (
+            "[list]\naccept = 'f6'\nmove_down = 'enter j'",
+            "⌥enter to submit",
+            vec![KeyCode::Enter.into(), KeyCode::Char('j').into()],
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT),
+        ),
+        (
+            "[list]\naccept = ['f6', 'f10']\ncancel = 'enter'\nmove_down = 'alt-enter'",
+            "f10 to submit",
+            vec![KeyEvent::new(KeyCode::Enter, KeyModifiers::ALT)],
+            KeyCode::F(10).into(),
+        ),
+    ] {
+        let (mut app, mut events, _) = make_test_app_with_channels().await;
+        let thread_id = ThreadId::new();
+        let config: TuiKeymap = toml::from_str(config)?;
+        let runtime = RuntimeKeymap::from_config(&config).expect("valid list bindings");
+        app.chat_widget.apply_keymap_update(config, &runtime);
+        app.keymap = runtime;
+        let mut server = start_config_write_test_app_server(&app).await?;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        open_test_mcp_form(
+            &mut app,
+            thread_id,
+            56,
+            serde_json::json!({
+                "type": "object", "properties": {"enabled": {"type": "boolean"}},
+                "required": ["enabled"],
+            }),
+        );
+        let screen = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+        assert!(screen.contains(expected_hint), "{screen}");
+        for (index, key) in navigation.iter().enumerate() {
+            press(&mut app, &mut tui, &mut server, *key).await?;
+            if navigation.len() > 1 && index == 0 {
+                assert!(app.key_chord_matcher.is_pending());
+            }
+        }
+        assert!(!app.key_chord_matcher.is_pending());
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(
+                event,
+                AppEvent::SubmitThreadOp {
+                    op: Op::ResolveElicitation { .. },
+                    ..
+                }
+            ))
+        );
+        press(&mut app, &mut tui, &mut server, submit).await?;
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+            AppEvent::SubmitThreadOp {
+                thread_id: resolved_thread_id,
+                op: Op::ResolveElicitation {
+                    request_id: AppServerRequestId::Integer(56),
+                    decision: McpServerElicitationAction::Accept, content: Some(content), ..
+                },
+            } if resolved_thread_id == thread_id && content == serde_json::json!({"enabled": false})
+        )));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn empty_thread_backend_chord_preserves_draft_until_first_submission() -> Result<()> {
     let (mut app, mut events, _operations) = make_test_app_with_channels().await;
     let session = test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf());

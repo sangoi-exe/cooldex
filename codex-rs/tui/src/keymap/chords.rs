@@ -463,10 +463,26 @@ Reduce `tui.keymap.global.leader` alternatives or `leader ...` bindings."
         action: KeymapActionId,
         bindings: &[KeyBinding],
     ) -> Option<crate::key_hint::ShortcutHint> {
-        if let Some(hint) = self.configured_specs(action).and_then(|specs| {
-            specs.iter().find_map(|spec| {
+        self.first_matching_hint(action, bindings, |_| true)
+    }
+
+    // Merge-safety anchor: select-form hints can choose a reachable configured alternative without exposing dispatch tokens.
+    /// Find an active shortcut in declaration order without exposing dispatch tokens.
+    pub(crate) fn first_matching_hint(
+        &self,
+        action: KeymapActionId,
+        bindings: &[KeyBinding],
+        mut matches: impl FnMut(crate::key_hint::ShortcutHint) -> bool,
+    ) -> Option<crate::key_hint::ShortcutHint> {
+        use crate::key_hint::ShortcutHint;
+
+        let configured = self
+            .configured_specs(action)
+            .into_iter()
+            .flatten()
+            .filter_map(|spec| {
                 if let Some((prefix, completion)) = spec.split_once(' ') {
-                    Some(crate::key_hint::ShortcutHint::Chord {
+                    Some(ShortcutHint::Chord {
                         prefix: if prefix == "leader" {
                             *self.leader.first()?
                         } else {
@@ -481,24 +497,25 @@ Reduce `tui.keymap.global.leader` alternatives or `leader ...` bindings."
                                 binding.normalized_parts() == configured.normalized_parts()
                             })
                         })
-                        .map(crate::key_hint::ShortcutHint::Single)
+                        .map(ShortcutHint::Single)
                 }
-            })
-        }) {
-            return Some(hint);
-        }
-
-        super::primary_binding(bindings)
-            .map(crate::key_hint::ShortcutHint::Single)
-            .or_else(|| {
-                self.bindings
-                    .iter()
-                    .find(|binding| binding.action == action)
-                    .map(|binding| crate::key_hint::ShortcutHint::Chord {
-                        prefix: binding.chord.prefix,
-                        completion: binding.chord.completion,
-                    })
-            })
+            });
+        let singles = super::user_bindings(bindings)
+            .iter()
+            .copied()
+            .map(ShortcutHint::Single);
+        let chords = self
+            .bindings
+            .iter()
+            .filter(|binding| binding.action == action)
+            .map(|binding| ShortcutHint::Chord {
+                prefix: binding.chord.prefix,
+                completion: binding.chord.completion,
+            });
+        configured
+            .chain(singles)
+            .chain(chords)
+            .find(|hint| matches(*hint))
     }
 }
 

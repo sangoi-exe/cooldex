@@ -69,6 +69,7 @@ use crate::text_formatting::truncate_text;
 
 const DECLINE_FORM: KeyBinding = crate::key_hint::plain(KeyCode::F(6));
 const FORM_SUBMIT_FALLBACK: KeyBinding = crate::key_hint::plain(KeyCode::Enter);
+const SELECT_SUBMIT_ALTERNATE: KeyBinding = crate::key_hint::alt(KeyCode::Enter);
 const ANSWER_PLACEHOLDER: &str = "Type your answer";
 const OPTIONAL_ANSWER_PLACEHOLDER: &str = "Type your answer (optional)";
 const FOOTER_SEPARATOR: &str = " | ";
@@ -796,6 +797,25 @@ fn parse_single_select_field(
     }
 }
 
+enum ElicitationKeyAction {
+    Ignore,
+    Decline,
+    Cancel,
+    MoveField { next: bool },
+    Select(SelectKeyAction),
+    Composer,
+}
+
+enum SelectKeyAction {
+    Ignore,
+    MoveUp,
+    MoveDown,
+    Clear,
+    SelectOption,
+    Submit,
+    Digit(char),
+}
+
 pub(crate) struct McpServerElicitationOverlay {
     app_event_tx: AppEventSender,
     request: McpServerElicitationFormRequest,
@@ -1138,6 +1158,7 @@ impl McpServerElicitationOverlay {
     // Merge-safety anchor: form-local decline owns F6 while a conflicting submit remains reachable and accurately labeled.
     fn uses_form_submit_fallback(&self) -> bool {
         self.request.response_mode == McpServerElicitationResponseMode::FormContent
+            && !self.current_field_is_select()
             && self
                 .configured_submit_hint()
                 .is_some_and(|hint| match hint {
@@ -1148,10 +1169,144 @@ impl McpServerElicitationOverlay {
                 })
     }
 
+    fn key_action(&self, key_event: KeyEvent) -> ElicitationKeyAction {
+        if key_event.kind == KeyEventKind::Release {
+            return ElicitationKeyAction::Ignore;
+        }
+        if self.request.response_mode == McpServerElicitationResponseMode::FormContent
+            && DECLINE_FORM.is_press(key_event)
+        {
+            return if key_event.kind == KeyEventKind::Press {
+                ElicitationKeyAction::Decline
+            } else {
+                ElicitationKeyAction::Ignore
+            };
+        }
+
+        let is_select = self.current_field_is_select();
+        let list_action = is_select
+            .then(|| self.list_keymap.action_for(key_event))
+            .flatten();
+        if matches!(key_event.code, KeyCode::Esc) || list_action == Some(ListAction::Cancel) {
+            return ElicitationKeyAction::Cancel;
+        }
+
+        match key_event {
+            KeyEvent {
+                code: KeyCode::Char('p'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            }
+            | KeyEvent {
+                code: KeyCode::PageUp,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => return ElicitationKeyAction::MoveField { next: false },
+            KeyEvent {
+                code: KeyCode::Char('n'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            }
+            | KeyEvent {
+                code: KeyCode::PageDown,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => return ElicitationKeyAction::MoveField { next: true },
+            KeyEvent {
+                code: KeyCode::Left | KeyCode::Char('h'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if is_select => return ElicitationKeyAction::MoveField { next: false },
+            _ if list_action == Some(ListAction::MoveLeft) => {
+                return ElicitationKeyAction::MoveField { next: false };
+            }
+            KeyEvent {
+                code: KeyCode::Right | KeyCode::Char('l'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if is_select => return ElicitationKeyAction::MoveField { next: true },
+            _ if list_action == Some(ListAction::MoveRight) => {
+                return ElicitationKeyAction::MoveField { next: true };
+            }
+            _ => {}
+        }
+
+        if !is_select {
+            return ElicitationKeyAction::Composer;
+        }
+        let action = match (list_action, key_event.code) {
+            (Some(ListAction::MoveUp), _) | (_, KeyCode::Up | KeyCode::Char('k')) => {
+                SelectKeyAction::MoveUp
+            }
+            (Some(ListAction::MoveDown), _) | (_, KeyCode::Down | KeyCode::Char('j')) => {
+                SelectKeyAction::MoveDown
+            }
+            (_, KeyCode::Backspace | KeyCode::Delete) => SelectKeyAction::Clear,
+            _ if key_event.kind == KeyEventKind::Repeat => SelectKeyAction::Ignore,
+            (_, KeyCode::Char(' ')) => SelectKeyAction::SelectOption,
+            (action, code)
+                if action == Some(ListAction::Accept)
+                    || (code == KeyCode::Enter
+                        && (action.is_none()
+                            || self.request.response_mode
+                                == McpServerElicitationResponseMode::ApprovalAction)) =>
+            {
+                SelectKeyAction::Submit
+            }
+            (_, KeyCode::Char(ch)) => SelectKeyAction::Digit(ch),
+            _ => SelectKeyAction::Ignore,
+        };
+        ElicitationKeyAction::Select(action)
+    }
+
+    fn select_submit_hint(&self) -> Option<ShortcutHint> {
+        let mut has_accept = false;
+        if let Some(hint) = self
+            .list_keymap
+            .first_matching_hint(ListAction::Accept, |hint| {
+                has_accept = true;
+                match hint {
+                    ShortcutHint::Single(binding) => {
+                        let (code, modifiers) = binding.parts();
+                        matches!(
+                            self.key_action(KeyEvent::new(code, modifiers)),
+                            ElicitationKeyAction::Select(SelectKeyAction::Submit)
+                        )
+                    }
+                    ShortcutHint::Chord { prefix, completion } => {
+                        prefix != DECLINE_FORM && completion != DECLINE_FORM
+                    }
+                }
+            })
+        {
+            return Some(hint);
+        }
+        if !has_accept {
+            return None;
+        }
+        [FORM_SUBMIT_FALLBACK, SELECT_SUBMIT_ALTERNATE]
+            .into_iter()
+            .find(|binding| {
+                let (code, modifiers) = binding.parts();
+                let event = KeyEvent::new(code, modifiers);
+                self.list_keymap.action_for(event).is_none()
+                    && !self.list_keymap.has_chord_prefix(event)
+                    && matches!(
+                        self.key_action(event),
+                        ElicitationKeyAction::Select(SelectKeyAction::Submit)
+                    )
+            })
+            .map(ShortcutHint::Single)
+    }
+
     fn footer_tips(&self) -> Vec<Line<'static>> {
         let mut tips = Vec::new();
         let is_last_field = self.current_index().saturating_add(1) >= self.field_count();
-        let submit_hint = if self.uses_form_submit_fallback() {
+        let submit_hint = if self.current_field_is_select()
+            && self.request.response_mode == McpServerElicitationResponseMode::FormContent
+        {
+            self.select_submit_hint()
+        } else if self.uses_form_submit_fallback() {
             Some(FORM_SUBMIT_FALLBACK.into())
         } else {
             self.configured_submit_hint()
@@ -1766,147 +1921,62 @@ impl BottomPaneView for McpServerElicitationOverlay {
     }
 
     fn handle_key_event(&mut self, key_event: KeyEvent) {
-        if key_event.kind == KeyEventKind::Release {
-            return;
-        }
-
-        if self.request.response_mode == McpServerElicitationResponseMode::FormContent
-            && DECLINE_FORM.is_press(key_event)
-        {
-            if key_event.kind == KeyEventKind::Press {
+        match self.key_action(key_event) {
+            ElicitationKeyAction::Ignore => return,
+            ElicitationKeyAction::Decline => {
                 self.dismiss(McpServerElicitationAction::Decline);
                 self.advance_queue_or_complete();
-            }
-            return;
-        }
-
-        if self.current_field_is_select()
-            && self.uses_form_submit_fallback()
-            && FORM_SUBMIT_FALLBACK.is_press(key_event)
-        {
-            if key_event.kind == KeyEventKind::Press {
-                if self.selected_option_index().is_some() {
-                    self.select_current_option(/*committed*/ true);
-                }
-                self.go_next_or_submit();
-            }
-            return;
-        }
-
-        if matches!(key_event.code, KeyCode::Esc)
-            || self.current_field_is_select()
-                && self.list_keymap.action_for(key_event) == Some(ListAction::Cancel)
-        {
-            self.dismiss(McpServerElicitationAction::Cancel);
-            self.done = true;
-            return;
-        }
-
-        match key_event {
-            KeyEvent {
-                code: KeyCode::Char('p'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::PageUp,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.move_field(/*next*/ false);
                 return;
             }
-            KeyEvent {
-                code: KeyCode::Char('n'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::PageDown,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                self.move_field(/*next*/ true);
+            ElicitationKeyAction::Cancel => {
+                self.dismiss(McpServerElicitationAction::Cancel);
+                self.done = true;
                 return;
             }
-            KeyEvent {
-                code: KeyCode::Left,
-                modifiers: KeyModifiers::NONE,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('h'),
-                modifiers: KeyModifiers::NONE,
-                ..
-            } if self.current_field_is_select() => {
-                self.move_field(/*next*/ false);
+            ElicitationKeyAction::MoveField { next } => {
+                self.move_field(next);
                 return;
             }
-            _ if self.current_field_is_select()
-                && self.list_keymap.action_for(key_event) == Some(ListAction::MoveLeft) =>
-            {
-                self.move_field(/*next*/ false);
-                return;
-            }
-            KeyEvent {
-                code: KeyCode::Right,
-                modifiers: KeyModifiers::NONE,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('l'),
-                modifiers: KeyModifiers::NONE,
-                ..
-            } if self.current_field_is_select() => {
-                self.move_field(/*next*/ true);
-                return;
-            }
-            _ if self.current_field_is_select()
-                && self.list_keymap.action_for(key_event) == Some(ListAction::MoveRight) =>
-            {
-                self.move_field(/*next*/ true);
-                return;
-            }
-            _ => {}
-        }
-
-        if self.current_field_is_select() {
-            self.validation_error = None;
-            let options_len = self.options_len();
-            match (self.list_keymap.action_for(key_event), key_event.code) {
-                (Some(ListAction::MoveUp), _) | (_, KeyCode::Up | KeyCode::Char('k')) => {
-                    if let Some(answer) = self.current_answer_mut() {
-                        answer.selection.move_up_wrap(options_len);
-                        answer.answer_committed = false;
-                    }
-                }
-                (Some(ListAction::MoveDown), _) | (_, KeyCode::Down | KeyCode::Char('j')) => {
-                    if let Some(answer) = self.current_answer_mut() {
-                        answer.selection.move_down_wrap(options_len);
-                        answer.answer_committed = false;
-                    }
-                }
-                (_, KeyCode::Backspace | KeyCode::Delete) => self.clear_selection(),
-                _ if key_event.kind == KeyEventKind::Repeat => {}
-                (_, KeyCode::Char(' ')) => self.select_current_option(/*committed*/ true),
-                (Some(ListAction::Accept), _) | (_, KeyCode::Enter) => {
-                    if self.selected_option_index().is_some() {
-                        self.select_current_option(/*committed*/ true);
-                    }
-                    self.go_next_or_submit();
-                }
-                (_, KeyCode::Char(ch)) => {
-                    if let Some(option_idx) = self.option_index_for_digit(ch) {
+            ElicitationKeyAction::Select(action) => {
+                self.validation_error = None;
+                let options_len = self.options_len();
+                match action {
+                    SelectKeyAction::Ignore => {}
+                    SelectKeyAction::MoveUp => {
                         if let Some(answer) = self.current_answer_mut() {
-                            answer.selection.selected_idx = Some(option_idx);
+                            answer.selection.move_up_wrap(options_len);
+                            answer.answer_committed = false;
                         }
+                    }
+                    SelectKeyAction::MoveDown => {
+                        if let Some(answer) = self.current_answer_mut() {
+                            answer.selection.move_down_wrap(options_len);
+                            answer.answer_committed = false;
+                        }
+                    }
+                    SelectKeyAction::Clear => self.clear_selection(),
+                    SelectKeyAction::SelectOption => {
                         self.select_current_option(/*committed*/ true);
+                    }
+                    SelectKeyAction::Submit => {
+                        if self.selected_option_index().is_some() {
+                            self.select_current_option(/*committed*/ true);
+                        }
                         self.go_next_or_submit();
                     }
+                    SelectKeyAction::Digit(ch) => {
+                        if let Some(option_idx) = self.option_index_for_digit(ch) {
+                            if let Some(answer) = self.current_answer_mut() {
+                                answer.selection.selected_idx = Some(option_idx);
+                            }
+                            self.select_current_option(/*committed*/ true);
+                            self.go_next_or_submit();
+                        }
+                    }
                 }
-                _ => {}
+                return;
             }
-            return;
+            ElicitationKeyAction::Composer => {}
         }
 
         let composer_key =
