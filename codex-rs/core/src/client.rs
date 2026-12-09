@@ -1498,7 +1498,7 @@ impl<'a> ResponsesHttpExecutor<'a> {
 }
 
 impl ModelClientSession {
-    /// An abandoned response must not supply a socket or continuation prefix to the next request.
+    /// Merge-safety anchor: an abandoned response must not supply a socket or continuation prefix to the next request.
     pub(crate) fn discard_response_continuation(&mut self) {
         self.websocket_session.reset(Some("other"));
     }
