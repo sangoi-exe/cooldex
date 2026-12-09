@@ -6,7 +6,6 @@ use super::super::LocalThreadStore;
 use super::super::thread_history::RolloutProjectionStep;
 use super::super::thread_history::apply_projection;
 use super::ProjectionRead;
-use super::ProjectionReadPurpose;
 use super::ProjectionRollout;
 use super::read_projection_batches;
 use crate::ThreadStoreError;
@@ -25,13 +24,12 @@ pub(super) enum ProjectionMessage {
 
 pub(super) async fn read_and_apply(
     store: &LocalThreadStore,
-    thread_id: ThreadId,
     rollout: ProjectionRollout,
-    start_offset: u64,
-    expected_ordinal: u64,
+    read: ProjectionRead,
     initial_ordinal: u64,
-    subagent_history_start_ordinal: Option<u64>,
 ) -> ThreadStoreResult<()> {
+    let thread_id = read.thread_id;
+    let start_offset = read.start_offset;
     // Two queued batches, one being produced and one being consumed. Each is limited by
     // source bytes and step count; an oversized individual record remains indivisible.
     let (sender, receiver) = tokio::sync::mpsc::channel(QUEUED_BATCHES);
@@ -41,15 +39,7 @@ pub(super) async fn read_and_apply(
         let _entered = span.enter();
         let read = read_projection_batches(
             &rollout,
-            ProjectionRead {
-                start_offset,
-                expected_ordinal,
-                thread_id,
-                subagent_history_start_ordinal,
-                end_byte_offset: None,
-                // Merge-safety anchor: SQLite materialization retains anomaly telemetry while read-only checkpoint scans do not emit it.
-                purpose: ProjectionReadPurpose::Materialization,
-            },
+            read,
             || stop.is_closed(),
             |_ordinal, _byte_offset, _item| {},
             |projections, next_offset| {

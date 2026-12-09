@@ -69,6 +69,16 @@ pub(super) async fn materialize_to_sqlite_with_reads(
     rollout_path: &Path,
     reads: &AncestorReads,
 ) -> ThreadStoreResult<()> {
+    materialize_to_sqlite_with_cap(store, thread_id, rollout_path, reads, None).await
+}
+
+async fn materialize_to_sqlite_with_cap(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    rollout_path: &Path,
+    reads: &AncestorReads,
+    byte_cap: Option<u64>,
+) -> ThreadStoreResult<()> {
     if store.state_db.is_none() {
         return Ok(());
     }
@@ -76,7 +86,7 @@ pub(super) async fn materialize_to_sqlite_with_reads(
         path: rollout_path.to_owned(),
         reads: reads.clone(),
     };
-    let result = materialize_to_sqlite_with_state_db(store, thread_id, rollout).await;
+    let result = materialize_to_sqlite_with_state_db(store, thread_id, rollout, byte_cap).await;
     record_projection_outcome(&result);
     result
 }
@@ -85,15 +95,17 @@ async fn materialize_to_sqlite_with_state_db(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     rollout: ProjectionRollout,
+    byte_cap: Option<u64>,
 ) -> ThreadStoreResult<()> {
     let projection_state = super::thread_history::projection_state(store, thread_id).await?;
     let start_offset = projection_state
         .as_ref()
         .map_or(0, |state| state.next_byte_offset);
-    if rollout
-        .reads
-        .cutoff(&rollout.path)
-        .is_some_and(|end| start_offset >= end.end_byte_offset)
+    if byte_cap.is_some_and(|end| start_offset >= end)
+        || rollout
+            .reads
+            .cutoff(&rollout.path)
+            .is_some_and(|end| start_offset >= end.end_byte_offset)
     {
         return Ok(());
     }
@@ -126,12 +138,18 @@ async fn materialize_to_sqlite_with_state_db(
         .map_or(initial_ordinal, |state| state.next_ordinal);
     pipeline::read_and_apply(
         store,
-        thread_id,
         rollout,
-        start_offset,
-        expected_ordinal,
+        ProjectionRead {
+            start_offset,
+            expected_ordinal,
+            thread_id,
+            subagent_history_start_ordinal,
+            // Merge-safety anchor: cold checkpoint projection stays within its frozen source cap while ordinary materialization remains uncapped.
+            end_byte_offset: byte_cap,
+            // Merge-safety anchor: SQLite materialization retains anomaly telemetry while read-only checkpoint scans do not emit it.
+            purpose: ProjectionReadPurpose::Materialization,
+        },
         initial_ordinal,
-        subagent_history_start_ordinal,
     )
     .await
 }

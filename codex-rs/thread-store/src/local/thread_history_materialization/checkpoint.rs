@@ -58,7 +58,8 @@ pub(super) async fn resolve(
         let _writer_guard = store.live_writer_locks.lock(meta.id).await;
         snapshot = compaction_snapshot(store, rollout_id).await?;
         if snapshot.is_none() {
-            super::materialize_to_sqlite_with_reads(store, rollout_id, rollout_path, reads).await?;
+            super::materialize_to_sqlite_with_cap(store, rollout_id, rollout_path, reads, byte_cap)
+                .await?;
             snapshot = compaction_snapshot(store, rollout_id).await?;
         }
     }

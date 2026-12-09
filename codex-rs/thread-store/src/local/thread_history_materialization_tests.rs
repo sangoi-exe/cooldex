@@ -627,6 +627,241 @@ async fn missing_projection_is_materialized_once_by_the_existing_page_owner() {
 }
 
 #[tokio::test]
+async fn missing_projection_materializes_only_the_frozen_complete_prefix() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    register_paginated_thread(&store, thread_id, &path).await;
+    append_suffix(
+        &path,
+        &format!(
+            "{}\n{}\n",
+            rollout_line(Some(1), turn_started("before-cut")),
+            rollout_line(Some(2), compacted("before cut"))
+        ),
+    );
+    let compact_end = fs::metadata(&path).expect("compact end").len();
+    let later = format!("{}\n", rollout_line(Some(3), turn_started("after-cut")));
+    let frozen = compact_end + u64::try_from(later.len() / 2).expect("fixture length");
+    append_suffix(
+        &path,
+        &format!(
+            "{later}{}\n",
+            rollout_line(Some(u64::MAX), turn_started("overflow"))
+        ),
+    );
+    super::super::thread_history::delete_thread(&store, thread_id)
+        .await
+        .expect("remove the rebuildable projection");
+    assert!(
+        super::super::thread_history::compaction_snapshot(&store, thread_id)
+            .await
+            .expect("snapshot")
+            .is_none()
+    );
+
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(
+                thread_id,
+                RolloutBytePosition {
+                    rollout_id: thread_id,
+                    byte_offset: frozen,
+                },
+            )
+            .await
+            .expect("bounded cold lookup"),
+        Some(ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: compact_end,
+            ordinal: Some(2),
+        })
+    );
+    let pool = store.thread_history_db().await.expect("history db");
+    assert_eq!(
+        projection_state(pool, thread_id).await,
+        (
+            i64::try_from(compact_end).expect("compact end fits SQLite"),
+            3
+        ),
+        "the partial record must not advance the projection cursor or ordinal"
+    );
+    let proof = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .expect("bounded projection created")
+        .proof
+        .expect("bounded certificate");
+    assert_eq!(proof.latest, Some((2, compact_end)));
+    assert_eq!(proof.checked_through, compact_end);
+    assert_eq!(proof.next_ordinal, 3);
+    let later_turns = sqlx::query_scalar::<_, i64>(
+        "SELECT COUNT(*) FROM thread_turns WHERE thread_id = ? AND turn_id = 'after-cut'",
+    )
+    .bind(thread_id.to_string())
+    .fetch_one(pool)
+    .await
+    .expect("count later turns");
+    assert_eq!(later_turns, 0);
+
+    super::super::thread_history::delete_thread(&store, thread_id)
+        .await
+        .expect("remove the projection for the earlier segment cap");
+    assert_eq!(
+        super::latest_paginated_compacted_checkpoint(
+            &store,
+            thread_id,
+            &path,
+            &Default::default(),
+            0,
+            Some(HistoryPosition {
+                thread_id,
+                end_ordinal_exclusive: 3,
+                end_byte_offset: compact_end,
+            }),
+            Some(fs::metadata(&path).expect("full source end").len()),
+        )
+        .await
+        .expect("segment cap limits a later source frontier"),
+        Some(ThreadHistoryCheckpoint {
+            rollout_id: thread_id,
+            byte_offset: compact_end,
+            ordinal: Some(2),
+        })
+    );
+    assert_eq!(
+        projection_state(pool, thread_id).await,
+        (
+            i64::try_from(compact_end).expect("compact end fits SQLite"),
+            3
+        )
+    );
+
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect_err("ordinary materialization still reads the overflowing suffix");
+}
+
+#[tokio::test]
+async fn checkpoint_survives_rejected_certificate_publication_but_not_read_failures() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&store, thread_id).await;
+    store
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    register_paginated_thread(&store, thread_id, &path).await;
+    append_suffix(
+        &path,
+        &format!(
+            "{}\n{}\n",
+            rollout_line(Some(1), turn_started("turn")),
+            rollout_line(Some(2), compacted("authoritative"))
+        ),
+    );
+    super::materialize_to_sqlite(&store, thread_id, &path)
+        .await
+        .expect("project source");
+    let pool = store.thread_history_db().await.expect("history db");
+    sqlx::query("UPDATE thread_history_projection_state SET latest_compaction_ordinal = NULL, latest_compaction_end_byte_offset = NULL, compaction_checked_through_byte_offset = NULL, compaction_next_ordinal = NULL WHERE thread_id = ?")
+        .bind(thread_id.to_string()).execute(pool).await.expect("forget certificate");
+    let state_before = projection_state(pool, thread_id).await;
+    sqlx::query(
+        "CREATE TRIGGER reject_compaction_certificate BEFORE UPDATE OF latest_compaction_ordinal ON thread_history_projection_state
+         BEGIN SELECT RAISE(ABORT, 'reject certificate'); END",
+    )
+    .execute(pool)
+    .await
+    .expect("reject only certificate updates");
+    let rejection = sqlx::query("UPDATE thread_history_projection_state SET latest_compaction_ordinal = 2 WHERE thread_id = ?")
+        .bind(thread_id.to_string())
+        .execute(pool)
+        .await
+        .expect_err("certificate update is rejected");
+    assert!(rejection.to_string().contains("reject certificate"));
+
+    let end = fs::metadata(&path).expect("source metadata").len();
+    let frontier = RolloutBytePosition {
+        rollout_id: thread_id,
+        byte_offset: end,
+    };
+    let expected = Some(ThreadHistoryCheckpoint {
+        rollout_id: thread_id,
+        byte_offset: end,
+        ordinal: Some(2),
+    });
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(thread_id, frontier)
+            .await
+            .expect("return the checkpoint despite rejected publication"),
+        expected
+    );
+    let snapshot = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("projection remains readable")
+        .expect("projection remains present");
+    assert!(snapshot.proof.is_none(), "rejected proof was not published");
+    assert_eq!(projection_state(pool, thread_id).await, state_before);
+
+    sqlx::query("DROP TRIGGER reject_compaction_certificate")
+        .execute(pool)
+        .await
+        .expect("allow certificate publication");
+    assert_eq!(
+        store
+            .latest_paginated_compacted_checkpoint(thread_id, frontier)
+            .await
+            .expect("retry certificate publication"),
+        expected
+    );
+    let proof = super::super::thread_history::compaction_snapshot(&store, thread_id)
+        .await
+        .expect("snapshot")
+        .expect("projection")
+        .proof
+        .expect("retry published certificate");
+    assert_eq!(proof.latest, Some((2, end)));
+
+    let error = store
+        .latest_paginated_compacted_checkpoint(
+            thread_id,
+            RolloutBytePosition {
+                rollout_id: thread_id,
+                byte_offset: end + 1,
+            },
+        )
+        .await
+        .expect_err("source read failure is not a publication failure");
+    assert!(error.to_string().contains("cutoff byte offset is past"));
+    pool.close().await;
+    let error = store
+        .latest_paginated_compacted_checkpoint(thread_id, frontier)
+        .await
+        .expect_err("projection read failure is not a publication failure");
+    assert!(
+        error
+            .to_string()
+            .contains("failed to access thread history")
+    );
+}
+
+#[tokio::test]
 async fn fixed_window_filters_before_turn_and_item_paging_and_reselects_summaries() {
     let home = TempDir::new().expect("temp dir");
     let store = projection_store(home.path()).await;

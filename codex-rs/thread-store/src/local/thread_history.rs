@@ -5,6 +5,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::realtime::RealtimeItem;
 use codex_state::SqlitePoolWriteExt;
+use tracing::warn;
 
 use super::LocalThreadStore;
 use crate::ThreadStoreError;
@@ -164,7 +165,14 @@ pub(super) async fn publish_compaction_proof(
         (None, None)
     };
     let pool = store.thread_history_db().await?;
-    let mut transaction = pool.begin_immediate().await.map_err(thread_history_error)?;
+    // Merge-safety anchor: a proven checkpoint survives certificate publication failures, but projection reads still fail normally.
+    let mut transaction = match pool.begin_immediate().await {
+        Ok(transaction) => transaction,
+        Err(error) => {
+            warn!(%thread_id, %error, "failed to publish compaction certificate");
+            return Ok(());
+        }
+    };
     let current = sqlx::query_as::<_, ProjectionColumns>(
         "SELECT next_rollout_byte_offset, next_rollout_ordinal, latest_compaction_ordinal, latest_compaction_end_byte_offset, compaction_checked_through_byte_offset, compaction_next_ordinal FROM thread_history_projection_state WHERE thread_id = ?",
     )
@@ -172,20 +180,26 @@ pub(super) async fn publish_compaction_proof(
     .fetch_optional(&mut *transaction)
     .await
     .map_err(thread_history_error)?;
-    if current == Some(snapshot.columns) {
-        sqlx::query(
-            "UPDATE thread_history_projection_state SET latest_compaction_ordinal = ?, latest_compaction_end_byte_offset = ?, compaction_checked_through_byte_offset = ?, compaction_next_ordinal = ? WHERE thread_id = ?",
-        )
-        .bind(latest_ordinal)
-        .bind(latest_end)
-        .bind(checked)
-        .bind(next)
-        .bind(thread_id.to_string())
-        .execute(&mut *transaction)
-        .await
-        .map_err(thread_history_error)?;
+    let publication = async {
+        if current == Some(snapshot.columns) {
+            sqlx::query(
+                "UPDATE thread_history_projection_state SET latest_compaction_ordinal = ?, latest_compaction_end_byte_offset = ?, compaction_checked_through_byte_offset = ?, compaction_next_ordinal = ? WHERE thread_id = ?",
+            )
+            .bind(latest_ordinal)
+            .bind(latest_end)
+            .bind(checked)
+            .bind(next)
+            .bind(thread_id.to_string())
+            .execute(&mut *transaction)
+            .await?;
+        }
+        transaction.commit().await
     }
-    transaction.commit().await.map_err(thread_history_error)
+    .await;
+    if let Err(error) = publication {
+        warn!(%thread_id, %error, "failed to publish compaction certificate");
+    }
+    Ok(())
 }
 
 pub(super) async fn projection_state(
