@@ -142,6 +142,16 @@ struct McpServerElicitationField {
     input: McpServerElicitationFieldInput,
 }
 
+impl McpServerElicitationField {
+    fn identity_label(&self) -> &str {
+        if self.label.trim().is_empty() {
+            &self.id
+        } else {
+            &self.label
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum McpServerElicitationResponseMode {
     FormContent,
@@ -1056,9 +1066,9 @@ impl McpServerElicitationOverlay {
     fn wrapped_prompt_lines(
         &self,
         width: u16,
-        include_server: bool,
+        include_identity: bool,
     ) -> Vec<crate::terminal_hyperlinks::HyperlinkLine> {
-        self.current_prompt_text(include_server)
+        self.current_prompt_text(include_identity)
             .split('\n')
             .flat_map(|text| {
                 let source =
@@ -1076,12 +1086,12 @@ impl McpServerElicitationOverlay {
             .collect()
     }
 
-    fn current_prompt_text(&self, include_server: bool) -> String {
+    fn current_prompt_text(&self, include_identity: bool) -> String {
         let mut request_message = format_tool_approval_display_message(
             &self.request.message,
             &self.request.approval_display_params,
         );
-        if include_server
+        if include_identity
             && self.request.response_mode == McpServerElicitationResponseMode::FormContent
         {
             request_message = format!("Server: {}\n\n{request_message}", self.request.server_name);
@@ -1092,6 +1102,12 @@ impl McpServerElicitationOverlay {
         let mut sections = Vec::new();
         if !request_message.trim().is_empty() {
             sections.push(request_message);
+        }
+        if !include_identity {
+            if !field.prompt.trim().is_empty() && field.prompt != field.identity_label() {
+                sections.push(field.prompt.clone());
+            }
+            return sections.join("\n\n");
         }
         let field_prompt = if field.label.trim().is_empty()
             || field.prompt.trim().is_empty()
@@ -1454,7 +1470,7 @@ impl McpServerElicitationOverlay {
         }
     }
 
-    fn render_prompt(&self, area: Rect, buf: &mut Buffer, include_server: bool) {
+    fn render_prompt(&self, area: Rect, buf: &mut Buffer, include_identity: bool) {
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -1464,7 +1480,7 @@ impl McpServerElicitationOverlay {
             ratatui::style::Style::default().fg(crate::style::accent_color())
         };
         crate::terminal_hyperlinks::HyperlinkParagraph::new(
-            &self.wrapped_prompt_lines(area.width, include_server),
+            &self.wrapped_prompt_lines(area.width, include_identity),
             style,
         )
         .render(area, buf);
@@ -1496,12 +1512,15 @@ impl McpServerElicitationOverlay {
 
     fn compact_identity_line(&self, width: u16) -> Line<'static> {
         let field = self.current_field().expect("compact form has a field");
-        let label = if field.label.trim().is_empty() {
-            field.id.as_str()
-        } else {
-            field.label.as_str()
-        };
-        let field_line = Line::from(label.lines().next().unwrap_or_default().to_string().dim());
+        let field_line = Line::from(
+            field
+                .identity_label()
+                .lines()
+                .next()
+                .unwrap_or_default()
+                .to_string()
+                .dim(),
+        );
         let server_line = Line::from(
             format!(
                 "Server: {}",
@@ -1584,7 +1603,7 @@ impl Renderable for McpServerElicitationOverlay {
         let inner_width = inner.width.max(1);
         let height = 1u16
             .saturating_add(
-                self.wrapped_prompt_lines(inner_width, /*include_server*/ true)
+                self.wrapped_prompt_lines(inner_width, /*include_identity*/ true)
                     .len() as u16,
             )
             .saturating_add(self.input_height(inner_width))
@@ -1602,7 +1621,7 @@ impl Renderable for McpServerElicitationOverlay {
             return;
         }
         let prompt_lines =
-            self.wrapped_prompt_lines(content_area.width, /*include_server*/ true);
+            self.wrapped_prompt_lines(content_area.width, /*include_identity*/ true);
         let footer_lines = self.footer_tip_lines(content_area.width);
         let mut remaining = content_area.height;
 
@@ -1630,7 +1649,7 @@ impl Renderable for McpServerElicitationOverlay {
             width: content_area.width,
             height: progress_height,
         };
-        let prompt_area = Rect {
+        let mut prompt_area = Rect {
             x: content_area.x,
             y: progress_area.y.saturating_add(progress_area.height),
             width: content_area.width,
@@ -1654,7 +1673,7 @@ impl Renderable for McpServerElicitationOverlay {
             && prompt_height < prompt_lines.len() as u16
             && self.current_field().is_some();
         let unanswered = self.required_unanswered_count();
-        let progress_line = if compact_identity {
+        let progress_line = if compact_identity && prompt_area.height == 0 {
             self.compact_identity_line(progress_area.width)
         } else if self.field_count() > 0 {
             let idx = self.current_index() + 1;
@@ -1669,7 +1688,22 @@ impl Renderable for McpServerElicitationOverlay {
             Line::from("No fields".dim())
         };
         Paragraph::new(progress_line).render(progress_area, buf);
-        self.render_prompt(prompt_area, buf, /*include_server*/ !compact_identity);
+        if compact_identity && prompt_area.height > 0 {
+            Paragraph::new(self.compact_identity_line(prompt_area.width)).render(
+                Rect {
+                    height: 1,
+                    ..prompt_area
+                },
+                buf,
+            );
+            prompt_area.y = prompt_area.y.saturating_add(1);
+            prompt_area.height -= 1;
+        }
+        self.render_prompt(
+            prompt_area,
+            buf,
+            /*include_identity*/ !compact_identity,
+        );
         self.render_input(input_area, buf);
         self.render_footer(footer_area, input_area.height, buf);
     }
@@ -1683,7 +1717,7 @@ impl Renderable for McpServerElicitationOverlay {
             return None;
         }
         let prompt_lines =
-            self.wrapped_prompt_lines(content_area.width, /*include_server*/ true);
+            self.wrapped_prompt_lines(content_area.width, /*include_identity*/ true);
         let footer_lines = self.footer_tip_lines(content_area.width);
         let mut remaining = content_area.height;
         remaining = remaining.saturating_sub(u16::from(remaining > 0));
