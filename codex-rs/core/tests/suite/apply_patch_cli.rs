@@ -1778,7 +1778,104 @@ async fn apply_patch_custom_tool_streaming_emits_updated_changes() -> Result<()>
     Ok(())
 }
 
-// Merge-safety anchor: a started tool call completes once before a steer, while explicit interruption still aborts it.
+// Merge-safety anchor: an announcement alone cannot run a patch ahead of a steer; started arguments still complete once unless explicitly interrupted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_patch_announcement_does_not_start_before_steer() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    skip_if_remote!(
+        Ok(()),
+        "the patch effect is checked in a host-local temporary workspace"
+    );
+
+    let (release_patch, patch_gate) = oneshot::channel();
+    let patch =
+        "*** Begin Patch\n*** Update File: active.txt\n@@\n-before\n+unexpected\n*** End Patch";
+    let (streaming, mut completions) = start_streaming_sse_server(vec![
+        vec![
+            StreamingSseChunk {
+                gate: None,
+                body: sse(vec![
+                    ev_response_created("patch-response"),
+                    json!({
+                        "type": "response.output_item.added",
+                        "item": {"type": "custom_tool_call", "id": "item-patch", "call_id": "active-patch", "name": "apply_patch", "input": ""}
+                    }),
+                    ev_assistant_message("marker", "Announcement received."),
+                ]),
+            },
+            StreamingSseChunk {
+                gate: Some(patch_gate),
+                body: sse(vec![
+                    json!({"type": "response.custom_tool_call_input.delta", "item_id": "item-patch", "call_id": "active-patch", "delta": patch}),
+                    ev_apply_patch_custom_tool_call("active-patch", patch),
+                    ev_completed("patch-response"),
+                ]),
+            },
+        ],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![ev_assistant_message("final", "Steer received."), ev_completed("follow-up")]),
+        }],
+    ]).await;
+    let base_url = format!("{}/v1", streaming.uri());
+    let harness = apply_patch_harness_with(|builder| {
+        builder.with_config(move |config| {
+            config.model_provider.base_url = Some(base_url);
+            config.model_provider.supports_websockets = false;
+            config.features.enable(Feature::InstantInterrupt).unwrap();
+            config
+                .features
+                .disable(Feature::EnableRequestCompression)
+                .unwrap();
+        })
+    })
+    .await?;
+    harness.write_file("active.txt", "before\n").await?;
+    let codex = &harness.test().codex;
+    submit_without_wait(&harness, "Update active.txt.").await?;
+    // This later event proves the receiver passed the empty announcement before the steer.
+    tokio::time::timeout(Duration::from_secs(10), wait_for_event(codex, |event| {
+        matches!(event, EventMsg::ItemCompleted(completed)
+            if matches!(&completed.item, codex_protocol::items::TurnItem::AgentMessage(message) if message.id == "marker"))
+    })).await?;
+    let submission = codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "Do not apply the announced patch.".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    assert!(matches!(
+        submission,
+        codex_core::TurnInputSubmission::Steered { .. }
+    ));
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(codex, |event| {
+            assert!(!matches!(
+                event,
+                EventMsg::PatchApplyBegin(_) | EventMsg::PatchApplyEnd(_)
+            ));
+            matches!(event, EventMsg::TurnComplete(completed) if completed.error.is_none())
+        }),
+    )
+    .await?;
+    assert_eq!(harness.read_file_text("active.txt").await?, "before\n");
+    let requests = streaming.requests().await;
+    assert_eq!(requests.len(), 2);
+    let follow_up: serde_json::Value = serde_json::from_slice(&requests[1])?;
+    assert!(
+        follow_up
+            .to_string()
+            .contains("Do not apply the announced patch.")
+    );
+    assert!(!follow_up.to_string().contains("active-patch"));
+    let _ = release_patch.send(());
+    let _ = tokio::time::timeout(Duration::from_secs(10), completions.remove(0)).await?;
+    codex.shutdown_and_wait().await?;
+    streaming.shutdown().await;
+    Ok(())
+}
+
 #[test_case(false; "steer")]
 #[test_case(true; "explicit_interrupt")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

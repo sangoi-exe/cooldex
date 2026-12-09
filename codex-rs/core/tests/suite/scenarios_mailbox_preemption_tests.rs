@@ -244,8 +244,14 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
                     "output": "aborted before dispatch",
                 }),
             );
-            vec![
-                json!({"type": "response.interrupt.accepted", "response_id": "first"}),
+            let mut events =
+                vec![json!({"type": "response.interrupt.accepted", "response_id": "first"})];
+            if scenario == MailboxDrain::UserSteering {
+                let mut added = call.clone();
+                added["type"] = json!("response.output_item.added");
+                events.push(added);
+            }
+            events.extend(vec![
                 responses::ev_reasoning_item_added("buffered", &[]),
                 responses::ev_reasoning_item("buffered", &["Already completed"], &[]),
                 call,
@@ -253,7 +259,8 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
                 responses::ev_reasoning_summary_text_delta("Unfinished reasoning"),
                 json!({"type": "response.output_item.interrupted", "item_id": "discarded", "output_index": 3}),
                 completed,
-            ]
+            ]);
+            events
         }
     };
     if scenario == MailboxDrain::CompleteBeforeInterrupt {
@@ -261,23 +268,41 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
     } else {
         exchanges.push(trailing);
     }
-    exchanges.push(vec![
+    let follow_up_events = vec![
         responses::ev_response_created("follow-up"),
         responses::ev_assistant_message("answer", "The worker updates are included."),
         responses::ev_completed("follow-up"),
-    ]);
-    let server = responses::start_websocket_server(vec![exchanges]).await;
+    ];
+    let connections = if scenario == MailboxDrain::UserSteering {
+        vec![exchanges, vec![follow_up_events]]
+    } else {
+        exchanges.push(follow_up_events);
+        vec![exchanges]
+    };
+    let server = responses::start_websocket_server(connections).await;
     let release = server.gate_response_event(&boundary);
-    let release_drain = (scenario == MailboxDrain::UserSteering).then(|| {
-        server.gate_response_event(
-            &json!({"type": "response.interrupt.accepted", "response_id": "first"}),
-        )
-    });
+    let release_drain = if scenario == MailboxDrain::UserSteering {
+        let mut call = responses::ev_function_call(
+            "buffered-tool",
+            "update_plan",
+            r#"{"plan":[{"step":"Must not run before reading mail","status":"in_progress"}]}"#,
+        );
+        call["item"]["id"] = json!("buffered-tool-item");
+        Some(server.gate_response_event(&call))
+    } else {
+        None
+    };
     let test = start_mailbox_preemption(&server, release).await?;
     if let Some(release_drain) = release_drain {
         server
             .wait_for_request(/*connection_index*/ 0, /*request_index*/ 2)
             .await;
+        // This completed reasoning follows the call announcement, proving the call was admitted before steering.
+        wait_for_event(
+            &test.codex,
+            |event| matches!(event, EventMsg::ItemCompleted(item) if item.item.id() == "buffered"),
+        )
+        .await;
         let steering = "Use both worker updates.";
         let submission = test
             .codex
@@ -311,10 +336,18 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
     }
     finish_mailbox_preemption(test).await?;
 
-    let requests = server.single_connection();
+    let connections = server.connections();
+    let requests = &connections[0];
     assert_eq!(requests[0].body_json()["generate"], false);
     if scenario != MailboxDrain::CompleteBeforeInterrupt {
-        assert_eq!(requests.len(), 4);
+        assert_eq!(
+            requests.len(),
+            if scenario == MailboxDrain::UserSteering {
+                3
+            } else {
+                4
+            }
+        );
         assert_eq!(
             requests[2].body_json(),
             json!({
@@ -322,8 +355,41 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
             })
         );
     }
-    let follow_up = requests.last().expect("follow-up request").body_json();
+    let follow_up = connections
+        .last()
+        .expect("follow-up connection")
+        .last()
+        .expect("follow-up request")
+        .body_json();
     assert_eq!(follow_up["type"], "response.create");
+    if scenario == MailboxDrain::UserSteering {
+        assert_eq!(connections.len(), 2);
+        assert_eq!(follow_up["previous_response_id"], Value::Null);
+        let input = follow_up["input"].as_array().expect("full follow-up input");
+        assert!(
+            input
+                .iter()
+                .any(|item| item["type"] == "function_call" && item["call_id"] == "buffered-tool")
+        );
+        assert!(
+            input
+                .iter()
+                .any(|item| item["type"] == "function_call_output"
+                    && item["call_id"] == "buffered-tool"
+                    && item["output"] == "aborted before dispatch")
+        );
+        assert_eq!(
+            input
+                .iter()
+                .filter(|item| item["type"] == "agent_message")
+                .count(),
+            2
+        );
+        assert!(follow_up.to_string().contains("Use both worker updates."));
+        assert!(!follow_up.to_string().contains("Unfinished reasoning"));
+        server.shutdown().await;
+        return Ok(());
+    }
     assert_eq!(follow_up["previous_response_id"], "first");
     let input = responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(
         follow_up["input"].clone(),

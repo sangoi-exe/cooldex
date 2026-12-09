@@ -2223,6 +2223,111 @@ async fn dropped_backpressured_response_stream_traces_cancelled_partial_output()
     Ok(())
 }
 
+#[tokio::test]
+async fn stopped_mapper_delivers_already_observed_backpressured_completion() -> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let completion_observed = Arc::new(Notify::new());
+    let mut events = VecDeque::new();
+    for _ in 1..super::RESPONSE_STREAM_CHANNEL_CAPACITY {
+        events.push_back(ResponseEvent::Created { response_id: None });
+    }
+    events.push_back(ResponseEvent::ServerReasoningIncluded(true));
+    events.push_back(ResponseEvent::Completed {
+        response_id: "completed-before-stop".into(),
+        token_usage: Some(codex_protocol::protocol::TokenUsage {
+            total_tokens: 42,
+            ..Default::default()
+        }),
+        usage_metadata: None,
+        end_turn: None,
+    });
+    events.push_back(ResponseEvent::OutputItemDone(output_message(
+        "stale",
+        "must not be read",
+    )));
+    let api_stream = NotifyAfterEventStream {
+        events,
+        yielded: 0,
+        notify_after: super::RESPONSE_STREAM_CHANNEL_CAPACITY + 1,
+        notify: Arc::clone(&completion_observed),
+    };
+    let (last_response_tx, last_response_rx) = tokio::sync::oneshot::channel();
+    let mut stream = super::map_response_events(
+        None,
+        api_stream,
+        test_session_telemetry(),
+        started_inference_attempt(&temp)?,
+        test_model_provider(),
+        Some(last_response_tx),
+    );
+
+    completion_observed.notified().await;
+    stream.consumer_dropped.cancel();
+    let mut completion_count = 0;
+    let mut reasoning_included = false;
+    while let Some(event) = stream.next().await {
+        match event? {
+            ResponseEvent::Completed {
+                response_id,
+                token_usage,
+                ..
+            } => {
+                assert_eq!(response_id, "completed-before-stop");
+                assert_eq!(token_usage.expect("usage").total_tokens, 42);
+                completion_count += 1;
+            }
+            ResponseEvent::OutputItemDone(_) => panic!("read past the observed completion"),
+            ResponseEvent::ServerReasoningIncluded(included) => reasoning_included = included,
+            _ => {}
+        }
+    }
+    assert_eq!(completion_count, 1);
+    assert!(reasoning_included);
+    assert_eq!(last_response_rx.await?.response_id, "completed-before-stop");
+    Ok(())
+}
+
+#[tokio::test]
+async fn mapped_websocket_close_is_typed_for_sampling_and_unchanged_for_stream_consumers()
+-> anyhow::Result<()> {
+    let temp = TempDir::new()?;
+    let mut sampling = super::map_response_events(
+        None,
+        futures::stream::iter(vec![Err(ApiError::WebsocketClosed("peer closed".into()))]),
+        test_session_telemetry(),
+        started_inference_attempt(&temp)?,
+        test_model_provider(),
+        None,
+    );
+    let Some(crate::client_common::MappedResponseEvent::WebsocketClosed(error)) =
+        sampling.next_for_sampling().await
+    else {
+        panic!("sampling must retain the peer-close cause");
+    };
+    assert!(
+        matches!(error.details(), CodexErrorDetails::Stream(message) if message == "peer closed")
+    );
+
+    let second = TempDir::new()?;
+    let mut ordinary = super::map_response_events(
+        None,
+        futures::stream::iter(vec![Err(ApiError::WebsocketClosed("peer closed".into()))]),
+        test_session_telemetry(),
+        started_inference_attempt(&second)?,
+        test_model_provider(),
+        None,
+    );
+    let error = ordinary
+        .next()
+        .await
+        .expect("close event")
+        .expect_err("ordinary stream error");
+    assert!(
+        matches!(error.details(), CodexErrorDetails::Stream(message) if message == "peer closed")
+    );
+    Ok(())
+}
+
 #[test]
 fn auth_request_telemetry_context_tracks_attached_auth_and_retry_phase() {
     let auth_context = AuthRequestTelemetryContext::new(

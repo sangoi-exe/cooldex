@@ -4,6 +4,7 @@ use codex_api::map_api_error;
 use codex_client::RetryOn;
 use codex_client::RetryPolicy;
 use codex_client::run_with_retry;
+use codex_history::RolloutItem;
 use codex_http_client::Request;
 use codex_http_client::RetryAfter;
 use codex_http_client::TransportError;
@@ -23,10 +24,12 @@ use http::Method;
 use http::StatusCode;
 use pretty_assertions::assert_eq;
 use serde_json::json;
+use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Duration;
 use std::time::Instant;
 use tokio::net::TcpSocket;
+use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tracing::Event;
 use tracing::Subscriber;
@@ -66,6 +69,7 @@ struct RetryTelemetryVisitor {
     layer: Option<String>,
     operation: Option<String>,
     is_responses_request: bool,
+    is_error: bool,
 }
 
 impl Visit for RetryTelemetryVisitor {
@@ -88,6 +92,7 @@ impl Visit for RetryTelemetryVisitor {
             "event.name" => self.name = Some(value.to_string()),
             "retry.layer" => self.layer = Some(value.to_string()),
             "retry.operation" => self.operation = Some(value.to_string()),
+            "error.message" => self.is_error = true,
             "message" => {
                 self.is_responses_request = value
                     .split_once(": ")
@@ -107,6 +112,7 @@ impl Visit for RetryTelemetryVisitor {
 struct RetryTelemetryLayer {
     events: mpsc::UnboundedSender<RetryTelemetryEvent>,
     resumptions: mpsc::UnboundedSender<Duration>,
+    mapped_terminals: mpsc::UnboundedSender<bool>,
     last_request: Mutex<Option<Instant>>,
     pending_retry: Mutex<Option<Instant>>,
 }
@@ -150,6 +156,10 @@ where
 
         let mut visitor = RetryTelemetryVisitor::default();
         event.record(&mut visitor);
+        if visitor.name.as_deref() == Some("codex.sse_event") {
+            let _ = self.mapped_terminals.send(visitor.is_error);
+            return;
+        }
         if visitor.name.as_deref() != Some("codex.retry") {
             return;
         }
@@ -196,6 +206,7 @@ where
 pub(super) struct RetryTelemetryCapture {
     events: mpsc::UnboundedReceiver<RetryTelemetryEvent>,
     resumptions: mpsc::UnboundedReceiver<Duration>,
+    mapped_terminals: mpsc::UnboundedReceiver<bool>,
     _subscriber: DefaultGuard,
     _interest_cache_guard: tracing::Dispatch,
 }
@@ -204,6 +215,7 @@ impl RetryTelemetryCapture {
     pub(super) fn install() -> Self {
         let (sender, events) = mpsc::unbounded_channel();
         let (resumptions_sender, resumptions) = mpsc::unbounded_channel();
+        let (mapped_terminals_sender, mapped_terminals) = mpsc::unbounded_channel();
         // Avoid caching no interest when another test first reaches a shared callsite.
         let interest_cache_guard =
             tracing::Dispatch::new(tracing::subscriber::NoSubscriber::default());
@@ -211,6 +223,7 @@ impl RetryTelemetryCapture {
             .with(RetryTelemetryLayer {
                 events: sender,
                 resumptions: resumptions_sender,
+                mapped_terminals: mapped_terminals_sender,
                 last_request: Mutex::new(None),
                 pending_retry: Mutex::new(None),
             })
@@ -220,6 +233,7 @@ impl RetryTelemetryCapture {
         Self {
             events,
             resumptions,
+            mapped_terminals,
             _subscriber: subscriber,
             _interest_cache_guard: interest_cache_guard,
         }
@@ -273,6 +287,244 @@ async fn wait_for_turn_completion(test: &TestCodex) {
         unreachable!("predicate guarantees a turn complete event");
     };
     assert_eq!(completed.error, None, "turn should complete successfully");
+}
+
+#[derive(Default)]
+struct HeldTurnItem {
+    entered: Notify,
+    release: Notify,
+}
+
+impl codex_extension_api::TurnItemContributor for HeldTurnItem {
+    fn contribute<'a>(
+        &'a self,
+        _thread_store: &'a codex_extension_api::ExtensionData,
+        _turn_store: &'a codex_extension_api::ExtensionData,
+        item: &'a mut codex_protocol::items::TurnItem,
+    ) -> codex_extension_api::ExtensionFuture<'a, Result<(), String>> {
+        Box::pin(async move {
+            if item.id() == "held-reasoning" {
+                self.entered.notify_one();
+                self.release.notified().await;
+            }
+            Ok(())
+        })
+    }
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn lite_close_observed_before_human_drain_yields_after_the_admitted_item() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut telemetry = RetryTelemetryCapture::install();
+    let gate = Arc::new(HeldTurnItem::default());
+    let mut extensions =
+        codex_extension_api::ExtensionRegistryBuilder::<codex_core::config::Config>::new();
+    extensions.turn_item_contributor(gate.clone());
+    let server = responses::start_websocket_server(vec![
+        vec![
+            vec![
+                responses::ev_response_created("warm"),
+                responses::ev_completed("warm"),
+            ],
+            vec![
+                responses::ev_response_created("old"),
+                responses::ev_reasoning_item_added("held-reasoning", &["thinking"]),
+                responses::ev_reasoning_item("held-reasoning", &["thinking"], &[]),
+            ],
+        ],
+        vec![vec![
+            responses::ev_response_created("new"),
+            responses::ev_completed("new"),
+        ]],
+    ])
+    .await;
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model| model.use_responses_lite = true)
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            config
+                .features
+                .enable(codex_features::Feature::InstantInterrupt)
+                .unwrap();
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    submit_user_input(&test, "first prompt").await?;
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    assert!(
+        tokio::time::timeout(Duration::from_secs(10), telemetry.mapped_terminals.recv())
+            .await?
+            .expect("mapped close")
+    );
+    let submission = test
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "queued steer".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    assert!(matches!(
+        submission,
+        codex_core::TurnInputSubmission::Steered { .. }
+    ));
+    gate.release.notify_one();
+    let follow_up = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(1, 0))
+        .await?
+        .body_json();
+    assert!(follow_up.to_string().contains("queued steer"));
+    tokio::time::timeout(Duration::from_secs(10), wait_for_turn_completion(&test)).await?;
+    assert_eq!(
+        telemetry.events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn stopped_backpressured_completion_persists_usage_and_charges_budget() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut telemetry = RetryTelemetryCapture::install();
+    let gate = Arc::new(HeldTurnItem::default());
+    let mut extensions =
+        codex_extension_api::ExtensionRegistryBuilder::<codex_core::config::Config>::new();
+    extensions.turn_item_contributor(gate.clone());
+    let (release_tail, tail_gate) = tokio::sync::oneshot::channel();
+    let mut tail = vec![responses::ev_function_call(
+        "stale-plan",
+        "update_plan",
+        r#"{"plan":[{"step":"must not run","status":"in_progress"}]}"#,
+    )];
+    // Match the mapped stream's 1,600-event channel capacity; the observed completion is the blocked next send.
+    tail.extend((1..1600).map(|_| responses::ev_response_created("buffered")));
+    tail.push(responses::ev_completed_with_tokens("charged", 42));
+    let (server, _) = core_test_support::streaming_sse::start_streaming_sse_server(vec![
+        vec![
+            core_test_support::streaming_sse::StreamingSseChunk {
+                gate: None,
+                body: responses::sse(vec![
+                    responses::ev_response_created("charged"),
+                    responses::ev_reasoning_item_added("held-reasoning", &["thinking"]),
+                    responses::ev_reasoning_item("held-reasoning", &["thinking"], &[]),
+                ]),
+            },
+            core_test_support::streaming_sse::StreamingSseChunk {
+                gate: Some(tail_gate),
+                body: responses::sse(tail),
+            },
+        ],
+        vec![core_test_support::streaming_sse::StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_response_created("follow-up"),
+                responses::ev_completed("follow-up"),
+            ]),
+        }],
+    ])
+    .await;
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            config.model_provider.supports_websockets = false;
+            config.update_plan_enabled = true;
+            config.rollout_budget = Some(super::rollout_budget::rollout_budget());
+            config
+                .features
+                .enable(codex_features::Feature::InstantInterrupt)
+                .unwrap();
+            config
+                .features
+                .disable(codex_features::Feature::EnableRequestCompression)
+                .unwrap();
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+    submit_user_input(&test, "first prompt").await?;
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    release_tail.send(()).expect("release response tail");
+    assert!(
+        !tokio::time::timeout(Duration::from_secs(10), telemetry.mapped_terminals.recv())
+            .await?
+            .expect("mapped completion")
+    );
+    let submission = test
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "queued steer".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    assert!(matches!(
+        submission,
+        codex_core::TurnInputSubmission::Steered { .. }
+    ));
+    gate.release.notify_one();
+    let mut saw_completion = false;
+    let mut saw_token_count = false;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&test.codex, |event| {
+            match event {
+                EventMsg::RawResponseCompleted(completed) if completed.response_id == "charged" => {
+                    assert_eq!(
+                        completed
+                            .token_usage
+                            .as_ref()
+                            .map(|usage| usage.total_tokens),
+                        Some(42)
+                    );
+                    saw_completion = true;
+                }
+                EventMsg::TokenCount(count)
+                    if count
+                        .info
+                        .as_ref()
+                        .is_some_and(|info| info.last_token_usage.total_tokens == 42) =>
+                {
+                    saw_token_count = true
+                }
+                EventMsg::PlanUpdate(_) => panic!("the stale buffered call must not execute"),
+                EventMsg::TurnComplete(completed) => {
+                    assert!(completed.error.is_none());
+                    return true;
+                }
+                _ => {}
+            }
+            false
+        }),
+    )
+    .await?;
+    assert!(saw_completion && saw_token_count);
+    test.codex.flush_rollout().await?;
+    let history = test.codex.load_history(/*include_archived*/ false).await?;
+    let records = history
+        .items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::TokenUsageRecord(record) if record.response_id == "charged" => {
+                Some(record)
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].usage.total_tokens, 42);
+    let requests = server.requests().await;
+    assert_eq!(requests.len(), 2);
+    let follow_up: serde_json::Value = serde_json::from_slice(&requests[1])?;
+    assert!(follow_up.to_string().contains("queued steer"));
+    assert!(follow_up.to_string().contains("58 weighted tokens left"));
+    assert!(!follow_up.to_string().contains("stale-plan"));
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
 }
 
 /// HTTP overloads recover within independent request and stream retry budgets.
@@ -355,6 +607,174 @@ async fn responses_http_overload_recovers_after_retry(retry_after: Option<&str>)
         telemetry.events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn steer_during_http_retry_after_waits_for_the_endpoint_deadline() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut telemetry = RetryTelemetryCapture::install();
+    let server = responses::start_mock_server().await;
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let observed = Arc::clone(&requests);
+    Mock::given(method("POST"))
+        .and(path("/v1/responses"))
+        .respond_with(move |request: &wiremock::Request| {
+            let mut requests = observed.lock().expect("request observation");
+            requests.push((Instant::now(), request.body.clone()));
+            if requests.len() == 1 {
+                ResponseTemplate::new(503)
+                    .insert_header("Retry-After", "1")
+                    .set_body_json(json!({ "error": { "code": "server_is_overloaded" } }))
+            } else {
+                responses::sse_response(responses::sse(vec![
+                    responses::ev_response_created("recovered"),
+                    responses::ev_completed("recovered"),
+                ]))
+            }
+        })
+        .mount(&server)
+        .await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.model_provider.supports_websockets = false;
+            config.model_provider.request_max_retries = Some(1);
+            config.model_provider.stream_max_retries = Some(0);
+            config
+                .features
+                .disable(codex_features::Feature::EnableRequestCompression)
+                .unwrap();
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    submit_user_input(&test, "original prompt").await?;
+    let retry = telemetry.next_retry().await;
+    assert_eq!(
+        (retry.layer.as_str(), retry.operation.as_str()),
+        ("http", "request")
+    );
+    let submission = test
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "queued steer".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    assert!(matches!(
+        submission,
+        codex_core::TurnInputSubmission::Steered { .. }
+    ));
+    assert!(wait_for_retry(&mut telemetry, &retry).await >= Duration::from_secs(1));
+    tokio::time::timeout(Duration::from_secs(10), wait_for_turn_completion(&test)).await?;
+
+    let requests = requests.lock().expect("request observation");
+    assert_eq!(requests.len(), 3);
+    assert!(requests[1].0.duration_since(requests[0].0) >= Duration::from_secs(1));
+    let replacement: serde_json::Value = serde_json::from_slice(&requests[2].1)?;
+    assert!(replacement.to_string().contains("queued steer"));
+    Ok(())
+}
+
+#[test_case::test_case(false; "plain_close")]
+#[test_case::test_case(true; "advised_provider_failure")]
+#[tokio::test(flavor = "current_thread")]
+async fn lite_human_drain_distinguishes_close_from_provider_failure(advised: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut telemetry = RetryTelemetryCapture::install();
+    let reasoning = responses::ev_reasoning_item("held-reasoning", &["thinking"], &[]);
+    let drain_events = if advised {
+        vec![json!({
+            "type": "response.failed",
+            "response": {"id": "old", "error": {
+                "code": "temporary_failure", "message": "try later", "headers": {"retry-after": "1"}
+            }}
+        })]
+    } else {
+        vec![]
+    };
+    let server = responses::start_websocket_server(vec![
+        vec![
+            vec![
+                responses::ev_response_created("warm"),
+                responses::ev_completed("warm"),
+            ],
+            vec![
+                responses::ev_response_created("old"),
+                responses::ev_reasoning_item_added("held-reasoning", &["thinking"]),
+                reasoning.clone(),
+            ],
+            drain_events,
+        ],
+        vec![vec![
+            responses::ev_response_created("new"),
+            responses::ev_completed("new"),
+        ]],
+    ])
+    .await;
+    let mut gate = server.observe_response_event(&reasoning);
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model| model.use_responses_lite = true)
+        .with_config(|config| {
+            config
+                .features
+                .enable(codex_features::Feature::InstantInterrupt)
+                .unwrap();
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    submit_user_input(&test, "first prompt").await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::ItemStarted(started)
+            if matches!(&started.item, codex_protocol::items::TurnItem::Reasoning(_)))
+        }),
+    )
+    .await?;
+    gate.wait_until_reached().await?;
+    let submission = test
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "queued steer".into(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    assert!(matches!(
+        submission,
+        codex_core::TurnInputSubmission::Steered { .. }
+    ));
+    gate.release().await?;
+    let interrupt = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(0, 2))
+        .await?
+        .body_json();
+    assert_eq!(interrupt["type"], "response.interrupt");
+    if advised {
+        let retry = telemetry.next_retry().await;
+        assert_eq!(
+            (retry.layer.as_str(), retry.operation.as_str()),
+            ("stream", "sampling")
+        );
+        assert!(wait_for_retry(&mut telemetry, &retry).await >= Duration::from_secs(1));
+    }
+    let follow_up = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(1, 0))
+        .await?
+        .body_json();
+    assert!(follow_up.to_string().contains("queued steer"));
+    tokio::time::timeout(Duration::from_secs(10), wait_for_turn_completion(&test)).await?;
+    if !advised {
+        assert_eq!(
+            telemetry.events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        );
+    }
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
     Ok(())
 }
 

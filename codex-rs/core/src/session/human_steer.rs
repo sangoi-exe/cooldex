@@ -15,15 +15,16 @@ pub(super) struct StartedItems {
 pub(super) struct StartedItem {
     id: Option<ResponseItemId>,
     pub(super) call_id: Option<String>,
-    kind: Option<&'static str>,
+    kind: &'static str,
     pub(super) turn_item: Option<TurnItem>,
     pub(super) streaming: bool,
     pub(super) consumer: Option<Box<dyn ToolArgumentDiffConsumer>>,
+    pub(super) admitted: bool,
 }
 
 impl StartedItem {
     fn matches(&self, item: &ResponseItem) -> bool {
-        if self.kind.is_some_and(|kind| kind != item.item_type()) {
+        if self.kind != item.item_type() {
             return false;
         }
         if let Some((started, completed)) = self.call_id.as_deref().zip(call_id(item))
@@ -32,23 +33,24 @@ impl StartedItem {
         {
             return started == completed;
         }
-        if self.kind.is_none()
-            && self.call_id.is_none()
-            && self
-                .id
-                .as_ref()
-                .zip(call_id(item))
-                .is_some_and(|(id, call)| id.as_str() == call)
-        {
-            return true;
-        }
         self.id.as_ref().zip(item.id()).is_some_and(|(a, b)| a == b)
     }
 
-    pub(super) fn restore_id(&self, item: &mut ResponseItem) {
-        if self.kind.is_some()
-            && let Some(id) = &self.id
+    fn matches_call_delta(&self, item_id: &str, call_id: Option<&str>) -> bool {
+        if !matches!(self.kind, "function_call" | "custom_tool_call") {
+            return false;
+        }
+        if let Some((a, b)) = self.call_id.as_deref().zip(call_id)
+            && !a.is_empty()
+            && !b.is_empty()
         {
+            return a == b;
+        }
+        self.id.as_ref().is_some_and(|id| id.as_str() == item_id)
+    }
+
+    pub(super) fn restore_id(&self, item: &mut ResponseItem) {
+        if let Some(id) = &self.id {
             item.set_id(Some(id.clone()));
         }
     }
@@ -73,17 +75,18 @@ impl StartedItems {
         self.items
             .iter()
             .flatten()
-            .any(|started| started.matches(item))
-    }
-
-    pub(super) fn was_started_by_delta(&self, item: &ResponseItem) -> bool {
-        self.items
-            .iter()
-            .flatten()
-            .any(|started| started.kind.is_none() && started.matches(item))
+            .any(|started| started.admitted && started.matches(item))
     }
 
     pub(super) fn start(&mut self, item: &ResponseItem) -> usize {
+        self.track(item, true)
+    }
+
+    pub(super) fn announce_call(&mut self, item: &ResponseItem) -> usize {
+        self.track(item, false)
+    }
+
+    fn track(&mut self, item: &ResponseItem, admitted: bool) -> usize {
         if let Some(index) = self.items.iter().position(|started| {
             started
                 .as_ref()
@@ -94,36 +97,52 @@ impl StartedItems {
             started.call_id = call_id(item)
                 .map(str::to_owned)
                 .or_else(|| started.call_id.clone());
-            started.kind = Some(item.item_type());
-            self.current = Some(index);
+            started.kind = item.item_type();
+            if admitted && !started.admitted {
+                started.admitted = true;
+                self.count += 1;
+            }
+            if started.admitted {
+                self.current = Some(index);
+            }
             return index;
         }
         let index = self.items.len();
         self.items.push(Some(StartedItem {
             id: item.id().cloned(),
             call_id: call_id(item).map(str::to_owned),
-            kind: Some(item.item_type()),
+            kind: item.item_type(),
             turn_item: None,
             streaming: false,
             consumer: None,
+            admitted,
         }));
-        self.count += 1;
-        self.current = Some(index);
+        if admitted {
+            self.count += 1;
+            self.current = Some(index);
+        }
         index
     }
 
-    pub(super) fn start_call_delta(&mut self, item_id: &str, call_id: Option<&str>) {
-        let index = self.items.len();
-        self.items.push(Some(StartedItem {
-            id: (!item_id.is_empty()).then(|| ResponseItemId::from_server(item_id.to_string())),
-            call_id: call_id.map(str::to_owned),
-            kind: None,
-            turn_item: None,
-            streaming: false,
-            consumer: None,
-        }));
-        self.count += 1;
+    pub(super) fn admit_call_delta(
+        &mut self,
+        item_id: &str,
+        call_id: Option<&str>,
+    ) -> Option<usize> {
+        let index = self.items.iter().position(|started| {
+            started
+                .as_ref()
+                .is_some_and(|started| started.matches_call_delta(item_id, call_id))
+        })?;
+        let started = self.items[index]
+            .as_mut()
+            .expect("announced item is present");
+        if !started.admitted {
+            started.admitted = true;
+            self.count += 1;
+        }
         self.current = Some(index);
+        Some(index)
     }
 
     pub(super) fn get_mut(&mut self, index: usize) -> &mut StartedItem {
@@ -143,15 +162,10 @@ impl StartedItems {
         item_id: &str,
         call_id: Option<&str>,
     ) -> Option<&mut StartedItem> {
-        self.items.iter_mut().flatten().find(|started| {
-            if let Some((a, b)) = started.call_id.as_deref().zip(call_id)
-                && !a.is_empty()
-                && !b.is_empty()
-            {
-                return a == b;
-            }
-            started.id.as_ref().is_some_and(|id| id.as_str() == item_id)
-        })
+        self.items
+            .iter_mut()
+            .flatten()
+            .find(|started| started.matches_call_delta(item_id, call_id))
     }
 
     pub(super) fn take(&mut self, item: &ResponseItem) -> Option<StartedItem> {
@@ -163,8 +177,13 @@ impl StartedItems {
         if self.current == Some(index) {
             self.current = None;
         }
-        self.count -= 1;
-        self.items[index].take()
+        let started = self.items[index].take().expect("matched item is present");
+        if started.admitted {
+            self.count -= 1;
+            Some(started)
+        } else {
+            None
+        }
     }
 
     pub(super) fn reject_current(&mut self) {
@@ -201,19 +220,33 @@ mod tests {
     }
 
     #[test]
-    fn a_delta_then_added_is_one_started_action() {
+    fn an_announced_call_is_not_started_until_its_arguments() {
         let mut started = StartedItems::default();
-        started.start_call_delta("item-a", Some("call-a"));
-        started.start(&call("item-a", "call-a"));
+        started.announce_call(&call("item-a", "call-a"));
+        assert!(started.is_empty());
+        assert!(!started.contains(&call("item-a", "call-a")));
+        started.admit_call_delta("item-a", Some("call-a"));
+        assert!(!started.is_empty());
         assert!(started.take(&call("item-a", "call-a")).is_some());
         assert!(started.is_empty());
     }
 
     #[test]
-    fn delta_call_id_fallback_matches_later_call() {
+    fn unannounced_delta_does_not_start_a_call() {
         let mut started = StartedItems::default();
-        started.start_call_delta("call-a", None);
-        assert!(started.take(&call("generated-item", "call-a")).is_some());
+        assert!(started.admit_call_delta("item-a", Some("call-a")).is_none());
         assert!(started.is_empty());
+    }
+
+    #[test]
+    fn argument_delta_preserves_the_announced_item_and_call_identity() {
+        let mut started = StartedItems::default();
+        started.announce_call(&call("server-item", "call-a"));
+        assert!(started.admit_call_delta("server-item", None).is_some());
+        let mut done = call("mapper-item", "call-a");
+        let admitted = started.take(&done).expect("matching call id");
+        admitted.restore_id(&mut done);
+        assert_eq!(done.id().map(ResponseItemId::as_str), Some("server-item"));
+        assert_eq!(call_id(&done), Some("call-a"));
     }
 }

@@ -7,6 +7,7 @@ use std::time::Duration;
 use std::time::Instant;
 
 use crate::client::ModelClientSession;
+use crate::client_common::MappedResponseEvent;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::compact::AutoCompactionDisabled;
@@ -2436,13 +2437,13 @@ async fn try_run_sampling_request(
             .input_queue
             .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
             .await;
+    // Merge-safety anchor: a steer skips an unopened request, but cannot cancel an in-progress setup and bypass its HTTP retry deadline.
     let stream = if human_already_pending {
         None
     } else {
         tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => return Err(CodexErr::TurnAborted),
-            _ = human_input.cancelled() => None,
             stream = client_session.stream(
                 &prompt,
                 &step_context.settings.model_info,
@@ -2457,7 +2458,6 @@ async fn try_run_sampling_request(
     };
     drop(prompt);
     let Some(stream) = stream else {
-        client_session.discard_response_continuation();
         if let Some(finish_post_request) = finish_post_request {
             finish_post_request(PostModelRequest {
                 status: ModelRequestStatus::Cancelled,
@@ -2499,7 +2499,7 @@ async fn try_run_sampling_request(
     let mut last_agent_message: Option<String> = None;
     let mut started_items = StartedItems::default();
     let mut draining_for_human = false;
-    let mut ready_events_to_check = None;
+    let mut stopped_for_human = false;
     let mut human_boundary = sess
         .input_queue
         .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
@@ -2541,8 +2541,9 @@ async fn try_run_sampling_request(
                 let _ = interrupt.send(codex_api::ResponseInterrupt::Drain);
                 draining_for_human = true;
             } else {
-                // Snapshot only events already buffered; no later provider input can extend this nonblocking terminal-accounting check.
-                ready_events_to_check = Some(stream.rx_event.len());
+                // Stop the mapper before its next upstream read, then drain its already-observed events through sender closure.
+                stream.consumer_dropped.cancel();
+                stopped_for_human = true;
                 draining_for_human = true;
             }
         }
@@ -2563,46 +2564,24 @@ async fn try_run_sampling_request(
         );
 
         let receive_started = Instant::now();
-        let event = if let Some(remaining) = ready_events_to_check.as_mut() {
-            if cancellation_token.is_cancelled() {
-                Err(())
-            } else if *remaining == 0 {
-                break Ok(SamplingRequestResult {
-                    needs_follow_up,
-                    last_agent_message,
-                });
-            } else {
-                *remaining -= 1;
-                match stream.rx_event.try_recv() {
-                    Ok(event) => Ok(Ok(Some(event))),
-                    Err(_) => {
-                        break Ok(SamplingRequestResult {
-                            needs_follow_up,
-                            last_agent_message,
-                        });
-                    }
-                }
+        let event = tokio::select! {
+            biased;
+            _ = cancellation_token.cancelled() => Err(()),
+            _ = human_input.cancelled(), if started_items.is_empty() && !draining_for_human => {
+                human_boundary = true;
+                continue;
             }
-        } else {
-            tokio::select! {
-                biased;
-                _ = cancellation_token.cancelled() => Err(()),
-                _ = human_input.cancelled(), if started_items.is_empty() && !draining_for_human => {
+            _ = other_preempt.cancelled(), if !stopped_for_human => {
+                if human_input.is_cancelled() || sess.input_queue.has_pending_human_input(
+                    &sess.active_turn, &turn_context.sub_id,
+                ).await {
                     human_boundary = true;
+                    other_preempt = CancellationToken::new();
                     continue;
                 }
-                _ = other_preempt.cancelled() => {
-                    if human_input.is_cancelled() || sess.input_queue.has_pending_human_input(
-                        &sess.active_turn, &turn_context.sub_id,
-                    ).await {
-                        human_boundary = true;
-                        other_preempt = CancellationToken::new();
-                        continue;
-                    }
-                    Ok(Err(()))
-                },
-                event = stream.next().instrument(trace_span!(parent: &handle_responses, "receiving")) => Ok(Ok(event)),
-            }
+                Ok(Err(()))
+            },
+            event = stream.next_for_sampling().instrument(trace_span!(parent: &handle_responses, "receiving")) => Ok(Ok(event)),
         };
         // Split the existing iteration span without adding another span per streamed delta.
         handle_responses.record(
@@ -2637,17 +2616,35 @@ async fn try_run_sampling_request(
         };
 
         if cancellation_token.is_cancelled()
-            && !matches!(event.as_ref(), Some(Err(err))
+            && !matches!(event.as_ref(), Some(MappedResponseEvent::Event(Err(err)))
                 if matches!(err.details(), CodexErrorDetails::ResponseIncomplete(_)))
         {
             break Err(CodexErr::TurnAborted);
         }
 
-        let event = match event.unwrap_or_else(|| {
-            Err(CodexErr::Stream(
+        if event.is_none() && stopped_for_human {
+            break Ok(SamplingRequestResult {
+                needs_follow_up,
+                last_agent_message,
+            });
+        }
+        let event = match event {
+            Some(MappedResponseEvent::WebsocketClosed(_))
+                if step_context.settings.model_info.use_responses_lite
+                    && (draining_for_human || *draining_for_mailbox) =>
+            {
+                break Ok(SamplingRequestResult {
+                    needs_follow_up: true,
+                    last_agent_message,
+                });
+            }
+            Some(MappedResponseEvent::WebsocketClosed(error)) => Err(error),
+            Some(MappedResponseEvent::Event(event)) => event,
+            None => Err(CodexErr::Stream(
                 "stream closed before response.completed".into(),
-            ))
-        }) {
+            )),
+        };
+        let event = match event {
             Ok(event) => event,
             Err(err) => {
                 if let CodexErrorDetails::ResponseIncomplete(incomplete) = err.details() {
@@ -2660,19 +2657,18 @@ async fn try_run_sampling_request(
                     .await;
                     should_emit_token_count |= incomplete.token_usage.is_some();
                 }
-                if *draining_for_mailbox && matches!(err.details(), CodexErrorDetails::Stream(_)) {
-                    // Mail already requires a follow-up, even if the producer exited before
-                    // receiving the interrupt. Do not retry without that pending input.
-                    break Ok(SamplingRequestResult {
-                        needs_follow_up: true,
-                        last_agent_message,
-                    });
-                }
                 break Err(err);
             }
         };
 
-        if ready_events_to_check.is_some() && !matches!(&event, ResponseEvent::Completed { .. }) {
+        if stopped_for_human
+            && !matches!(
+                &event,
+                ResponseEvent::Completed { .. }
+                    | ResponseEvent::ServerReasoningIncluded(_)
+                    | ResponseEvent::RateLimits(_)
+            )
+        {
             continue;
         }
 
@@ -2755,7 +2751,7 @@ async fn try_run_sampling_request(
                         .input_queue
                         .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
                         .await;
-                let cancel_for_mailbox = *draining_for_mailbox && !human_boundary;
+                let cancel_for_mailbox = *draining_for_mailbox;
                 let mut ctx = HandleOutputCtx {
                     sess: sess.clone(),
                     step_context: Arc::clone(&step_context),
@@ -2857,6 +2853,7 @@ async fn try_run_sampling_request(
                     });
                 }
             }
+            // Merge-safety anchor: an empty call announcement records identity without admitting its effect before arguments start.
             ResponseEvent::OutputItemAdded(mut item) => {
                 let already_started = started_items.contains(&item);
                 if !already_started
@@ -2872,11 +2869,39 @@ async fn try_run_sampling_request(
                     started_items.reject_current();
                     continue;
                 }
-                if already_started && !started_items.was_started_by_delta(&item) {
+                if already_started {
                     continue;
                 }
+                let call_has_arguments = match &item {
+                    ResponseItem::FunctionCall {
+                        call_id,
+                        name,
+                        arguments,
+                        ..
+                    } => Some((call_id, name, !arguments.is_empty())),
+                    ResponseItem::CustomToolCall {
+                        call_id,
+                        name,
+                        input,
+                        ..
+                    } => Some((call_id, name, !input.is_empty())),
+                    _ => None,
+                };
+                if call_has_arguments
+                    .as_ref()
+                    .is_some_and(|(call_id, name, _)| call_id.is_empty() || name.is_empty())
+                {
+                    continue;
+                }
+                let awaiting_arguments = call_has_arguments
+                    .as_ref()
+                    .is_some_and(|(_, _, has_arguments)| !has_arguments);
                 assign_missing_streamed_response_item_id(&mut item, /*active_item*/ None);
-                let started_index = started_items.start(&item);
+                let started_index = if awaiting_arguments {
+                    started_items.announce_call(&item)
+                } else {
+                    started_items.start(&item)
+                };
                 sess.reserve_assistant_message_order(&turn_context, &item)
                     .await;
                 if !*draining_for_mailbox
@@ -3091,10 +3116,16 @@ async fn try_run_sampling_request(
                 call_id,
                 delta,
             } => {
-                if started_items
+                if delta.is_empty() {
+                    continue;
+                }
+                let Some(admitted) = started_items
                     .call_delta_mut(&item_id, call_id.as_deref())
-                    .is_none()
-                {
+                    .map(|started| started.admitted)
+                else {
+                    continue;
+                };
+                if !admitted {
                     if draining_for_human
                         || human_input.is_cancelled()
                         || sess
@@ -3105,14 +3136,13 @@ async fn try_run_sampling_request(
                         human_boundary = true;
                         abandoned_response = true;
                         started_items.reject_current();
-                    } else {
-                        started_items.start_call_delta(&item_id, call_id.as_deref());
+                        continue;
                     }
-                    continue;
                 }
-                let started = started_items
-                    .call_delta_mut(&item_id, call_id.as_deref())
-                    .expect("matching started item");
+                let started_index = started_items
+                    .admit_call_delta(&item_id, call_id.as_deref())
+                    .expect("matching announced item");
+                let started = started_items.get_mut(started_index);
                 let Some(call_id) = call_id.or_else(|| started.call_id.clone()) else {
                     continue;
                 };

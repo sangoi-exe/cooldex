@@ -43,7 +43,9 @@ async fn interceptors_forward_before_completion_in_order_and_cancel_upstream() {
         vec![Box::new(Append("a")), Box::new(Append("b"))],
     );
     tx_event
-        .send(Ok(ResponseEvent::OutputTextDelta("text".into())))
+        .send(crate::client_common::MappedResponseEvent::Event(Ok(
+            ResponseEvent::OutputTextDelta("text".into()),
+        )))
         .await
         .unwrap();
     // Upstream remains open and has not sent Completed.

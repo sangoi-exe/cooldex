@@ -31,6 +31,7 @@ use http::StatusCode;
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::map::Map as JsonMap;
+use std::collections::VecDeque;
 use std::future::Future;
 use std::sync::Arc;
 use std::sync::OnceLock;
@@ -59,6 +60,7 @@ struct WsStream {
     routing_affinity: Option<codex_http_client::ChatGptRoutingAffinity>,
     tx_command: mpsc::Sender<WsCommand>,
     rx_message: mpsc::UnboundedReceiver<Result<Message, WsError>>,
+    pending_messages: VecDeque<Result<Message, WsError>>,
     pump_task: tokio::task::JoinHandle<()>,
 }
 
@@ -132,6 +134,7 @@ impl WsStream {
             routing_affinity,
             tx_command,
             rx_message,
+            pending_messages: VecDeque::new(),
             pump_task,
         }
     }
@@ -139,6 +142,7 @@ impl WsStream {
     async fn request(
         &mut self,
         make_command: impl FnOnce(oneshot::Sender<Result<(), WsError>>) -> WsCommand,
+        preserve_pending: bool,
     ) -> Result<(), WsError> {
         let (tx_result, rx_result) = oneshot::channel();
         if self.tx_command.send(make_command(tx_result)).await.is_ok()
@@ -147,17 +151,27 @@ impl WsStream {
             return result;
         }
         while let Some(message) = self.rx_message.recv().await {
-            message?;
+            if preserve_pending {
+                self.pending_messages.push_back(message);
+            } else {
+                message?;
+            }
         }
         Err(WsError::ConnectionClosed)
     }
 
-    async fn send(&mut self, message: Message) -> Result<(), WsError> {
-        self.request(|tx_result| WsCommand::Send { message, tx_result })
-            .await
+    async fn send(&mut self, message: Message, preserve_pending: bool) -> Result<(), WsError> {
+        self.request(
+            |tx_result| WsCommand::Send { message, tx_result },
+            preserve_pending,
+        )
+        .await
     }
 
     async fn next(&mut self) -> Option<Result<Message, WsError>> {
+        if let Some(message) = self.pending_messages.pop_front() {
+            return Some(message);
+        }
         self.rx_message.recv().await
     }
 }
@@ -646,6 +660,9 @@ fn websocket_config() -> WebSocketConfig {
 }
 
 fn map_ws_stream_error(error: WsError) -> ApiError {
+    if matches!(&error, WsError::ConnectionClosed | WsError::AlreadyClosed) {
+        return ApiError::WebsocketClosed(error.to_string());
+    }
     match codex_websocket_client::network_policy_denial(&error) {
         Some(denied) => ApiError::Transport(TransportError::Policy(denied)),
         None => ApiError::Stream(error.to_string()),
@@ -795,6 +812,7 @@ async fn run_websocket_response_stream(
         idle_timeout,
         telemetry.as_ref(),
         timing_log_context.connection_reused,
+        /*preserve_pending*/ false,
     )
     .await?;
 
@@ -803,6 +821,7 @@ async fn run_websocket_response_stream(
     let mut interruption = None;
     let mut response_id = None;
     let mut awaiting_interrupt_ack = false;
+    let mut failed_interrupt_close = None;
     loop {
         let poll_start = Instant::now();
         let response = tokio::select! {
@@ -811,7 +830,7 @@ async fn run_websocket_response_stream(
             }
             request = &mut interrupt_request, if response_id.is_some() => {
                 interruption = Some(request);
-                send_websocket_request(
+                if let Err(error) = send_websocket_request(
                     ws_stream,
                     serde_json::json!({
                         "type": "response.interrupt",
@@ -821,8 +840,15 @@ async fn run_websocket_response_stream(
                     idle_timeout,
                     /*telemetry*/ None,
                     timing_log_context.connection_reused,
-                )
-                .await?;
+                    matches!(request, ResponseInterrupt::Drain),
+                ).await {
+                    if matches!(&error, ApiError::WebsocketClosed(_)) && matches!(request, ResponseInterrupt::Drain) {
+                        // Drain messages already received by the pump before accepting its close.
+                        failed_interrupt_close = Some(error);
+                        continue;
+                    }
+                    return Err(error);
+                }
                 awaiting_interrupt_ack = matches!(request, ResponseInterrupt::Cancel { .. });
                 continue;
             }
@@ -833,12 +859,17 @@ async fn run_websocket_response_stream(
         let message = match response {
             Ok(Some(Ok(msg))) => msg,
             Ok(Some(Err(err))) => {
+                if matches!(&err, WsError::ConnectionClosed | WsError::AlreadyClosed)
+                    && let Some(error) = failed_interrupt_close.take()
+                {
+                    return Err(error);
+                }
                 return Err(map_ws_stream_error(err));
             }
             Ok(None) => {
-                return Err(ApiError::Stream(
-                    "stream closed before response.completed".into(),
-                ));
+                return Err(failed_interrupt_close.unwrap_or_else(|| {
+                    ApiError::WebsocketClosed("stream closed before response.completed".into())
+                }));
             }
             Err(err) => {
                 return Err(err);
@@ -978,9 +1009,11 @@ async fn run_websocket_response_stream(
                 return Err(ApiError::Stream("unexpected binary websocket event".into()));
             }
             Message::Close(_) => {
-                return Err(ApiError::Stream(
-                    "websocket closed by server before response.completed".into(),
-                ));
+                return Err(failed_interrupt_close.unwrap_or_else(|| {
+                    ApiError::WebsocketClosed(
+                        "websocket closed by server before response.completed".into(),
+                    )
+                }));
             }
             Message::Frame(_) => {}
             Message::Ping(_) | Message::Pong(_) => {}
@@ -1038,11 +1071,12 @@ async fn send_websocket_request(
     idle_timeout: Duration,
     telemetry: Option<&Arc<dyn WebsocketTelemetry>>,
     connection_reused: bool,
+    preserve_pending: bool,
 ) -> Result<(), ApiError> {
     let request_start = Instant::now();
     let result = tokio::time::timeout(
         idle_timeout,
-        ws_stream.send(Message::Text(request_text.into())),
+        ws_stream.send(Message::Text(request_text.into()), preserve_pending),
     )
     .await
     .map_err(|_| ApiError::Stream("idle timeout sending websocket request".into()))
@@ -1056,9 +1090,7 @@ async fn send_websocket_request(
         );
     }
 
-    result?;
-
-    Ok(())
+    result
 }
 
 fn serialize_websocket_request(request: &ResponsesWsRequest<'_>) -> Result<String, ApiError> {

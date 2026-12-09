@@ -2226,8 +2226,8 @@ async fn steer_during_stream_retry_skips_backoff() {
         vec![
             responses::sse_failed(
                 "resp-failed",
-                "rate_limit_exceeded",
-                "Rate limit exceeded. Please try again in 60s.",
+                "temporary_failure",
+                "Temporary stream failure.",
             ),
             responses::sse_completed("resp-follow-up"),
         ],
@@ -2251,7 +2251,7 @@ async fn steer_during_stream_retry_skips_backoff() {
     submit_user_input(codex, "first prompt").await;
     wait_for_event(codex, |event| matches!(event, EventMsg::StreamError(_))).await;
     steer_user_input(codex, "second prompt").await;
-    // Completion must not wait for the server's 60-second retry delay.
+    // Unadvised local backoff can yield to the queued steer.
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         wait_for_successful_turn(codex),
@@ -2271,6 +2271,78 @@ async fn steer_during_stream_retry_skips_backoff() {
         .shutdown_and_wait()
         .await
         .expect("shut down test session");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn empty_function_announcement_still_dispatches_a_no_argument_tool_without_steer() {
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![
+            chunk(ev_response_created("first")),
+            chunk(json!({"type": "response.output_item.added", "item": {
+                "type": "function_call", "id": "no-args-item", "call_id": "no-args-call",
+                "name": "no_args", "arguments": ""
+            }})),
+            chunk(ev_function_call("no-args-call", "no_args", "{}")),
+            chunk(ev_completed("first")),
+        ],
+        response_completed_chunks("follow-up"),
+    ])
+    .await;
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_config(|config| {
+            config.model_provider.supports_websockets = false;
+            config
+                .features
+                .disable(Feature::EnableRequestCompression)
+                .unwrap();
+        })
+        .build_with_streaming_server(&server)
+        .await
+        .expect("build test session");
+    let codex = test
+        .thread_manager
+        .start_thread(StartThreadOptions {
+            dynamic_tools: vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
+                name: "no_args".into(),
+                description: "A no-argument tool.".into(),
+                input_schema: json!({"type": "object", "properties": {}}),
+                defer_loading: false,
+            })],
+            ..StartThreadOptions::new(test.config.clone())
+        })
+        .await
+        .expect("start thread with dynamic tool")
+        .thread;
+    submit_user_input(&codex, "Call the no-argument tool.").await;
+    let EventMsg::DynamicToolCallRequest(request) = wait_for_event(&codex, |event| {
+        matches!(event, EventMsg::DynamicToolCallRequest(request) if request.tool == "no_args")
+    }).await else {
+        unreachable!("predicate guarantees a dynamic tool call");
+    };
+    assert_eq!(request.call_id, "no-args-call");
+    codex
+        .submit(Op::DynamicToolResponse {
+            id: request.call_id,
+            response: DynamicToolResponse {
+                content_items: vec![DynamicToolCallOutputContentItem::InputText {
+                    text: "done".into(),
+                }],
+                success: true,
+            },
+        })
+        .await
+        .expect("finish the tool");
+    wait_for_turn_complete(&codex).await;
+    let requests = server.requests().await;
+    let follow_up: Value = from_slice(&requests[1]).expect("parse follow-up");
+    assert!(call_output_text(&follow_up, "function_call_output", "no-args-call").is_some());
+    codex.shutdown_and_wait().await.expect("shut down thread");
+    test.codex
+        .shutdown_and_wait()
+        .await
+        .expect("shut down initial thread");
+    server.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2906,10 +2978,7 @@ async fn user_input_follows_started_reasoning_before_later_actions() {
     assert!(reasoning < steer);
     assert!(!second.to_string().contains("call-stale"));
     assert!(!second.to_string().contains("stale answer"));
-    assert_two_responses_input_snapshot(
-        "pending_input_steer_after_started_reasoning",
-        &requests,
-    );
+    assert_two_responses_input_snapshot("pending_input_steer_after_started_reasoning", &requests);
 
     server.shutdown().await;
 }

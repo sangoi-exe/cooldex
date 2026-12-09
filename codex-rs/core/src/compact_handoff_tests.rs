@@ -71,7 +71,7 @@ fn reasoning_item() -> ResponseItem {
 fn response_stream(events: Vec<Result<ResponseEvent, CodexErr>>) -> ResponseStream {
     let (tx, rx) = mpsc::channel(events.len().max(1));
     for event in events {
-        tx.try_send(event)
+        tx.try_send(crate::client_common::MappedResponseEvent::Event(event))
             .expect("response stream test channel should have capacity");
     }
     drop(tx);

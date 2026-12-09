@@ -260,7 +260,8 @@ pub enum Feature {
     DeferMailboxPreemption,
     /// Allow agent messages to wake idle root sessions after a completed turn.
     WakeOnAgentMessages,
-    /// Preempt responses and yield foreground code-mode observations on new user input.
+    /// Allow foreground Code Mode observations to yield and legacy non-human input to preempt sampling.
+    /// Human steering follows action boundaries independently of this flag.
     InstantInterrupt,
     /// Interrupt upstream inference when a turn is cancelled.
     InterruptOnCancel,

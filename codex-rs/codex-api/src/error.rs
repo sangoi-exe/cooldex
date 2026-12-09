@@ -15,6 +15,10 @@ pub enum ApiError {
     Api { status: StatusCode, message: String },
     #[error("stream error: {0}")]
     Stream(String),
+    // Merge-safety anchor: keep plain WebSocket closure distinguishable from typed provider errors until sampling handles pending input.
+    /// A WebSocket peer closed before response completion.
+    #[error("stream error: {0}")]
+    WebsocketClosed(String),
     #[error("stream error: Incomplete response returned, reason: content_filter")]
     ContentFilter,
     #[error(transparent)]

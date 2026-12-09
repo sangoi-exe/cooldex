@@ -123,6 +123,7 @@ use uuid::Uuid;
 use crate::attestation::AttestationContext;
 use crate::attestation::AttestationProvider;
 use crate::attestation::X_OAI_ATTESTATION_HEADER;
+use crate::client_common::MappedResponseEvent;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
 use crate::client_common::ResponseStream;
@@ -2591,7 +2592,7 @@ where
         + 'static,
 {
     let (tx_event, rx_event) =
-        mpsc::channel::<Result<ResponseEvent>>(RESPONSE_STREAM_CHANNEL_CAPACITY);
+        mpsc::channel::<MappedResponseEvent>(RESPONSE_STREAM_CHANNEL_CAPACITY);
     let consumer_dropped = CancellationToken::new();
     let consumer_dropped_for_stream = consumer_dropped.clone();
 
@@ -2607,8 +2608,10 @@ where
         if let Some(upstream_request_id) = upstream_request_id {
             feedback_tags!(last_model_request_id = upstream_request_id);
         }
+        // Merge-safety anchor: an abandoned consumer keeps this channel open while the mapper finishes an observed send, then cancellation wins before another upstream read.
         loop {
             let event = tokio::select! {
+                biased;
                 _ = consumer_dropped.cancelled() => {
                     inference_trace_attempt.record_cancelled(
                         STREAM_DROPPED_REASON,
@@ -2638,7 +2641,9 @@ where
                         items_added.push(item.clone());
                     }
                     if tx_event
-                        .send(Ok(ResponseEvent::OutputItemDone(item)))
+                        .send(MappedResponseEvent::Event(Ok(
+                            ResponseEvent::OutputItemDone(item),
+                        )))
                         .await
                         .is_err()
                     {
@@ -2674,17 +2679,18 @@ where
                     }
                     items_added = Vec::new();
                     if tx_event
-                        .send(Ok(ResponseEvent::Completed {
+                        .send(MappedResponseEvent::Event(Ok(ResponseEvent::Completed {
                             response_id,
                             token_usage,
                             usage_metadata,
                             end_turn,
-                        }))
+                        })))
                         .await
                         .is_err()
                     {
                         return;
                     }
+                    return;
                 }
                 Ok(mut event) => {
                     if let ResponseEvent::OutputItemAdded(item) = &mut event {
@@ -2698,7 +2704,11 @@ where
                             i64::try_from(request_start.elapsed().as_millis()).unwrap_or(i64::MAX),
                         );
                     }
-                    if tx_event.send(Ok(event)).await.is_err() {
+                    if tx_event
+                        .send(MappedResponseEvent::Event(Ok(event)))
+                        .await
+                        .is_err()
+                    {
                         inference_trace_attempt.record_cancelled(
                             STREAM_DROPPED_REASON,
                             upstream_request_id,
@@ -2715,6 +2725,7 @@ where
                     if let Some(upstream_request_id) = upstream_request_id {
                         feedback_tags!(last_model_request_id = upstream_request_id);
                     }
+                    let websocket_closed = matches!(&err, ApiError::WebsocketClosed(_));
                     let mapped = provider.map_api_error(err);
                     // Terminal response output is trace evidence. Only streamed done items
                     // belong to the continuation cache or reach tool dispatch.
@@ -2744,7 +2755,12 @@ where
                         session_telemetry.see_event_completed_failed(&mapped);
                         logged_error = true;
                     }
-                    if tx_event.send(Err(mapped)).await.is_err() {
+                    let event = if websocket_closed {
+                        MappedResponseEvent::WebsocketClosed(mapped)
+                    } else {
+                        MappedResponseEvent::Event(Err(mapped))
+                    };
+                    if tx_event.send(event).await.is_err() {
                         return;
                     }
                 }

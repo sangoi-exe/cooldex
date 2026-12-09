@@ -1,4 +1,5 @@
 pub use codex_api::ResponseEvent;
+use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::ContentItem;
@@ -120,19 +121,37 @@ fn normalize_image_detail(detail: &mut Option<ImageDetail>, model_info: &ModelIn
     }
 }
 
+pub(crate) enum MappedResponseEvent {
+    Event(Result<ResponseEvent>),
+    WebsocketClosed(CodexErr),
+}
+
 pub struct ResponseStream {
-    pub(crate) rx_event: mpsc::Receiver<Result<ResponseEvent>>,
+    pub(crate) rx_event: mpsc::Receiver<MappedResponseEvent>,
     pub(crate) interrupt: Option<oneshot::Sender<codex_api::ResponseInterrupt>>,
     /// Signals the mapper task that the consumer stopped polling before the
     /// provider stream reached its own terminal event.
     pub(crate) consumer_dropped: CancellationToken,
 }
 
+impl ResponseStream {
+    pub(crate) async fn next_for_sampling(&mut self) -> Option<MappedResponseEvent> {
+        self.rx_event.recv().await
+    }
+}
+
 impl Stream for ResponseStream {
     type Item = Result<ResponseEvent>;
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        self.rx_event.poll_recv(cx)
+        match self.rx_event.poll_recv(cx) {
+            Poll::Ready(Some(MappedResponseEvent::Event(event))) => Poll::Ready(Some(event)),
+            Poll::Ready(Some(MappedResponseEvent::WebsocketClosed(error))) => {
+                Poll::Ready(Some(Err(error)))
+            }
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
     }
 }
 
