@@ -2219,7 +2219,7 @@ async fn turn_interrupt_stops_websocket_inference(
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn steer_during_stream_retry_skips_backoff() {
+async fn steer_during_unadvised_stream_retry_reaches_the_follow_up_request() {
     let server = responses::start_mock_server().await;
     let mock = responses::mount_sse_sequence(
         &server,
@@ -2251,13 +2251,12 @@ async fn steer_during_stream_retry_skips_backoff() {
     submit_user_input(codex, "first prompt").await;
     wait_for_event(codex, |event| matches!(event, EventMsg::StreamError(_))).await;
     steer_user_input(codex, "second prompt").await;
-    // Unadvised local backoff can yield to the queued steer.
     tokio::time::timeout(
         std::time::Duration::from_secs(10),
         wait_for_successful_turn(codex),
     )
     .await
-    .expect("steer should interrupt retry backoff");
+    .expect("the turn should finish with the queued steer");
 
     let requests = mock.requests();
     assert_eq!(requests.len(), 2);

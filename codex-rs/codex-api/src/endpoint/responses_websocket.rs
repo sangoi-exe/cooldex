@@ -843,7 +843,7 @@ async fn run_websocket_response_stream(
                     matches!(request, ResponseInterrupt::Drain),
                 ).await {
                     if matches!(&error, ApiError::WebsocketClosed(_)) && matches!(request, ResponseInterrupt::Drain) {
-                        // Drain messages already received by the pump before accepting its close.
+                        // Merge-safety anchor: a buffered provider reply takes precedence over a plain WebSocket close during Lite Drain. Keep that close distinct from provider errors for Core.
                         failed_interrupt_close = Some(error);
                         continue;
                     }

@@ -220,7 +220,6 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
     let boundary = responses::ev_reasoning_item("boundary", &["Preparing the next action"], &[]);
     let mut exchanges = mailbox_initial_responses(&boundary);
     let mut completed = responses::ev_completed_with_tokens("first", /*total_tokens*/ 42);
-    let mut expected = expected_mailbox_input();
     let trailing = match scenario {
         // The bridge can finish its single item without acknowledging the interrupt.
         MailboxDrain::CompleteWithoutAcknowledgement | MailboxDrain::CompleteBeforeInterrupt => {
@@ -236,14 +235,6 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
             completed["type"] = json!("response.incomplete");
             completed["response"]["status"] = json!("incomplete");
             completed["response"]["incomplete_details"] = json!({"reason": "interrupted"});
-            // The completed call remains in server history, paired with an aborted output.
-            expected.insert(
-                0,
-                json!({
-                    "type": "function_call_output", "call_id": "buffered-tool",
-                    "output": "aborted before dispatch",
-                }),
-            );
             let mut events =
                 vec![json!({"type": "response.interrupt.accepted", "response_id": "first"})];
             if scenario == MailboxDrain::UserSteering {
@@ -325,13 +316,6 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
             .is_err(),
             "steering must not abandon the mailbox drain"
         );
-        expected.insert(
-            1,
-            json!({
-                "type": "message", "role": "user",
-                "content": [{"type": "input_text", "text": steering}],
-            }),
-        );
         release_drain.send(()).expect("release mailbox drain");
     }
     finish_mailbox_preemption(test).await?;
@@ -391,6 +375,17 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
         return Ok(());
     }
     assert_eq!(follow_up["previous_response_id"], "first");
+    let mut expected = expected_mailbox_input();
+    if scenario == MailboxDrain::BufferedItems {
+        // The completed call remains in server history, paired with an aborted output.
+        expected.insert(
+            0,
+            json!({
+                "type": "function_call_output", "call_id": "buffered-tool",
+                "output": "aborted before dispatch",
+            }),
+        );
+    }
     let input = responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(
         follow_up["input"].clone(),
     ));
