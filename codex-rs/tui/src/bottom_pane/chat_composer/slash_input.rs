@@ -2,9 +2,7 @@
 
 use std::ops::Range;
 
-use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
-use crossterm::event::KeyModifiers;
 
 use crate::bottom_pane::command_popup::CommandItem;
 use crate::bottom_pane::command_popup::CommandPopup;
@@ -23,6 +21,7 @@ use super::super::footer::reset_mode_after_activity;
 use super::ActivePopup;
 use super::ChatComposer;
 use super::InputResult;
+use super::PopupKeyAction;
 use super::QueuedInputAction;
 use super::parent_owned_command_is_allowed;
 
@@ -599,6 +598,8 @@ mod tests {
     use super::*;
     use crate::app_event::AppEvent;
     use crate::bottom_pane::AppEventSender;
+    use crossterm::event::KeyCode;
+    use crossterm::event::KeyModifiers;
     use pretty_assertions::assert_eq;
     use tokio::sync::mpsc::unbounded_channel;
 
