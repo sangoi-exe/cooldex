@@ -5109,13 +5109,14 @@ mod tests {
             assert!(composer.inline_popup_owns_physical_key_event(key));
         }
 
-        composer.set_text_content("/no-such-command".to_string(), Vec::new(), Vec::new());
-        composer.move_cursor_to_end();
+        let (mut side_composer, _rx) = new_test_composer();
+        side_composer.set_side_conversation_active(/*active*/ true);
+        side_composer.handle_paste("/new".to_string());
         assert!(
-            matches!(&composer.popups.active, ActivePopup::Command(popup) if popup.selected_item().is_none())
+            matches!(&side_composer.popups.active, ActivePopup::Command(popup) if popup.selected_item().is_none())
         );
         for key in keys {
-            assert!(!composer.inline_popup_owns_physical_key_event(key));
+            assert!(!side_composer.inline_popup_owns_physical_key_event(key));
         }
     }
 
