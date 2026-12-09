@@ -775,6 +775,8 @@ async fn child_session_inherits_resumed_parent_auth(host_child: bool) {
                 control,
                 Some(parent.thread_id),
                 /*inherited_exec_policy*/ None,
+                Arc::new(SessionStartup::default()),
+                /*startup_residency_lease*/ None,
             )
             .await
     }

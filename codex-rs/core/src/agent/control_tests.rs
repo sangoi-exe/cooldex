@@ -1130,6 +1130,200 @@ async fn v2_message_spawn_counts_once_until_cancelled_cleanup_finishes() {
 }
 
 #[tokio::test]
+async fn cancelled_v2_spawn_keeps_claim_during_unregistered_runtime_teardown() {
+    let mut harness = AgentControlHarness::new().await;
+    harness
+        .config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .unwrap();
+    harness
+        .config
+        .multi_agent_v2
+        .max_concurrent_threads_per_session = 2;
+    let state = harness.control.runtime.upgrade().unwrap();
+    let parent_id = ThreadId::new();
+    let threads = state.threads.read().await;
+    let arrived = state.observe_child_startup_for_test();
+    let mut spawn = harness.control.spawn(SpawnRequest {
+        caller: parent_id,
+        config: harness.config.clone(),
+        input: AgentInput::Message {
+            message: AgentMessage::Plaintext("child task".to_string()),
+            mode: MessageDeliveryMode::TriggerTurn,
+        },
+        source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: parent_id,
+            depth: 1,
+            agent_path: Some(AgentPath::try_from("/root/worker").unwrap()),
+            agent_nickname: None,
+            agent_role: None,
+        }),
+        options: SpawnAgentOptions::default(),
+    });
+    let mut arrived = Box::pin(arrived);
+    let startup = poll_fn(|cx| {
+        assert!(spawn.as_mut().poll(cx).is_pending());
+        arrived.as_mut().poll(cx).map(|result| result.unwrap())
+    })
+    .await;
+    poll_fn(|cx| {
+        assert!(spawn.as_mut().poll(cx).is_pending());
+        if startup.io.get().is_some() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    let session = Arc::clone(startup.session.get().expect("session has started"));
+    let child_id = session.thread_id();
+    let termination = startup
+        .io
+        .get()
+        .expect("session loop started")
+        .session_loop_termination
+        .clone();
+    assert!(!threads.contains_key(&child_id));
+    let active_turn = session.active_turn.lock().await;
+    let membership = harness.control.runtime.admit_start().unwrap();
+    let spawn_cleanup = startup.observe_spawn_cleanup_for_test();
+    drop(spawn);
+    drop(threads);
+
+    // The graph cleanup can finish before the unregistered session loop stops.
+    timeout(Duration::from_secs(5), spawn_cleanup)
+        .await
+        .expect("pending spawn completed its cleanup")
+        .expect("cleanup observer notified");
+    let closed = harness
+        .state_db
+        .as_ref()
+        .unwrap()
+        .list_thread_spawn_children_with_status(
+            parent_id,
+            codex_state::DirectionalThreadSpawnEdgeStatus::Closed,
+        )
+        .await
+        .unwrap();
+    assert!(closed.contains(&child_id));
+    let mut still_running = Box::pin(termination.clone());
+    assert!(futures::poll!(still_running.as_mut()).is_pending());
+    assert!(matches!(
+        harness
+            .control
+            .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+            .await
+            .err()
+            .expect("startup still occupies capacity")
+            .details(),
+        CodexErrorDetails::AgentLimitReached { .. }
+    ));
+    drop(active_turn);
+    timeout(Duration::from_secs(5), termination)
+        .await
+        .expect("exact startup runtime stopped");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if harness
+                .control
+                .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("startup cleanup released the claim");
+    assert_thread_not_loaded(&harness.manager, child_id).await;
+}
+
+#[tokio::test]
+async fn cancelled_spawn_does_not_remove_a_different_registered_session() {
+    let mut harness = AgentControlHarness::new().await;
+    harness
+        .config
+        .features
+        .enable(Feature::MultiAgentV2)
+        .unwrap();
+    harness.config.ephemeral = true;
+    let parent_id = ThreadId::new();
+    let state = harness.control.runtime.upgrade().unwrap();
+    let threads = state.threads.read().await;
+    let arrived = state.observe_child_startup_for_test();
+    let mut spawn = harness.control.spawn(SpawnRequest {
+        caller: parent_id,
+        config: harness.config.clone(),
+        input: AgentInput::Message {
+            message: AgentMessage::Plaintext("child task".to_string()),
+            mode: MessageDeliveryMode::TriggerTurn,
+        },
+        source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
+            parent_thread_id: parent_id,
+            depth: 1,
+            agent_path: Some(AgentPath::try_from("/root/worker").unwrap()),
+            agent_nickname: None,
+            agent_role: None,
+        }),
+        options: SpawnAgentOptions::default(),
+    });
+    let mut arrived = Box::pin(arrived);
+    let startup = poll_fn(|cx| {
+        assert!(spawn.as_mut().poll(cx).is_pending());
+        arrived.as_mut().poll(cx).map(|result| result.unwrap())
+    })
+    .await;
+    poll_fn(|cx| {
+        assert!(spawn.as_mut().poll(cx).is_pending());
+        if startup.io.get().is_some() {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    let losing_session = startup.session.get().expect("provisional session");
+    let child_id = losing_session.thread_id();
+    let termination = startup
+        .io
+        .get()
+        .expect("provisional session loop")
+        .session_loop_termination
+        .clone();
+    assert!(!threads.contains_key(&child_id));
+    drop(threads);
+    let winner = harness
+        .manager
+        .start_thread(StartThreadOptions {
+            reserved_thread_id: Some(child_id),
+            ..StartThreadOptions::new(harness.config.clone())
+        })
+        .await
+        .expect("another session wins the same ID");
+    assert!(!Arc::ptr_eq(losing_session, &winner.thread.session));
+
+    let spawn_cleanup = startup.observe_spawn_cleanup_for_test();
+    drop(spawn);
+    timeout(Duration::from_secs(5), spawn_cleanup)
+        .await
+        .unwrap()
+        .unwrap();
+    timeout(Duration::from_secs(5), termination)
+        .await
+        .expect("only the provisional runtime stops");
+    let still_registered = harness.manager.get_thread(child_id).await.unwrap();
+    assert!(Arc::ptr_eq(&still_registered, &winner.thread));
+    winner
+        .thread
+        .update_thread_settings(ThreadSettingsOverrides::default())
+        .await
+        .expect("winning runtime remains usable");
+}
+
+#[tokio::test]
 async fn spawn_agent_errors_when_manager_dropped() {
     let control = LocalAgentControl::default();
     let (_home, config) = test_config().await;
@@ -1715,6 +1909,162 @@ async fn cancelled_v2_send_finishes_reload_registration() {
             /*trigger_turn*/ true,
         )],
     );
+}
+
+struct HeldResumeLifecycle {
+    gate: std::sync::Mutex<
+        Option<(
+            tokio::sync::oneshot::Sender<()>,
+            tokio::sync::oneshot::Receiver<()>,
+        )>,
+    >,
+}
+
+impl codex_extension_api::ThreadLifecycleContributor<Config> for HeldResumeLifecycle {
+    fn on_thread_resume<'a>(
+        &'a self,
+        _input: codex_extension_api::ThreadResumeInput<'a>,
+    ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+        let gate = self.gate.lock().unwrap().take();
+        Box::pin(async move {
+            if let Some((arrived, release)) = gate {
+                let _ = arrived.send(());
+                let _ = release.await;
+            }
+        })
+    }
+}
+
+#[tokio::test]
+async fn cancelled_v2_reload_keeps_claim_during_registered_runtime_teardown() {
+    let (home, mut config) = test_config().await;
+    config.features.enable(Feature::MultiAgentV2).unwrap();
+    config.features.enable(Feature::Sqlite).unwrap();
+    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+    let state_db = init_state_db(&config).await;
+    let mut manager = ThreadManager::with_models_provider_home_and_state_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        state_db.clone(),
+    );
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    manager.set_test_thread_lifecycle_contributor(Arc::new(HeldResumeLifecycle {
+        gate: std::sync::Mutex::new(Some((arrived_tx, release_rx))),
+    }));
+    let control = manager.agent_control();
+    let harness = AgentControlHarness {
+        _home: home,
+        config,
+        state_db,
+        manager,
+        control,
+    };
+    let (parent_id, parent) = harness.start_paginated_thread().await;
+    let control = parent
+        .session
+        .services
+        .local_agent_runtime
+        .control(parent.session.session_id());
+    let child = spawn_v2_reload_test_child(
+        &control,
+        harness.config.clone(),
+        &parent,
+        "worker",
+        None,
+        None,
+    )
+    .await;
+    let child_id = child.thread_id;
+    let thread = harness.manager.get_thread(child_id).await.unwrap();
+    thread
+        .inject_response_items(vec![assistant_message(
+            "child persisted",
+            Some(MessagePhase::FinalAnswer),
+        )])
+        .await
+        .unwrap();
+    thread.session.mark_interrupted();
+    *thread.session.active_turn.lock().await = None;
+    assert_eq!(
+        harness.manager.try_evict_v2_thread(thread).await.unwrap(),
+        ThreadEvictionOutcome::Evicted
+    );
+
+    let state = control.runtime.upgrade().unwrap();
+    let mut send = control.send(SendRequest {
+        caller: parent_id,
+        target: AgentTarget::Id(child_id),
+        resume_config: harness.config.clone(),
+        input: AgentInput::Message {
+            message: AgentMessage::Plaintext("cancelled follow-up".to_string()),
+            mode: MessageDeliveryMode::TriggerTurn,
+        },
+        start_options: Default::default(),
+    });
+    let mut arrived = Box::pin(arrived_rx);
+    poll_fn(|cx| {
+        assert!(send.as_mut().poll(cx).is_pending());
+        arrived.as_mut().poll(cx).map(|result| result.unwrap())
+    })
+    .await;
+    let reloaded = state
+        .get_thread(child_id)
+        .await
+        .expect("resume callback follows registration");
+    let active_turn = reloaded.session.active_turn.lock().await;
+    let membership = control.runtime.admit_start().unwrap();
+    drop(send);
+    drop(release_tx);
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if state.get_thread(child_id).await.is_err() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("cleanup removed only its registered session");
+    let mut still_running = Box::pin(reloaded.wait_until_terminated());
+    assert!(futures::poll!(still_running.as_mut()).is_pending());
+    assert!(matches!(
+        control
+            .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+            .await
+            .err()
+            .expect("reload teardown still occupies capacity")
+            .details(),
+        CodexErrorDetails::AgentLimitReached { .. }
+    ));
+    drop(active_turn);
+    timeout(Duration::from_secs(5), reloaded.wait_until_terminated())
+        .await
+        .expect("exact reloaded runtime stopped");
+    timeout(Duration::from_secs(5), async {
+        loop {
+            if control
+                .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("reload cleanup released the claim");
+    state
+        .read_stored_thread(codex_thread_store::ReadThreadParams {
+            thread_id: child_id,
+            include_archived: true,
+            include_history: false,
+        })
+        .await
+        .expect("cancelled reload preserves the stored child");
 }
 
 #[derive(Clone, Copy)]

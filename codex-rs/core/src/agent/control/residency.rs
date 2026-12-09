@@ -191,6 +191,23 @@ impl V2ResidencySlot {
         touch_resident(&mut state.residents, thread_id);
         self.active = false;
     }
+
+    pub(super) fn into_lease(self) -> V2ResidencyLease {
+        V2ResidencyLease(Arc::new(self))
+    }
+}
+
+// Merge-safety anchor: startup and provisional cleanup share one bound claim without creating another capacity record.
+/// Multiple cleanup owners retain one pending reservation, not separate slots.
+#[derive(Clone)]
+pub(crate) struct V2ResidencyLease(Arc<V2ResidencySlot>);
+
+impl V2ResidencyLease {
+    pub(super) fn commit(self) {
+        Arc::try_unwrap(self.0)
+            .unwrap_or_else(|_| panic!("startup residency lease must be released before commit"))
+            .commit();
+    }
 }
 
 impl Drop for V2ResidencySlot {

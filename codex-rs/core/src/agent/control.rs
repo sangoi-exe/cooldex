@@ -78,6 +78,7 @@ mod legacy;
 mod mailbox;
 mod residency;
 pub use residency::ThreadEvictionOutcome;
+pub(crate) use residency::V2ResidencyLease;
 mod resume;
 mod root_handoff;
 mod runtime;

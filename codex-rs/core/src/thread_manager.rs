@@ -16,6 +16,7 @@ use crate::agent::LocalAgentControl;
 use crate::agent::api::AgentConfigUpdate;
 use crate::agent::api::AgentControl;
 use crate::agent::control::AgentControlInit;
+use crate::agent::control::V2ResidencyLease;
 use crate::agent::host::InheritedSessionId;
 use crate::agents_md_manager::SessionInstructions;
 use crate::attestation::AttestationProvider;
@@ -179,6 +180,21 @@ pub(crate) fn remove_registered_thread(
         services.local_agent_runtime.forget_v2_residency(*thread_id);
         services.mcp_runtime.revoke_ema();
     })
+}
+
+pub(crate) fn remove_registered_thread_for_session(
+    threads: &mut HashMap<ThreadId, Arc<CodexThread>>,
+    thread_id: &ThreadId,
+    session: &Arc<Session>,
+) -> Option<Arc<CodexThread>> {
+    if threads
+        .get(thread_id)
+        .is_some_and(|thread| Arc::ptr_eq(&thread.session, session))
+    {
+        remove_registered_thread(threads, thread_id)
+    } else {
+        None
+    }
 }
 
 pub(crate) fn set_thread_manager_test_mode_for_tests(enabled: bool) {
@@ -455,9 +471,24 @@ struct PreparedChildOrigin {
     attachment_source: Option<ThreadId>,
 }
 
+#[derive(Default)]
+enum ThreadStartup {
+    #[default]
+    Default,
+    Managed(Arc<SessionStartup>),
+    LocalSpawn {
+        startup: Arc<SessionStartup>,
+        residency: Option<V2ResidencyLease>,
+    },
+    LocalReload {
+        startup: Arc<SessionStartup>,
+        residency: V2ResidencyLease,
+    },
+}
+
 struct ThreadSpawnRequest {
     ready_notification: ThreadReadyNotification,
-    startup: Option<Arc<crate::session::startup::SessionStartup>>,
+    startup: ThreadStartup,
     options: StartThreadOptions,
     auth_manager: Arc<AuthManager>,
     inherited_runtime_auth: Option<crate::runtime_auth::RuntimeAuthSlot>,
@@ -481,7 +512,7 @@ impl ThreadSpawnRequest {
     ) -> Self {
         Self {
             ready_notification: ThreadReadyNotification::Emit,
-            startup: None,
+            startup: ThreadStartup::Default,
             options,
             auth_manager,
             inherited_runtime_auth: None,
@@ -541,6 +572,7 @@ pub(crate) struct ResumeThreadWithHistoryOptions {
     pub(crate) inherited_instructions: Option<SessionInstructions>,
     pub(crate) inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
     pub(crate) client_mcp_extensions: Option<ClientMcpExtensions>,
+    pub(crate) residency_startup: Option<(Arc<SessionStartup>, V2ResidencyLease)>,
 }
 
 /// Shared, `Arc`-owned state for [`ThreadManager`]. This `Arc` is required to have a single
@@ -549,6 +581,9 @@ pub(crate) struct ResumeThreadWithHistoryOptions {
 pub(crate) struct ThreadManagerState {
     // Eviction updates this registry and residency together, locking the registry first.
     pub(crate) threads: Arc<RwLock<HashMap<ThreadId, Arc<CodexThread>>>>,
+    #[cfg(test)]
+    child_startup_observer:
+        std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Arc<SessionStartup>>>>,
     shared_thread_instructions: shared_instructions::SharedThreadInstructionsProviders,
     thread_created_tx: broadcast::Sender<ThreadId>,
     thread_id_generator: ThreadIdGenerator,
@@ -596,6 +631,22 @@ pub fn local_agent_graph_store_from_state_db(
 }
 
 impl ThreadManager {
+    #[cfg(test)]
+    pub(crate) fn set_test_thread_lifecycle_contributor(
+        &mut self,
+        contributor: Arc<dyn codex_extension_api::ThreadLifecycleContributor<Config>>,
+    ) {
+        let state = Arc::get_mut(&mut self.state).expect("unshared test thread manager");
+        let mut extensions = codex_extension_api::ExtensionRegistryBuilder::new();
+        extensions.thread_lifecycle_contributor(contributor);
+        state.extensions = Arc::new(extensions.build());
+        state.mcp_manager = Arc::new(McpManager::new_with_extensions(
+            Arc::clone(&state.plugins_manager),
+            Arc::clone(&state.extensions),
+            state.mcp_manager.codex_apps_tools_cache(),
+        ));
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         config: &Config,
@@ -651,6 +702,8 @@ impl ThreadManager {
         Self {
             state: Arc::new(ThreadManagerState {
                 threads: Arc::new(RwLock::new(HashMap::new())),
+                #[cfg(test)]
+                child_startup_observer: Default::default(),
                 shared_thread_instructions: Default::default(),
                 thread_created_tx,
                 thread_id_generator: default_thread_id_generator(),
@@ -862,6 +915,8 @@ impl ThreadManager {
             state: Arc::new(ThreadManagerState {
                 runtime_auth: Default::default(),
                 threads: Arc::new(RwLock::new(HashMap::new())),
+                #[cfg(test)]
+                child_startup_observer: Default::default(),
                 shared_thread_instructions: Default::default(),
                 thread_created_tx,
                 thread_id_generator: default_thread_id_generator(),
@@ -1343,7 +1398,9 @@ impl ThreadManager {
             request.forked_from_thread_id = forked_from_thread_id;
             request
         };
-        request.startup = startup;
+        if let Some(startup) = startup {
+            request.startup = ThreadStartup::Managed(startup);
+        }
         Box::pin(self.state.spawn_thread(request)).await
     }
 
@@ -1829,6 +1886,20 @@ impl ThreadManager {
 }
 
 impl ThreadManagerState {
+    #[cfg(test)]
+    pub(crate) fn observe_child_startup_for_test(
+        &self,
+    ) -> tokio::sync::oneshot::Receiver<Arc<SessionStartup>> {
+        let (sender, receiver) = tokio::sync::oneshot::channel();
+        let previous = self
+            .child_startup_observer
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .replace(sender);
+        assert!(previous.is_none(), "child startup observer already exists");
+        receiver
+    }
+
     pub(crate) fn shared_thread_instructions_provider(
         &self,
         root_thread_id: ThreadId,
@@ -1994,6 +2065,16 @@ impl ThreadManagerState {
         remove_registered_thread(&mut threads, thread_id)
     }
 
+    pub(crate) async fn remove_thread_for_startup(
+        &self,
+        thread_id: &ThreadId,
+        startup: &SessionStartup,
+    ) -> Option<Arc<CodexThread>> {
+        let session = startup.session.get()?;
+        let mut threads = self.threads.write().await;
+        remove_registered_thread_for_session(&mut threads, thread_id, session)
+    }
+
     pub(crate) async fn effective_multi_agent_version_for_spawn(
         &self,
         initial_history: &InitialHistory,
@@ -2154,12 +2235,18 @@ impl ThreadManagerState {
         agent_control: LocalAgentControl,
         parent_thread_id: Option<ThreadId>,
         inherited_exec_policy: Option<Arc<crate::exec_policy::ExecPolicyManager>>,
+        startup: Arc<SessionStartup>,
+        startup_residency_lease: Option<V2ResidencyLease>,
     ) -> CodexResult<NewThread> {
         (options.client_mcp_extensions, options.prompt_cache_key) =
             self.inherited_child_settings(parent_thread_id).await;
         let forked = matches!(options.initial_history, InitialHistory::Forked(_));
         let (auth_manager, runtime_auth) = self.inherited_child_auth(parent_thread_id).await;
         let mut request = ThreadSpawnRequest::new(options, auth_manager, agent_control);
+        request.startup = ThreadStartup::LocalSpawn {
+            startup,
+            residency: startup_residency_lease,
+        };
         request.inherited_runtime_auth = Some(runtime_auth);
         request.parent_thread_id = parent_thread_id;
         request.inherited_exec_policy = inherited_exec_policy;
@@ -2225,6 +2312,7 @@ impl ThreadManagerState {
             inherited_instructions,
             inherited_exec_policy,
             client_mcp_extensions,
+            residency_startup,
         } = options;
         let (parent_client_mcp_extensions, inherited_prompt_cache_key) =
             self.inherited_child_settings(parent_thread_id).await;
@@ -2251,6 +2339,9 @@ impl ThreadManagerState {
         request.inherited_environments = inherited_environments;
         request.inherited_instructions = inherited_instructions;
         request.inherited_exec_policy = inherited_exec_policy;
+        if let Some((startup, residency)) = residency_startup {
+            request.startup = ThreadStartup::LocalReload { startup, residency };
+        }
         Box::pin(self.spawn_thread(request)).await
     }
 
@@ -2308,18 +2399,37 @@ impl ThreadManagerState {
             .with_mcp_ema_cancellation(cancellation);
         let runtime = request.agent_control.runtime().clone();
         let membership = runtime.admit_start()?;
-        let owns_startup = request.startup.is_none();
-        let startup_state = Arc::clone(
-            request
-                .startup
-                .get_or_insert_with(|| Arc::new(SessionStartup::default())),
-        );
+        let startup = std::mem::take(&mut request.startup);
+        #[cfg(test)]
+        let is_local_child = matches!(&startup, ThreadStartup::LocalSpawn { .. });
+        let (startup_state, cleanup) = match startup {
+            ThreadStartup::Default => (Arc::new(SessionStartup::default()), Some((None, None))),
+            ThreadStartup::Managed(startup) => (startup, None),
+            ThreadStartup::LocalSpawn { startup, residency } => (startup, Some((residency, None))),
+            ThreadStartup::LocalReload { startup, residency } => (
+                startup,
+                Some((Some(residency), Some(Arc::clone(&self.threads)))),
+            ),
+        };
         startup_state.hold_membership(membership);
-        let startup_guard =
-            owns_startup.then(|| SessionStartupGuard::new(Arc::clone(&startup_state)));
+        // Merge-safety anchor: local V2 startup retains its claim until exact cleanup or synchronous handoff, including after map insertion.
+        let startup_guard = cleanup.map(|(residency, remove_registered)| {
+            SessionStartupGuard::new(Arc::clone(&startup_state), residency, remove_registered)
+        });
+        #[cfg(test)]
+        if is_local_child
+            && let Some(observer) = self
+                .child_startup_observer
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+        {
+            let _ = observer.send(Arc::clone(&startup_state));
+        }
+        let startup = Some(Arc::clone(&startup_state));
         let ThreadSpawnRequest {
             ready_notification,
-            startup,
+            startup: _,
             options,
             auth_manager,
             inherited_runtime_auth,

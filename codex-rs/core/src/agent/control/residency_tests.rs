@@ -64,6 +64,38 @@ fn known_reservations_share_capacity_but_keep_independent_lifetimes() {
 }
 
 #[tokio::test]
+async fn cancelled_startup_cleanup_waiter_keeps_its_claim_until_cleanup_finishes() {
+    let residency = Arc::new(V2Residency::default());
+    let slot = residency
+        .try_reserve_pending_slot(1, Some(ThreadId::new()))
+        .expect("startup claim fits");
+    let startup = Arc::new(crate::session::startup::SessionStartup::default());
+    let persistence = startup.persistence.lock().await;
+    let guard = crate::session::startup::SessionStartupGuard::new(
+        Arc::clone(&startup),
+        Some(slot.into_lease()),
+        /*remove_registered*/ None,
+    );
+    let mut cleanup = guard.cleanup();
+    assert!(futures::poll!(cleanup.as_mut()).is_pending());
+    drop(cleanup);
+    tokio::task::yield_now().await;
+    assert!(residency.try_reserve_pending_slot(1, None).is_none());
+
+    drop(persistence);
+    tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        loop {
+            if residency.try_reserve_pending_slot(1, None).is_some() {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("detached cleanup releases the claim after finishing");
+}
+
+#[tokio::test]
 async fn residency_slot_reservation_unloads_oldest_idle_v2_agent() {
     let mut config = test_config().await;
     let _ = config.features.enable(Feature::MultiAgentV2);
@@ -282,6 +314,8 @@ async fn spawn_v2_subagent(
             control.clone(),
             Some(parent_thread_id),
             /*inherited_exec_policy*/ None,
+            Arc::new(crate::session::startup::SessionStartup::default()),
+            /*startup_residency_lease*/ None,
         )
         .await
         .expect("spawn v2 subagent")

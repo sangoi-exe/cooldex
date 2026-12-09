@@ -18,6 +18,7 @@ use crate::codex_thread::ThreadConfigSnapshot;
 use crate::config::PermissionProfileSnapshot;
 use crate::session::multi_agents::full_history_usage_hint_binding;
 use crate::session::multi_agents::validate_usage_hint_binding;
+use crate::session::startup::SessionStartup;
 use crate::thread_manager::StartThreadOptions;
 use codex_features::Feature;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
@@ -816,8 +817,8 @@ impl LocalAgentControl {
         // analytics metadata alongside its authority before the live parent can disappear.
         let residency_slot = self
             .reserve_v2_residency_slot(&state, &config, &membership, Some(thread_id))
-            .await?;
-
+            .await?
+            .into_lease();
         match state
             .resume_thread_with_history_with_source(ResumeThreadWithHistoryOptions {
                 config,
@@ -831,6 +832,10 @@ impl LocalAgentControl {
                 inherited_instructions,
                 inherited_exec_policy,
                 client_mcp_extensions,
+                residency_startup: Some((
+                    Arc::new(SessionStartup::default()),
+                    residency_slot.clone(),
+                )),
             })
             .await
         {
@@ -875,8 +880,13 @@ impl LocalAgentControl {
                         self.validate_loaded_v2_child(&thread, parent_thread_id)?;
                     }
                     self.runtime.registry.clear_evicted_environments(thread_id);
-                    drop(residency_slot);
-                    return self.runtime.pin_v2_residency(&thread).await;
+                    let runtime = self.runtime.clone();
+                    return tokio::spawn(async move {
+                        let pin = runtime.pin_v2_residency(&thread).await?;
+                        drop(residency_slot);
+                        Ok(pin)
+                    })
+                    .await?;
                 }
                 Err(err)
             }
@@ -1061,12 +1071,18 @@ impl LocalAgentControl {
         if let Some(slot) = &mut residency_slot {
             slot.bind(child_thread_id);
         }
+        // Merge-safety anchor: the bound claim spans both partial runtime startup and provisional child/edge cleanup.
+        let residency_lease = residency_slot.map(|slot| slot.into_lease());
+        let startup = Arc::new(SessionStartup::default());
         start_options.reserved_thread_id = Some(child_thread_id);
         let mut pending_spawn = PendingSpawn::new(
             Arc::clone(&state),
             child_thread_id,
             membership,
-            SpawnOwner::Local(residency_slot),
+            SpawnOwner::Local {
+                residency: residency_lease.clone(),
+                startup: Arc::clone(&startup),
+            },
         );
         let edge_write_started_at = Instant::now();
         let control = self.clone();
@@ -1086,6 +1102,8 @@ impl LocalAgentControl {
                 self.clone(),
                 parent_thread_id,
                 inherited_exec_policy,
+                startup,
+                residency_lease,
             )
             .await
             .map_err(|err| err.with_agent_context(AgentErrorContext::ChildStartup))?;
@@ -1387,6 +1405,7 @@ impl LocalAgentControl {
                 inherited_instructions: None,
                 inherited_exec_policy,
                 client_mcp_extensions: None,
+                residency_startup: None,
             })
             .await?;
         let mut agent_metadata = agent_metadata;
