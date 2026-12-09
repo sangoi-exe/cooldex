@@ -1917,6 +1917,227 @@ async fn cancelled_v2_send_finishes_reload_registration() {
     );
 }
 
+#[tokio::test]
+async fn cancelled_reload_winner_pin_keeps_tree_shutdown_pending() {
+    #[derive(Default)]
+    struct HeldChildStart {
+        gate: std::sync::Mutex<
+            Option<(
+                ThreadId,
+                tokio::sync::oneshot::Sender<()>,
+                tokio::sync::oneshot::Receiver<()>,
+            )>,
+        >,
+    }
+
+    impl codex_extension_api::ThreadLifecycleContributor<Config> for HeldChildStart {
+        fn on_thread_start<'a>(
+            &'a self,
+            input: codex_extension_api::ThreadStartInput<'a, Config>,
+        ) -> codex_extension_api::ExtensionFuture<'a, ()> {
+            let gate = {
+                let mut gate = self.gate.lock().unwrap();
+                if !input.config.ephemeral
+                    && gate.as_ref().is_some_and(|(parent_id, ..)| {
+                        input.session_source.parent_thread_id() == Some(*parent_id)
+                    })
+                {
+                    gate.take()
+                } else {
+                    None
+                }
+            };
+            Box::pin(async move {
+                if let Some((_, arrived, release)) = gate {
+                    let _ = arrived.send(());
+                    let _ = release.await;
+                }
+            })
+        }
+    }
+
+    let (home, mut config) = test_config().await;
+    config.features.enable(Feature::MultiAgentV2).unwrap();
+    config.features.enable(Feature::Sqlite).unwrap();
+    config.multi_agent_v2.max_concurrent_threads_per_session = 2;
+    let state_db = init_state_db(&config).await;
+    let mut manager = ThreadManager::with_models_provider_home_and_state_for_tests(
+        CodexAuth::from_api_key("dummy"),
+        config.model_provider.clone(),
+        config.codex_home.to_path_buf(),
+        Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+        state_db.clone(),
+    );
+    let held_start = Arc::new(HeldChildStart::default());
+    manager.set_test_thread_lifecycle_contributor(held_start.clone());
+    let control = manager.agent_control();
+    let harness = AgentControlHarness {
+        _home: home,
+        config,
+        state_db,
+        manager,
+        control,
+    };
+    let (parent_id, parent) = harness.start_paginated_thread().await;
+    assert_eq!(
+        parent
+            .session
+            .set_multi_agent_version_if_unset(MultiAgentVersion::V2),
+        MultiAgentVersion::V2
+    );
+    let control = parent
+        .session
+        .services
+        .local_agent_runtime
+        .control(parent.session.session_id());
+    let child = spawn_v2_reload_test_child(
+        &control,
+        harness.config.clone(),
+        &parent,
+        "worker",
+        /*agent_role*/ None,
+        /*fork_mode*/ None,
+    )
+    .await;
+    let child_id = child.thread_id;
+    let original = harness.manager.get_thread(child_id).await.unwrap();
+    let winner_source = original.session_source.clone();
+    original
+        .inject_response_items(vec![assistant_message(
+            "child persisted",
+            Some(MessagePhase::FinalAnswer),
+        )])
+        .await
+        .unwrap();
+    original.session.mark_interrupted();
+    *original.session.active_turn.lock().await = None;
+    assert_eq!(
+        harness.manager.try_evict_v2_thread(original).await.unwrap(),
+        ThreadEvictionOutcome::Evicted,
+    );
+    assert!(
+        control
+            .runtime
+            .registry
+            .evicted_environments(child_id)
+            .is_some()
+    );
+
+    let (arrived_tx, arrived_rx) = tokio::sync::oneshot::channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    *held_start.gate.lock().unwrap() = Some((parent_id, arrived_tx, release_rx));
+    let mut reload = Box::pin(control.ensure_v2_agent_loaded(
+        harness.config.clone(),
+        child_id,
+        /*parent*/ None,
+    ));
+    let mut arrived = Box::pin(arrived_rx);
+    timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| {
+            assert!(reload.as_mut().poll(cx).is_pending());
+            arrived.as_mut().poll(cx).map(|result| result.unwrap())
+        }),
+    )
+    .await
+    .expect("cold reload reaches its startup callback");
+
+    let mut winner_config = harness.config.clone();
+    winner_config.ephemeral = true;
+    let winner = timeout(
+        Duration::from_secs(5),
+        harness.manager.start_thread(StartThreadOptions {
+            reserved_thread_id: Some(child_id),
+            session_source: Some(winner_source),
+            ..StartThreadOptions::new(winner_config)
+        }),
+    )
+    .await
+    .expect("winner startup completes while the loser is held")
+    .expect("register the independently owned same-ID winner");
+    assert_eq!(
+        winner.thread.multi_agent_version(),
+        Some(MultiAgentVersion::V2)
+    );
+    assert!(matches!(
+        &winner.thread.session_source,
+        SessionSource::SubAgent(_)
+    ));
+    assert!(!Arc::ptr_eq(
+        &control.runtime.registry,
+        &winner.thread.session.services.local_agent_runtime.registry,
+    ));
+    let pin_blocker = Arc::clone(&winner.thread.residency_gate)
+        .write_owned()
+        .await;
+    assert!(
+        control
+            .runtime
+            .registry
+            .evicted_environments(child_id)
+            .is_some()
+    );
+    release_tx.send(()).unwrap();
+
+    // The successful registration path cannot clear this marker while the pin is held.
+    timeout(
+        Duration::from_secs(5),
+        poll_fn(|cx| {
+            assert!(reload.as_mut().poll(cx).is_pending());
+            if control
+                .runtime
+                .registry
+                .evicted_environments(child_id)
+                .is_none()
+            {
+                Poll::Ready(())
+            } else {
+                Poll::Pending
+            }
+        }),
+    )
+    .await
+    .expect("duplicate startup reached the registered-winner fallback");
+    drop(reload);
+
+    let shutdown = harness
+        .manager
+        .request_agent_tree_shutdown(parent_id)
+        .await
+        .unwrap();
+    timeout(Duration::from_secs(5), parent.shutdown_and_wait())
+        .await
+        .expect("parent runtime stops")
+        .expect("shut down the parent runtime");
+    let mut wait = Box::pin(shutdown.wait());
+    assert!(
+        futures::poll!(wait.as_mut()).is_pending(),
+        "the admitted winner pin is still held"
+    );
+    drop(pin_blocker);
+    timeout(Duration::from_secs(5), wait)
+        .await
+        .expect("tree wait finishes after the winner pin")
+        .expect("tree shutdown completed cleanly");
+    let registered = harness.manager.get_thread(child_id).await.unwrap();
+    assert!(Arc::ptr_eq(&registered, &winner.thread));
+    timeout(
+        Duration::from_secs(5),
+        winner
+            .thread
+            .update_thread_settings(ThreadSettingsOverrides::default()),
+    )
+    .await
+    .expect("winner responds after tree shutdown")
+    .expect("the winner remains usable");
+    timeout(Duration::from_secs(5), winner.thread.shutdown_and_wait())
+        .await
+        .expect("winner runtime stops")
+        .expect("shut down the winner runtime");
+    harness.manager.remove_thread(&child_id).await;
+    harness.manager.remove_thread(&parent_id).await;
+}
+
 struct HeldResumeLifecycle {
     gate: std::sync::Mutex<
         Option<(

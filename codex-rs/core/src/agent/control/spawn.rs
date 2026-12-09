@@ -881,7 +881,9 @@ impl LocalAgentControl {
                     }
                     self.runtime.registry.clear_evicted_environments(thread_id);
                     let runtime = self.runtime.clone();
+                    // Merge-safety anchor: the detached winner pin retains tree membership and its residency claim after caller cancellation.
                     return tokio::spawn(async move {
+                        let _membership = membership;
                         let pin = runtime.pin_v2_residency(&thread).await?;
                         drop(residency_slot);
                         Ok(pin)
