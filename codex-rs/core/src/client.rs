@@ -2677,19 +2677,14 @@ where
                             items_added,
                         });
                     }
-                    items_added = Vec::new();
-                    if tx_event
+                    let _ = tx_event
                         .send(MappedResponseEvent::Event(Ok(ResponseEvent::Completed {
                             response_id,
                             token_usage,
                             usage_metadata,
                             end_turn,
                         })))
-                        .await
-                        .is_err()
-                    {
-                        return;
-                    }
+                        .await;
                     return;
                 }
                 Ok(mut event) => {
