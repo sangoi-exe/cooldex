@@ -6,7 +6,13 @@ use crate::bottom_pane::file_search_popup::FileSearchPopup;
 use crate::bottom_pane::mentions_v2::MentionV2Popup;
 use crate::bottom_pane::skill_popup::SkillPopup;
 use crate::bottom_pane::textarea::TextArea;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
+use crossterm::event::KeyModifiers;
 use std::ops::Range;
+
+use super::ChatComposer;
 
 /// One token occurrence whose autocomplete popup should remain hidden.
 pub(super) struct DismissedToken {
@@ -111,6 +117,113 @@ pub(super) enum ActivePopup {
     File(FileSearchPopup),
     Skill(SkillPopup),
     MentionV2(MentionV2Popup),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PopupKeyAction {
+    Editor,
+    MoveUp,
+    MoveDown,
+    PreviousSearchMode,
+    NextSearchMode,
+    Dismiss,
+    CompleteTab,
+    CompleteSlash,
+    ForwardSlash,
+    Enter,
+    ForwardEnter,
+}
+
+impl PopupKeyAction {
+    fn owns_physical_key(self) -> bool {
+        !matches!(self, Self::Editor | Self::ForwardSlash | Self::ForwardEnter)
+    }
+}
+
+impl ChatComposer {
+    // Merge-safety anchor: one live popup-key decision governs App chord priority and popup handling.
+    pub(super) fn popup_key_action(&self, key: KeyEvent) -> PopupKeyAction {
+        use PopupKeyAction::*;
+
+        if matches!(self.popups.active, ActivePopup::None) {
+            return Editor;
+        }
+        match key {
+            KeyEvent {
+                code: KeyCode::Up, ..
+            }
+            | KeyEvent {
+                code: KeyCode::Char('p'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => MoveUp,
+            KeyEvent {
+                code: KeyCode::Down,
+                ..
+            }
+            | KeyEvent {
+                code: KeyCode::Char('n'),
+                modifiers: KeyModifiers::CONTROL,
+                ..
+            } => MoveDown,
+            KeyEvent {
+                code: KeyCode::Esc, ..
+            } => Dismiss,
+            KeyEvent {
+                code: KeyCode::Tab, ..
+            } => CompleteTab,
+            KeyEvent {
+                code: KeyCode::Enter,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } => {
+                if matches!(&self.popups.active, ActivePopup::Command(popup) if popup.selected_item().is_none())
+                {
+                    ForwardEnter
+                } else {
+                    Enter
+                }
+            }
+            KeyEvent {
+                code: KeyCode::Char('/'),
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if let ActivePopup::Command(popup) = &self.popups.active => {
+                if popup.selected_item().is_some() {
+                    CompleteSlash
+                } else {
+                    ForwardSlash
+                }
+            }
+            KeyEvent {
+                code: KeyCode::Left,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if matches!(self.popups.active, ActivePopup::MentionV2(_))
+                && self.current_mentions_v2_token_range().is_some() =>
+            {
+                PreviousSearchMode
+            }
+            KeyEvent {
+                code: KeyCode::Right,
+                modifiers: KeyModifiers::NONE,
+                ..
+            } if matches!(self.popups.active, ActivePopup::MentionV2(_))
+                && self.current_mentions_v2_token_range().is_some() =>
+            {
+                NextSearchMode
+            }
+            _ => Editor,
+        }
+    }
+
+    pub(crate) fn inline_popup_owns_physical_key_event(&self, key: KeyEvent) -> bool {
+        self.draft.input_enabled
+            && key.kind != KeyEventKind::Release
+            && self.history_search.is_none()
+            && !Self::is_history_search_key(&key, &self.history_search_previous_keys)
+            && self.popup_key_action(key).owns_physical_key()
+    }
 }
 
 impl ActivePopup {

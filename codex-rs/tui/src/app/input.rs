@@ -121,6 +121,16 @@ impl App {
             self.handle_clipboard_key_action(tui, action);
             return None;
         }
+        // Merge-safety anchor: a foreground inline popup handles its own keys before editor chords.
+        if self.overlay.is_none()
+            && !self.reconnect.offline
+            && self
+                .chat_widget
+                .inline_popup_owns_physical_key_event(key_event)
+        {
+            self.cancel_pending_key_chord();
+            return Some(key_event);
+        }
         let select_mode_chord = self.select_mode_owns_chord(tui, key_event);
         if (matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.owns_interaction_key(key_event))
             || (tui.is_owned_screen()

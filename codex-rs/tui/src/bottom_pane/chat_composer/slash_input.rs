@@ -242,7 +242,9 @@ impl ChatComposer {
         if self.handle_empty_prompt_shortcut(&key_event) {
             return (InputResult::None, true);
         }
-        if key_event.code == KeyCode::Esc {
+        // Merge-safety anchor: slash-popup handling shares the live popup-key decision with App routing.
+        let action = self.popup_key_action(key_event);
+        if action == PopupKeyAction::Dismiss {
             // Always dismiss the popup without changing the draft.
             let first_line = self.draft.textarea.text().lines().next().unwrap_or("");
             self.popups.dismissed_command_token =
@@ -255,33 +257,16 @@ impl ChatComposer {
             unreachable!();
         };
 
-        match key_event {
-            KeyEvent {
-                code: KeyCode::Up, ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('p'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+        match action {
+            PopupKeyAction::MoveUp => {
                 popup.move_up();
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Down,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('n'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            PopupKeyAction::MoveDown => {
                 popup.move_down();
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Tab, ..
-            } => {
+            PopupKeyAction::CompleteTab => {
                 // Ensure popup filtering/selection reflects the latest composer text
                 // before applying completion.
                 let text = self.draft.textarea.text();
@@ -336,11 +321,7 @@ impl ChatComposer {
                 }
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Char('/'),
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
+            PopupKeyAction::CompleteSlash | PopupKeyAction::ForwardSlash => {
                 // Treat "/" as accepting the highlighted command as text completion
                 // while the slash-command popup is active.
                 let text = self.draft.textarea.text();
@@ -375,11 +356,7 @@ impl ChatComposer {
                 }
                 self.handle_key_event_without_popup(key_event)
             }
-            KeyEvent {
-                code: KeyCode::Enter,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
+            PopupKeyAction::Enter | PopupKeyAction::ForwardEnter => {
                 if let Some(sel) = popup.selected_item() {
                     if self.guard_pending_image() {
                         return (InputResult::None, true);
@@ -425,7 +402,7 @@ impl ChatComposer {
                 // Fallback to default newline handling if no command selected.
                 self.handle_key_event_without_popup(key_event)
             }
-            input => self.handle_input_basic(input),
+            _ => self.handle_input_basic(key_event),
         }
     }
 

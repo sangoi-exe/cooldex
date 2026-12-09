@@ -4,6 +4,57 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn inline_popup_navigation_precedes_editor_chord_at_app_dispatch() -> Result<()> {
+    let mut app = crate::app::test_support::make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let config = toml::from_str(r#"editor.move_line_start = ["ctrl-up h", "alt-v h"]"#)?;
+    app.keymap = RuntimeKeymap::from_config(&config).expect("valid editor chords");
+    app.chat_widget.apply_keymap_update(config, &app.keymap);
+    app.chat_widget.handle_paste("/".to_string());
+    assert!(!app.chat_widget.no_modal_or_popup_active());
+
+    let selected_row = |app: &App| {
+        let rendered = crate::chatwidget::tests::render_bottom_popup(&app.chat_widget, 80);
+        rendered
+            .lines()
+            .map(str::trim)
+            .find(|line| line.starts_with("› /") && *line != "› /")
+            .expect("selected slash command row")
+            .to_string()
+    };
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let ctrl_up = KeyEvent::new(KeyCode::Up, KeyModifiers::CONTROL);
+    let before = selected_row(&app);
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(ctrl_up))
+        .await?;
+    assert_ne!(selected_row(&app), before);
+    assert!(!app.key_chord_matcher.is_pending());
+
+    let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(alt_v))
+        .await?;
+    assert!(app.key_chord_matcher.is_pending());
+    let before = selected_row(&app);
+    app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(ctrl_up))
+        .await?;
+    assert_ne!(selected_row(&app), before);
+    assert!(!app.key_chord_matcher.is_pending());
+    assert!(
+        app.chat_widget
+            .inline_popup_owns_physical_key_event(ctrl_up)
+    );
+    app.chat_widget
+        .show_selection_view(crate::bottom_pane::SelectionViewParams::picker());
+    assert!(app.chat_widget.has_active_view());
+    assert!(
+        !app.chat_widget
+            .inline_popup_owns_physical_key_event(ctrl_up)
+    );
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn popup_editor_bindings_own_image_paste_key_and_chord() -> Result<()> {
     for binding in ["alt-v", "alt-v h"] {
         let mut app = crate::app::test_support::make_test_app().await;

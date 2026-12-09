@@ -92,6 +92,12 @@ impl ChatWidget {
             .active_view_owns_physical_key_event(key_event)
     }
 
+    // Merge-safety anchor: App routes popup-owned physical keys through the foreground composer.
+    pub(crate) fn inline_popup_owns_physical_key_event(&self, key_event: KeyEvent) -> bool {
+        self.bottom_pane
+            .inline_popup_owns_physical_key_event(key_event)
+    }
+
     pub(crate) fn set_image_paste_contexts(&mut self, contexts: crate::keymap::KeymapContextSet) {
         self.bottom_pane.set_image_paste_contexts(contexts);
     }

@@ -14,7 +14,7 @@
 //! search, or blocking view. The app reads clipboard text asynchronously and delivers a normal
 //! paste only while the same thread, draft, and cursor remain eligible. Intervening input or focus
 //! loss cancels the pending paste; a late clipboard result cannot overwrite newer input.
-//! Pending WSL images preserve their original insertion target across disjoint edits and attachment relabeling, and block submission. A leading shell marker typed at that target is deferred until cancellation; an image inserted before it keeps the marker literal.
+//! Pending WSL images preserve their original insertion target across disjoint edits and attachment relabeling, and block submission. A leading shell marker inserted into the draft at that target is deferred until cancellation; an image inserted before it keeps the marker literal. The separate Vim Normal `!` command still enters shell mode directly.
 //! The live voice strip renders after effort ignition, followed by the Astra sparkle when eligible.
 //! Owned transcripts keep persistent status below the composer and hints on a separate final row.
 //! Shortcut help expands above the composer, with its close hint replacing the final shortcuts row
@@ -48,6 +48,7 @@
 //! popup-specific handler if a popup is visible and otherwise to
 //! [`ChatComposer::handle_key_event_without_popup`]. After every handled key, we call
 //! [`ChatComposer::sync_popups`] so UI state follows the latest buffer/cursor.
+//! Popup-owned keys take precedence over editor chords; popup fallbacks retain the editor's bindings and chords.
 //! Fresh Vim drafts start in Insert; Normal `/` and `?` search the composer.
 //! On an empty draft, a standalone Normal `/` enters Insert and opens command completion.
 //! Backspace on an empty Vim search query cancels search and any pending operator.
@@ -329,6 +330,7 @@ use ratatui::widgets::WidgetRef;
 
 use codex_protocol::openai_models::ReasoningEffort;
 
+use self::popup_state::PopupKeyAction;
 use super::chat_composer_history::ChatComposerHistory;
 use super::chat_composer_history::HistoryEntry;
 use super::chat_composer_history::HistoryEntryResponse;
@@ -2221,7 +2223,9 @@ impl ChatComposer {
         if self.handle_empty_prompt_shortcut(&key_event) {
             return (InputResult::None, true);
         }
-        if key_event.code == KeyCode::Esc {
+        // Merge-safety anchor: popup handlers share their key ownership with App chord routing.
+        let action = self.popup_key_action(key_event);
+        if action == PopupKeyAction::Dismiss {
             let next_mode = esc_hint_mode(self.footer.mode, self.is_task_running);
             if next_mode != self.footer.mode {
                 self.footer.mode = next_mode;
@@ -2234,33 +2238,16 @@ impl ChatComposer {
             unreachable!();
         };
 
-        match key_event {
-            KeyEvent {
-                code: KeyCode::Up, ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('p'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+        match action {
+            PopupKeyAction::MoveUp => {
                 popup.move_up();
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Down,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('n'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            PopupKeyAction::MoveDown => {
                 popup.move_down();
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Esc, ..
-            } => {
+            PopupKeyAction::Dismiss => {
                 if let Some((range, query)) = completion_target::current_prefixed_token_range(
                     &self.draft.textarea,
                     '@',
@@ -2272,14 +2259,7 @@ impl ChatComposer {
                 self.popups.active = ActivePopup::None;
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Tab, ..
-            }
-            | KeyEvent {
-                code: KeyCode::Enter,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
+            PopupKeyAction::CompleteTab | PopupKeyAction::Enter => {
                 let Some(sel) = popup.selected_match() else {
                     self.popups.active = ActivePopup::None;
                     return if key_event.code == KeyCode::Enter {
@@ -2298,7 +2278,7 @@ impl ChatComposer {
                 self.popups.active = ActivePopup::None;
                 (InputResult::None, true)
             }
-            input => self.handle_input_basic(input),
+            _ => self.handle_input_basic(key_event),
         }
     }
 
@@ -2308,6 +2288,7 @@ impl ChatComposer {
             return (InputResult::None, true);
         }
         self.footer.mode = reset_mode_after_activity(self.footer.mode);
+        let action = self.popup_key_action(key_event);
 
         let ActivePopup::Skill(popup) = &mut self.popups.active else {
             unreachable!();
@@ -2316,33 +2297,16 @@ impl ChatComposer {
         let mut selected_mention: Option<(String, Option<String>)> = None;
         let mut close_popup = false;
 
-        let result = match key_event {
-            KeyEvent {
-                code: KeyCode::Up, ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('p'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+        let result = match action {
+            PopupKeyAction::MoveUp => {
                 popup.move_up();
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Down,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('n'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            PopupKeyAction::MoveDown => {
                 popup.move_down();
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Esc, ..
-            } => {
+            PopupKeyAction::Dismiss => {
                 if let Some(target) = self.current_mention_target() {
                     self.popups.dismissed_mention_token = Some(DismissedToken::new(
                         &self.draft.textarea,
@@ -2353,21 +2317,14 @@ impl ChatComposer {
                 self.popups.active = ActivePopup::None;
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Tab, ..
-            }
-            | KeyEvent {
-                code: KeyCode::Enter,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
+            PopupKeyAction::CompleteTab | PopupKeyAction::Enter => {
                 if let Some(mention) = popup.selected_mention() {
                     selected_mention = Some((mention.insert_text.clone(), mention.path.clone()));
                 }
                 close_popup = true;
                 (InputResult::None, true)
             }
-            input => self.handle_input_basic(input),
+            _ => self.handle_input_basic(key_event),
         };
 
         if close_popup {
@@ -2393,7 +2350,7 @@ impl ChatComposer {
             return (InputResult::None, true);
         }
         self.footer.mode = reset_mode_after_activity(self.footer.mode);
-        let can_switch_search_mode = self.current_mentions_v2_token_range().is_some();
+        let action = self.popup_key_action(key_event);
 
         let ActivePopup::MentionV2(popup) = &mut self.popups.active else {
             unreachable!();
@@ -2403,57 +2360,24 @@ impl ChatComposer {
         let mut close_popup = false;
         let mut submit_without_popup = false;
 
-        let result = match key_event {
-            KeyEvent {
-                code: KeyCode::Up, ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('p'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+        let result = match action {
+            PopupKeyAction::MoveUp => {
                 popup.move_up();
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Down,
-                ..
-            }
-            | KeyEvent {
-                code: KeyCode::Char('n'),
-                modifiers: KeyModifiers::CONTROL,
-                ..
-            } => {
+            PopupKeyAction::MoveDown => {
                 popup.move_down();
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Left,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                if can_switch_search_mode {
-                    popup.previous_search_mode();
-                    (InputResult::None, true)
-                } else {
-                    self.handle_input_basic(key_event)
-                }
+            PopupKeyAction::PreviousSearchMode => {
+                popup.previous_search_mode();
+                (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Right,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
-                if can_switch_search_mode {
-                    popup.next_search_mode();
-                    (InputResult::None, true)
-                } else {
-                    self.handle_input_basic(key_event)
-                }
+            PopupKeyAction::NextSearchMode => {
+                popup.next_search_mode();
+                (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Esc, ..
-            } => {
+            PopupKeyAction::Dismiss => {
                 if let Some((range, query)) = self.current_mentions_v2_token_range() {
                     self.popups.dismissed_mention_token =
                         Some(DismissedToken::new(&self.draft.textarea, range, query));
@@ -2461,24 +2385,18 @@ impl ChatComposer {
                 self.popups.active = ActivePopup::None;
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Tab, ..
-            } => {
+            PopupKeyAction::CompleteTab => {
                 selected = popup.selected();
                 close_popup = true;
                 (InputResult::None, true)
             }
-            KeyEvent {
-                code: KeyCode::Enter,
-                modifiers: KeyModifiers::NONE,
-                ..
-            } => {
+            PopupKeyAction::Enter => {
                 selected = popup.selected();
                 close_popup = true;
                 submit_without_popup = selected.is_none();
                 (InputResult::None, true)
             }
-            input => self.handle_input_basic(input),
+            _ => self.handle_input_basic(key_event),
         };
 
         if close_popup {
@@ -5177,6 +5095,47 @@ mod tests {
             ),
             rx,
         )
+    }
+
+    #[test]
+    fn slash_popup_owns_completion_only_with_a_selected_command() {
+        let (mut composer, _rx) = new_test_composer();
+        let keys = [
+            KeyEvent::new(KeyCode::Char('/'), KeyModifiers::NONE),
+            KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE),
+        ];
+        composer.handle_paste("/".to_string());
+        for key in keys {
+            assert!(composer.inline_popup_owns_physical_key_event(key));
+        }
+
+        composer.set_text_content("/no-such-command".to_string(), Vec::new(), Vec::new());
+        composer.move_cursor_to_end();
+        assert!(
+            matches!(&composer.popups.active, ActivePopup::Command(popup) if popup.selected_item().is_none())
+        );
+        for key in keys {
+            assert!(!composer.inline_popup_owns_physical_key_event(key));
+        }
+    }
+
+    #[test]
+    fn mention_popup_owns_unmodified_arrows_only_for_an_editable_target() {
+        let (mut composer, _rx) = new_test_composer();
+        composer.set_mentions_v2_enabled(/*enabled*/ true);
+        composer.draft.textarea.set_text_clearing_elements("@");
+        composer.draft.textarea.set_cursor(1);
+        composer.popups.active = ActivePopup::MentionV2(MentionV2Popup::new(Vec::new(), ""));
+        let right = KeyEvent::new(KeyCode::Right, KeyModifiers::NONE);
+        assert!(composer.inline_popup_owns_physical_key_event(right));
+        let modified_right = KeyEvent::new(KeyCode::Right, KeyModifiers::CONTROL);
+        assert!(!composer.inline_popup_owns_physical_key_event(modified_right));
+
+        composer.draft.textarea.set_text_clearing_elements("ab");
+        composer.draft.textarea.set_cursor(0);
+        assert!(!composer.inline_popup_owns_physical_key_event(right));
+        composer.handle_key_event(right);
+        assert_eq!(composer.draft.textarea.cursor(), 1);
     }
 
     #[test]

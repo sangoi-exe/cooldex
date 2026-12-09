@@ -1919,6 +1919,18 @@ impl BottomPane {
                 .is_some_and(|view| view.owns_physical_key_event(key_event))
     }
 
+    // Merge-safety anchor: inline-popup priority never replaces a foreground modal, warning, or question view.
+    pub(crate) fn inline_popup_owns_physical_key_event(&self, key_event: KeyEvent) -> bool {
+        !self.has_active_view()
+            && !self
+                .questions
+                .as_ref()
+                .is_some_and(|questions| questions.expanded)
+            && self
+                .composer
+                .inline_popup_owns_physical_key_event(key_event)
+    }
+
     pub(crate) fn active_view_accepts_input_when_disconnected(&self) -> bool {
         self.active_view()
             .is_some_and(BottomPaneView::accepts_input_when_disconnected)
