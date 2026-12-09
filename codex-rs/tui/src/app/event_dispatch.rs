@@ -57,6 +57,7 @@ impl App {
         if self.reconnect.offline && matches!(event, AppEvent::Exit(ExitMode::ShutdownFirst)) {
             return Ok(AppRunControl::Exit(ExitReason::UserRequested));
         }
+        // Merge-safety anchor: local WPP controls must remain usable offline without admitting unrelated queued events.
         #[cfg(target_os = "linux")]
         let wpp_event = matches!(&event, AppEvent::OpenWppMenu | AppEvent::WppAction(_) | AppEvent::WppFinished { .. });
         #[cfg(not(target_os = "linux"))]

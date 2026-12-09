@@ -83,7 +83,7 @@ The channel sends each completed, nonempty human-facing assistant text item with
 
 From the configured primary account, reply by quoting the specific channel message. For a question, reply with a displayed option number or free text. The answer goes to the original question in the same live thread, even if another turn has started. Quoting other assistant text submits ordinary human input to its originating thread; if a different turn is already active, the reply is refused. Replies are not redirected to another backend or used to resume a disconnected source. This is not a generic command channel, does not intercept native permission approvals, and does not permit direct input to V2 children.
 
-If the service detects that the WhatsApp page failed during a send, it closes its Chromium and cannot confirm whether the message arrived. Check the primary chat before sending the message yourself. The service does not resend it automatically. Close all participating backends and reopen Cooldex to start a new service.
+If the service detects that the WhatsApp page failed during a send, it closes its Chromium and cannot confirm whether the message arrived. Check the primary chat before sending the message yourself. The service does not resend it automatically. Close all participating controller TUIs and publishing backends, then reopen Cooldex to start a new service.
 
 The channel uses unofficial WhatsApp Web interfaces. They can change, and the [reference client](https://github.com/wwebjs/whatsapp-web.js#disclaimer) warns that WhatsApp can block accounts that use them. The channel does not guarantee delivery or replay history. Offline checks do not establish that a real message reached a phone.
 

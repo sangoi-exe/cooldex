@@ -9,6 +9,7 @@ const phoneId = '5511999999999@c.us';
 const lidId = '12345@lid';
 const sentId = 'true_12345@lid_PROVIDER_GENERATED';
 const source = fs.readFileSync(path.join(__dirname, 'adapter.js'), 'utf8');
+const qrSource = fs.readFileSync(path.join(__dirname, 'qr.js'), 'utf8');
 
 function wid(value, field = '_serialized') {
     return { [field]: value, isLid: () => value.endsWith('@lid') };
@@ -18,7 +19,8 @@ function fixture({ phone = wid(phoneId), registered = phone, lid = wid(lidId), s
     const other = wid('67890@lid');
     const self = wid('22222@lid');
     const chat = { id: selected };
-    const socket = { hasSynced: false, state: 'OPENING' };
+    const socket = { hasSynced: false };
+    const bus = { socketState: 'OPENING' };
     let saved;
     const control = {
         minted: { _serialized: sentId },
@@ -44,7 +46,7 @@ function fixture({ phone = wid(phoneId), registered = phone, lid = wid(lidId), s
     }
     const modules = {
         WAWebSocketModel: { Socket: socket },
-        WAWebCmd: { Cmd: { refreshQR: async () => { control.refreshed++; } } },
+        WAWebBackendEventBus: { BackendEventBus: bus },
         WAWebWidFactory: { createWid: value => { assert.equal(value, phoneId); return phone; } },
         WAWebQueryExistsJob: { queryWidExists: async value => { assert.equal(value, phone); control.queries++; if (control.queryGate) await control.queryGate; return { wid: registered }; } },
         WAWebApiContact: { getCurrentLid: value => { assert.equal(value, phone); return lid; } },
@@ -71,12 +73,13 @@ function fixture({ phone = wid(phoneId), registered = phone, lid = wid(lidId), s
             },
         },
     };
+    bus.triggerRefreshQR = async () => { control.refreshed++; };
     const context = vm.createContext({ window: { require: name => {
         if (!(name in modules)) throw new Error(`unexpected module ${name}`);
         return modules[name];
     } }, setTimeout, Date, Promise });
     const adapter = vm.runInContext(source, context)(number);
-    return { adapter, socket, control, phone, lid, other };
+    return { adapter, socket, bus, modules, control, phone, lid, other };
 }
 
 async function ready({ adapter, socket }) {
@@ -87,36 +90,48 @@ async function ready({ adapter, socket }) {
 }
 
 async function main() {
-    const { adapter, socket, control, lid, other } = fixture();
+    const { adapter, socket, bus, modules, control, lid, other } = fixture();
     const add = msg => control.add(msg);
     for (const status of ['OPENING', 'UNLAUNCHED', 'PAIRING', 'CONNECTED']) {
-        socket.state = status;
+        bus.socketState = status;
         const poll = adapter.poll();
         assert.equal(poll.state, 'checking');
         assert.equal(poll.synced, false);
         assert.equal(poll.unpaired, false);
     }
-    socket.state = 'UNPAIRED';
-    delete socket.hasSynced;
+    delete modules.WAWebSocketModel;
+    bus.socketState = 'UNPAIRED';
     assert.equal(adapter.poll().unpaired, true);
-    socket.state = 'UNPAIRED_IDLE';
+    let snapshots = 0;
+    const snapshot = () => { snapshots++; return { status: 'pending' }; };
+    assert.equal((await adapter.startPairing(snapshot)).state, 'unpaired');
+    assert.equal(snapshots, 0);
+    bus.socketState = 'UNPAIRED_IDLE';
     assert.equal(adapter.poll().unpaired, true);
     assert.equal(control.refreshed, 0);
-    assert.equal((await adapter.startPairing(true)).state, 'unpaired');
+    assert.equal((await adapter.startPairing(snapshot)).state, 'unpaired');
     assert.equal(control.refreshed, 1);
-    assert.equal((await adapter.startPairing(false)).state, 'unpaired');
-    assert.equal(control.refreshed, 1);
+    assert.equal((await adapter.startPairing(snapshot)).state, 'unpaired');
+    assert.equal(control.refreshed, 2);
+    assert.equal(snapshots, 2);
+    assert.equal((await adapter.startPairing(() => ({ status: 'interrupted' }))).error.name, 'QrSnapshotUnavailable');
+    assert.equal(control.refreshed, 2);
     assert.equal((await adapter.send('outgoing')).error.name, 'NotReady');
+    delete modules.WAWebBackendEventBus;
+    assert.equal(adapter.poll().state, 'checking');
+    assert.equal((await adapter.startPairing(snapshot)).state, 'checking');
+    modules.WAWebSocketModel = { Socket: socket };
     socket.hasSynced = true;
     const syncing = adapter.poll();
     assert.equal(syncing.synced, true);
     assert.equal(syncing.unpaired, false);
     assert.equal(syncing.state, 'linked');
+    modules.WAWebBackendEventBus = { BackendEventBus: bus };
     assert.equal(control.queries, 0);
     assert.equal((await adapter.prepare()).ready, true);
     assert.equal(adapter.poll().state, 'linked');
     socket.hasSynced = false;
-    socket.state = 'OPENING';
+    bus.socketState = 'OPENING';
     assert.equal(adapter.poll().state, 'checking');
     assert.equal((await adapter.send('outgoing')).error.name, 'NotReady');
     socket.hasSynced = true;
@@ -190,6 +205,88 @@ async function main() {
     await unavailableSentIdCases();
     await targetIdentityCases();
     await relinkCases();
+    await qrRefreshCases();
+}
+
+async function qrRefreshCases() {
+    class Canvas {
+        constructor() { this.width = 16; this.height = 16; this.pixels = 'blank'; }
+        toDataURL() { return `data:image/png;base64,${this.pixels}`; }
+    }
+    class Observer {
+        constructor(callback) { this.callback = callback; this.records = []; }
+        observe() {}
+        disconnect() {}
+        takeRecords() { return this.records.splice(0); }
+    }
+    const canvas = new Canvas();
+    canvas.pixels = 'stale';
+    const holder = { querySelector: name => name === 'canvas' ? canvas : null };
+    let currentHolder = holder;
+    const document = {
+        querySelector: name => name === '[data-ref]' ? currentHolder : null,
+        createElement: name => { assert.equal(name, 'canvas'); return new Canvas(); },
+    };
+    let refreshes = 0;
+    const bus = { socketState: 'UNPAIRED_IDLE', triggerRefreshQR() { refreshes++; this.socketState = 'UNPAIRED'; } };
+    const modules = { WAWebBackendEventBus: { BackendEventBus: bus } };
+    const window = { require: name => {
+        if (!(name in modules)) throw new Error('module unavailable');
+        return modules[name];
+    } };
+    window.top = window;
+    const context = vm.createContext({ window, document, location: { origin: 'https://fixture.invalid' }, HTMLCanvasElement: Canvas, MutationObserver: Observer });
+    const adapter = vm.runInContext(source, context)(number);
+    const read = vm.runInContext(qrSource, context);
+    window.__cooldexWhatsApp = adapter;
+    const qr = beforeRefresh => read('https://fixture.invalid', beforeRefresh);
+
+    assert.equal(adapter.poll().state, 'unpaired');
+    assert.equal(refreshes, 0);
+    // No viewer has read the old canvas when the explicit action takes its snapshot.
+    assert.equal((await adapter.startPairing(() => qr(true))).state, 'unpaired');
+    assert.equal(refreshes, 1);
+    assert.equal(qr().status, 'pending');
+    canvas.pixels = 'fresh-one';
+    assert.equal(qr().data, 'data:image/png;base64,fresh-one');
+
+    bus.socketState = 'UNPAIRED_IDLE';
+    assert.equal(qr().status, 'pending');
+    assert.equal(adapter.poll().state, 'unpaired');
+    assert.equal(refreshes, 1);
+    assert.equal((await adapter.startPairing(() => qr(true))).state, 'unpaired');
+    assert.equal(refreshes, 2);
+    assert.equal(qr().status, 'pending');
+    canvas.pixels = 'fresh-two';
+    assert.equal(qr().data, 'data:image/png;base64,fresh-two');
+
+    bus.socketState = 'UNPAIRED_IDLE';
+    currentHolder = null;
+    assert.equal((await adapter.startPairing(() => qr(true))).state, 'unpaired');
+    currentHolder = holder;
+    assert.equal(qr().status, 'pending');
+    canvas.pixels = 'fresh-three';
+    assert.equal(qr().data, 'data:image/png;base64,fresh-three');
+
+    window.__cooldexPairingQr.observer.disconnect();
+    delete window.__cooldexPairingQr;
+    bus.socketState = 'UNPAIRED_IDLE';
+    currentHolder = null;
+    assert.equal((await adapter.startPairing(() => qr(true))).state, 'unpaired');
+    currentHolder = holder;
+    canvas.pixels = 'first-fresh';
+    assert.equal(qr().data, 'data:image/png;base64,first-fresh');
+
+    bus.socketState = 'OPENING';
+    assert.equal(qr().status, 'unavailable');
+    assert.equal(adapter.poll().state, 'checking');
+    delete modules.WAWebBackendEventBus;
+    assert.equal(adapter.poll().state, 'checking');
+    assert.equal(qr().status, 'unavailable');
+    modules.WAWebSocketModel = { Socket: { hasSynced: true } };
+    assert.equal(adapter.poll().state, 'linked');
+    assert.equal(qr().status, 'synced');
+    assert.equal(read('https://other.invalid').status, 'unavailable');
 }
 
 async function representationCases() {
@@ -317,7 +414,7 @@ async function targetIdentityCases() {
 }
 
 async function relinkCases() {
-    const { adapter, socket, control, lid } = fixture();
+    const { adapter, socket, bus, control, lid } = fixture();
     await ready({ adapter, socket });
     const oldListener = control.add;
     let oldDecryption;
@@ -330,7 +427,7 @@ async function relinkCases() {
     oldListener(message);
     oldListener({ ...message, type: 'ciphertext', once: (_, listener) => { oldDecryption = listener; } });
     socket.hasSynced = false;
-    socket.state = 'UNPAIRED';
+    bus.socketState = 'UNPAIRED';
     assert.equal(adapter.poll().state, 'unpaired');
     assert.equal(control.removed, 1);
     socket.hasSynced = true;
@@ -358,7 +455,7 @@ async function relinkCases() {
     const oldPrepare = delayed.adapter.prepare();
     await new Promise(resolve => setImmediate(resolve));
     delayed.socket.hasSynced = false;
-    delayed.socket.state = 'UNPAIRED';
+    delayed.bus.socketState = 'UNPAIRED';
     assert.equal(delayed.adapter.poll().state, 'unpaired');
     delayed.socket.hasSynced = true;
     assert.equal(delayed.adapter.poll().state, 'linked');

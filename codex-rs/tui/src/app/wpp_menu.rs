@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use super::*;
+use crate::app_server_session::AppServerConnectionKind;
 use codex_wpp_server::ChannelStatus;
 use codex_wpp_server::Controller;
 use codex_wpp_server::LinkState;
@@ -54,7 +55,7 @@ enum WppRequest {
 #[derive(Debug)]
 pub(crate) struct WppOutcome {
     status: ChannelStatus,
-    pairing_opened: bool,
+    pairing_open_requested: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -64,7 +65,7 @@ pub(crate) enum WppFailure {
     Unavailable,
     ActionUncertain,
     BrowserUnavailable,
-    OpenedStatusUnknown,
+    OpenRequestedStatusUnknown,
     LocalIdentity,
 }
 
@@ -98,10 +99,10 @@ fn failure_message(failure: WppFailure) -> &'static str {
             "A ação não pôde ser confirmada; o estado pode ter mudado. Reabra /wpp para verificar."
         }
         WppFailure::BrowserUnavailable => {
-            "Não foi possível abrir a página de vínculo no navegador. Reabra /wpp para verificar."
+            "Não foi possível solicitar a abertura da página de vínculo no navegador. Reabra /wpp para verificar."
         }
-        WppFailure::OpenedStatusUnknown => {
-            "Página aberta, mas o estado do vínculo não pôde ser confirmado. Reabra /wpp para verificar."
+        WppFailure::OpenRequestedStatusUnknown => {
+            "A abertura da página no navegador foi solicitada, mas o estado do vínculo não pôde ser confirmado. Reabra /wpp para verificar."
         }
         WppFailure::LocalIdentity => {
             "Não foi possível confirmar a pasta local do servidor. Gerencie o canal no próprio host."
@@ -236,7 +237,7 @@ impl App {
     fn wpp_server_home(&self, app_server: &AppServerSession) -> Option<Option<PathBuf>> {
         wpp_target_home(
             &self.app_server_target,
-            app_server.uses_embedded_app_server(),
+            app_server.connection_kind(),
             app_server.server_codex_home(),
         )
     }
@@ -376,7 +377,7 @@ impl App {
         match result {
             Ok(outcome) => {
                 self.wpp_menu.status = Some(outcome.status);
-                self.replace_wpp_menu(Some(outcome.status), outcome.pairing_opened.then_some("Página aberta. Conclua o vínculo no navegador e reabra /wpp para atualizar."));
+                self.replace_wpp_menu(Some(outcome.status), outcome.pairing_open_requested.then_some("A abertura da página no navegador foi solicitada. Conclua o vínculo no navegador e reabra /wpp para atualizar."));
             }
             Err(failure) => {
                 self.wpp_menu.status = None;
@@ -388,15 +389,18 @@ impl App {
 
 fn wpp_target_home(
     target: &AppServerTarget,
-    embedded: bool,
+    connection: Option<AppServerConnectionKind>,
     server_home: Option<&str>,
 ) -> Option<Option<PathBuf>> {
-    match target {
-        AppServerTarget::Embedded if embedded => Some(None),
-        AppServerTarget::LocalDaemon { .. } | AppServerTarget::InstanceChild => server_home
-            .filter(|home| !embedded && Path::new(home).is_absolute())
-            .map(|home| Some(PathBuf::from(home))),
-        AppServerTarget::Embedded | AppServerTarget::Remote { .. } => None,
+    match (target, connection) {
+        (AppServerTarget::Embedded, Some(AppServerConnectionKind::InProcess)) => Some(None),
+        (AppServerTarget::LocalDaemon { .. }, Some(AppServerConnectionKind::Remote))
+        | (AppServerTarget::InstanceChild, Some(AppServerConnectionKind::InstanceChild)) => {
+            server_home
+                .filter(|home| Path::new(home).is_absolute())
+                .map(|home| Some(PathBuf::from(home)))
+        }
+        _ => None,
     }
 }
 
@@ -529,7 +533,7 @@ where
 {
     let outcome = |status| WppOutcome {
         status,
-        pairing_opened: false,
+        pairing_open_requested: false,
     };
     match request {
         WppRequest::Status => control
@@ -560,9 +564,9 @@ where
                 .await
                 .map(|status| WppOutcome {
                     status,
-                    pairing_opened: true,
+                    pairing_open_requested: true,
                 })
-                .map_err(|_| WppFailure::OpenedStatusUnknown)
+                .map_err(|_| WppFailure::OpenRequestedStatusUnknown)
         }
     }
 }
@@ -590,4 +594,4 @@ fn open_pairing_link(url: &str, opener: impl FnOnce(&str) -> bool) -> bool {
 
 #[cfg(test)]
 #[path = "wpp_menu_tests.rs"]
-mod tests;
+pub(crate) mod tests;

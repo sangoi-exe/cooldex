@@ -1,4 +1,4 @@
-(function readPairingQr(origin) {
+(function readPairingQr(origin, beforeRefresh = false) {
     if (window !== window.top || location.origin !== origin) return { status: 'unavailable' };
 
     let state = window.__cooldexPairingQr;
@@ -15,12 +15,12 @@
     }
 
     try {
-        let socket = window.require('WAWebSocketModel').Socket;
-        if (socket.hasSynced === true) {
+        let link = window.__cooldexWhatsApp.linkState();
+        if (link.synced) {
             dispose();
             return { status: 'synced' };
         }
-        if (socket.state !== 'UNPAIRED' && socket.state !== 'UNPAIRED_IDLE') {
+        if (!link.unpaired || (beforeRefresh && link.pairing !== 'UNPAIRED_IDLE')) {
             if (state) state.waiting = true;
             return { status: 'unavailable' };
         }
@@ -63,18 +63,29 @@
             state.waiting = true;
             return { status: 'pending' };
         }
+        if (link.pairing === 'UNPAIRED_IDLE') {
+            // Retain the last painted pixels, including when no viewer has read them yet.
+            state.previous = data;
+            state.waiting = true;
+            return { status: 'pending' };
+        }
         if (state.waiting && data === state.previous) {
             return { status: 'pending' };
         }
 
-        socket = window.require('WAWebSocketModel').Socket;
-        if (socket.hasSynced === true) {
+        link = window.__cooldexWhatsApp.linkState();
+        if (link.synced) {
             dispose();
             return { status: 'synced' };
         }
-        if (socket.state !== 'UNPAIRED' && socket.state !== 'UNPAIRED_IDLE') {
+        if (!link.unpaired) {
             state.waiting = true;
             return { status: 'unavailable' };
+        }
+        if (link.pairing === 'UNPAIRED_IDLE') {
+            state.previous = data;
+            state.waiting = true;
+            return { status: 'pending' };
         }
         markChanges(state.observer.takeRecords());
         if (document.querySelector('[data-ref]') !== holder || holder.querySelector('canvas') !== canvas ||

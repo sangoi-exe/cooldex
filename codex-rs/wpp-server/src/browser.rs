@@ -79,6 +79,7 @@ impl BrowserState {
 }
 
 enum Control {
+    Probe(oneshot::Sender<LinkState>),
     Pair(oneshot::Sender<anyhow::Result<String>>),
     Logout(oneshot::Sender<anyhow::Result<()>>),
 }
@@ -159,19 +160,15 @@ impl Browser {
     }
 
     pub(crate) async fn link_status(&mut self) -> LinkState {
-        let result = timeout(STATUS_TIMEOUT, async {
-            loop {
-                let status = self.state.borrow_and_update().link_state();
-                if status != LinkState::Checking {
-                    return status;
-                }
-                if self.state.changed().await.is_err() {
-                    return LinkState::Unavailable;
-                }
-            }
-        })
-        .await;
-        result.unwrap_or(LinkState::Checking)
+        let (reply, result) = oneshot::channel();
+        if self.commands.send(Control::Probe(reply)).is_err() {
+            return LinkState::Unavailable;
+        }
+        match timeout(STATUS_TIMEOUT, result).await {
+            Ok(Ok(link)) => link,
+            Ok(Err(_)) => LinkState::Unavailable,
+            Err(_) => LinkState::Checking,
+        }
     }
 
     pub(crate) async fn pair(&mut self) -> anyhow::Result<String> {

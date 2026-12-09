@@ -528,6 +528,39 @@ fn rename_noreplace_does_not_overwrite_a_racing_claim() -> Result<()> {
 
 #[tokio::test]
 #[serial(app_server_instance)]
+async fn instance_child_wpp_menu_reaches_matching_home_broker() -> Result<()> {
+    let home = TempDir::new()?;
+    let chromium_path = toml::Value::String(
+        home.path()
+            .join("missing-chromium")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    std::fs::write(
+        home.path().join("config.toml"),
+        format!(
+            "[tui]\napp_server_mode = \"instance_child\"\n[whatsapp]\ntarget_number = \"15551234567\"\nchromium_path = {chromium_path}\n"
+        ),
+    )?;
+    let started = AppServerInstance::start(instance_launch(home.path())?).await?;
+    let session = crate::app_server_session::AppServerSession::new_instance_child(
+        crate::backend_id::BackendId::new(),
+        started.client,
+        started.supervisor,
+    );
+    assert!(session.is_instance_child());
+    assert!(session.uses_embedded_app_server());
+    let result = crate::app::wpp_menu::tests::assert_private_child_menu_reaches_broker(
+        &session,
+        home.path(),
+    )
+    .await;
+    session.shutdown().await?;
+    result
+}
+
+#[tokio::test]
+#[serial(app_server_instance)]
 async fn two_instance_children_use_distinct_endpoints_and_reap_cleanly() -> Result<()> {
     let home = TempDir::new()?;
     write_instance_config(home.path())?;

@@ -139,24 +139,35 @@
         }
     }
 
-    function poll() {
+    function linkState() {
         let synced = false;
-        let unpaired = false;
+        let pairing = null;
         try {
-            const socket = window.require('WAWebSocketModel').Socket;
-            synced = socket.hasSynced === true;
-            unpaired = !synced && (socket.state === 'UNPAIRED' || socket.state === 'UNPAIRED_IDLE');
-            if (!unpaired && typeof socket.hasSynced !== 'boolean') throw Object.assign(new Error(), { name: 'UnsupportedSocketInterface' });
-            if (unpaired && !wasUnpaired) {
-                reset();
-                wasUnpaired = true;
-            } else if (synced) {
-                wasUnpaired = false;
-            }
+            synced = window.require('WAWebSocketModel').Socket.hasSynced === true;
         } catch (_) {
-            return { state: 'checking', synced: false, unpaired: false, messages: [] };
+            // The authenticated socket model need not be loaded on the QR screen.
         }
-        return { state: synced ? 'linked' : unpaired ? 'unpaired' : 'checking', synced, unpaired, target_error: failure, messages: synced ? pending.splice(0) : [] };
+        try {
+            pairing = window.require('WAWebBackendEventBus').BackendEventBus.socketState;
+        } catch (_) {
+            // An absent pre-auth module is not evidence of either link state.
+        }
+        const unpaired = !synced && (pairing === 'UNPAIRED' || pairing === 'UNPAIRED_IDLE');
+        let link = 'checking';
+        if (synced) link = 'linked';
+        else if (unpaired) link = 'unpaired';
+        return { state: link, synced, unpaired, pairing: unpaired ? pairing : null };
+    }
+
+    function poll() {
+        const link = linkState();
+        if (link.unpaired && !wasUnpaired) {
+            reset();
+            wasUnpaired = true;
+        } else if (link.synced) {
+            wasUnpaired = false;
+        }
+        return { ...link, target_error: failure, messages: link.synced ? pending.splice(0) : [] };
     }
 
     async function prepare() {
@@ -171,14 +182,15 @@
         return state === 'ready' ? { ready: true } : { error: failure };
     }
 
-    async function startPairing(refresh) {
+    async function startPairing(beforeRefresh) {
         try {
-            const socket = window.require('WAWebSocketModel').Socket;
-            if (socket.hasSynced === true) return { state: 'linked' };
-            if (socket.state !== 'UNPAIRED' && socket.state !== 'UNPAIRED_IDLE') return { state: 'checking' };
-            if (refresh && socket.state === 'UNPAIRED_IDLE') await window.require('WAWebCmd').Cmd.refreshQR();
-            if (socket.hasSynced === true) return { state: 'linked' };
-            return { state: socket.state === 'UNPAIRED' || socket.state === 'UNPAIRED_IDLE' ? 'unpaired' : 'checking' };
+            const link = linkState();
+            if (!link.unpaired) return { state: link.state };
+            if (link.pairing === 'UNPAIRED_IDLE') {
+                if (beforeRefresh().status !== 'pending') throw Object.assign(new Error(), { name: 'QrSnapshotUnavailable' });
+                await window.require('WAWebBackendEventBus').BackendEventBus.triggerRefreshQR();
+            }
+            return { state: linkState().state };
         } catch (error) {
             return { error: errorInfo(error, 'pair') };
         }
@@ -231,5 +243,5 @@
         }
     }
 
-    return { poll, prepare, startPairing, logout, send };
+    return { linkState, poll, prepare, startPairing, logout, send };
 })

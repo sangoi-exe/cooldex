@@ -30,6 +30,7 @@ use super::pairing::PairingLink;
 use super::pairing::QrRequest;
 use super::pairing::QrResponse;
 use super::poll_expression;
+use crate::protocol::LinkState;
 
 const QR_SCRIPT: &str = include_str!("qr.js");
 const MAX_QR_PNG_BYTES: usize = 1024 * 1024;
@@ -113,6 +114,14 @@ fn publish_state(
     }
 }
 
+fn complete_probe(probe: &mut Option<oneshot::Sender<LinkState>>, link: LinkState) {
+    if link != LinkState::Checking
+        && let Some(reply) = probe.take()
+    {
+        let _ = reply.send(link);
+    }
+}
+
 pub(super) async fn begin_pairing(
     pairing: &mut PairingState,
     cdp: &Cdp,
@@ -123,20 +132,9 @@ pub(super) async fn begin_pairing(
     if matches!(&*pairing, PairingState::Active(link) if link.is_expired()) {
         revoke_pairing(pairing, cdp, session, origin).await;
     }
-    let active = matches!(&*pairing, PairingState::Active(_));
-    let operation = if active {
-        "startPairing(false)"
-    } else {
-        "startPairing(true)"
-    };
     let result = timeout(
         SETUP_TIMEOUT,
-        evaluate(
-            cdp,
-            session,
-            adapter_operation_expression(origin, operation)?,
-            true,
-        ),
+        evaluate(cdp, session, pairing_expression(origin)?, true),
     )
     .await;
     let result = match result {
@@ -219,6 +217,7 @@ async fn run_page(
     let mut failure_since = None;
     let mut logout_attempted = false;
     let mut logout_wait: Option<(oneshot::Sender<anyhow::Result<()>>, tokio::time::Instant)> = None;
+    let mut probe_wait = None;
     let mut poll = tokio::time::interval(POLL_INTERVAL);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
@@ -226,6 +225,12 @@ async fn run_page(
             command = commands.recv() => {
                 let Some(command) = command else { return Ok(()); };
                 match command {
+                    Control::Probe(reply) => {
+                        if !reply.is_closed() {
+                            probe_wait = Some(reply);
+                            poll.reset_immediately();
+                        }
+                    }
                     Control::Pair(reply) => {
                         if reply.is_closed() { continue; }
                         let unpaired = matches!(&*state.borrow(), BrowserState::Unlinked);
@@ -311,6 +316,7 @@ async fn run_page(
                                 Ok(Ok(_)) => unreachable!(),
                             };
                             publish_state(state, incoming, BrowserState::Unavailable(reason));
+                            complete_probe(&mut probe_wait, LinkState::Unavailable);
                             revoke_pairing(pairing, cdp, &session, origin).await;
                         } else {
                             publish_state(state, incoming, BrowserState::Checking);
@@ -339,7 +345,9 @@ async fn run_page(
         let is_linked = matches!(next, BrowserState::Linked(_));
         let is_unlinked = matches!(next, BrowserState::Unlinked);
         let unavailable = matches!(next, BrowserState::Unavailable(_));
+        let link = next.link_state();
         publish_state(state, incoming, next);
+        complete_probe(&mut probe_wait, link);
         if is_unlinked {
             logout_attempted = false;
             if let Some((reply, _)) = logout_wait.take() {
@@ -419,6 +427,12 @@ pub(super) async fn clear_pairing_qr(cdp: &Cdp, session: &str, origin: &str) {
 pub(super) fn qr_expression(origin: &str) -> anyhow::Result<String> {
     let origin = serde_json::to_string(origin)?;
     Ok(format!("({QR_SCRIPT})({origin})"))
+}
+
+pub(super) fn pairing_expression(origin: &str) -> anyhow::Result<String> {
+    let origin_json = serde_json::to_string(origin)?;
+    let operation = format!("startPairing(() => ({QR_SCRIPT})({origin_json}, true))");
+    adapter_operation_expression(origin, &operation)
 }
 
 fn decode_qr_png(data: &str) -> Option<Vec<u8>> {

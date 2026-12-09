@@ -18,6 +18,21 @@ fn status(link: LinkState) -> ChannelStatus {
     }
 }
 
+async fn wait_wpp_finished(
+    rx: &mut tokio::sync::mpsc::UnboundedReceiver<AppEvent>,
+) -> color_eyre::Result<(u64, std::result::Result<WppOutcome, WppFailure>)> {
+    Ok(tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            match rx.recv().await {
+                Some(AppEvent::WppFinished { request_id, result }) => break (request_id, result),
+                Some(_) => {}
+                None => panic!("app event channel closed before WPP completion"),
+            }
+        }
+    })
+    .await?)
+}
+
 #[tokio::test]
 async fn embedded_menu_first_and_stale_logout_never_starts_control() -> color_eyre::Result<()> {
     let mut app = make_test_app().await;
@@ -26,16 +41,19 @@ async fn embedded_menu_first_and_stale_logout_never_starts_control() -> color_ey
     app.chat_widget = chat;
     app.app_event_tx = sender;
     app.daemon_cli_executable = Some(AbsolutePathBuf::from_absolute_path("/not-a-real-codex")?);
+    app.app_server_target = AppServerTarget::LocalDaemon {
+        allow_embedded_fallback: true,
+        endpoint: crate::RemoteAppServerEndpoint::UnixSocket {
+            socket_path: AbsolutePathBuf::from_absolute_path("/not-a-real-socket")?,
+        },
+    };
+    app.open_wpp_menu(&server);
+    assert!(app.wpp_menu.pending.is_none());
+    assert!(render_bottom_popup(&app.chat_widget, 100).contains("Não foi possível confirmar"));
+    app.app_server_target = AppServerTarget::Embedded;
     app.open_wpp_menu(&server);
     assert!(render_bottom_popup(&app.chat_widget, 100).contains("Aguarde"));
-    let (request_id, result) = tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            if let Some(AppEvent::WppFinished { request_id, result }) = rx.recv().await {
-                break (request_id, result);
-            }
-        }
-    })
-    .await?;
+    let (request_id, result) = wait_wpp_finished(&mut rx).await?;
     assert!(matches!(&result, Err(WppFailure::Unconfigured)));
     app.finish_wpp_request(&server, request_id, result);
     assert!(render_bottom_popup(&app.chat_widget, 100).contains("não configurado"));
@@ -54,11 +72,32 @@ async fn embedded_menu_first_and_stale_logout_never_starts_control() -> color_ey
         42,
         Ok(WppOutcome {
             status: linked,
-            pairing_opened: false,
+            pairing_open_requested: false,
         }),
     );
     assert!(app.wpp_menu.status.is_none());
     assert!(render_bottom_popup(&app.chat_widget, 100).contains("Não foi possível confirmar"));
+
+    app.wpp_menu.pending = Some((43, server.backend_id()));
+    app.finish_wpp_request(
+        &server,
+        43,
+        Ok(WppOutcome {
+            status: linked,
+            pairing_open_requested: true,
+        }),
+    );
+    let popup = render_bottom_popup(&app.chat_widget, 100);
+    assert!(popup.contains("foi solicitada"));
+    assert!(!popup.contains("Página aberta"));
+    app.wpp_menu.pending = Some((44, server.backend_id()));
+    app.finish_wpp_request(&server, 44, Err(WppFailure::OpenRequestedStatusUnknown));
+    let popup = render_bottom_popup(&app.chat_widget, 100);
+    assert!(popup.contains("foi solicitada"));
+    assert!(
+        failure_message(WppFailure::OpenRequestedStatusUnknown).contains("não pôde ser confirmado")
+    );
+    assert!(!popup.contains("Página aberta"));
     Ok(())
 }
 
@@ -129,6 +168,10 @@ async fn pairing_and_logout_require_explicit_actions_and_confirmation_defaults_t
 
 #[tokio::test]
 async fn local_target_binding_requires_real_backend_and_same_canonical_home() {
+    use AppServerConnectionKind::InProcess;
+    use AppServerConnectionKind::InstanceChild;
+    use AppServerConnectionKind::Remote;
+
     let daemon = AppServerTarget::LocalDaemon {
         allow_embedded_fallback: false,
         endpoint: crate::RemoteAppServerEndpoint::UnixSocket {
@@ -141,22 +184,47 @@ async fn local_target_binding_requires_real_backend_and_same_canonical_home() {
         },
     };
     assert_eq!(
-        wpp_target_home(&AppServerTarget::Embedded, true, None),
+        wpp_target_home(&AppServerTarget::Embedded, Some(InProcess), None),
         Some(None)
     );
     assert_eq!(
-        wpp_target_home(&AppServerTarget::Embedded, false, None),
+        wpp_target_home(&AppServerTarget::Embedded, None, None),
         None
     );
-    for target in [&daemon, &AppServerTarget::InstanceChild] {
+    for (target, connection) in [
+        (&daemon, Remote),
+        (&AppServerTarget::InstanceChild, InstanceChild),
+    ] {
         assert_eq!(
-            wpp_target_home(target, false, Some("/home/example")),
+            wpp_target_home(target, Some(connection), Some("/home/example")),
             Some(Some(PathBuf::from("/home/example")))
         );
-        assert_eq!(wpp_target_home(target, false, None), None);
-        assert_eq!(wpp_target_home(target, true, Some("/home/example")), None);
+        assert_eq!(wpp_target_home(target, Some(connection), None), None);
+        assert_eq!(
+            wpp_target_home(target, Some(connection), Some("relative")),
+            None
+        );
+        assert_eq!(
+            wpp_target_home(target, Some(InProcess), Some("/home/example")),
+            None
+        );
     }
-    assert_eq!(wpp_target_home(&remote, false, Some("/home/example")), None);
+    assert_eq!(
+        wpp_target_home(&daemon, Some(InstanceChild), Some("/home/example")),
+        None
+    );
+    assert_eq!(
+        wpp_target_home(
+            &AppServerTarget::InstanceChild,
+            Some(Remote),
+            Some("/home/example")
+        ),
+        None
+    );
+    assert_eq!(
+        wpp_target_home(&remote, Some(Remote), Some("/home/example")),
+        None
+    );
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");
     let other = root.path().join("other");
@@ -167,6 +235,85 @@ async fn local_target_binding_requires_real_backend_and_same_canonical_home() {
     assert!(same_home(&home, &link).await);
     assert!(!same_home(&home, &other).await);
     assert!(!same_home(&home, &root.path().join("missing")).await);
+}
+
+pub(crate) async fn assert_private_child_menu_reaches_broker(
+    server: &AppServerSession,
+    home: &Path,
+) -> color_eyre::Result<()> {
+    let mut app = make_test_app().await;
+    let (chat, sender, mut rx, _) = make_chatwidget_manual_with_sender().await;
+    app.chat_widget = chat;
+    app.app_event_tx = sender;
+    let executable = home.join("wpp-test-codex");
+    app.daemon_cli_executable = Some(AbsolutePathBuf::from_absolute_path(&executable)?);
+    app.app_server_target = AppServerTarget::InstanceChild;
+    assert_eq!(
+        server.connection_kind(),
+        Some(AppServerConnectionKind::InstanceChild)
+    );
+    assert!(
+        same_home(
+            home,
+            Path::new(server.server_codex_home().expect("child home"))
+        )
+        .await
+    );
+
+    let other_home = home.join("other-home");
+    std::fs::create_dir(&other_home)?;
+    app.config.codex_home = AbsolutePathBuf::from_absolute_path(&other_home)?;
+    app.open_wpp_menu(server);
+    assert!(app.wpp_menu.pending.is_some());
+    let (request_id, result) = wait_wpp_finished(&mut rx).await?;
+    assert!(matches!(&result, Err(WppFailure::LocalIdentity)));
+    app.finish_wpp_request(server, request_id, result);
+    assert!(app.wpp_menu.controller.lock().await.is_none());
+    assert!(!other_home.join("whatsapp").exists());
+
+    app.config.codex_home = AbsolutePathBuf::from_absolute_path(home)?;
+    // The production broker uses unavailable Chromium and distinct settings so the menu must display its response, not just pass a target predicate.
+    let broker_home = home.to_path_buf();
+    let broker = tokio::spawn(async move {
+        let missing_chromium = broker_home.join("missing-chromium");
+        codex_wpp_server::serve(
+            &executable,
+            &broker_home,
+            &missing_chromium,
+            "15551234567",
+            ChannelSettings {
+                enabled: false,
+                include_subagent_messages: true,
+            },
+            Arc::new(|_| Box::pin(async { Ok(()) })),
+        )
+        .await
+    });
+    let socket = home.join("whatsapp/runtime/source/service.sock");
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !socket.exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+
+    app.open_wpp_menu(server);
+    assert!(app.wpp_menu.pending.is_some());
+    let (request_id, result) = wait_wpp_finished(&mut rx).await?;
+    let outcome = result.expect("matching-home child should reach the production broker");
+    assert_eq!(outcome.status.link, LinkState::Unavailable);
+    assert!(!outcome.status.settings.enabled);
+    assert!(outcome.status.settings.include_subagent_messages);
+    app.finish_wpp_request(server, request_id, Ok(outcome));
+    let popup = render_bottom_popup(&app.chat_widget, 100);
+    assert!(popup.contains("Canal: Desligado"));
+    assert!(popup.contains("Incluir subagentes: Sim"));
+
+    drop(app);
+    tokio::time::timeout(Duration::from_secs(5), broker)
+        .await??
+        .map_err(|error| color_eyre::eyre::eyre!("{error:#}"))?;
+    Ok(())
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -303,7 +450,7 @@ async fn explicit_pair_opens_one_valid_loopback_link_and_refreshes_status() {
     })
     .await
     .unwrap();
-    assert!(result.pairing_opened);
+    assert!(result.pairing_open_requested);
     assert_eq!(count.load(Ordering::SeqCst), 1);
     assert_eq!(control.calls, vec![Call::Pair(7), Call::Status]);
 }

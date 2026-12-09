@@ -688,7 +688,22 @@ async fn logout_requires_current_revision_and_ambiguous_operation_is_never_repla
             .unwrap(),
         Some(ServerMessage::Control(ControlResponse::Status(Err(_))))
     ));
-    assert_eq!(a.status().await.link, LinkState::Unavailable);
+    a.send(ClientMessage::Control(ControlRequest::Status)).await;
+    let probe = fixture.job().await;
+    assert!(matches!(probe.work, BrowserWork::Probe));
+    fixture.finish(probe.id, BrowserResult::Probe(LinkState::Unavailable));
+    assert!(matches!(
+        timeout(WAIT, read_frame::<ServerMessage>(&mut a.read)).await.unwrap().unwrap(),
+        Some(ServerMessage::Control(ControlResponse::Status(Ok(status)))) if status.link == LinkState::Unavailable
+    ));
+    a.send(ClientMessage::Control(ControlRequest::Status)).await;
+    let probe = fixture.job().await;
+    assert!(matches!(probe.work, BrowserWork::Probe));
+    fixture.finish(probe.id, BrowserResult::Probe(LinkState::Linked));
+    assert!(matches!(
+        timeout(WAIT, read_frame::<ServerMessage>(&mut a.read)).await.unwrap().unwrap(),
+        Some(ServerMessage::Control(ControlResponse::Status(Ok(status)))) if status.link == LinkState::Linked
+    ));
     fixture.quiet().await;
     drop(a);
     fixture.stop().await;
@@ -720,6 +735,105 @@ async fn confirmed_logout_changes_link_once_and_does_not_disable_setting() {
     fixture.quiet().await;
     drop(a);
     fixture.stop().await;
+}
+
+#[tokio::test]
+async fn uncertain_logout_status_rechecks_the_live_worker_without_replaying_logout() {
+    let home = tempdir().unwrap();
+    let chromium = home.path().join("fake-chromium");
+    std::fs::write(
+        &chromium,
+        r#"#!/usr/bin/env python3
+import json
+import os
+
+def record(action):
+    with open(os.path.join(os.path.dirname(__file__), 'actions'), 'a') as actions:
+        print(action, file=actions)
+
+record('launch')
+pending = b''
+while True:
+    chunk = os.read(3, 65536)
+    if not chunk:
+        break
+    pending += chunk
+    while b'\0' in pending:
+        frame, pending = pending.split(b'\0', 1)
+        request = json.loads(frame)
+        method = request['method']
+        if method == 'Target.createTarget':
+            result = {'targetId': 'owned-page'}
+        elif method == 'Target.attachToTarget':
+            result = {'sessionId': 'owned-session'}
+        elif method == 'Runtime.evaluate':
+            expression = request['params']['expression']
+            if 'return window.__cooldexWhatsApp.logout();' in expression:
+                record('logout')
+                value = {'invoked': True}
+            elif '.poll()' in expression:
+                record('poll')
+                value = {'state': 'linked', 'synced': True, 'unpaired': False, 'messages': []}
+            else:
+                value = True
+            result = {'result': {'value': value}}
+        else:
+            result = {}
+        os.write(4, json.dumps({'id': request['id'], 'result': result}).encode() + b'\0')
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&chromium, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let paths = RuntimePaths::prepare(&std::env::current_exe().unwrap(), home.path()).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    let socket = paths.socket.clone();
+    let (jobs, job_rx) = mpsc::unbounded_channel();
+    let (events, event_rx) = mpsc::unbounded_channel();
+    let (shutdown, shutdown_rx) = oneshot::channel();
+    let worker = tokio::spawn(browser_worker(
+        chromium,
+        home.path().join("profile"),
+        "15551234567".into(),
+        job_rx,
+        events,
+        shutdown_rx,
+    ));
+    let broker = tokio::spawn(async move {
+        run_broker(listener, &paths, jobs, event_rx, enabled(), save_ok(), None).await
+    });
+    let mut client = TestClient::connect(&socket).await;
+    let initial = client.status().await;
+    assert_eq!(initial.link, LinkState::Linked);
+    client
+        .send(ClientMessage::Control(ControlRequest::Logout {
+            expected_revision: initial.revision,
+        }))
+        .await;
+    assert!(matches!(
+        timeout(
+            Duration::from_secs(14),
+            read_frame::<ServerMessage>(&mut client.read)
+        )
+        .await
+        .unwrap()
+        .unwrap(),
+        Some(ServerMessage::Control(ControlResponse::Status(Err(_))))
+    ));
+    let actions_path = home.path().join("actions");
+    let before = std::fs::read_to_string(&actions_path).unwrap();
+    let after = client.status().await;
+    assert_eq!(after.link, LinkState::Linked);
+    let actions = std::fs::read_to_string(actions_path).unwrap();
+    assert!(
+        actions.lines().filter(|line| *line == "poll").count()
+            > before.lines().filter(|line| *line == "poll").count()
+    );
+    assert_eq!(actions.lines().filter(|line| *line == "launch").count(), 1);
+    assert_eq!(actions.lines().filter(|line| *line == "logout").count(), 1);
+    drop(client);
+    drop(timeout(WAIT, broker).await.unwrap().unwrap().unwrap());
+    shutdown.send(()).unwrap();
+    timeout(WAIT, worker).await.unwrap().unwrap();
 }
 
 #[tokio::test]
@@ -925,6 +1039,16 @@ while True:
     assert!(matches!(
         worker_result(&mut events_rx, 3).await,
         BrowserResult::Send(Err(SendError::Failed(_)))
+    ));
+    jobs_tx
+        .send(BrowserJob {
+            id: 4,
+            work: BrowserWork::Probe,
+        })
+        .unwrap_or_else(|_| panic!("worker stopped"));
+    assert!(matches!(
+        worker_result(&mut events_rx, 4).await,
+        BrowserResult::Probe(LinkState::Unavailable)
     ));
     assert_eq!(
         std::fs::read_to_string(home.path().join("actions")).unwrap(),

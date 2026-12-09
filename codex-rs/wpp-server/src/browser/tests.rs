@@ -31,12 +31,14 @@ use super::evaluate;
 use super::evaluate_send;
 use super::pairing::PairingEvent;
 use super::pairing::PairingLink;
+use super::poll_expression;
 use super::send_text;
 use super::send_text_with_prepare_timeout;
 use super::session_control::PairingState;
 use super::session_control::begin_pairing;
 use super::session_control::clear_pairing_qr;
 use super::session_control::finish_pairing;
+use super::session_control::pairing_expression;
 use super::session_control::qr_expression;
 use super::spawn_chromium;
 use crate::protocol::LinkState;
@@ -68,6 +70,7 @@ struct ControlledPage {
     controller: tokio::task::JoinHandle<()>,
     cdp_reader: tokio::task::JoinHandle<()>,
     cdp_writer: tokio::task::JoinHandle<()>,
+    pair_calls: usize,
 }
 
 impl ControlledPage {
@@ -116,6 +119,7 @@ impl ControlledPage {
             controller,
             cdp_reader,
             cdp_writer,
+            pair_calls: 0,
         })
     }
 
@@ -165,6 +169,8 @@ impl ControlledPage {
                     let command = command??;
                     let expression = command["params"]["expression"].as_str().context("missing expression")?;
                     let value = if expression.contains(".startPairing(") {
+                        self.pair_calls += 1;
+                        assert!(expression.contains("true))"));
                         json!({"state":"unpaired"})
                     } else if expression.contains(".poll()") {
                         json!({"state":"unpaired","synced":false,"unpaired":true,"messages":[]})
@@ -236,7 +242,7 @@ async fn request_qr(page: &mut ControlledPage, url: &str, value: Value) -> anyho
             reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"unpaired","synced":false,"unpaired":true,"messages":[]}}}})).await?;
             continue;
         }
-        assert!(expression.contains("WAWebSocketModel"));
+        assert!(expression.contains("window.__cooldexWhatsApp.linkState()"));
         assert!(expression.contains("https://web.whatsapp.com"));
         reply(
             &mut page.writer,
@@ -587,7 +593,9 @@ async fn pairing_is_manual_reused_bounded_and_reopenable() -> anyhow::Result<()>
     assert!(page.incoming.try_recv().is_err());
 
     let url = page.pair().await?;
+    assert_eq!(page.pair_calls, 1);
     assert_eq!(page.pair().await?, url);
+    assert_eq!(page.pair_calls, 2);
     assert!(
         http_request(&url, "HEAD", "")
             .await?
@@ -619,6 +627,7 @@ async fn pairing_is_manual_reused_bounded_and_reopenable() -> anyhow::Result<()>
     assert!(html.contains("referrer-policy: no-referrer"));
     assert!(html.contains("frame-ancestors 'none'"));
     assert!(html.contains("cross-origin-resource-policy: same-origin"));
+    assert_eq!(page.pair_calls, 2);
 
     let pending = request_qr(&mut page, &url, json!({"status":"pending"})).await?;
     assert!(pending.starts_with(b"HTTP/1.1 204"));
@@ -715,7 +724,7 @@ async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
         start["params"]["expression"]
             .as_str()
             .unwrap()
-            .contains(".startPairing(true)")
+            .contains(".startPairing(() =>")
     );
     reply(
         &mut server_writer,
@@ -829,6 +838,22 @@ async fn ambiguous_logout_is_not_success_and_is_not_repeated() -> anyhow::Result
         }
     }).await??;
     assert!(outcome.is_err());
+    assert_eq!(actions, 1);
+
+    let (tx, mut observed) = oneshot::channel();
+    page.commands.send(Control::Probe(tx))?;
+    loop {
+        tokio::select! {
+            result = &mut observed => { assert_eq!(result?, LinkState::Linked); break; },
+            command = timeout(Duration::from_secs(2), frame(&mut page.reader)) => {
+                let command = command??;
+                let expression = command["params"]["expression"].as_str().context("missing expression")?;
+                assert!(expression.contains(".poll()"));
+                assert!(!expression.contains("return window.__cooldexWhatsApp.logout();"));
+                reply(&mut page.writer, json!({"id":command["id"],"result":{"result":{"value":{"state":"linked","synced":true,"unpaired":false,"messages":[]}}}})).await?;
+            }
+        }
+    }
     assert_eq!(actions, 1);
 
     let (tx, mut second) = oneshot::channel();
@@ -1068,8 +1093,14 @@ async fn real_chromium_pipe_works_offline() -> anyhow::Result<()> {
 
 async fn assert_offline_qr_page(cdp: &Cdp, session: &str) -> anyhow::Result<()> {
     evaluate(cdp, session, r#"(() => {
-        window.fixtureSocket = { state: 'UNPAIRED' };
-        window.require = name => name === 'WAWebSocketModel' ? { Socket: window.fixtureSocket } : null;
+        window.fixtureSocket = null;
+        window.fixtureRefreshes = 0;
+        window.fixtureBus = { socketState: 'UNPAIRED', triggerRefreshQR() { window.fixtureRefreshes++; this.socketState = 'UNPAIRED'; } };
+        window.require = name => {
+            if (name === 'WAWebBackendEventBus') return { BackendEventBus: window.fixtureBus };
+            if (name === 'WAWebSocketModel' && window.fixtureSocket) return { Socket: window.fixtureSocket };
+            throw new Error('module unavailable');
+        };
         const unrelated = document.createElement('canvas');
         unrelated.width = unrelated.height = 16;
         unrelated.getContext('2d').fillRect(0, 0, 16, 16);
@@ -1082,6 +1113,16 @@ async fn assert_offline_qr_page(cdp: &Cdp, session: &str) -> anyhow::Result<()> 
         document.body.append(window.fixtureHolder);
         return true;
     })()"#.to_owned(), false).await?;
+    assert_eq!(
+        evaluate(
+            cdp,
+            session,
+            poll_expression("null", "5511999999999")?,
+            false
+        )
+        .await?["state"],
+        "unpaired"
+    );
     let qr = qr_expression("null")?;
     let iframe_qr = format!(
         "(() => {{ const frame = document.createElement('iframe'); document.body.append(frame); const result = frame.contentWindow.eval({}); frame.remove(); return result; }})()",
@@ -1123,21 +1164,26 @@ async fn assert_offline_qr_page(cdp: &Cdp, session: &str) -> anyhow::Result<()> 
     )
     .await?;
     assert_eq!(first["data"], expected);
+    // Refresh must snapshot a stale canvas even if no viewer read it in this lease.
+    clear_pairing_qr(cdp, session, "null").await;
     evaluate(
         cdp,
         session,
-        "(() => { window.fixtureSocket.state = 'UNPAIRED_IDLE'; return true; })()".to_owned(),
+        "(() => { window.fixtureBus.socketState = 'UNPAIRED_IDLE'; return true; })()".to_owned(),
         false,
     )
     .await?;
     assert_eq!(
-        evaluate(cdp, session, qr.clone(), false).await?["status"],
-        "image"
+        evaluate(cdp, session, pairing_expression("null")?, true).await?["state"],
+        "unpaired"
     );
-    evaluate(cdp, session, "(() => { window.fixtureHolder.title = 'cosmetic'; window.fixtureCanvas.style.opacity = '0.8'; return true; })()".to_owned(), false).await?;
     assert_eq!(
-        evaluate(cdp, session, qr.clone(), false).await?["data"],
-        first["data"]
+        evaluate(cdp, session, "window.fixtureRefreshes".to_owned(), false).await?,
+        1
+    );
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "pending"
     );
     evaluate(
         cdp,
@@ -1174,6 +1220,45 @@ async fn assert_offline_qr_page(cdp: &Cdp, session: &str) -> anyhow::Result<()> 
     let second = evaluate(cdp, session, qr.clone(), false).await?;
     assert_eq!(second["status"], "image");
     assert_ne!(first["data"], second["data"]);
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureBus.socketState = 'UNPAIRED_IDLE'; return true; })()".to_owned(),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "pending"
+    );
+    assert_eq!(
+        evaluate(cdp, session, "window.fixtureRefreshes".to_owned(), false).await?,
+        1
+    );
+    assert_eq!(
+        evaluate(cdp, session, pairing_expression("null")?, true).await?["state"],
+        "unpaired"
+    );
+    assert_eq!(
+        evaluate(cdp, session, "window.fixtureRefreshes".to_owned(), false).await?,
+        2
+    );
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "pending"
+    );
+    evaluate(
+        cdp,
+        session,
+        "(() => { window.fixtureCanvas.getContext('2d').fillRect(0, 0, 4, 4); return true; })()"
+            .to_owned(),
+        false,
+    )
+    .await?;
+    assert_eq!(
+        evaluate(cdp, session, qr.clone(), false).await?["status"],
+        "image"
+    );
     clear_pairing_qr(cdp, session, "null").await;
     assert_eq!(
         evaluate(
@@ -1192,7 +1277,7 @@ async fn assert_offline_qr_page(cdp: &Cdp, session: &str) -> anyhow::Result<()> 
     evaluate(
         cdp,
         session,
-        "(() => { window.fixtureSocket.state = 'OPENING'; return true; })()".to_owned(),
+        "(() => { window.fixtureBus.socketState = 'OPENING'; return true; })()".to_owned(),
         false,
     )
     .await?;
@@ -1203,7 +1288,7 @@ async fn assert_offline_qr_page(cdp: &Cdp, session: &str) -> anyhow::Result<()> 
     evaluate(
         cdp,
         session,
-        "(() => { window.fixtureSocket.hasSynced = true; return true; })()".to_owned(),
+        "(() => { window.fixtureSocket = { hasSynced: true }; return true; })()".to_owned(),
         false,
     )
     .await?;

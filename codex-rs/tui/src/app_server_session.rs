@@ -323,6 +323,14 @@ pub(crate) struct AppServerBootstrap {
     pub(crate) allowed_approval_policies: Option<Vec<AskForApproval>>,
 }
 
+#[cfg(target_os = "linux")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum AppServerConnectionKind {
+    InProcess,
+    InstanceChild,
+    Remote,
+}
+
 pub(crate) struct AppServerSession {
     backend_id: crate::backend_id::BackendId,
     /// Owns events and the connection lifetime for live sessions. Request-only views share the
@@ -747,6 +755,20 @@ impl AppServerSession {
     pub(crate) fn uses_embedded_app_server(&self) -> bool {
         matches!(&self.connection_owner, Some(AppServerClient::InProcess(_)))
             || self.is_instance_child()
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn connection_kind(&self) -> Option<AppServerConnectionKind> {
+        match (&self.connection_owner, self.is_instance_child()) {
+            (Some(AppServerClient::InProcess(_)), false) => {
+                Some(AppServerConnectionKind::InProcess)
+            }
+            (Some(AppServerClient::Remote(_)), true) => {
+                Some(AppServerConnectionKind::InstanceChild)
+            }
+            (Some(AppServerClient::Remote(_)), false) => Some(AppServerConnectionKind::Remote),
+            _ => None,
+        }
     }
 
     pub(crate) fn is_instance_child(&self) -> bool {

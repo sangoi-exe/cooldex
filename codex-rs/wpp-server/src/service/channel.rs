@@ -725,7 +725,7 @@ pub(super) async fn run_broker(
                     }
                 }
                 ConnectionEvent::Frame(connection, ClientMessage::Control(request)) if broker.connections.contains_key(&connection) => match request {
-                    ControlRequest::Status if broker.status.link == LinkState::Checking => {
+                    ControlRequest::Status if matches!(broker.status.link, LinkState::Checking | LinkState::Unavailable) => {
                         broker.status_waiters.push(connection);
                         broker.request_probe();
                     }
