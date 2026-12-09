@@ -780,6 +780,8 @@ while True:
         else:
             result = {}
         os.write(4, json.dumps({'id': request['id'], 'result': result}).encode() + b'\0')
+        if method == 'Browser.close':
+            raise SystemExit(0)
 "#,
     )
     .unwrap();

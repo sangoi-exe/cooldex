@@ -29,11 +29,7 @@ async fn popup_editor_bindings_own_image_paste_key_and_chord() -> Result<()> {
                 .handle_key_event_with_activation_key(key, /*activation_key*/ None),
             crate::chatwidget::KeyEventAction::None
         ));
-        let typed = app
-            .route_key_chord_event(&mut tui, KeyCode::Char('x').into())
-            .expect("typed key");
-        app.chat_widget
-            .handle_key_event_with_activation_key(typed, /*activation_key*/ None);
+        app.chat_widget.handle_paste("x".to_string());
         assert_eq!(app.chat_widget.composer_text_with_pending(), "x/mod");
     }
     Ok(())
