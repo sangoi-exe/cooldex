@@ -64,12 +64,15 @@ pub(super) struct RetryTelemetryEvent {
 #[derive(Default)]
 struct RetryTelemetryVisitor {
     name: Option<String>,
+    kind: Option<String>,
     attempt: Option<u64>,
     delay_ms: Option<u64>,
     layer: Option<String>,
     operation: Option<String>,
     is_responses_request: bool,
     is_error: bool,
+    has_duration: bool,
+    total_tokens: Option<i64>,
 }
 
 impl Visit for RetryTelemetryVisitor {
@@ -77,11 +80,17 @@ impl Visit for RetryTelemetryVisitor {
         match field.name() {
             "retry.attempt" => self.attempt = Some(value),
             "retry.delay_ms" => self.delay_ms = Some(value),
+            "duration_ms" => self.has_duration = true,
+            "tool_token_count" => self.total_tokens = i64::try_from(value).ok(),
             _ => {}
         }
     }
 
     fn record_i64(&mut self, field: &Field, value: i64) {
+        if field.name() == "tool_token_count" {
+            self.total_tokens = Some(value);
+            return;
+        }
         if let Ok(value) = u64::try_from(value) {
             self.record_u64(field, value);
         }
@@ -90,9 +99,12 @@ impl Visit for RetryTelemetryVisitor {
     fn record_str(&mut self, field: &Field, value: &str) {
         match field.name() {
             "event.name" => self.name = Some(value.to_string()),
+            "event.kind" => self.kind = Some(value.to_string()),
             "retry.layer" => self.layer = Some(value.to_string()),
             "retry.operation" => self.operation = Some(value.to_string()),
             "error.message" => self.is_error = true,
+            "duration_ms" => self.has_duration = true,
+            "tool_token_count" => self.total_tokens = value.parse().ok(),
             "message" => {
                 self.is_responses_request = value
                     .split_once(": ")
@@ -109,10 +121,16 @@ impl Visit for RetryTelemetryVisitor {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MappedTerminal {
+    Failed,
+    CompletedWithUsage(i64),
+}
+
 struct RetryTelemetryLayer {
     events: mpsc::UnboundedSender<RetryTelemetryEvent>,
     resumptions: mpsc::UnboundedSender<Duration>,
-    mapped_terminals: mpsc::UnboundedSender<bool>,
+    mapped_terminals: mpsc::UnboundedSender<MappedTerminal>,
     last_request: Mutex<Option<Instant>>,
     pending_retry: Mutex<Option<Instant>>,
 }
@@ -157,7 +175,16 @@ where
         let mut visitor = RetryTelemetryVisitor::default();
         event.record(&mut visitor);
         if visitor.name.as_deref() == Some("codex.sse_event") {
-            let _ = self.mapped_terminals.send(visitor.is_error);
+            if visitor.kind.as_deref() == Some("response.completed") && !visitor.has_duration {
+                let terminal = if visitor.is_error {
+                    Some(MappedTerminal::Failed)
+                } else {
+                    visitor.total_tokens.map(MappedTerminal::CompletedWithUsage)
+                };
+                if let Some(terminal) = terminal {
+                    let _ = self.mapped_terminals.send(terminal);
+                }
+            }
             return;
         }
         if visitor.name.as_deref() != Some("codex.retry") {
@@ -206,7 +233,7 @@ where
 pub(super) struct RetryTelemetryCapture {
     events: mpsc::UnboundedReceiver<RetryTelemetryEvent>,
     resumptions: mpsc::UnboundedReceiver<Duration>,
-    mapped_terminals: mpsc::UnboundedReceiver<bool>,
+    mapped_terminals: mpsc::UnboundedReceiver<MappedTerminal>,
     _subscriber: DefaultGuard,
     _interest_cache_guard: tracing::Dispatch,
 }
@@ -244,6 +271,20 @@ impl RetryTelemetryCapture {
             .await
             .expect("timed out waiting for retry telemetry")
             .expect("retry telemetry subscriber should remain installed")
+    }
+
+    async fn wait_for_mapped_terminal(&mut self, expected: MappedTerminal) -> Result<()> {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while let Some(terminal) = self.mapped_terminals.recv().await {
+                if terminal == expected {
+                    return Ok(());
+                }
+            }
+            Err(anyhow::anyhow!(
+                "mapped terminal telemetry subscriber closed"
+            ))
+        })
+        .await?
     }
 }
 
@@ -355,11 +396,9 @@ async fn lite_close_observed_before_human_drain_yields_after_the_admitted_item()
         .await?;
     submit_user_input(&test, "first prompt").await?;
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await?;
-    assert!(
-        tokio::time::timeout(Duration::from_secs(10), telemetry.mapped_terminals.recv())
-            .await?
-            .expect("mapped close")
-    );
+    telemetry
+        .wait_for_mapped_terminal(MappedTerminal::Failed)
+        .await?;
     let submission = test
         .codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
@@ -449,11 +488,9 @@ async fn stopped_backpressured_completion_persists_usage_and_charges_budget() ->
     submit_user_input(&test, "first prompt").await?;
     tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await?;
     release_tail.send(()).expect("release response tail");
-    assert!(
-        !tokio::time::timeout(Duration::from_secs(10), telemetry.mapped_terminals.recv())
-            .await?
-            .expect("mapped completion")
-    );
+    telemetry
+        .wait_for_mapped_terminal(MappedTerminal::CompletedWithUsage(42))
+        .await?;
     let submission = test
         .codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {

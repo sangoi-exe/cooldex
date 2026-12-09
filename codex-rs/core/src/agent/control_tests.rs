@@ -1250,51 +1250,9 @@ async fn cancelled_spawn_does_not_remove_a_different_registered_session() {
         .enable(Feature::MultiAgentV2)
         .unwrap();
     harness.config.ephemeral = true;
-    let parent_id = ThreadId::new();
-    let state = harness.control.runtime.upgrade().unwrap();
-    let threads = state.threads.read().await;
-    let arrived = state.observe_child_startup_for_test();
-    let mut spawn = harness.control.spawn(SpawnRequest {
-        caller: parent_id,
-        config: harness.config.clone(),
-        input: AgentInput::Message {
-            message: AgentMessage::Plaintext("child task".to_string()),
-            mode: MessageDeliveryMode::TriggerTurn,
-        },
-        source: SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
-            parent_thread_id: parent_id,
-            depth: 1,
-            agent_path: Some(AgentPath::try_from("/root/worker").unwrap()),
-            agent_nickname: None,
-            agent_role: None,
-        }),
-        options: SpawnAgentOptions::default(),
-    });
-    let mut arrived = Box::pin(arrived);
-    let startup = poll_fn(|cx| {
-        assert!(spawn.as_mut().poll(cx).is_pending());
-        arrived.as_mut().poll(cx).map(|result| result.unwrap())
-    })
-    .await;
-    poll_fn(|cx| {
-        assert!(spawn.as_mut().poll(cx).is_pending());
-        if startup.io.get().is_some() {
-            Poll::Ready(())
-        } else {
-            Poll::Pending
-        }
-    })
-    .await;
-    let losing_session = startup.session.get().expect("provisional session");
-    let child_id = losing_session.thread_id();
-    let termination = startup
-        .io
-        .get()
-        .expect("provisional session loop")
-        .session_loop_termination
-        .clone();
-    assert!(!threads.contains_key(&child_id));
-    drop(threads);
+    let mut losing_harness = AgentControlHarness::new().await;
+    losing_harness.config.ephemeral = true;
+    let child_id = ThreadId::new();
     let winner = harness
         .manager
         .start_thread(StartThreadOptions {
@@ -1302,25 +1260,73 @@ async fn cancelled_spawn_does_not_remove_a_different_registered_session() {
             ..StartThreadOptions::new(harness.config.clone())
         })
         .await
-        .expect("another session wins the same ID");
-    assert!(!Arc::ptr_eq(losing_session, &winner.thread.session));
+        .expect("start the registered winner");
+    let loser = losing_harness
+        .manager
+        .start_thread(StartThreadOptions {
+            reserved_thread_id: Some(child_id),
+            ..StartThreadOptions::new(losing_harness.config.clone())
+        })
+        .await
+        .expect("start the distinct same-ID session");
+    assert_eq!(winner.thread_id, child_id);
+    assert_eq!(loser.thread_id, child_id);
+    assert!(!Arc::ptr_eq(&loser.thread.session, &winner.thread.session));
+
+    let startup = Arc::new(crate::session::startup::SessionStartup::default());
+    startup.set_session(Arc::clone(&loser.thread.session));
+    let state = harness.control.runtime.upgrade().unwrap();
+    let membership = harness.control.runtime.admit_start().unwrap();
+    let mut slot = harness
+        .control
+        .reserve_v2_residency_slot(&state, &harness.config, &membership, None)
+        .await
+        .expect("reserve the provisional child slot");
+    slot.bind(child_id);
 
     let spawn_cleanup = startup.observe_spawn_cleanup_for_test();
-    drop(spawn);
+    let pending = PendingSpawn::new(
+        state,
+        child_id,
+        membership,
+        SpawnOwner::Local {
+            residency: Some(slot.into_lease()),
+            startup,
+        },
+    );
+    drop(pending);
     timeout(Duration::from_secs(5), spawn_cleanup)
         .await
-        .unwrap()
-        .unwrap();
-    timeout(Duration::from_secs(5), termination)
+        .expect("pending cleanup finishes")
+        .expect("cleanup observer notified");
+
+    timeout(Duration::from_secs(5), loser.thread.shutdown_and_wait())
         .await
-        .expect("only the provisional runtime stops");
+        .expect("the separate fixture runtime stops")
+        .expect("shut down the separate fixture runtime");
+    let removed_loser = losing_harness
+        .manager
+        .remove_thread(&child_id)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&removed_loser, &loser.thread));
     let still_registered = harness.manager.get_thread(child_id).await.unwrap();
     assert!(Arc::ptr_eq(&still_registered, &winner.thread));
-    winner
-        .thread
-        .update_thread_settings(ThreadSettingsOverrides::default())
+    timeout(
+        Duration::from_secs(5),
+        winner
+            .thread
+            .update_thread_settings(ThreadSettingsOverrides::default()),
+    )
+    .await
+    .expect("winner responds after cleanup")
+    .expect("winning runtime remains usable");
+    timeout(Duration::from_secs(5), winner.thread.shutdown_and_wait())
         .await
-        .expect("winning runtime remains usable");
+        .expect("winner runtime stops")
+        .expect("shut down the winner runtime");
+    let removed_winner = harness.manager.remove_thread(&child_id).await.unwrap();
+    assert!(Arc::ptr_eq(&removed_winner, &winner.thread));
 }
 
 #[tokio::test]

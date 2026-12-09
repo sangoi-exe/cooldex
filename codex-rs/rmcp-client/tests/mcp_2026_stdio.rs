@@ -19,10 +19,12 @@ use pretty_assertions::assert_eq;
 use rmcp::model::ClientCapabilities;
 use rmcp::model::ElicitRequestParams;
 use rmcp::model::ElicitationCapability;
+use rmcp::model::ErrorCode;
 use rmcp::model::FormElicitationCapability;
 use rmcp::model::Implementation;
 use rmcp::model::InitializeRequestParams;
 use rmcp::model::ProtocolVersion;
+use rmcp::service::ClientInitializeError;
 use serde_json::json;
 
 async fn exercise_stdio_server(
@@ -292,7 +294,7 @@ async fn stdio_discovery_successful_tool_result_does_not_retry_legacy() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn stdio_discovery_operational_error_does_not_retry_legacy() {
+async fn stdio_discovery_operational_error_does_not_restart_on_a_fresh_helper() {
     let error = exercise_stdio_server(
         "legacy-operational-error",
         McpProtocolMode::DiscoverLocalStdio,
@@ -300,10 +302,22 @@ async fn stdio_discovery_operational_error_does_not_retry_legacy() {
         /*use_executor*/ false,
     )
     .await
-    .expect_err("an operational error must not trigger a legacy retry");
+    .expect_err("an operational error must not restart on a fresh helper");
+    let Some(ClientInitializeError::LegacyFallbackFailed { discover, fallback }) = error
+        .chain()
+        .find_map(|source| source.downcast_ref::<ClientInitializeError>())
+    else {
+        panic!("expected the failed same-pipe negotiation: {error:#?}");
+    };
     assert!(
-        format!("{error:#}").contains("discovery operational failure"),
-        "{error:#}"
+        matches!(discover.as_ref(), ClientInitializeError::JsonRpcError(data)
+            if data.code == ErrorCode::INTERNAL_ERROR && data.message == "discovery operational failure"),
+        "unexpected discovery failure: {discover:?}"
+    );
+    assert!(
+        matches!(fallback.as_ref(), ClientInitializeError::JsonRpcError(data)
+            if data.code == ErrorCode::INVALID_REQUEST && data.message == "initialize must be the first request"),
+        "unexpected same-pipe initialize failure: {fallback:?}"
     );
 }
 

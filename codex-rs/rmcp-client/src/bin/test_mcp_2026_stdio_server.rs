@@ -206,6 +206,7 @@ fn main() -> Result<()> {
                     mode.as_str(),
                     "legacy-reject-late-initialize"
                         | "legacy-tool-error"
+                        | "legacy-operational-error"
                         | "legacy-cached-tool-error"
                 ) && index != 0 =>
             {
