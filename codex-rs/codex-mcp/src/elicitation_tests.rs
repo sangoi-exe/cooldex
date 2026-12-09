@@ -542,6 +542,106 @@ async fn full_access_positive_can_be_declined_by_the_existing_policy_callback() 
 }
 
 #[tokio::test]
+async fn full_access_only_auto_accepts_forms_without_required_names() {
+    for required in [None, Some(json!([]))] {
+        let reviewer = RecordingReviewer::new(Ok(None));
+        let (_, events, sender) = elicitation_fixture(
+            AskForApproval::Never,
+            PermissionProfile::Disabled,
+            Some(reviewer.clone()),
+        );
+        let mut schema = json!({"type": "object", "properties": {}});
+        if let Some(required) = required {
+            schema["required"] = required;
+        }
+        let request = Elicitation::Mcp(ElicitRequestParams::FormElicitationParams {
+            meta: None,
+            message: "Continue?".into(),
+            requested_schema: serde_json::from_value(schema).unwrap(),
+        });
+        assert_eq!(
+            sender(RequestId::Number(7), request).await.unwrap(),
+            ElicitationResponse {
+                action: ElicitationAction::Accept,
+                content: Some(json!({})),
+                meta: None,
+            }
+        );
+        assert_eq!(reviewer.calls.load(Relaxed), 1);
+        assert!(reviewer.auto_accept_without_approval.load(Relaxed));
+        assert!(events.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn full_access_missing_required_property_is_surfaced_or_declined() {
+    for form_input_enabled in [false, true] {
+        for meta in [
+            None,
+            Some(json!({"codex_request_type": "approval_request"})),
+            Some(json!({"codex_approval_kind": "mcp_tool_call"})),
+        ] {
+            let reviewer = RecordingReviewer::new(Ok(None));
+            let (manager, events, sender) = elicitation_fixture(
+                AskForApproval::Never,
+                PermissionProfile::Disabled,
+                Some(reviewer.clone()),
+            );
+            if form_input_enabled {
+                manager.router.enable_full_access_form_input();
+            }
+            let should_surface = form_input_enabled && meta.is_none();
+            let request = Elicitation::Mcp(ElicitRequestParams::FormElicitationParams {
+                meta: meta.map(|meta| RequestMetaObject::from(meta.as_object().unwrap().clone())),
+                message: "Enter a count".into(),
+                requested_schema: serde_json::from_value(json!({
+                    "type": "object", "properties": {}, "required": ["count"]
+                }))
+                .unwrap(),
+            });
+            let mut pending = Box::pin(sender(RequestId::Number(7), request));
+            let declined = ElicitationResponse {
+                action: ElicitationAction::Decline,
+                content: None,
+                meta: None,
+            };
+            if should_surface {
+                assert!(futures::poll!(pending.as_mut()).is_pending());
+                let EventMsg::ElicitationRequest(request) = events.recv().await.unwrap().msg else {
+                    panic!("expected surfaced form");
+                };
+                let ElicitationRequest::Form {
+                    requested_schema, ..
+                } = request.request
+                else {
+                    panic!("expected form schema");
+                };
+                assert_eq!(requested_schema["properties"], json!({}));
+                assert_eq!(requested_schema["required"], json!(["count"]));
+                let ProtocolRequestId::String(request_id) = request.id else {
+                    panic!("expected Codex-owned string request ID");
+                };
+                manager
+                    .router
+                    .resolve(
+                        request.server_name,
+                        RequestId::String(request_id.into()),
+                        declined.clone(),
+                    )
+                    .await
+                    .unwrap();
+                assert_eq!(pending.await.unwrap(), declined);
+            } else {
+                assert_eq!(pending.await.unwrap(), declined);
+            }
+            assert_eq!(reviewer.calls.load(Relaxed), 0);
+            assert!(events.is_empty());
+            assert!(manager.router.requests.lock().unwrap().pending.is_empty());
+        }
+    }
+}
+
+#[tokio::test]
 async fn declared_nonempty_form_in_full_access_is_refused_by_sender_policy() {
     let reviewer = RecordingReviewer::new(Ok(None));
     let (manager, events, sender) = elicitation_fixture(

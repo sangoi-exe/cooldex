@@ -365,6 +365,18 @@ impl Elicitation {
                 .and_then(Value::as_str)
                 == Some(REQUEST_TYPE_APPROVAL_REQUEST)
     }
+
+    // Merge-safety anchor: sender and live policy share this typed MCP message-only classification.
+    /// Only an MCP form with no properties or required names is message-only.
+    pub fn is_mcp_message_only_form(&self) -> bool {
+        matches!(
+            self,
+            Self::Mcp(ElicitRequestParams::FormElicitationParams {
+                requested_schema, ..
+            }) if requested_schema.properties.is_empty()
+                && requested_schema.required.as_ref().is_none_or(Vec::is_empty)
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

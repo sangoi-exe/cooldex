@@ -540,7 +540,7 @@ impl ElicitationRequestManager {
                 );
                 // Merge-safety anchor: independent acceptance crosses the existing live-policy callback before the sender emits it.
                 let auto_accept_without_approval =
-                    permission_prompt_is_auto_approved && can_auto_accept_elicitation(&elicitation);
+                    permission_prompt_is_auto_approved && elicitation.is_mcp_message_only_form();
                 let is_mcp_approval_request = elicitation.is_mcp_approval_request();
 
                 let should_surface_form_in_full_access = router.full_access_form_input_enabled()
@@ -551,11 +551,8 @@ impl ElicitationRequestManager {
                         .is_some_and(|meta| meta.contains_key(APPROVAL_KIND_KEY))
                     && match &elicitation {
                         Elicitation::Mcp(
-                            rmcp::model::ElicitRequestParams::FormElicitationParams {
-                                requested_schema,
-                                ..
-                            },
-                        ) => !requested_schema.properties.is_empty(),
+                            rmcp::model::ElicitRequestParams::FormElicitationParams { .. },
+                        ) => !elicitation.is_mcp_message_only_form(),
                         Elicitation::OpenAiElicitationForm {
                             requested_schema, ..
                         } => requested_schema
@@ -747,22 +744,6 @@ pub(crate) fn elicitation_is_rejected_by_policy(approval_policy: AskForApproval)
 }
 
 type ResponderMap = HashMap<(String, RequestId), ElicitationResponder>;
-
-fn can_auto_accept_elicitation(elicitation: &Elicitation) -> bool {
-    match elicitation {
-        Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
-            requested_schema,
-            ..
-        }) => {
-            // Auto-accept confirm/approval elicitations without schema requirements.
-            requested_schema.properties.is_empty()
-        }
-        Elicitation::Mcp(_)
-        | Elicitation::OpenAiForm { .. }
-        | Elicitation::OpenAiElicitationForm { .. }
-        | Elicitation::UserVerification { .. } => false,
-    }
-}
 
 #[cfg(test)]
 #[path = "elicitation_tests.rs"]

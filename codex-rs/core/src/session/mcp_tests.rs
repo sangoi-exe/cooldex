@@ -25,6 +25,94 @@ impl crate::tasks::SessionTask for PendingMcpTestTask {
     }
 }
 
+#[tokio::test]
+async fn full_access_reviewer_does_not_accept_missing_required_names() {
+    let (session, turn, _events) =
+        crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            |config| {
+                config
+                    .permissions
+                    .approval_policy
+                    .set(AskForApproval::Never)
+                    .unwrap();
+                config
+                    .permissions
+                    .set_permission_profile(PermissionProfile::Disabled)
+                    .unwrap();
+                config.approvals_reviewer = ApprovalsReviewer::User;
+            },
+        )
+        .await;
+    assert!(turn.initial_environments.has_full_access(
+        turn.approval_policy(),
+        &turn.config.permissions.effective_permission_profile(),
+    ));
+    session
+        .spawn_task(Arc::clone(&turn), Vec::new(), PendingMcpTestTask)
+        .await;
+    session.mark_mcp_runtime_dirty();
+    session.refresh_mcp_if_dirty().await;
+    let context = Arc::new(crate::mcp_tool_call::McpToolApprovalContext {
+        metadata: Default::default(),
+        review_context: crate::guardian::GuardianReviewContext::from(&turn),
+        mcp_approvals_reviewer_override: None,
+    });
+    session.mcp_tool_approval_metadata.lock().unwrap().insert(
+        ("node_repl".to_string(), "call".to_string()),
+        Arc::downgrade(&context),
+    );
+
+    for (server, meta) in [
+        ("server", None),
+        (
+            "node_repl",
+            Some(json!({
+                "codex_request_type": "approval_request",
+                "codex_approval_kind": "mcp_tool_call",
+                "connector_id": "node_repl",
+                "tool_name": "js",
+                "callId": "call",
+            })),
+        ),
+    ] {
+        for (required, action) in [
+            (None, ElicitationAction::Accept),
+            (Some(json!([])), ElicitationAction::Accept),
+            (Some(json!(["count"])), ElicitationAction::Decline),
+        ] {
+            let mut schema = json!({"type": "object", "properties": {}});
+            if let Some(required) = required {
+                schema["required"] = required;
+            }
+            let request = ElicitationReviewRequest {
+                server_name: server.to_string(),
+                elicitation: Elicitation::Mcp(
+                    rmcp::model::ElicitRequestParams::FormElicitationParams {
+                        meta: meta.as_ref().map(|meta| {
+                            rmcp::model::RequestMetaObject::from(meta.as_object().unwrap().clone())
+                        }),
+                        message: "Continue?".to_string(),
+                        requested_schema: serde_json::from_value(schema).unwrap(),
+                    },
+                ),
+                auto_accept_without_approval: false,
+            };
+            let response = review_mcp_elicitation(Arc::clone(&session), request)
+                .await
+                .unwrap()
+                .expect("full access decision");
+            assert_eq!(response.action, action);
+            assert_eq!(
+                response.content,
+                (action == ElicitationAction::Accept).then(|| json!({}))
+            );
+        }
+    }
+    session.abort_all_tasks(TurnAbortReason::Interrupted).await;
+}
+
 async fn refresh_review_requirements(
     session: &Session,
     protected_models: &[&str],

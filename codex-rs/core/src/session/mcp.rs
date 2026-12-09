@@ -1017,12 +1017,7 @@ async fn review_mcp_elicitation(
         .unwrap_or(active_turn);
     let cancellation_token =
         (approval_context.is_none() || active_issuer.is_some()).then_some(cancellation_token);
-    let empty_form = matches!(
-        &request.elicitation,
-        Elicitation::Mcp(rmcp::model::ElicitRequestParams::FormElicitationParams {
-            requested_schema, ..
-        }) if requested_schema.properties.is_empty()
-    );
+    let message_only_form = request.elicitation.is_mcp_message_only_form();
     // User-owned CUA execution does not skip separate sensitive or input requests.
     let user_cua_execution = approvals_reviewer == ApprovalsReviewer::User
         && is_node_repl_backed_server(&request.server_name)
@@ -1041,7 +1036,7 @@ async fn review_mcp_elicitation(
             .permissions
             .effective_permission_profile(),
     );
-    if empty_form && (user_cua_execution || (!declared_approval && initial_full_access)) {
+    if message_only_form && (user_cua_execution || (!declared_approval && initial_full_access)) {
         if cancellation_token.is_some_and(CancellationToken::is_cancelled) {
             return Ok(Some(mcp_elicitation_response(
                 ElicitationAction::Cancel,
