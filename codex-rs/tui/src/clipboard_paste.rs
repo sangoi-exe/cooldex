@@ -54,6 +54,7 @@ pub enum PasteImageError {
     EncodeFailed(String),
     IoError(String),
     TimedOut,
+    #[cfg(target_os = "linux")]
     Cancelled,
 }
 
@@ -65,6 +66,7 @@ impl std::fmt::Display for PasteImageError {
             PasteImageError::EncodeFailed(msg) => write!(f, "could not encode image: {msg}"),
             PasteImageError::IoError(msg) => write!(f, "io error: {msg}"),
             PasteImageError::TimedOut => write!(f, "clipboard image read timed out"),
+            #[cfg(target_os = "linux")]
             PasteImageError::Cancelled => write!(f, "clipboard image paste cancelled"),
         }
     }
@@ -212,15 +214,16 @@ fn try_wsl_clipboard_fallback(
 
 #[cfg(target_os = "linux")]
 fn wsl_png(bytes: Vec<u8>) -> Result<(Vec<u8>, PastedImageInfo), PasteImageError> {
-    let (width, height) =
+    // Merge-safety anchor: decoded pixel data, not PNG dimensions alone, gates WSL image attachment.
+    let decoded =
         image::ImageReader::with_format(std::io::Cursor::new(&bytes), image::ImageFormat::Png)
-            .into_dimensions()
+            .decode()
             .map_err(|error| PasteImageError::IoError(error.to_string()))?;
     Ok((
         bytes,
         PastedImageInfo {
-            width,
-            height,
+            width: decoded.width(),
+            height: decoded.height(),
             encoded_format: EncodedImageFormat::Png,
         },
     ))
@@ -230,20 +233,55 @@ fn wsl_png(bytes: Vec<u8>) -> Result<(Vec<u8>, PastedImageInfo), PasteImageError
 mod wsl_png_tests {
     use super::*;
 
-    #[test]
-    fn accepts_png_dimensions_and_rejects_non_png_output() {
-        let png = vec![
+    fn png_fixture() -> Vec<u8> {
+        vec![
             137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
             8, 6, 0, 0, 0, 31, 21, 196, 137, 0, 0, 0, 11, 73, 68, 65, 84, 120, 156, 99, 96, 0, 2,
             0, 0, 5, 0, 1, 122, 94, 171, 63, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
-        ];
+        ]
+    }
+
+    #[test]
+    fn decodes_png_and_rejects_truncated_pixel_data() {
+        let png = png_fixture();
         let (actual, info) = wsl_png(png.clone()).unwrap();
         assert_eq!(actual, png);
         assert_eq!(
             (info.width, info.height, info.encoded_format),
             (1, 1, EncodedImageFormat::Png)
         );
+        let truncated = png[..44].to_vec();
+        assert_eq!(
+            image::ImageReader::with_format(
+                std::io::Cursor::new(&truncated),
+                image::ImageFormat::Png,
+            )
+            .into_dimensions()
+            .unwrap(),
+            (1, 1)
+        );
+        assert!(wsl_png(truncated).is_err());
         assert!(wsl_png(b"not a PNG".to_vec()).is_err());
+    }
+
+    #[tokio::test]
+    async fn rejected_wsl_png_does_not_attach_to_the_draft() {
+        use crate::clipboard_paste::image_job::ImageJob;
+        use crate::clipboard_paste::image_job::Progress;
+        use crate::tui::TuiEvent;
+        use std::time::Duration;
+        use std::time::Instant;
+
+        let (mut chat, _sender, _events, _operations) =
+            crate::chatwidget::tests::make_chatwidget_manual_with_sender().await;
+        chat.handle_paste("draft".to_string());
+        let (job, complete) = ImageJob::new(Instant::now() + Duration::from_secs(30));
+        chat.start_image_paste(|_| Ok(Some(job)));
+        let result = wsl_png(png_fixture()[..44].to_vec()).map(|_| ());
+        assert!(result.is_err());
+        complete.send(Progress::Done(result)).unwrap();
+        chat.finish_image_paste(&TuiEvent::Draw, true);
+        assert_eq!(chat.composer_text_with_pending(), "draft");
     }
 }
 

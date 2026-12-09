@@ -34,6 +34,44 @@ fn pending_image_tracks_disjoint_edits_and_cancels_overlaps() {
 }
 
 #[test]
+fn replacing_reserved_element_cancels_but_renaming_preserves_it() {
+    for rename in [true, false] {
+        let mut text = TextArea::new();
+        let id = text.insert_element("[old]");
+        let area = Rect::new(0, 0, 20, 2);
+        let mut state = TextAreaState::default();
+        StatefulWidgetRef::render_ref(&&text, area, &mut Buffer::empty(area), &mut state);
+        for (kind, column) in [
+            (MouseEventKind::Down(MouseButton::Left), 0),
+            (MouseEventKind::Drag(MouseButton::Left), 5),
+        ] {
+            assert!(text.handle_mouse(
+                MouseEvent {
+                    kind,
+                    column,
+                    row: 0,
+                    modifiers: KeyModifiers::NONE,
+                },
+                state,
+            ));
+        }
+        let cancel = CancellationToken::new();
+        text.reserve_image_paste(cancel.clone());
+        if rename {
+            assert!(text.rename_element_payload("[old]", "[new label]"));
+            assert!(!cancel.is_cancelled());
+            let target = text.pending_image_target().unwrap();
+            text.insert_image_at(target, "[image]");
+            assert_eq!(text.text(), "[image]");
+        } else {
+            assert!(text.replace_element_payload_by_id(id, "[new label]"));
+            assert!(cancel.is_cancelled());
+            assert_eq!(text.pending_image_target(), None);
+        }
+    }
+}
+
+#[test]
 fn image_delivery_keeps_later_mouse_selection_and_its_atomic_text() {
     for (anchor, cursor) in [(1, 4), (4, 1)] {
         let mut textarea = TextArea::new();
@@ -58,7 +96,7 @@ fn image_delivery_keeps_later_mouse_selection_and_its_atomic_text() {
             ));
         }
         textarea.insert_image_at(textarea.pending_image_target().unwrap(), "[i]");
-        assert!(textarea.replace_element_payload("[i]", "[img]"));
+        assert!(textarea.rename_element_payload("[i]", "[img]"));
         let target = textarea.edit_target();
         textarea.insert_str_at_target(target, "界");
         let expected = if anchor == 1 {

@@ -35,6 +35,7 @@ impl TextArea {
     }
 
     pub(crate) fn reserve_image_paste(&mut self, cancel: CancellationToken) {
+        self.deferred_shell_prefix = None;
         self.paste_anchor = Some(PasteAnchor {
             _cancel: cancel.clone().drop_guard(),
             cancel,
@@ -52,11 +53,40 @@ impl TextArea {
         self.paste_anchor = None;
     }
 
+    pub(in crate::bottom_pane) fn defer_shell_prefix(&mut self) {
+        self.deferred_shell_prefix = Some(0..1);
+    }
+
+    pub(in crate::bottom_pane) fn take_deferred_shell_prefix(&mut self) -> bool {
+        self.deferred_shell_prefix.take() == Some(0..1) && self.text.starts_with('!')
+    }
+
     pub(super) fn edit_paste_anchor(&mut self, range: Range<usize>, inserted: usize) {
+        self.update_paste_anchor(range, inserted, /*rename*/ false);
+    }
+
+    pub(super) fn rename_paste_anchor(&mut self, range: Range<usize>, inserted: usize) {
+        self.update_paste_anchor(range, inserted, /*rename*/ true);
+    }
+
+    fn update_paste_anchor(&mut self, range: Range<usize>, inserted: usize, rename: bool) {
+        if let Some(prefix) = &mut self.deferred_shell_prefix {
+            if let Some(delta) = edit_offset(prefix, &range, inserted) {
+                prefix.start = prefix.start.saturating_add_signed(delta);
+                prefix.end = prefix.end.saturating_add_signed(delta);
+            } else {
+                self.deferred_shell_prefix = None;
+            }
+        }
         let Some(anchor) = &mut self.paste_anchor else {
             return;
         };
-        if let Some(delta) = edit_offset(&anchor.range, &range, inserted) {
+        if rename && anchor.range.start <= range.start && range.end <= anchor.range.end {
+            anchor.range.end = anchor
+                .range
+                .end
+                .saturating_add_signed(inserted as isize - range.len() as isize);
+        } else if let Some(delta) = edit_offset(&anchor.range, &range, inserted) {
             anchor.range = anchor.range.start.saturating_add_signed(delta)
                 ..anchor.range.end.saturating_add_signed(delta);
         } else {

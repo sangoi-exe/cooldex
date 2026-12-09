@@ -65,6 +65,68 @@ async fn pending_image_allows_typing_blocks_submission_and_discards_stale_drafts
 }
 
 #[tokio::test]
+async fn image_cleanup_submits_an_exposed_bang_as_literal_user_input() {
+    use crate::clipboard_paste::PasteImageError;
+    use crate::clipboard_paste::image_job::ImageJob;
+    use crate::clipboard_paste::image_job::Progress;
+    use crate::tui::TuiEvent;
+
+    for ending in ["focus", "error", "success"] {
+        let (mut chat, _events, mut operations) = make_chatwidget_manual(None).await;
+        chat.thread_id = Some(ThreadId::new());
+        chat.apply_external_edit("Yes! message".into());
+        let (job, complete) = ImageJob::new(Instant::now() + Duration::from_secs(30));
+        chat.start_image_paste(|_| Ok(Some(job)));
+        chat.handle_key_event(KeyCode::Home.into());
+        for _ in 0..3 {
+            chat.handle_key_event(KeyCode::Delete.into());
+        }
+        assert_eq!(chat.composer_text_with_pending(), "! message");
+        let dir = tempfile::tempdir().unwrap();
+        if ending == "success" {
+            let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            complete
+                .send(Progress::Writing(file.into_temp_path()))
+                .unwrap();
+            complete.send(Progress::Done(Ok(()))).unwrap();
+        } else if ending == "error" {
+            complete
+                .send(Progress::Done(Err(PasteImageError::IoError(
+                    "fixture".into(),
+                ))))
+                .unwrap();
+        }
+        chat.finish_image_paste(
+            &if ending == "focus" {
+                TuiEvent::FocusLost
+            } else {
+                TuiEvent::Draw
+            },
+            true,
+        );
+        chat.handle_key_event(KeyCode::Enter.into());
+        let emitted = std::iter::from_fn(|| operations.try_recv().ok()).collect::<Vec<_>>();
+        let turns = emitted
+            .iter()
+            .filter_map(|op| match op {
+                Op::UserTurn { items, .. } => Some(items),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(turns.len(), 1, "expected one user turn: {emitted:?}");
+        assert!(turns[0].iter().any(|item| matches!(
+            item,
+            UserInput::Text { text, .. } if text.starts_with("! message")
+        )));
+        assert!(
+            !emitted
+                .iter()
+                .any(|op| matches!(op, Op::RunUserShellCommand { .. }))
+        );
+    }
+}
+
+#[tokio::test]
 async fn alt_v_yields_to_active_composer_binding_but_not_inactive_pager_binding() {
     let (mut chat, _events, mut operations) = make_chatwidget_manual(None).await;
     chat.thread_id = Some(ThreadId::new());
@@ -72,6 +134,7 @@ async fn alt_v_yields_to_active_composer_binding_but_not_inactive_pager_binding(
     let config = toml::from_str(r#"pager.page_up = "alt-v""#).unwrap();
     let keymap = RuntimeKeymap::from_config(&config).unwrap();
     chat.apply_keymap_update(config, &keymap);
+    chat.set_image_paste_contexts(chat.keymap_contexts());
     assert_matches!(
         chat.handle_key_event(alt_v),
         KeyEventAction::PasteImage { .. }
@@ -80,6 +143,7 @@ async fn alt_v_yields_to_active_composer_binding_but_not_inactive_pager_binding(
     let config = toml::from_str(r#"composer.queue = "alt-v""#).unwrap();
     let keymap = RuntimeKeymap::from_config(&config).unwrap();
     chat.apply_keymap_update(config, &keymap);
+    chat.set_image_paste_contexts(chat.keymap_contexts());
     chat.apply_external_edit("draft".into());
     assert_matches!(chat.handle_key_event(alt_v), KeyEventAction::None);
     assert_matches!(next_submit_op(&mut operations), Op::UserTurn { .. });

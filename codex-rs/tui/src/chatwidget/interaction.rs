@@ -87,6 +87,23 @@ impl ChatWidget {
         }
     }
 
+    pub(crate) fn active_view_owns_physical_key_event(&self, key_event: KeyEvent) -> bool {
+        self.bottom_pane
+            .active_view_owns_physical_key_event(key_event)
+    }
+
+    pub(crate) fn set_image_paste_contexts(&mut self, contexts: crate::keymap::KeymapContextSet) {
+        self.bottom_pane.set_image_paste_contexts(contexts);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_paste_hint_for_host(
+        &self,
+        host: Option<crate::tui::VscodeDetection>,
+    ) -> Option<crate::key_hint::ShortcutHint> {
+        self.bottom_pane.image_paste_hint_for_host(host)
+    }
+
     pub(crate) fn take_key_chord_reset(&mut self) -> bool {
         std::mem::take(&mut self.bottom_pane.key_chord_reset_requested)
     }
@@ -261,6 +278,7 @@ impl ChatWidget {
                 self.quit_shortcut_expires_at = None;
                 self.quit_shortcut_key = None;
             }
+            // Merge-safety anchor: fixed image paste yields to the App-effective binding and chord contexts.
             key if key.kind == KeyEventKind::Press
                 && ((matches!(key.code, KeyCode::Char(c) if c.eq_ignore_ascii_case(&'v'))
                     && key
@@ -269,7 +287,7 @@ impl ChatWidget {
                     && self
                         .bottom_pane
                         .keymap()
-                        .allows_image_paste(key, self.keymap_contexts()))
+                        .allows_image_paste(key, self.bottom_pane.image_paste_contexts()))
                     || (cfg!(windows) && key_hint::shift(KeyCode::Insert).is_press(key))) =>
             {
                 if Instant::now() < self.suppress_image_paste_until {

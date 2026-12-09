@@ -4,6 +4,94 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
+async fn popup_editor_bindings_own_image_paste_key_and_chord() -> Result<()> {
+    for binding in ["alt-v", "alt-v h"] {
+        let mut app = crate::app::test_support::make_test_app().await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        let config = toml::from_str(&format!("editor.move_line_start = '{binding}'"))?;
+        app.keymap = RuntimeKeymap::from_config(&config).expect("valid editor binding");
+        app.chat_widget.apply_keymap_update(config, &app.keymap);
+        app.chat_widget.handle_paste("/mod".to_string());
+        assert!(!app.chat_widget.no_modal_or_popup_active());
+
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        let routed = app.route_key_chord_event(&mut tui, alt_v);
+        let key = if binding.contains(' ') {
+            assert_eq!(routed, None);
+            assert!(app.key_chord_matcher.is_pending());
+            app.route_key_chord_event(&mut tui, KeyCode::Char('h').into())
+                .expect("completed editor chord")
+        } else {
+            routed.expect("single editor binding")
+        };
+        assert!(matches!(
+            app.chat_widget
+                .handle_key_event_with_activation_key(key, /*activation_key*/ None),
+            crate::chatwidget::KeyEventAction::None
+        ));
+        let typed = app
+            .route_key_chord_event(&mut tui, KeyCode::Char('x').into())
+            .expect("typed key");
+        app.chat_widget
+            .handle_key_event_with_activation_key(typed, /*activation_key*/ None);
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "x/mod");
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn private_child_inactive_dashboard_key_does_not_hide_or_block_image_paste() -> Result<()> {
+    for binding in ["alt-v", "alt-v h"] {
+        let mut app = crate::app::test_support::make_test_app().await;
+        let mut tui = crate::tui::test_support::make_test_tui()?;
+        app.app_server_target = AppServerTarget::InstanceChild;
+        app.chat_widget.set_command_center_enabled(false);
+        let config = toml::from_str(&format!("global.open_agents = '{binding}'"))?;
+        app.keymap = RuntimeKeymap::from_config(&config).expect("valid dashboard binding");
+        app.chat_widget.apply_keymap_update(config, &app.keymap);
+
+        app.expire_pending_key_chord(&tui);
+        assert_eq!(
+            app.chat_widget
+                .image_paste_hint_for_host(Some(crate::tui::VscodeDetection::VsCode)),
+            Some(crate::key_hint::alt(KeyCode::Char('v')).into())
+        );
+        let alt_v = KeyEvent::new(KeyCode::Char('v'), KeyModifiers::ALT);
+        let routed = app
+            .route_key_chord_event(&mut tui, alt_v)
+            .expect("inactive dashboard does not consume paste");
+        assert!(matches!(
+            app.chat_widget
+                .handle_key_event_with_activation_key(routed, /*activation_key*/ None),
+            crate::chatwidget::KeyEventAction::PasteImage { .. }
+        ));
+
+        app.app_server_target = AppServerTarget::Embedded;
+        app.chat_widget.set_command_center_enabled(true);
+        app.expire_pending_key_chord(&tui);
+        assert_eq!(
+            app.chat_widget
+                .image_paste_hint_for_host(Some(crate::tui::VscodeDetection::VsCode)),
+            None
+        );
+        let routed = app.route_key_chord_event(&mut tui, alt_v);
+        if binding.contains(' ') {
+            assert_eq!(routed, None);
+            assert!(app.key_chord_matcher.is_pending());
+        } else {
+            assert!(matches!(
+                app.chat_widget.handle_key_event_with_activation_key(
+                    routed.expect("active dashboard single key"),
+                    /*activation_key*/ None
+                ),
+                crate::chatwidget::KeyEventAction::None
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn selection_copy_cancels_a_pending_find_editor_chord() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;

@@ -648,9 +648,6 @@ macro_rules! default_bindings {
 impl RuntimeKeymap {
     /// Merge-safety anchor: image paste yields to active bindings and chord prefixes, including Vim overrides.
     pub(crate) fn allows_image_paste(&self, event: KeyEvent, contexts: KeymapContextSet) -> bool {
-        let contexts = contexts
-            .with(KeymapContext::Global)
-            .with(KeymapContext::Chat);
         !runtime_action_bindings(self)
             .any(|action| contexts.contains_action(action.id) && action.bindings.is_pressed(event))
             && !self.chords.bindings.iter().any(|binding| {

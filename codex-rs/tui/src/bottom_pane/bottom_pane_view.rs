@@ -49,6 +49,12 @@ pub(crate) trait BottomPaneView: Renderable {
     /// scheduled after this call.
     fn handle_key_event(&mut self, _key_event: KeyEvent) {}
 
+    // Merge-safety anchor: active views may reserve physical keys before configurable chords and global shortcuts.
+    /// Whether the active view owns this physical key before configured chord matching.
+    fn owns_physical_key_event(&self, _key_event: KeyEvent) -> bool {
+        false
+    }
+
     /// Handle a configured action while preserving the physical key that triggered it.
     fn handle_key_event_with_activation_key(
         &mut self,

@@ -14,7 +14,7 @@
 //! search, or blocking view. The app reads clipboard text asynchronously and delivers a normal
 //! paste only while the same thread, draft, and cursor remain eligible. Intervening input or focus
 //! loss cancels the pending paste; a late clipboard result cannot overwrite newer input.
-//! Pending WSL images preserve their original insertion target across disjoint edits and block submission.
+//! Pending WSL images preserve their original insertion target across disjoint edits and attachment relabeling, and block submission. A leading shell marker typed at that target is deferred until cancellation; an image inserted before it keeps the marker literal.
 //! The live voice strip renders after effort ignition, followed by the Astra sparkle when eligible.
 //! Owned transcripts keep persistent status below the composer and hints on a separate final row.
 //! Shortcut help expands above the composer, with its close hint replacing the final shortcuts row
@@ -787,6 +787,7 @@ impl ChatComposer {
             agents_command_hidden: false,
             footer: Box::new(FooterState {
                 image_paste_keymap: default_keymap.clone(),
+                image_paste_contexts: KeymapContextSet::default(),
                 quit_shortcut_expires_at: None,
                 quit_shortcut_key: key_hint::ctrl(KeyCode::Char('c')),
                 esc_backtrack_hint: false,
@@ -1146,6 +1147,7 @@ impl ChatComposer {
         self.footer.toggle_voice_key = keymap.primary_hint(KeymapContext::Chat, "toggle_voice");
     }
 
+    /// Merge-safety anchor: popup fallback keys reach the editor, so its bindings and chords remain active for image-paste routing.
     /// Return the contexts whose handlers can consume the next composer key.
     pub(crate) fn keymap_contexts(&self) -> KeymapContextSet {
         if self.draft.textarea.vim_query().is_some() {
@@ -1154,11 +1156,23 @@ impl ChatComposer {
         if self.history_search.is_some() {
             return KeymapContextSet::new(KeymapContext::Composer);
         }
-        if !self.draft.input_enabled || self.popups.active() {
+        if !self.draft.input_enabled {
             return KeymapContextSet::default();
         }
         let contexts = self.draft.textarea.keymap_contexts();
-        contexts.with(KeymapContext::Composer)
+        if self.popups.active() {
+            contexts
+        } else {
+            contexts.with(KeymapContext::Composer)
+        }
+    }
+
+    pub(crate) fn set_image_paste_contexts(&mut self, contexts: KeymapContextSet) {
+        self.footer.image_paste_contexts = contexts;
+    }
+
+    pub(crate) fn image_paste_contexts(&self) -> KeymapContextSet {
+        self.footer.image_paste_contexts
     }
 
     pub fn set_goal_status_indicator(&mut self, indicator: Option<GoalStatusIndicator>) {
@@ -3915,16 +3929,21 @@ impl ChatComposer {
         (InputResult::None, true)
     }
 
+    // Merge-safety anchor: a pending image can defer an inserted shell prefix, not reinterpret an exposed literal bang.
     fn sync_bash_mode_from_text(&mut self) {
         if self.config.shell_commands_enabled
             && !self.draft.is_bash_mode
             && self.draft.textarea.text().starts_with('!')
-            && self
+        {
+            if self
                 .draft
                 .textarea
                 .pending_image_target()
-                .is_none_or(|target| target.start() != 0)
-        {
+                .is_some_and(|target| target.start() == 0)
+            {
+                self.draft.textarea.defer_shell_prefix();
+                return;
+            }
             self.draft.textarea.absorb_prompt_prefix(/*prefix_len*/ 1);
             self.draft.is_bash_mode = true;
         }
@@ -5806,6 +5825,89 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn image_reservation_cleanup_keeps_exposed_bang_literal() {
+        for ending in ["cancel", "success", "overlap"] {
+            let (mut composer, _rx) = new_test_composer();
+            composer.set_disable_paste_burst(/*disabled*/ true);
+            composer.handle_paste("Yes! I agree.".to_string());
+            if ending == "overlap" {
+                composer.draft.textarea.set_cursor(6);
+            }
+            let cancel = tokio_util::sync::CancellationToken::new();
+            composer.reserve_image_paste(cancel.clone());
+            composer.handle_key_event(KeyCode::Home.into());
+            for _ in 0..3 {
+                composer.handle_key_event(KeyCode::Delete.into());
+            }
+            assert_eq!(composer.current_text(), "! I agree.");
+            assert!(!composer.draft.is_bash_mode);
+
+            let dir = tempdir().unwrap();
+            let expected = match ending {
+                "success" => {
+                    let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+                    composer.finish_image_paste(file.into_temp_path()).unwrap();
+                    "! I agree.[Image #1]"
+                }
+                "overlap" => {
+                    composer.draft.textarea.replace_range(2..5, "x");
+                    assert!(cancel.is_cancelled());
+                    "! xgree."
+                }
+                _ => "! I agree.",
+            };
+            composer.cancel_image_paste();
+            assert!(!composer.draft.is_bash_mode);
+            let (result, _) = composer.handle_key_event(KeyCode::Enter.into());
+            let InputResult::Queued { text, action, .. } = result else {
+                panic!("expected literal queued input");
+            };
+            assert_eq!(text, expected);
+            assert_eq!(action, QueuedInputAction::Literal);
+        }
+    }
+
+    #[test]
+    fn deferred_shell_prefix_is_restored_only_while_its_entry_survives() {
+        let (mut composer, _rx) = new_test_composer();
+        composer.set_disable_paste_burst(/*disabled*/ true);
+        composer.reserve_image_paste(tokio_util::sync::CancellationToken::new());
+        composer.handle_paste("!text".to_string());
+        assert!(!composer.draft.is_bash_mode);
+        composer.cancel_image_paste();
+        assert!(composer.draft.is_bash_mode);
+        assert_eq!(composer.current_text(), "!text");
+
+        let (mut composer, _rx) = new_test_composer();
+        composer.set_disable_paste_burst(/*disabled*/ true);
+        composer.reserve_image_paste(tokio_util::sync::CancellationToken::new());
+        composer.handle_paste("!a! text".to_string());
+        composer.handle_key_event(KeyCode::Home.into());
+        composer.handle_key_event(KeyCode::Delete.into());
+        composer.handle_key_event(KeyCode::Delete.into());
+        composer.cancel_image_paste();
+        assert!(!composer.draft.is_bash_mode);
+        assert_eq!(composer.current_text(), "! text");
+        assert!(matches!(
+            composer.handle_key_event(KeyCode::Enter.into()).0,
+            InputResult::Queued {
+                action: QueuedInputAction::Literal,
+                ..
+            }
+        ));
+
+        let (mut composer, _rx) = new_test_composer();
+        composer.reserve_image_paste(tokio_util::sync::CancellationToken::new());
+        composer.handle_paste("!text".to_string());
+        let dir = tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        composer.finish_image_paste(file.into_temp_path()).unwrap();
+        composer.cancel_image_paste();
+        assert!(!composer.draft.is_bash_mode);
+        assert_eq!(composer.current_text(), "[Image #1]!text");
     }
 
     #[test]
@@ -11863,6 +11965,67 @@ mod tests {
             "[Image #1]"
         );
         assert_eq!(composer.draft.textarea.text(), "[Image #1]");
+    }
+
+    #[test]
+    fn reserved_image_replacement_survives_disjoint_attachment_renumbering() {
+        use crossterm::event::MouseButton;
+        use crossterm::event::MouseEvent;
+        use crossterm::event::MouseEventKind;
+
+        for delete_target in [false, true] {
+            let (mut composer, _rx) = new_test_composer();
+            composer.attach_image(PathBuf::from("first.png"));
+            composer.attach_image(PathBuf::from("second.png"));
+            let area = Rect::new(0, 0, 80, 2);
+            let mut state = super::super::textarea::TextAreaState::default();
+            StatefulWidgetRef::render_ref(
+                &&composer.draft.textarea,
+                area,
+                &mut Buffer::empty(area),
+                &mut state,
+            );
+            for (kind, column) in [
+                (MouseEventKind::Down(MouseButton::Left), 10),
+                (MouseEventKind::Drag(MouseButton::Left), 20),
+            ] {
+                assert!(composer.draft.textarea.handle_mouse(
+                    MouseEvent {
+                        kind,
+                        column,
+                        row: 0,
+                        modifiers: KeyModifiers::NONE,
+                    },
+                    state,
+                ));
+            }
+            assert_eq!(
+                composer.draft.textarea.mouse_selection_range(),
+                Some(10..20)
+            );
+            let cancel = tokio_util::sync::CancellationToken::new();
+            composer.reserve_image_paste(cancel.clone());
+            composer
+                .draft
+                .textarea
+                .set_cursor(if delete_target { 10 } else { 0 });
+            composer.handle_key_event(KeyCode::Delete.into());
+            if delete_target {
+                assert!(cancel.is_cancelled());
+                assert!(!composer.image_paste_is_current());
+                continue;
+            }
+            assert!(!cancel.is_cancelled());
+            assert!(composer.image_paste_is_current());
+            assert_eq!(composer.current_text(), "[Image #1]");
+            let dir = tempdir().unwrap();
+            let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+            let replacement = file.path().to_path_buf();
+            composer.finish_image_paste(file.into_temp_path()).unwrap();
+            composer.cancel_image_paste();
+            assert_eq!(composer.current_text(), "[Image #1]");
+            assert_eq!(composer.attachments.local_image_paths(), vec![replacement]);
+        }
     }
 
     #[test]

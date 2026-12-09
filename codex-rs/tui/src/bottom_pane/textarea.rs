@@ -146,6 +146,7 @@ pub(crate) struct TextElementSnapshot {
 #[derive(Debug)]
 pub(crate) struct TextArea {
     paste_anchor: Option<paste_anchor::PasteAnchor>,
+    deferred_shell_prefix: Option<Range<usize>>,
     prefix_insertion_revision: u64,
     text: String,
     single_line: bool,
@@ -220,6 +221,7 @@ impl TextArea {
         let defaults = RuntimeKeymap::defaults();
         Self {
             paste_anchor: None,
+            deferred_shell_prefix: None,
             text: String::new(),
             prefix_insertion_revision: 0,
             single_line: false,
@@ -283,6 +285,7 @@ impl TextArea {
 
     fn set_text_inner(&mut self, text: &str, elements: Option<&[UserTextElement]>) {
         self.paste_anchor = None;
+        self.deferred_shell_prefix = None;
         let filtered = self.filter_line_breaks(text);
         let text = filtered.as_ref();
         self.mouse_selection = None;
@@ -1732,11 +1735,12 @@ impl TextArea {
             .map(|element| element.id)
     }
 
+    /// Merge-safety anchor: semantic relabeling preserves a reserved image target; replacing that element still cancels it.
     /// Renames a single text element in-place, keeping it atomic.
     ///
     /// Use this when the element payload is an identifier (e.g. a placeholder) that must be
     /// updated without converting the element back into normal text.
-    pub fn replace_element_payload(&mut self, old: &str, new: &str) -> bool {
+    pub fn rename_element_payload(&mut self, old: &str, new: &str) -> bool {
         let filtered = self.filter_line_breaks(new);
         let new = filtered.as_ref();
         let Some(idx) = self
@@ -1747,10 +1751,14 @@ impl TextArea {
             return false;
         };
 
-        self.replace_element_payload_by_id(self.elements[idx].id, new)
+        self.update_element_payload(self.elements[idx].id, new, /*rename*/ true)
     }
 
     pub(crate) fn replace_element_payload_by_id(&mut self, id: u64, new: &str) -> bool {
+        self.update_element_payload(id, new, /*rename*/ false)
+    }
+
+    fn update_element_payload(&mut self, id: u64, new: &str, rename: bool) -> bool {
         let Some(idx) = self.elements.iter().position(|element| element.id == id) else {
             return false;
         };
@@ -1766,7 +1774,11 @@ impl TextArea {
         let diff = inserted_len as isize - removed_len as isize;
 
         self.shift_selection_origin(end, diff);
-        self.edit_paste_anchor(range.clone(), new.len());
+        if rename {
+            self.rename_paste_anchor(range.clone(), new.len());
+        } else {
+            self.edit_paste_anchor(range.clone(), new.len());
+        }
         self.text.replace_range(range, new);
         self.wrap_cache.replace(None);
         self.preferred_col = None;

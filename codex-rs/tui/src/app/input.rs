@@ -97,6 +97,30 @@ impl App {
             return None;
         }
         let contexts = self.key_chord_contexts(tui);
+        // Merge-safety anchor: image-paste dispatch and help use these same effective chord contexts.
+        self.chat_widget.set_image_paste_contexts(contexts);
+        // Merge-safety anchor: an active form's physical keys precede both configurable chords and global shortcuts.
+        if self.overlay.is_none()
+            && !self.reconnect.offline
+            && self
+                .chat_widget
+                .active_view_owns_physical_key_event(key_event)
+        {
+            self.cancel_pending_key_chord();
+            self.cancel_primed_browsing_for_event(&TuiEvent::Key(key_event));
+            if self.backtrack.primed {
+                if self.backtrack.overlay_preview_active {
+                    self.cancel_transcript_browsing(tui);
+                } else {
+                    self.reset_backtrack_state();
+                }
+            }
+            let action = self
+                .chat_widget
+                .handle_key_event_with_activation_key(key_event, /*activation_key*/ None);
+            self.handle_clipboard_key_action(tui, action);
+            return None;
+        }
         let select_mode_chord = self.select_mode_owns_chord(tui, key_event);
         if (matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.owns_interaction_key(key_event))
             || (tui.is_owned_screen()
@@ -213,6 +237,7 @@ impl App {
             self.cancel_pending_key_chord();
         }
         let contexts = self.key_chord_contexts(tui);
+        self.chat_widget.set_image_paste_contexts(contexts);
         if self.key_chord_matcher.expire(contexts) {
             self.set_key_chord_hint_override(/*items*/ None);
         }

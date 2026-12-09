@@ -68,6 +68,7 @@ use crate::text_formatting::format_json_compact;
 use crate::text_formatting::truncate_text;
 
 const DECLINE_FORM: KeyBinding = crate::key_hint::plain(KeyCode::F(6));
+const FORM_SUBMIT_FALLBACK: KeyBinding = crate::key_hint::plain(KeyCode::Enter);
 const ANSWER_PLACEHOLDER: &str = "Type your answer";
 const OPTIONAL_ANSWER_PLACEHOLDER: &str = "Type your answer (optional)";
 const FOOTER_SEPARATOR: &str = " | ";
@@ -1052,8 +1053,12 @@ impl McpServerElicitationOverlay {
             .collect()
     }
 
-    fn wrapped_prompt_lines(&self, width: u16) -> Vec<crate::terminal_hyperlinks::HyperlinkLine> {
-        self.current_prompt_text()
+    fn wrapped_prompt_lines(
+        &self,
+        width: u16,
+        include_server: bool,
+    ) -> Vec<crate::terminal_hyperlinks::HyperlinkLine> {
+        self.current_prompt_text(include_server)
             .split('\n')
             .flat_map(|text| {
                 let source =
@@ -1071,12 +1076,14 @@ impl McpServerElicitationOverlay {
             .collect()
     }
 
-    fn current_prompt_text(&self) -> String {
+    fn current_prompt_text(&self, include_server: bool) -> String {
         let mut request_message = format_tool_approval_display_message(
             &self.request.message,
             &self.request.approval_display_params,
         );
-        if self.request.response_mode == McpServerElicitationResponseMode::FormContent {
+        if include_server
+            && self.request.response_mode == McpServerElicitationResponseMode::FormContent
+        {
             request_message = format!("Server: {}\n\n{request_message}", self.request.server_name);
         }
         let Some(field) = self.current_field() else {
@@ -1104,13 +1111,34 @@ impl McpServerElicitationOverlay {
         sections.join("\n\n")
     }
 
-    fn footer_tips(&self) -> Vec<Line<'static>> {
-        let mut tips = Vec::new();
-        let is_last_field = self.current_index().saturating_add(1) >= self.field_count();
-        let submit_hint = if self.current_field_is_select() {
+    fn configured_submit_hint(&self) -> Option<ShortcutHint> {
+        if self.current_field_is_select() {
             self.list_keymap.primary_hint(ListAction::Accept)
         } else {
             self.composer_submit_hint
+        }
+    }
+
+    // Merge-safety anchor: form-local decline owns F6 while a conflicting submit remains reachable and accurately labeled.
+    fn uses_form_submit_fallback(&self) -> bool {
+        self.request.response_mode == McpServerElicitationResponseMode::FormContent
+            && self
+                .configured_submit_hint()
+                .is_some_and(|hint| match hint {
+                    ShortcutHint::Single(key) => key == DECLINE_FORM,
+                    ShortcutHint::Chord { prefix, completion } => {
+                        prefix == DECLINE_FORM || completion == DECLINE_FORM
+                    }
+                })
+    }
+
+    fn footer_tips(&self) -> Vec<Line<'static>> {
+        let mut tips = Vec::new();
+        let is_last_field = self.current_index().saturating_add(1) >= self.field_count();
+        let submit_hint = if self.uses_form_submit_fallback() {
+            Some(FORM_SUBMIT_FALLBACK.into())
+        } else {
+            self.configured_submit_hint()
         };
         if let Some(submit_hint) = submit_hint.map(ShortcutHint::display_label) {
             if self.field_count() == 1 {
@@ -1426,7 +1454,7 @@ impl McpServerElicitationOverlay {
         }
     }
 
-    fn render_prompt(&self, area: Rect, buf: &mut Buffer) {
+    fn render_prompt(&self, area: Rect, buf: &mut Buffer, include_server: bool) {
         if area.width == 0 || area.height == 0 {
             return;
         }
@@ -1436,7 +1464,7 @@ impl McpServerElicitationOverlay {
             ratatui::style::Style::default().fg(crate::style::accent_color())
         };
         crate::terminal_hyperlinks::HyperlinkParagraph::new(
-            &self.wrapped_prompt_lines(area.width),
+            &self.wrapped_prompt_lines(area.width, include_server),
             style,
         )
         .render(area, buf);
@@ -1464,6 +1492,41 @@ impl McpServerElicitationOverlay {
         } else {
             self.composer.render(area, buf);
         }
+    }
+
+    fn compact_identity_line(&self, width: u16) -> Line<'static> {
+        let field = self.current_field().expect("compact form has a field");
+        let label = if field.label.trim().is_empty() {
+            field.id.as_str()
+        } else {
+            field.label.as_str()
+        };
+        let field_line = Line::from(label.lines().next().unwrap_or_default().to_string().dim());
+        let server_line = Line::from(
+            format!(
+                "Server: {}",
+                self.request.server_name.lines().next().unwrap_or_default()
+            )
+            .dim(),
+        );
+        let available = usize::from(width).saturating_sub(3);
+        let field_width = crate::line_truncation::line_width(&field_line);
+        let server_width = crate::line_truncation::line_width(&server_line);
+        let field_budget = available
+            .saturating_sub(server_width)
+            .max(available / 2)
+            .min(field_width);
+        let mut field_line = crate::line_truncation::truncate_line_with_ellipsis_if_overflow(
+            field_line,
+            field_budget,
+        );
+        let server_line = crate::line_truncation::truncate_line_with_ellipsis_if_overflow(
+            server_line,
+            available.saturating_sub(field_budget),
+        );
+        field_line.spans.push(" · ".dim());
+        field_line.spans.extend(server_line.spans);
+        field_line
     }
 
     fn render_footer(&self, area: Rect, input_area_height: u16, buf: &mut Buffer) {
@@ -1520,7 +1583,10 @@ impl Renderable for McpServerElicitationOverlay {
         let inner = menu_surface_inset(outer);
         let inner_width = inner.width.max(1);
         let height = 1u16
-            .saturating_add(self.wrapped_prompt_lines(inner_width).len() as u16)
+            .saturating_add(
+                self.wrapped_prompt_lines(inner_width, /*include_server*/ true)
+                    .len() as u16,
+            )
             .saturating_add(self.input_height(inner_width))
             .saturating_add(self.footer_tip_lines(inner_width).len() as u16)
             .saturating_add(menu_surface_padding_height());
@@ -1535,7 +1601,8 @@ impl Renderable for McpServerElicitationOverlay {
         if content_area.width == 0 || content_area.height == 0 {
             return;
         }
-        let prompt_lines = self.wrapped_prompt_lines(content_area.width);
+        let prompt_lines =
+            self.wrapped_prompt_lines(content_area.width, /*include_server*/ true);
         let footer_lines = self.footer_tip_lines(content_area.width);
         let mut remaining = content_area.height;
 
@@ -1582,8 +1649,14 @@ impl Renderable for McpServerElicitationOverlay {
             height: footer_height,
         };
 
+        let compact_identity = self.request.response_mode
+            == McpServerElicitationResponseMode::FormContent
+            && prompt_height < prompt_lines.len() as u16
+            && self.current_field().is_some();
         let unanswered = self.required_unanswered_count();
-        let progress_line = if self.field_count() > 0 {
+        let progress_line = if compact_identity {
+            self.compact_identity_line(progress_area.width)
+        } else if self.field_count() > 0 {
             let idx = self.current_index() + 1;
             let total = self.field_count();
             let base = format!("Field {idx}/{total}");
@@ -1596,7 +1669,7 @@ impl Renderable for McpServerElicitationOverlay {
             Line::from("No fields".dim())
         };
         Paragraph::new(progress_line).render(progress_area, buf);
-        self.render_prompt(prompt_area, buf);
+        self.render_prompt(prompt_area, buf, /*include_server*/ !compact_identity);
         self.render_input(input_area, buf);
         self.render_footer(footer_area, input_area.height, buf);
     }
@@ -1609,7 +1682,8 @@ impl Renderable for McpServerElicitationOverlay {
         if content_area.width == 0 || content_area.height == 0 {
             return None;
         }
-        let prompt_lines = self.wrapped_prompt_lines(content_area.width);
+        let prompt_lines =
+            self.wrapped_prompt_lines(content_area.width, /*include_server*/ true);
         let footer_lines = self.footer_tip_lines(content_area.width);
         let mut remaining = content_area.height;
         remaining = remaining.saturating_sub(u16::from(remaining > 0));
@@ -1651,17 +1725,37 @@ impl BottomPaneView for McpServerElicitationOverlay {
         true
     }
 
+    fn owns_physical_key_event(&self, key_event: KeyEvent) -> bool {
+        self.request.response_mode == McpServerElicitationResponseMode::FormContent
+            && (DECLINE_FORM.is_press(key_event)
+                || (self.uses_form_submit_fallback() && FORM_SUBMIT_FALLBACK.is_press(key_event)))
+    }
+
     fn handle_key_event(&mut self, key_event: KeyEvent) {
         if key_event.kind == KeyEventKind::Release {
             return;
         }
 
         if self.request.response_mode == McpServerElicitationResponseMode::FormContent
-            && key_event.kind == KeyEventKind::Press
             && DECLINE_FORM.is_press(key_event)
         {
-            self.dismiss(McpServerElicitationAction::Decline);
-            self.advance_queue_or_complete();
+            if key_event.kind == KeyEventKind::Press {
+                self.dismiss(McpServerElicitationAction::Decline);
+                self.advance_queue_or_complete();
+            }
+            return;
+        }
+
+        if self.current_field_is_select()
+            && self.uses_form_submit_fallback()
+            && FORM_SUBMIT_FALLBACK.is_press(key_event)
+        {
+            if key_event.kind == KeyEventKind::Press {
+                if self.selected_option_index().is_some() {
+                    self.select_current_option(/*committed*/ true);
+                }
+                self.go_next_or_submit();
+            }
             return;
         }
 
@@ -1781,8 +1875,19 @@ impl BottomPaneView for McpServerElicitationOverlay {
             return;
         }
 
+        let composer_key =
+            if self.uses_form_submit_fallback() && FORM_SUBMIT_FALLBACK.is_press(key_event) {
+                self.composer_submit_keys
+                    .first()
+                    .map_or(key_event, |binding| {
+                        let (code, modifiers) = binding.parts();
+                        KeyEvent::new_with_kind(code, modifiers, key_event.kind)
+                    })
+            } else {
+                key_event
+            };
         let before = self.capture_composer_draft();
-        let (result, _) = self.composer.handle_key_event(key_event);
+        let (result, _) = self.composer.handle_key_event(composer_key);
         let submitted = self.handle_composer_input_result(result);
         if submitted {
             return;
@@ -1790,7 +1895,7 @@ impl BottomPaneView for McpServerElicitationOverlay {
         let after = self.capture_composer_draft();
         // The composer suppresses empty submissions, but optional fields can be skipped.
         if key_event.kind == KeyEventKind::Press
-            && self.composer_submit_keys.is_pressed(key_event)
+            && self.composer_submit_keys.is_pressed(composer_key)
             && after.text_with_pending().trim().is_empty()
             && !self.composer.is_in_paste_burst()
             && self.current_field().is_some_and(|field| !field.required)
@@ -2157,6 +2262,79 @@ mod tests {
                 "reference": exact,
             })
         ));
+    }
+
+    #[test]
+    fn short_form_identifies_server_and_active_field() {
+        for field_type in ["integer", "string", "boolean"] {
+            let (tx, _) = test_sender();
+            let request = from_form_request(
+                ThreadId::new(),
+                form_request(
+                    "Choose the requested values",
+                    serde_json::json!({
+                        "type": "object",
+                        "properties": {
+                            "first": {"type": field_type, "title": "First value"},
+                            "second": {"type": field_type, "title": "Second value"},
+                        },
+                        "required": ["first", "second"],
+                    }),
+                    /*meta*/ None,
+                ),
+            )
+            .expect("supported form");
+            let mut overlay = McpServerElicitationOverlay::new(
+                request, tx, /*has_input_focus*/ true, /*enhanced_keys_supported*/ false,
+                /*disable_paste_burst*/ true,
+            );
+            let area = Rect::new(
+                /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 8,
+            );
+            for (current, other) in [
+                ("First value", "Second value"),
+                ("Second value", "First value"),
+            ] {
+                let screen = render_snapshot(&overlay, area);
+                assert!(screen.contains("Server: server-1"), "{screen}");
+                assert!(screen.contains(current), "{screen}");
+                assert!(!screen.contains(other), "{screen}");
+                assert!(screen.contains("enter to submit"), "{screen}");
+                assert!(screen.contains("f6 to decline"), "{screen}");
+                overlay.handle_key_event(KeyEvent::new(KeyCode::Char('n'), KeyModifiers::CONTROL));
+            }
+        }
+    }
+
+    #[test]
+    fn short_narrow_form_keeps_server_when_field_label_is_long() {
+        let (tx, _) = test_sender();
+        let request = from_form_request(
+            ThreadId::new(),
+            form_request(
+                "Choose a value",
+                serde_json::json!({
+                    "type": "object",
+                    "properties": {"count": {"type": "integer", "title": "An unusually long count field label that needs truncation"}},
+                    "required": ["count"],
+                }),
+                /*meta*/ None,
+            ),
+        )
+        .expect("supported form");
+        let overlay = McpServerElicitationOverlay::new(
+            request, tx, /*has_input_focus*/ true, /*enhanced_keys_supported*/ false,
+            /*disable_paste_burst*/ true,
+        );
+        let screen = render_snapshot(
+            &overlay,
+            Rect::new(
+                /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 8,
+            ),
+        );
+        assert!(screen.contains("An unusually"), "{screen}");
+        assert!(screen.contains("Server: server-1"), "{screen}");
+        assert!(screen.contains('…'), "{screen}");
     }
 
     #[test]

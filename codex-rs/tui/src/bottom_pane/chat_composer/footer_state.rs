@@ -90,6 +90,22 @@ pub(crate) struct ComposerRenderOptions<'a> {
 }
 
 impl super::ChatComposer {
+    // Merge-safety anchor: the image-paste hint uses the same App-effective contexts as key dispatch.
+    pub(crate) fn image_paste_hint_for_host(
+        &self,
+        host: Option<crate::tui::VscodeDetection>,
+    ) -> Option<ShortcutHint> {
+        let key = crate::clipboard_paste::image_paste_shortcut_for(host);
+        let (code, modifiers) = key.parts();
+        self.footer
+            .image_paste_keymap
+            .allows_image_paste(
+                crossterm::event::KeyEvent::new(code, modifiers),
+                self.footer.image_paste_contexts,
+            )
+            .then_some(key.into())
+    }
+
     pub(super) fn footer_props(&self) -> FooterProps {
         let mode = self.footer_mode();
         // Merge-safety anchor: Linux test overrides are read only for shortcut help;
@@ -141,15 +157,7 @@ impl super::ChatComposer {
                     };
                     #[cfg(not(test))]
                     let host = is_wsl.then(crate::tui::detect_vscode_terminal);
-                    let key = crate::clipboard_paste::image_paste_shortcut_for(host);
-                    let (code, modifiers) = key.parts();
-                    self.footer
-                        .image_paste_keymap
-                        .allows_image_paste(
-                            crossterm::event::KeyEvent::new(code, modifiers),
-                            self.keymap_contexts(),
-                        )
-                        .then_some(key.into())
+                    self.image_paste_hint_for_host(host)
                 },
                 agents: self
                     .agents_navigation_available()
@@ -389,6 +397,7 @@ impl super::ChatComposer {
 
 pub(super) struct FooterState {
     pub(super) image_paste_keymap: crate::keymap::RuntimeKeymap,
+    pub(super) image_paste_contexts: crate::keymap::KeymapContextSet,
     pub(super) quit_shortcut_expires_at: Option<Instant>,
     pub(super) quit_shortcut_key: KeyBinding,
     pub(super) esc_backtrack_hint: bool,

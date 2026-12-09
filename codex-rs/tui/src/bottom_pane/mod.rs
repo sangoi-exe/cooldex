@@ -1024,6 +1024,23 @@ impl BottomPane {
         }
     }
 
+    // Merge-safety anchor: forward App-effective input ownership to image-paste dispatch and its hint.
+    pub(crate) fn set_image_paste_contexts(&mut self, contexts: KeymapContextSet) {
+        self.composer.set_image_paste_contexts(contexts);
+    }
+
+    pub(crate) fn image_paste_contexts(&self) -> KeymapContextSet {
+        self.composer.image_paste_contexts()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn image_paste_hint_for_host(
+        &self,
+        host: Option<crate::tui::VscodeDetection>,
+    ) -> Option<crate::key_hint::ShortcutHint> {
+        self.composer.image_paste_hint_for_host(host)
+    }
+
     /// Handles a Ctrl+C press within the bottom pane.
     ///
     /// An active modal view is given the first chance to consume the key (typically to dismiss
@@ -1893,6 +1910,13 @@ impl BottomPane {
     /// Warnings own input without replacing the composer with an interactive modal.
     pub(crate) fn has_active_modal(&self) -> bool {
         !self.view_stack.is_empty()
+    }
+
+    pub(crate) fn active_view_owns_physical_key_event(&self, key_event: KeyEvent) -> bool {
+        !self.warnings_active()
+            && self
+                .active_view()
+                .is_some_and(|view| view.owns_physical_key_event(key_event))
     }
 
     pub(crate) fn active_view_accepts_input_when_disconnected(&self) -> bool {

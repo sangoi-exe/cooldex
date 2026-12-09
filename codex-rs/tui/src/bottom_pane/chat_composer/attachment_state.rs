@@ -208,7 +208,8 @@ impl AttachmentState {
             }
 
             let current = std::mem::replace(&mut image.placeholder, expected.clone());
-            let _renamed = textarea.replace_element_payload(&current, &expected);
+            // Merge-safety anchor: automatic renumbering preserves a pending replacement of this surviving image.
+            let _renamed = textarea.rename_element_payload(&current, &expected);
         }
     }
 
