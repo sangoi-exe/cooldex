@@ -1,5 +1,6 @@
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::openai_models::ConfigShellToolType;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelMessages;
@@ -17,6 +18,12 @@ pub const BASE_INSTRUCTIONS: &str = include_str!("../prompt.md");
 const PERSONALITY_SECTION_HEADER: &str = "# Personality";
 
 pub fn with_config_overrides(mut model: ModelInfo, config: &ModelsManagerConfig) -> ModelInfo {
+    // Merge-safety anchor: force the global choice on the resolved copy after provider normalization, without changing raw catalog metadata.
+    match config.responses_format {
+        ResponsesFormat::Catalog => {}
+        ResponsesFormat::Lite => model.use_responses_lite = true,
+        ResponsesFormat::Full => model.use_responses_lite = false,
+    }
     if let Some(context_window) = config.model_context_window {
         model.context_window = Some(
             model

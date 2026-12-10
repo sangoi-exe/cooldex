@@ -42,6 +42,7 @@ use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::TrustLevel;
 use codex_protocol::config_types::Verbosity;
@@ -165,6 +166,10 @@ pub struct ConfigToml {
 
     /// Provider to use from the model_providers map.
     pub model_provider: Option<String>,
+
+    // Merge-safety anchor: this global format choice applies after provider catalog normalization, not per provider or slug.
+    /// Responses request format. Omission uses each effective model catalog default.
+    pub responses_format: Option<ResponsesFormat>,
 
     /// Size of the context window for the model, in tokens.
     pub model_context_window: Option<i64>,

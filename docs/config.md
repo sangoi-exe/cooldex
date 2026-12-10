@@ -11,6 +11,16 @@ For a full configuration reference, see [this documentation](https://developers.
 
 The examples below are independent partial snippets, not a complete configuration file. Replace example names and paths with your own, and merge entries into existing tables when applying more than one snippet.
 
+### Responses request format
+
+Set `responses_format` at the top level of `config.toml` to select the format for native Responses requests in the main session and its subagents:
+
+```toml
+responses_format = "catalog"
+```
+
+`catalog` is the default when the key is absent. It keeps the model's effective catalog setting, or its normal default if the model is not in the catalog. `lite` always sends Responses Lite; `full` always sends full Responses. These choices do not select HTTP versus WebSocket. A forced format also applies to providers such as Vertex that normally select Full. If the provider rejects the selected format, Cooldex does not retry with a different one.
+
 ### Skills, plugins, and synchronization
 
 Skills are disabled by default. An ordered `[[skills.config]]` rule with an explicit `enabled = true` opts in a matching skill by name or path; later matching rules take precedence. A rule selects the logical skill only through sources already allowed to expose it, and cannot enable a denied source.

@@ -210,7 +210,7 @@ Separate typed runtime lanes identify local packages by canonical direct source 
 
 <!-- Merge-safety anchor: capacity retries share the existing stream budget, while remembered safety-buffering actions stay client-owned and use the active user configuration destination. -->
 
-The full Responses override is keyed on the matched catalog metadata slug before it is replaced by the requested model name; its exact set lives in [model construction](codex-rs/models-manager/src/manager.rs). Catalog lookup can use its normal prefix or namespaced matching, but the override is not an additional requested-name prefix rule and does not apply to synthetic metadata. It does not promise a particular request transport or provider success.
+The [global `responses_format` setting](docs/config.md#responses-request-format) applies once to [resolved model metadata](codex-rs/models-manager/src/model_info.rs). `catalog` (the default) keeps the provider's effective metadata or the synthetic model default. `lite` and `full` override that choice for every model and provider, including child sessions. The setting does not change HTTP versus WebSocket selection or guarantee provider support.
 
 For the typed capacity outcomes, `ServerOverloaded` uses mapped server retry advice or local backoff; `PolicyCapacityUnavailable` and `RetryLimit` require mapped advice, and `FlexUnavailable` is terminal. Sampling retains its existing stream retry budget, distinct from HTTP and remote V2 compaction budgets; this is not a blanket rule for optional connection retry. See [retry delay](codex-rs/protocol/src/error.rs) and [Responses retries](codex-rs/core/src/responses_retry.rs).
 

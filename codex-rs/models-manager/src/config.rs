@@ -1,8 +1,12 @@
 use codex_protocol::config_types::Personality;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::openai_models::ModelsResponse;
 
 #[derive(Debug, Clone, Default)]
 pub struct ModelsManagerConfig {
+    // Merge-safety anchor: model lookups carry the effective global Responses format.
+    /// Global Responses request format applied after catalog resolution.
+    pub responses_format: ResponsesFormat,
     pub model_context_window: Option<i64>,
     pub model_auto_compact_token_limit: Option<i64>,
     pub tool_output_token_limit: Option<usize>,

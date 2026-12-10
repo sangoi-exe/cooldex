@@ -3,6 +3,7 @@ use codex_core::TurnInputRequest;
 use codex_core::X_CODEX_ROUTING_HINT_HEADER;
 use codex_features::Feature;
 use codex_login::CodexAuth;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::openai_models::ModelServiceTier;
 use codex_protocol::openai_models::ToolMode;
@@ -26,6 +27,7 @@ use serde_json::json;
 use std::time::Duration;
 
 const WS_V2_BETA_HEADER_VALUE: &str = "responses_websockets=2026-02-06";
+const WS_RESPONSES_LITE_METADATA: &str = "ws_request_header_x_openai_internal_codex_responses_lite";
 
 #[test_case::test_case("priority", true, false; "fast mode enabled")]
 #[test_case::test_case("priority", false, true; "fast mode disabled")]
@@ -161,8 +163,127 @@ async fn spawned_agent_prewarm_handshake_inherits_effective_root_service_tier(
     Ok(())
 }
 
+#[test_case::test_case(ResponsesFormat::Lite, false, true; "forced lite")]
+#[test_case::test_case(ResponsesFormat::Full, true, false; "forced full")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_model_switch_to_responses_lite_omits_top_level_tools() -> Result<()> {
+async fn fresh_child_uses_forced_responses_format_for_prewarm_and_turn(
+    responses_format: ResponsesFormat,
+    catalog_lite: bool,
+    expected_lite: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = start_websocket_server(vec![
+        vec![
+            vec![ev_response_created("root-warm"), ev_completed("root-warm")],
+            vec![
+                ev_response_created("root-spawn"),
+                ev_function_call_with_namespace(
+                    "spawn-worker",
+                    "collaboration",
+                    "spawn_agent",
+                    &json!({ "message": "hello", "task_name": "worker", "fork_turns": "none" })
+                        .to_string(),
+                ),
+                ev_completed("root-spawn"),
+            ],
+            vec![ev_response_created("root-done"), ev_completed("root-done")],
+        ],
+        vec![
+            vec![
+                ev_response_created("child-warm"),
+                ev_completed("child-warm"),
+            ],
+            vec![
+                ev_response_created("child-done"),
+                ev_completed("child-done"),
+            ],
+        ],
+    ])
+    .await;
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_model_info_override("gpt-5.4", move |model| {
+            model.use_responses_lite = catalog_lite;
+        })
+        .with_config(move |config| {
+            for feature in [Feature::Collab, Feature::MultiAgentV2] {
+                config.features.enable(feature).expect("spawn feature");
+            }
+            config.responses_format = responses_format;
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    let mut created_threads = test.thread_manager.subscribe_thread_created();
+    tokio::time::timeout(
+        Duration::from_secs(5),
+        server.wait_for_request(/*connection_index*/ 0, /*request_index*/ 0),
+    )
+    .await?;
+    test.codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "spawn a worker".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await?;
+    let child_thread_id =
+        tokio::time::timeout(Duration::from_secs(5), created_threads.recv()).await??;
+    let child = test.thread_manager.get_thread(child_thread_id).await?;
+    let root_turn = tokio::time::timeout(
+        Duration::from_secs(5),
+        server.wait_for_request(/*connection_index*/ 0, /*request_index*/ 1),
+    )
+    .await?
+    .body_json();
+    let child_warmup = tokio::time::timeout(
+        Duration::from_secs(5),
+        server.wait_for_request(/*connection_index*/ 1, /*request_index*/ 0),
+    )
+    .await?
+    .body_json();
+    let child_turn = tokio::time::timeout(
+        Duration::from_secs(5),
+        server.wait_for_request(/*connection_index*/ 1, /*request_index*/ 1),
+    )
+    .await?
+    .body_json();
+
+    let root_id = test.session_configured.thread_id.to_string();
+    let child_id = child_thread_id.to_string();
+    assert_ne!(root_id, child_id);
+    assert_eq!(root_turn["client_metadata"]["thread_id"], root_id);
+    assert_eq!(child_warmup["client_metadata"]["thread_id"], child_id);
+    assert_eq!(child_turn["client_metadata"]["thread_id"], child_id);
+    assert_eq!(
+        child_turn["client_metadata"]["x-codex-parent-thread-id"],
+        root_id
+    );
+    assert_eq!(child_warmup["generate"], false);
+    assert_ne!(child_turn.get("generate"), Some(&json!(false)));
+    for request in [&root_turn, &child_warmup, &child_turn] {
+        assert_eq!(request["model"], "gpt-5.4");
+        assert_eq!(
+            request["client_metadata"][WS_RESPONSES_LITE_METADATA].as_str(),
+            expected_lite.then_some("true")
+        );
+        assert_eq!(request.get("tools").is_none(), expected_lite);
+    }
+
+    child.shutdown_and_wait().await?;
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[test_case::test_case(ResponsesFormat::Catalog, false, true; "catalog")]
+#[test_case::test_case(ResponsesFormat::Lite, true, true; "forced lite")]
+#[test_case::test_case(ResponsesFormat::Full, false, false; "forced full")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn websocket_model_switch_respects_responses_format(
+    responses_format: ResponsesFormat,
+    first_lite: bool,
+    second_lite: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_websocket_server(vec![vec![
@@ -174,6 +295,7 @@ async fn websocket_model_switch_to_responses_lite_omits_top_level_tools() -> Res
 
     let mut builder = test_codex()
         .with_model_info_override("gpt-5.2", |model_info| {
+            model_info.use_responses_lite = false;
             model_info.tool_mode = Some(ToolMode::CodeMode);
             model_info.node_repl_auto_review_required = true;
         })
@@ -182,14 +304,17 @@ async fn websocket_model_switch_to_responses_lite_omits_top_level_tools() -> Res
             model_info.tool_mode = Some(ToolMode::CodeMode);
             model_info.node_repl_disabled = true;
         })
-        .with_model("gpt-5.2");
+        .with_model("gpt-5.2")
+        .with_config(move |config| {
+            config.responses_format = responses_format;
+        });
     let test = builder.build_with_websocket_server(&server).await?;
 
-    test.submit_turn("non-lite turn").await?;
+    test.submit_turn("first turn").await?;
     test.codex
         .start_or_steer_turn(
             TurnInputRequest::user_input(vec![UserInput::Text {
-                text: "lite turn".into(),
+                text: "second turn".into(),
                 text_elements: Vec::new(),
             }])
             .with_thread_settings(ThreadSettingsOverrides {
@@ -206,20 +331,34 @@ async fn websocket_model_switch_to_responses_lite_omits_top_level_tools() -> Res
     assert_eq!(server.handshakes().len(), 1);
     let connection = server.single_connection();
     assert_eq!(connection.len(), 3);
-    let non_lite_turn = connection
-        .get(1)
-        .expect("missing non-lite turn request")
+    let warmup = connection
+        .first()
+        .expect("missing warmup request")
         .body_json();
-    let lite_turn = connection
+    let first_turn = connection
+        .get(1)
+        .expect("missing first turn request")
+        .body_json();
+    let second_turn = connection
         .get(2)
-        .expect("missing lite turn request")
+        .expect("missing second turn request")
         .body_json();
 
-    assert_eq!(non_lite_turn["model"].as_str(), Some("gpt-5.2"));
-    assert_eq!(lite_turn["model"].as_str(), Some("gpt-5.4"));
-    for (request, auto_review_required, disabled) in
-        [(&non_lite_turn, true, false), (&lite_turn, false, true)]
-    {
+    assert_eq!(warmup["generate"], false);
+    assert_eq!(
+        warmup["client_metadata"][WS_RESPONSES_LITE_METADATA].as_str(),
+        first_lite.then_some("true")
+    );
+    assert_eq!(first_turn["model"].as_str(), Some("gpt-5.2"));
+    assert_eq!(second_turn["model"].as_str(), Some("gpt-5.4"));
+    for (request, expected_lite, auto_review_required, disabled) in [
+        (&first_turn, first_lite, true, false),
+        (&second_turn, second_lite, false, true),
+    ] {
+        assert_eq!(
+            request["client_metadata"][WS_RESPONSES_LITE_METADATA].as_str(),
+            expected_lite.then_some("true")
+        );
         let metadata: Value = serde_json::from_str(
             request["client_metadata"]["x-codex-turn-metadata"]
                 .as_str()
@@ -230,25 +369,37 @@ async fn websocket_model_switch_to_responses_lite_omits_top_level_tools() -> Res
             auto_review_required
         );
         assert_eq!(metadata["node_repl_disabled"], disabled);
+        if expected_lite {
+            assert_eq!(request.get("tools"), None);
+        } else {
+            assert!(
+                request
+                    .get("tools")
+                    .and_then(Value::as_array)
+                    .is_some_and(|tools| !tools.is_empty())
+            );
+        }
     }
-    assert!(
-        non_lite_turn
-            .get("tools")
+    if first_lite {
+        assert!([&warmup, &first_turn].iter().any(|request| {
+            request["input"]
+                .as_array()
+                .is_some_and(|input| input.iter().any(|item| item["type"] == "additional_tools"))
+        }));
+    }
+    if second_lite {
+        let additional_tools = second_turn
+            .get("input")
             .and_then(Value::as_array)
-            .is_some_and(|tools| !tools.is_empty())
-    );
-    assert_eq!(lite_turn.get("previous_response_id"), None);
-    assert_eq!(lite_turn.get("tools"), None);
-    assert_eq!(lite_turn.get("instructions"), None);
-    let additional_tools = lite_turn
-        .get("input")
-        .and_then(Value::as_array)
-        .and_then(|input| input.first())
-        .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
-        .and_then(|item| item.get("tools"))
-        .and_then(Value::as_array)
-        .expect("lite turn should start with an additional_tools item");
-    assert!(!additional_tools.is_empty());
+            .and_then(|input| input.first())
+            .filter(|item| item.get("type").and_then(Value::as_str) == Some("additional_tools"))
+            .and_then(|item| item.get("tools"))
+            .and_then(Value::as_array)
+            .expect("lite turn should start with an additional_tools item");
+        assert!(!additional_tools.is_empty());
+    }
+    assert_eq!(second_turn.get("previous_response_id"), None);
+    assert_eq!(second_turn.get("instructions"), None);
 
     server.shutdown().await;
     Ok(())

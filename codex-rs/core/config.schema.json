@@ -4410,6 +4410,32 @@
       ],
       "type": "object"
     },
+    "ResponsesFormat": {
+      "description": "Selects the Responses request format independently of the selected model.",
+      "oneOf": [
+        {
+          "description": "Use the effective model catalog's format.",
+          "enum": [
+            "catalog"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Force Responses Lite for every model and provider.",
+          "enum": [
+            "lite"
+          ],
+          "type": "string"
+        },
+        {
+          "description": "Force full Responses for every model and provider.",
+          "enum": [
+            "full"
+          ],
+          "type": "string"
+        }
+      ]
+    },
     "ResumeCwdMode": {
       "description": "Working directory to use when resuming or forking a session.",
       "oneOf": [
@@ -8537,6 +8563,14 @@
       },
       "description": "Bounded, product-owned metadata attached to every Responses API request.",
       "type": "object"
+    },
+    "responses_format": {
+      "allOf": [
+        {
+          "$ref": "#/definitions/ResponsesFormat"
+        }
+      ],
+      "description": "Responses request format. Omission uses each effective model catalog default."
     },
     "sandbox_mode": {
       "allOf": [

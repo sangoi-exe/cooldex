@@ -108,6 +108,7 @@ use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::ForcedLoginMethod;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::ServiceTier;
@@ -676,6 +677,10 @@ pub struct Config {
     /// Effective service tier request id preference for new turns.
     /// `default` means the user explicitly selected standard routing.
     pub service_tier: Option<String>,
+
+    // Merge-safety anchor: the effective global format must be carried into every model lookup.
+    /// Global Responses request format applied to resolved model metadata.
+    pub responses_format: ResponsesFormat,
 
     // Merge-safety anchor: retired native Review has no model setting in runtime or typed configuration.
     /// Size of the context window for the model, in tokens.
@@ -1855,6 +1860,7 @@ impl Config {
 
     pub fn to_models_manager_config(&self) -> ModelsManagerConfig {
         ModelsManagerConfig {
+            responses_format: self.responses_format,
             model_context_window: self.model_context_window,
             model_auto_compact_token_limit: self.model_auto_compact_token_limit,
             tool_output_token_limit: self.tool_output_token_limit,
@@ -4831,6 +4837,7 @@ impl Config {
             daybreak_enabled: cfg.daybreak.unwrap_or(false),
             agent_role_daybreak: None,
             service_tier,
+            responses_format: cfg.responses_format.unwrap_or_default(),
             model_context_window: cfg.model_context_window,
             model_auto_compact_token_limit: cfg.model_auto_compact_token_limit,
             model_auto_compact_token_limit_scope: cfg

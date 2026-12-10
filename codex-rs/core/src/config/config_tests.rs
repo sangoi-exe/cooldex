@@ -219,6 +219,46 @@ async fn derive_legacy_sandbox_policy_for_test(
 }
 
 #[tokio::test]
+async fn load_config_resolves_responses_format() -> anyhow::Result<()> {
+    let codex_home = tempdir()?;
+    for (input, configured, effective) in [
+        ("", None, ResponsesFormat::Catalog),
+        (
+            "responses_format = \"catalog\"",
+            Some(ResponsesFormat::Catalog),
+            ResponsesFormat::Catalog,
+        ),
+        (
+            "responses_format = \"lite\"",
+            Some(ResponsesFormat::Lite),
+            ResponsesFormat::Lite,
+        ),
+        (
+            "responses_format = \"full\"",
+            Some(ResponsesFormat::Full),
+            ResponsesFormat::Full,
+        ),
+    ] {
+        let parsed: ConfigToml = toml::from_str(input)?;
+        assert_eq!(parsed.responses_format, configured);
+        let config = Config::load_from_base_config_with_overrides(
+            parsed,
+            ConfigOverrides::default(),
+            codex_home.abs(),
+        )
+        .await?;
+        assert_eq!(config.responses_format, effective);
+        assert_eq!(
+            config.to_models_manager_config().responses_format,
+            effective
+        );
+    }
+    assert!(toml::from_str::<ConfigToml>("responses_format = \"Lite\"").is_err());
+    assert!(toml::from_str::<ConfigToml>("responses_format = \"other\"").is_err());
+    Ok(())
+}
+
+#[tokio::test]
 async fn load_config_normalizes_relative_cwd_override() -> std::io::Result<()> {
     let expected_cwd = AbsolutePathBuf::relative_to_current_dir("nested")?;
     let codex_home = tempdir()?;

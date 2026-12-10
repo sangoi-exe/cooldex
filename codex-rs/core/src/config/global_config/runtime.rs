@@ -17,6 +17,7 @@ use codex_model_provider_info::OPENAI_PROVIDER_ID;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::config_types::SandboxMode;
 use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::config_types::Verbosity;
@@ -99,6 +100,7 @@ const ROOTS: &[&str] = &[
     "project_doc_max_bytes",
     "project_root_markers",
     "responses_api_metadata",
+    "responses_format",
     "sandbox_mode",
     "sandbox_workspace_write",
     "service_tier",
@@ -298,6 +300,10 @@ fn classify(candidate: &FixedOption) -> anyhow::Result<Policy> {
         ["project_doc_max_bytes"] => active(AGENTS_MD_MAX_BYTES)?,
         ["project_root_markers"] => active(codex_config::default_project_root_markers())?,
         ["responses_api_metadata"] => active(BTreeMap::<String, String>::new())?,
+        ["responses_format"] => commented(
+            ResponsesFormat::Catalog,
+            "Omission follows the effective model catalog; lite or full forces a format globally without implying provider support.",
+        )?,
         ["sandbox_mode"] => commented(
             SandboxMode::WorkspaceWrite,
             "Omission permits trust and requirements to choose permissions; named profiles are an alternative.",

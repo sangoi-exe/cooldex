@@ -30,6 +30,7 @@ fn schema_candidates_cover_fixed_global_paths_without_instance_entries() -> anyh
         &["tool_suggest", "discoverables"],
         &["tool_suggest", "disabled_tools"],
         &["responses_api_metadata"],
+        &["responses_format"],
         &["experimental_thread_store", "id"],
         &["shell_environment_policy", "set"],
         &["shell_environment_policy", "filters"],
@@ -107,6 +108,8 @@ fn complete_catalog_renders_current_defaults_without_instance_entries() -> anyho
     let config: ConfigToml = toml::from_str(&rendered)?;
 
     assert_eq!(config.responses_api_metadata, Some(Default::default()));
+    assert_eq!(config.responses_format, None);
+    assert!(rendered.contains("# responses_format = \"catalog\""));
     assert_eq!(
         config.shell_environment_policy.r#set,
         Some(Default::default())

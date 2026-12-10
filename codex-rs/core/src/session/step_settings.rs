@@ -12,6 +12,7 @@ use codex_protocol::config_types::ApprovalsReviewer;
 use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::config_types::SERVICE_TIER_DEFAULT_REQUEST_VALUE;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::openai_models::CatalogModel;
@@ -165,6 +166,8 @@ impl ResolvedStepSettings {
 /// instructions are not mistaken for explicit overrides.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ModelInfoOverrides {
+    // Merge-safety anchor: later step lookups must retain the effective global Responses format.
+    pub(crate) responses_format: ResponsesFormat,
     pub(crate) context_window: Option<i64>,
     pub(crate) auto_compact_token_limit: Option<i64>,
     pub(crate) tool_output_token_limit: Option<usize>,
@@ -174,6 +177,7 @@ pub(crate) struct ModelInfoOverrides {
 impl From<ModelsManagerConfig> for ModelInfoOverrides {
     fn from(config: ModelsManagerConfig) -> Self {
         Self {
+            responses_format: config.responses_format,
             context_window: config.model_context_window,
             auto_compact_token_limit: config.model_auto_compact_token_limit,
             tool_output_token_limit: config.tool_output_token_limit,
@@ -188,6 +192,7 @@ impl ModelInfoOverrides {
         personality: Option<Personality>,
     ) -> ModelsManagerConfig {
         ModelsManagerConfig {
+            responses_format: self.responses_format,
             model_context_window: self.context_window,
             model_auto_compact_token_limit: self.auto_compact_token_limit,
             tool_output_token_limit: self.tool_output_token_limit,
@@ -333,3 +338,80 @@ impl StepSettings {
 #[cfg(test)]
 #[path = "step_settings_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+mod responses_format_tests {
+    use super::*;
+    use crate::config::test_config;
+    use codex_models_manager::manager::StaticModelsManager;
+    use codex_models_manager::model_info::model_info_from_slug;
+    use codex_protocol::config_types::ModeKind;
+    use codex_protocol::config_types::Settings;
+    use codex_protocol::openai_models::ModelOrigin;
+    use codex_protocol::openai_models::ModelsResponse;
+
+    #[tokio::test]
+    async fn later_step_model_resolution_retains_global_responses_format() {
+        let base_config = test_config().await;
+        let full_model = model_info_from_slug("model-full");
+        let mut lite_model = model_info_from_slug("model-lite");
+        lite_model.use_responses_lite = true;
+        let manager = StaticModelsManager::new(
+            /*auth_manager*/ None,
+            ModelsResponse {
+                models: vec![full_model, lite_model],
+            },
+            ModelOrigin::Provider,
+        );
+        let settings = StepSettings {
+            collaboration_mode: CollaborationMode {
+                mode: ModeKind::Default,
+                settings: Settings {
+                    model: "model-full".to_string(),
+                    reasoning_effort: None,
+                    developer_instructions: None,
+                },
+            },
+            reasoning_summary: None,
+            service_tier: None,
+            personality: None,
+            approval_policy: base_config.permissions.approval_policy.clone(),
+            approvals_reviewer: base_config.approvals_reviewer,
+        };
+        let later_settings = settings
+            .apply(
+                &StepSettingsUpdate {
+                    model: Some("model-lite".to_string()),
+                    ..Default::default()
+                },
+                &ConfigRequirements::default(),
+            )
+            .expect("model update should be valid");
+
+        for (format, first_lite, later_lite) in [
+            (ResponsesFormat::Catalog, false, true),
+            (ResponsesFormat::Lite, true, true),
+            (ResponsesFormat::Full, false, false),
+        ] {
+            let mut config = base_config.clone();
+            config.responses_format = format;
+            let overrides = ModelInfoOverrides::from(config.to_models_manager_config());
+            assert_eq!(
+                settings
+                    .resolve_model_info(&manager, &overrides)
+                    .await
+                    .use_responses_lite,
+                first_lite,
+                "initial model with {format:?}"
+            );
+            assert_eq!(
+                later_settings
+                    .resolve_model_info(&manager, &overrides)
+                    .await
+                    .use_responses_lite,
+                later_lite,
+                "later model with {format:?}"
+            );
+        }
+    }
+}

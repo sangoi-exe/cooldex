@@ -120,6 +120,13 @@ async fn base_instructions_use_input_items(responses_lite: bool) -> Result<()> {
 
     test.submit_turn("hello").await?;
 
+    assert_eq!(
+        response_mock
+            .single_request()
+            .header(RESPONSES_LITE_HEADER)
+            .as_deref(),
+        responses_lite.then_some("true")
+    );
     let body = response_mock.single_request().body_json();
     assert!(body.get("instructions").is_none());
 
@@ -576,8 +583,18 @@ async fn assert_responses_lite_custom_provider_web_search(
     Ok(())
 }
 
+#[test_case::test_case("catalog", "gpt-5.6-sol", true, true; "catalog lite")]
+#[test_case::test_case("catalog", "gpt-5.4", false, false; "catalog full")]
+#[test_case::test_case("lite", "gpt-5.4", false, true; "forced lite")]
+#[test_case::test_case("full", "gpt-5.4", true, false; "forced full")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_lite_compact_request_uses_lite_transport_contract() -> Result<()> {
+// Merge-safety anchor: an explicit global Responses format overrides catalog metadata for both turns and compaction.
+async fn configured_responses_format_controls_turn_and_compaction(
+    responses_format: &'static str,
+    model: &'static str,
+    catalog_lite: bool,
+    expected_lite: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
@@ -593,7 +610,7 @@ async fn responses_lite_compact_request_uses_lite_transport_contract() -> Result
                     "type": "response.output_item.done",
                     "item": {
                         "type": "compaction",
-                        "encrypted_content": "RESPONSES_LITE_COMPACT_SUMMARY",
+                        "encrypted_content": "COMPACT_SUMMARY",
                     }
                 }),
                 responses::ev_completed("resp-compact"),
@@ -602,9 +619,21 @@ async fn responses_lite_compact_request_uses_lite_transport_contract() -> Result
     )
     .await;
 
-    let mut builder = test_codex().with_model_info_override("gpt-5.4", |model_info| {
-        model_info.use_responses_lite = true;
-    });
+    let mut builder = test_codex()
+        .with_pre_build_hook(move |home| {
+            std::fs::write(
+                home.join("config.toml"),
+                format!("responses_format = \"{responses_format}\"\n"),
+            )
+            .expect("seed config.toml");
+        })
+        .with_model_info_override(model, move |model_info| {
+            model_info.use_responses_lite = catalog_lite;
+            model_info.tool_mode = Some(ToolMode::CodeMode);
+        })
+        .with_config(|config| {
+            config.base_instructions = Some("test instructions".to_string());
+        });
     let test = builder.build(&server).await?;
 
     test.submit_turn("Compact this conversation").await?;
@@ -616,153 +645,35 @@ async fn responses_lite_compact_request_uses_lite_transport_contract() -> Result
 
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 2);
-    let compact_request = &requests[1];
-    assert_eq!(compact_request.path(), "/v1/responses");
-    assert_eq!(
-        compact_request.inputs_of_type("compaction_trigger").len(),
-        1
-    );
-    assert_eq!(
-        compact_request.header(RESPONSES_LITE_HEADER).as_deref(),
-        Some("true")
-    );
-    let compact_body = compact_request.body_json();
-    assert_eq!(
-        compact_body
-            .get("reasoning")
-            .and_then(|reasoning| reasoning.get("context"))
-            .and_then(Value::as_str),
-        Some("all_turns")
-    );
-    assert_eq!(
-        compact_body.get("parallel_tool_calls"),
-        Some(&Value::Bool(false))
-    );
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Merge-safety anchor: the GPT-5.6 family uses full Responses transport even when catalog metadata enables Lite.
-async fn gpt_5_6_family_uses_full_responses_for_turn_and_compaction() -> Result<()> {
-    skip_if_no_network!(Ok(()));
-
-    for model in ["gpt-5.6-sol", "gpt-5.6-terra", "gpt-5.6-luna"] {
-        let server = responses::start_mock_server().await;
-        let response_mock = responses::mount_sse_sequence(
-            &server,
-            vec![
-                responses::sse(vec![
-                    responses::ev_response_created("resp-1"),
-                    responses::ev_completed("resp-1"),
-                ]),
-                responses::sse(vec![
-                    serde_json::json!({
-                        "type": "response.output_item.done",
-                        "item": {
-                            "type": "compaction",
-                            "encrypted_content": "GPT_5_6_COMPACT_SUMMARY",
-                        }
-                    }),
-                    responses::ev_completed("resp-compact"),
-                ]),
-            ],
-        )
-        .await;
-
-        let mut builder = test_codex()
-            .with_model_info_override(model, |model_info| {
-                model_info.use_responses_lite = true;
-            })
-            .with_config(|config| {
-                config.base_instructions = Some("test instructions".to_string());
-            });
-        let test = builder.build(&server).await?;
-
-        let prompt = format!("Compact this {model} conversation");
-        test.submit_turn(&prompt).await?;
-        test.codex.submit(Op::Compact).await?;
-        wait_for_event(&test.codex, |event| {
-            matches!(event, EventMsg::TurnComplete(_))
-        })
-        .await;
-
-        let requests = response_mock.requests();
-        assert_eq!(requests.len(), 2);
-        let turn_request = &requests[0];
-        let compact_request = &requests[1];
-        let actual = [turn_request, compact_request].map(|request| {
-            let body = request.body_json();
-            assert!(body.get("instructions").is_none());
-            let input = body["input"].as_array().expect("Responses request input");
-            assert!(
-                input[0]["id"]
-                    .as_str()
-                    .is_some_and(|id| id.starts_with("msg_"))
-            );
-            serde_json::json!({
-                "lite_header": request.header(RESPONSES_LITE_HEADER),
-                "instructions": body.get("instructions").cloned().unwrap_or(Value::Null),
-                "base_instructions_input": responses::strip_response_item_ids_from_json(input[0].clone()),
-                "has_top_level_tools": body
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .is_some_and(|tools| !tools.is_empty()),
-                "has_additional_tools_input": body
-                    .get("input")
-                    .and_then(Value::as_array)
-                    .is_some_and(|input| {
-                        input.iter().any(|item| {
-                            item.get("type").and_then(Value::as_str) == Some("additional_tools")
-                        })
-                    }),
-                "parallel_tool_calls": body
-                    .get("parallel_tool_calls")
-                    .cloned()
-                    .unwrap_or(Value::Null),
-                "reasoning_context": body
-                    .get("reasoning")
-                    .and_then(|reasoning| reasoning.get("context"))
-                    .cloned()
-                    .unwrap_or(Value::Null),
-            })
-        });
-        let expected = [
-            serde_json::json!({
-                "lite_header": null,
-                "instructions": null,
-                "base_instructions_input": {
-                    "type": "message",
-                    "role": "developer",
-                    "content": [{"type": "input_text", "text": "test instructions"}],
-                    "internal_chat_message_metadata_passthrough": {
-                        "content_item_kinds": ["model.base_instructions"],
-                    },
-                },
-                "has_top_level_tools": true,
-                "has_additional_tools_input": false,
-                "parallel_tool_calls": true,
-                "reasoning_context": null,
-            }),
-            serde_json::json!({
-                "lite_header": null,
-                "instructions": null,
-                "base_instructions_input": {
-                    "type": "message",
-                    "role": "developer",
-                    "content": [{"type": "input_text", "text": "test instructions"}],
-                    "internal_chat_message_metadata_passthrough": {
-                        "content_item_kinds": ["model.base_instructions"],
-                    },
-                },
-                "has_top_level_tools": true,
-                "has_additional_tools_input": false,
-                "parallel_tool_calls": true,
-                "reasoning_context": null,
-            }),
-        ];
-
-        assert_eq!((model, actual), (model, expected));
+    assert_eq!(requests[1].inputs_of_type("compaction_trigger").len(), 1);
+    for request in &requests {
+        assert_eq!(request.path(), "/v1/responses");
+        assert_eq!(
+            request.header(RESPONSES_LITE_HEADER).as_deref(),
+            expected_lite.then_some("true")
+        );
+        let body = request.body_json();
+        assert_eq!(body["model"], model);
+        assert!(body.get("instructions").is_none());
+        let input = body["input"].as_array().expect("Responses request input");
+        assert!(input.iter().any(|item| {
+            item["role"] == "developer" && item["content"][0]["text"] == "test instructions"
+        }));
+        assert_eq!(
+            body.get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|tools| !tools.is_empty()),
+            !expected_lite
+        );
+        assert_eq!(
+            input.iter().any(|item| item["type"] == "additional_tools"),
+            expected_lite
+        );
+        assert_eq!(body["parallel_tool_calls"], !expected_lite);
+        assert_eq!(
+            body["reasoning"].get("context").and_then(Value::as_str),
+            expected_lite.then_some("all_turns")
+        );
     }
 
     Ok(())

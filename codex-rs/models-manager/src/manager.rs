@@ -1141,21 +1141,11 @@ fn construct_model_info(
     remote: Option<CatalogModel>,
     config: &ModelsManagerConfig,
 ) -> CatalogModel {
-    let is_catalog_match = remote.is_some();
     let mut resolved = remote.unwrap_or_else(|| CatalogModel {
         model: model_info::model_info_from_slug(model).into(),
         origin: ModelOrigin::Synthetic,
     });
     let mut metadata = Arc::unwrap_or_clone(resolved.model);
-    // Merge-safety anchor: catalog-resolved GPT-6 Astra, GPT-6.1 Sol and GPT-5.6 Sol/Terra/Luna disable Responses Lite; unrelated models retain catalog-driven behavior.
-    if is_catalog_match
-        && matches!(
-            metadata.slug.as_str(),
-            "gpt-6-astra" | "gpt-6.1-sol" | "gpt-5.6-sol" | "gpt-5.6-terra" | "gpt-5.6-luna"
-        )
-    {
-        metadata.use_responses_lite = false;
-    }
     metadata.slug = model.to_owned();
     resolved.model = model_info::with_config_overrides(metadata, config).into();
     resolved

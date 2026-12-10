@@ -54,6 +54,23 @@ pub enum AutoCompactTokenLimitScope {
     BodyAfterPrefix,
 }
 
+// Merge-safety anchor: the Responses format setting is global rather than tied to a model or provider.
+/// Selects the Responses request format independently of the selected model.
+#[derive(
+    Debug, Serialize, Deserialize, Default, Clone, Copy, PartialEq, Eq, Display, JsonSchema, TS,
+)]
+#[serde(rename_all = "lowercase")]
+#[strum(serialize_all = "lowercase")]
+pub enum ResponsesFormat {
+    /// Use the effective model catalog's format.
+    #[default]
+    Catalog,
+    /// Force Responses Lite for every model and provider.
+    Lite,
+    /// Force full Responses for every model and provider.
+    Full,
+}
+
 /// A summary of the reasoning performed by the model. This can be useful for
 /// debugging and understanding the model's reasoning process.
 /// See https://platform.openai.com/docs/guides/reasoning?api-mode=responses#reasoning-summaries

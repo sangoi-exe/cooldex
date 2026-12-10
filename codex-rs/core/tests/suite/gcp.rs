@@ -6,6 +6,7 @@ use codex_features::Feature;
 use codex_model_provider_info::GCP_PROVIDER_ID;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::config_types::ReasoningSummary;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
@@ -232,6 +233,81 @@ async fn vertex_requests_use_command_auth_with_namespaces_and_tool_search(
             .any(|tool| tool.get("name").and_then(Value::as_str) == Some("exec_command")),
         "Vertex request should preserve the exec_command function tool: {tools:?}"
     );
+
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn vertex_forced_lite_overrides_normalized_catalog() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let server = responses::start_mock_server().await;
+    let response = responses::mount_sse_once(
+        &server,
+        responses::sse(vec![
+            responses::ev_response_created("resp-1"),
+            responses::ev_completed("resp-1"),
+        ]),
+    )
+    .await;
+    let auth_fixture = ProviderAuthCommandFixture::fixed_token("vertex-access-token")?;
+    let mut provider = ModelProviderInfo::create_gcp_provider();
+    provider.base_url = Some(format!(
+        "{}/v1/projects/example-project/locations/global/publishers/openai/v1",
+        server.uri()
+    ));
+    provider.auth = Some(auth_fixture.auth());
+    let test = test_codex()
+        .with_model_info_override("gpt-6.1-sol", |model| {
+            model.use_responses_lite = true;
+        })
+        .with_config(move |config| {
+            config.model_provider_id = GCP_PROVIDER_ID.to_string();
+            config.model_provider = provider;
+            config.responses_format = ResponsesFormat::Lite;
+        })
+        .build_with_auto_env(&server)
+        .await?;
+
+    let configured_model = test
+        .config
+        .model_catalog
+        .as_ref()
+        .and_then(|catalog| {
+            catalog
+                .models
+                .iter()
+                .find(|model| model.slug == "gpt-6.1-sol")
+        })
+        .context("configured catalog model")?;
+    assert!(configured_model.use_responses_lite);
+    let mut catalog_config = test.config.to_models_manager_config();
+    catalog_config.responses_format = ResponsesFormat::Catalog;
+    let catalog_model = test
+        .thread_manager
+        .get_models_manager()
+        .get_model_info("gpt-6.1-sol", &catalog_config)
+        .await;
+    assert!(!catalog_model.use_responses_lite);
+
+    test.submit_turn("say hello").await?;
+    let request = response.single_request();
+    assert_eq!(
+        request.path(),
+        "/v1/projects/example-project/locations/global/publishers/openai/v1/responses"
+    );
+    assert_eq!(
+        request
+            .header("x-openai-internal-codex-responses-lite")
+            .as_deref(),
+        Some("true")
+    );
+    let body = request.body_json();
+    assert_eq!(body["model"], "gpt-6.1-sol");
+    assert!(body.get("tools").is_none());
+    assert!(!request.inputs_of_type("additional_tools").is_empty());
+    assert_eq!(body["reasoning"]["context"], "all_turns");
+    assert_eq!(body["parallel_tool_calls"], false);
 
     Ok(())
 }
