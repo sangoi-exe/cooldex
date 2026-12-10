@@ -10,6 +10,7 @@ use codex_api::AuthError;
 use codex_api::AuthHeadersFuture;
 use codex_api::AuthProvider;
 use codex_api::SharedAuthProvider;
+use codex_api::X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER;
 use codex_features::RuntimeAuthMode;
 use codex_http_client::CHATGPT_ACCOUNT_ID_HEADER;
 use codex_http_client::HttpClientFactory;
@@ -179,7 +180,10 @@ struct HeaderAuthProvider {
 
 impl AuthProvider for HeaderAuthProvider {
     fn add_auth_headers(&self, headers: &mut HeaderMap) -> Result<(), AuthError> {
-        headers.extend(self.auth.headers().clone());
+        // Merge-safety anchor: external auth cannot override the request-owned Responses dialect.
+        let mut auth_headers = self.auth.headers().clone();
+        auth_headers.remove(X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER);
+        headers.extend(auth_headers);
         Ok(())
     }
 }

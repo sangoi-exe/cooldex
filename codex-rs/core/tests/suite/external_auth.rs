@@ -9,6 +9,7 @@ use codex_model_provider_info::AwsAuthRefreshConfig;
 use codex_model_provider_info::AwsCredentialExportConfig;
 use codex_model_provider_info::ModelProviderAwsAuthInfo;
 use codex_model_provider_info::ModelProviderInfo;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::protocol::AuthRecoveryEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::user_input::UserInput;
@@ -80,8 +81,16 @@ fn external_chatgpt_auth(access_token: &str) -> std::io::Result<CodexAuth> {
     CodexAuth::from_external_chatgpt_tokens(access_token, CHATGPT_ACCOUNT_ID, Some("enterprise"))
 }
 
+#[test_case::test_case(ResponsesFormat::Full, "true", None, None; "full")]
+#[test_case::test_case(ResponsesFormat::Lite, "false", Some("true"), Some("all_turns"); "lite")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn header_auth_is_attached_to_responses_requests() -> anyhow::Result<()> {
+// Merge-safety anchor: external auth cannot override the request-owned Responses dialect.
+async fn header_auth_is_attached_to_responses_requests(
+    format: ResponsesFormat,
+    auth_format: &'static str,
+    expected_header: Option<&str>,
+    expected_reasoning_context: Option<&str>,
+) -> anyhow::Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -97,7 +106,13 @@ async fn header_auth_is_attached_to_responses_requests() -> anyhow::Result<()> {
         HeaderValue::from_static("account-123"),
     );
     headers.insert("x-external-auth", HeaderValue::from_static("enabled"));
-    let mut builder = test_codex().with_auth(CodexAuth::Headers(AuthHeaders::new(headers)));
+    headers.insert(
+        "x-openai-internal-codex-responses-lite",
+        HeaderValue::from_static(auth_format),
+    );
+    let mut builder = test_codex()
+        .with_auth(CodexAuth::Headers(AuthHeaders::new(headers)))
+        .with_config(move |config| config.responses_format = format);
     let test = builder.build_with_auto_env(&server).await?;
 
     test.submit_turn("hello").await?;
@@ -114,6 +129,19 @@ async fn header_auth_is_attached_to_responses_requests() -> anyhow::Result<()> {
     assert_eq!(
         request.header("chatgpt-account-id").as_deref(),
         Some("account-123")
+    );
+    assert_eq!(
+        request
+            .header("x-openai-internal-codex-responses-lite")
+            .as_deref(),
+        expected_header
+    );
+    let body = request.body_json();
+    assert_eq!(
+        body["reasoning"]
+            .get("context")
+            .and_then(|value| value.as_str()),
+        expected_reasoning_context
     );
     Ok(())
 }

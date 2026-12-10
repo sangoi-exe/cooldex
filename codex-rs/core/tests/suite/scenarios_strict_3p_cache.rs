@@ -130,7 +130,7 @@ text(JSON.stringify(results));"#;
     let requests = mock.requests();
     // Each of four turns needs two requests: one calls exec, the next includes its output.
     assert_eq!(requests.len(), 8);
-    // Merge-safety anchor: named Astra keeps a full-Responses eager catalog stable while exec observes the live MCP registry.
+    // Merge-safety anchor: this fixture pins Full so the eager catalog stays stable while exec observes the live MCP registry.
     let catalog = requests[0].body_json()["tools"].clone();
     assert!(
         !catalog

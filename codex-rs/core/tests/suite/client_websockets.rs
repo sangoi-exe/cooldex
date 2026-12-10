@@ -14,6 +14,7 @@ use codex_core::test_support::with_parent_turn;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_features::Feature;
 use codex_http_client::OutboundProxyPolicy;
+use codex_login::AuthHeaders;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
 use codex_login::auth::AgentIdentityAuthPolicy;
@@ -68,6 +69,9 @@ use core_test_support::test_codex::test_codex;
 use core_test_support::tracing::install_test_tracing;
 use core_test_support::wait_for_event;
 use futures::StreamExt;
+use http::HeaderMap;
+use http::HeaderValue;
+use http::header::AUTHORIZATION;
 use opentelemetry_sdk::metrics::InMemoryMetricExporter;
 use opentelemetry_sdk::metrics::data::ResourceMetrics;
 use pretty_assertions::assert_eq;
@@ -1194,9 +1198,11 @@ async fn responses_websocket_reconnects_after_account_switch() {
     }
 }
 
+#[test_case::test_case(false; "provider defaults")]
+#[test_case::test_case(true; "external auth")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Merge-safety anchor: provider defaults cannot impose a Responses dialect on a shared WebSocket connection.
-async fn responses_websocket_sends_responses_lite_metadata_per_request() {
+// Merge-safety anchor: provider defaults and external auth cannot impose a Responses dialect on a shared WebSocket connection.
+async fn responses_websocket_sends_responses_lite_metadata_per_request(external_auth: bool) {
     skip_if_no_network!();
 
     let server = start_websocket_server(vec![vec![
@@ -1207,22 +1213,38 @@ async fn responses_websocket_sends_responses_lite_metadata_per_request() {
     .await;
 
     let mut provider = websocket_provider(&server);
-    provider.http_headers = Some(std::collections::HashMap::from([
-        (
-            "X-OpenAI-Internal-Codex-Responses-Lite".into(),
-            "true".into(),
-        ),
+    let mut provider_headers = std::collections::HashMap::from([
         ("X-Test-Unrelated".into(), "retained".into()),
         (
             "X-Codex-Exclude-Stream-Fields".into(),
             "custom.field".into(),
         ),
-    ]));
-    let harness = websocket_harness_with_provider_options(
+    ]);
+    let auth = if external_auth {
+        provider.requires_openai_auth = true;
+        let mut headers = HeaderMap::new();
+        headers.insert(AUTHORIZATION, HeaderValue::from_static("Bearer external"));
+        headers.insert(
+            "chatgpt-account-id",
+            HeaderValue::from_static("account-123"),
+        );
+        headers.insert("x-external-auth", HeaderValue::from_static("enabled"));
+        headers.insert(RESPONSES_LITE_HEADER, HeaderValue::from_static("true"));
+        Some(CodexAuth::Headers(AuthHeaders::new(headers)))
+    } else {
+        provider_headers.insert(
+            "X-OpenAI-Internal-Codex-Responses-Lite".into(),
+            "true".into(),
+        );
+        None
+    };
+    provider.http_headers = Some(provider_headers);
+    let harness = websocket_harness_with_provider_options_and_auth(
         provider,
         /*runtime_metrics_enabled*/ false,
         /*concurrent_reasoning_summaries_enabled*/ false,
         /*enabled_features*/ &[],
+        auth,
     )
     .await;
     let normal_model_info = harness.model_info.clone();
@@ -1257,6 +1279,18 @@ async fn responses_websocket_sends_responses_lite_metadata_per_request() {
 
     let handshake = server.single_handshake();
     assert_eq!(handshake.header(RESPONSES_LITE_HEADER), None);
+    assert_eq!(
+        handshake.header("authorization").as_deref(),
+        external_auth.then_some("Bearer external")
+    );
+    assert_eq!(
+        handshake.header("chatgpt-account-id").as_deref(),
+        external_auth.then_some("account-123")
+    );
+    assert_eq!(
+        handshake.header("x-external-auth").as_deref(),
+        external_auth.then_some("enabled")
+    );
     assert_eq!(
         handshake.header("x-test-unrelated").as_deref(),
         Some("retained")

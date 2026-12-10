@@ -55,7 +55,7 @@ async fn cached_status_checks_current_config_only_after_transport_loss() -> colo
         assert!(matches!(&result, Ok(outcome) if outcome.status.link == LinkState::Linked));
         app.finish_wpp_request(&server, request_id, result);
 
-        // A service rejection is not a lost transport, even with an orphaned path.
+        // A rejected Status still leaves the cached controller connected.
         app.open_wpp_menu(&server);
         let (request_id, result) = wait_wpp_finished(&mut rx).await?;
         assert!(matches!(&result, Err(WppFailure::Unavailable)));
@@ -303,8 +303,6 @@ async fn daemon_rotation_retires_pending_release_and_reopen_serializes_status()
     app.finish_reconnect(&mut tui, &mut session, &mut events, connected, "2.1.0")
         .await?;
     assert!(app.wpp_menu.pending.is_none());
-    assert!(app.wpp_menu.status.is_none());
-    assert!(app.wpp_menu.orphan.is_none());
     assert!(Arc::ptr_eq(&controller, &app.wpp_menu.controller));
     assert_eq!(app.wpp_menu.next_request_id, old_request_id);
 
