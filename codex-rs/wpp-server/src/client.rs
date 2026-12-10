@@ -167,7 +167,9 @@ async fn run_client(
 }
 
 mod control;
+mod orphan;
 pub use control::Controller;
+pub use orphan::OrphanSocket;
 
 #[derive(Clone)]
 pub(crate) struct RuntimePaths {
@@ -231,6 +233,18 @@ impl RuntimePaths {
             Err(std::fs::TryLockError::Error(error)) => {
                 Err(error).context("cannot lock WhatsApp startup lock")
             }
+        }
+    }
+
+    async fn lock_until(&self, deadline: Instant) -> anyhow::Result<File> {
+        loop {
+            if let Some(lock) = self.try_lock()? {
+                return Ok(lock);
+            }
+            if Instant::now() >= deadline {
+                bail!("timed out waiting for the WhatsApp startup lock");
+            }
+            tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
         }
     }
 }
@@ -299,15 +313,7 @@ fn start_service(
 async fn connect_or_start(executable: &Path, codex_home: &Path) -> anyhow::Result<Connection> {
     let paths = RuntimePaths::prepare(executable, codex_home)?;
     let deadline = Instant::now() + STARTUP_TIMEOUT;
-    let lock = loop {
-        if let Some(lock) = paths.try_lock()? {
-            break lock;
-        }
-        if Instant::now() >= deadline {
-            bail!("timed out waiting for the WhatsApp startup lock");
-        }
-        tokio::time::sleep(STARTUP_POLL_INTERVAL).await;
-    };
+    let lock = paths.lock_until(deadline).await?;
 
     let stream = match UnixStream::connect(&paths.socket).await {
         Ok(stream) => stream,

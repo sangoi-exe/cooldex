@@ -14,6 +14,7 @@ use crate::app_server_session::AppServerConnectionKind;
 use codex_wpp_server::ChannelStatus;
 use codex_wpp_server::Controller;
 use codex_wpp_server::LinkState;
+use codex_wpp_server::OrphanSocket;
 use codex_wpp_server::SettingChange;
 use ratatui::buffer::Buffer;
 use ratatui::widgets::Paragraph;
@@ -25,6 +26,7 @@ const WPP_VIEW_ID: &str = "wpp-personal-channel";
 pub(super) struct WppMenuState {
     controller: Arc<Mutex<Option<WppConnection>>>,
     status: Option<ChannelStatus>,
+    orphan: Option<(u64, crate::backend_id::BackendId, OrphanSocket)>,
     next_request_id: u64,
     pending: Option<(u64, crate::backend_id::BackendId)>,
 }
@@ -37,6 +39,7 @@ struct WppConnection {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WppAction {
+    ReleaseSocket(u64),
     Pair(u64),
     ConfirmLogout(u64),
     Logout(u64),
@@ -44,9 +47,10 @@ pub(crate) enum WppAction {
     SetSubagents(bool),
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Debug)]
 enum WppRequest {
     Status,
+    ReleaseSocket(OrphanSocket),
     Pair(u64),
     Logout(u64),
     Set(SettingChange),
@@ -58,7 +62,7 @@ pub(crate) struct WppOutcome {
     pairing_open_requested: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub(crate) enum WppFailure {
     Unconfigured,
     InvalidConfig,
@@ -67,6 +71,7 @@ pub(crate) enum WppFailure {
     BrowserUnavailable,
     OpenRequestedStatusUnknown,
     LocalIdentity,
+    OrphanSocket(OrphanSocket),
 }
 
 struct WppHeader(Vec<Line<'static>>);
@@ -107,6 +112,26 @@ fn failure_message(failure: WppFailure) -> &'static str {
         WppFailure::LocalIdentity => {
             "Não foi possível confirmar a pasta local do servidor. Gerencie o canal no próprio host."
         }
+        WppFailure::OrphanSocket(_) => "Socket órfão detectado",
+    }
+}
+
+fn orphan_menu_params(request_id: u64) -> SelectionViewParams {
+    SelectionViewParams {
+        view_id: Some(WPP_VIEW_ID),
+        allow_input_when_disconnected: true,
+        header: Box::new(WppHeader(vec![
+            Line::from("WhatsApp pessoal".bold()),
+            Line::from("Socket órfão detectado"),
+        ])),
+        items: vec![SelectionItem {
+            name: "Liberar socket e reconectar".to_string(),
+            actions: vec![Box::new(move |tx| {
+                tx.send(AppEvent::WppAction(WppAction::ReleaseSocket(request_id)))
+            })],
+            ..Default::default()
+        }],
+        ..SelectionViewParams::picker()
     }
 }
 
@@ -243,6 +268,7 @@ impl App {
     }
 
     pub(super) fn open_wpp_menu(&mut self, app_server: &AppServerSession) {
+        self.wpp_menu.orphan = None;
         // Always show the menu first; opening it never opens the pairing page.
         self.chat_widget
             .show_selection_view(wpp_menu_params(None, Some("Verificando o canal...")));
@@ -276,6 +302,24 @@ impl App {
             return;
         }
         if self.wpp_menu.pending.is_some() {
+            return;
+        }
+        if let WppAction::ReleaseSocket(request_id) = action {
+            if let Some((id, backend, orphan)) = self.wpp_menu.orphan.take()
+                && id == request_id
+                && backend == app_server.backend_id()
+            {
+                self.begin_wpp_request(
+                    WppRequest::ReleaseSocket(orphan),
+                    server_home,
+                    app_server.backend_id(),
+                );
+            } else {
+                self.replace_wpp_menu(
+                    None,
+                    Some("O estado do socket mudou. Reabra /wpp para verificar."),
+                );
+            }
             return;
         }
         let Some(status) = self.wpp_menu.status else {
@@ -345,6 +389,7 @@ impl App {
         let request_id = self.wpp_menu.next_request_id;
         self.wpp_menu.pending = Some((request_id, backend_id));
         self.wpp_menu.status = None;
+        self.wpp_menu.orphan = None;
         self.replace_wpp_menu(None, Some("Aguarde..."));
         let controller = Arc::clone(&self.wpp_menu.controller);
         let tx = self.app_event_tx.clone();
@@ -371,15 +416,24 @@ impl App {
         if pending_backend != app_server.backend_id() || self.wpp_server_home(app_server).is_none()
         {
             self.wpp_menu.status = None;
+            self.wpp_menu.orphan = None;
             self.replace_wpp_menu(None, Some("Não foi possível confirmar este servidor e a pasta local do Codex. Gerencie o canal no próprio host."));
             return;
         }
         match result {
             Ok(outcome) => {
+                self.wpp_menu.orphan = None;
                 self.wpp_menu.status = Some(outcome.status);
                 self.replace_wpp_menu(Some(outcome.status), outcome.pairing_open_requested.then_some("A abertura da página no navegador foi solicitada. Conclua o vínculo no navegador e reabra /wpp para atualizar."));
             }
+            Err(WppFailure::OrphanSocket(orphan)) => {
+                self.wpp_menu.status = None;
+                self.wpp_menu.orphan = Some((request_id, pending_backend, orphan));
+                self.chat_widget
+                    .replace_selection_view_if_present(WPP_VIEW_ID, orphan_menu_params(request_id));
+            }
             Err(failure) => {
+                self.wpp_menu.orphan = None;
                 self.wpp_menu.status = None;
                 self.replace_wpp_menu(None, Some(failure_message(failure)));
             }
@@ -426,8 +480,10 @@ async fn perform_wpp_request(
     {
         return Err(WppFailure::LocalIdentity);
     }
-    if slot.is_none() {
-        if !matches!(request, WppRequest::Status) {
+    let is_recovery = matches!(&request, WppRequest::ReleaseSocket(_));
+    let is_status = matches!(&request, WppRequest::Status);
+    let request = if slot.is_none() {
+        if !matches!(&request, WppRequest::Status | WppRequest::ReleaseSocket(_)) {
             return Err(WppFailure::ActionUncertain);
         }
         let config_home = home.clone();
@@ -441,15 +497,28 @@ async fn perform_wpp_request(
             Ok(None) => return Err(WppFailure::Unconfigured),
             Err(_) => return Err(WppFailure::InvalidConfig),
         }
-        let controller = Controller::connect(&executable, &home)
-            .await
-            .map_err(|_| WppFailure::Unavailable)?;
+        let controller = match request {
+            WppRequest::Status => match Controller::connect(&executable, &home).await {
+                Ok(controller) => controller,
+                Err(_) => return Err(inspect_orphan(&executable, &home).await),
+            },
+            WppRequest::ReleaseSocket(orphan) => orphan
+                .reconnect(&executable, &home)
+                .await
+                .map_err(|_| WppFailure::Unavailable)?,
+            _ => unreachable!("only status or recovery can connect"),
+        };
         *slot = Some(WppConnection {
-            home,
-            executable,
+            home: home.clone(),
+            executable: executable.clone(),
             controller,
         });
-    }
+        WppRequest::Status
+    } else if is_recovery {
+        return Err(WppFailure::ActionUncertain);
+    } else {
+        request
+    };
     let control = &mut slot
         .as_mut()
         .expect("controller was just connected")
@@ -477,7 +546,17 @@ async fn perform_wpp_request(
         // A transport error may follow an applied operation. Never reconnect or replay it automatically.
         *slot = None;
     }
+    if is_status && result.is_err() {
+        return Err(inspect_orphan(&executable, &home).await);
+    }
     result
+}
+
+async fn inspect_orphan(executable: &Path, home: &Path) -> WppFailure {
+    match OrphanSocket::inspect(executable, home).await {
+        Ok(Some(orphan)) => WppFailure::OrphanSocket(orphan),
+        Ok(None) | Err(_) => WppFailure::Unavailable,
+    }
 }
 
 async fn same_home(local: &Path, server: &Path) -> bool {
@@ -536,6 +615,7 @@ where
         pairing_open_requested: false,
     };
     match request {
+        WppRequest::ReleaseSocket(_) => unreachable!("recovery connects before control dispatch"),
         WppRequest::Status => control
             .status()
             .await

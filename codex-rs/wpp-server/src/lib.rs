@@ -12,6 +12,8 @@ pub use client::Client;
 #[cfg(target_os = "linux")]
 pub use client::Controller;
 #[cfg(target_os = "linux")]
+pub use client::OrphanSocket;
+#[cfg(target_os = "linux")]
 pub use protocol::Answer;
 #[cfg(target_os = "linux")]
 pub use protocol::ChannelSettings;

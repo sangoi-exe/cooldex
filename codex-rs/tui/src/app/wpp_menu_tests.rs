@@ -4,6 +4,7 @@ use crate::chatwidget::tests::helpers::render_bottom_popup;
 use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
 use codex_wpp_server::ChannelSettings;
 use crossterm::event::KeyCode;
+use std::os::unix::fs::PermissionsExt;
 use std::sync::atomic::AtomicUsize;
 use std::sync::atomic::Ordering;
 
@@ -98,6 +99,154 @@ async fn embedded_menu_first_and_stale_logout_never_starts_control() -> color_ey
         failure_message(WppFailure::OpenRequestedStatusUnknown).contains("não pôde ser confirmado")
     );
     assert!(!popup.contains("Página aberta"));
+    Ok(())
+}
+
+fn isolated_wpp_menu_fixture(home: &Path) -> color_eyre::Result<(PathBuf, PathBuf)> {
+    let executable = home.join("test-codex");
+    let whatsapp = home.join("whatsapp");
+    let runtime = whatsapp.join("runtime");
+    let lane = runtime.join("source");
+    for directory in [&whatsapp, &runtime, &lane] {
+        std::fs::create_dir(directory)?;
+        std::fs::set_permissions(directory, std::fs::Permissions::from_mode(0o700))?;
+    }
+    std::fs::write(
+        home.join("config.toml"),
+        "[whatsapp]\ntarget_number = \"15551234567\"\nchromium_path = \"/missing-chromium\"\n",
+    )?;
+    Ok((executable, lane.join("service.sock")))
+}
+
+#[tokio::test]
+async fn orphan_menu_waits_for_selection_then_starts_and_displays_real_status()
+-> color_eyre::Result<()> {
+    let home = tempfile::tempdir()?;
+    let (executable, socket) = isolated_wpp_menu_fixture(home.path())?;
+    std::fs::write(
+        &executable,
+        r##"#!/usr/bin/env python3
+import json, os, socket, sys
+from pathlib import Path
+assert sys.argv[1:] == ['wpp-server']
+home = Path(os.environ['CODEX_HOME'])
+with (home / 'starts').open('a') as log:
+    print('start', file=log)
+with socket.socket(socket.AF_UNIX) as listener:
+    listener.bind(str(home / 'whatsapp/runtime/source/service.sock'))
+    os.chmod(home / 'whatsapp/runtime/source/service.sock', 0o600)
+    listener.listen(1)
+    connection, _ = listener.accept()
+    with connection:
+        connection.sendall(b'{"type":"ready"}\n')
+        with connection.makefile('rb') as incoming:
+            for line in incoming:
+                with (home / 'requests').open('ab') as log:
+                    log.write(line)
+                assert json.loads(line) == {'type': 'control', 'data': 'Status'}
+                connection.sendall(b'{"type":"control","data":{"Status":{"Ok":{"settings":{"enabled":false,"include_subagent_messages":true},"link":"Linked","revision":91}}}}\n')
+(home / 'stopped').touch()
+"##,
+    )?;
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))?;
+    let stale = tokio::net::UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    drop(stale);
+
+    let mut app = make_test_app().await;
+    app.config.codex_home = AbsolutePathBuf::from_absolute_path(home.path())?;
+    app.daemon_cli_executable = Some(AbsolutePathBuf::from_absolute_path(&executable)?);
+    let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let (chat, sender, mut rx, _) = make_chatwidget_manual_with_sender().await;
+    app.chat_widget = chat;
+    app.app_event_tx = sender;
+    app.open_wpp_menu(&server);
+    let (request_id, result) = wait_wpp_finished(&mut rx).await?;
+    assert!(matches!(&result, Err(WppFailure::OrphanSocket(_))));
+    app.finish_wpp_request(&server, request_id, result);
+    let popup = render_bottom_popup(&app.chat_widget, 100);
+    assert!(popup.contains("Socket órfão detectado"));
+    assert!(popup.contains("Liberar socket e reconectar"));
+    assert!(socket.exists());
+    assert!(!home.path().join("starts").exists());
+    assert!(rx.try_recv().is_err());
+
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    let action = match rx.try_recv()? {
+        AppEvent::WppAction(action @ WppAction::ReleaseSocket(_)) => action,
+        other => panic!("unexpected menu event: {other:?}"),
+    };
+    app.handle_wpp_action(&server, action);
+    let (request_id, result) = wait_wpp_finished(&mut rx).await?;
+    let outcome = result.expect("explicit recovery reaches the isolated service");
+    assert_eq!(outcome.status.link, LinkState::Linked);
+    assert_eq!(outcome.status.revision, 91);
+    assert!(!outcome.status.settings.enabled);
+    assert!(outcome.status.settings.include_subagent_messages);
+    app.finish_wpp_request(&server, request_id, Ok(outcome));
+    let popup = render_bottom_popup(&app.chat_widget, 100);
+    assert!(popup.contains("Vínculo: vinculado"));
+    assert!(popup.contains("Canal: Desligado"));
+    assert!(popup.contains("Incluir subagentes: Sim"));
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("starts"))?,
+        "start\n"
+    );
+    drop(app);
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !home.path().join("stopped").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await?;
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("requests"))?
+            .lines()
+            .count(),
+        1
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn reopening_menu_detects_orphan_after_cached_controller_status_fails()
+-> color_eyre::Result<()> {
+    use tokio::io::AsyncBufReadExt;
+    use tokio::io::AsyncWriteExt;
+
+    let home = tempfile::tempdir()?;
+    let (executable, socket) = isolated_wpp_menu_fixture(home.path())?;
+    let listener = tokio::net::UnixListener::bind(&socket)?;
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600))?;
+    let service = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        stream.write_all(b"{\"type\":\"ready\"}\n").await.unwrap();
+        let mut input = tokio::io::BufReader::new(stream);
+        let mut line = String::new();
+        input.read_line(&mut line).await.unwrap();
+        assert_eq!(line, "{\"type\":\"control\",\"data\":\"Status\"}\n");
+        input.get_mut().write_all(b"{\"type\":\"control\",\"data\":{\"Status\":{\"Ok\":{\"settings\":{\"enabled\":true,\"include_subagent_messages\":false},\"link\":\"Linked\",\"revision\":4}}}}\n").await.unwrap();
+    });
+    let mut app = make_test_app().await;
+    app.config.codex_home = AbsolutePathBuf::from_absolute_path(home.path())?;
+    app.daemon_cli_executable = Some(AbsolutePathBuf::from_absolute_path(&executable)?);
+    let server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    let (chat, sender, mut rx, _) = make_chatwidget_manual_with_sender().await;
+    app.chat_widget = chat;
+    app.app_event_tx = sender;
+    app.open_wpp_menu(&server);
+    let (request_id, result) = wait_wpp_finished(&mut rx).await?;
+    assert!(matches!(&result, Ok(outcome) if outcome.status.link == LinkState::Linked));
+    app.finish_wpp_request(&server, request_id, result);
+    service.await?;
+
+    app.open_wpp_menu(&server);
+    let (request_id, result) = wait_wpp_finished(&mut rx).await?;
+    assert!(matches!(&result, Err(WppFailure::OrphanSocket(_))));
+    app.finish_wpp_request(&server, request_id, result);
+    assert!(render_bottom_popup(&app.chat_widget, 100).contains("Socket órfão detectado"));
+    assert!(socket.exists());
+    assert!(app.wpp_menu.controller.lock().await.is_none());
     Ok(())
 }
 

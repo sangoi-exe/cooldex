@@ -1,3 +1,4 @@
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
@@ -106,12 +107,208 @@ async fn unresponsive_existing_socket_is_not_removed_or_restarted() {
     let executable = std::env::current_exe().unwrap();
     let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
     let listener = UnixListener::bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
     drop(listener);
+    let inode = std::fs::symlink_metadata(&paths.socket).unwrap().ino();
     let error = connect_or_start(&executable, home.path())
         .await
         .unwrap_err();
     assert!(error.to_string().contains("unresponsive"));
+    let observation = OrphanSocket::inspect(&executable, home.path())
+        .await
+        .unwrap();
+    assert!(observation.is_some());
+    assert_eq!(
+        std::fs::symlink_metadata(&paths.socket).unwrap().ino(),
+        inode
+    );
+}
+
+#[tokio::test]
+async fn orphan_click_never_removes_a_different_orphan() {
+    let home = tempdir().unwrap();
+    let executable = home.path().join("not-started");
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(listener);
+    let observation = OrphanSocket::inspect(&executable, home.path())
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(&paths.socket).unwrap();
+    let replacement = UnixListener::bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(replacement);
+    let inode = std::fs::symlink_metadata(&paths.socket).unwrap().ino();
+    assert!(
+        observation
+            .reconnect(&executable, home.path())
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::symlink_metadata(&paths.socket).unwrap().ino(),
+        inode
+    );
+}
+
+#[tokio::test]
+async fn orphan_click_preserves_bound_non_listening_socket_with_spaces_in_path() {
+    let root = tempdir().unwrap();
+    let home = root.path().join("home with spaces");
+    std::fs::create_dir(&home).unwrap();
+    let executable = home.join("not-started");
+    let paths = RuntimePaths::prepare(&executable, &home).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(listener);
+    let observation = OrphanSocket::inspect(&executable, &home)
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(&paths.socket).unwrap();
+
+    let socket = tokio::net::UnixSocket::new_stream().unwrap();
+    socket.bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(
+        OrphanSocket::inspect(&executable, &home)
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(observation.reconnect(&executable, &home).await.is_err());
     assert!(std::fs::symlink_metadata(&paths.socket).is_ok());
+}
+
+#[tokio::test]
+async fn orphan_click_preserves_a_recovered_listener_and_reads_its_status() {
+    use crate::protocol::ChannelSettings;
+    use crate::protocol::ChannelStatus;
+    use crate::protocol::ControlRequest;
+    use crate::protocol::ControlResponse;
+    use crate::protocol::LinkState;
+
+    let home = tempdir().unwrap();
+    let executable = home.path().join("not-started");
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(listener);
+    let observation = OrphanSocket::inspect(&executable, home.path())
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::remove_file(&paths.socket).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let inode = std::fs::symlink_metadata(&paths.socket).unwrap().ino();
+    let expected = ChannelStatus {
+        settings: ChannelSettings {
+            enabled: false,
+            include_subagent_messages: true,
+        },
+        link: LinkState::Linked,
+        revision: 99,
+    };
+    let server = tokio::spawn(async move {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        write_frame(&mut stream, &ServerMessage::Ready)
+            .await
+            .unwrap();
+        let mut input = BufReader::new(stream);
+        assert!(matches!(
+            read_frame::<ClientMessage>(&mut input).await.unwrap(),
+            Some(ClientMessage::Control(ControlRequest::Status))
+        ));
+        write_frame(
+            input.get_mut(),
+            &ServerMessage::Control(ControlResponse::Status(Ok(expected))),
+        )
+        .await
+        .unwrap();
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), listener.accept())
+                .await
+                .is_err()
+        );
+    });
+    let mut controller = observation
+        .reconnect(&executable, home.path())
+        .await
+        .unwrap();
+    assert_eq!(controller.status().await.unwrap(), expected);
+    assert_eq!(
+        std::fs::symlink_metadata(&paths.socket).unwrap().ino(),
+        inode
+    );
+    server.await.unwrap();
+}
+
+#[tokio::test]
+async fn orphan_observation_cannot_be_used_for_another_home() {
+    let home = tempdir().unwrap();
+    let other = tempdir().unwrap();
+    let executable = home.path().join("not-started");
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(listener);
+    let observation = OrphanSocket::inspect(&executable, home.path())
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        observation
+            .reconnect(&executable, other.path())
+            .await
+            .is_err()
+    );
+    assert!(std::fs::symlink_metadata(&paths.socket).is_ok());
+}
+
+#[tokio::test]
+async fn orphan_inspection_and_release_reject_non_private_or_symlink_nodes() {
+    let home = tempdir().unwrap();
+    let executable = home.path().join("not-started");
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(&paths.socket).unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    drop(listener);
+    let observation = OrphanSocket::inspect(&executable, home.path())
+        .await
+        .unwrap()
+        .unwrap();
+    std::fs::set_permissions(&paths.socket, std::fs::Permissions::from_mode(0o666)).unwrap();
+    assert!(
+        OrphanSocket::inspect(&executable, home.path())
+            .await
+            .is_err()
+    );
+    assert!(
+        observation
+            .reconnect(&executable, home.path())
+            .await
+            .is_err()
+    );
+    assert!(std::fs::symlink_metadata(&paths.socket).is_ok());
+
+    std::fs::remove_file(&paths.socket).unwrap();
+    let target = home.path().join("target");
+    std::fs::write(&target, "unchanged").unwrap();
+    std::os::unix::fs::symlink(&target, &paths.socket).unwrap();
+    assert!(
+        OrphanSocket::inspect(&executable, home.path())
+            .await
+            .is_err()
+    );
+    assert_eq!(std::fs::read_to_string(target).unwrap(), "unchanged");
+    assert!(
+        std::fs::symlink_metadata(&paths.socket)
+            .unwrap()
+            .is_symlink()
+    );
 }
 
 #[tokio::test]
