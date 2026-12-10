@@ -33,7 +33,10 @@ async fn publishes_a_burst_in_order_before_the_service_is_ready() {
                 item_id: index.to_string(),
                 sender: "Lead".into(),
                 origin: crate::PublicationOrigin::Lead,
-                body: crate::MessageBody::Text("progress".into()),
+                body: crate::MessageBody::Text {
+                    kind: crate::TextKind::Update,
+                    text: "progress".into(),
+                },
             })
             .unwrap();
     }
@@ -331,7 +334,10 @@ async fn failed_start_reports_only_the_publication_origin() {
             item_id: "item".into(),
             sender: "sender".into(),
             origin: crate::PublicationOrigin::Lead,
-            body: crate::protocol::MessageBody::Text("not part of the diagnostic".into()),
+            body: crate::protocol::MessageBody::Text {
+                kind: crate::TextKind::Unphased,
+                text: "not part of the diagnostic".into(),
+            },
         })
         .unwrap();
     let origin = tokio::time::timeout(Duration::from_secs(2), received.recv())

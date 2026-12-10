@@ -135,24 +135,37 @@ fn source_filter_uses_spawn_and_thread_classification() {
 }
 
 #[test]
-fn all_completed_assistant_phases_are_selected_but_other_items_are_not() {
+fn completed_assistant_text_preserves_kind_and_excludes_other_items() {
     let thread = attached_thread();
     let turn = ExtensionData::new("turn-a");
-    for phase in [
-        None,
-        Some(MessagePhase::Commentary),
-        Some(MessagePhase::PartialAnswer),
-        Some(MessagePhase::FinalAnswer),
+    for (phase, delivery, kind) in [
+        (None, None, TextKind::Unphased),
+        (Some(MessagePhase::Commentary), None, TextKind::Update),
+        (Some(MessagePhase::PartialAnswer), None, TextKind::Update),
+        (Some(MessagePhase::FinalAnswer), None, TextKind::Final),
+        (
+            Some(MessagePhase::FinalAnswer),
+            Some(AgentMessageDelivery::Async),
+            TextKind::Update,
+        ),
     ] {
+        let mut value = message(phase);
+        let TurnItem::AgentMessage(item) = &mut value else {
+            unreachable!()
+        };
+        item.delivery = delivery;
         assert_eq!(
-            messages_for_item(&thread, &turn, &message(phase)),
+            messages_for_item(&thread, &turn, &value),
             vec![Message {
                 thread_id: "thread-a".into(),
                 turn_id: "turn-a".into(),
                 item_id: "item-a".into(),
                 sender: "Lead · workspace".into(),
                 origin: PublicationOrigin::Lead,
-                body: MessageBody::Text("assistant text".into()),
+                body: MessageBody::Text {
+                    kind,
+                    text: "assistant text".into(),
+                },
             }]
         );
     }
@@ -179,7 +192,10 @@ fn all_completed_assistant_phases_are_selected_but_other_items_are_not() {
     }];
     assert_eq!(
         messages_for_item(&thread, &turn, &empty)[0].body,
-        MessageBody::Text(" ".into())
+        MessageBody::Text {
+            kind: TextKind::Unphased,
+            text: " ".into(),
+        }
     );
 }
 
@@ -191,6 +207,7 @@ fn question_items_publish_one_quote_each_without_flattened_message() {
     let TurnItem::AgentMessage(item) = &mut value else {
         unreachable!()
     };
+    item.delivery = Some(AgentMessageDelivery::Async);
     item.questions = Some(vec![
         AsyncUserInputQuestion {
             title: "First?".into(),
@@ -222,6 +239,11 @@ fn question_items_publish_one_quote_each_without_flattened_message() {
     assert!(actual.iter().all(|message| message.item_id == "item-a"
         && message.turn_id == "turn-a"
         && message.origin == PublicationOrigin::Lead));
+    let TurnItem::AgentMessage(item) = &mut value else {
+        unreachable!()
+    };
+    item.questions = Some(vec![]);
+    assert!(messages_for_item(&thread, &turn, &value).is_empty());
 }
 
 #[test]
@@ -240,7 +262,13 @@ fn spawned_assistant_text_and_questions_keep_origin_without_publishing_work_logs
     assert_eq!(text.len(), 1);
     assert_eq!(text[0].sender, "Agent researcher (scout) · workspace");
     assert_eq!(text[0].origin, PublicationOrigin::Subagent);
-    assert_eq!(text[0].body, MessageBody::Text("assistant text".into()));
+    assert_eq!(
+        text[0].body,
+        MessageBody::Text {
+            kind: TextKind::Update,
+            text: "assistant text".into(),
+        }
+    );
 
     let mut question = message(None);
     let TurnItem::AgentMessage(item) = &mut question else {

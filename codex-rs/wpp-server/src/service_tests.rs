@@ -38,9 +38,11 @@ use crate::protocol::LinkState;
 use crate::protocol::Message;
 use crate::protocol::MessageBody;
 use crate::protocol::PublicationOrigin;
+use crate::protocol::QuestionRef;
 use crate::protocol::SaveSetting;
 use crate::protocol::ServerMessage;
 use crate::protocol::SettingChange;
+use crate::protocol::TextKind;
 use crate::protocol::monotonic_time;
 use crate::protocol::read_frame;
 use crate::protocol::write_frame;
@@ -268,11 +270,96 @@ fn question(thread: &str, index: usize, title: &str, options: &[&str]) -> Messag
     }
 }
 
+fn text_message(item: &str, kind: TextKind, text: &str) -> Message {
+    Message {
+        thread_id: "thread".into(),
+        turn_id: "turn".into(),
+        item_id: item.into(),
+        sender: "Agent researcher (scout) · workspace".into(),
+        origin: PublicationOrigin::Subagent,
+        body: MessageBody::Text {
+            kind,
+            text: text.into(),
+        },
+    }
+}
+
 fn send_parts(job: BrowserJob) -> (u64, String, tokio::sync::watch::Receiver<bool>) {
     match job.work {
         BrowserWork::Send { text, permit } => (job.id, text, permit),
         _ => panic!("expected send job"),
     }
+}
+
+#[tokio::test]
+async fn text_publications_keep_labels_bodies_and_ordinary_quote() {
+    let mut fixture = BrokerFixture::new(enabled(), save_ok());
+    let mut client = fixture.connect().await;
+    fixture.initial_status(&mut client, LinkState::Linked).await;
+
+    for (item, kind, body, expected, sent_id) in [
+        (
+            "update",
+            TextKind::Update,
+            "  update\nnext  ",
+            "💬 ANDAMENTO · Agent researcher (scout) · workspace\n\n  update\nnext  ",
+            "out-update",
+        ),
+        (
+            "final",
+            TextKind::Final,
+            "finished",
+            "🏁 RESPOSTA FINAL · Agent researcher (scout) · workspace\n\nfinished",
+            "out-final",
+        ),
+        (
+            "unphased",
+            TextKind::Unphased,
+            "unknown phase",
+            "MENSAGEM · Agent researcher (scout) · workspace\n\nunknown phase",
+            "out-unphased",
+        ),
+    ] {
+        let message = text_message(item, kind, body);
+        client.publish(message.clone()).await;
+        let (id, text, _) = send_parts(fixture.job().await);
+        assert_eq!(text, expected);
+        if item == "update" {
+            let mut duplicate = message;
+            duplicate.body = MessageBody::Text {
+                kind: TextKind::Final,
+                text: "duplicate".into(),
+            };
+            client.publish(duplicate).await;
+            assert_eq!(client.status().await.link, LinkState::Linked);
+        }
+        fixture.sent(id, sent_id);
+        if item == "update" {
+            fixture.quiet().await;
+        }
+    }
+
+    fixture.quote("in-text", "out-final", "  human reply  ");
+    assert_eq!(
+        client.answer().await,
+        Answer {
+            thread_id: "thread".into(),
+            turn_id: "turn".into(),
+            item_id: "final".into(),
+            question: None,
+            text: "  human reply  ".into(),
+            whatsapp_id: "in-text".into(),
+        }
+    );
+    client
+        .send(ClientMessage::ReplyResult {
+            whatsapp_id: "in-text".into(),
+            accepted: true,
+        })
+        .await;
+    fixture.quiet().await;
+    drop(client);
+    fixture.stop().await;
 }
 
 #[tokio::test]
@@ -284,33 +371,61 @@ async fn fifo_sends_and_reversed_quotes_keep_their_origins() {
     let message_a = question("A", 0, "Proceed?", &["Yes", "No"]);
     a.publish(message_a.clone()).await;
     let (first, text, _) = send_parts(fixture.job().await);
-    assert_eq!(
-        text,
-        "Codex | A-sender\n\nQuestion 1: Proceed?\n1. Yes\n2. No"
-    );
+    assert_eq!(text, "❓ PERGUNTA 1 · A-sender\n\nProceed?\n1. Yes\n2. No");
     a.publish(message_a).await;
-    b.publish(question("B", 1, "Choose", &["First", "Second"]))
-        .await;
+    b.publish(question(
+        "B",
+        1,
+        " Choose?\n raw title ",
+        &["First", "Second"],
+    ))
+    .await;
+    assert_eq!(a.status().await.link, LinkState::Linked);
+    assert_eq!(b.status().await.link, LinkState::Linked);
     fixture.quiet().await;
     fixture.sent(first, "out-a");
     let (second, text, _) = send_parts(fixture.job().await);
     assert_eq!(
         text,
-        "Codex | B-sender\n\nQuestion 2: Choose\n1. First\n2. Second"
+        "❓ PERGUNTA 2 · B-sender\n\n Choose?\n raw title \n1. First\n2. Second"
     );
     fixture.sent(second, "out-b");
+    a.publish(question("A", 1, "Another?", &[])).await;
+    let (third, text, _) = send_parts(fixture.job().await);
+    assert_eq!(text, "❓ PERGUNTA 2 · A-sender\n\nAnother?");
+    fixture.sent(third, "out-a-2");
     fixture.quote("in-b", "out-b", "2");
     fixture.quote("in-b", "out-b", "2");
     fixture.quote("in-a", "out-a", "free form");
     let answer_b = b.answer().await;
     assert_eq!(
-        (answer_b.thread_id.as_str(), answer_b.text.as_str()),
-        ("B", "Second")
+        answer_b,
+        Answer {
+            thread_id: "B".into(),
+            turn_id: "B-turn".into(),
+            item_id: "B-item".into(),
+            question: Some(QuestionRef {
+                index: 1,
+                title: " Choose?\n raw title ".into(),
+            }),
+            text: "Second".into(),
+            whatsapp_id: "in-b".into(),
+        }
     );
     let answer_a = a.answer().await;
     assert_eq!(
-        (answer_a.thread_id.as_str(), answer_a.text.as_str()),
-        ("A", "free form")
+        answer_a,
+        Answer {
+            thread_id: "A".into(),
+            turn_id: "A-turn".into(),
+            item_id: "A-item".into(),
+            question: Some(QuestionRef {
+                index: 0,
+                title: "Proceed?".into(),
+            }),
+            text: "free form".into(),
+            whatsapp_id: "in-a".into(),
+        }
     );
     b.send(ClientMessage::ReplyResult {
         whatsapp_id: "in-b".into(),

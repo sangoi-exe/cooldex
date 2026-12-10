@@ -36,4 +36,6 @@ pub use protocol::SaveSetting;
 #[cfg(target_os = "linux")]
 pub use protocol::SettingChange;
 #[cfg(target_os = "linux")]
+pub use protocol::TextKind;
+#[cfg(target_os = "linux")]
 pub use service::serve;

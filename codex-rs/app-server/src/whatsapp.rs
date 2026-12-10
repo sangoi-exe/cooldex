@@ -23,7 +23,9 @@ use codex_extension_api::ThreadReadyInput;
 use codex_extension_api::TurnLifecycleContributor;
 use codex_protocol::ThreadId;
 use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::AgentMessageDelivery;
 use codex_protocol::items::TurnItem;
+use codex_protocol::models::MessagePhase;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSource;
@@ -40,6 +42,7 @@ use codex_wpp_server::Message;
 use codex_wpp_server::MessageBody;
 use codex_wpp_server::PublicationOrigin;
 use codex_wpp_server::ReplyHandler;
+use codex_wpp_server::TextKind;
 
 use crate::config_manager::ConfigManager;
 use crate::request_processors::TurnRequestProcessor;
@@ -255,7 +258,16 @@ fn messages_for_item(
         if text.is_empty() {
             Vec::new()
         } else {
-            vec![MessageBody::Text(text)]
+            // Async public messages can carry FinalAnswer while the turn is still running.
+            let kind = match (item.phase.as_ref(), item.delivery) {
+                (Some(MessagePhase::Commentary | MessagePhase::PartialAnswer), _)
+                | (Some(MessagePhase::FinalAnswer), Some(AgentMessageDelivery::Async)) => {
+                    TextKind::Update
+                }
+                (Some(MessagePhase::FinalAnswer), None) => TextKind::Final,
+                (None, _) => TextKind::Unphased,
+            };
+            vec![MessageBody::Text { kind, text }]
         }
     };
     bodies

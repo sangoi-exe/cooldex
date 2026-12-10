@@ -32,6 +32,7 @@ use crate::protocol::QuestionRef;
 use crate::protocol::SaveSetting;
 use crate::protocol::ServerMessage;
 use crate::protocol::SettingChange;
+use crate::protocol::TextKind;
 use crate::protocol::monotonic_time;
 use crate::protocol::read_frame;
 use crate::protocol::write_frame;
@@ -110,7 +111,7 @@ struct OriginKey {
 impl OriginKey {
     fn of(message: &Message) -> Self {
         let question = match &message.body {
-            MessageBody::Text(_) => None,
+            MessageBody::Text { .. } => None,
             MessageBody::Question { index, .. } => Some(*index),
         };
         Self {
@@ -143,22 +144,29 @@ struct PendingSend {
 
 impl PendingSend {
     fn publication(connection: u64, message: Message) -> Self {
-        let mut text = format!("Codex | {}\n\n", message.sender);
-        let question = match message.body {
-            MessageBody::Text(body) => {
-                text.push_str(&body);
-                None
+        let (text, question) = match message.body {
+            MessageBody::Text { kind, text } => {
+                let label = match kind {
+                    TextKind::Update => "💬 ANDAMENTO",
+                    TextKind::Final => "🏁 RESPOSTA FINAL",
+                    TextKind::Unphased => "MENSAGEM",
+                };
+                (format!("{label} · {}\n\n{text}", message.sender), None)
             }
             MessageBody::Question {
                 index,
                 title,
                 options,
             } => {
-                text.push_str(&format!("Question {}: {title}", index.saturating_add(1)));
+                let mut text = format!(
+                    "❓ PERGUNTA {} · {}\n\n{title}",
+                    index.saturating_add(1),
+                    message.sender
+                );
                 for (index, option) in options.iter().enumerate() {
                     text.push_str(&format!("\n{}. {option}", index + 1));
                 }
-                Some((QuestionRef { index, title }, options))
+                (text, Some((QuestionRef { index, title }, options)))
             }
         };
         Self {

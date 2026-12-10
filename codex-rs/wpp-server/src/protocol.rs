@@ -53,12 +53,22 @@ pub struct ChannelStatus {
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub enum MessageBody {
-    Text(String),
+    Text {
+        kind: TextKind,
+        text: String,
+    },
     Question {
         index: usize,
         title: String,
         options: Vec<String>,
     },
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum TextKind {
+    Update,
+    Final,
+    Unphased,
 }
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
