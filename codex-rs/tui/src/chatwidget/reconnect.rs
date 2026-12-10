@@ -45,6 +45,8 @@ impl ChatWidget {
                 self.restore_user_message_to_composer(message);
             }
         }
+        // Merge-safety anchor: disconnect invalidates the live compaction display before showing reconnect status.
+        self.clear_context_compaction();
         self.bottom_pane.ensure_status_indicator();
         self.bottom_pane
             .set_interrupt_hint_visible(/*visible*/ false);

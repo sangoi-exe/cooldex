@@ -502,6 +502,7 @@ pub fn process_responses_event(
                         if let Some(metadata) = metadata {
                             resp.usage_metadata.get_or_insert_default().metadata = Some(metadata);
                         }
+                        // Merge-safety anchor: preserve the interrupted terminal while retaining normalized completion accounting and end-turn behavior.
                         return Ok(Some(ResponseEvent::Completed {
                             response_id: resp.id,
                             token_usage: resp.usage.map(Into::into),
@@ -511,6 +512,7 @@ pub fn process_responses_event(
                             } else {
                                 resp.end_turn
                             },
+                            interrupted,
                         }));
                     }
                     Err(err) => {
@@ -807,7 +809,7 @@ mod tests {
             Ok(ResponseEvent::OutputItemDone(ResponseItem::Message {
                 phase: Some(MessagePhase::PartialAnswer), content: done_content, ..
             })),
-            Ok(ResponseEvent::Completed { end_turn: Some(false), .. }),
+            Ok(ResponseEvent::Completed { end_turn: Some(false), interrupted: false, .. }),
         ] if start_content.is_empty()
             && text == "First result."
             && done_content == &vec![codex_protocol::models::ContentItem::OutputText {
@@ -815,6 +817,29 @@ mod tests {
                 logprobs: None,
                 text: "First result.".to_string()
             }]);
+    }
+
+    #[tokio::test]
+    async fn interrupted_terminal_preserves_interrupt_identity() {
+        let events = run_sse(vec![json!({
+            "type": "response.incomplete",
+            "response": {
+                "id": "resp-interrupted",
+                "status": "incomplete",
+                "incomplete_details": {"reason": "interrupted"}
+            }
+        })])
+        .await;
+
+        assert_matches!(
+            events.as_slice(),
+            [ResponseEvent::Completed {
+                response_id,
+                end_turn: Some(false),
+                interrupted: true,
+                ..
+            }] if response_id == "resp-interrupted"
+        );
     }
 
     #[tokio::test]
@@ -875,11 +900,13 @@ mod tests {
                 token_usage,
                 usage_metadata,
                 end_turn,
+                interrupted,
             }) => {
                 assert_eq!(response_id, "resp1");
                 assert!(token_usage.is_none());
                 assert!(usage_metadata.is_none());
                 assert!(end_turn.is_none());
+                assert!(!*interrupted);
             }
             other => panic!("unexpected third event: {other:?}"),
         }
@@ -1081,11 +1108,13 @@ mod tests {
                 token_usage,
                 usage_metadata,
                 end_turn,
+                interrupted,
             }) => {
                 assert_eq!(response_id, "resp1");
                 assert!(token_usage.is_none());
                 assert!(usage_metadata.is_none());
                 assert!(end_turn.is_none());
+                assert!(!*interrupted);
             }
             other => panic!("unexpected event: {other:?}"),
         }
@@ -1677,6 +1706,7 @@ mod tests {
                 token_usage: None,
                 usage_metadata: None,
                 end_turn: None,
+                interrupted: false,
             } if response_id == "resp-1"
         );
     }
@@ -1718,6 +1748,7 @@ mod tests {
                 token_usage: None,
                 usage_metadata: None,
                 end_turn: None,
+                interrupted: false,
             } if response_id == "resp-1"
         );
     }
@@ -1754,6 +1785,7 @@ mod tests {
                 token_usage: None,
                 usage_metadata: None,
                 end_turn: None,
+                interrupted: false,
             } if response_id == "resp-1"
         );
     }
@@ -1790,6 +1822,7 @@ mod tests {
                 token_usage: None,
                 usage_metadata: None,
                 end_turn: None,
+                interrupted: false,
             } if response_id == "resp-1"
         );
     }

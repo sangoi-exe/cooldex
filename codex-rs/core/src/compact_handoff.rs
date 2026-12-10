@@ -435,7 +435,12 @@ impl HandoffOutputCollector {
             ResponseEvent::ToolCallInputDelta { .. } => {
                 Err(PreCompactHandoffFailure::UnexpectedOutput)
             }
-            ResponseEvent::Completed { .. } => {
+            ResponseEvent::Completed {
+                interrupted: true, ..
+            } => Err(PreCompactHandoffFailure::StreamEnded),
+            ResponseEvent::Completed {
+                interrupted: false, ..
+            } => {
                 if self.text.trim().is_empty() {
                     return Err(PreCompactHandoffFailure::EmptyOutput);
                 }

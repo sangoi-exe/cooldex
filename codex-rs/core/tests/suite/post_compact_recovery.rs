@@ -7,6 +7,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use anyhow::Result;
+use codex_core::TurnInputSubmission;
 use codex_core::compact::SUMMARIZATION_PROMPT;
 use codex_core::config::Constrained;
 use codex_features::Feature;
@@ -16,6 +17,7 @@ use codex_history::RolloutItem;
 use codex_login::CodexAuth;
 use codex_protocol::AgentPath;
 use codex_protocol::ThreadId;
+use codex_protocol::items::TurnItem;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
@@ -51,11 +53,14 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
 use core_test_support::responses::ev_function_call;
+use core_test_support::responses::ev_reasoning_item;
+use core_test_support::responses::ev_reasoning_item_added;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::mount_pre_compact_handoff_once;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
+use core_test_support::responses::start_websocket_server;
 use core_test_support::skip_if_no_network;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
@@ -1543,6 +1548,244 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
         1
     );
     handoff_mock.single_request();
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn lite_interrupted_terminal_keeps_pending_handoff_until_genuine_completion() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    const NOTE: &str = "note preserved through Lite interrupt";
+    const CARRIER: &str =
+        "<post_compact_handoff>\nnote preserved through Lite interrupt\n</post_compact_handoff>";
+
+    fn handoff_carrier(request: &serde_json::Value) -> &str {
+        let carriers = request["input"]
+            .as_array()
+            .expect("request input")
+            .iter()
+            .filter_map(|item| {
+                let text = item.pointer("/content/0/text")?.as_str()?;
+                (item["role"] == "assistant"
+                    && item.pointer("/content/0/type")?.as_str() == Some("output_text")
+                    && text.starts_with("<post_compact_handoff>"))
+                .then_some(text)
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(carriers.len(), 1, "exactly one assistant handoff carrier");
+        carriers[0]
+    }
+
+    let seed_server = start_mock_server().await;
+    mount_sse_sequence(
+        &seed_server,
+        vec![
+            sse(vec![
+                ev_assistant_message("first-message", FIRST_REPLY),
+                ev_completed("first"),
+            ]),
+            sse(vec![
+                ev_assistant_message("compact-message", SUMMARY),
+                ev_completed("compact"),
+            ]),
+        ],
+    )
+    .await;
+    let handoff_mock = mount_pre_compact_handoff_once(
+        &seed_server,
+        sse(vec![
+            ev_assistant_message("handoff", NOTE),
+            ev_completed("handoff"),
+        ]),
+    )
+    .await;
+    let mut initial_builder = test_codex().with_model("gpt-5.4").with_config(|config| {
+        config
+            .features
+            .disable(Feature::RemoteCompactionV2)
+            .expect("disable remote compaction v2");
+        config.model_provider.name = "OpenAI-compatible test provider".to_string();
+        config.compact_prompt = Some(SUMMARIZATION_PROMPT.to_string());
+        config.model_provider.request_max_retries = Some(0);
+        config.model_provider.stream_max_retries = Some(0);
+    });
+    let initial = initial_builder.build(&seed_server).await?;
+    let home = initial.home.clone();
+    let rollout_path = test_rollout_path(&initial);
+    seed_and_compact(&initial.codex).await?;
+    let items = read_rollout_items(&rollout_path);
+    assert_pending_marker_without_application(&items);
+    let checkpoint = items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            RolloutItem::Compacted(checkpoint) => Some(checkpoint),
+            _ => None,
+        })
+        .expect("compaction checkpoint");
+    let marker = checkpoint.post_compact_recovery.as_ref().expect("marker");
+    assert_eq!(marker.handoff_text.as_deref(), Some(NOTE));
+    let boundary_id = marker.boundary_item_id.clone();
+    let window_id = checkpoint.window_id.clone().expect("window id");
+    initial.codex.shutdown_and_wait().await?;
+    handoff_mock.single_request();
+
+    let reasoning = ev_reasoning_item("reason-pending", &["thinking"], &[]);
+    let mut interrupted = ev_completed_with_tokens("resp-interrupted", 42);
+    interrupted["type"] = json!("response.incomplete");
+    interrupted["response"]["status"] = json!("incomplete");
+    interrupted["response"]["incomplete_details"] = json!({"reason": "interrupted"});
+    let mut nonfinal_completion = ev_completed("resp-recovered");
+    nonfinal_completion["response"]["end_turn"] = json!(false);
+    let final_completion = ev_completed("resp-after-recovery");
+    let resumed_events = vec![
+        ev_response_created("resp-recovered"),
+        nonfinal_completion.clone(),
+    ];
+    let final_events = vec![
+        ev_response_created("resp-after-recovery"),
+        final_completion.clone(),
+    ];
+    let websocket = start_websocket_server(vec![
+        vec![
+            vec![ev_response_created("warm"), ev_completed("warm")],
+            vec![
+                ev_response_created("resp-interrupted"),
+                ev_reasoning_item_added("reason-pending", &["thinking"]),
+                reasoning.clone(),
+            ],
+            vec![
+                json!({"type": "response.interrupt.accepted", "response_id": "resp-interrupted"}),
+                ev_function_call("stale-call", "exec_command", r#"{"cmd":"echo stale"}"#),
+                interrupted,
+            ],
+            resumed_events.clone(),
+            final_events.clone(),
+        ],
+        vec![resumed_events, final_events],
+    ])
+    .await;
+    let mut reasoning_gate = websocket.observe_response_event(&reasoning);
+    let release_nonfinal = websocket.gate_response_event(&nonfinal_completion);
+    let release_final = websocket.gate_response_event(&final_completion);
+    let websocket_url = format!("{}/v1", websocket.uri());
+    let mut resume_builder = test_codex()
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model| model.use_responses_lite = true)
+        .with_config(move |config| {
+            config.model_provider.base_url = Some(websocket_url);
+            config.model_provider.supports_websockets = true;
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(0);
+            config
+                .features
+                .enable(Feature::InstantInterrupt)
+                .expect("enable Lite interrupt");
+        });
+    let resumed = resume_builder
+        .resume(&seed_server, home, rollout_path.clone())
+        .await?;
+    let codex = &resumed.codex;
+    codex.start_or_steer_turn(user_turn(LIVE_USER)).await?;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(codex, |event| {
+            matches!(event, EventMsg::ItemStarted(started)
+            if matches!(&started.item, TurnItem::Reasoning(item) if item.id == "reason-pending"))
+        }),
+    )
+    .await?;
+    let first_request = websocket.wait_for_request(0, 1).await.body_json();
+    assert_eq!(handoff_carrier(&first_request), CARRIER);
+    reasoning_gate.wait_until_reached().await?;
+    let steer = codex.start_or_steer_turn(user_turn("live steer")).await?;
+    assert!(matches!(steer, TurnInputSubmission::Steered { .. }));
+    tokio::time::timeout(Duration::from_secs(10), reasoning_gate.probe()).await??;
+    assert!(reasoning_gate.release().await?.is_empty());
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(codex, |event| {
+            matches!(event, EventMsg::ItemCompleted(completed)
+            if matches!(&completed.item, TurnItem::Reasoning(item) if item.id == "reason-pending"))
+        }),
+    )
+    .await?;
+    let interrupt = tokio::time::timeout(Duration::from_secs(10), websocket.wait_for_request(0, 2))
+        .await?
+        .body_json();
+    assert_eq!(
+        interrupt,
+        json!({"type": "response.interrupt", "response_id": "resp-interrupted", "mode": "discard_partial_items"})
+    );
+    let (connection, index, follow_up) = tokio::time::timeout(Duration::from_secs(10), async {
+        tokio::select! {
+            request = websocket.wait_for_request(0, 3) => (0, 3, request.body_json()),
+            request = websocket.wait_for_request(1, 0) => (1, 0, request.body_json()),
+        }
+    })
+    .await?;
+    assert_ne!(follow_up["previous_response_id"], "resp-interrupted");
+    assert_eq!(handoff_carrier(&follow_up), handoff_carrier(&first_request));
+    codex.flush_rollout().await?;
+    assert_pending_marker_without_application(&read_rollout_items(&rollout_path));
+
+    release_nonfinal
+        .send(())
+        .expect("release genuine completion");
+    let next_request = tokio::time::timeout(
+        Duration::from_secs(10),
+        websocket.wait_for_request(connection, index + 1),
+    )
+    .await?
+    .body_json();
+    codex.flush_rollout().await?;
+    let items = read_rollout_items(&rollout_path);
+    let applications = items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::PostCompactRecoveryApplied(applied) => Some(applied),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(applications.len(), 1);
+    assert_eq!(applications[0].compaction_window_id, window_id);
+    assert_eq!(applications[0].boundary_item_id, boundary_id);
+    assert_eq!(
+        applications[0].payload_kind,
+        PostCompactRecoveryPayloadKind::HandoffAndRecovery
+    );
+    assert!(
+        !next_request["input"]
+            .to_string()
+            .contains("<post_compact_handoff>")
+    );
+
+    release_final.send(()).expect("release final completion");
+    let mut saw_interrupted_usage = false;
+    tokio::time::timeout(
+        Duration::from_secs(10),
+        wait_for_event(codex, |event| {
+            if matches!(event, EventMsg::TokenCount(count)
+            if count.info.as_ref().is_some_and(|info| info.last_token_usage.total_tokens == 42))
+            {
+                saw_interrupted_usage = true;
+            }
+            matches!(event, EventMsg::TurnComplete(completed) if completed.error.is_none())
+        }),
+    )
+    .await?;
+    assert!(
+        saw_interrupted_usage,
+        "the interrupted terminal still contributes usage"
+    );
+    codex.shutdown_and_wait().await?;
+    assert_eq!(
+        read_rollout_items(&rollout_path)
+            .iter()
+            .filter(|item| matches!(item, RolloutItem::PostCompactRecoveryApplied(_)))
+            .count(),
+        1
+    );
+    websocket.shutdown().await;
     Ok(())
 }
 

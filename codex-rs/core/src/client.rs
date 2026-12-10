@@ -2673,6 +2673,7 @@ where
                     token_usage,
                     usage_metadata,
                     end_turn,
+                    interrupted,
                 }) => {
                     feedback_tags!(last_model_response_id = &response_id);
                     if let Some(usage) = &token_usage {
@@ -2696,6 +2697,7 @@ where
                             token_usage,
                             usage_metadata,
                             end_turn,
+                            interrupted,
                         })))
                         .await;
                     return;

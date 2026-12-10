@@ -106,6 +106,8 @@ pub enum ResponseEvent {
         /// Did the model affirmatively end its turn? Some providers do not set this,
         /// so we rely on fallback logic when this is `None`.
         end_turn: Option<bool>,
+        /// Merge-safety anchor: an interrupted wire terminal is distinct from `end_turn` and must not count as accepted recovery.
+        interrupted: bool,
     },
     OutputTextDelta(String),
     ToolCallInputDelta {

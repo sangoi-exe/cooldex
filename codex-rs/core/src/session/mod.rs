@@ -3108,6 +3108,8 @@ impl Session {
     }
 
     async fn send_event_raw_with_persistence(&self, mut event: Event, persist: bool) {
+        // Merge-safety anchor: live-only compaction progress keeps its ordered rollout frontier without measuring a deliberately unserializable event.
+        let persist = persist && !matches!(&event.msg, EventMsg::ContextCompactionProgress { .. });
         // Merge-safety anchor: source binding and final enqueue share the capture fence, including realtime effects. Producers can hold settings, SessionState, or ActiveTurn locks, so those locks must not be acquired beneath this fence.
         let _publication = self.event_publication.lock().await;
         let mut realtime_history = match &self.realtime_history {

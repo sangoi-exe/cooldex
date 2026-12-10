@@ -1967,6 +1967,7 @@ async fn response_stream_records_last_model_feedback_ids() {
             token_usage: None,
             usage_metadata: None,
             end_turn: Some(true),
+            interrupted: false,
         }),
     ]);
     let mut stream = super::map_response_events(
@@ -2239,7 +2240,8 @@ async fn stopped_mapper_delivers_already_observed_backpressured_completion() -> 
             ..Default::default()
         }),
         usage_metadata: None,
-        end_turn: None,
+        end_turn: Some(false),
+        interrupted: true,
     });
     events.push_back(ResponseEvent::OutputItemDone(output_message(
         "stale",
@@ -2270,10 +2272,14 @@ async fn stopped_mapper_delivers_already_observed_backpressured_completion() -> 
             ResponseEvent::Completed {
                 response_id,
                 token_usage,
+                end_turn,
+                interrupted,
                 ..
             } => {
                 assert_eq!(response_id, "completed-before-stop");
                 assert_eq!(token_usage.expect("usage").total_tokens, 42);
+                assert_eq!(end_turn, Some(false));
+                assert!(interrupted);
                 completion_count += 1;
             }
             ResponseEvent::OutputItemDone(_) => panic!("read past the observed completion"),
@@ -2593,6 +2599,7 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
             token_usage: None,
             usage_metadata: None,
             end_turn: None,
+            interrupted: false,
         }))
         .await?;
     drop(tx_event);

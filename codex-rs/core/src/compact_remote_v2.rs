@@ -1385,6 +1385,7 @@ mod tests {
             token_usage: Some(usage.clone()),
             usage_metadata: None,
             end_turn: Some(true),
+            interrupted: false,
         })]);
         let result = collect_compaction_output(
             &sess,
@@ -1437,6 +1438,7 @@ mod tests {
                     metadata: Some(serde_json::json!({ "extra": { "label": "example" } })),
                 }),
                 end_turn: Some(true),
+                interrupted: false,
             }),
         ]);
 

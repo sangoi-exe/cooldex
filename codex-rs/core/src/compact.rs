@@ -308,27 +308,31 @@ async fn run_compact_task_inner(
         }
     }
     let mut progress = CompactionProgress::new();
-    let result = async {
-        let prepared_handoff = prepare_pre_compact_handoff(
-            &sess,
-            step_context.as_ref(),
-            &mut progress,
-            cancellation_token,
-        )
-        .await?;
-        run_compact_task_inner_impl(
-            Arc::clone(&sess),
-            step_context,
-            replacement_step_context,
-            input,
-            world_state,
-            compaction_metadata,
-            prepared_handoff,
-            &mut progress,
-            cancellation_token,
-        )
-        .await
-    }
+    let prepared_handoff = match prepare_pre_compact_handoff(
+        &sess,
+        step_context.as_ref(),
+        &mut progress,
+        cancellation_token,
+    )
+    .await
+    {
+        Ok(handoff) => handoff,
+        Err(error) => {
+            progress.clear(&sess, &turn_context).await;
+            return Err(error);
+        }
+    };
+    let result = run_compact_task_inner_impl(
+        Arc::clone(&sess),
+        step_context,
+        replacement_step_context,
+        input,
+        world_state,
+        compaction_metadata,
+        prepared_handoff,
+        &mut progress,
+        cancellation_token,
+    )
     .await;
     if result.is_err() {
         progress.clear(&sess, &turn_context).await;

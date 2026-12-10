@@ -324,6 +324,64 @@ async fn compaction_retry_status_returns_to_compacting() {
 }
 
 #[tokio::test]
+async fn compaction_disconnect_replaces_live_phase_with_reconnect_status() {
+    for item_started in [false, true] {
+        let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+        let thread_id = ThreadId::new();
+        chat.thread_id = Some(thread_id);
+        handle_turn_started(&mut chat, "turn-1");
+        chat.bottom_pane
+            .reset_status_timer(Duration::from_secs(/*secs*/ 600));
+        chat.handle_server_notification(
+            compaction_progress(
+                thread_id,
+                "turn-1",
+                "compact-1",
+                ContextCompactionPhase::PreparingHandoff,
+            ),
+            /*replay_kind*/ None,
+        );
+        if item_started {
+            chat.handle_server_notification(
+                compaction_started("compact-1"),
+                /*replay_kind*/ None,
+            );
+        }
+        let live = render_bottom_popup(&chat, /*width*/ 120);
+        assert!(live.contains("Writing the continuation note."));
+        assert!(!live.contains("10m"));
+
+        chat.pause_for_disconnect();
+        let disconnected = render_bottom_popup(&chat, /*width*/ 120);
+        assert!(disconnected.contains("Reconnecting to server…"));
+        assert!(!disconnected.contains("Writing the continuation note."));
+        assert!(disconnected.contains("10m"));
+        assert!(chat.status_state.compaction.is_none());
+
+        chat.handle_server_notification(
+            compaction_progress(
+                thread_id,
+                "turn-1",
+                "compact-1",
+                ContextCompactionPhase::Installing,
+            ),
+            /*replay_kind*/ None,
+        );
+        assert!(render_bottom_popup(&chat, /*width*/ 120).contains("Reconnecting to server…"));
+        chat.reconnect_failed();
+        let failed = render_bottom_popup(&chat, /*width*/ 120);
+        assert!(failed.contains("Reconnect failed — check the endpoint, then relaunch"));
+        assert!(!failed.contains("Installing the next context window."));
+        assert!(!failed.contains("Writing the continuation note."));
+        let history: Vec<_> = drain_insert_history(&mut rx)
+            .into_iter()
+            .flatten()
+            .collect();
+        assert!(!lines_to_single_string(&history).contains("Context compacted"));
+    }
+}
+
+#[tokio::test]
 async fn compaction_live_phases_render_without_becoming_history() {
     let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
     let thread_id = ThreadId::new();

@@ -3010,6 +3010,7 @@ async fn try_run_sampling_request(
                 token_usage,
                 usage_metadata,
                 end_turn,
+                interrupted,
             } => {
                 if human_boundary && !started_items.is_empty() {
                     abandoned_response = true;
@@ -3055,10 +3056,9 @@ async fn try_run_sampling_request(
                 if let Err(err) = budget_result {
                     break Err(err);
                 }
-                // Merge-safety anchor: acknowledge recovery only after this response.completed
-                // passes its accounting checks. Preserve a durable-proof failure through tool
-                // draining and cancellation so it cannot be hidden by a later abort result.
-                if let Some(recovery) = post_compact_recovery
+                // Merge-safety anchor: acknowledge recovery only after a genuine response.completed passes accounting; preserve durable-proof failure through tool draining and cancellation.
+                if !interrupted
+                    && let Some(recovery) = post_compact_recovery
                     && let Err(err) = sess
                         .record_post_compact_recovery_sampling_success_for_task(
                             recovery,

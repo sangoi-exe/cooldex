@@ -88,6 +88,7 @@ fn completed() -> ResponseEvent {
         token_usage: None,
         usage_metadata: None,
         end_turn: Some(true),
+        interrupted: false,
     }
 }
 
@@ -390,12 +391,18 @@ async fn synthesis_prompt_is_tool_free_without_output_token_limit_and_uses_froze
 }
 
 #[tokio::test]
-async fn collector_combines_assistant_text_only_after_completed() {
+async fn collector_combines_assistant_text_after_genuine_nonfinal_completion() {
     let result = collect_handoff_response(
         response_stream(vec![
             Ok(ResponseEvent::OutputItemDone(assistant_message("first "))),
             Ok(ResponseEvent::OutputItemDone(assistant_message("second"))),
-            Ok(completed()),
+            Ok(ResponseEvent::Completed {
+                response_id: "resp-handoff".to_string(),
+                token_usage: None,
+                usage_metadata: None,
+                end_turn: Some(false),
+                interrupted: false,
+            }),
         ]),
         &CancellationToken::new(),
         |_| {},
@@ -512,6 +519,21 @@ async fn collector_discards_all_partial_text_for_invalid_or_incomplete_output() 
             response_stream(vec![Ok(ResponseEvent::OutputItemDone(assistant_message(
                 "partial before EOF",
             )))]),
+            PreCompactHandoffFailure::StreamEnded,
+        ),
+        (
+            response_stream(vec![
+                Ok(ResponseEvent::OutputItemDone(assistant_message(
+                    "partial before interrupt",
+                ))),
+                Ok(ResponseEvent::Completed {
+                    response_id: "interrupted-handoff".to_string(),
+                    token_usage: None,
+                    usage_metadata: None,
+                    end_turn: Some(false),
+                    interrupted: true,
+                }),
+            ]),
             PreCompactHandoffFailure::StreamEnded,
         ),
         (

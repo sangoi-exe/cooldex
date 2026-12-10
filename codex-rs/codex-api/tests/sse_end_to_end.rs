@@ -175,6 +175,7 @@ async fn responses_stream_parses_items_and_completed_end_to_end() -> Result<()> 
             token_usage,
             usage_metadata,
             end_turn,
+            interrupted,
         } => {
             assert_eq!(response_id, "resp1");
             assert_eq!(
@@ -196,6 +197,7 @@ async fn responses_stream_parses_items_and_completed_end_to_end() -> Result<()> 
                 Some(2.5)
             );
             assert!(end_turn.is_none());
+            assert!(!*interrupted);
         }
         other => panic!("unexpected third event: {other:?}"),
     }
