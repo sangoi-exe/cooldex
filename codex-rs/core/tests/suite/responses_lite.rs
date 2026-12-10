@@ -588,7 +588,7 @@ async fn assert_responses_lite_custom_provider_web_search(
 #[test_case::test_case("lite", "gpt-5.4", false, true; "forced lite")]
 #[test_case::test_case("full", "gpt-5.4", true, false; "forced full")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-// Merge-safety anchor: an explicit global Responses format overrides catalog metadata for both turns and compaction.
+// Merge-safety anchor: resolved Responses format overrides provider defaults for turns and compaction, including explicit overrides of catalog metadata.
 async fn configured_responses_format_controls_turn_and_compaction(
     responses_format: &'static str,
     model: &'static str,
@@ -631,8 +631,15 @@ async fn configured_responses_format_controls_turn_and_compaction(
             model_info.use_responses_lite = catalog_lite;
             model_info.tool_mode = Some(ToolMode::CodeMode);
         })
-        .with_config(|config| {
+        .with_config(move |config| {
             config.base_instructions = Some("test instructions".to_string());
+            config.model_provider.http_headers = Some(HashMap::from([
+                (
+                    "X-OpenAI-Internal-Codex-Responses-Lite".to_string(),
+                    (if expected_lite { "false" } else { "true" }).into(),
+                ),
+                ("X-Test-Unrelated".to_string(), "retained".into()),
+            ]));
         });
     let test = builder.build(&server).await?;
 
@@ -651,6 +658,10 @@ async fn configured_responses_format_controls_turn_and_compaction(
         assert_eq!(
             request.header(RESPONSES_LITE_HEADER).as_deref(),
             expected_lite.then_some("true")
+        );
+        assert_eq!(
+            request.header("x-test-unrelated").as_deref(),
+            Some("retained")
         );
         let body = request.body_json();
         assert_eq!(body["model"], model);

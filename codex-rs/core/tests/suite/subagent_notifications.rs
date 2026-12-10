@@ -58,6 +58,7 @@ use core_test_support::responses::ev_function_call;
 use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_response_created;
 use core_test_support::responses::ev_tool_search_call;
+use core_test_support::responses::initial_responses_lite_tools;
 use core_test_support::responses::mount_response_once_match;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::mount_sse_sequence;
@@ -1861,45 +1862,39 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
     } else {
         Some(parent_request.instructions_text())
     };
-    // Merge-safety anchor: catalog-marked Astra hints retain full-Responses catalog placement and the captured parent's standalone developer base-instruction group.
+    // Merge-safety anchor: catalog-marked Astra hints retain the parent's Lite declarations and standalone developer base-instruction group.
     let parent_base_instruction_group = if catalog_marked_usage_hint {
         assert!(
             parent_body.get("instructions").is_none(),
-            "full Responses should keep base instructions in developer input"
+            "Lite should keep base instructions in developer input"
         );
-        assert!(
-            parent_body
-                .get("tools")
-                .and_then(Value::as_array)
-                .is_some_and(|tools| !tools.is_empty()),
-            "full Responses should expose a nonempty top-level tool catalog"
-        );
+        let parent_tools = initial_responses_lite_tools(&parent_body);
         let parent_input = parent_request.input();
         assert_eq!(
             (
                 parent_input
-                    .first()
+                    .get(1)
                     .and_then(|item| item.get("type"))
                     .and_then(Value::as_str),
                 parent_input
-                    .first()
+                    .get(1)
                     .and_then(|item| item.get("role"))
                     .and_then(Value::as_str),
             ),
             (Some("message"), Some("developer")),
-            "full Responses should place base instructions in the first input developer message"
+            "Lite should place base instructions after the initial tool declaration"
         );
         let base_instruction_group = parent_request
             .message_input_text_groups("developer")
             .into_iter()
             .next()
-            .expect("full Responses parent request should contain a base-instructions developer message");
+            .expect("Lite parent request should contain a base-instructions developer message");
         assert_eq!(
             base_instruction_group.len(),
             1,
-            "full Responses should encode base instructions as one developer text group"
+            "Lite should encode base instructions as one developer text group"
         );
-        Some(base_instruction_group)
+        Some((base_instruction_group, parent_tools))
     } else {
         None
     };
@@ -2080,38 +2075,32 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
     }
     let child_body = child_request.body_json();
     if !world_state_identity {
-        if let Some(parent_base_instruction_group) = parent_base_instruction_group {
+        if let Some((parent_base_instruction_group, parent_tools)) = parent_base_instruction_group {
             assert!(
                 child_body.get("instructions").is_none(),
-                "full Responses child should keep base instructions in developer input"
+                "Lite child should keep base instructions in developer input"
             );
-            assert!(
-                child_body
-                    .get("tools")
-                    .and_then(Value::as_array)
-                    .is_some_and(|tools| !tools.is_empty()),
-                "full Responses child should expose a nonempty top-level tool catalog"
-            );
+            assert_eq!(initial_responses_lite_tools(&child_body), parent_tools);
             let child_input = child_request.input();
             assert_eq!(
                 (
                     child_input
-                        .first()
+                        .get(1)
                         .and_then(|item| item.get("type"))
                         .and_then(Value::as_str),
                     child_input
-                        .first()
+                        .get(1)
                         .and_then(|item| item.get("role"))
                         .and_then(Value::as_str),
                 ),
                 (Some("message"), Some("developer")),
-                "full Responses child should retain base instructions as the first input developer message"
+                "Lite child should retain base instructions after the inherited tool declaration"
             );
             let child_base_instruction_group = child_request
                 .message_input_text_groups("developer")
                 .into_iter()
                 .next()
-                .expect("full Responses child request should contain a base-instructions developer message");
+                .expect("Lite child request should contain a base-instructions developer message");
             assert_eq!(
                 child_base_instruction_group, parent_base_instruction_group,
                 "full-history child should inherit the parent's base-instructions developer group"
@@ -2586,16 +2575,27 @@ async fn spawned_agent_uses_summary_support_for_final_model(
         sleep(Duration::from_millis(10)).await;
     };
     assert_eq!(child_body["model"], json!(REQUESTED_MODEL));
-    let expected_reasoning = if child_supports_summary {
-        json!({"effort": "medium", "summary": "detailed"})
-    } else {
-        json!({"effort": "medium"})
-    };
-    assert_eq!(child_body["reasoning"], expected_reasoning);
+    let reasoning = child_body["reasoning"]
+        .as_object()
+        .expect("child reasoning settings");
+    assert_eq!(
+        reasoning.get("effort").and_then(Value::as_str),
+        Some("medium")
+    );
+    assert_eq!(reasoning.contains_key("summary"), child_supports_summary);
+    if child_supports_summary {
+        assert_eq!(reasoning["summary"], "detailed");
+    }
     assert_eq!(
         child_body.get("stream_options").is_some(),
         child_supports_summary
     );
+    if child_supports_summary {
+        assert_eq!(
+            child_body["stream_options"]["reasoning_summary_delivery"],
+            "sequential_cutoff"
+        );
+    }
 
     Ok(())
 }
@@ -2695,12 +2695,12 @@ async fn spawned_multi_agent_v2_child_inherits_parent_developer_context() -> Res
 }
 
 // Merge-safety anchor: a recognized V2-unmarked child model inherits collaboration from its V2 parent; explicit identity changes use fresh no-history children.
-#[test_case(None, None, Some(ReasoningEffort::Ultra), Some("medium"), false, ThreadHistoryMode::Legacy, true; "encrypted")]
-#[test_case(None, None, Some(ReasoningEffort::Ultra), Some("medium"), true, ThreadHistoryMode::Paginated, true; "plaintext")]
-#[test_case(Some("gpt-5.6-luna"), None, Some(ReasoningEffort::Ultra), Some("medium"), false, ThreadHistoryMode::Legacy, false; "luna encrypted leaf")]
-#[test_case(Some("gpt-5.5"), Some(ReasoningEffort::High), Some(ReasoningEffort::Ultra), Some("high"), false, ThreadHistoryMode::Paginated, true; "unspecified gpt 5.5 inherits v2")]
-#[test_case(None, None, Some(ReasoningEffort::Persistent), Some("disabled"), false, ThreadHistoryMode::Paginated, true; "inherited persistent effort")]
-#[test_case(None, None, None, None, false, ThreadHistoryMode::Legacy, true; "unknown model without effort default")]
+#[test_case(None, None, Some(ReasoningEffort::Ultra), Some("medium"), false, ThreadHistoryMode::Legacy, (true, false); "encrypted")]
+#[test_case(None, None, Some(ReasoningEffort::Ultra), Some("medium"), true, ThreadHistoryMode::Paginated, (true, false); "plaintext")]
+#[test_case(Some("gpt-5.6-luna"), None, Some(ReasoningEffort::Ultra), Some("medium"), false, ThreadHistoryMode::Legacy, (false, true); "luna encrypted leaf")]
+#[test_case(Some("gpt-5.5"), Some(ReasoningEffort::High), Some(ReasoningEffort::Ultra), Some("high"), false, ThreadHistoryMode::Paginated, (true, false); "unspecified gpt 5.5 inherits v2")]
+#[test_case(None, None, Some(ReasoningEffort::Persistent), Some("disabled"), false, ThreadHistoryMode::Paginated, (true, false); "inherited persistent effort")]
+#[test_case(None, None, None, None, false, ThreadHistoryMode::Legacy, (true, false); "unknown model without effort default")]
 #[tokio::test]
 async fn multi_agent_v2_spawn_sends_agent_message_to_child(
     model: Option<&str>,
@@ -2709,8 +2709,9 @@ async fn multi_agent_v2_spawn_sends_agent_message_to_child(
     expected_reasoning_effort: Option<&str>,
     plaintext: bool,
     history_mode: ThreadHistoryMode,
-    expects_collaboration_tools: bool,
+    expected_tools: (bool, bool),
 ) -> Result<()> {
+    let (expects_collaboration_tools, child_uses_lite) = expected_tools;
     let output: &'static Mutex<Vec<u8>> = Box::leak(Box::new(Mutex::new(Vec::new())));
     let subscriber = tracing_subscriber::fmt()
         .with_ansi(false)
@@ -2912,10 +2913,12 @@ async fn multi_agent_v2_spawn_sends_agent_message_to_child(
         })
     };
     if !expects_collaboration_tools {
-        assert!(
-            !declares_collaboration(&child_body["tools"]),
-            "leaf workers must not receive top-level collaboration tools",
-        );
+        if !child_uses_lite {
+            assert!(
+                !declares_collaboration(&child_body["tools"]),
+                "leaf workers must not receive top-level collaboration tools",
+            );
+        }
         let input = child_request.input();
         if let Some(last_declaration) = input.iter().rposition(|item| {
             item["type"] == "additional_tools" && declares_collaboration(&item["tools"])
@@ -2941,10 +2944,29 @@ async fn multi_agent_v2_spawn_sends_agent_message_to_child(
         }
     }
     // Merge-safety anchor: leaf status follows the selected model's effective V2 policy, not the presence of an explicit model override; inherited declarations remain historical even after removal.
-    assert_eq!(
-        declares_collaboration(&child_body["tools"]),
-        expects_collaboration_tools,
-    );
+    if child_uses_lite {
+        assert!(
+            !expects_collaboration_tools,
+            "the Lite fixture is a fresh leaf"
+        );
+        initial_responses_lite_tools(&child_body);
+        for declaration in child_request.inputs_of_type("additional_tools") {
+            let tools = declaration["tools"]
+                .as_array()
+                .expect("Lite tool declaration array");
+            assert!(
+                !tools
+                    .iter()
+                    .any(|tool| tool["name"] == MULTI_AGENT_V2_NAMESPACE),
+                "fresh Lite leaf must not expose collaboration tools"
+            );
+        }
+    } else {
+        assert_eq!(
+            declares_collaboration(&child_body["tools"]),
+            expects_collaboration_tools,
+        );
+    }
     if plaintext {
         let parent_request = parent_request_log
             .requests()

@@ -304,11 +304,13 @@ async fn partial_answers_survive_forked_child_requests(
             )),
             responses::strip_response_item_ids_from_json(json!(parent_input))
         );
-        assert_eq!(body["tools"], requests[1].body_json()["tools"]);
+        let parent_body = requests[1].body_json();
         assert_eq!(
-            body["instructions"],
-            requests[1].body_json()["instructions"]
+            responses::initial_responses_lite_tools(&body),
+            responses::initial_responses_lite_tools(&parent_body)
         );
+        assert!(body.get("instructions").is_none());
+        assert!(parent_body.get("instructions").is_none());
         // Merge-safety anchor: full-history forks retain the captured parent developer identity, not the generic child default.
         let developer_texts = child_requests[0].message_input_texts("developer");
         assert!(

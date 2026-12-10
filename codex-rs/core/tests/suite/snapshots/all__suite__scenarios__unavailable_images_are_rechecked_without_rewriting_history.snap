@@ -6,46 +6,76 @@ Scenario: Available file references pass through. A later request replaces missi
 
 ## Window 1
 -- request 1 (turn) --
-00:message/developer:
+00:additional_tools/developer (3; hash=cb20e4f1176c1812):
+        - namespace/functions; hash=209e3236954c7ad1
+          - custom/exec
+          - function/wait
+          - function/request_user_input
+          - function/request_user_input_async
+        - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
+          - function/sleep
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+          - function/wait_agent
+01:message/developer:
     <MODEL_INSTRUCTIONS>
-01:message/developer[2]:
+02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <COLLABORATION_MODE>
-02:message/developer:
-    <MULTI_AGENT_ROLE>
 03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
+05:message/user:
     <ENVIRONMENT_CONTEXT>
-05:message/user[5]:
+06:message/user[5]:
     [01] Compare these images.
-    [02] <input_image:detail,file_id>
-    [03] <input_image:detail,file_id>
-    [04] <input_image:detail,file_id>
-    [05] <input_image:detail,file_id>
-06:configuration_update:reasoning={"effort":"low"}
+    [02] <input_image:file_id>
+    [03] <input_image:file_id>
+    [04] <input_image:file_id>
+    [05] <input_image:file_id>
+07:configuration_update:reasoning={"effort":"low"}
 
-## Window 2 (after request 1: input diverged at item 05)
+## Window 2 (after request 1: input diverged at item 06)
 -- request 2 (turn) --
-00:message/developer:
+00:additional_tools/developer (3; hash=cb20e4f1176c1812):
+        - namespace/functions; hash=209e3236954c7ad1
+          - custom/exec
+          - function/wait
+          - function/request_user_input
+          - function/request_user_input_async
+        - namespace/clock: Tools for reading and waiting on time.; hash=f402e8c5e9b5e317
+          - function/sleep
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+          - function/wait_agent
+01:message/developer:
     <MODEL_INSTRUCTIONS>
-01:message/developer[2]:
+02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <COLLABORATION_MODE>
-02:message/developer:
-    <MULTI_AGENT_ROLE>
 03:message/developer:
+    <MULTI_AGENT_ROLE>
+04:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
+05:message/user:
     <ENVIRONMENT_CONTEXT>
-05:message/user[5]:
+06:message/user[5]:
     [01] Compare these images.
     [02] [image unavailable]
-    [03] <input_image:detail,file_id>
+    [03] <input_image:file_id>
     [04] [image unavailable]
-    [05] <input_image:detail,file_id>
-06:configuration_update:reasoning={"effort":"low"}
-07:message/assistant:
+    [05] <input_image:file_id>
+07:configuration_update:reasoning={"effort":"low"}
+08:message/assistant:
     The images are available.
-08:message/user:
+09:message/user:
     Compare them again.

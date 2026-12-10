@@ -17,6 +17,7 @@ pub enum UsageAttributionPolicy {
 /// auth, regardless of the base URL. The headers are sent on HTTP requests and
 /// WebSocket handshakes; changes require a new socket. Other providers and
 /// unrelated threads do not inherit these headers.
+/// The resolved Responses format owns the Lite selector; this map cannot override it.
 #[derive(Clone)]
 pub struct CodexResponsesHeaders {
     pub model: String,

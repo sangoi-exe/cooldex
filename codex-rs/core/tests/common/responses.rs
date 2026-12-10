@@ -516,6 +516,22 @@ pub(crate) fn output_value_to_text(value: &Value) -> Option<String> {
     }
 }
 
+/// Returns the nonempty initial declaration from an incremental Responses Lite request.
+pub fn initial_responses_lite_tools(body: &Value) -> &[Value] {
+    assert!(body.get("tools").is_none(), "Lite tools must be in input");
+    let declaration = body["input"]
+        .as_array()
+        .and_then(|input| input.first())
+        .expect("initial Lite tool declaration");
+    assert_eq!(declaration["type"], "additional_tools");
+    assert_eq!(declaration["role"], "developer");
+    let tools = declaration["tools"]
+        .as_array()
+        .expect("initial Lite tools array");
+    assert!(!tools.is_empty(), "initial Lite tools must not be empty");
+    tools
+}
+
 pub fn namespace_child_tool<'a>(
     body: &'a Value,
     namespace: &str,

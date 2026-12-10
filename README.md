@@ -38,7 +38,7 @@ The WSL/Linux x86_64 release contains exactly:
 
 <!-- Merge-safety anchor: Cooldex supports only the codex and cdx-dev local command lanes. -->
 
-Cooldex tracks its upstream baseline and keeps a small local surface for bounded current-thread `recall`, post-compaction continuity, MultiAgentV2 controls, a local app-server child, a source/development Computer Use island, and the full-Responses override for the GPT-5.6 model family. Local operator support includes `cargo-guard` and two separate local command lanes: `codex` and `cdx-dev`.
+Cooldex tracks its upstream baseline and keeps a small local surface for bounded current-thread `recall`, post-compaction continuity, MultiAgentV2 controls, a local app-server child, a source/development Computer Use island, and a [global Responses request format](docs/config.md#responses-request-format). Local operator support includes `cargo-guard` and two separate local command lanes: `codex` and `cdx-dev`.
 
 `codex` is the regular stable lane. `cdx-dev` is the development-session lane. These roles support local workflow; they do not define separate deployment environments. Native package, standalone release, and installation source are retained; the Python SDK and its runtime wheel, the TypeScript SDK, and npm distribution products are retired.
 

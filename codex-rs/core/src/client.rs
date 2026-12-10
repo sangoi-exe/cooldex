@@ -132,6 +132,7 @@ use crate::context::ContextualUserFragment;
 use crate::cyber_access_program;
 use crate::feedback_tags;
 use crate::responses_metadata::CodexResponsesMetadata;
+use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_metadata::subagent_header_value;
 use crate::util::emit_feedback_auth_recovery_tags;
 use codex_feedback::FeedbackRequestTags;
@@ -1129,7 +1130,12 @@ impl ModelClient {
             model: model_info.slug.clone(),
             input,
             tools,
-            tool_choice: "auto".to_string(),
+            // Merge-safety anchor: Lite declares tools in history. Disable calls during handoff synthesis without rewriting that history.
+            tool_choice: match responses_metadata.request_kind {
+                Some(CodexResponsesRequestKind::PreCompactHandoff) => "none",
+                _ => "auto",
+            }
+            .to_string(),
             parallel_tool_calls: prompt.parallel_tool_calls && !model_info.use_responses_lite,
             reasoning: Some(reasoning),
             max_output_tokens: prompt.max_output_tokens,
@@ -1216,11 +1222,14 @@ impl ModelClient {
     }
 
     fn responses_headers(&self, auth: Option<&CodexAuth>, model: &str) -> ApiHeaderMap {
-        self.codex_responses_headers
+        let mut headers = self
+            .codex_responses_headers
             .as_ref()
             .filter(|config| config.model == model && self.uses_codex_backend(auth))
             .map(|config| config.headers.clone())
-            .unwrap_or_default()
+            .unwrap_or_default();
+        headers.remove(X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER);
+        headers
     }
 
     fn uses_codex_backend(&self, auth: Option<&CodexAuth>) -> bool {
@@ -1320,7 +1329,7 @@ impl ModelClient {
         let result = match tokio::time::timeout(
             websocket_connect_timeout,
             ApiWebSocketResponsesClient::new(
-                with_default_stream_exclusions(api_provider),
+                prepare_responses_stream_provider(api_provider),
                 api_auth,
             )
             .connect(
@@ -1912,7 +1921,7 @@ impl ResponsesHttpExecutor<'_> {
             inference_trace_attempt.record_started(&request);
             let client = ApiResponsesClient::new(
                 transport,
-                with_default_stream_exclusions(client_setup.api_provider),
+                prepare_responses_stream_provider(client_setup.api_provider),
                 client_setup.api_auth,
             )
             .with_telemetry(Some(request_telemetry), Some(sse_telemetry));
@@ -2531,8 +2540,12 @@ fn build_responses_headers(
     headers
 }
 
-/// Apply stream defaults after resolving provider headers so explicit values win.
-fn with_default_stream_exclusions(mut provider: ApiProvider) -> ApiProvider {
+/// Prepare the provider headers shared by native Responses streaming transports.
+fn prepare_responses_stream_provider(mut provider: ApiProvider) -> ApiProvider {
+    // Merge-safety anchor: the resolved Responses dialect is per request, not a provider default or shared WebSocket connection setting.
+    provider
+        .headers
+        .remove(X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER);
     // Negotiate separately from x-codex-exclude for servers that recognize only that header.
     provider
         .headers

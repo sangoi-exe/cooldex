@@ -95,6 +95,7 @@ use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_message_item_added;
 use core_test_support::responses::ev_output_text_delta;
 use core_test_support::responses::ev_response_created;
+use core_test_support::responses::initial_responses_lite_tools;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_mock_server;
@@ -1228,11 +1229,15 @@ async fn astra_asks_an_async_question_and_receives_the_answer_while_working() ->
         .map(|item| item["role"].as_str().expect("message role"))
         .collect::<Vec<_>>();
     assert_eq!(relevant_messages, ["assistant", "user"]);
-    // Merge-safety anchor: named Astra retains full Responses; its direct async-question tool is a flat top-level function, not a namespace child or Lite positional declaration.
+    // Merge-safety anchor: the async question tool retains its catalog parameter schema in the model-visible Lite declaration.
     for request in &requests {
-        let tool = request["tools"]
+        let functions = initial_responses_lite_tools(request)
+            .iter()
+            .find(|tool| tool["type"] == "namespace" && tool["name"] == "functions")
+            .expect("Lite should expose the functions namespace");
+        let tool = functions["tools"]
             .as_array()
-            .expect("full Responses should expose a top-level tool catalog")
+            .expect("functions namespace tools")
             .iter()
             .find(|tool| tool["type"] == "function" && tool["name"] == "request_user_input_async")
             .expect("the async question tool should be directly visible to the model");
@@ -3976,6 +3981,14 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
             .expect("handoff metadata"),
     )?;
     assert_eq!(handoff_metadata["request_kind"], "pre_compact_handoff");
+    assert_eq!(handoff["tool_choice"], "none");
+    assert_eq!(requests[2]["tool_choice"], "auto");
+    if matches!(suffix, LiveSuffix::User) {
+        assert_eq!(
+            initial_responses_lite_tools(handoff),
+            initial_responses_lite_tools(&requests[2])
+        );
+    }
     let handoff_input = handoff["input"].to_string();
     assert!(handoff_input.contains("I will check who is available."));
     assert!(

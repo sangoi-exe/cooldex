@@ -86,6 +86,7 @@ const OPENAI_BETA_HEADER: &str = "OpenAI-Beta";
 const USER_AGENT_HEADER: &str = "user-agent";
 const WS_V2_BETA_HEADER_VALUE: &str = "responses_websockets=2026-02-06";
 const X_CLIENT_REQUEST_ID_HEADER: &str = "x-client-request-id";
+const RESPONSES_LITE_HEADER: &str = "x-openai-internal-codex-responses-lite";
 const WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY: &str =
     "ws_request_header_x_openai_internal_codex_responses_lite";
 const TEST_INSTALLATION_ID: &str = "11111111-1111-4111-8111-111111111111";
@@ -1194,6 +1195,7 @@ async fn responses_websocket_reconnects_after_account_switch() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+// Merge-safety anchor: provider defaults cannot impose a Responses dialect on a shared WebSocket connection.
 async fn responses_websocket_sends_responses_lite_metadata_per_request() {
     skip_if_no_network!();
 
@@ -1204,7 +1206,25 @@ async fn responses_websocket_sends_responses_lite_metadata_per_request() {
     ]])
     .await;
 
-    let harness = websocket_harness(&server).await;
+    let mut provider = websocket_provider(&server);
+    provider.http_headers = Some(std::collections::HashMap::from([
+        (
+            "X-OpenAI-Internal-Codex-Responses-Lite".into(),
+            "true".into(),
+        ),
+        ("X-Test-Unrelated".into(), "retained".into()),
+        (
+            "X-Codex-Exclude-Stream-Fields".into(),
+            "custom.field".into(),
+        ),
+    ]));
+    let harness = websocket_harness_with_provider_options(
+        provider,
+        /*runtime_metrics_enabled*/ false,
+        /*concurrent_reasoning_summaries_enabled*/ false,
+        /*enabled_features*/ &[],
+    )
+    .await;
     let normal_model_info = harness.model_info.clone();
     let mut lite_model_info = normal_model_info.clone();
     lite_model_info.use_responses_lite = true;
@@ -1235,6 +1255,16 @@ async fn responses_websocket_sends_responses_lite_metadata_per_request() {
     )
     .await;
 
+    let handshake = server.single_handshake();
+    assert_eq!(handshake.header(RESPONSES_LITE_HEADER), None);
+    assert_eq!(
+        handshake.header("x-test-unrelated").as_deref(),
+        Some("retained")
+    );
+    assert_eq!(
+        handshake.header("x-codex-exclude-stream-fields").as_deref(),
+        Some("custom.field")
+    );
     let connection = server.single_connection();
     assert_eq!(
         connection

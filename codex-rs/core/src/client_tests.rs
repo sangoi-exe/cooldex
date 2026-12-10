@@ -2437,9 +2437,14 @@ fn thread_responses_headers_are_scoped_to_model_and_backend_auth() {
         http::HeaderName::from_static("x-custom-request"),
         http::HeaderValue::from_static("example"),
     )]);
+    let mut supplied_headers = headers.clone();
+    supplied_headers.insert(
+        super::X_OPENAI_INTERNAL_CODEX_RESPONSES_LITE_HEADER,
+        http::HeaderValue::from_static("true"),
+    );
     model_client.codex_responses_headers = Some(Arc::new(crate::CodexResponsesHeaders {
         model: "selected-model".to_owned(),
-        headers: headers.clone(),
+        headers: supplied_headers,
     }));
     let chatgpt_auth = CodexAuth::create_dummy_chatgpt_auth_for_testing();
     let api_key_auth = CodexAuth::from_api_key("test-api-key");

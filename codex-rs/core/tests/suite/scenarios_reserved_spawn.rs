@@ -22,6 +22,7 @@ use codex_http_client::DestinationPolicy;
 use codex_http_client::NetworkPolicy;
 use codex_http_client::NetworkPolicyController;
 use codex_protocol::ThreadId;
+use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::dynamic_tools::DynamicToolCallRequest;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::ThreadHistoryMode;
@@ -330,7 +331,7 @@ async fn full_history_host_child_exposes_inherited_tools_in_full_responses() -> 
     let server = start_mock_server().await;
     let (test, parent, controller) = host_spawn_fixture(
         &server,
-        test_codex(),
+        test_codex().with_config(|config| config.responses_format = ResponsesFormat::Full),
         NetworkPolicy::unmanaged(),
         /*thread_instructions_provider*/ None,
     )
@@ -362,7 +363,7 @@ async fn full_history_host_child_exposes_inherited_tools_in_full_responses() -> 
     assert!(matches!(submission, StartIfIdleSubmission::Started { .. }));
     wait_for_successful_turn(&worker).await;
     let child_request = response.single_request();
-    // Merge-safety anchor: Astra children use Full Responses, so their custom tools are in the top-level catalog.
+    // Merge-safety anchor: this Full Responses contract exposes inherited custom tools in the top-level catalog.
     assert!(
         child_request.body_json()["tools"]
             .as_array()

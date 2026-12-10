@@ -6,55 +6,79 @@ Scenario: A worker inherits the parent prefix and captured developer identity un
 
 ## Window 1
 -- request 1 (turn) --
-00:message/developer:
+00:additional_tools/developer (2; hash=c5b1afadbcea1684):
+        - namespace/functions; hash=6b4335184edf0b0f
+          - custom/exec
+          - function/wait
+          - function/request_user_input
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+          - function/wait_agent
+01:message/developer:
     <MODEL_INSTRUCTIONS>
-01:message/developer[2]:
+02:message/developer[2]:
     [01] Coordinate the investigation.
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/developer:
-    You are /root. Coordinate the investigation.
 03:message/developer:
+    You are /root. Coordinate the investigation.
+04:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
 05:message/user:
+    <ENVIRONMENT_CONTEXT>
+06:message/user:
     Give me both results.
 -- request 2 (turn) --
-06:message/assistant:
-    The first result is ready.
 07:message/assistant:
-    Checking the remaining result.
+    The first result is ready.
 08:message/assistant:
+    Checking the remaining result.
+09:message/assistant:
     The second result is ready.
-09:message/user:
+10:message/user:
     Have a worker check both results.
 -- request 3 (turn) --
-10:function_call/collaboration.spawn_agent:{"fork_turns":"all","message":"Check both inherited results.","task_name":"worker"}
-11:function_call_output:{"task_name":"/root/worker"}
+11:function_call/collaboration.spawn_agent:{"fork_turns":"all","message":"Check both inherited results.","task_name":"worker"}
+12:function_call_output:{"task_name":"/root/worker"}
 
-## Window 2 (after request 3: input diverged at item 11)
+## Window 2 (after request 3: input diverged at item 12)
 -- request 4 (turn) --
-00:message/developer:
+00:additional_tools/developer (2; hash=c5b1afadbcea1684):
+        - namespace/functions; hash=6b4335184edf0b0f
+          - custom/exec
+          - function/wait
+          - function/request_user_input
+        - namespace/collaboration: Tools for spawning and managing sub-agents.; hash=502a915c4fbcc6cc
+          - function/followup_task
+          - function/interrupt_agent
+          - function/list_agents
+          - function/send_message
+          - function/spawn_agent
+          - function/wait_agent
+01:message/developer:
     <MODEL_INSTRUCTIONS>
-01:message/developer[2]:
+02:message/developer[2]:
     [01] Coordinate the investigation.
     [02] <PERMISSIONS_INSTRUCTIONS>
-02:message/developer:
-    You are /root. Coordinate the investigation.
 03:message/developer:
+    You are /root. Coordinate the investigation.
+04:message/developer:
     <MULTI_AGENT_MODE>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
 05:message/user:
+    <ENVIRONMENT_CONTEXT>
+06:message/user:
     Give me both results.
-06:message/assistant:
-    The first result is ready.
 07:message/assistant:
-    Checking the remaining result.
+    The first result is ready.
 08:message/assistant:
+    Checking the remaining result.
+09:message/assistant:
     The second result is ready.
-09:message/user:
+10:message/user:
     Have a worker check both results.
-10:function_call/collaboration.spawn_agent:{"fork_turns":"all","message":"Check both inherited results.","task_name":"worker"}
-11:function_call_output:aborted
-12:agent_message
+11:function_call/collaboration.spawn_agent:{"fork_turns":"all","message":"Check both inherited results.","task_name":"worker"}
+12:function_call_output:aborted
+13:agent_message

@@ -19,7 +19,7 @@ Set `responses_format` at the top level of `config.toml` to select the format fo
 responses_format = "catalog"
 ```
 
-`catalog` is the default when the key is absent. It keeps the model's effective catalog setting, or its normal default if the model is not in the catalog. `lite` always sends Responses Lite; `full` always sends full Responses. These choices do not select HTTP versus WebSocket. A forced format also applies to providers such as Vertex that normally select Full. If the provider rejects the selected format, Cooldex does not retry with a different one.
+`catalog` is the default when the key is absent. It keeps the model's effective catalog setting, or its normal default if the model is not in the catalog. `lite` always sends Responses Lite; `full` always sends full Responses. Provider and thread header defaults cannot override this choice; unrelated headers are preserved. These choices do not select HTTP versus WebSocket. A forced format also applies to providers such as Vertex that normally select Full. If the provider rejects the selected format, Cooldex does not retry with a different one.
 
 ### Skills, plugins, and synchronization
 
