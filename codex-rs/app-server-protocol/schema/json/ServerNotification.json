@@ -1149,6 +1149,41 @@
       ],
       "type": "object"
     },
+    "ContextCompactionPhase": {
+      "description": "The current operation in a live context compaction. `Cleared` removes phase evidence.",
+      "enum": [
+        "waitingForBackground",
+        "preparingHandoff",
+        "compacting",
+        "installing",
+        "cleared"
+      ],
+      "type": "string"
+    },
+    "ContextCompactionProgressNotification": {
+      "description": "Live-only phase of a context compaction item; it is not a replacement for item lifecycle events.",
+      "properties": {
+        "itemId": {
+          "type": "string"
+        },
+        "phase": {
+          "$ref": "#/definitions/ContextCompactionPhase"
+        },
+        "threadId": {
+          "type": "string"
+        },
+        "turnId": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "itemId",
+        "phase",
+        "threadId",
+        "turnId"
+      ],
+      "type": "object"
+    },
     "CreditsSnapshot": {
       "properties": {
         "balance": {
@@ -7615,6 +7650,26 @@
         "params"
       ],
       "title": "Item/startedNotification",
+      "type": "object"
+    },
+    {
+      "properties": {
+        "method": {
+          "enum": [
+            "item/contextCompaction/progress"
+          ],
+          "title": "Item/contextCompaction/progressNotificationMethod",
+          "type": "string"
+        },
+        "params": {
+          "$ref": "#/definitions/ContextCompactionProgressNotification"
+        }
+      },
+      "required": [
+        "method",
+        "params"
+      ],
+      "title": "Item/contextCompaction/progressNotification",
       "type": "object"
     },
     {

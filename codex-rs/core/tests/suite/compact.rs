@@ -35,6 +35,7 @@ use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::CodexErrorInfo;
+use codex_protocol::protocol::ContextCompactionPhase;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::HookRunStatus;
@@ -2354,23 +2355,56 @@ async fn post_turn_compaction_rechecks_review_after_handoff_started(
             .contains("Prepare a concise, execution-ready prompt-to-self")
     );
 
+    // The response is still gated: observe the live phase before allowing synthesis to finish.
+    let (handoff_item_id, mut started_ids) =
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let mut started_ids = Vec::new();
+            loop {
+                match test.codex.next_event().await.expect("turn event").msg {
+                    EventMsg::ItemStarted(ItemStartedEvent {
+                        item: TurnItem::ContextCompaction(item),
+                        ..
+                    }) => started_ids.push(item.id),
+                    EventMsg::ContextCompactionProgress {
+                        item_id,
+                        phase: ContextCompactionPhase::PreparingHandoff,
+                    } => break (item_id, started_ids),
+                    _ => {}
+                }
+            }
+        })
+        .await?;
+    if matches!(compaction, RemoteCompactionSupport::V2) {
+        assert_eq!(started_ids, [handoff_item_id.clone()]);
+    } else {
+        assert!(
+            started_ids.is_empty(),
+            "local start follows handoff synthesis"
+        );
+    }
+
     set_live_model_review_requirement(&test, MODEL, true).await?;
     release_handoff.send(()).expect("release admitted handoff");
-    let (started, completed) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
-        let mut started = false;
+    let (phases, completed) = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut phases = Vec::new();
         loop {
             match test.codex.next_event().await.expect("turn event").msg {
                 EventMsg::ItemStarted(ItemStartedEvent {
-                    item: TurnItem::ContextCompaction(_),
+                    item: TurnItem::ContextCompaction(item),
                     ..
-                }) => started = true,
-                EventMsg::TurnComplete(completed) => break (started, completed),
+                }) => started_ids.push(item.id),
+                EventMsg::ContextCompactionProgress { item_id, phase } => {
+                    assert_eq!(item_id, handoff_item_id);
+                    phases.push(phase);
+                }
+                EventMsg::TurnComplete(completed) => break (phases, completed),
                 _ => {}
             }
         }
     })
     .await?;
-    assert!(started, "the post-turn compaction path must have started");
+    assert_eq!(started_ids, [handoff_item_id]);
+    assert_eq!(phases, [ContextCompactionPhase::Cleared]);
     assert_eq!(
         completed.last_agent_message.as_deref(),
         Some("completed answer")
@@ -2446,27 +2480,35 @@ async fn refreshed_review_denies_handoff_but_preserves_token_budget_recovery() -
     set_live_model_review_requirement(&test, MODEL, true).await?;
     release_initial.send(()).expect("release admitted response");
 
-    let (started, finished, denied) =
+    let (started, finished, phases, denied) =
         tokio::time::timeout(std::time::Duration::from_secs(10), async {
-            let mut started = false;
-            let mut finished = false;
+            let mut started = None;
+            let mut finished = None;
+            let mut phases = Vec::new();
             loop {
                 match test.codex.next_event().await.expect("turn event").msg {
                     EventMsg::ItemStarted(ItemStartedEvent {
-                        item: TurnItem::ContextCompaction(_),
+                        item: TurnItem::ContextCompaction(item),
                         ..
-                    }) => started = true,
+                    }) => started = Some(item.id),
                     EventMsg::ItemCompleted(ItemCompletedEvent {
-                        item: TurnItem::ContextCompaction(_),
+                        item: TurnItem::ContextCompaction(item),
                         ..
-                    }) => finished = true,
-                    EventMsg::TurnComplete(completed) => break (started, finished, completed),
+                    }) => finished = Some(item.id),
+                    EventMsg::ContextCompactionProgress { item_id, phase } => {
+                        phases.push((item_id, phase));
+                    }
+                    EventMsg::TurnComplete(completed) => {
+                        break (started, finished, phases, completed);
+                    }
                     _ => {}
                 }
             }
         })
         .await?;
-    assert!(started && finished, "requestless rollover must complete");
+    let started = started.expect("requestless rollover must start");
+    assert_eq!(finished.as_deref(), Some(started.as_str()));
+    assert_eq!(phases, [(started, ContextCompactionPhase::Installing)]);
     assert!(
         denied
             .error
@@ -7157,6 +7199,7 @@ async fn local_pre_compact_handoff_excludes_unadmitted_input_and_precedes_recove
         .await?
         .codex;
 
+    let mut compaction_events = Vec::new();
     for user in [
         "LOCAL_ADMITTED_ONE",
         "LOCAL_ADMITTED_TWO",
@@ -7168,8 +7211,55 @@ async fn local_pre_compact_handoff_excludes_unadmitted_input_and_precedes_recove
                 text_elements: Vec::new(),
             }]))
             .await?;
-        wait_for_event(&codex, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+        loop {
+            let event = codex.next_event().await?;
+            let kind_and_item = match event.msg {
+                EventMsg::ContextCompactionProgress { item_id, phase } => Some((
+                    match phase {
+                        ContextCompactionPhase::WaitingForBackground => "waiting",
+                        ContextCompactionPhase::PreparingHandoff => "preparing",
+                        ContextCompactionPhase::Compacting => "compacting",
+                        ContextCompactionPhase::Installing => "installing",
+                        ContextCompactionPhase::Cleared => "cleared",
+                    },
+                    item_id,
+                )),
+                EventMsg::ItemStarted(ItemStartedEvent {
+                    item: TurnItem::ContextCompaction(item),
+                    ..
+                }) => Some(("started", item.id)),
+                EventMsg::ItemCompleted(ItemCompletedEvent {
+                    item: TurnItem::ContextCompaction(item),
+                    ..
+                }) => Some(("completed", item.id)),
+                EventMsg::TurnComplete(_) => break,
+                _ => None,
+            };
+            if let Some((kind, item_id)) = kind_and_item {
+                compaction_events.push((kind, item_id, event.id));
+            }
+        }
     }
+
+    assert_eq!(
+        compaction_events
+            .iter()
+            .map(|(kind, _, _)| *kind)
+            .collect::<Vec<_>>(),
+        [
+            "preparing",
+            "started",
+            "compacting",
+            "installing",
+            "completed"
+        ]
+    );
+    let (_, item_id, turn_id) = &compaction_events[0];
+    assert!(
+        compaction_events
+            .iter()
+            .all(|(_, item, turn)| item == item_id && turn == turn_id)
+    );
 
     let handoff_request = handoff_mock.single_request();
     let metadata: Value = serde_json::from_str(

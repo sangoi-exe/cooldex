@@ -4322,10 +4322,14 @@ async fn start_new_context_window_with_prepared_handoff_persists_checkpoint_stat
             .await
             .expect("world state should build"),
     );
-    let prepared_handoff =
-        prepare_pre_compact_handoff(&session, &step_context, &cancellation_token)
-            .await
-            .expect("persistence-disabled preparation must stay boundary-only");
+    let prepared_handoff = prepare_pre_compact_handoff(
+        &session,
+        &step_context,
+        &mut crate::compact::CompactionProgress::new(),
+        &cancellation_token,
+    )
+    .await
+    .expect("persistence-disabled preparation must stay boundary-only");
     let rollout_path =
         attach_thread_persistence(Arc::get_mut(&mut session).expect("unique session")).await;
     session
@@ -5366,7 +5370,7 @@ async fn open_thread_persistence_with_mode(
         .expect("thread should have rollout path")
 }
 
-async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
+pub(crate) async fn attach_thread_persistence(session: &mut Session) -> PathBuf {
     let rollout_path = open_thread_persistence(session).await;
     session
         .ensure_rollout_materialized(PersistContext::Standard)
@@ -6787,6 +6791,7 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
     let prepared_handoff = prepare_pre_compact_handoff(
         &session,
         &StepContext::for_test(Arc::clone(&turn_context)),
+        &mut crate::compact::CompactionProgress::new(),
         &CancellationToken::new(),
     )
     .await

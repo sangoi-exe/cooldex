@@ -295,12 +295,14 @@ impl ThreadEventStore {
             _ => {}
         }
 
+        // Merge-safety anchor: compaction phases are live only. Replaying an old phase would show work that might already have finished.
         // These notifications are either handled before routing or ignored by ChatWidget on
         // replay. In particular, raw response items and realtime audio can carry large payloads,
         // so cloning them into every thread's replay buffer only retains data the TUI cannot use.
         if matches!(
             notification.as_ref(),
             ServerNotification::RawResponseItemCompleted(_)
+                | ServerNotification::ContextCompactionProgress(_)
                 | ServerNotification::FileChangePatchUpdated(_)
                 | ServerNotification::ServerRequestResolved(_)
                 | ServerNotification::McpToolCallProgress(_)
@@ -669,6 +671,7 @@ mod tests {
     use crate::test_support::test_path_buf;
     use codex_app_server_protocol::AskForApproval;
     use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
+    use codex_app_server_protocol::ContextCompactionProgressNotification;
     use codex_app_server_protocol::HookCompletedNotification;
     use codex_app_server_protocol::HookEventName as AppServerHookEventName;
     use codex_app_server_protocol::HookExecutionMode as AppServerHookExecutionMode;
@@ -721,6 +724,23 @@ mod tests {
             network_proxy: None,
             rollout_path: Some(PathBuf::new()),
         }
+    }
+
+    #[test]
+    fn compaction_progress_is_not_recorded_for_thread_replay() {
+        let mut store = ThreadEventStore::new(/*capacity*/ 4);
+        let progress =
+            ServerNotification::ContextCompactionProgress(ContextCompactionProgressNotification {
+                thread_id: ThreadId::new().to_string(),
+                turn_id: "turn".to_string(),
+                item_id: "item".to_string(),
+                phase: codex_protocol::protocol::ContextCompactionPhase::PreparingHandoff,
+            });
+        store.push_notification_ref(&progress);
+        store.push_notification(progress);
+        assert!(store.buffer.is_empty());
+        assert!(store.snapshot().events.is_empty());
+        assert!(store.active_turn_id.is_none());
     }
 
     fn test_turn(turn_id: &str, status: TurnStatus, items: Vec<ThreadItemPayload>) -> Turn {

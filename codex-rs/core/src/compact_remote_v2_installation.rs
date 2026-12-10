@@ -23,7 +23,8 @@ pub(super) async fn run_compaction(
     world_state: &WorldState,
     compaction_metadata: CompactionTurnMetadata,
     analytics_details: &mut CompactionAnalyticsDetails,
-    mut started_item: Option<&TurnItem>,
+    mut started_item: bool,
+    progress: &mut CompactionProgress,
     candidate: Option<BackgroundCompactionCandidate>,
     fallback: CompactionFallback,
     cancellation_token: &CancellationToken,
@@ -38,6 +39,7 @@ pub(super) async fn run_compaction(
             compaction_metadata,
             analytics_details,
             started_item,
+            progress,
             Some(candidate),
             cancellation_token,
         )
@@ -53,9 +55,13 @@ pub(super) async fn run_compaction(
             }
             // The live suffix can leave an adopted prefix over budget. Try the existing
             // foreground path once, with a new item: adoption already completed its item.
-            started_item = None;
+            *progress = CompactionProgress::new();
+            started_item = false;
         } else if fallback == CompactionFallback::Skip {
             return Ok(false);
+        } else if !started_item {
+            progress.clear(sess, &step_context.turn).await;
+            *progress = CompactionProgress::new();
         }
     }
     build_and_install_compaction(
@@ -67,6 +73,7 @@ pub(super) async fn run_compaction(
         compaction_metadata,
         analytics_details,
         started_item,
+        progress,
         /*candidate*/ None,
         cancellation_token,
     )
@@ -82,7 +89,8 @@ async fn build_and_install_compaction(
     world_state: &WorldState,
     compaction_metadata: CompactionTurnMetadata,
     analytics_details: &mut CompactionAnalyticsDetails,
-    started_item: Option<&TurnItem>,
+    started_item: bool,
+    progress: &mut CompactionProgress,
     candidate: Option<BackgroundCompactionCandidate>,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<bool> {
@@ -105,11 +113,9 @@ async fn build_and_install_compaction(
     }
     // Merge-safety anchor: prepare operation-local handoff at actual compaction/adoption from the admitted live source, including work appended after background capture; the installer revalidates that source and captured prefix.
     let prepared_handoff =
-        prepare_pre_compact_handoff(sess, step_context, cancellation_token).await?;
-    let needs_start = started_item.is_none();
-    let compaction_item = started_item
-        .cloned()
-        .unwrap_or_else(|| TurnItem::ContextCompaction(ContextCompactionItem::new()));
+        prepare_pre_compact_handoff(sess, step_context, progress, cancellation_token).await?;
+    let needs_start = !started_item;
+    let compaction_item = progress.item().clone();
     let compaction_id = compaction_item.id();
     let compaction_trace = sess.services.rollout_thread_trace.compaction_trace_context(
         turn_context.sub_id.as_str(),
@@ -147,7 +153,7 @@ async fn build_and_install_compaction(
             &compaction_trace,
             compaction_metadata,
             analytics_details,
-            RemoteCompactV2AttemptInput::Foreground(client_session.as_deref_mut()),
+            RemoteCompactV2AttemptInput::Foreground(client_session.as_deref_mut(), progress),
         )
         .await;
         let (attempt, compaction_turn_context) = match attempt {
@@ -172,7 +178,7 @@ async fn build_and_install_compaction(
                     &fallback_compaction_trace,
                     compaction_metadata,
                     analytics_details,
-                    RemoteCompactV2AttemptInput::Foreground(client_session),
+                    RemoteCompactV2AttemptInput::Foreground(client_session, progress),
                 )
                 .await;
                 record_model_fallback(
@@ -219,6 +225,9 @@ async fn build_and_install_compaction(
             RetainedImageBudget::Disabled
         },
     );
+    progress
+        .report(sess, turn_context, ContextCompactionPhase::Installing)
+        .await;
     // Merge-safety anchor: install V2 compaction without looking up a retired reviewer model hash.
     let (window_number, window_ids) = sess.prepare_auto_compact_window().await;
     let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {

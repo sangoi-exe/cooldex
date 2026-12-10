@@ -2029,6 +2029,9 @@ server_notification_definitions! {
     TurnDiffUpdated => "turn/diff/updated" (v2::TurnDiffUpdatedNotification),
     TurnPlanUpdated => "turn/plan/updated" (v2::TurnPlanUpdatedNotification),
     ItemStarted => "item/started" (v2::ItemStartedNotification),
+    // Merge-safety anchor: compaction progress is an experimental, live-only notification, not a canonical item change.
+    #[experimental("item/contextCompaction/progress")]
+    ContextCompactionProgress => "item/contextCompaction/progress" (v2::ContextCompactionProgressNotification),
     ItemGuardianApprovalReviewStarted => "item/autoApprovalReview/started" (v2::ItemGuardianApprovalReviewStartedNotification),
     ItemGuardianApprovalReviewCompleted => "item/autoApprovalReview/completed" (v2::ItemGuardianApprovalReviewCompletedNotification),
     #[experimental("autoApprovalReview/strictReviewRequired")]

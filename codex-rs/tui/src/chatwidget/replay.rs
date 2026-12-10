@@ -416,7 +416,7 @@ impl ChatWidget {
                 );
             }
             ThreadItemPayload::ContextCompaction { id } => {
-                self.on_context_compaction_completed(&id, from_replay);
+                self.on_context_compaction_completed(&turn_id, &id, from_replay);
             }
             ThreadItemPayload::FunctionCallOutput {
                 name,

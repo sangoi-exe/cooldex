@@ -1,11 +1,12 @@
-// Merge-safety anchor: pre-compaction handoff synthesis is operation-local so generated text
-// never changes live history, recovery state, rollout state, or normal continuation ownership.
+// Merge-safety anchor: pre-compaction handoff synthesis remains operation-local until the shared
+// installer durably binds an accepted note to the checkpoint and pending recovery.
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::ResponseStream;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
+use crate::compact::CompactionProgress;
 use crate::compact::validate_compaction_request;
 use crate::context::PostCompactRecoveryContext;
 use crate::responses_metadata::CodexResponsesRequestKind;
@@ -24,6 +25,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
+use codex_protocol::protocol::ContextCompactionPhase;
 use codex_protocol::turn_input::CyberAccessProgram;
 use codex_rollout_trace::InferenceTraceContext;
 use futures::StreamExt;
@@ -32,7 +34,7 @@ use tracing::field;
 use tracing::trace_span;
 use tracing::warn;
 
-pub(crate) const PRE_COMPACT_HANDOFF_INSTRUCTIONS: &str = "Prepare a concise, execution-ready prompt-to-self for continuing this work after context compaction. Target about 1,000 visible tokens. Preserve the objective, current execution state, accepted decisions and constraints, essential concrete anchors, uncertainty, and the next action only when work remains. Clearly distinguish established facts and accepted decisions from proposals or uncertainty. Do not invent pending user input, do not answer a historical user request again, and do not use tools.";
+pub(crate) const PRE_COMPACT_HANDOFF_INSTRUCTIONS: &str = "Prepare a concise, execution-ready prompt-to-self as one operator-readable task-state note for continuing this work after context compaction. If compaction is installed, the note is saved with the checkpoint and can be read by the operator. Do not include private reasoning, hidden instructions, credentials, or raw input. Target about 1,000 visible tokens. Preserve the objective, current execution state, accepted decisions and constraints, essential concrete anchors, uncertainty, and the next action only when work remains. Clearly distinguish established facts and accepted decisions from proposals or uncertainty. Do not invent pending user input, do not answer a historical user request again, and do not use tools.";
 
 /// Frozen request inputs whose equality can reject installation from a stale source.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -176,7 +178,7 @@ impl PreCompactHandoffOutcome {
     }
 }
 
-/// A completed pre-compaction preparation, held only by the compaction operation.
+/// A completed pre-compaction preparation, staged by the operation until installation.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct PreparedPreCompactHandoff {
     source: PreCompactHandoffSource,
@@ -211,10 +213,11 @@ impl PreparedPreCompactHandoff {
     }
 }
 
-/// Prepares one hidden, tool-free handoff request without publishing generated text.
+/// Prepares one tool-free handoff without publishing its text before installation.
 pub(crate) async fn prepare_pre_compact_handoff(
     sess: &Session,
     step_context: &StepContext,
+    progress: &mut CompactionProgress,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<PreparedPreCompactHandoff> {
     if cancellation_token.is_cancelled() {
@@ -260,6 +263,16 @@ pub(crate) async fn prepare_pre_compact_handoff(
             recovery_instructions,
         });
     }
+    if cancellation_token.is_cancelled() {
+        return Err(CodexErr::TurnAborted);
+    }
+    progress
+        .report(
+            sess,
+            &step_context.turn,
+            ContextCompactionPhase::PreparingHandoff,
+        )
+        .await;
     let outcome = match synthesize_pre_compact_handoff(
         sess,
         &source,

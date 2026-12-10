@@ -4,6 +4,7 @@
 
 use std::sync::Arc;
 
+use crate::compact::CompactionProgress;
 use crate::compact_remote_v2::BackgroundCompactionCandidate;
 use crate::compact_remote_v2::capture_background_input;
 use crate::compact_remote_v2::run_background_compaction;
@@ -16,6 +17,7 @@ use codex_analytics::CompactionPhase;
 use codex_features::Feature;
 use codex_model_provider::RemoteCompactionSupport;
 use codex_otel::auth_storage::AuthStorageOriginator;
+use codex_protocol::protocol::ContextCompactionPhase;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -175,11 +177,12 @@ pub(super) async fn take_ready(
 pub(crate) async fn wait_for_pending(
     sess: &Session,
     step_context: &StepContext,
+    progress: &mut CompactionProgress,
 ) -> Option<Box<BackgroundCompactionCandidate>> {
     if !enabled(&step_context.turn) {
         return None;
     }
-    let result = {
+    let mut result = {
         let mut state = sess.state.lock().await;
         let result = state.async_compaction.result.take()?;
         let model = &step_context.settings.model_info;
@@ -193,8 +196,22 @@ pub(crate) async fn wait_for_pending(
         }
         result
     };
+    // Merge-safety anchor: foreground wait progress requires a viable pending receiver; ready or rejected results and speculative execution stay silent.
     // Release session state while the request finishes and charges its usage.
-    result.await.ok()
+    match result.try_recv() {
+        Ok(candidate) => Some(candidate),
+        Err(oneshot::error::TryRecvError::Closed) => None,
+        Err(oneshot::error::TryRecvError::Empty) => {
+            progress
+                .report(
+                    sess,
+                    &step_context.turn,
+                    ContextCompactionPhase::WaitingForBackground,
+                )
+                .await;
+            result.await.ok()
+        }
+    }
 }
 
 pub(crate) async fn shutdown_cancellation(sess: &Session) -> CancellationToken {

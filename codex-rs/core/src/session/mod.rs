@@ -4903,9 +4903,7 @@ impl Session {
         installation: CompactedHistoryInstallation<'a>,
         cancellation_token: Option<&CancellationToken>,
     ) -> CodexResult<bool> {
-        // Merge-safety anchor: compacted history, recovery identity, and the final transient
-        // handoff/recovery packet are prepared before durable persistence and published together
-        // only after that checkpoint succeeds; generated handoff text never enters rollout data.
+        // Merge-safety anchor: checkpoint only validated handoff text with its recovery identity after packet validation; publish the live history and cached packet only after that checkpoint succeeds.
         // Merge-safety anchor: take the settings-persistence permit before validating a
         // prepared source or building its recovery packet, then retain it through the durable
         // checkpoint and live publication so later settings cannot cross that boundary. Lifecycle
@@ -5115,6 +5113,10 @@ impl Session {
                 PostCompactRecoveryMarker {
                     boundary_item_id: identity.boundary_item_id.clone(),
                     handoff_preparation,
+                    handoff_text: prepared_handoff
+                        .as_ref()
+                        .and_then(PreparedPreCompactHandoff::handoff_text)
+                        .map(str::to_string),
                 }
             }),
             compaction_response_id: metadata.compaction_response_id,
@@ -5257,7 +5259,7 @@ impl Session {
                 Some(packet) => {
                     PostCompactRecoveryRuntimeState::pending_with_packet(recovery_identity, packet)
                 }
-                None => PostCompactRecoveryRuntimeState::pending(recovery_identity),
+                None => PostCompactRecoveryRuntimeState::pending(recovery_identity, None),
             };
             state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);
         }

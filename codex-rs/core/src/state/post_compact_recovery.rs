@@ -12,7 +12,13 @@ pub(crate) struct PostCompactRecoveryIdentity {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PendingPostCompactRecovery {
     identity: PostCompactRecoveryIdentity,
-    packet: Option<PostCompactRecoveryContext>,
+    content: PendingPostCompactRecoveryContent,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum PendingPostCompactRecoveryContent {
+    Unprepared { handoff_text: Option<String> },
+    Prepared(PostCompactRecoveryContext),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
@@ -40,10 +46,13 @@ pub(crate) enum PostCompactRecoveryRuntimeState {
 }
 
 impl PostCompactRecoveryRuntimeState {
-    pub(crate) fn pending(identity: PostCompactRecoveryIdentity) -> Self {
+    pub(crate) fn pending(
+        identity: PostCompactRecoveryIdentity,
+        handoff_text: Option<String>,
+    ) -> Self {
         Self::Pending(PendingPostCompactRecovery {
             identity,
-            packet: None,
+            content: PendingPostCompactRecoveryContent::Unprepared { handoff_text },
         })
     }
 
@@ -53,10 +62,11 @@ impl PostCompactRecoveryRuntimeState {
     ) -> Self {
         Self::Pending(PendingPostCompactRecovery {
             identity,
-            packet: Some(packet),
+            content: PendingPostCompactRecoveryContent::Prepared(packet),
         })
     }
 
+    #[cfg(test)]
     pub(crate) fn pending_identity(&self) -> Option<&PostCompactRecoveryIdentity> {
         match self {
             Self::Pending(pending) => Some(&pending.identity),
@@ -75,10 +85,12 @@ impl PostCompactRecoveryRuntimeState {
         match self {
             Self::Absent => Ok(None),
             Self::Blocked(failure) => Err(*failure),
-            Self::Pending(pending) => Ok(pending
-                .packet
-                .clone()
-                .map(|packet| (pending.identity.clone(), packet))),
+            Self::Pending(pending) => Ok(match &pending.content {
+                PendingPostCompactRecoveryContent::Unprepared { .. } => None,
+                PendingPostCompactRecoveryContent::Prepared(packet) => {
+                    Some((pending.identity.clone(), packet.clone()))
+                }
+            }),
         }
     }
 
@@ -89,15 +101,19 @@ impl PostCompactRecoveryRuntimeState {
         }
     }
 
-    pub(crate) fn packet(
+    pub(crate) fn pending_content(
         &self,
-        identity: &PostCompactRecoveryIdentity,
-    ) -> Result<Option<PostCompactRecoveryContext>, PostCompactRecoveryFailureClass> {
+    ) -> Result<
+        Option<(
+            PostCompactRecoveryIdentity,
+            PendingPostCompactRecoveryContent,
+        )>,
+        PostCompactRecoveryFailureClass,
+    > {
         match self {
             Self::Absent => Ok(None),
             Self::Blocked(failure) => Err(*failure),
-            Self::Pending(pending) if pending.identity == *identity => Ok(pending.packet.clone()),
-            Self::Pending(_) => Err(PostCompactRecoveryFailureClass::BoundaryMismatch),
+            Self::Pending(pending) => Ok(Some((pending.identity.clone(), pending.content.clone()))),
         }
     }
 
@@ -108,18 +124,16 @@ impl PostCompactRecoveryRuntimeState {
     ) -> Result<(), PostCompactRecoveryFailureClass> {
         match self {
             Self::Blocked(failure) => Err(*failure),
-            Self::Pending(pending) if pending.identity == *identity => {
-                match pending.packet.as_ref() {
-                    Some(cached) if cached != &packet => {
-                        Err(PostCompactRecoveryFailureClass::BoundaryMismatch)
-                    }
-                    Some(_) => Ok(()),
-                    None => {
-                        pending.packet = Some(packet);
-                        Ok(())
-                    }
+            Self::Pending(pending) if pending.identity == *identity => match &pending.content {
+                PendingPostCompactRecoveryContent::Prepared(cached) if cached != &packet => {
+                    Err(PostCompactRecoveryFailureClass::BoundaryMismatch)
                 }
-            }
+                PendingPostCompactRecoveryContent::Prepared(_) => Ok(()),
+                PendingPostCompactRecoveryContent::Unprepared { .. } => {
+                    pending.content = PendingPostCompactRecoveryContent::Prepared(packet);
+                    Ok(())
+                }
+            },
             Self::Absent | Self::Pending(_) => {
                 Err(PostCompactRecoveryFailureClass::BoundaryMismatch)
             }
@@ -138,12 +152,18 @@ impl PostCompactRecoveryRuntimeState {
             Self::Pending(pending)
                 if pending.identity == *identity && !turn_id.trim().is_empty() =>
             {
-                let payload_kind = match pending.packet.as_ref() {
-                    Some(packet) if packet.handoff().is_some() => {
+                let payload_kind = match &pending.content {
+                    PendingPostCompactRecoveryContent::Prepared(packet)
+                        if packet.handoff().is_some() =>
+                    {
                         PostCompactRecoveryPayloadKind::HandoffAndRecovery
                     }
-                    Some(_) => PostCompactRecoveryPayloadKind::RecoveryOnly,
-                    None => return Err(PostCompactRecoveryFailureClass::BoundaryMismatch),
+                    PendingPostCompactRecoveryContent::Prepared(_) => {
+                        PostCompactRecoveryPayloadKind::RecoveryOnly
+                    }
+                    PendingPostCompactRecoveryContent::Unprepared { .. } => {
+                        return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
+                    }
                 };
                 Ok(PostCompactRecoveryAppliedItem {
                     compaction_window_id: identity.compaction_window_id.clone(),

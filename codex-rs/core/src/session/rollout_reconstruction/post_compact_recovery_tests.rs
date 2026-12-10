@@ -14,6 +14,7 @@ use pretty_assertions::assert_eq;
 
 use crate::context::PostCompactRecoveryContext;
 use crate::session::post_compact_recovery::insert_post_compact_recovery_packet;
+use crate::state::PendingPostCompactRecoveryContent;
 
 const WINDOW_ID: &str = "019b3f6e-7a10-7cc3-8b6e-1d09e2f7a001";
 const OTHER_WINDOW_ID: &str = "019b3f6e-7a10-7cc3-8b6e-1d09e2f7a002";
@@ -56,6 +57,7 @@ fn compaction(
             PostCompactRecoveryMarker {
                 boundary_item_id: boundary_item_id.to_string(),
                 handoff_preparation: HandoffPreparation::Available,
+                handoff_text: None,
             }
         }),
         compaction_response_id: None,
@@ -114,6 +116,17 @@ fn marked_compaction() -> RolloutItem {
         Some(BOUNDARY_ID),
         Some(vec![boundary_item(BOUNDARY_ID)]),
     )
+}
+
+fn marked_compaction_with_handoff(preparation: HandoffPreparation, text: &str) -> RolloutItem {
+    let mut compacted = marked_compaction();
+    let RolloutItem::Compacted(checkpoint) = &mut compacted else {
+        unreachable!("fixture is a compaction");
+    };
+    let marker = checkpoint.post_compact_recovery.as_mut().expect("marker");
+    marker.handoff_preparation = preparation;
+    marker.handoff_text = Some(text.to_string());
+    compacted
 }
 
 #[test]
@@ -225,14 +238,63 @@ fn marked_compaction_without_application_is_pending() {
     let state = reconstruct(&[marked_compaction()]);
 
     assert_eq!(
-        state
-            .pending_identity()
-            .expect("marker without application remains pending"),
-        &PostCompactRecoveryIdentity {
-            compaction_window_id: WINDOW_ID.to_string(),
-            boundary_item_id: BOUNDARY_ID.to_string(),
-        }
+        state.pending_content().expect("legacy pending recovery"),
+        Some((
+            PostCompactRecoveryIdentity {
+                compaction_window_id: WINDOW_ID.to_string(),
+                boundary_item_id: BOUNDARY_ID.to_string(),
+            },
+            PendingPostCompactRecoveryContent::Unprepared { handoff_text: None },
+        ))
     );
+}
+
+#[test]
+fn saved_handoff_is_pending_without_constructing_a_packet() {
+    let text = " first line\n<&> second line ";
+    let state = reconstruct(&[marked_compaction_with_handoff(
+        HandoffPreparation::Available,
+        text,
+    )]);
+    assert_eq!(
+        state.pending_content().expect("pending recovery"),
+        Some((
+            PostCompactRecoveryIdentity {
+                compaction_window_id: WINDOW_ID.to_string(),
+                boundary_item_id: BOUNDARY_ID.to_string(),
+            },
+            PendingPostCompactRecoveryContent::Unprepared {
+                handoff_text: Some(text.to_string()),
+            },
+        ))
+    );
+    assert_eq!(state.pending_packet_snapshot().expect("snapshot"), None);
+}
+
+#[test]
+fn malformed_saved_handoff_blocks_reconstruction() {
+    for (preparation, text) in [
+        (HandoffPreparation::Available, " \n\t"),
+        (HandoffPreparation::NotAttempted, "note"),
+        (HandoffPreparation::RequestFailed, "note"),
+        (HandoffPreparation::LegacyUnknown, "note"),
+    ] {
+        let compacted = marked_compaction_with_handoff(preparation, text);
+        for items in [
+            vec![compacted.clone()],
+            vec![compacted, application(WINDOW_ID, BOUNDARY_ID, TURN_ID)],
+        ] {
+            let state = reconstruct(&items);
+            assert_eq!(
+                state.blocked_failure(),
+                Some(PostCompactRecoveryFailureClass::MalformedMarker)
+            );
+            assert_eq!(
+                state.pending_content(),
+                Err(PostCompactRecoveryFailureClass::MalformedMarker)
+            );
+        }
+    }
 }
 
 #[test]
@@ -254,14 +316,18 @@ fn available_preparation_with_recovery_only_application_is_valid_after_reconstru
         payload_kind: PostCompactRecoveryPayloadKind::RecoveryOnly,
     });
 
-    let state = reconstruct(&[marked_compaction(), application]);
-
-    assert_eq!(state, PostCompactRecoveryRuntimeState::Absent);
+    for checkpoint in [
+        marked_compaction(),
+        marked_compaction_with_handoff(HandoffPreparation::Available, "saved note"),
+    ] {
+        let state = reconstruct(&[checkpoint, application.clone()]);
+        assert_eq!(state, PostCompactRecoveryRuntimeState::Absent);
+    }
 }
 
 #[test]
 fn latest_compaction_owns_recovery_after_multiple_windows() {
-    let older = marked_compaction();
+    let older = marked_compaction_with_handoff(HandoffPreparation::Available, "older note");
     let latest_boundary_id = "msg_latest_boundary";
     let latest = compaction(
         Some(OTHER_WINDOW_ID),
@@ -271,13 +337,14 @@ fn latest_compaction_owns_recovery_after_multiple_windows() {
     let state = reconstruct(&[older, application(WINDOW_ID, BOUNDARY_ID, TURN_ID), latest]);
 
     assert_eq!(
-        state
-            .pending_identity()
-            .expect("latest compaction should supersede older recovery state"),
-        &PostCompactRecoveryIdentity {
-            compaction_window_id: OTHER_WINDOW_ID.to_string(),
-            boundary_item_id: latest_boundary_id.to_string(),
-        }
+        state.pending_content().expect("latest pending recovery"),
+        Some((
+            PostCompactRecoveryIdentity {
+                compaction_window_id: OTHER_WINDOW_ID.to_string(),
+                boundary_item_id: latest_boundary_id.to_string(),
+            },
+            PendingPostCompactRecoveryContent::Unprepared { handoff_text: None },
+        ))
     );
 }
 

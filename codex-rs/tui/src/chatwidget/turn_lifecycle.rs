@@ -12,6 +12,8 @@ pub(super) struct TurnLifecycleState {
     pub(super) agent_turn_running: bool,
     pub(super) last_turn_id: Option<String>,
     pub(super) budget_limited_turn_ids: HashSet<String>,
+    /// Retired operation ids cannot revive a stale live compaction phase.
+    pub(super) retired_compaction_ids: HashSet<String>,
     /// Completion labels already inserted into this thread's visible history.
     pub(super) rendered_completion_turn_ids: HashSet<String>,
     pub(super) goal_status_active_turn_started_at: Option<Instant>,
@@ -24,12 +26,14 @@ impl TurnLifecycleState {
             agent_turn_running: false,
             last_turn_id: None,
             budget_limited_turn_ids: HashSet::new(),
+            retired_compaction_ids: HashSet::new(),
             rendered_completion_turn_ids: HashSet::new(),
             goal_status_active_turn_started_at: None,
         }
     }
 
     pub(super) fn start(&mut self, now: Instant) {
+        self.retired_compaction_ids.clear();
         self.agent_turn_running = true;
         self.goal_status_active_turn_started_at = Some(now);
         self.sleep_inhibitor.set_turn_running(/*turn_running*/ true);

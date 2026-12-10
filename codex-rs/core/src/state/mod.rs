@@ -11,6 +11,7 @@ pub(crate) use additional_context::AdditionalContextFormat;
 pub(crate) use additional_context::AdditionalContextStore;
 pub(crate) use auto_compact_window::AutoCompactWindowIds;
 pub(crate) use auto_compact_window::AutoCompactWindowSnapshot;
+pub(crate) use post_compact_recovery::PendingPostCompactRecoveryContent;
 pub(crate) use post_compact_recovery::PostCompactRecoveryFailureClass;
 pub(crate) use post_compact_recovery::PostCompactRecoveryIdentity;
 pub(crate) use post_compact_recovery::PostCompactRecoveryRuntimeState;

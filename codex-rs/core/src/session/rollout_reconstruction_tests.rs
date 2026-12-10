@@ -543,6 +543,7 @@ async fn record_initial_history_restores_pending_post_compact_recovery() {
             post_compact_recovery: Some(PostCompactRecoveryMarker {
                 boundary_item_id: boundary_item_id.to_string(),
                 handoff_preparation: HandoffPreparation::Available,
+                handoff_text: None,
             }),
             mcp_resource_origins: None,
             compaction_response_id: None,
@@ -612,6 +613,7 @@ async fn post_compact_recovery_rollback_of_consuming_turn_restores_pending() {
             post_compact_recovery: Some(PostCompactRecoveryMarker {
                 boundary_item_id: boundary_item_id.to_string(),
                 handoff_preparation: HandoffPreparation::Available,
+                handoff_text: None,
             }),
             mcp_resource_origins: None,
             compaction_response_id: None,

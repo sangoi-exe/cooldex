@@ -20,6 +20,7 @@ use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
 use codex_app_server_protocol::CommandExecutionRequestApprovalResponse;
 use codex_app_server_protocol::CommandExecutionSource;
 use codex_app_server_protocol::CommandExecutionStatus;
+use codex_app_server_protocol::ContextCompactionProgressNotification;
 use codex_app_server_protocol::DeprecationNoticeNotification;
 use codex_app_server_protocol::DynamicToolCallParams;
 use codex_app_server_protocol::EnvironmentConnectionNotification;
@@ -1127,6 +1128,18 @@ pub(crate) async fn apply_bespoke_event_handling(
                 .await;
         }
         EventMsg::ViewImageToolCall(_) => {}
+        EventMsg::ContextCompactionProgress { item_id, phase } => {
+            outgoing
+                .send_server_notification(ServerNotification::ContextCompactionProgress(
+                    ContextCompactionProgressNotification {
+                        thread_id: conversation_id.to_string(),
+                        turn_id: event_turn_id,
+                        item_id,
+                        phase,
+                    },
+                ))
+                .await;
+        }
         EventMsg::ItemStarted(event) => {
             let should_emit = match &event.item {
                 // Approval and guardian flows can emit the command start notification before core
@@ -2234,6 +2247,7 @@ mod tests {
     use codex_protocol::plan_tool::PlanItemArg;
     use codex_protocol::plan_tool::StepStatus;
     use codex_protocol::protocol::AuthRecoveryEvent;
+    use codex_protocol::protocol::ContextCompactionPhase;
     use codex_protocol::protocol::CreditsSnapshot;
     use codex_protocol::protocol::EventMsg;
     use codex_protocol::protocol::GuardianAssessmentEvent;
@@ -3495,6 +3509,84 @@ mod tests {
             );
         }
 
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn compaction_progress_maps_event_identity_and_phase_to_notification() -> Result<()> {
+        let codex_home = TempDir::new()?;
+        let config = load_default_config_for_test(&codex_home).await;
+        let thread_manager = Arc::new(
+            codex_core::test_support::thread_manager_with_models_provider_and_home(
+                CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+                config.model_provider.clone(),
+                config.codex_home.to_path_buf(),
+                Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
+            ),
+        );
+        let codex_core::NewThread {
+            thread_id: conversation_id,
+            thread: conversation,
+            ..
+        } = thread_manager
+            .start_thread(codex_core::StartThreadOptions::new(config))
+            .await?;
+        let (tx, mut rx) = mpsc::channel(CHANNEL_CAPACITY);
+        let outgoing = Arc::new(OutgoingMessageSender::new(
+            tx,
+            codex_analytics::AnalyticsEventsClient::disabled(),
+        ));
+        let outgoing = ThreadScopedOutgoingMessageSender::new(
+            outgoing,
+            vec![ConnectionId(1)],
+            conversation_id,
+        );
+        let thread_state = new_thread_state();
+        let thread_watch_manager = ThreadWatchManager::new();
+
+        for (phase, wire_phase) in [
+            (
+                ContextCompactionPhase::WaitingForBackground,
+                "waitingForBackground",
+            ),
+            (ContextCompactionPhase::PreparingHandoff, "preparingHandoff"),
+            (ContextCompactionPhase::Compacting, "compacting"),
+            (ContextCompactionPhase::Installing, "installing"),
+            (ContextCompactionPhase::Cleared, "cleared"),
+        ] {
+            apply_bespoke_event_handling(
+                Event {
+                    id: "turn-from-event".to_string(),
+                    rollout_origin: None,
+                    msg: EventMsg::ContextCompactionProgress {
+                        item_id: "item-from-event".to_string(),
+                        phase,
+                    },
+                },
+                conversation_id,
+                Arc::clone(&conversation),
+                Arc::clone(&thread_manager),
+                outgoing.clone(),
+                Arc::clone(&thread_state),
+                thread_watch_manager.clone(),
+                0,
+            )
+            .await;
+
+            assert_eq!(
+                serde_json::to_value(recv_broadcast_notification(&mut rx).await?)?,
+                json!({
+                    "method": "item/contextCompaction/progress",
+                    "params": {
+                        "threadId": conversation_id.to_string(),
+                        "turnId": "turn-from-event",
+                        "itemId": "item-from-event",
+                        "phase": wire_phase,
+                    }
+                })
+            );
+        }
+        assert!(rx.try_recv().is_err());
         Ok(())
     }
 

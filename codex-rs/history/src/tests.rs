@@ -1114,14 +1114,20 @@ fn post_compact_recovery_marker_serializes_concrete_handoff_preparation() -> Res
     let marker = PostCompactRecoveryMarker {
         boundary_item_id: "msg_boundary".to_string(),
         handoff_preparation: HandoffPreparation::Available,
+        handoff_text: Some(" first line\n<&> second line ".to_string()),
     };
 
     assert_eq!(
-        serde_json::to_value(marker)?,
+        serde_json::to_value(&marker)?,
         json!({
             "boundary_item_id": "msg_boundary",
             "handoff_preparation": "available",
+            "handoff_text": " first line\n<&> second line ",
         })
+    );
+    assert_eq!(
+        serde_json::from_value::<PostCompactRecoveryMarker>(serde_json::to_value(&marker)?)?,
+        marker
     );
     assert_eq!(
         serde_json::to_value(HandoffPreparation::ContextWindowExceeded)?,
@@ -1173,6 +1179,7 @@ fn historical_post_compact_recovery_telemetry_deserializes_as_legacy_unknown() -
         PostCompactRecoveryMarker {
             boundary_item_id: "msg_boundary".to_string(),
             handoff_preparation: HandoffPreparation::LegacyUnknown,
+            handoff_text: None,
         }
     );
     assert_eq!(serde_json::to_value(marker)?, legacy_marker);

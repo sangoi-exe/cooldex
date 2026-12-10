@@ -11,6 +11,7 @@ use super::TurnContext;
 use crate::context::ContextualUserFragment;
 use crate::context::PostCompactRecoveryContext;
 use crate::context::PostCompactRecoveryContextError;
+use crate::state::PendingPostCompactRecoveryContent;
 use crate::state::PostCompactRecoveryFailureClass;
 use crate::state::PostCompactRecoveryIdentity;
 use crate::tool_batch::ToolItemKind;
@@ -23,24 +24,17 @@ impl Session {
         turn_context: &TurnContext,
         input: &mut Vec<ResponseItem>,
     ) -> CodexResult<Option<PostCompactRecoveryIdentity>> {
-        let (identity, cached_packet) = {
+        let pending = {
             let state = self.state.lock().await;
-            let Some(identity) = state.post_compact_recovery.pending_identity().cloned() else {
-                return match state.post_compact_recovery.blocked_failure() {
-                    Some(failure) => Err(blocked_error(failure)),
-                    None => Ok(None),
-                };
-            };
-            let cached_packet = state
-                .post_compact_recovery
-                .packet(&identity)
-                .map_err(blocked_error)?;
-            (identity, cached_packet)
+            state.post_compact_recovery.pending_content()
+        };
+        let Some((identity, content)) = pending.map_err(blocked_error)? else {
+            return Ok(None);
         };
 
-        let packet = match cached_packet {
-            Some(packet) => packet,
-            None => {
+        let packet = match content {
+            PendingPostCompactRecoveryContent::Prepared(packet) => packet,
+            PendingPostCompactRecoveryContent::Unprepared { handoff_text } => {
                 let instructions = turn_context
                     .config
                     .post_compact_recovery_instructions
@@ -50,7 +44,7 @@ impl Session {
                     &identity.compaction_window_id,
                     &identity.boundary_item_id,
                     instructions,
-                    None,
+                    handoff_text.as_deref(),
                 ) {
                     Ok(packet) => packet,
                     Err(error) => {

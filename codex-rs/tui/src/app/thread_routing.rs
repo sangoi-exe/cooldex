@@ -1230,6 +1230,7 @@ impl App {
                         | ServerNotification::ThreadAttachmentUpdated(_)
                         | ServerNotification::ThreadSettingsUpdated(_)
                         | ServerNotification::McpToolCallProgress(_)
+                        | ServerNotification::ContextCompactionProgress(_)
                         | ServerNotification::FileChangePatchUpdated(_)
                         | ServerNotification::ServerRequestResolved(_)
                         | ServerNotification::ThreadRealtimeOutputAudioDelta(_)
@@ -2246,6 +2247,34 @@ mod tests {
     use crate::app_command::AppCommand as Op;
     use codex_protocol::models::ActivePermissionProfile;
     use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
+
+    #[tokio::test]
+    async fn inactive_compaction_progress_is_not_transcript_activity() {
+        let (mut app, _events, _ops) = super::super::tests::make_test_app_with_channels().await;
+        let thread_id = ThreadId::new();
+        app.enqueue_thread_notification(
+            thread_id,
+            ServerNotification::ContextCompactionProgress(
+                codex_app_server_protocol::ContextCompactionProgressNotification {
+                    thread_id: thread_id.to_string(),
+                    turn_id: "turn".to_string(),
+                    item_id: "item".to_string(),
+                    phase: codex_protocol::protocol::ContextCompactionPhase::PreparingHandoff,
+                },
+            ),
+        )
+        .await
+        .unwrap();
+        let store = app
+            .thread_event_channels
+            .get(&thread_id)
+            .unwrap()
+            .store
+            .lock()
+            .await;
+        assert!(!store.replay_may_have_output);
+        assert!(store.buffer.is_empty());
+    }
 
     #[tokio::test]
     async fn inactive_thread_numeric_elicitation_routes_and_submits_exact_default() {

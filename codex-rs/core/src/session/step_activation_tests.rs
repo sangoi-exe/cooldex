@@ -557,6 +557,7 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
         let prepared_handoff = crate::compact_handoff::prepare_pre_compact_handoff(
             session.as_ref(),
             step,
+            &mut crate::compact::CompactionProgress::new(),
             &cancellation_token,
         )
         .await

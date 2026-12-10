@@ -11,6 +11,7 @@ use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::write_chatgpt_auth;
 use codex_app_server_protocol::CodexErrorInfo;
+use codex_app_server_protocol::ContextCompactionProgressNotification;
 use codex_app_server_protocol::ItemCompletedNotification;
 use codex_app_server_protocol::ItemStartedNotification;
 use codex_app_server_protocol::JSONRPCError;
@@ -35,6 +36,7 @@ use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::UserInput as V2UserInput;
 use codex_config::types::AuthCredentialsStoreMode;
 use codex_features::Feature;
+use codex_protocol::protocol::ContextCompactionPhase;
 use codex_utils_absolute_path::test_support::PathExt;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
@@ -513,7 +515,9 @@ async fn thread_compact_start_triggers_compaction_and_returns_empty_response() -
     let updated_cwd = TempDir::new()?;
     let extra_root = TempDir::new()?;
     let updated_roots = vec![updated_cwd.path().abs(), extra_root.path().abs()];
-    compaction_config(&server.uri(), /*auto_compact_limit*/ 1_000_000).write(codex_home.path())?;
+    compaction_config(&server.uri(), /*auto_compact_limit*/ 1_000_000)
+        .disable_feature(Feature::TokenBudget)
+        .write(codex_home.path())?;
 
     // Top-level cwd restoration uses host-native paths, not a foreign executor's paths.
     let mut mcp = TestAppServer::builder()
@@ -577,6 +581,47 @@ async fn thread_compact_start_triggers_compaction_and_returns_empty_response() -
     assert_eq!(started.thread_id, thread_id);
     assert_eq!(completed.thread_id, thread_id);
     assert_eq!(started_id, completed_id);
+    assert_eq!(started.turn_id, completed.turn_id);
+
+    let mut phases = Vec::new();
+    while mcp
+        .pending_notification_methods()
+        .iter()
+        .any(|method| method == "item/contextCompaction/progress")
+    {
+        let progress: ContextCompactionProgressNotification = mcp
+            .read_notification("item/contextCompaction/progress")
+            .await?;
+        assert_eq!(progress.thread_id, thread_id);
+        assert_eq!(progress.turn_id, started.turn_id);
+        assert_eq!(progress.item_id, started_id);
+        phases.push(progress.phase);
+    }
+    assert!(phases.contains(&ContextCompactionPhase::Compacting));
+    assert!(phases.contains(&ContextCompactionPhase::Installing));
+
+    while mcp
+        .pending_notification_methods()
+        .iter()
+        .any(|method| method == "item/started")
+    {
+        let other: ItemStartedNotification = mcp.read_notification("item/started").await?;
+        assert!(!matches!(
+            other.item.payload,
+            ThreadItemPayload::ContextCompaction { .. }
+        ));
+    }
+    while mcp
+        .pending_notification_methods()
+        .iter()
+        .any(|method| method == "item/completed")
+    {
+        let other: ItemCompletedNotification = mcp.read_notification("item/completed").await?;
+        assert!(!matches!(
+            other.item.payload,
+            ThreadItemPayload::ContextCompaction { .. }
+        ));
+    }
     assert_eq!(
         raw_completed,
         RawResponseCompletedNotification {

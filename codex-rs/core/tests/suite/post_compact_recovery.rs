@@ -1256,10 +1256,6 @@ else:
         !persisted_items.contains("<post_compact_handoff>"),
         "the transient handoff packet must never enter persisted rollout items"
     );
-    assert!(
-        !persisted_items.contains("resume from the compacted state"),
-        "generated handoff content must never enter persisted rollout items"
-    );
     let compacted = items
         .iter()
         .rev()
@@ -1275,7 +1271,11 @@ else:
     assert_eq!(
         &marker.handoff_preparation,
         &HandoffPreparation::Available,
-        "the marker records successful synthesis without generated handoff content"
+        "the marker records successful synthesis"
+    );
+    assert_eq!(
+        marker.handoff_text.as_deref(),
+        Some("resume from the compacted state")
     );
     for (request, recovery_index, handoff_index) in [
         (
@@ -1356,6 +1356,193 @@ else:
         application_items[0].boundary_item_id,
         marker.boundary_item_id
     );
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    const NOTE: &str = "  Pending note\nliteral <tag> & more\n  last line  ";
+    const ESCAPED_CARRIER: &str = "<post_compact_handoff>\n  Pending note\nliteral \\u003ctag\\u003e \\u0026 more\n  last line  \n</post_compact_handoff>";
+    const OLD_INSTRUCTIONS: &str = "Instructions before checkpoint.";
+    const CURRENT_INSTRUCTIONS: &str = "Current recovery instructions after restart.";
+    let server = start_mock_server().await;
+    let requests = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_assistant_message("first-message", FIRST_REPLY),
+                ev_completed("first"),
+            ]),
+            sse(vec![
+                ev_assistant_message("compact-message", SUMMARY),
+                ev_completed("compact"),
+            ]),
+            sse(vec![
+                ev_assistant_message("resumed-message", "resumed"),
+                ev_completed("resumed"),
+            ]),
+            sse(vec![
+                ev_assistant_message("after-resume-message", "continued"),
+                ev_completed("after-resume"),
+            ]),
+        ],
+    )
+    .await;
+    let handoff_mock = mount_pre_compact_handoff_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("distinct-handoff", NOTE),
+            ev_completed("distinct-handoff"),
+        ]),
+    )
+    .await;
+    let mut initial_builder = test_codex().with_config(|config| {
+        config
+            .features
+            .disable(Feature::RemoteCompactionV2)
+            .expect("disable remote compaction v2");
+        config.model_provider.name = "OpenAI-compatible test provider".to_string();
+        config.compact_prompt = Some(SUMMARIZATION_PROMPT.to_string());
+        config.post_compact_recovery_instructions = Some(OLD_INSTRUCTIONS.to_string());
+        config.model_provider.request_max_retries = Some(0);
+        config.model_provider.stream_max_retries = Some(0);
+    });
+    let initial = initial_builder.build(&server).await?;
+    let home = initial.home.clone();
+    let rollout_path = test_rollout_path(&initial);
+    seed_and_compact(&initial.codex).await?;
+
+    let items = read_rollout_items(&rollout_path);
+    assert_pending_marker_without_application(&items);
+    let checkpoint = items
+        .iter()
+        .rev()
+        .find_map(|item| match item {
+            RolloutItem::Compacted(checkpoint) => Some(checkpoint),
+            _ => None,
+        })
+        .expect("installed checkpoint");
+    assert_eq!(checkpoint.window_number, Some(1));
+    let window_id = checkpoint.window_id.clone().expect("current window id");
+    let marker = checkpoint.post_compact_recovery.as_ref().expect("marker");
+    assert_eq!(marker.handoff_preparation, HandoffPreparation::Available);
+    assert_eq!(marker.handoff_text.as_deref(), Some(NOTE));
+    let boundary_id = marker.boundary_item_id.clone();
+    assert_eq!(
+        checkpoint
+            .replacement_history
+            .as_ref()
+            .and_then(|history| history.last())
+            .and_then(|envelope| envelope.item.id())
+            .map(|id| id.as_str()),
+        Some(boundary_id.as_str())
+    );
+    assert_eq!(
+        fs::read_to_string(&rollout_path)?
+            .matches("Pending note")
+            .count(),
+        1,
+        "the saved note occurs only in the checkpoint marker"
+    );
+    initial.codex.shutdown_and_wait().await?;
+
+    let mut resume_builder = test_codex().with_config(|config| {
+        config.model_provider.name = "OpenAI-compatible test provider".to_string();
+        config.post_compact_recovery_instructions = Some(CURRENT_INSTRUCTIONS.to_string());
+        config.model_provider.request_max_retries = Some(0);
+        config.model_provider.stream_max_retries = Some(0);
+    });
+    let resumed = resume_builder
+        .resume(&server, home.clone(), rollout_path.clone())
+        .await?;
+    resumed
+        .codex
+        .start_or_steer_turn(user_turn(LIVE_USER))
+        .await?;
+    wait_for_successful_turn_complete(&resumed.codex).await;
+    resumed.codex.shutdown_and_wait().await?;
+
+    let sent = requests.requests();
+    assert_eq!(sent.len(), 3);
+    let ((recovery_index, (_, recovery_text)), handoff) = recovery_fragments(&sent[2]);
+    let (handoff_index, (_, handoff_text)) = handoff.expect("saved handoff carrier");
+    assert_eq!(handoff_text, ESCAPED_CARRIER);
+    let recovery_document: serde_json::Value = serde_json::from_str(
+        recovery_text
+            .strip_prefix("<post_compact_recovery>")
+            .and_then(|text| text.strip_suffix("</post_compact_recovery>"))
+            .expect("recovery markers"),
+    )?;
+    assert_eq!(recovery_document["directive"], CURRENT_INSTRUCTIONS);
+    assert_eq!(recovery_document["compaction_window_id"], window_id);
+    assert_eq!(recovery_document["boundary_item_id"], boundary_id);
+    let input = sent[2].input();
+    let boundary_index = input
+        .iter()
+        .position(|item| {
+            item.get("id").and_then(serde_json::Value::as_str) == Some(boundary_id.as_str())
+        })
+        .expect("checkpoint boundary");
+    let user_index = input
+        .iter()
+        .position(|item| {
+            item.get("role").and_then(serde_json::Value::as_str) == Some("user")
+                && item
+                    .pointer("/content/0/text")
+                    .and_then(serde_json::Value::as_str)
+                    == Some(LIVE_USER)
+        })
+        .expect("new user input");
+    assert_eq!(handoff_index, boundary_index + 1);
+    assert_eq!(recovery_index, handoff_index + 1);
+    assert!(recovery_index < user_index);
+
+    let items = read_rollout_items(&rollout_path);
+    let persisted_items = serde_json::to_string(&items)?;
+    assert_eq!(persisted_items.matches("Pending note").count(), 1);
+    assert!(!persisted_items.contains("<post_compact_handoff>"));
+    assert!(!persisted_items.contains("<post_compact_recovery>"));
+    let applications = items
+        .iter()
+        .filter_map(|item| match item {
+            RolloutItem::PostCompactRecoveryApplied(applied) => Some(applied),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(applications.len(), 1);
+    assert_eq!(applications[0].compaction_window_id, window_id);
+    assert_eq!(applications[0].boundary_item_id, boundary_id);
+    assert_eq!(
+        applications[0].payload_kind,
+        PostCompactRecoveryPayloadKind::HandoffAndRecovery
+    );
+
+    let mut second_resume_builder = test_codex().with_config(|config| {
+        config.post_compact_recovery_instructions = Some(CURRENT_INSTRUCTIONS.to_string());
+        config.model_provider.request_max_retries = Some(0);
+        config.model_provider.stream_max_retries = Some(0);
+    });
+    let second_resume = second_resume_builder
+        .resume(&server, home, rollout_path.clone())
+        .await?;
+    second_resume
+        .codex
+        .start_or_steer_turn(user_turn(AFTER_RECOVERY_USER))
+        .await?;
+    wait_for_successful_turn_complete(&second_resume.codex).await;
+    second_resume.codex.shutdown_and_wait().await?;
+    let sent = requests.requests();
+    assert_eq!(sent.len(), 4);
+    assert_no_recovery_fragments(&sent[3]);
+    assert_eq!(
+        read_rollout_items(&rollout_path)
+            .iter()
+            .filter(|item| matches!(item, RolloutItem::PostCompactRecoveryApplied(_)))
+            .count(),
+        1
+    );
+    handoff_mock.single_request();
     Ok(())
 }
 

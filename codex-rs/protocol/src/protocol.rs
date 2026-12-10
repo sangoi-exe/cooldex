@@ -1528,6 +1528,19 @@ pub struct EnvironmentConnectionEvent {
     pub environment_id: String,
 }
 
+/// The current operation in a live context compaction. `Cleared` removes phase evidence.
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
+pub enum ContextCompactionPhase {
+    WaitingForBackground,
+    PreparingHandoff,
+    Compacting,
+    Installing,
+    Cleared,
+}
+
 /// Response event from the agent
 /// NOTE: Make sure none of these values have optional types, as it will mess up the extension code-gen.
 #[derive(Debug, Clone, Deserialize, Serialize, Display, JsonSchema, TS)]
@@ -1670,6 +1683,15 @@ pub enum EventMsg {
     #[ts(skip)]
     NetworkApprovalResolved {
         approval_id: String,
+    },
+
+    // Merge-safety anchor: progress is live-only and must not become a legacy serialized event.
+    #[serde(skip)]
+    #[schemars(skip)]
+    #[ts(skip)]
+    ContextCompactionProgress {
+        item_id: String,
+        phase: ContextCompactionPhase,
     },
 
     RequestPermissions(RequestPermissionsEvent),
@@ -6651,6 +6673,24 @@ mod tests {
         let legacy_summary: ReasoningSummaryConfig =
             serde_json::from_value(value["summary"].clone())?;
         assert_eq!(legacy_summary, ReasoningSummaryConfig::None);
+        Ok(())
+    }
+
+    #[test]
+    fn context_compaction_progress_has_no_legacy_wire_representation() -> Result<()> {
+        let event = EventMsg::ContextCompactionProgress {
+            item_id: "item-1".to_string(),
+            phase: ContextCompactionPhase::PreparingHandoff,
+        };
+        assert!(serde_json::to_value(&event).is_err());
+        assert!(
+            event
+                .as_legacy_events(/*show_raw_agent_reasoning*/ false)
+                .is_empty()
+        );
+        let schema = serde_json::to_string(&schemars::schema_for!(EventMsg))?;
+        assert!(!schema.contains("context_compaction_progress"));
+        assert!(!EventMsg::decl().contains("context_compaction_progress"));
         Ok(())
     }
 

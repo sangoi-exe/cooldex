@@ -1,0 +1,39 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "definitions": {
+    "ContextCompactionPhase": {
+      "description": "The current operation in a live context compaction. `Cleared` removes phase evidence.",
+      "enum": [
+        "waitingForBackground",
+        "preparingHandoff",
+        "compacting",
+        "installing",
+        "cleared"
+      ],
+      "type": "string"
+    }
+  },
+  "description": "Live-only phase of a context compaction item; it is not a replacement for item lifecycle events.",
+  "properties": {
+    "itemId": {
+      "type": "string"
+    },
+    "phase": {
+      "$ref": "#/definitions/ContextCompactionPhase"
+    },
+    "threadId": {
+      "type": "string"
+    },
+    "turnId": {
+      "type": "string"
+    }
+  },
+  "required": [
+    "itemId",
+    "phase",
+    "threadId",
+    "turnId"
+  ],
+  "title": "ContextCompactionProgressNotification",
+  "type": "object"
+}

@@ -204,7 +204,7 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
         None,
     )
     .expect("recovery packet");
-    let mut state = PostCompactRecoveryRuntimeState::pending(identity.clone());
+    let mut state = PostCompactRecoveryRuntimeState::pending(identity.clone(), None);
     state
         .cache_packet(&identity, packet.clone())
         .expect("cache packet");
@@ -239,8 +239,10 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
 
     assert_eq!(state.pending_identity(), Some(&identity));
     assert_eq!(
-        state.packet(&identity).expect("matching packet read"),
-        Some(packet)
+        state
+            .pending_packet_snapshot()
+            .expect("matching packet read"),
+        Some((identity, packet))
     );
 }
 
@@ -270,7 +272,7 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
         compaction_window_id: "window-missing-packet".to_string(),
         boundary_item_id: "msg-boundary-missing-packet".to_string(),
     };
-    let state = PostCompactRecoveryRuntimeState::pending(identity.clone());
+    let state = PostCompactRecoveryRuntimeState::pending(identity.clone(), None);
     let state_before = state.clone();
     let snapshot = pre_compact_handoff_input_snapshot_from_parts(
         vec![message(
@@ -299,7 +301,12 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
 
     assert_eq!(state, state_before);
     assert_eq!(state.pending_identity(), Some(&identity));
-    assert_eq!(state.packet(&identity).expect("matching packet read"), None);
+    assert_eq!(
+        state
+            .pending_packet_snapshot()
+            .expect("matching packet read"),
+        None
+    );
 }
 
 #[test]
@@ -556,9 +563,14 @@ async fn preparation_propagates_cancellation_before_hidden_inference() {
     let cancellation = CancellationToken::new();
     cancellation.cancel();
 
-    let error = prepare_pre_compact_handoff(&session, &step_context, &cancellation)
-        .await
-        .expect_err("cancellation must not degrade to a no-handoff outcome");
+    let error = prepare_pre_compact_handoff(
+        &session,
+        &step_context,
+        &mut CompactionProgress::new(),
+        &cancellation,
+    )
+    .await
+    .expect_err("cancellation must not degrade to a no-handoff outcome");
 
     assert!(matches!(error.details(), CodexErrorDetails::TurnAborted));
 }
@@ -583,9 +595,14 @@ async fn no_live_thread_prepares_without_inference_or_history_occupancy_change()
     let token_usage_before = session.token_usage_info().await;
     let step_context =
         crate::session::step_context::StepContext::for_test(Arc::clone(&turn_context));
-    let prepared = prepare_pre_compact_handoff(&session, &step_context, &CancellationToken::new())
-        .await
-        .expect("persistence-disabled session must retain upstream behavior");
+    let prepared = prepare_pre_compact_handoff(
+        &session,
+        &step_context,
+        &mut CompactionProgress::new(),
+        &CancellationToken::new(),
+    )
+    .await
+    .expect("persistence-disabled session must retain upstream behavior");
 
     assert_eq!(prepared.handoff_text(), None);
     assert_eq!(

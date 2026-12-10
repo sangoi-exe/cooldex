@@ -138,6 +138,9 @@ pub(super) fn server_notification_thread_target(
             Some(notification.thread_id.as_str())
         }
         ServerNotification::ContextCompacted(notification) => Some(notification.thread_id.as_str()),
+        ServerNotification::ContextCompactionProgress(notification) => {
+            Some(notification.thread_id.as_str())
+        }
         ServerNotification::ModelRerouted(notification) => Some(notification.thread_id.as_str()),
         ServerNotification::ModelVerification(notification) => {
             Some(notification.thread_id.as_str())
@@ -241,6 +244,7 @@ mod tests {
     use super::server_notification_thread_target;
     use crate::test_support::PathBufExt;
     use crate::test_support::test_path_buf;
+    use codex_app_server_protocol::ContextCompactionProgressNotification;
     use codex_app_server_protocol::GuardianWarningNotification;
     use codex_app_server_protocol::McpServerStartupState;
     use codex_app_server_protocol::McpServerStatusUpdatedNotification;
@@ -311,6 +315,30 @@ mod tests {
         assert_eq!(
             server_notification_thread_target(&notification),
             ServerNotificationThreadTarget::Thread(thread_id)
+        );
+    }
+
+    #[test]
+    fn compaction_progress_routes_only_to_its_thread() {
+        let thread_id = ThreadId::new();
+        let mut progress = ContextCompactionProgressNotification {
+            thread_id: thread_id.to_string(),
+            turn_id: "turn".to_string(),
+            item_id: "item".to_string(),
+            phase: codex_protocol::protocol::ContextCompactionPhase::PreparingHandoff,
+        };
+        assert_eq!(
+            server_notification_thread_target(&ServerNotification::ContextCompactionProgress(
+                progress.clone()
+            )),
+            ServerNotificationThreadTarget::Thread(thread_id)
+        );
+        progress.thread_id = "invalid".to_string();
+        assert_eq!(
+            server_notification_thread_target(&ServerNotification::ContextCompactionProgress(
+                progress
+            )),
+            ServerNotificationThreadTarget::InvalidThreadId("invalid".to_string())
         );
     }
 

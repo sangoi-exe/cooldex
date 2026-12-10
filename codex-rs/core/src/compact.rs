@@ -56,6 +56,7 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::ResponseInputItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::ContextCompactionPhase;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::user_input::UserInput;
@@ -68,6 +69,57 @@ use tracing::error;
 pub use codex_prompts::SUMMARIZATION_PROMPT;
 pub use codex_prompts::SUMMARY_PREFIX;
 const COMPACT_USER_MESSAGE_MAX_TOKENS: usize = 20_000;
+
+// Merge-safety anchor: transient foreground phases share the canonical item identity, and clearing an abandoned phase never fabricates a durable item lifecycle.
+/// The canonical item and transient visibility for one foreground compaction attempt.
+pub(crate) struct CompactionProgress {
+    item: TurnItem,
+    visible: bool,
+}
+
+impl CompactionProgress {
+    pub(crate) fn new() -> Self {
+        Self {
+            item: TurnItem::ContextCompaction(ContextCompactionItem::new()),
+            visible: false,
+        }
+    }
+
+    pub(crate) fn item(&self) -> &TurnItem {
+        &self.item
+    }
+
+    pub(crate) async fn report(
+        &mut self,
+        sess: &Session,
+        turn_context: &TurnContext,
+        phase: ContextCompactionPhase,
+    ) {
+        self.visible = true;
+        sess.send_event(
+            turn_context,
+            EventMsg::ContextCompactionProgress {
+                item_id: self.item.id(),
+                phase,
+            },
+        )
+        .await;
+    }
+
+    pub(crate) async fn clear(&mut self, sess: &Session, turn_context: &TurnContext) {
+        if self.visible {
+            self.visible = false;
+            sess.send_event(
+                turn_context,
+                EventMsg::ContextCompactionProgress {
+                    item_id: self.item.id(),
+                    phase: ContextCompactionPhase::Cleared,
+                },
+            )
+            .await;
+        }
+    }
+}
 
 // Merge-safety anchor: each compaction request checks current requirements against its captured model and reviewer without changing the request's settings.
 pub(crate) async fn validate_compaction_request(
@@ -255,19 +307,32 @@ async fn run_compact_task_inner(
             return Err(error);
         }
     }
-    let prepared_handoff =
-        prepare_pre_compact_handoff(&sess, step_context.as_ref(), cancellation_token).await?;
-    let result = run_compact_task_inner_impl(
-        Arc::clone(&sess),
-        step_context,
-        replacement_step_context,
-        input,
-        world_state,
-        compaction_metadata,
-        prepared_handoff,
-        cancellation_token,
-    )
+    let mut progress = CompactionProgress::new();
+    let result = async {
+        let prepared_handoff = prepare_pre_compact_handoff(
+            &sess,
+            step_context.as_ref(),
+            &mut progress,
+            cancellation_token,
+        )
+        .await?;
+        run_compact_task_inner_impl(
+            Arc::clone(&sess),
+            step_context,
+            replacement_step_context,
+            input,
+            world_state,
+            compaction_metadata,
+            prepared_handoff,
+            &mut progress,
+            cancellation_token,
+        )
+        .await
+    }
     .await;
+    if result.is_err() {
+        progress.clear(&sess, &turn_context).await;
+    }
     let status = compaction_status_from_result(&result);
     let codex_error = result.as_ref().err();
     if result.is_ok() {
@@ -321,11 +386,11 @@ async fn run_compact_task_inner_impl(
     world_state: Arc<WorldState>,
     compaction_metadata: CompactionTurnMetadata,
     prepared_handoff: PreparedPreCompactHandoff,
+    progress: &mut CompactionProgress,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<String> {
     let turn_context = &step_context.turn;
-    let compaction_item = TurnItem::ContextCompaction(ContextCompactionItem::new());
-    sess.emit_turn_item_started(turn_context, &compaction_item)
+    sess.emit_turn_item_started(turn_context, progress.item())
         .await;
     let initial_input_for_turn: ResponseInputItem = ResponseInputItem::from(input);
 
@@ -390,6 +455,7 @@ async fn run_compact_task_inner_impl(
             &mut client_session,
             &responses_metadata,
             &prompt,
+            progress,
         )
         .await;
 
@@ -483,6 +549,9 @@ async fn run_compact_task_inner_impl(
         // belongs to this compaction turn.
         summary_item.set_turn_id_if_missing(&turn_context.sub_id);
     }
+    progress
+        .report(&sess, turn_context, ContextCompactionPhase::Installing)
+        .await;
     let (window_number, window_ids) = sess.prepare_auto_compact_window().await;
 
     let (new_history, world_state_baseline) = build_compaction_replacement_history(
@@ -513,7 +582,7 @@ async fn run_compact_task_inner_impl(
     sess.recompute_token_usage(&replacement_step_context.turn)
         .await;
 
-    sess.emit_turn_item_completed(turn_context, compaction_item)
+    sess.emit_turn_item_completed(turn_context, progress.item().clone())
         .await;
     Ok(summary_suffix)
 }
@@ -929,6 +998,7 @@ async fn drain_to_completed(
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     prompt: &Prompt,
+    progress: &mut CompactionProgress,
 ) -> CodexResult<CompactionResponse> {
     let turn_context = step_context.turn.as_ref();
     let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
@@ -936,6 +1006,9 @@ async fn drain_to_completed(
         .reasoning_effort_for_request(&step_context.settings, RequestEffortUsage::Compaction)
         .await;
     validate_compaction_request(sess, &step_context.settings).await?;
+    progress
+        .report(sess, turn_context, ContextCompactionPhase::Compacting)
+        .await;
     let mut stream = client_session
         .stream(
             prompt,

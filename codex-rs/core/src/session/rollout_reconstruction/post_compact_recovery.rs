@@ -1,4 +1,5 @@
 use codex_history::CompactedItem;
+use codex_history::HandoffPreparation;
 use codex_history::RolloutItem;
 use uuid::Uuid;
 
@@ -83,7 +84,11 @@ pub(super) fn reconstruct_post_compact_recovery(
         })
         .collect::<Vec<_>>();
     if applications.is_empty() {
-        return PostCompactRecoveryRuntimeState::pending(identity);
+        let handoff_text = compacted
+            .post_compact_recovery
+            .as_ref()
+            .and_then(|marker| marker.handoff_text.clone());
+        return PostCompactRecoveryRuntimeState::pending(identity, handoff_text);
     }
     for (applied, containing_turn_id) in applications {
         if applied.compaction_window_id.is_empty()
@@ -114,6 +119,11 @@ fn identity_from_compaction(
         .post_compact_recovery
         .as_ref()
         .ok_or(PostCompactRecoveryFailureClass::MalformedMarker)?;
+    if let Some(text) = &marker.handoff_text
+        && (text.trim().is_empty() || marker.handoff_preparation != HandoffPreparation::Available)
+    {
+        return Err(PostCompactRecoveryFailureClass::MalformedMarker);
+    }
     let compaction_window_id = compacted
         .window_id
         .as_deref()

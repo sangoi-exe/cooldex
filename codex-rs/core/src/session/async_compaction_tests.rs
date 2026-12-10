@@ -4,11 +4,16 @@ use super::*;
 use codex_analytics::CompactionReason;
 use codex_analytics::CompactionTrigger;
 use codex_login::CodexAuth;
+use codex_model_provider_info::ModelProviderCapabilities;
+use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::ContextCompactionPhase;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TokenUsage;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 
+// Merge-safety anchor: a ready background candidate is adopted without reporting a foreground summarization.
 #[test_case::test_case(CompactionTrigger::Auto; "optional ready adoption")]
 #[test_case::test_case(CompactionTrigger::Manual; "manual ready reuse")]
 #[tokio::test]
@@ -21,7 +26,7 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
     provider.base_url = Some(format!("{}/v1", server.uri()));
     provider.supports_websockets = false;
     let server_uri = server.uri();
-    let (sess, turn, _events) =
+    let (sess, turn, events) =
         crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
             CodexAuth::create_dummy_chatgpt_auth_for_testing(),
             Vec::new(),
@@ -118,6 +123,12 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
     .await;
     // Wait for client publication before exercising either ready-result consumer.
     wait_for_background_compaction_for_test(&sess).await;
+    let background_events = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    assert!(
+        background_events
+            .iter()
+            .all(|event| !matches!(&event.msg, EventMsg::ContextCompactionProgress { .. }))
+    );
     let next_step = sess
         .capture_step_context(Arc::clone(&turn), &CancellationToken::new())
         .await
@@ -166,5 +177,105 @@ async fn cancelled_turn_skips_launch_but_preserves_existing_work(trigger: Compac
         .collect::<Vec<_>>();
     assert_eq!(summaries, ["prepared-summary"]);
     assert_eq!(request.requests().len(), 1);
+    let foreground_events = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    let started = foreground_events
+        .iter()
+        .filter_map(|event| match &event.msg {
+            EventMsg::ItemStarted(event) => match &event.item {
+                TurnItem::ContextCompaction(item) => Some(item.id.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let completed = foreground_events
+        .iter()
+        .filter_map(|event| match &event.msg {
+            EventMsg::ItemCompleted(event) => match &event.item {
+                TurnItem::ContextCompaction(item) => Some(item.id.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let phases = foreground_events
+        .iter()
+        .filter_map(|event| match &event.msg {
+            EventMsg::ContextCompactionProgress { item_id, phase } => {
+                Some((item_id.clone(), *phase))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(started.len(), 1);
+    assert_eq!(completed, started);
+    assert_eq!(
+        phases,
+        [(started[0].clone(), ContextCompactionPhase::Installing)]
+    );
     shutdown(&sess).await;
+}
+
+// Merge-safety anchor: only a viable pending receiver exposes the foreground waiting phase.
+#[tokio::test]
+async fn waiting_phase_only_reports_a_viable_pending_receiver() {
+    let (sess, turn, events) =
+        crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::from_api_key("test-api-key"),
+            Vec::new(),
+            |config| {
+                config.features.enable(Feature::AsyncCompaction).unwrap();
+                config.features.disable(Feature::TokenBudget).unwrap();
+                config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                    remote_compaction: Some(RemoteCompactionSupport::V2),
+                    ..Default::default()
+                });
+            },
+        )
+        .await;
+    let step = StepContext::for_test(Arc::clone(&turn));
+    let mut progress = CompactionProgress::new();
+    assert!(
+        wait_for_pending(&sess, &step, &mut progress)
+            .await
+            .is_none()
+    );
+    assert!(
+        std::iter::from_fn(|| events.try_recv().ok())
+            .all(|event| !matches!(event.msg, EventMsg::ContextCompactionProgress { .. }))
+    );
+
+    let (send, receive) = oneshot::channel();
+    {
+        let mut state = sess.state.lock().await;
+        state.async_compaction.last_attempt = Some(CompactionAttempt {
+            history_version: state.history.history_version(),
+            model_slug: step.settings.model_info.slug.clone(),
+            compaction_hash: step.settings.model_info.comp_hash.clone(),
+            auth_owner_generation: sess.services.model_client.auth_owner_generation(),
+        });
+        state.async_compaction.result = Some(receive);
+    }
+    let item_id = progress.item().id();
+    let waiter = tokio::spawn(async move { wait_for_pending(&sess, &step, &mut progress).await });
+    let event = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let event = events.recv().await.expect("event channel open");
+            if matches!(&event.msg, EventMsg::ContextCompactionProgress { .. }) {
+                break event;
+            }
+        }
+    })
+    .await
+    .expect("wait phase should arrive while the receiver is pending");
+    assert!(matches!(
+        event.msg,
+        EventMsg::ContextCompactionProgress {
+            item_id: observed,
+            phase: ContextCompactionPhase::WaitingForBackground,
+        } if observed == item_id
+    ));
+    assert!(!waiter.is_finished());
+    drop(send);
+    assert!(waiter.await.expect("waiter task").is_none());
 }

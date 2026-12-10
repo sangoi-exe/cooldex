@@ -170,6 +170,14 @@ cli_resume_account_check = true
 
 Setting it to `false` restores the default local resume listing request, including for the picker opened from an existing session. Visibility does not grant permission to open a session: the app server can apply its separate resume account check using its own effective configuration. Remote and Cloud resume sources and the fork picker continue to request current-account-only lists. `codex resume --all` controls directory scope, not account scope.
 
+### Compaction progress and continuation notes
+
+During compaction, the TUI can show whether Cooldex is waiting for background compaction, writing the continuation note, compacting the conversation, or installing the new window. Not every operation needs every stage. If the backend has not reported a stage, the TUI does not guess. The experimental `item/contextCompaction/progress` notification contains the stage and its identifiers, not the note or an estimated completion time.
+
+For a persistent thread, a successfully installed `compacted` checkpoint records `payload.post_compact_recovery.handoff_preparation`. When preparation is `available`, new checkpoints also store the exact completed assistant note in `handoff_text`. Treat it as readable conversation data: anyone who can read the rollout can read the note. This field is not the generation request, reasoning trace or recovery instructions.
+
+If you close Cooldex after installation but before the next eligible response, reopening that thread reuses the saved note with the current recovery instructions. To check what was used, match the checkpoint's `window_id` and `boundary_item_id` to `compaction_window_id` and `boundary_item_id` in a `post_compact_recovery_applied` record. Its `payload_kind` distinguishes `handoff_and_recovery` from `recovery_only`. Preparation alone does not mean a request succeeded. A failed request can retry; once a matching accepted response is durably recorded, the note is not inserted again. Older checkpoints without note text cannot recover it after restart.
+
 ### Resume history and rollout compression
 
 The TUI retains its current resume view by default. Set the following preference to start a resumed transcript at the latest persisted compaction checkpoint:

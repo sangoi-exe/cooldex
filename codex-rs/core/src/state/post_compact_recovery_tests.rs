@@ -97,6 +97,7 @@ fn matching_durable_application_clears_pending_state() {
         .expect("durable matching application should clear recovery");
 
     assert_eq!(state, PostCompactRecoveryRuntimeState::Absent);
+    assert_eq!(state.pending_content().expect("absent recovery"), None);
 }
 
 #[test]
@@ -104,7 +105,9 @@ fn pending_packet_snapshot_clones_only_an_already_cached_packet() {
     // Merge-safety anchor: snapshot reads must not materialize recovery from recall or mutate the
     // pending state while a later compaction prepares its own prompt source.
     let identity = identity();
-    let mut state = PostCompactRecoveryRuntimeState::pending(identity.clone());
+    let text = " saved note\n<&> ";
+    let mut state =
+        PostCompactRecoveryRuntimeState::pending(identity.clone(), Some(text.to_string()));
 
     assert_eq!(
         state
@@ -112,12 +115,21 @@ fn pending_packet_snapshot_clones_only_an_already_cached_packet() {
             .expect("pending state should be readable"),
         None
     );
+    assert_eq!(
+        state.pending_content().expect("pending note"),
+        Some((
+            identity.clone(),
+            PendingPostCompactRecoveryContent::Unprepared {
+                handoff_text: Some(text.to_string()),
+            },
+        ))
+    );
 
     let packet = PostCompactRecoveryContext::new(
         &identity.compaction_window_id,
         &identity.boundary_item_id,
         "fixed boundary",
-        None,
+        Some(text),
     )
     .expect("recovery packet");
     state
@@ -131,8 +143,11 @@ fn pending_packet_snapshot_clones_only_an_already_cached_packet() {
         Some((identity.clone(), packet.clone()))
     );
     assert_eq!(
-        state.packet(&identity).expect("matching packet read"),
-        Some(packet)
+        state.pending_content().expect("prepared packet"),
+        Some((
+            identity,
+            PendingPostCompactRecoveryContent::Prepared(packet)
+        ))
     );
 }
 
@@ -157,7 +172,10 @@ fn pending_with_packet_publishes_one_immutable_handoff_recovery_packet() {
         Some((identity.clone(), packet.clone()))
     );
     assert_eq!(
-        state.packet(&identity).expect("matching packet read"),
-        Some(packet)
+        state.pending_content().expect("prepared packet"),
+        Some((
+            identity,
+            PendingPostCompactRecoveryContent::Prepared(packet)
+        ))
     );
 }

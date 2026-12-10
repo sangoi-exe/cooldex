@@ -1,10 +1,12 @@
 use super::*;
 use codex_app_server_protocol::AuthRecoveryNotification;
 use codex_app_server_protocol::ConfigWarningNotification;
+use codex_app_server_protocol::ContextCompactionProgressNotification;
 use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::ServerNotification;
 use codex_app_server_protocol::ServerNotificationEnvelope;
 use codex_app_server_protocol::ThreadRealtimeStartedNotification;
+use codex_protocol::protocol::ContextCompactionPhase;
 use codex_protocol::protocol::RealtimeConversationVersion;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use pretty_assertions::assert_eq;
@@ -269,6 +271,62 @@ async fn experimental_notifications_are_preserved_with_capability() {
             ..
         })
     ));
+}
+
+#[tokio::test]
+async fn compaction_progress_is_delivered_only_with_experimental_capability() {
+    let notification =
+        ServerNotification::ContextCompactionProgress(ContextCompactionProgressNotification {
+            thread_id: "thread-1".to_string(),
+            turn_id: "turn-1".to_string(),
+            item_id: "item-1".to_string(),
+            phase: ContextCompactionPhase::PreparingHandoff,
+        });
+    let mut connections = HashMap::new();
+    let mut receivers = Vec::new();
+    for (id, experimental) in [(0, false), (1, true)] {
+        let (tx, rx) = mpsc::channel(1);
+        connections.insert(
+            ConnectionId(id),
+            OutboundConnectionState::new(
+                tx,
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(experimental)),
+                Arc::new(RwLock::new(HashSet::new())),
+                /*disconnect_sender*/ None,
+            ),
+        );
+        receivers.push(rx);
+        route_outgoing_envelope(
+            &mut connections,
+            OutgoingEnvelope::ToConnection {
+                connection_id: ConnectionId(id),
+                message: app_server_notification(notification.clone()),
+                write_complete_tx: None,
+            },
+        )
+        .await;
+    }
+
+    assert!(receivers[0].try_recv().is_err());
+    let delivered = receivers[1]
+        .try_recv()
+        .expect("experimental client should receive compaction progress");
+    let OutgoingMessage::AppServerNotification(envelope) = delivered.message else {
+        panic!("expected a notification");
+    };
+    assert_eq!(
+        serde_json::to_value(envelope.notification).expect("notification should serialize"),
+        json!({
+            "method": "item/contextCompaction/progress",
+            "params": {
+                "threadId": "thread-1",
+                "turnId": "turn-1",
+                "itemId": "item-1",
+                "phase": "preparingHandoff",
+            },
+        })
+    );
 }
 
 #[tokio::test]

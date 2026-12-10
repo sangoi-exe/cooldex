@@ -1,4 +1,6 @@
 use super::*;
+use codex_app_server_protocol::ContextCompactionProgressNotification;
+use codex_protocol::protocol::ContextCompactionPhase;
 use pretty_assertions::assert_eq;
 
 fn normalize_compaction_snapshot(text: String) -> String {
@@ -27,25 +29,59 @@ fn compaction_completed(id: &str) -> ServerNotification {
     ))
 }
 
+fn compaction_progress(
+    thread_id: ThreadId,
+    turn_id: &str,
+    item_id: &str,
+    phase: ContextCompactionPhase,
+) -> ServerNotification {
+    ServerNotification::ContextCompactionProgress(ContextCompactionProgressNotification {
+        thread_id: thread_id.to_string(),
+        turn_id: turn_id.to_string(),
+        item_id: item_id.to_string(),
+        phase,
+    })
+}
+
 #[tokio::test]
 async fn compaction_status_survives_follow_up_and_preserves_turn_time() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.thread_id = Some(ThreadId::new());
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
     handle_turn_started(&mut chat, "turn-1");
     chat.bottom_pane
         .reset_status_timer(Duration::from_secs(/*secs*/ 600));
     chat.on_agent_message_delta("Previous commentary\n".to_string());
     chat.on_commit_tick();
     assert!(!chat.bottom_pane.status_indicator_visible());
-    chat.handle_server_notification(compaction_started("compact-1"), /*replay_kind*/ None);
+    chat.handle_server_notification(
+        compaction_progress(
+            thread_id,
+            "turn-1",
+            "compact-1",
+            ContextCompactionPhase::PreparingHandoff,
+        ),
+        /*replay_kind*/ None,
+    );
     chat.on_commit_tick();
     assert!(chat.bottom_pane.status_indicator_visible());
 
     let started_at = Instant::now() - Duration::from_secs(/*secs*/ 83);
     chat.status_state.compaction.as_mut().unwrap().started_at = started_at;
     chat.bottom_pane.set_status_timer_origin(Some(started_at));
-    // Repeated start notifications must not restart the displayed timer.
+    // Later phases and the canonical start preserve the progress-only timer.
+    chat.handle_server_notification(
+        compaction_progress(
+            thread_id,
+            "turn-1",
+            "compact-1",
+            ContextCompactionPhase::Compacting,
+        ),
+        /*replay_kind*/ None,
+    );
     chat.handle_server_notification(compaction_started("compact-1"), /*replay_kind*/ None);
+    chat.handle_server_notification(compaction_started("compact-1"), /*replay_kind*/ None);
+    assert!(chat.bottom_pane.status_indicator_visible());
     assert_eq!(
         chat.status_state.compaction.as_ref().unwrap().started_at,
         started_at
@@ -98,6 +134,7 @@ async fn manual_compaction_shows_status_before_backend_events() {
         chat.bottom_pane.status_widget().unwrap().header(),
         "Compacting context"
     );
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Compaction stage not available."));
     assert!(chat.handle_turn_start_rejection("Could not start compaction".to_string()));
     assert!(!chat.bottom_pane.status_indicator_visible());
 }
@@ -109,28 +146,49 @@ async fn compaction_status_clears_when_turn_ends_without_item_completion() {
         AppServerTurnStatus::Interrupted,
         AppServerTurnStatus::Failed,
     ] {
-        let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
-        handle_turn_started(&mut chat, "turn-1");
-        chat.handle_server_notification(compaction_started("compact-1"), /*replay_kind*/ None);
-        chat.handle_server_notification(
-            ServerNotification::TurnCompleted(TurnCompletedNotification {
-                thread_id: "thread-1".to_string(),
-                turn: app_server_turn(
-                    "turn-1", status, /*duration_ms*/ None, /*error*/ None,
+        for item_started in [false, true] {
+            let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+            let thread_id = ThreadId::new();
+            chat.thread_id = Some(thread_id);
+            handle_turn_started(&mut chat, "turn-1");
+            chat.handle_server_notification(
+                compaction_progress(
+                    thread_id,
+                    "turn-1",
+                    "compact-1",
+                    ContextCompactionPhase::PreparingHandoff,
                 ),
-            }),
-            /*replay_kind*/ None,
-        );
-        assert!(chat.status_state.compaction.is_none());
-        assert!(!chat.bottom_pane.status_indicator_visible());
-        let history = drain_insert_history(&mut rx);
-        let lines: Vec<_> = history.into_iter().flatten().collect();
-        assert!(!lines_to_single_string(&lines).contains("Context compacted"));
-        handle_turn_started(&mut chat, "turn-2");
-        assert_eq!(
-            chat.bottom_pane.status_widget().unwrap().header(),
-            "Working"
-        );
+                /*replay_kind*/ None,
+            );
+            if item_started {
+                chat.handle_server_notification(
+                    compaction_started("compact-1"),
+                    /*replay_kind*/ None,
+                );
+            }
+            chat.handle_server_notification(
+                ServerNotification::TurnCompleted(TurnCompletedNotification {
+                    thread_id: "thread-1".to_string(),
+                    turn: app_server_turn(
+                        "turn-1",
+                        status.clone(),
+                        /*duration_ms*/ None,
+                        /*error*/ None,
+                    ),
+                }),
+                /*replay_kind*/ None,
+            );
+            assert!(chat.status_state.compaction.is_none());
+            assert!(!chat.bottom_pane.status_indicator_visible());
+            let history = drain_insert_history(&mut rx);
+            let lines: Vec<_> = history.into_iter().flatten().collect();
+            assert!(!lines_to_single_string(&lines).contains("Context compacted"));
+            handle_turn_started(&mut chat, "turn-2");
+            assert_eq!(
+                chat.bottom_pane.status_widget().unwrap().header(),
+                "Working"
+            );
+        }
     }
 }
 
@@ -174,6 +232,7 @@ async fn compaction_snapshot_restores_elapsed_time_and_clears_on_replayed_comple
         chat.bottom_pane.status_widget().unwrap().header(),
         "Compacting context"
     );
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Compaction stage not available."));
     assert!(
         chat.status_state
             .compaction
@@ -203,8 +262,18 @@ async fn compaction_snapshot_restores_elapsed_time_and_clears_on_replayed_comple
 #[tokio::test]
 async fn compaction_retry_status_returns_to_compacting() {
     let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
     handle_turn_started(&mut chat, "turn-1");
-    chat.handle_server_notification(compaction_started("compact-1"), /*replay_kind*/ None);
+    chat.handle_server_notification(
+        compaction_progress(
+            thread_id,
+            "turn-1",
+            "compact-1",
+            ContextCompactionPhase::PreparingHandoff,
+        ),
+        /*replay_kind*/ None,
+    );
     chat.handle_server_notification(
         ServerNotification::Error(ErrorNotification {
             thread_id: "thread-1".to_string(),
@@ -223,9 +292,295 @@ async fn compaction_retry_status_returns_to_compacting() {
         chat.bottom_pane.status_widget().unwrap().header(),
         "Reconnecting"
     );
-    chat.handle_server_notification(compaction_started("compact-1"), /*replay_kind*/ None);
+    chat.handle_server_notification(
+        compaction_progress(
+            thread_id,
+            "old-turn",
+            "compact-1",
+            ContextCompactionPhase::Cleared,
+        ),
+        /*replay_kind*/ None,
+    );
+    assert_eq!(
+        chat.bottom_pane.status_widget().unwrap().header(),
+        "Reconnecting"
+    );
+    chat.handle_server_notification(
+        compaction_progress(
+            thread_id,
+            "turn-1",
+            "compact-1",
+            ContextCompactionPhase::Installing,
+        ),
+        /*replay_kind*/ None,
+    );
     assert_eq!(
         chat.bottom_pane.status_widget().unwrap().header(),
         "Compacting context"
     );
+    assert!(
+        render_bottom_popup(&chat, /*width*/ 80).contains("Installing the next context window.")
+    );
+}
+
+#[tokio::test]
+async fn compaction_live_phases_render_without_becoming_history() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    handle_turn_started(&mut chat, "turn-1");
+
+    for (phase, detail) in [
+        (
+            ContextCompactionPhase::WaitingForBackground,
+            "Waiting for background compaction.",
+        ),
+        (
+            ContextCompactionPhase::PreparingHandoff,
+            "Writing the continuation note.",
+        ),
+        (
+            ContextCompactionPhase::Compacting,
+            "Compacting conversation history.",
+        ),
+        (
+            ContextCompactionPhase::Installing,
+            "Installing the next context window.",
+        ),
+    ] {
+        chat.handle_server_notification(
+            compaction_progress(thread_id, "turn-1", "compact-1", phase),
+            /*replay_kind*/ None,
+        );
+        assert!(render_bottom_popup(&chat, /*width*/ 80).contains(detail));
+    }
+    assert!(!chat.status_state.compaction.as_ref().unwrap().item_started);
+    let history: Vec<_> = drain_insert_history(&mut rx)
+        .into_iter()
+        .flatten()
+        .collect();
+    let history = lines_to_single_string(&history);
+    for text in [
+        "Context compacted",
+        "Waiting for background compaction.",
+        "Writing the continuation note.",
+        "Compacting conversation history.",
+        "Installing the next context window.",
+    ] {
+        assert!(!history.contains(text));
+    }
+}
+
+#[tokio::test]
+async fn compaction_progress_clear_and_stale_ids_do_not_create_history() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    handle_turn_started(&mut chat, "turn-1");
+    let progress = |thread, turn, item, phase| compaction_progress(thread, turn, item, phase);
+    chat.handle_server_notification(
+        progress(
+            thread_id,
+            "turn-1",
+            "candidate",
+            ContextCompactionPhase::PreparingHandoff,
+        ),
+        /*replay_kind*/ None,
+    );
+    let started_at = chat.status_state.compaction.as_ref().unwrap().started_at;
+    for stale in [
+        progress(
+            thread_id,
+            "old-turn",
+            "candidate",
+            ContextCompactionPhase::Cleared,
+        ),
+        progress(
+            thread_id,
+            "turn-1",
+            "old-item",
+            ContextCompactionPhase::Cleared,
+        ),
+        progress(
+            thread_id,
+            "turn-1",
+            "old-item",
+            ContextCompactionPhase::Installing,
+        ),
+        progress(
+            ThreadId::new(),
+            "turn-1",
+            "candidate",
+            ContextCompactionPhase::Installing,
+        ),
+    ] {
+        chat.handle_server_notification(stale, /*replay_kind*/ None);
+        assert!(
+            render_bottom_popup(&chat, /*width*/ 80).contains("Writing the continuation note.")
+        );
+        assert_eq!(
+            chat.status_state.compaction.as_ref().unwrap().started_at,
+            started_at
+        );
+    }
+    chat.handle_server_notification(
+        progress(
+            thread_id,
+            "turn-1",
+            "candidate",
+            ContextCompactionPhase::Cleared,
+        ),
+        /*replay_kind*/ None,
+    );
+    assert!(chat.status_state.compaction.is_none());
+    assert_eq!(
+        chat.bottom_pane.status_widget().unwrap().header(),
+        "Working"
+    );
+    chat.handle_server_notification(
+        progress(
+            thread_id,
+            "turn-1",
+            "candidate",
+            ContextCompactionPhase::Installing,
+        ),
+        /*replay_kind*/ None,
+    );
+    assert!(chat.status_state.compaction.is_none());
+    chat.handle_server_notification(
+        progress(
+            thread_id,
+            "turn-1",
+            "next-item",
+            ContextCompactionPhase::Compacting,
+        ),
+        /*replay_kind*/ None,
+    );
+    chat.handle_server_notification(
+        progress(
+            thread_id,
+            "turn-1",
+            "candidate",
+            ContextCompactionPhase::Cleared,
+        ),
+        /*replay_kind*/ None,
+    );
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Compacting conversation history."));
+    handle_turn_completed(&mut chat, "turn-1", /*duration_ms*/ None);
+    chat.handle_server_notification(
+        progress(
+            thread_id,
+            "turn-1",
+            "next-item",
+            ContextCompactionPhase::Installing,
+        ),
+        /*replay_kind*/ None,
+    );
+    assert!(chat.status_state.compaction.is_none());
+    handle_turn_started(&mut chat, "turn-2");
+    chat.handle_server_notification(
+        progress(
+            thread_id,
+            "turn-1",
+            "next-item",
+            ContextCompactionPhase::Installing,
+        ),
+        /*replay_kind*/ None,
+    );
+    assert!(chat.status_state.compaction.is_none());
+    assert_eq!(
+        chat.bottom_pane.status_widget().unwrap().header(),
+        "Working"
+    );
+    chat.handle_server_notification(
+        progress(
+            thread_id,
+            "turn-1",
+            "candidate",
+            ContextCompactionPhase::Installing,
+        ),
+        /*replay_kind*/ None,
+    );
+    assert!(chat.status_state.compaction.is_none());
+    let history: Vec<_> = drain_insert_history(&mut rx)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(!lines_to_single_string(&history).contains("Context compacted"));
+}
+
+#[tokio::test]
+async fn compaction_clear_after_item_start_keeps_neutral_canonical_lifecycle() {
+    let (mut chat, mut rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    handle_turn_started(&mut chat, "turn-1");
+    chat.handle_server_notification(compaction_started("compact-1"), /*replay_kind*/ None);
+    for phase in [
+        ContextCompactionPhase::Compacting,
+        ContextCompactionPhase::Cleared,
+    ] {
+        chat.handle_server_notification(
+            compaction_progress(thread_id, "turn-1", "compact-1", phase),
+            /*replay_kind*/ None,
+        );
+    }
+    assert!(chat.status_state.compaction.as_ref().unwrap().item_started);
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Compaction stage not available."));
+    let history: Vec<_> = drain_insert_history(&mut rx)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(!lines_to_single_string(&history).contains("Context compacted"));
+    chat.handle_server_notification(
+        compaction_progress(
+            thread_id,
+            "turn-1",
+            "compact-1",
+            ContextCompactionPhase::Installing,
+        ),
+        /*replay_kind*/ None,
+    );
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Compaction stage not available."));
+    chat.handle_server_notification(
+        ServerNotification::TurnCompleted(TurnCompletedNotification {
+            thread_id: thread_id.to_string(),
+            turn: app_server_turn(
+                "turn-1",
+                AppServerTurnStatus::Interrupted,
+                /*duration_ms*/ None,
+                /*error*/ None,
+            ),
+        }),
+        /*replay_kind*/ None,
+    );
+    assert!(chat.status_state.compaction.is_none());
+    let history: Vec<_> = drain_insert_history(&mut rx)
+        .into_iter()
+        .flatten()
+        .collect();
+    assert!(!lines_to_single_string(&history).contains("Context compacted"));
+}
+
+#[tokio::test]
+async fn replayed_compaction_progress_never_restores_a_stage() {
+    let (mut chat, _rx, _ops) = make_chatwidget_manual(/*model_override*/ None).await;
+    let thread_id = ThreadId::new();
+    chat.thread_id = Some(thread_id);
+    handle_turn_started(&mut chat, "turn-1");
+    chat.handle_server_notification(
+        compaction_progress(
+            thread_id,
+            "turn-1",
+            "compact-1",
+            ContextCompactionPhase::PreparingHandoff,
+        ),
+        Some(ReplayKind::ThreadSnapshot),
+    );
+    assert!(chat.status_state.compaction.is_none());
+    chat.handle_server_notification(
+        compaction_started("compact-1"),
+        Some(ReplayKind::ThreadSnapshot),
+    );
+    assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Compaction stage not available."));
 }

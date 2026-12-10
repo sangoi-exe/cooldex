@@ -11,6 +11,7 @@ use crate::client_common::ResponseEvent;
 use crate::compact::CompactedHistoryMetadata;
 use crate::compact::CompactionAnalyticsAttempt;
 use crate::compact::CompactionAnalyticsDetails;
+use crate::compact::CompactionProgress;
 use crate::compact::compaction_status_from_result;
 use crate::compact::validate_compaction_request;
 use crate::compact_model_fallback::record_model_fallback;
@@ -45,7 +46,6 @@ use codex_history::ResponseItemEnvelope;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::error::Result as CodexResult;
-use codex_protocol::items::ContextCompactionItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::AgentMessageInputContent;
 use codex_protocol::models::ContentItem;
@@ -54,6 +54,7 @@ use codex_protocol::models::FunctionCallOutputContentItem;
 #[cfg(test)]
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::ContextCompactionPhase;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TruncationPolicy;
@@ -98,7 +99,7 @@ enum CompactionRequestKind<'a> {
 }
 
 enum CompactionRequestTransport<'a> {
-    Foreground(&'a mut ModelClientSession),
+    Foreground(&'a mut ModelClientSession, &'a mut CompactionProgress),
     Background(Option<String>, Option<u64>),
 }
 
@@ -216,15 +217,14 @@ async fn run_remote_compact_task_inner(
         }
     }
     // Merge-safety anchor: prepare handoff only after hooks and pending-candidate adoption waits.
-    let started_item = if candidate.is_none() {
-        let item = TurnItem::ContextCompaction(ContextCompactionItem::new());
-        sess.emit_turn_item_started(turn_context, &item).await;
-        Some(item)
-    } else {
-        None
-    };
+    let mut progress = CompactionProgress::new();
+    let started_item = candidate.is_none();
+    if started_item {
+        sess.emit_turn_item_started(turn_context, progress.item())
+            .await;
+    }
     let candidate = if candidate.is_none() && fallback == CompactionFallback::Foreground {
-        crate::session::async_compaction::wait_for_pending(sess, step_context).await
+        crate::session::async_compaction::wait_for_pending(sess, step_context, &mut progress).await
     } else {
         candidate
     };
@@ -237,17 +237,23 @@ async fn run_remote_compact_task_inner(
         &world_state,
         compaction_metadata,
         &mut analytics_details,
-        started_item.as_ref(),
+        started_item,
+        &mut progress,
         candidate.map(|candidate| *candidate),
         fallback,
         cancellation_token,
     ))
     .await;
     if matches!(result, Ok(false)) {
-        if let Some(item) = started_item {
-            sess.emit_turn_item_completed(turn_context, item).await;
+        progress.clear(sess, turn_context).await;
+        if started_item {
+            sess.emit_turn_item_completed(turn_context, progress.item().clone())
+                .await;
         }
         return Ok(false);
+    }
+    if result.is_err() {
+        progress.clear(sess, turn_context).await;
     }
     let status = compaction_status_from_result(&result);
     let codex_error = result.as_ref().err();
@@ -306,7 +312,7 @@ async fn run_remote_compaction_request_v2(
     transport: CompactionRequestTransport<'_>,
 ) -> CodexResult<RemoteCompactionV2Output> {
     let turn_context = &step_context.turn;
-    let client_session = match transport {
+    let (client_session, progress) = match transport {
         CompactionRequestTransport::Background(turn_state, auth_owner_generation) => {
             let settings = &step_context.settings;
             let cancellation = crate::session::async_compaction::shutdown_cancellation(sess).await;
@@ -339,7 +345,9 @@ async fn run_remote_compaction_request_v2(
             )
             .await;
         }
-        CompactionRequestTransport::Foreground(client_session) => client_session,
+        CompactionRequestTransport::Foreground(client_session, progress) => {
+            (client_session, progress)
+        }
     };
     let settings = &turn_context.initial_settings;
     let max_retries = turn_context
@@ -353,6 +361,10 @@ async fn run_remote_compaction_request_v2(
             .reasoning_effort_for_request(settings, RequestEffortUsage::Compaction)
             .await;
         validate_compaction_request(sess, settings).await?;
+        // Merge-safety anchor: only an admitted foreground request reports summarization; speculative background work stays silent.
+        progress
+            .report(sess, turn_context, ContextCompactionPhase::Compacting)
+            .await;
         let result = match client_session
             .stream(
                 prompt,

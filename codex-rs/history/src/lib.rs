@@ -379,6 +379,9 @@ pub struct PostCompactRecoveryMarker {
     pub boundary_item_id: String,
     #[serde(default, skip_serializing_if = "HandoffPreparation::is_legacy_unknown")]
     pub handoff_preparation: HandoffPreparation,
+    // Merge-safety anchor: store only the exact validated assistant handoff text on the checkpoint, not synthesis inputs or transient carriers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_text: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq, JsonSchema)]

@@ -6,6 +6,12 @@ impl ChatWidget {
         notification: ServerNotification,
         replay_kind: Option<ReplayKind>,
     ) {
+        // Ignore stale or replayed phase-only traffic before it can restore a retry header.
+        if let ServerNotification::ContextCompactionProgress(progress) = &notification
+            && (replay_kind.is_some() || !self.accepts_context_compaction_progress(progress))
+        {
+            return;
+        }
         // Reject misrouted child updates before shared notification handling mutates parent state.
         if let ServerNotification::McpServerStatusUpdated(notification) = &notification
             && let (Some(notification_thread_id), Some(thread_id)) =
@@ -126,6 +132,9 @@ impl ChatWidget {
             }
             ServerNotification::ItemCompleted(notification) => {
                 self.handle_item_completed_notification(notification, replay_kind);
+            }
+            ServerNotification::ContextCompactionProgress(notification) => {
+                self.on_context_compaction_progress(notification);
             }
             ServerNotification::AgentMessageDelta(notification) => {
                 self.restore_realtime_transcripts_before_turn(&notification.turn_id);
@@ -614,7 +623,7 @@ impl ChatWidget {
                 } else {
                     Duration::ZERO
                 };
-                self.on_context_compaction_started(id, elapsed);
+                self.on_context_compaction_started(notification.turn_id, id, elapsed);
             }
             item @ ThreadItemPayload::CommandExecution { .. } => {
                 self.on_command_execution_started(item)

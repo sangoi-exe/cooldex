@@ -3,12 +3,32 @@ use codex_extension_items::image_generation::GeneratedImageRef;
 use codex_extension_items::image_generation::ImageGenerationItem;
 use codex_protocol::ThreadId;
 use codex_protocol::items::TurnItem;
+use codex_protocol::protocol::ContextCompactionPhase;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ImageGenerationEndEvent;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ThreadHistoryMode;
 
 use super::persisted_event_msg;
+
+#[test]
+fn context_compaction_progress_is_never_persisted() {
+    for phase in [
+        ContextCompactionPhase::WaitingForBackground,
+        ContextCompactionPhase::PreparingHandoff,
+        ContextCompactionPhase::Compacting,
+        ContextCompactionPhase::Installing,
+        ContextCompactionPhase::Cleared,
+    ] {
+        let event = EventMsg::ContextCompactionProgress {
+            item_id: "item-1".to_string(),
+            phase,
+        };
+        for mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
+            assert!(persisted_event_msg(&event, mode).is_none());
+        }
+    }
+}
 
 fn image_item(image: GeneratedImageRef) -> ImageGenerationItem {
     ImageGenerationItem {

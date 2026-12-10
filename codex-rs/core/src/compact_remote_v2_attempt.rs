@@ -12,6 +12,7 @@ use super::run_remote_compaction_request_v2;
 use crate::Prompt;
 use crate::client::ModelClientSession;
 use crate::compact::CompactionAnalyticsDetails;
+use crate::compact::CompactionProgress;
 use crate::compact_remote_history::trim_function_call_history_to_fit_context_window;
 use crate::context::world_state::WorldState;
 use crate::context_manager::ContextManager;
@@ -46,8 +47,12 @@ pub(super) struct RemoteCompactV2Attempt {
     pub(super) owned_client_session: Option<ModelClientSession>,
 }
 
+// Merge-safety anchor: only the foreground attempt carries its operation's transient progress to the admitted request.
 pub(super) enum RemoteCompactV2AttemptInput<'a> {
-    Foreground(Option<&'a mut ModelClientSession>),
+    Foreground(
+        Option<&'a mut ModelClientSession>,
+        &'a mut CompactionProgress,
+    ),
     Background(BackgroundCompactionInput),
 }
 
@@ -87,7 +92,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
         transport,
         captured_window,
     ) = match input {
-        RemoteCompactV2AttemptInput::Foreground(client_session) => {
+        RemoteCompactV2AttemptInput::Foreground(client_session, progress) => {
             let model_info = turn_context.model_info();
             let mut history = sess.clone_history().await;
             let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
@@ -151,7 +156,7 @@ pub(super) async fn run_remote_compact_v2_attempt(
                 base_instructions,
                 input,
                 metadata,
-                CompactionRequestTransport::Foreground(client_session),
+                CompactionRequestTransport::Foreground(client_session, progress),
                 None,
             )
         }

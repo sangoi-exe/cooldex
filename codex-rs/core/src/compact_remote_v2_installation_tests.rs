@@ -7,6 +7,8 @@ use crate::session::CompactionPrefix;
 use codex_login::CodexAuth;
 use codex_protocol::models::ResponseItem;
 use core_test_support::responses;
+use core_test_support::streaming_sse::StreamingSseChunk;
+use core_test_support::streaming_sse::start_streaming_sse_server;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
 use tokio_util::sync::CancellationToken;
@@ -15,6 +17,42 @@ use tokio_util::sync::CancellationToken;
 enum HistoryChange {
     Replacement,
     Account,
+}
+
+async fn prepared_candidate(
+    sess: &Session,
+    step: &StepContext,
+    original: &ResponseItem,
+) -> BackgroundCompactionCandidate {
+    let history = sess.clone_history().await;
+    BackgroundCompactionCandidate {
+        prefix: CompactionPrefix {
+            generation: history.history_version(),
+            len: history.annotated_items().len(),
+            auth_owner_generation: sess.services.model_client.auth_owner_generation(),
+        },
+        model_info: Arc::clone(&step.settings.model_info),
+        cutoff_world_state: Arc::new(WorldState::default()),
+        attempt: RemoteCompactV2Attempt {
+            input_goal_ids: Default::default(),
+            trace_input_history: None,
+            prompt_input: vec![original.clone()],
+            prompt_input_metadata: vec![None],
+            compaction_output: ResponseItem::Compaction {
+                id: None,
+                encrypted_content: "stale-summary".to_string(),
+                internal_chat_message_metadata_passthrough: None,
+            },
+            compaction_response_id: "prepared".to_string(),
+            token_usage: Some(TokenUsage {
+                output_tokens: 777,
+                cached_input_tokens: 9,
+                cache_write_input_tokens: 5,
+                ..Default::default()
+            }),
+            owned_client_session: None,
+        },
+    }
 }
 
 #[test_case(HistoryChange::Replacement, CompactionFallback::Skip; "replacement optional")]
@@ -33,7 +71,7 @@ async fn prepared_prefix_rejection_respects_caller_intent(
     provider.base_url = Some(format!("{}/v1", server.uri()));
     provider.supports_websockets = false;
     let server_uri = server.uri();
-    let (sess, turn, _events) =
+    let (sess, turn, events) =
         crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
             CodexAuth::create_dummy_chatgpt_auth_for_testing(),
             Vec::new(),
@@ -66,36 +104,8 @@ async fn prepared_prefix_rejection_respects_caller_intent(
     .expect("user message");
     sess.replace_history(vec![original.clone()], /*reference_context_item*/ None)
         .await;
-    let history = sess.clone_history().await;
     let auth = sess.services.model_client.auth_owner_generation();
-    let mut candidate = BackgroundCompactionCandidate {
-        prefix: CompactionPrefix {
-            generation: history.history_version(),
-            len: history.annotated_items().len(),
-            auth_owner_generation: auth,
-        },
-        model_info: Arc::clone(&step.settings.model_info),
-        cutoff_world_state: Arc::new(WorldState::default()),
-        attempt: RemoteCompactV2Attempt {
-            input_goal_ids: Default::default(),
-            trace_input_history: None,
-            prompt_input: vec![original.clone()],
-            prompt_input_metadata: vec![None],
-            compaction_output: ResponseItem::Compaction {
-                id: None,
-                encrypted_content: "stale-summary".to_string(),
-                internal_chat_message_metadata_passthrough: None,
-            },
-            compaction_response_id: "prepared".to_string(),
-            token_usage: Some(TokenUsage {
-                output_tokens: 777,
-                cached_input_tokens: 9,
-                cache_write_input_tokens: 5,
-                ..Default::default()
-            }),
-            owned_client_session: None,
-        },
-    };
+    let mut candidate = prepared_candidate(&sess, &step, &original).await;
     match change {
         HistoryChange::Replacement => {
             sess.replace_history(
@@ -135,7 +145,8 @@ async fn prepared_prefix_rejection_respects_caller_intent(
             CompactionPhase::PreTurn,
         ),
         &mut analytics,
-        /*started_item*/ None,
+        /*started_item*/ false,
+        &mut CompactionProgress::new(),
         Some(candidate),
         fallback,
         &CancellationToken::new(),
@@ -157,9 +168,31 @@ async fn prepared_prefix_rejection_respects_caller_intent(
         .raw_items()
         .cloned()
         .collect::<Vec<_>>();
+    let emitted = std::iter::from_fn(|| events.try_recv().ok()).collect::<Vec<_>>();
+    let started = emitted
+        .iter()
+        .filter_map(|event| match &event.msg {
+            EventMsg::ItemStarted(event) => match &event.item {
+                TurnItem::ContextCompaction(item) => Some(item.id.clone()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    let phases = emitted
+        .iter()
+        .filter_map(|event| match &event.msg {
+            EventMsg::ContextCompactionProgress { item_id, phase } => {
+                Some((item_id.clone(), *phase))
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
     match fallback {
         CompactionFallback::Skip => {
             assert!(!installed);
+            assert!(started.is_empty());
+            assert!(phases.is_empty());
             assert_eq!(analytics.retained_image_count, None);
             assert_eq!(requests.requests().len(), 0);
             assert_eq!(after, before);
@@ -167,6 +200,14 @@ async fn prepared_prefix_rejection_respects_caller_intent(
         }
         CompactionFallback::Foreground => {
             assert!(installed);
+            assert_eq!(started.len(), 1);
+            assert_eq!(
+                phases,
+                [
+                    (started[0].clone(), ContextCompactionPhase::Compacting),
+                    (started[0].clone(), ContextCompactionPhase::Installing),
+                ]
+            );
             assert_eq!(requests.requests().len(), 1);
             let summaries = after
                 .iter()
@@ -180,6 +221,134 @@ async fn prepared_prefix_rejection_respects_caller_intent(
             assert_eq!(summaries, ["fresh-summary"]);
         }
     }
+}
+
+#[tokio::test]
+async fn rejected_candidate_clears_progress_without_starting_an_item() {
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![vec![StreamingSseChunk {
+        gate: Some(gate),
+        body: responses::sse(vec![
+            responses::ev_assistant_message("handoff", "continue the task"),
+            responses::ev_completed("handoff"),
+        ]),
+    }]])
+    .await;
+    let mut provider =
+        codex_model_provider_info::built_in_model_providers(/*openai_base_url*/ None)["openai"]
+            .clone();
+    provider.base_url = Some(format!("{}/v1", server.uri()));
+    provider.supports_websockets = false;
+    let server_uri = server.uri().to_string();
+    let (mut sess, turn, events) =
+        crate::session::tests::make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::create_dummy_chatgpt_auth_for_testing(),
+            Vec::new(),
+            move |config| {
+                config.model = Some("gpt-5.2".to_string());
+                config.model_provider = provider;
+                config.chatgpt_base_url = server_uri;
+                config.features.disable(Feature::TokenBudget).unwrap();
+            },
+        )
+        .await;
+    crate::session::tests::attach_thread_persistence(
+        Arc::get_mut(&mut sess).expect("unique test session"),
+    )
+    .await;
+    let step = sess
+        .capture_step_context(turn, &CancellationToken::new())
+        .await
+        .expect("capture step");
+    let original: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "message", "role": "user",
+        "content": [{"type": "input_text", "text": "original turn"}]
+    }))
+    .expect("user message");
+    sess.replace_history(vec![original.clone()], /*reference_context_item*/ None)
+        .await;
+    let candidate = prepared_candidate(&sess, &step, &original).await;
+    let task_sess = Arc::clone(&sess);
+    let task_step = Arc::clone(&step);
+    let task = tokio::spawn(async move {
+        let mut client = task_sess.services.model_client.new_session();
+        crate::compact_remote_v2::run_inline_remote_auto_compact_task(
+            task_sess,
+            Arc::clone(&task_step),
+            task_step,
+            &mut client,
+            Arc::new(WorldState::default()),
+            CompactionReason::ContextLimit,
+            CompactionPhase::PreTurn,
+            Some(Box::new(candidate)),
+            CompactionFallback::Skip,
+            &CancellationToken::new(),
+        )
+        .await
+    });
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        server.wait_for_request_count(1),
+    )
+    .await
+    .expect("handoff request should reach the gate");
+    let mut before_release = Vec::new();
+    while let Ok(event) = events.try_recv() {
+        before_release.push(event.msg);
+    }
+    let item_id = before_release
+        .iter()
+        .find_map(|event| match event {
+            EventMsg::ContextCompactionProgress {
+                item_id,
+                phase: ContextCompactionPhase::PreparingHandoff,
+            } => Some(item_id.clone()),
+            _ => None,
+        })
+        .expect("preparation phase must be visible while synthesis is blocked");
+    assert!(!before_release.iter().any(|event| matches!(
+        event,
+        EventMsg::ItemStarted(event) if matches!(&event.item, TurnItem::ContextCompaction(_))
+    )));
+
+    // Invalidate the prepared prefix after it passed the initial check but before installation.
+    sess.replace_history(
+        vec![original.clone(), original],
+        /*reference_context_item*/ None,
+    )
+    .await;
+    release.send(()).expect("release handoff");
+    assert!(
+        !task
+            .await
+            .expect("candidate task")
+            .expect("stale candidate should be skipped")
+    );
+    let after_release = std::iter::from_fn(|| events.try_recv().ok())
+        .map(|event| event.msg)
+        .collect::<Vec<_>>();
+    let phases = after_release
+        .iter()
+        .filter_map(|event| match event {
+            EventMsg::ContextCompactionProgress {
+                item_id: observed,
+                phase,
+            } => Some((observed.clone(), *phase)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        phases,
+        [
+            (item_id.clone(), ContextCompactionPhase::Installing),
+            (item_id, ContextCompactionPhase::Cleared),
+        ]
+    );
+    assert!(!after_release.iter().any(|event| matches!(
+        event,
+        EventMsg::ItemStarted(event) if matches!(&event.item, TurnItem::ContextCompaction(_))
+    )));
+    server.shutdown().await;
 }
 
 #[tokio::test]
@@ -203,9 +372,10 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
         }
     };
     let cancellation = CancellationToken::new();
-    let prepared_handoff = prepare_pre_compact_handoff(&sess, &step, &cancellation)
-        .await
-        .expect("no-live preparation stays boundary-only");
+    let prepared_handoff =
+        prepare_pre_compact_handoff(&sess, &step, &mut CompactionProgress::new(), &cancellation)
+            .await
+            .expect("no-live preparation stays boundary-only");
     let new_user: ResponseItem = serde_json::from_value(serde_json::json!({
         "type": "message", "role": "user",
         "content": [{"type": "input_text", "text": "newly admitted after preparation"}]
