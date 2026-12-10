@@ -31,6 +31,15 @@ pub(super) struct WppMenuState {
     pending: Option<(u64, crate::backend_id::BackendId)>,
 }
 
+impl WppMenuState {
+    // In-flight work retains the shared controller lease; only its old-channel presentation ends.
+    pub(super) fn retire_discarded_presentation(&mut self) {
+        self.pending = None;
+        self.status = None;
+        self.orphan = None;
+    }
+}
+
 struct WppConnection {
     home: PathBuf,
     executable: PathBuf,
@@ -486,17 +495,7 @@ async fn perform_wpp_request(
         if !matches!(&request, WppRequest::Status | WppRequest::ReleaseSocket(_)) {
             return Err(WppFailure::ActionUncertain);
         }
-        let config_home = home.clone();
-        let config = tokio::task::spawn_blocking(move || {
-            codex_config::whatsapp::WhatsAppConfig::load_base(&config_home)
-        })
-        .await
-        .map_err(|_| WppFailure::InvalidConfig)?;
-        match config {
-            Ok(Some(_)) => {}
-            Ok(None) => return Err(WppFailure::Unconfigured),
-            Err(_) => return Err(WppFailure::InvalidConfig),
-        }
+        validate_wpp_config(&home).await?;
         let controller = match request {
             WppRequest::Status => match Controller::connect(&executable, &home).await {
                 Ok(controller) => controller,
@@ -538,18 +537,33 @@ async fn perform_wpp_request(
         .unwrap_or(false)
     })
     .await;
-    if result.is_err()
+    let lost_transport = result.is_err()
         && !slot
             .as_ref()
-            .is_some_and(|connection| connection.controller.is_connected())
-    {
+            .is_some_and(|connection| connection.controller.is_connected());
+    if lost_transport {
         // A transport error may follow an applied operation. Never reconnect or replay it automatically.
         *slot = None;
     }
-    if is_status && result.is_err() {
+    if is_status && lost_transport {
+        validate_wpp_config(&home).await?;
         return Err(inspect_orphan(&executable, &home).await);
     }
     result
+}
+
+async fn validate_wpp_config(home: &Path) -> std::result::Result<(), WppFailure> {
+    let home = home.to_path_buf();
+    match tokio::task::spawn_blocking(move || {
+        codex_config::whatsapp::WhatsAppConfig::load_base(&home)
+    })
+    .await
+    .map_err(|_| WppFailure::InvalidConfig)?
+    {
+        Ok(Some(_)) => Ok(()),
+        Ok(None) => Err(WppFailure::Unconfigured),
+        Err(_) => Err(WppFailure::InvalidConfig),
+    }
 }
 
 async fn inspect_orphan(executable: &Path, home: &Path) -> WppFailure {

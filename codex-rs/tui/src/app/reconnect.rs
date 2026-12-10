@@ -388,6 +388,9 @@ impl App {
         let (tx, rx) = mpsc::unbounded_channel();
         self.app_event_tx = AppEventSender::new(tx);
         *app_event_rx = rx;
+        // Merge-safety anchor: the discarded receiver cannot finish the old /wpp presentation. Retire it without canceling or replaying the service action.
+        #[cfg(target_os = "linux")]
+        self.wpp_menu.retire_discarded_presentation();
         // The old timer targets the discarded channel, so a new preview can be scheduled.
         self.config_notification_test_pending = None;
         {

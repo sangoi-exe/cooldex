@@ -250,6 +250,9 @@ async fn reopening_menu_detects_orphan_after_cached_controller_status_fails()
     Ok(())
 }
 
+#[path = "wpp_menu_recovery_lifecycle_tests.rs"]
+mod recovery_lifecycle;
+
 #[tokio::test]
 async fn menu_exposes_link_state_and_desired_global_settings_without_opening_a_browser() {
     let (mut chat, _, mut rx, _) = make_chatwidget_manual_with_sender().await;
