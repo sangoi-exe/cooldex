@@ -393,7 +393,7 @@ mod tests {
 
     #[tokio::test]
     async fn local_package_lanes_use_their_daemon_state_and_control_socket() {
-        for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+        for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
             let temp = tempfile::tempdir().expect("tempdir");
             let config = test_config(temp.path().to_path_buf()).await;
             let state_dir = config

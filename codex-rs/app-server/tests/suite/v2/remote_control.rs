@@ -893,7 +893,7 @@ async fn rpc_updates_durable_preference_but_ephemeral_does_not() -> Result<()> {
 // Merge-safety anchor: managed preference writes preserve settings and lifecycle locks only in the selected generic or package-lane daemon's state directory.
 #[test_case(None; "generic")]
 #[test_case(Some(LocalPackageLane::Codex); "codex_lane")]
-#[test_case(Some(LocalPackageLane::CdxDev); "cdx_dev_lane")]
+#[test_case(Some(LocalPackageLane::Cdx); "cdx_lane")]
 #[tokio::test]
 async fn managed_rpc_persists_unless_daemon_lock_is_busy(
     local_package_lane: Option<LocalPackageLane>,
@@ -913,7 +913,7 @@ async fn managed_rpc_persists_unless_daemon_lock_is_busy(
     for lane in [
         None,
         Some(LocalPackageLane::Codex),
-        Some(LocalPackageLane::CdxDev),
+        Some(LocalPackageLane::Cdx),
     ] {
         let mut state = home.path().join("app-server-daemon");
         if let Some(lane) = lane {

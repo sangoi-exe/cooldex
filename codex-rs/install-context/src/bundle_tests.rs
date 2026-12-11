@@ -55,7 +55,7 @@ fn bundle_executable_preserves_package_layout_and_install_method() -> std::io::R
 fn local_package_lanes_are_recognized_and_expose_package_resources() -> std::io::Result<()> {
     let home = tempfile::tempdir()?;
 
-    for expected_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+    for expected_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
         for package_path in [
             PathBuf::from(expected_lane.package_root_component()),
             PathBuf::from(MANAGED_DAEMON_PACKAGES_DIRNAME)
@@ -93,10 +93,7 @@ fn local_package_lane_package_root_components_are_canonical() {
         LocalPackageLane::Codex.package_root_component(),
         "local-codex"
     );
-    assert_eq!(
-        LocalPackageLane::CdxDev.package_root_component(),
-        "local-cdx-dev"
-    );
+    assert_eq!(LocalPackageLane::Cdx.package_root_component(), "local-cdx");
 }
 
 #[test]
@@ -157,14 +154,13 @@ fn local_package_lane_follows_a_canonical_selector_symlink() -> std::io::Result<
 
 #[cfg(unix)]
 #[test]
-fn selected_cdx_dev_source_and_managed_releases_bind_the_same_lane_and_resources()
--> std::io::Result<()> {
+fn selected_cdx_source_and_managed_releases_bind_the_same_lane_and_resources() -> std::io::Result<()>
+{
     let home = tempfile::tempdir()?;
 
     for package_path in [
-        PathBuf::from(LocalPackageLane::CdxDev.package_root_component()),
-        PathBuf::from(MANAGED_DAEMON_PACKAGES_DIRNAME)
-            .join(LocalPackageLane::CdxDev.package_root_component()),
+        PathBuf::from("local-cdx"),
+        PathBuf::from("app-server-daemon/local-cdx"),
     ] {
         let (executable, mcp_bin, sky_bin) = create_package_release(home.path(), &package_path)?;
         let selector = home
@@ -187,7 +183,7 @@ fn selected_cdx_dev_source_and_managed_releases_bind_the_same_lane_and_resources
 
         assert_eq!(
             context.local_package_lane_with_codex_home(home.path()),
-            Some(LocalPackageLane::CdxDev)
+            Some(LocalPackageLane::Cdx)
         );
         assert_eq!(
             context.bundled_resource(COMPUTER_USE_MCP_RESOURCE_NAME),

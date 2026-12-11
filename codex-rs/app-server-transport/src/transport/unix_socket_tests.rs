@@ -73,65 +73,63 @@ fn local_package_lane_paths_are_distinct_from_generic_paths_and_each_other() {
         LocalPackageLane::Codex,
     )
     .expect("codex control socket path");
-    let cdx_dev_socket = app_server_control_socket_path_for_local_package_lane(
+    let cdx_socket = app_server_control_socket_path_for_local_package_lane(
         codex_home.path(),
-        LocalPackageLane::CdxDev,
+        LocalPackageLane::Cdx,
     )
-    .expect("cdx-dev control socket path");
+    .expect("cdx control socket path");
     assert_eq!(
         codex_socket.as_path(),
         control_dir.join("local-codex/app-server-control.sock")
     );
     assert_eq!(
-        cdx_dev_socket.as_path(),
-        control_dir.join("local-cdx-dev/app-server-control.sock")
+        cdx_socket.as_path(),
+        control_dir.join("local-cdx/app-server-control.sock")
     );
-    assert_ne!(codex_socket, cdx_dev_socket);
+    assert_ne!(codex_socket, cdx_socket);
 
     let codex_lock = app_server_startup_lock_path_for_local_package_lane(
         codex_home.path(),
         LocalPackageLane::Codex,
     )
     .expect("codex startup lock path");
-    let cdx_dev_lock = app_server_startup_lock_path_for_local_package_lane(
+    let cdx_lock = app_server_startup_lock_path_for_local_package_lane(
         codex_home.path(),
-        LocalPackageLane::CdxDev,
+        LocalPackageLane::Cdx,
     )
-    .expect("cdx-dev startup lock path");
+    .expect("cdx startup lock path");
     assert_eq!(
         codex_lock.as_path(),
         control_dir.join("local-codex/app-server-startup.lock")
     );
     assert_eq!(
-        cdx_dev_lock.as_path(),
-        control_dir.join("local-cdx-dev/app-server-startup.lock")
+        cdx_lock.as_path(),
+        control_dir.join("local-cdx/app-server-startup.lock")
     );
-    assert_ne!(codex_lock, cdx_dev_lock);
+    assert_ne!(codex_lock, cdx_lock);
 
     let codex_recovery = daemon_recovery_file_path_for_local_package_lane(
         codex_home.path(),
         LocalPackageLane::Codex,
     );
-    let cdx_dev_recovery = daemon_recovery_file_path_for_local_package_lane(
-        codex_home.path(),
-        LocalPackageLane::CdxDev,
-    );
+    let cdx_recovery =
+        daemon_recovery_file_path_for_local_package_lane(codex_home.path(), LocalPackageLane::Cdx);
     assert_eq!(
         codex_recovery,
         daemon_dir.join("local-codex/loaded-threads.json")
     );
     assert_eq!(
-        cdx_dev_recovery,
-        daemon_dir.join("local-cdx-dev/loaded-threads.json")
+        cdx_recovery,
+        daemon_dir.join("local-cdx/loaded-threads.json")
     );
-    assert_ne!(codex_recovery, cdx_dev_recovery);
+    assert_ne!(codex_recovery, cdx_recovery);
 }
 
 #[test]
 fn local_package_lane_default_unix_socket_uses_lane_path() {
     let codex_home = find_codex_home().expect("codex home");
 
-    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
         assert_eq!(
             AppServerTransport::from_listen_url_for_local_package_lane(
                 "unix://",
@@ -452,9 +450,9 @@ async fn local_package_lane_startup_lock_creates_nested_private_directory() {
     let codex_home = tempfile::tempdir().expect("codex home");
     let lock_path = app_server_startup_lock_path_for_local_package_lane(
         codex_home.path(),
-        LocalPackageLane::CdxDev,
+        LocalPackageLane::Cdx,
     )
-    .expect("cdx-dev startup lock path");
+    .expect("cdx startup lock path");
 
     let _lock = acquire_app_server_startup_lock(lock_path.clone())
         .await

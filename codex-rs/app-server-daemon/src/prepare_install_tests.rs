@@ -42,7 +42,7 @@ fn selected_cli_package_guidance_distinguishes_local_lanes() {
         "The CLI package is selected and pinned. Run `codex app-server daemon update` to return to production updates."
     );
     assert_eq!(
-        super::selected_cli_package_message(Some(LocalPackageLane::CdxDev)),
+        super::selected_cli_package_message(Some(LocalPackageLane::Cdx)),
         "The CLI package is selected and remains promotion-owned and pinned. Promote a newly complete package to update this daemon again."
     );
 }
@@ -188,12 +188,12 @@ async fn local_lane_packages_are_isolated_and_pinned() {
     let temp = tempfile::TempDir::new().expect("temp");
     let home = temp.path().join("home");
     let codex_source = temp.path().join("codex-package");
-    let cdx_dev_source = temp.path().join("cdx-dev-package");
+    let cdx_source = temp.path().join("cdx-package");
     let codex_bin = package(&codex_source, "0.152.0");
-    let cdx_dev_bin = package(&cdx_dev_source, "0.153.0");
+    let cdx_bin = package(&cdx_source, "0.153.0");
     let settings = DaemonSettings::default();
     let codex = local_daemon(&home, LocalPackageLane::Codex);
-    let cdx_dev = local_daemon(&home, LocalPackageLane::CdxDev);
+    let cdx = local_daemon(&home, LocalPackageLane::Cdx);
 
     prepare_from_package(
         &codex,
@@ -215,23 +215,23 @@ async fn local_lane_packages_are_isolated_and_pinned() {
     assert!(!home.join("packages/app-server-daemon/current").exists());
 
     prepare_from_package(
-        &cdx_dev,
+        &cdx,
         &settings,
         InstallMode::Missing,
-        Some(&cdx_dev_source),
-        &cdx_dev_bin,
+        Some(&cdx_source),
+        &cdx_bin,
         |_| Ok(true),
     )
     .await
-    .expect("seed cdx-dev lane");
+    .expect("seed cdx lane");
 
-    let cdx_dev_root = cdx_dev.managed_package_root();
-    let cdx_dev_selection = cdx_dev_root
+    let cdx_root = cdx.managed_package_root();
+    let cdx_selection = cdx_root
         .join("current")
         .canonicalize()
-        .expect("cdx-dev selection");
-    assert_ne!(codex_root, cdx_dev_root);
-    assert_ne!(codex_selection, cdx_dev_selection);
+        .expect("cdx selection");
+    assert_ne!(codex_root, cdx_root);
+    assert_ne!(codex_selection, cdx_selection);
     assert_eq!(
         codex_root
             .join("current")
@@ -244,21 +244,21 @@ async fn local_lane_packages_are_isolated_and_pinned() {
         std::fs::read(&codex_bin).expect("source codex binary")
     );
     assert_eq!(
-        std::fs::read(cdx_dev_selection.join("bin/codex")).expect("cdx-dev binary"),
-        std::fs::read(&cdx_dev_bin).expect("source cdx-dev binary")
+        std::fs::read(cdx_selection.join("bin/codex")).expect("cdx binary"),
+        std::fs::read(&cdx_bin).expect("source cdx binary")
     );
     assert!(!codex_root.join("auto-update-version").exists());
-    assert!(!cdx_dev_root.join("auto-update-version").exists());
+    assert!(!cdx_root.join("auto-update-version").exists());
     assert!(!home.join("packages/app-server-daemon/current").exists());
 }
 
 #[tokio::test]
-async fn selected_cdx_dev_package_uses_only_its_managed_domain() {
+async fn selected_cdx_package_uses_only_its_managed_domain() {
     use std::os::unix::fs::PermissionsExt;
 
     let temp = tempfile::TempDir::new().expect("temp");
     let home = temp.path().join("home");
-    let source = home.join("packages/local-cdx-dev/releases/source");
+    let source = home.join("packages/local-cdx/releases/source");
     let source_bin = package(&source, "0.153.0");
     let source_exec_server = source.join("bin/codex-exec-server");
     codex_utils_cargo_bin::write_executable(&source_exec_server, "executor fixture")
@@ -273,7 +273,7 @@ async fn selected_cdx_dev_package_uses_only_its_managed_domain() {
         serde_json::to_vec(&manifest).expect("serialize manifest"),
     )
     .expect("write source manifest");
-    let daemon = local_daemon(&home, LocalPackageLane::CdxDev);
+    let daemon = local_daemon(&home, LocalPackageLane::Cdx);
 
     prepare_from_package(
         &daemon,
@@ -284,26 +284,26 @@ async fn selected_cdx_dev_package_uses_only_its_managed_domain() {
         |_| Ok(true),
     )
     .await
-    .expect("seed cdx-dev lane");
+    .expect("seed cdx lane");
 
-    let managed_root = home.join("packages/app-server-daemon/local-cdx-dev");
+    let managed_root = home.join("packages/app-server-daemon/local-cdx");
     let selected = managed_root
         .join("current")
         .canonicalize()
-        .expect("cdx-dev selection");
+        .expect("cdx selection");
     assert_eq!(daemon.managed_package_root(), managed_root);
     assert_eq!(
         daemon.socket_path,
-        home.join("app-server-control/local-cdx-dev/app-server-control.sock")
+        home.join("app-server-control/local-cdx/app-server-control.sock")
     );
     assert_eq!(
         daemon.settings_file,
-        home.join("app-server-daemon/local-cdx-dev/settings.json")
+        home.join("app-server-daemon/local-cdx/settings.json")
     );
     assert!(validate_package(&selected, "bin/codex").is_ok());
     assert_eq!(
-        std::fs::read(selected.join("bin/codex")).expect("managed cdx-dev binary"),
-        std::fs::read(&source_bin).expect("source cdx-dev binary")
+        std::fs::read(selected.join("bin/codex")).expect("managed cdx binary"),
+        std::fs::read(&source_bin).expect("source cdx binary")
     );
     let managed_exec_server = selected.join("bin/codex-exec-server");
     assert_eq!(

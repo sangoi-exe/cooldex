@@ -60,7 +60,7 @@ fn app_server_accepts_process_scoped_grpc_code_mode_host() {
 
 #[test]
 fn managed_package_lane_selects_only_implicit_lane_socket() {
-    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
         let transport =
             transport_for_listen_url("unix://", Some(local_package_lane)).expect("lane listen URL");
         let codex_home = codex_core::config::find_codex_home().expect("codex home");

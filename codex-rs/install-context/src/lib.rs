@@ -31,7 +31,7 @@ pub enum StandalonePlatform {
 /// A locally promoted package lane recognized from canonical release ancestry.
 pub enum LocalPackageLane {
     Codex,
-    CdxDev,
+    Cdx,
 }
 
 impl LocalPackageLane {
@@ -39,7 +39,7 @@ impl LocalPackageLane {
     pub const fn package_root_component(self) -> &'static str {
         match self {
             Self::Codex => "local-codex",
-            Self::CdxDev => "local-cdx-dev",
+            Self::Cdx => "local-cdx",
         }
     }
 }
@@ -143,7 +143,7 @@ impl InstallContext {
         let package_dir = &self.package_layout.as_ref()?.package_dir;
         let canonical_codex_home = canonical_absolute_path(codex_home)?;
 
-        for lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+        for lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
             let source_releases_dir = canonical_codex_home
                 .join("packages")
                 .join(lane.package_root_component())

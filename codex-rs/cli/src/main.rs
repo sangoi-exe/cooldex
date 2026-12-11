@@ -5088,7 +5088,7 @@ enabled = true
     #[test]
     fn app_server_dispatch_uses_the_local_package_lane_only_for_implicit_unix() {
         let codex_home = find_codex_home().expect("codex home");
-        for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+        for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
             assert_eq!(
                 app_server_transport_for_listen_url("unix://", Some(local_package_lane))
                     .expect("local lane transport"),
@@ -5129,7 +5129,7 @@ enabled = true
                 .expect("expected generic socket")
         );
 
-        for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+        for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
             assert_eq!(
                 app_server_proxy_socket_path(codex_home.path(), Some(local_package_lane))
                     .expect("local lane socket"),

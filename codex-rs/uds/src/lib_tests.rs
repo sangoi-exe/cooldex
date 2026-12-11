@@ -188,7 +188,7 @@ async fn prepare_private_socket_directory_creates_nested_directory_with_owner_on
 
     let temp_dir = tempfile::TempDir::new().expect("temp dir");
     let control_dir = temp_dir.path().join("app-server-control");
-    let socket_dir = control_dir.join("local-cdx-dev");
+    let socket_dir = control_dir.join("local-cdx");
 
     prepare_private_socket_directory(&socket_dir)
         .await

@@ -288,7 +288,7 @@ async fn legacy_launch_clears_recovery_best_effort() {
     for local_package_lane in [
         None,
         Some(LocalPackageLane::Codex),
-        Some(LocalPackageLane::CdxDev),
+        Some(LocalPackageLane::Cdx),
     ] {
         for snapshot_is_directory in [false, true] {
             let home = TempDir::new().expect("temp dir");
@@ -779,7 +779,7 @@ fn app_server_disabled_remote_control_uses_compatible_args_and_runtime_env() {
 #[test]
 fn daemon_owner_uses_its_local_package_lane_socket() {
     let home = TempDir::new().expect("temp dir");
-    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
         let backend = PidBackend::new(
             home.path().join("codex"),
             home.path().join("app-server-daemon/daemon.pid"),

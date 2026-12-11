@@ -14,7 +14,7 @@ fn local_package_lanes_have_distinct_managed_roots() {
             .join("current/bin")
             .join(super::managed_codex_file_name())
     );
-    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
         let root = generic_root.join(local_package_lane.package_root_component());
         assert_eq!(
             super::package_root_for_local_package_lane(home.path(), local_package_lane),

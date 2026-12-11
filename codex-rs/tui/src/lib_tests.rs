@@ -958,8 +958,8 @@ fn app_server_target_for_launch_skips_local_daemon_when_launch_config_is_not_rep
 async fn default_daemon_auto_connect_probes_only_selected_local_package_lane_socket()
 -> color_eyre::Result<()> {
     for (local_package_lane, other_package_lane) in [
-        (LocalPackageLane::Codex, LocalPackageLane::CdxDev),
-        (LocalPackageLane::CdxDev, LocalPackageLane::Codex),
+        (LocalPackageLane::Codex, LocalPackageLane::Cdx),
+        (LocalPackageLane::Cdx, LocalPackageLane::Codex),
     ] {
         // Omit the default prefix to leave room for both local lane socket paths on Windows.
         let codex_home = tempfile::Builder::new().prefix("").tempdir()?;

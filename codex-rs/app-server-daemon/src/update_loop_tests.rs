@@ -477,7 +477,7 @@ fn local_package_lane_is_rejected_from_public_update_selection() {
 
     let local = Daemon::from_owner(
         home.path(),
-        DaemonOwner::LocalPackageLane(LocalPackageLane::CdxDev),
+        DaemonOwner::LocalPackageLane(LocalPackageLane::Cdx),
     )
     .expect("local daemon");
     let error = super::selected_release(&local).expect_err("local package selection must fail");

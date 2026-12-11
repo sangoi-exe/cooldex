@@ -16,7 +16,7 @@ async fn explicit_local_daemon_recognition_verifies_only_selected_owner() -> col
     for daemon_lane in [
         None,
         Some(LocalPackageLane::Codex),
-        Some(LocalPackageLane::CdxDev),
+        Some(LocalPackageLane::Cdx),
     ] {
         let advertised_socket = match daemon_lane {
             Some(lane) => {
@@ -45,7 +45,7 @@ async fn explicit_local_daemon_recognition_verifies_only_selected_owner() -> col
     for caller_lane in [
         None,
         Some(LocalPackageLane::Codex),
-        Some(LocalPackageLane::CdxDev),
+        Some(LocalPackageLane::Cdx),
     ] {
         for (daemon_lane, advertised_socket, verified_socket, _, _) in &daemons {
             let mut endpoint = Some(RemoteAppServerEndpoint::UnixSocket {
@@ -107,7 +107,7 @@ async fn explicit_local_daemon_recognition_rejects_unverified_advertised_socket(
     for caller_lane in [
         None,
         Some(LocalPackageLane::Codex),
-        Some(LocalPackageLane::CdxDev),
+        Some(LocalPackageLane::Cdx),
     ] {
         let socket_path = daemon_socket_path(home.path(), caller_lane)?;
         codex_uds::prepare_private_socket_directory(
@@ -148,7 +148,7 @@ fn explicit_local_daemon_recognition_requires_selected_socket_to_exist() -> colo
     for caller_lane in [
         None,
         Some(LocalPackageLane::Codex),
-        Some(LocalPackageLane::CdxDev),
+        Some(LocalPackageLane::Cdx),
     ] {
         let expected_endpoint = RemoteAppServerEndpoint::UnixSocket {
             socket_path: daemon_socket_path(home.path(), caller_lane)?,

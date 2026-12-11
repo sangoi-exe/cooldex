@@ -67,7 +67,7 @@ For base-user edits, the `config/value/write` and `config/batchWrite` RPCs selec
 <!-- Merge-safety anchor: the personal WhatsApp channel selects its recipient only from base-user configuration and uses a native lane-owned service. -->
 ### WhatsApp channel
 
-On the supported WSL `codex` or `cdx-dev` lane, the optional WhatsApp channel sends assistant text from your secondary WhatsApp account to your primary account. It is disabled when the `[whatsapp]` table is absent. To enable it, add the following to the base `$CODEX_HOME/config.toml`, replacing the fictional example number with your primary account's direct international number and the placeholder path with an absolute path to your Chromium executable:
+On the supported WSL `codex` or `cdx` lane, the optional WhatsApp channel sends assistant text from your secondary WhatsApp account to your primary account. It is disabled when the `[whatsapp]` table is absent. To enable it, add the following to the base `$CODEX_HOME/config.toml`, replacing the fictional example number with your primary account's direct international number and the placeholder path with an absolute path to your Chromium executable:
 
 ```toml
 [whatsapp]
@@ -89,7 +89,7 @@ If the device is unlinked, select **Vincular**. Cooldex asks your default browse
 
 The service uses headless Chromium and its dedicated profile under `$CODEX_HOME/whatsapp/chromium`; no WSLg service window or separate Node server is needed. An existing session can be restored headlessly. Sending requires both synchronization and a ready **primary** direct chat. When the device is known to be unlinked, messages are not sent or stored for a future login.
 
-Each lane owns its service namespace, and participating windows in the same lane reuse that service. Run `codex` and `cdx-dev` sequentially, not concurrently: they share the dedicated Chromium profile. The TUI that opened `/wpp` keeps its control connection while you scan, even if no thread has published a message. When the last controller and publishing backend disconnect, the service and its browser close.
+Each lane owns its service namespace, and participating windows in the same lane reuse that service. Run `codex` and `cdx` sequentially, not concurrently: they share the dedicated Chromium profile. The TUI that opened `/wpp` keeps its control connection while you scan, even if no thread has published a message. When the last controller and publishing backend disconnect, the service and its browser close.
 
 The channel sends each completed, nonempty human-facing text item without waiting for the turn to end. The first line identifies the type before the sender and workspace: `❓ PERGUNTA N` for a structured question, `💬 ANDAMENTO` for commentary, a partial answer or an explicit mid-turn update, `🏁 RESPOSTA FINAL` for a public final answer, and `MENSAGEM` when the phase is unknown. For example, `❓ PERGUNTA 1 · Lead · codex` is followed by the original question and its numbered options. Each question is sent once. The channel does not send the internal compaction note, reasoning, tool calls, tool outputs or internal logs. The TUI is unchanged.
 

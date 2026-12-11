@@ -1532,7 +1532,7 @@ mod tests {
             home.path().join("packages/app-server-daemon")
         );
 
-        for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+        for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
             let daemon = Daemon::from_owner(
                 home.path(),
                 DaemonOwner::LocalPackageLane(local_package_lane),
@@ -1591,7 +1591,7 @@ mod tests {
         let home = TempDir::new().expect("home");
         let daemon = Daemon::from_owner(
             home.path(),
-            DaemonOwner::LocalPackageLane(LocalPackageLane::CdxDev),
+            DaemonOwner::LocalPackageLane(LocalPackageLane::Cdx),
         )
         .expect("local daemon");
         let root = daemon.managed_package_root();
@@ -1684,7 +1684,7 @@ mod tests {
         let home = TempDir::new().expect("home");
         let daemon = Daemon::from_owner(
             home.path(),
-            DaemonOwner::LocalPackageLane(LocalPackageLane::CdxDev),
+            DaemonOwner::LocalPackageLane(LocalPackageLane::Cdx),
         )
         .expect("local daemon");
 

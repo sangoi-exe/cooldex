@@ -60,7 +60,7 @@ Positive minute intervals have no configured cap. `daemon restart` applies the
 enabled state; the next updater wait reads a new interval. The preference does
 not affect an explicit `codex update` command or `daemon update`.
 
-For generic or unbound daemon installs, `daemon update` selects the latest stable release even with automatic updates disabled. An explicit production update can return a generic pinned package to latest-release eligibility while preserving the automatic-update preference. Recognized `local-codex` and `local-cdx-dev` lane packages are pinned and ineligible for public latest-update behavior; `daemon update` is unsupported for those lanes, whose replacement is promotion-owned.
+For generic or unbound daemon installs, `daemon update` selects the latest stable release even with automatic updates disabled. An explicit production update can return a generic pinned package to latest-release eligibility while preserving the automatic-update preference. Recognized `local-codex` and `local-cdx` lane packages are pinned and ineligible for public latest-update behavior; `daemon update` is unsupported for those lanes, whose replacement is promotion-owned.
 
 Legacy installations migrate to the dedicated generic root once the published installer and release support migration. JSON reports `updated`, `noUpdate`, or `unsupported`, with installed and running versions. A running generic daemon restarts, so active or queued work may be interrupted; a stopped daemon stays stopped. Installer errors return nonzero. The updater uses saved network settings; CLI `-c` overrides do not reach it.
 
@@ -89,7 +89,7 @@ $codexHome = if ($env:CODEX_HOME) { $env:CODEX_HOME } else { Join-Path $HOME '.c
 
 For generic or unbound callers, `bootstrap` can use any complete CLI package. If no generic daemon package is installed, it copies the invoking package into `CODEX_HOME/packages/app-server-daemon` and prints an installation message without asking for confirmation. Existing generic daemon packages are reused, including legacy installations; a broken selection is not silently replaced. A bare executable cannot supply a new installation.
 
-A recognized `local-codex` or `local-cdx-dev` package instead seeds only the matching lane-specific managed root from that complete package. The validated managed copy is subordinate to the selected lane package, stays pinned, and never selects or consults the generic or other local lane package.
+A recognized `local-codex` or `local-cdx` package instead seeds only the matching lane-specific managed root from that complete package. The validated managed copy is subordinate to the selected lane package, stays pinned, and never selects or consults the generic or other local lane package.
 
 Generic state is recorded under `CODEX_HOME/app-server-daemon/`; local-lane state is recorded under its matching lane state root. Each path starts app-server as a pidfile-backed detached process. Only eligible generic latest-channel packages launch the detached updater loop when automatic updates are enabled and the managed binary supports the updater command.
 
@@ -98,7 +98,7 @@ Generic state is recorded under `CODEX_HOME/app-server-daemon/`; local-lane stat
 
 Generic or unbound new daemons use `CODEX_HOME/packages/app-server-daemon/current/bin/codex` (`codex.exe` on Windows). The package contains the executable and its helpers. Daemon-only installer updates leave the user's CLI command and shell setup alone.
 
-Recognized local packages use `CODEX_HOME/packages/app-server-daemon/local-codex/current/bin/codex` or `CODEX_HOME/packages/app-server-daemon/local-cdx-dev/current/bin/codex`. Those managed roots hold validated subordinate copies of their matching complete local packages; promotion, not arbitrary executable replacement or public daemon update, owns their replacement.
+Recognized local packages use `CODEX_HOME/packages/app-server-daemon/local-codex/current/bin/codex` or `CODEX_HOME/packages/app-server-daemon/local-cdx/current/bin/codex`. Those managed roots hold validated subordinate copies of their matching complete local packages; promotion, not arbitrary executable replacement or public daemon update, owns their replacement.
 
 Previously launched legacy daemons retain `CODEX_HOME/packages/standalone/current`,
 including its flat binary layout when present. Starts and scheduled updates keep
@@ -112,7 +112,7 @@ The old CLI package files and selection remain unchanged.
 | Generic latest-channel installer has run; `start` or `bootstrap` is used with automatic updates enabled | Managed binary and detached updater when supported | When supported, the platform's installer runs on the configured cadence. | When supported, the running server restarts with the new binary before the updater replaces itself. |
 | Generic installer selected an explicit release; `bootstrap` is used | Managed binary only | No; the selected release stays pinned. | No; an explicit restart uses the selected binary. |
 | Another tool updates a generic managed binary | A fresh start or explicit restart uses it; a running server is reused. | Yes, when a latest-channel updater is running, on the configured cadence. | An updater that was running through the change compares binary contents on its next successful installer pass and refreshes the server first. |
-| Recognized `local-codex` or `local-cdx-dev` package starts or bootstraps | Its matching validated subordinate managed copy | No; local lane packages are pinned and public daemon updates are unsupported. | No; a later single-lane promotion selects the next complete package and its matching managed copy. |
+| Recognized `local-codex` or `local-cdx` package starts or bootstraps | Its matching validated subordinate managed copy | No; local lane packages are pinned and public daemon updates are unsupported. | No; a later single-lane promotion selects the next complete package and its matching managed copy. |
 
 ### Managed packages
 
@@ -128,7 +128,7 @@ For generic dedicated and retained legacy daemon installations:
 
 For recognized local package lanes:
 
-- lifecycle commands invoked from a recognized local package use only its matching `local-codex` or `local-cdx-dev` managed package
+- lifecycle commands invoked from a recognized local package use only its matching `local-codex` or `local-cdx` managed package
 - the managed package is a validated subordinate copy of the matching selected local package, not an independent promotion or public-update authority
 - public latest-channel update and updater-loop eligibility are disabled; the lane remains pinned until its own complete-package promotion replaces it
 - a local package never adopts generic state, locks, sockets, recovery, or another lane's managed package
@@ -165,7 +165,7 @@ sets it according to `--remote-control` (disabled when omitted).
 `stop` sends a graceful termination request first, then force-terminates the
 process after the configured grace window if it is still alive.
 
-Mutating lifecycle commands are serialized in their daemon domain. Generic or unbound callers use the generic `CODEX_HOME` daemon lock; recognized local packages use their matching lane-local lock, so `local-codex` and `local-cdx-dev` operations do not race or attach to generic or each other's daemon domain.
+Mutating lifecycle commands are serialized in their daemon domain. Generic or unbound callers use the generic `CODEX_HOME` daemon lock; recognized local packages use their matching lane-local lock, so `local-codex` and `local-cdx` operations do not race or attach to generic or each other's daemon domain.
 
 ## State
 
@@ -176,4 +176,4 @@ Generic or unbound daemon state lives under `CODEX_HOME/app-server-daemon/`:
 - `app-server-updater.pid` for the pid-backed standalone updater loop
 - `daemon.lock` for generic daemon lifecycle serialization
 
-Recognized local packages instead use `CODEX_HOME/app-server-daemon/local-codex/` or `CODEX_HOME/app-server-daemon/local-cdx-dev/` for the corresponding settings, PID, updater-PID, and lifecycle-lock files. Their matching socket, startup lock, and recovery paths are lane-local as well; generic state remains for unbound clients.
+Recognized local packages instead use `CODEX_HOME/app-server-daemon/local-codex/` or `CODEX_HOME/app-server-daemon/local-cdx/` for the corresponding settings, PID, updater-PID, and lifecycle-lock files. Their matching socket, startup lock, and recovery paths are lane-local as well; generic state remains for unbound clients.

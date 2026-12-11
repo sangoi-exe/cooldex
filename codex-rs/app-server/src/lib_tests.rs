@@ -204,7 +204,7 @@ fn managed_recovery_paths_follow_the_runtime_local_package_lane() {
         daemon_recovery_file_path_for_runtime(&home, &AppServerRuntimeOptions::default()),
         codex_app_server_transport::daemon_recovery_file_path(&home)
     );
-    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
         assert_eq!(
             daemon_recovery_file_path_for_runtime(
                 &home,
@@ -242,7 +242,7 @@ fn startup_lock_uses_a_lane_lock_only_for_its_canonical_socket() {
             .expect("expected generic startup lock")
     );
 
-    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::CdxDev] {
+    for local_package_lane in [LocalPackageLane::Codex, LocalPackageLane::Cdx] {
         let local_socket_path =
             codex_app_server_transport::app_server_control_socket_path_for_local_package_lane(
                 &home,

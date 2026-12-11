@@ -153,7 +153,7 @@ async fn telemetry_selects_generic_or_lane_settings() -> anyhow::Result<()> {
         );
     }
 
-    let local_package_lane = LocalPackageLane::CdxDev;
+    let local_package_lane = LocalPackageLane::Cdx;
     let lane_dir = dir.join(local_package_lane.package_root_component());
     tokio::fs::create_dir(&lane_dir).await?;
     tokio::fs::write(
