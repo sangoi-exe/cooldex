@@ -139,8 +139,7 @@ pub struct AutoCompactionDisabled;
 // Merge-safety anchor: prepared auto-compaction reserves recovery/durability before persistence while the completed response supplies upstream provenance.
 /// Metadata for a new compaction checkpoint, kept separate from its replacement history.
 ///
-/// `Session::replace_compacted_history` assigns missing item IDs before constructing the persisted
-/// `CompactedItem`, ensuring the live and persisted histories remain identical.
+/// The shared installer assigns missing item IDs before constructing the persisted `CompactedItem` so that live and persisted histories use the same IDs.
 pub(crate) struct CompactedHistoryMetadata {
     pub(crate) message: String,
     pub(crate) window_number: u64,
