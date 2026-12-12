@@ -1750,6 +1750,18 @@ class CargoValidateTests(unittest.TestCase):
     def test_wsl_and_python_focus_do_not_require_or_activate_native(self) -> None:
         for file_args, focus in (
             (
+                ("--file", "codex-rs/tui/src/app.rs"),
+                ("--wsl-test-filter", "codex-tui", "test(=app::tests::paste_case)"),
+            ),
+            (
+                ("--file", "codex-rs/core/Cargo.toml"),
+                ("--wsl-test-filter", "codex-core", "test(=core_case)"),
+            ),
+            (
+                ("--file", "codex-rs/app-server/src/message_processor.rs"),
+                ("--wsl-test-filter", "codex-app-server", "test(=message_case)"),
+            ),
+            (
                 ("--file", "codex-rs/linux-sandbox/Cargo.toml"),
                 ("--wsl-test-filter", "codex-linux-sandbox", "test(=sandbox_case)"),
             ),
@@ -1779,27 +1791,39 @@ class CargoValidateTests(unittest.TestCase):
                     any("caller-selected" in warning for warning in plan["warnings"])
                 )
                 if focus[0] == "--wsl-test-filter":
-                    self.assertIn(
+                    expected = [
+                        "./scripts/cargo-guard.sh",
+                        "cargo",
+                        "nextest",
+                        "run",
+                        "-p",
+                        focus[1],
+                        "--profile",
+                        "local-safe",
+                        "-E",
+                        focus[2],
+                        "--no-tests",
+                        "fail",
+                        "--build-jobs",
+                        "1",
+                        "--test-threads",
+                        "1",
+                    ]
+                    self.assertEqual(
+                        [expected],
                         [
-                            "./scripts/cargo-guard.sh",
-                            "cargo",
-                            "nextest",
-                            "run",
-                            "-p",
-                            focus[1],
-                            "--profile",
-                            "local-safe",
-                            "-E",
-                            focus[2],
-                            "--no-tests",
-                            "fail",
-                            "--build-jobs",
-                            "1",
-                            "--test-threads",
-                            "1",
+                            command["argv"]
+                            for command in plan["commands"]
+                            if command["resource_profile"] == "package_test"
                         ],
-                        self.command_lines(plan),
                     )
+                    if focus[1] == "codex-tui":
+                        self.assertFalse(
+                            any(
+                                command["resource_profile"] in {"check_tests", "test_no_run"}
+                                for command in plan["commands"]
+                            )
+                        )
 
         unrelated = self.plan_json(
             "--file",
@@ -1918,17 +1942,12 @@ class CargoValidateTests(unittest.TestCase):
             (
                 ("--file", "codex-rs/linux-sandbox/Cargo.toml"),
                 ("--wsl-test-filter", "codex-uds", "all()"),
-                "selected WSL runtime package",
+                "selected, nonexcluded package",
             ),
             (
-                ("--file", "codex-rs/core/Cargo.toml"),
-                ("--wsl-test-filter", "codex-core", "all()"),
-                "selected WSL runtime package",
-            ),
-            (
-                ("--file", "codex-rs/app-server/src/message_processor.rs"),
-                ("--wsl-test-filter", "codex-app-server", "all()"),
-                "selected WSL runtime package",
+                ("--file", "third_party/voice/cargo_ci.py"),
+                ("--wsl-test-filter", "codex-voice-host", "all()"),
+                "selected, nonexcluded package",
             ),
             (
                 ("--file", "codex-rs/linux-sandbox/Cargo.toml"),
@@ -2052,7 +2071,7 @@ class CargoValidateTests(unittest.TestCase):
                 stage="validation",
                 mode="standard",
                 files=[
-                    "codex-rs/linux-sandbox/Cargo.toml",
+                    "codex-rs/tui/src/app.rs",
                     "scripts/cargo-validate.py",
                 ],
                 explicit_surfaces=[],
@@ -2064,8 +2083,8 @@ class CargoValidateTests(unittest.TestCase):
                 **focus,
             )
             for focus in (
-                {"wsl_test_filters": [("codex-linux-sandbox", "test(=first)")]},
-                {"wsl_test_filters": [("codex-linux-sandbox", "test(=second)")]},
+                {"wsl_test_filters": [("codex-tui", "test(=first)")]},
+                {"wsl_test_filters": [("codex-tui", "test(=second)")]},
                 {"python_tests": [("validate-tests", "CargoValidateTests.test_first")]},
                 {
                     "python_tests": [
@@ -2338,6 +2357,13 @@ class CargoValidateTests(unittest.TestCase):
         plan = self.plan_json("--file", "codex-rs/tui/src/app.rs", "--mode", "standard")
         commands = self.command_lines(plan)
         self.assertIn("codex-tui", plan["selected_packages"])
+        self.assertFalse(
+            any(
+                command["resource_profile"] in {"check_tests", "test_no_run", "package_test"}
+                for command in plan["commands"]
+                if command["platform"] != "windows"
+            )
+        )
         self.assertIn("cli", plan["selected_surfaces"])
         self.assertIn(
             [

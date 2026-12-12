@@ -74,8 +74,8 @@ Planner selectors:
   - --surface <name>: explicit validation surface
   - --test-filter <expr>: intersect one Nextest expression with affected native
     runtime packages and global exclusions; standard/strict validation only
-  - --wsl-test-filter <package> <expr>: select cases in a selected mapped WSL
-    runtime package; repeat for additional package/expression pairs
+  - --wsl-test-filter <package> <expr>: select WSL cases in any already selected,
+    nonexcluded package with executable test targets; repeat for additional pairs
   - --python-test <command> <Class.method>: select cases in a selected configured
     unittest command; repeat for additional command/case pairs
   - --lib: native library test targets only, for inspected helper-free cases;
@@ -96,7 +96,7 @@ Runs Cargo with deterministic guardrails for build-like commands:
   - rejects Cargo build-job `-j/--jobs`, `--config build.jobs=...`, and nextest `--build-jobs` values above the selected build cap
   - treats `cargo nextest run -j/--jobs/--test-threads` as runtime test-thread controls capped by the active resource profile
   - rejects path-style `--config` and include-based `--config` job-cap bypasses
-  - gives `cargo test` a default RUST_MIN_STACK=8388608 unless the caller already set RUST_MIN_STACK
+  - defaults RUST_MIN_STACK to 8388608 for `cargo test` and `cargo nextest run` unless set by the caller
   - uses byte-level disk measurements across workspace, target, build, tmp, and Cargo home filesystems
   - learns expected disk growth from .sangoi/validation/history.jsonl unless an explicit growth override is supplied
   - supervises every guarded Cargo child in a verified process group and aborts only that group on disk emergency
@@ -1791,11 +1791,11 @@ run_guarded_cargo() {
     monitor_metrics_file="${child_tmp_dir}/monitor-minima.tsv"
     telemetry_error_file="${child_tmp_dir}/telemetry-errors"
     local env_args=(CARGO_BUILD_JOBS="${resolved_cargo_build_jobs}")
-    if [[ "${cargo_subcommand}" == "test" ]]; then
+    if [[ -n "${resolved_rust_min_stack}" ]]; then
         env_args+=(RUST_MIN_STACK="${resolved_rust_min_stack}")
-        if [[ -n "${selected_libtest_test_threads}" ]]; then
-            env_args+=(RUST_TEST_THREADS="${selected_libtest_test_threads}")
-        fi
+    fi
+    if [[ -n "${selected_libtest_test_threads}" ]]; then
+        env_args+=(RUST_TEST_THREADS="${selected_libtest_test_threads}")
     fi
     if [[ "${cargo_subcommand}" == "nextest" && -n "${selected_nextest_test_threads}" ]]; then
         env_args+=(NEXTEST_TEST_THREADS="${selected_nextest_test_threads}")
@@ -1907,6 +1907,7 @@ configure_nextest_args() {
     if (( nextest_index < 0 )) || (( nextest_index + 1 >= ${#cargo_args[@]} )) || [[ "${cargo_args[$((nextest_index + 1))]}" != "run" ]]; then
         return
     fi
+    test_command="cargo nextest run"
 
     local passthrough_index=-1
     for index in "${!cargo_args[@]}"; do
@@ -2053,7 +2054,11 @@ validate_nextest_runtime_threads() {
 }
 
 configure_cargo_test_args() {
-    if [[ "${cargo_subcommand}" != "test" || -z "${effective_test_threads_max}" ]]; then
+    if [[ "${cargo_subcommand}" != "test" ]]; then
+        return
+    fi
+    test_command="cargo test"
+    if [[ -z "${effective_test_threads_max}" ]]; then
         return
     fi
 
@@ -2592,6 +2597,7 @@ if ((${#failing_indexes[@]} > 0)); then
 fi
 
 select_cargo_build_jobs
+test_command=""
 configure_nextest_args
 configure_cargo_test_args
 validate_selected_cargo_build_jobs
@@ -2600,9 +2606,10 @@ resolved_cargo_build_jobs="${selected_cargo_build_jobs}"
 log info "jobs-mode: ${JOBS_MODE}"
 log info "cargo-build-jobs: selected=${selected_cargo_build_jobs} cap=${selected_cargo_jobs_cap} min=${JOBS_MIN} max=${JOBS_MAX} hard-max=${JOBS_HARD_MAX} default=${JOBS_DEFAULT} source=${selected_cargo_build_jobs_source} low-disk-clamp=${low_disk_clamp}"
 log info "job-inputs: nproc=${selected_cpu_count} cpu-cap=${selected_cpu_cap} mem-available-mib=${selected_mem_available_mib} memory-cap=${selected_memory_cap}"
-if [[ "${cargo_subcommand}" == "test" ]]; then
+resolved_rust_min_stack=""
+if [[ -n "${test_command}" ]]; then
     resolved_rust_min_stack="${RUST_MIN_STACK:-${DEFAULT_TEST_RUST_MIN_STACK}}"
-    log info "rust-min-stack: ${resolved_rust_min_stack} (cargo test)"
+    log info "rust-min-stack: ${resolved_rust_min_stack} (${test_command})"
 fi
 if [[ "${cargo_subcommand}" == "nextest" && -n "${effective_test_threads_max}" ]]; then
     log info "nextest-test-threads-cap: ${effective_test_threads_max}"

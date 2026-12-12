@@ -2759,28 +2759,26 @@ def build_plan(
         {"runtime", "test_scope", "manifest_changed"} & selection.flags
     )
     need_runtime_tests = "runtime" in selection.flags
-    # Merge-safety anchor: WSL runtime and test-target preparation use only the
-    # config-owned Linux/Unix package mapping. Ordinary runtime selections run
-    # the eligible package set through native Windows Nextest instead.
-    runtime_packages = set(validation_packages) & selection.wsl_runtime_packages
-    test_preparation_packages = (
-        set(validation_packages) & selection.wsl_runtime_packages
-    )
+    # Merge-safety anchor: the WSL map owns automatic runtime and test preparation, not explicit case eligibility.
+    automatic_wsl_packages = set(validation_packages) & selection.wsl_runtime_packages
 
     selected_wsl_filters: dict[str, list[str]] = {}
     for package, expression in wsl_test_filters:
         if (
-            package not in runtime_packages
+            package not in validation_packages
             or not package_infos[package].has_test_targets
         ):
             raise PlannerError(
-                f"--wsl-test-filter requires a selected WSL runtime package with test targets; got {package!r}"
+                f"--wsl-test-filter requires a selected, nonexcluded package with test targets; got {package!r}"
             )
         if not expression.strip():
             raise PlannerError(
                 "--wsl-test-filter requires a non-empty Nextest expression"
             )
         selected_wsl_filters.setdefault(package, []).append(expression)
+    runtime_packages = (
+        selected_wsl_filters.keys() if runtime_focus else automatic_wsl_packages
+    )
 
     selected_python_tests: dict[str, list[str]] = {}
     for command_name, case in python_tests:
@@ -2930,7 +2928,7 @@ def build_plan(
             mode_at_least(mode, "standard")
             and need_test_targets
             and package_info.has_test_targets
-            and package in test_preparation_packages
+            and package in automatic_wsl_packages
         ):
             add_command(
                 commands,
@@ -2960,7 +2958,7 @@ def build_plan(
             and (package_info.has_test_targets or package_info.has_doctests)
         ):
             if runtime_focus:
-                for expression in selected_wsl_filters.get(package, []):
+                for expression in selected_wsl_filters[package]:
                     command = cargo_command(
                         [
                             "nextest",
@@ -3104,7 +3102,7 @@ def build_plan(
             selection.warnings.append(
                 "Focused runtime selection omits native Windows runtime tests"
             )
-        omitted_wsl = sorted(runtime_packages - selected_wsl_filters.keys())
+        omitted_wsl = sorted(automatic_wsl_packages - selected_wsl_filters.keys())
         if omitted_wsl:
             selection.warnings.append(
                 "Focused runtime selection omits WSL runtime packages: "
@@ -4707,7 +4705,7 @@ def build_arg_parser(default_mode: str) -> argparse.ArgumentParser:
         nargs=2,
         default=[],
         metavar=("PACKAGE", "EXPR"),
-        help="select a mapped WSL package and its Nextest expression; repeat for more cases (standard/strict only)",
+        help="run a WSL Nextest expression for a selected, nonexcluded package with test targets, even outside the automatic WSL map; repeat for more cases (standard/strict only)",
     )
     parser.add_argument(
         "--python-test",

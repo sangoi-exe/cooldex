@@ -1269,6 +1269,10 @@ assert_file_contains "${CURRENT_LOG}" "args=clean --target-dir ${explicit_target
 assert_file_not_contains "${CURRENT_LOG}" "args=clean .* -p "
 
 begin_case
+expect_ok cargo nextest list
+assert_file_contains "${CURRENT_LOG}" 'args=nextest list .*\|stack=unset\|'
+
+begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=4
 expect_ok cargo nextest run --no-fail-fast
 assert_file_contains "${CURRENT_LOG}" 'args=nextest run --no-fail-fast --build-jobs 4 --test-threads 4 '
@@ -1276,7 +1280,7 @@ assert_file_contains "${CURRENT_LOG}" 'args=nextest run --no-fail-fast --build-j
 begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=4
 expect_ok cargo --config build.jobs=2 nextest run
-assert_file_contains "${CURRENT_LOG}" 'args=--config build.jobs=2 nextest run --build-jobs 2 --test-threads 4 \|jobs=2\|stack=unset\|rust_threads=unset\|nextest_threads=4\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=--config build.jobs=2 nextest run --build-jobs 2 --test-threads 4 \|jobs=2\|stack=8388608\|rust_threads=unset\|nextest_threads=4\|target_env=unset$'
 
 begin_case
 expect_fail cargo --config build.jobs=2 nextest run --build-jobs 2
@@ -1286,46 +1290,46 @@ assert_file_not_contains "${CURRENT_LOG}" 'args=--config build.jobs=2 nextest ru
 begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=8
 expect_ok cargo nextest run -j8
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run -j8 --build-jobs 4 \|jobs=4\|stack=unset\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run -j8 --build-jobs 4 \|jobs=4\|stack=8388608\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
 
 begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=8
 expect_ok cargo nextest run -j 8
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run -j 8 --build-jobs 4 \|jobs=4\|stack=unset\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run -j 8 --build-jobs 4 \|jobs=4\|stack=8388608\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
 
 begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=8
 expect_ok cargo nextest run --jobs=8
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run --jobs=8 --build-jobs 4 \|jobs=4\|stack=unset\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run --jobs=8 --build-jobs 4 \|jobs=4\|stack=8388608\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
 
 begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=8
 expect_ok cargo nextest run --jobs 8
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run --jobs 8 --build-jobs 4 \|jobs=4\|stack=unset\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run --jobs 8 --build-jobs 4 \|jobs=4\|stack=8388608\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
 
 begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=8
 expect_ok cargo nextest run --test-threads=8
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run --test-threads=8 --build-jobs 4 \|jobs=4\|stack=unset\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run --test-threads=8 --build-jobs 4 \|jobs=4\|stack=8388608\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
 
 begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=8
 expect_ok cargo nextest run --test-threads 8
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run --test-threads 8 --build-jobs 4 \|jobs=4\|stack=unset\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run --test-threads 8 --build-jobs 4 \|jobs=4\|stack=8388608\|rust_threads=unset\|nextest_threads=8\|target_env=unset$'
 
 begin_case
 expect_ok cargo nextest run --build-jobs=2
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run --build-jobs=2 \|jobs=2\|stack=unset\|rust_threads=unset\|nextest_threads=unset\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run --build-jobs=2 \|jobs=2\|stack=8388608\|rust_threads=unset\|nextest_threads=unset\|target_env=unset$'
 
 begin_case
-expect_ok cargo nextest run --build-jobs 2
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run --build-jobs 2 \|jobs=2\|stack=unset\|rust_threads=unset\|nextest_threads=unset\|target_env=unset$'
+RUST_MIN_STACK=1234 expect_ok cargo nextest run --build-jobs 2
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run --build-jobs 2 \|jobs=2\|stack=1234\|rust_threads=unset\|nextest_threads=unset\|target_env=unset$'
 
 begin_case
 export CARGO_GUARD_TEST_THREADS_MAX=4
 export NEXTEST_TEST_THREADS=999
 expect_ok cargo nextest run
-assert_file_contains "${CURRENT_LOG}" 'args=nextest run --build-jobs 4 --test-threads 4 \|jobs=4\|stack=unset\|rust_threads=unset\|nextest_threads=4\|target_env=unset$'
+assert_file_contains "${CURRENT_LOG}" 'args=nextest run --build-jobs 4 --test-threads 4 \|jobs=4\|stack=8388608\|rust_threads=unset\|nextest_threads=4\|target_env=unset$'
 
 begin_case
 expect_fail cargo nextest run --build-jobs 5
