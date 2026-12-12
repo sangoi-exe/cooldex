@@ -205,13 +205,11 @@ async fn empty_state_animation_preserves_header_cursor_and_footer() -> Result<()
         &after.content[after.index_of(/*x*/ 0, before_bottom.y)..],
         &before.content[before.index_of(/*x*/ 0, before_bottom.y)..]
     );
+    let enabled = crate::test_support::normalize_codex_title_version(&text(after));
+    let disabled = crate::test_support::normalize_codex_title_version(&text(&before));
     insta::assert_snapshot!(
         "fresh_thread_header",
-        format!(
-            "enabled:\n{}\n---\ndisabled:\n{}",
-            text(after),
-            text(&before)
-        )
+        format!("enabled:\n{enabled}\n---\ndisabled:\n{disabled}")
     );
     let short = Size::new(/*width*/ 120, /*height*/ 12);
     draw(&mut app, &mut tui, short)?;

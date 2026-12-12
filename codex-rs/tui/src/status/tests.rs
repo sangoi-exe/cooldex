@@ -193,7 +193,7 @@ fn sanitize_directory(lines: Vec<String>) -> Vec<String> {
                 let padding = &value[..value.len() - value.trim_start().len()];
                 format!("{prefix}Directory:{padding}[[workspace]]")
             } else {
-                line
+                crate::test_support::normalize_codex_title_version(&line)
             }
         })
         .collect()
@@ -339,6 +339,8 @@ async fn status_snapshot_includes_reasoning_details() {
         reasoning_effort_override,
     );
     let mut rendered_lines = render_lines(&composite.display_lines(/*width*/ 80));
+    let title = format!(">_ OpenAI Codex (v{})", env!("CARGO_PKG_VERSION"));
+    assert!(rendered_lines.iter().any(|line| line.trim() == title));
     if cfg!(windows) {
         for line in &mut rendered_lines {
             *line = line.replace('\\', "/");

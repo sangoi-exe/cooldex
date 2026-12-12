@@ -185,10 +185,9 @@ async fn widget_replacement_preserves_mention_usage_with_history_disabled() -> R
     app.replace_chat_widget(ChatWidget::new_with_app_event(init));
     app.chat_widget.set_skills_from_response(&skills);
     app.chat_widget.insert_str("$stat");
-    insta::assert_snapshot!(normalize_snapshot_paths(render_bottom_popup(
-        &app.chat_widget,
-        /*width*/ 80
-    )));
+    let popup = render_bottom_popup(&app.chat_widget, /*width*/ 80);
+    let rendered = crate::test_support::normalize_codex_title_version(&popup);
+    insta::assert_snapshot!(normalize_snapshot_paths(rendered));
     assert!(
         !app.local_settings
             .codex_home

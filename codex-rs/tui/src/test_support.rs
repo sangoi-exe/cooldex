@@ -22,6 +22,14 @@ pub(crate) fn test_path_display(path: &str) -> String {
     test_path_buf(path).display().to_string()
 }
 
+// Merge-safety anchor: mask only the current CLI title after rendering, leaving server versions and layout visible.
+pub(crate) fn normalize_codex_title_version(rendered: &str) -> String {
+    rendered.replace(
+        concat!(">_ OpenAI Codex (v", env!("CARGO_PKG_VERSION"), ")"),
+        ">_ OpenAI Codex (v<VERSION>)",
+    )
+}
+
 pub(crate) fn session_source_cli<T>() -> T
 where
     T: DeserializeOwned,

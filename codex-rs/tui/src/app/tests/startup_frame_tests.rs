@@ -59,6 +59,7 @@ async fn owned_startup_hides_tip_in_transcript() -> Result<()> {
             })
             .collect::<Vec<_>>()
             .join("\n");
+        let screen = crate::test_support::normalize_codex_title_version(&screen);
         snapshots.push(format!("{width} columns\n{screen}"));
     }
     insta::assert_snapshot!(

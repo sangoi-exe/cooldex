@@ -687,6 +687,7 @@ async fn session_info_availability_nux_tooltip_snapshot() {
     );
 
     let rendered = render_transcript(&cell).join("\n");
+    let rendered = crate::test_support::normalize_codex_title_version(&rendered);
     insta::assert_snapshot!(rendered);
 }
 
