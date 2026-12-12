@@ -2,6 +2,7 @@
 
 import argparse
 import re
+import sys
 import tempfile
 from pathlib import Path
 
@@ -52,6 +53,7 @@ def parse_args() -> argparse.Namespace:
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Build a canonical Codex package directory and optional archive.",
+        epilog="For local GNU package staging and installed readback, use local --help.",
         formatter_class=argparse.ArgumentDefaultsHelpFormatter,
     )
     parser.add_argument(
@@ -200,6 +202,12 @@ def create_parser() -> argparse.ArgumentParser:
 
 
 def main() -> int:
+    # Merge-safety anchor: local staging and readback opt in separately from release assembly.
+    if sys.argv[1:2] == ["local"]:
+        from .local import main as local_main
+
+        return local_main(sys.argv[2:])
+
     args = parse_args()
     package_dir = assemble_package(args)
     archive_package(package_dir, args)

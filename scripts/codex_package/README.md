@@ -31,6 +31,8 @@ The builder creates a canonical Codex package directory:
     └── rg[.exe]
 ```
 
+For an operator-authorized local GNU Linux x86-64 package, use `python3 scripts/build_codex_package.py local --help`. The separate `stage` and `verify` actions check a single explicit lane; neither selects a package, updates a daemon, or retires a generation. Follow the [local promotion procedure](../../docs/cooldex-operations.md#branch-scoped-local-complete-package-promotion) for the required checks before, between and after these actions.
+
 The package directory is the primary artifact. Archive formats such as
 `.tar.gz`, `.tar.zst`, and `.zip` are serializations of that directory.
 The `execServer` field in `codex-package.json` advertises the packaged executor.
