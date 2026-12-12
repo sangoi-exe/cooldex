@@ -946,6 +946,8 @@ patterns = [
   "codex-rs/docs/protocol_v1.md",
   "codex-rs/responses-api-proxy/README.md",
   "docs/config.md",
+  "docs/cooldex-operations.md",
+  "docs/cooldex-runtime.md",
   "scripts/codex_package/README.md",
   "scripts/mcp_conformance/README.md",
   "third_party/v8/README.md",
