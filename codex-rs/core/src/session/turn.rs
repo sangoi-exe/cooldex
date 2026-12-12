@@ -46,6 +46,7 @@ use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
 use crate::session::daemon_recovery::RecordedTurnInput;
 use crate::session::human_steer::StartedItems;
+use crate::session::human_steer::should_defer_new_item;
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
 use crate::session::step_settings::validate_live_approval_review;
@@ -2689,12 +2690,13 @@ async fn try_run_sampling_request(
             ResponseEvent::OutputItemDone(mut item) => {
                 let mut started = started_items.take(&item);
                 if started.is_none()
-                    && (draining_for_human
-                        || human_input.is_cancelled()
-                        || sess
-                            .input_queue
-                            .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
-                            .await)
+                    && should_defer_new_item(
+                        &sess,
+                        &turn_context.sub_id,
+                        human_input,
+                        draining_for_human,
+                    )
+                    .await
                 {
                     human_boundary = true;
                     abandoned_response = true;
@@ -2858,12 +2860,13 @@ async fn try_run_sampling_request(
             ResponseEvent::OutputItemAdded(mut item) => {
                 let already_started = started_items.contains(&item);
                 if !already_started
-                    && (draining_for_human
-                        || human_input.is_cancelled()
-                        || sess
-                            .input_queue
-                            .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
-                            .await)
+                    && should_defer_new_item(
+                        &sess,
+                        &turn_context.sub_id,
+                        human_input,
+                        draining_for_human,
+                    )
+                    .await
                 {
                     human_boundary = true;
                     abandoned_response = true;
@@ -3127,12 +3130,13 @@ async fn try_run_sampling_request(
                     continue;
                 };
                 if !admitted {
-                    if draining_for_human
-                        || human_input.is_cancelled()
-                        || sess
-                            .input_queue
-                            .has_pending_human_input(&sess.active_turn, &turn_context.sub_id)
-                            .await
+                    if should_defer_new_item(
+                        &sess,
+                        &turn_context.sub_id,
+                        human_input,
+                        draining_for_human,
+                    )
+                    .await
                     {
                         human_boundary = true;
                         abandoned_response = true;

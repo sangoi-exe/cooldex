@@ -1,9 +1,25 @@
 //! Local admission state for provider items while a human steer is pending.
 
+use crate::session::session::Session;
 use crate::tools::registry::ToolArgumentDiffConsumer;
 use codex_protocol::ResponseItemId;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
+use tokio_util::sync::CancellationToken;
+
+pub(super) async fn should_defer_new_item(
+    sess: &Session,
+    sub_id: &str,
+    human_input: &CancellationToken,
+    draining_for_human: bool,
+) -> bool {
+    draining_for_human
+        || human_input.is_cancelled()
+        || sess
+            .input_queue
+            .has_pending_human_input(&sess.active_turn, sub_id)
+            .await
+}
 
 #[derive(Default)]
 pub(super) struct StartedItems {
