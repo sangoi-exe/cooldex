@@ -1,9 +1,6 @@
 //! Builds and sends foreground and speculative remote V2 compaction attempts.
 
-use crate::context::UserGoalUpdate;
-use codex_protocol::ResponseItemId;
 use codex_protocol::openai_models::CatalogModel;
-use std::collections::HashSet;
 use std::sync::Arc;
 
 use super::CompactionRequestTransport;
@@ -36,7 +33,6 @@ use tokio_util::sync::CancellationToken;
 use tracing::info;
 
 pub(super) struct RemoteCompactV2Attempt {
-    pub(super) input_goal_ids: HashSet<ResponseItemId>,
     pub(super) trace_input_history: Option<Vec<ResponseItem>>,
     pub(super) prompt_input: Vec<ResponseItem>,
     pub(super) prompt_input_metadata: Vec<Option<CodexHarnessMetadata>>,
@@ -84,7 +80,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
     let mut owned_client_session = None;
     let (
         model_info,
-        input_goal_ids,
         trace_input_history,
         base_instructions,
         mut input,
@@ -95,7 +90,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
         RemoteCompactV2AttemptInput::Foreground(client_session, progress) => {
             let model_info = turn_context.model_info();
             let mut history = sess.clone_history().await;
-            let input_goal_ids = UserGoalUpdate::message_ids(history.raw_items());
             let tools_in_history = step_context.settings.model_info.use_responses_lite
                 && history
                     .raw_items()
@@ -151,7 +145,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
             });
             (
                 model_info,
-                input_goal_ids,
                 trace_input_history,
                 base_instructions,
                 input,
@@ -162,7 +155,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
         }
         RemoteCompactV2AttemptInput::Background(input) => (
             &step_context.settings.model_info,
-            UserGoalUpdate::message_ids(input.input.iter()),
             None,
             input.base_instructions,
             input.input,
@@ -233,7 +225,6 @@ pub(super) async fn run_remote_compact_v2_attempt(
     let mut prompt_input = prompt.input;
     prompt_input.pop();
     Ok(RemoteCompactV2Attempt {
-        input_goal_ids,
         trace_input_history,
         prompt_input,
         prompt_input_metadata,

@@ -198,7 +198,6 @@ async fn build_and_install_compaction(
         (attempt, compaction_turn_context, None)
     };
     let RemoteCompactV2Attempt {
-        input_goal_ids,
         trace_input_history,
         prompt_input,
         prompt_input_metadata,
@@ -277,7 +276,6 @@ async fn build_and_install_compaction(
         )
         .await;
         let installation = CompactedHistoryMetadata {
-            input_goal_ids,
             message: String::new(),
             window_number,
             window_ids,

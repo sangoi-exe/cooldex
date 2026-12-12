@@ -36,7 +36,7 @@ use tracing::warn;
 
 pub(crate) const PRE_COMPACT_HANDOFF_INSTRUCTIONS: &str = "Prepare a concise, execution-ready prompt-to-self as one operator-readable task-state note for continuing this work after context compaction. If compaction is installed, the note is saved with the checkpoint and can be read by the operator. Do not include private reasoning, hidden instructions, credentials, or raw input. Target about 1,000 visible tokens. Preserve the objective, current execution state, accepted decisions and constraints, essential concrete anchors, uncertainty, and the next action only when work remains. Clearly distinguish established facts and accepted decisions from proposals or uncertainty. Do not invent pending user input, do not answer a historical user request again, and do not use tools.";
 
-/// Frozen request inputs whose equality can reject installation from a stale source.
+/// Synthesis and the installation-time history projection use the same captured model settings.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PreCompactHandoffSettings {
     pub(crate) model_info: Arc<ModelInfo>,
@@ -99,16 +99,9 @@ impl PreCompactHandoffSource {
         }
     }
 
-    pub(crate) async fn is_current_for(
-        &self,
-        sess: &Session,
-        settings: &PreCompactHandoffSettings,
-    ) -> CodexResult<bool> {
-        if self.settings != *settings {
-            return Ok(false);
-        }
+    pub(crate) async fn is_current_for(&self, sess: &Session) -> CodexResult<bool> {
         let current = sess
-            .snapshot_pre_compact_handoff_input(&settings.model_info)
+            .snapshot_pre_compact_handoff_input(&self.settings.model_info)
             .await?;
         // The captured source, including existing goals, must remain an unchanged prefix; only native host-annotated goal updates may have been appended meanwhile.
         Ok(self.base_instructions == current.base_instructions
@@ -189,10 +182,6 @@ pub(crate) struct PreparedPreCompactHandoff {
 impl PreparedPreCompactHandoff {
     pub(crate) fn source(&self) -> &PreCompactHandoffSource {
         &self.source
-    }
-
-    pub(crate) fn settings(&self) -> &PreCompactHandoffSettings {
-        &self.source.settings
     }
 
     pub(crate) fn recovery_instructions(&self) -> &str {

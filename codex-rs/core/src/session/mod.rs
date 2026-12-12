@@ -4916,97 +4916,98 @@ impl Session {
             return Err(CodexErr::TurnAborted);
         }
         // Merge-safety anchor: finalize a validated Prefix's live suffix and baseline before deriving the recovery boundary or any durable bytes; both modes publish a reserved window only after their shared checkpoint succeeds.
-        let (metadata, prepared_handoff, started_item) = {
-            let state = self.state.lock().await;
-            match installation {
-                CompactedHistoryInstallation::Complete {
-                    metadata,
-                    prepared_handoff,
-                } => {
-                    // Goal publication holds this permit too, so newly accepted native goal edits cannot cross the final recovery boundary.
-                    let replacement_goal_ids = crate::context::UserGoalUpdate::message_ids(
-                        items.iter().map(|envelope| &envelope.item),
-                    );
-                    items.extend(
-                        state
-                            .history
-                            .annotated_items()
-                            .iter()
-                            .filter(|envelope| {
-                                crate::context::UserGoalUpdate::message_text(&envelope.item)
-                                    .is_some()
-                                    && envelope.item.id().is_some_and(|id| {
-                                        !metadata.input_goal_ids.contains(id)
-                                            && !replacement_goal_ids.contains(id)
-                                    })
-                            })
-                            .cloned(),
-                    );
-                    (metadata, prepared_handoff, None)
+        let (metadata, prepared_handoff, started_item) = match installation {
+            CompactedHistoryInstallation::Complete {
+                metadata,
+                prepared_handoff,
+            } => {
+                // Merge-safety anchor: only goals in the frozen handoff source are consumed; host goal updates accepted during preparation must survive ordinary replacement history.
+                let input_goal_ids = prepared_handoff
+                    .as_ref()
+                    .map(|handoff| handoff.source().input_goal_ids())
+                    .unwrap_or_default();
+                // Goal publication holds this permit too, so newly accepted native goal edits cannot cross the final recovery boundary.
+                let replacement_goal_ids = crate::context::UserGoalUpdate::message_ids(
+                    items.iter().map(|envelope| &envelope.item),
+                );
+                let state = self.state.lock().await;
+                items.extend(
+                    state
+                        .history
+                        .annotated_items()
+                        .iter()
+                        .filter(|envelope| {
+                            crate::context::UserGoalUpdate::message_text(&envelope.item).is_some()
+                                && envelope.item.id().is_some_and(|id| {
+                                    !input_goal_ids.contains(id)
+                                        && !replacement_goal_ids.contains(id)
+                                })
+                        })
+                        .cloned(),
+                );
+                (metadata, prepared_handoff, None)
+            }
+            CompactedHistoryInstallation::Prefix {
+                prefix,
+                window_number,
+                window_ids,
+                prepared_handoff,
+                prefix_context,
+                initial_context,
+                reset_world_state_sections,
+                model_info,
+                compaction_response_id,
+                reviewer_compaction_hash,
+                turn_context,
+                started_item,
+            } => {
+                let state = self.state.lock().await;
+                // Validate immediately before slicing and replacing the captured prefix.
+                if state.history.history_version() != prefix.generation
+                    || state.history.annotated_items().len() < prefix.len
+                    || self.services.model_client.auth_owner_generation()
+                        != prefix.auth_owner_generation
+                {
+                    return Ok(false);
                 }
-                CompactedHistoryInstallation::Prefix {
-                    prefix,
-                    window_number,
-                    window_ids,
-                    prepared_handoff,
-                    prefix_context,
-                    initial_context,
-                    reset_world_state_sections,
-                    model_info,
-                    compaction_response_id,
-                    reviewer_compaction_hash,
-                    turn_context,
-                    started_item,
-                } => {
-                    // Validate immediately before slicing and replacing the captured prefix.
-                    if state.history.history_version() != prefix.generation
-                        || state.history.annotated_items().len() < prefix.len
-                        || self.services.model_client.auth_owner_generation()
-                            != prefix.auth_owner_generation
-                    {
-                        return Ok(false);
-                    }
-                    let suffix = &state.history.annotated_items()[prefix.len..];
-                    if suffix.iter().any(|envelope| {
-                        crate::compact_retained_tool_outputs::is_retained_tool_output(envelope)
-                            || compact::is_real_user_or_agent_message(&envelope.item)
-                    }) {
-                        items.extend(initial_context);
-                    } else {
-                        items = compact::insert_initial_context_before_last_real_user_or_summary(
-                            items,
-                            initial_context,
-                        );
-                    }
-                    items.splice(
-                        0..0,
-                        prefix_context.into_iter().map(ResponseItemEnvelope::new),
+                let suffix = &state.history.annotated_items()[prefix.len..];
+                if suffix.iter().any(|envelope| {
+                    crate::compact_retained_tool_outputs::is_retained_tool_output(envelope)
+                        || compact::is_real_user_or_agent_message(&envelope.item)
+                }) {
+                    items.extend(initial_context);
+                } else {
+                    items = compact::insert_initial_context_before_last_real_user_or_summary(
+                        items,
+                        initial_context,
                     );
-                    items.extend_from_slice(suffix);
-                    // The unchanged suffix already contains updates through this baseline.
-                    if let Some(checkpoint) = state.history.world_state_checkpoint() {
-                        world_state_baseline = WorldStateSnapshot::from(&checkpoint.state);
-                    }
-                    // Volatile sections must refresh in the new window even if their
-                    // previous messages and comparison state survived in the suffix.
-                    for section_id in reset_world_state_sections {
-                        world_state_baseline.remove_section(section_id);
-                    }
-                    (
-                        CompactedHistoryMetadata {
-                            // Prefix replacement already retains all edits in the live suffix.
-                            input_goal_ids: Default::default(),
-                            message: String::new(),
-                            window_number,
-                            window_ids,
-                            compaction_response_id: Some(compaction_response_id),
-                            compaction_model_hash: model_info.comp_hash.clone(),
-                            reviewer_compaction_hash,
-                        },
-                        Some(prepared_handoff),
-                        started_item.map(|item| (turn_context, item)),
-                    )
                 }
+                items.splice(
+                    0..0,
+                    prefix_context.into_iter().map(ResponseItemEnvelope::new),
+                );
+                items.extend_from_slice(suffix);
+                // The unchanged suffix already contains updates through this baseline.
+                if let Some(checkpoint) = state.history.world_state_checkpoint() {
+                    world_state_baseline = WorldStateSnapshot::from(&checkpoint.state);
+                }
+                // Volatile sections must refresh in the new window even if their
+                // previous messages and comparison state survived in the suffix.
+                for section_id in reset_world_state_sections {
+                    world_state_baseline.remove_section(section_id);
+                }
+                (
+                    CompactedHistoryMetadata {
+                        message: String::new(),
+                        window_number,
+                        window_ids,
+                        compaction_response_id: Some(compaction_response_id),
+                        compaction_model_hash: model_info.comp_hash.clone(),
+                        reviewer_compaction_hash,
+                    },
+                    Some(prepared_handoff),
+                    started_item.map(|item| (turn_context, item)),
+                )
             }
         };
         crate::model_search::SearchOwner::checkpoint(
@@ -5053,13 +5054,10 @@ impl Session {
             None
         };
         if let Some(prepared_handoff) = prepared_handoff.as_ref()
-            && !prepared_handoff
-                .source()
-                .is_current_for(self, prepared_handoff.settings())
-                .await?
+            && !prepared_handoff.source().is_current_for(self).await?
         {
             return Err(CodexErr::Fatal(
-                "prepared pre-compaction handoff source no longer matches live admitted prompt source/settings"
+                "prepared pre-compaction handoff source no longer matches live admitted prompt source"
                     .to_string(),
             ));
         }
@@ -5816,7 +5814,6 @@ impl Session {
                 .collect();
         let turn_context_item = step_context.to_turn_context_item();
         let metadata = CompactedHistoryMetadata {
-            input_goal_ids: Default::default(),
             message: String::new(),
             window_number,
             window_ids,

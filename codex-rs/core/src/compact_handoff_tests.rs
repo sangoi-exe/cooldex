@@ -123,7 +123,7 @@ async fn snapshot_preserves_admitted_history_base_instructions_and_source_identi
             .snapshot_pre_compact_handoff_input(&settings.model_info)
             .await
             .expect("snapshot"),
-        settings.clone(),
+        settings,
     );
 
     assert_eq!(source.base_instructions.text, "current base sentinel");
@@ -141,34 +141,13 @@ async fn snapshot_preserves_admitted_history_base_instructions_and_source_identi
                 if text == "unadmitted incoming input")
         }))
     }));
-    assert!(
-        source
-            .is_current_for(&session, &settings)
-            .await
-            .expect("source match")
-    );
+    assert!(source.is_current_for(&session).await.expect("source match"));
 
     session
         .record_user_goal_update(crate::context::UserGoalUpdate::Clear)
         .await
         .expect("record appended native goal update");
-    assert!(source.is_current_for(&session, &settings).await.unwrap());
-    let mut changed_settings = settings.clone();
-    changed_settings.cyber_access_program = Some(CyberAccessProgram::DaybreakBlue);
-    assert!(
-        !source
-            .is_current_for(&session, &changed_settings)
-            .await
-            .unwrap()
-    );
-    let mut changed_settings = settings.clone();
-    changed_settings.service_tier = Some("changed settings".to_string());
-    assert!(
-        !source
-            .is_current_for(&session, &changed_settings)
-            .await
-            .unwrap()
-    );
+    assert!(source.is_current_for(&session).await.unwrap());
 
     session
         .record_conversation_items(
@@ -179,7 +158,7 @@ async fn snapshot_preserves_admitted_history_base_instructions_and_source_identi
         .await;
     assert!(
         !source
-            .is_current_for(&session, &settings)
+            .is_current_for(&session)
             .await
             .expect("changed history must invalidate source")
     );
@@ -686,7 +665,6 @@ async fn stale_prepared_source_rejects_installation_before_replacement() {
             step_context.to_turn_context_item(),
             crate::context::world_state::WorldStateSnapshot::default(),
             CompactedHistoryMetadata {
-                input_goal_ids: Default::default(),
                 message: "summary".to_string(),
                 window_number,
                 window_ids,

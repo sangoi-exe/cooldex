@@ -98,7 +98,7 @@ async fn compaction_original_observations_preserve_prepared_handoff_source() {
             .snapshot_pre_compact_handoff_input(&settings.model_info)
             .await
             .expect("capture admitted source"),
-        settings.clone(),
+        settings,
     );
     let originals = vec![
         ResponseItem::Reasoning {
@@ -151,7 +151,7 @@ async fn compaction_original_observations_preserve_prepared_handoff_source() {
     );
     assert!(
         source
-            .is_current_for(&session, &settings)
+            .is_current_for(&session)
             .await
             .expect("validate the unchanged admitted source")
     );

@@ -34,7 +34,6 @@ async fn prepared_candidate(
         model_info: Arc::clone(&step.settings.model_info),
         cutoff_world_state: Arc::new(WorldState::default()),
         attempt: RemoteCompactV2Attempt {
-            input_goal_ids: Default::default(),
             trace_input_history: None,
             prompt_input: vec![original.clone()],
             prompt_input_metadata: vec![None],

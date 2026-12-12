@@ -6415,7 +6415,6 @@ async fn settings_checkpoint_waits_for_accepted_settings_persistence() {
             turn_context.to_turn_context_item(),
             WorldStateSnapshot::default(),
             CompactedHistoryMetadata {
-                input_goal_ids: Default::default(),
                 message: "summary".to_string(),
                 window_number,
                 window_ids,
@@ -6549,7 +6548,6 @@ async fn mcp_attribution_checkpoints_cover_batch_prefixes_compaction_and_restore
             turn_context.to_turn_context_item(),
             WorldStateSnapshot::default(),
             CompactedHistoryMetadata {
-                input_goal_ids: Default::default(),
                 message: "summary".to_string(),
                 window_number,
                 window_ids,
@@ -6860,8 +6858,6 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
     session
         .record_started_turn(&turn_context.sub_id, Some(turn_context.attribution()))
         .await;
-    let input_goal_ids =
-        crate::context::UserGoalUpdate::message_ids(session.clone_history().await.raw_items());
     let prefix = {
         let mut state = session.state.lock().await;
         state
@@ -6915,7 +6911,6 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
                     }
                 } else {
                     CompactedHistoryMetadata {
-                        input_goal_ids,
                         message: String::new(),
                         window_number,
                         window_ids,
@@ -13076,7 +13071,6 @@ async fn start_gated_compaction_publication(
                     session.new_default_turn().await.to_turn_context_item(),
                     WorldStateSnapshot::default(),
                     CompactedHistoryMetadata {
-                        input_goal_ids: Default::default(),
                         message: "gated compaction publication".to_string(),
                         window_number,
                         window_ids,
@@ -13154,7 +13148,6 @@ impl SessionTask for DeferredCompactionPublicationTask {
                 ctx.to_turn_context_item(),
                 WorldStateSnapshot::default(),
                 CompactedHistoryMetadata {
-                    input_goal_ids: Default::default(),
                     message: "cancelled task compaction publication".to_string(),
                     window_number,
                     window_ids,
@@ -13242,7 +13235,6 @@ async fn install_test_post_compact_recovery(session: &Session) -> PostCompactRec
             session.new_default_turn().await.to_turn_context_item(),
             WorldStateSnapshot::default(),
             CompactedHistoryMetadata {
-                input_goal_ids: Default::default(),
                 message: "compacted recovery boundary".to_string(),
                 window_number,
                 window_ids,
