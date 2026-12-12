@@ -4,7 +4,7 @@ expression: sanitized
 ---
 /status
 
-  >_ OpenAI Codex (v0.177.3)
+  >_ OpenAI Codex (v<VERSION>)
 
   Visit https://chatgpt.com/settings/usage for
   up-to-date
