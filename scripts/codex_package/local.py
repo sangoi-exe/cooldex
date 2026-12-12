@@ -32,6 +32,13 @@ RG = "codex-path/rg"
 MANIFEST = "codex-package.json"
 
 
+class UniqueIdentity(argparse.Action):
+    def __call__(self, parser, namespace, values, option_string=None):
+        if getattr(namespace, self.dest) is not None:
+            parser.error(f"specify {option_string} only once")
+        setattr(namespace, self.dest, values)
+
+
 def check_source(branch: str, commit: str) -> None:
     def git(*args: str) -> str:
         return subprocess.check_output(
@@ -133,6 +140,11 @@ def excluded_snapshot(command: Path, principal: Path, managed: Path) -> dict:
 
 
 def build_environment(work: Path, packages: Path) -> dict:
+    # Skipping the vendored build still produces an ELF stub that passes the package layout checks.
+    for name in ("CODEX_SKIP_BWRAP_BUILD", "CODEX_BWRAP_SOURCE_DIR", "CODEX_BWRAP_SHA256"):
+        if name in os.environ:
+            raise RuntimeError(f"Unset {name} before staging a local package")
+
     # Cargo and just can share a directory with a live command selector. Expose
     # only the toolchain, not that directory or an inherited package-local PATH.
     tools = work / "tools"
@@ -155,6 +167,19 @@ def build_environment(work: Path, packages: Path) -> dict:
     }
 
 
+def verified_sky() -> tuple[Path, str]:
+    vendor = targets.REPO_ROOT / "codex-rs/ext/computer-use/vendor/openai"
+    provenance = json.loads((vendor / "PROVENANCE.json").read_text())
+    relative = f"sky/{provenance['source_package']['sky_version']}/bin/linux/{targets.SKY_RESOURCE_PATH}"
+    artifact, = [item for item in provenance["artifacts"] if item["relative_path"] == relative]
+    sky = vendor / relative
+    if not targets.is_executable(sky):
+        raise RuntimeError(f"Sky is not executable: {sky}")
+    if sky.stat().st_size != artifact["bytes"] or fingerprint(sky, executable=True)["sha256"] != artifact["sha256"]:
+        raise RuntimeError(f"Sky does not match vendor provenance: {sky}")
+    return sky, artifact["sha256"]
+
+
 def build_inputs(work: Path, env: dict) -> dict:
     with (work / "build.log").open("xb") as log:
         subprocess.run(
@@ -163,14 +188,6 @@ def build_inputs(work: Path, env: dict) -> dict:
         )
     output = Path(env["CARGO_TARGET_DIR"]) / SPEC.target / "debug"
     inputs = {name: output / Path(name).name for name in BUILT}
-    vendor = targets.REPO_ROOT / "codex-rs/ext/computer-use/vendor/openai"
-    provenance = json.loads((vendor / "PROVENANCE.json").read_text())
-    relative = f"sky/{provenance['source_package']['sky_version']}/bin/linux/{targets.SKY_RESOURCE_PATH}"
-    artifact, = [item for item in provenance["artifacts"] if item["relative_path"] == relative]
-    sky = vendor / relative
-    if sky.stat().st_size != artifact["bytes"] or fingerprint(sky)["sha256"] != artifact["sha256"]:
-        raise RuntimeError(f"Sky does not match vendor provenance: {sky}")
-    inputs[SKY] = sky
     # DotSlash uses tempfile.gettempdir() for its archive and extracted input.
     previous = tempfile.tempdir
     try:
@@ -181,7 +198,12 @@ def build_inputs(work: Path, env: dict) -> dict:
     return inputs
 
 
-def smoke(binary: Path, version: str, env: dict) -> None:
+def smoke(binary: Path, version: str, env: dict, work: Path) -> None:
+    # Even --help runs the arg0 janitor before argument parsing.
+    home = work / "smoke-home"
+    codex_home = home / ".codex"
+    codex_home.mkdir(parents=True)
+    env = {**env, "HOME": str(home), "CODEX_HOME": str(codex_home)}
     for args in (("--version",), ("--help",), ("exec", "--help"), ("app-server", "--help")):
         result = subprocess.run([binary, *args], env=env, check=True, capture_output=True, timeout=30, text=True)
         if args == ("--version",):
@@ -191,17 +213,22 @@ def smoke(binary: Path, version: str, env: dict) -> None:
             raise RuntimeError(f"Missing CLI usage for {' '.join(args)}")
 
 
-def stage(principal: Path, packages: Path, identity: dict) -> dict:
+def stage(principal: Path, packages: Path, identity: dict, other: tuple[Path, Path, Path]) -> dict:
     releases = principal / "releases"
     if releases.resolve() != releases:
         raise RuntimeError(f"Refusing redirected release root: {releases}")
+    if releases.exists() and not releases.is_dir():
+        raise RuntimeError(f"Release root is not a directory: {releases}")
     cache = Path.home() / ".cache/codex" / targets.REPO_ROOT.name / "local-package"
     cache.mkdir(parents=True, exist_ok=True)
     work = Path(tempfile.mkdtemp(dir=cache))
     print(f"Build work and log: {work}", file=sys.stderr)
     env = build_environment(work, packages)
+    sky, sky_digest = verified_sky()
+    excluded = excluded_snapshot(*other)
     inputs = build_inputs(work, env)
-    expected = {name: fingerprint(path, executable=True) for name, path in inputs.items()}
+    expected = {name: fingerprint(path, executable=True)["sha256"] for name, path in inputs.items()}
+    expected[SKY] = sky_digest
     releases.mkdir(parents=True, exist_ok=True)
     root = Path(tempfile.mkdtemp(prefix=f"{identity['commit']}-", dir=releases))
     print(f"Unselected stage: {root}", file=sys.stderr)
@@ -209,16 +236,17 @@ def stage(principal: Path, packages: Path, identity: dict) -> dict:
     args.package_dir = root
     args.target = SPEC.target
     args.rg_bin = inputs[RG]
-    args.sky_bin = inputs[SKY]
+    args.sky_bin = sky
     for name, option in BUILT.items():
         setattr(args, option, inputs[name])
     cli.assemble_package(args)
     files = package_files(root, identity["version"])
-    for name, original in expected.items():
-        if files[name] != original:
-            raise RuntimeError(f"Input bytes or mode differ from stage: {name}")
-    smoke(root / "bin/codex", identity["version"], env)
-    return {"stage": str(root), "files": files, "work": str(work)}
+    # Assembly applies the caller's umask, so the reviewed stage defines the modes for readback.
+    for name, digest in expected.items():
+        if files[name]["sha256"] != digest:
+            raise RuntimeError(f"Input bytes differ from stage: {name}")
+    smoke(root / "bin/codex", identity["version"], env, work)
+    return {"stage": str(root), "files": files, "work": str(work), "excluded": excluded}
 
 
 def verify(paths: tuple[Path, Path, Path], report: dict) -> None:
@@ -241,9 +269,9 @@ def main(argv: list[str]) -> int:
     actions = parser.add_subparsers(required=True, dest="action")
     for action in ("stage", "verify"):
         command = actions.add_parser(action)
-        command.add_argument("--lane", choices=COMMANDS, required=True)
-        command.add_argument("--branch", required=True)
-        command.add_argument("--commit", required=True, help="Full clean HEAD object ID")
+        command.add_argument("--lane", action=UniqueIdentity, choices=COMMANDS, required=True)
+        command.add_argument("--branch", action=UniqueIdentity, required=True)
+        command.add_argument("--commit", action=UniqueIdentity, required=True, help="Full clean HEAD object ID")
         if action == "verify":
             command.add_argument("--report", type=Path, required=True, help="Reviewed stage JSON")
     args = parser.parse_args(argv)
@@ -259,12 +287,11 @@ def main(argv: list[str]) -> int:
         check_source(args.branch, args.commit)
         identity = {"branch": args.branch, "commit": args.commit, "lane": args.lane, "version": read_workspace_version()}
         if args.action == "stage":
-            excluded = excluded_snapshot(*other)
-            staged = stage(paths[1], packages, identity)
+            staged = stage(paths[1], packages, identity, other)
             check_source(args.branch, args.commit)
-            if current != selections(*paths) or excluded != excluded_snapshot(*other):
+            if current != selections(*paths) or staged["excluded"] != excluded_snapshot(*other):
                 raise RuntimeError("Selections or excluded packages changed during staging")
-            result = {**identity, **staged, "before": current, "excluded": excluded}
+            result = {**identity, **staged, "before": current}
         else:
             report = json.loads(args.report.read_text())
             if any(report[key] != value for key, value in identity.items()):

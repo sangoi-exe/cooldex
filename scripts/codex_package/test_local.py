@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -99,6 +100,13 @@ class LocalPackageTest(unittest.TestCase):
                 executable(output / name)
             return subprocess.CompletedProcess(argv, 0)
         self.assertEqual(argv[0].parents[2], self.source / "releases")
+        smoke_home = Path(env["HOME"])
+        smoke_codex_home = Path(env["CODEX_HOME"])
+        self.assertTrue(smoke_home.is_dir() and smoke_codex_home.is_dir())
+        self.assertNotEqual(smoke_home, Path.home())
+        self.assertNotEqual(smoke_codex_home, self.packages.parent)
+        self.assertTrue(smoke_codex_home.is_relative_to(smoke_home))
+        self.assertFalse(smoke_codex_home.is_relative_to(Path(env["TMPDIR"])))
         self.assertGreater(kwargs["timeout"], 0)
         self.smokes.append(argv[1:])
         return subprocess.CompletedProcess(argv, 0, stdout=self.banner if argv[1:] == ["--version"] else "Usage: codex")
@@ -153,9 +161,20 @@ class LocalPackageTest(unittest.TestCase):
     def test_identity_and_lane_are_required_before_build(self):
         with self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()):
             local.main(["stage", "--branch", "dev", "--commit", HEAD])
+        for flag, value in (("--lane", "codex"), ("--branch", "other"), ("--commit", "a" * 40)):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()) as error:
+                with self.assertRaises(SystemExit):
+                    local.main(["stage", flag, value, "--lane", "cdx", "--branch", "dev", "--commit", HEAD])
+                self.assertIn(f"{flag} only once", error.getvalue())
         self.assertIn("Expected clean", self.invoke("stage", commit=HEAD[:10], success=False))
         self.dirty = " M justfile"
         self.assertIn("Expected clean", self.invoke("stage", success=False))
+        self.assertEqual(self.builds, 0)
+
+    def test_bwrap_overrides_stop_before_build(self):
+        for name in ("CODEX_SKIP_BWRAP_BUILD", "CODEX_BWRAP_SOURCE_DIR", "CODEX_BWRAP_SHA256"):
+            with self.subTest(name=name), patch.dict(os.environ, {name: ""}):
+                self.assertIn(name, self.invoke("stage", success=False))
         self.assertEqual(self.builds, 0)
 
     def test_verify_refuses_other_lane_and_foreign_managed_release(self):
@@ -166,11 +185,15 @@ class LocalPackageTest(unittest.TestCase):
         self.assertIn("direct release", self.invoke("verify", success=False))
 
     def test_readback_refuses_changed_mode_bytes_pin_and_excluded_inventory(self):
+        previous_mask = os.umask(0o077)
+        self.addCleanup(os.umask, previous_mask)
         self.select()
+        self.invoke("verify")
         binary = self.managed / "current/bin/codex"
+        original_mode = stat.S_IMODE(binary.stat().st_mode)
         binary.chmod(0o700)
         self.assertIn("mode differ", self.invoke("verify", success=False))
-        binary.chmod(0o755)
+        binary.chmod(original_mode)
         original = binary.read_bytes()
         binary.write_bytes(original + b"other")
         self.assertIn("bytes or mode", self.invoke("verify", success=False))
@@ -184,8 +207,9 @@ class LocalPackageTest(unittest.TestCase):
 
     def test_bad_sky_or_wrong_cli_banner_never_emits_stage_report(self):
         original = self.sky.read_bytes()
-        self.sky.write_bytes(original + b"x")
+        self.sky.write_bytes(original[:-1] + b"\0")
         self.assertIn("provenance", self.invoke("stage", success=False))
+        self.assertEqual(self.builds, 0)
         self.sky.write_bytes(original)
         self.banner = "codex-cli 1.2.4"
         self.assertIn("did not report", self.invoke("stage", success=False))

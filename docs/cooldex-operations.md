@@ -23,13 +23,17 @@ Commands and paths below assume the repository root. These procedures apply only
 
 ### Mechanical staging and installed readback
 
-Use these actions for an existing two-lane installation on x86-64 GNU Linux with Python 3.11 or newer. First record both commands in the operator's real shell as described above. Set `lane` to exactly `codex` or `cdx`, `branch` and `commit` to the approved branch and full commit, and `report` to a fresh private JSON path in the task evidence directory outside the checkout. Keep the same effective `HOME` and `CODEX_HOME` throughout. The builder rejects changes to tracked files and any nonignored untracked file.
+Use these actions for an existing two-lane installation on x86-64 GNU Linux with Python 3.11 or newer. First record both commands in the operator's real shell as described above. Specify each identity option once: set `lane` to `codex` or `cdx`, and `branch` and `commit` to the approved branch and full commit. Set `report` to a fresh private JSON path in the task evidence directory outside the checkout. Use the same effective operator `HOME` and `CODEX_HOME` for both actions. The builder rejects changes to tracked files and any nonignored untracked file.
+
+Before it inventories the excluded releases or starts the build, `stage` checks the destination, build tools and vendored Sky payload. For the local build, leave `CODEX_SKIP_BWRAP_BUILD`, `CODEX_BWRAP_SOURCE_DIR` and `CODEX_BWRAP_SHA256` unset. The builder rejects these overrides even if empty.
 
 ```bash
 python3 scripts/build_codex_package.py local stage --lane "$lane" --branch "$branch" --commit "$commit" > "$report"
 ```
 
-Stop on failure. The builder runs the guarded root recipe once with offline Cargo and a private target, build log and temporary directory under `~/.cache/codex/<workspace>/local-package/`. Native V8 and ripgrep distribution helpers retain their own verification and download behavior. The build PATH deliberately excludes installed lane directories and is not evidence of interactive command resolution. Review the JSON against the approved source and pre-operation identities, including the absolute unselected stage, file hashes and modes. On failure the stderr paths identify work to inspect; never promote or silently remove an incomplete stage.
+Stop on failure. The builder runs the guarded root recipe once with offline Cargo and a private target, build log and temporary directory under `~/.cache/codex/<workspace>/local-package/`. Native V8 and ripgrep distribution helpers retain their own verification and download behavior. The build PATH deliberately excludes installed lane directories and is not evidence of interactive command resolution. Only the four CLI smoke commands use a private `HOME` and `CODEX_HOME` under the work directory so that CLI startup cannot clean the operator's helper directories.
+
+Review the JSON against the approved source and pre-operation identities, including the absolute unselected stage, file hashes and modes. The builder compares the payload bytes with their inputs and checks that staged files are executable. Assembly can change permissions under the operator's umask. The recorded stage defines the exact bytes and modes for installed readback. On failure the stderr paths identify work to inspect; never promote or silently remove an incomplete stage.
 
 **Stop before selection.** Neither action changes selectors or invokes the daemon lifecycle. Only after separate operator review, recheck the expected old links and process/resource users, atomically select the reviewed principal through its lane's `current` and stable command, and use that newly selected principal's `app-server daemon update --from-cli` under the confirmation and no-restart rules above. Check the exact source, managed destination and pin in the native prompt. Reconcile a partial or ambiguous change by readback, not by retrying the update.
 
