@@ -697,15 +697,7 @@ async fn responses_request_includes_internal_metadata_for_provider_grant_or_firs
                     .and_then(|metadata| metadata.get(MCP_ATTRIBUTION_CLIENT_METADATA_KEY)),
                 expected_json.as_ref(),
             );
-            let ws_client_metadata = client.build_ws_client_metadata(
-                &responses_metadata,
-                include_internal,
-                responses_lite,
-            );
-            let ws_request = codex_api::ResponseCreateWsRequest {
-                client_metadata: Some(ws_client_metadata),
-                ..codex_api::ResponseCreateWsRequest::from(&request)
-            };
+            let ws_request = codex_api::ResponseCreateWsRequest::from(&request);
             let ws_request = serde_json::to_value(ws_request)?;
             assert_eq!(ws_request["input"], expected_wire_input);
             assert_eq!(
@@ -1728,7 +1720,7 @@ fn build_subagent_headers_sets_internal_memory_consolidation_label() {
 }
 
 #[test]
-fn build_ws_client_metadata_includes_window_lineage_and_turn_metadata() {
+fn websocket_request_includes_window_lineage_and_turn_metadata() {
     let parent_thread_id = ThreadId::new();
     let client = test_model_client(SessionSource::SubAgent(SubAgentSource::ThreadSpawn {
         parent_thread_id,
@@ -1748,11 +1740,20 @@ fn build_ws_client_metadata_includes_window_lineage_and_turn_metadata() {
         TestCodexResponsesRequestKind::Turn,
     );
     responses_metadata.history_initialization = Some(HistoryInitialization::WarmFork);
-    let client_metadata = client.build_ws_client_metadata(
-        &responses_metadata,
-        /*include_internal*/ true,
-        /*use_responses_lite*/ false,
-    );
+    let request = client
+        .build_responses_request(
+            &Prompt::default(),
+            &test_model_info(),
+            /*effort*/ None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            /*service_tier*/ None,
+            &responses_metadata,
+            /*include_internal*/ true,
+        )
+        .expect("build logical request");
+    let client_metadata = codex_api::ResponseCreateWsRequest::from(&request)
+        .client_metadata
+        .expect("WebSocket request metadata");
     let parent_thread_id = parent_thread_id.to_string();
     let turn_metadata: serde_json::Value = serde_json::from_str(
         client_metadata

@@ -922,22 +922,6 @@ impl ModelClient {
         extra_headers
     }
 
-    fn build_ws_client_metadata(
-        &self,
-        responses_metadata: &CodexResponsesMetadata,
-        include_internal: bool,
-        use_responses_lite: bool,
-    ) -> HashMap<String, String> {
-        let mut client_metadata = responses_metadata.client_metadata(include_internal);
-        if use_responses_lite {
-            client_metadata.insert(
-                WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY.to_string(),
-                "true".to_string(),
-            );
-        }
-        client_metadata
-    }
-
     async fn generate_attestation_header_for(&self) -> Option<HeaderValue> {
         if !self.state.include_attestation {
             return None;
@@ -2112,14 +2096,6 @@ impl ModelClientSession {
                 Err(err) => return Err(provider.map_api_error(err)),
             }
 
-            let mut client_metadata = self.client.build_ws_client_metadata(
-                responses_metadata,
-                include_internal,
-                model_info.use_responses_lite,
-            );
-            if let Some(turn_state) = self.turn_state.get() {
-                client_metadata.insert(X_CODEX_TURN_STATE_HEADER.to_string(), turn_state.clone());
-            }
             let (continuation, mode, reason, previous_item_type, current_item_type) =
                 match self.prepare_websocket_request(&request) {
                     Ok(continuation) => (
@@ -2188,12 +2164,23 @@ impl ModelClientSession {
                 previous_response_id,
                 input: incremental_items.as_deref().unwrap_or(&request.input),
                 generate: if warmup { Some(false) } else { None },
-                client_metadata: response_create_client_metadata(
-                    Some(client_metadata),
-                    request_trace.as_ref(),
-                ),
                 ..ResponseCreateWsRequest::from(&request)
             };
+            // Merge-safety anchor: select Lite on the frame copy, never on the shared connection or logical request.
+            let mut client_metadata = ws_payload.client_metadata.ok_or_else(|| {
+                CodexErr::Fatal("Responses request missing client metadata".to_string())
+            })?;
+            if model_info.use_responses_lite {
+                client_metadata.insert(
+                    WS_REQUEST_HEADER_RESPONSES_LITE_CLIENT_METADATA_KEY.to_string(),
+                    "true".to_string(),
+                );
+            }
+            if let Some(turn_state) = self.turn_state.get() {
+                client_metadata.insert(X_CODEX_TURN_STATE_HEADER.to_string(), turn_state.clone());
+            }
+            ws_payload.client_metadata =
+                response_create_client_metadata(Some(client_metadata), request_trace.as_ref());
             self.client.set_guardian_metadata(
                 &mut ws_payload.client_metadata,
                 responses_metadata.parent_response_id.as_deref(),
