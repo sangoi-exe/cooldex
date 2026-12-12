@@ -2,7 +2,7 @@
 //!
 //! `StreamState` owns newline-gated markdown collection and a FIFO queue of committed render lines.
 //! Higher-level modules build on top of this state:
-//! - `controller` adapts queued lines into `HistoryCell` emission rules for message and plan streams.
+//! - `controller` adapts queued lines into `HistoryCell` emission rules for message streams.
 //! - `chunking` computes adaptive drain plans from queue pressure.
 //! - `commit_tick` binds policy decisions to concrete controller drains.
 //!

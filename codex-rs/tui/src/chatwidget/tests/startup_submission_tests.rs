@@ -451,3 +451,133 @@ async fn voice_shortcut_cancels_startup_submission_before_app_dispatch() -> colo
     server.shutdown().await?;
     Ok(())
 }
+
+fn startup_test_session(thread_id: ThreadId) -> crate::session_state::ThreadSessionState {
+    crate::session_state::ThreadSessionState {
+        daybreak_enabled: false,
+        windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
+        thread_id,
+        forked_from_id: None,
+        fork_parent_title: None,
+        thread_name: None,
+        model: "test-model".to_string(),
+        model_provider_id: "test-provider".to_string(),
+        service_tier: None,
+        approval_policy: AskForApproval::Never,
+        approvals_reviewer: ApprovalsReviewer::User,
+        permission_profile: PermissionProfile::read_only(),
+        active_permission_profile: None,
+        cwd: test_path_buf("/home/user/project").abs(),
+        runtime_workspace_roots: Vec::new(),
+        instruction_source_paths: Vec::new(),
+        reasoning_effort: Some(ReasoningEffortConfig::default()),
+        collaboration_mode: None,
+        message_history: None,
+        network_proxy: None,
+        rollout_path: None,
+    }
+}
+
+#[tokio::test]
+async fn rejected_initial_image_does_not_submit_later_queued_prompt() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    let current_model = chat.current_model().to_string();
+    let mut models = chat.model_catalog.try_list_models().expect("model catalog");
+    models
+        .iter_mut()
+        .find(|model| model.model == current_model)
+        .expect("current model")
+        .input_modalities
+        .retain(|modality| *modality != InputModality::Image);
+    Arc::make_mut(&mut chat.model_catalog).models = models;
+    let mut initial_message = UserMessage::from("initial prompt");
+    initial_message.remote_image_urls = vec!["https://example.com/image.png".to_string()];
+    chat.initial_user_message = Some(initial_message);
+    chat.queue_user_message(UserMessage::from("queued follow-up"));
+    chat.finish_mcp_startup(Vec::new(), Vec::new());
+
+    let mut session = startup_test_session(ThreadId::new());
+    session.model = current_model;
+    chat.handle_thread_session(session);
+
+    assert_no_submit_op(&mut op_rx);
+    assert_eq!(chat.bottom_pane.composer_text(), "initial prompt");
+    assert_eq!(
+        chat.queued_user_message_texts(),
+        vec!["queued follow-up".to_string()]
+    );
+}
+
+#[tokio::test]
+async fn default_collaboration_mode_applies_on_startup() {
+    let chat = make_startup_chat_with_cli_overrides(Vec::new()).await;
+    assert_eq!(chat.active_collaboration_mode_kind(), ModeKind::Default);
+    assert_eq!(
+        chat.current_model(),
+        get_model_offline_for_tests(chat.config.model.as_deref())
+    );
+}
+
+#[tokio::test]
+async fn vim_mode_default_disabled_starts_composer_in_insert_mode() {
+    let chat = make_startup_chat_with_cli_overrides(Vec::new()).await;
+    assert!(!chat.bottom_pane.composer_is_vim_enabled());
+}
+
+#[tokio::test]
+async fn vim_mode_default_enabled_starts_composer_in_insert_mode() {
+    let chat = make_startup_chat_with_cli_overrides(vec![(
+        "tui.vim_mode_default".to_string(),
+        TomlValue::Boolean(true),
+    )])
+    .await;
+
+    assert!(chat.bottom_pane.composer_is_vim_enabled());
+    assert!(chat.composer_is_empty());
+    let mut chat = chat;
+    let empty_startup_draft = chat.bottom_pane.composer_draft_snapshot();
+    chat.restore_startup_draft(empty_startup_draft);
+    chat.handle_key_event(KeyCode::Char('x').into());
+    chat.handle_key_event(KeyCode::Right.into());
+    chat.handle_key_event(KeyCode::Esc.into());
+    chat.handle_key_event(KeyCode::Char('.').into());
+    assert_eq!(chat.bottom_pane.composer_text(), "xx");
+}
+
+async fn make_startup_chat_with_cli_overrides(
+    cli_overrides: Vec<(String, TomlValue)>,
+) -> ChatWidget {
+    let codex_home = tempdir().expect("tempdir");
+    let cfg = ConfigBuilder::default()
+        .codex_home(codex_home.path().to_path_buf())
+        .cli_overrides(cli_overrides)
+        .build()
+        .await
+        .expect("config");
+    let resolved_model = get_model_offline_for_tests(cfg.model.as_deref());
+    let session_telemetry = test_session_telemetry(&cfg, resolved_model.as_str());
+    let init = ChatWidgetInit {
+        requires_openai_auth: true,
+        local_settings: crate::local_settings::LocalSettings::from(&cfg),
+        config: cfg.clone(),
+        frame_requester: FrameRequester::test_dummy(),
+        app_event_tx: AppEventSender::new(unbounded_channel::<AppEvent>().0),
+        workspace_command_runner: None,
+        initial_user_message: None,
+        enhanced_keys_supported: false,
+        has_chatgpt_account: false,
+        has_codex_backend_auth: false,
+        model_catalog: test_model_catalog(&cfg),
+        feedback: codex_feedback::CodexFeedback::new(),
+        is_first_run: true,
+        status_account_display: None,
+        initial_plan_type: None,
+        model: Some(resolved_model),
+        startup_tooltip_override: None,
+        status_line_invalid_items_warned: Arc::new(AtomicBool::new(false)),
+        terminal_title_invalid_items_warned: Arc::new(AtomicBool::new(false)),
+        session_telemetry,
+    };
+
+    ChatWidget::new_with_app_event(init)
+}

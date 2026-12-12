@@ -1,4 +1,4 @@
-//! Async questions notify once on arrival and honor the terminal notification settings.
+//! Input requests and async questions have distinct notification filters and take priority over turn completion.
 
 use super::*;
 use codex_protocol::items::AsyncUserInputQuestion;
@@ -146,4 +146,90 @@ async fn async_question_notification_expires_when_turn_ends() {
         ));
     }
     insta::assert_debug_snapshot!("async_question_turn_end_notifications", outcomes);
+}
+
+#[test]
+fn request_user_input_notification_uses_configured_type_name() {
+    let notification = Notification::UserInputRequested {
+        title: "Language".to_string(),
+    };
+
+    assert!(notification.allowed_for(&Notifications::Custom(
+        vec!["plan-mode-prompt".to_string(),]
+    )));
+    assert!(!notification.allowed_for(&Notifications::Custom(vec![
+        "approval-requested".to_string(),
+    ])));
+    assert_eq!(notification.display(), "User input: Language");
+}
+
+#[tokio::test]
+async fn request_user_input_notification_overrides_pending_agent_turn_complete_notification() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
+
+    chat.notify(Notification::AgentTurnComplete {
+        response: "done".to_string(),
+    });
+    chat.handle_request_user_input_now(ToolRequestUserInputParams {
+        thread_id: "thread-1".to_string(),
+        item_id: "call-1".to_string(),
+        turn_id: "turn-1".to_string(),
+        questions: vec![ToolRequestUserInputQuestion {
+            id: "language".to_string(),
+            header: "Language".to_string(),
+            question: "Which language should I use?".to_string(),
+            is_other: false,
+            is_secret: false,
+            options: Some(vec![ToolRequestUserInputOption {
+                label: "Rust".to_string(),
+                description: "Use Rust.".to_string(),
+            }]),
+        }],
+        is_blocking: true,
+        auto_resolution_ms: None,
+    });
+
+    assert_matches!(
+        chat.pending_notification,
+        Some(Notification::UserInputRequested { ref title }) if title == "Language"
+    );
+
+    chat.notify(Notification::AgentTurnComplete {
+        response: "finished".to_string(),
+    });
+    assert_matches!(
+        chat.pending_notification,
+        Some(Notification::UserInputRequested { ref title }) if title == "Language"
+    );
+}
+
+#[tokio::test]
+async fn handle_request_user_input_sets_pending_notification() {
+    let (mut chat, _rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.5")).await;
+    chat.local_settings.tui.notification_settings.notifications =
+        Notifications::Custom(vec!["plan-mode-prompt".to_string()]);
+
+    chat.handle_request_user_input_now(ToolRequestUserInputParams {
+        thread_id: "thread-1".to_string(),
+        item_id: "call-1".to_string(),
+        turn_id: "turn-1".to_string(),
+        questions: vec![ToolRequestUserInputQuestion {
+            id: "language".to_string(),
+            header: "Language".to_string(),
+            question: "Which language should I use?".to_string(),
+            is_other: false,
+            is_secret: false,
+            options: Some(vec![ToolRequestUserInputOption {
+                label: "Rust".to_string(),
+                description: "Use Rust.".to_string(),
+            }]),
+        }],
+        is_blocking: true,
+        auto_resolution_ms: None,
+    });
+
+    assert_matches!(
+        chat.pending_notification,
+        Some(Notification::UserInputRequested { ref title }) if title == "Language"
+    );
 }

@@ -29,7 +29,7 @@ pub(crate) enum Notification {
     ExecApprovalRequested { command: String },
     EditApprovalRequested { cwd: PathBuf, changes: Vec<PathBuf> },
     ElicitationRequested { server_name: String },
-    PlanModePrompt { title: String },
+    UserInputRequested { title: String },
     AsyncQuestion { title: String },
 }
 
@@ -60,7 +60,7 @@ impl Notification {
             Notification::ElicitationRequested { server_name } => {
                 format!("Approval requested by {server_name}")
             }
-            Notification::PlanModePrompt { title } => {
+            Notification::UserInputRequested { title } => {
                 format!("User input: {title}")
             }
             Notification::AsyncQuestion { title } => {
@@ -75,7 +75,8 @@ impl Notification {
             Notification::ExecApprovalRequested { .. }
             | Notification::EditApprovalRequested { .. }
             | Notification::ElicitationRequested { .. } => "approval-requested",
-            Notification::PlanModePrompt { .. } => "plan-mode-prompt",
+            // Merge-safety anchor: ordinary input requests retain the public filter independently of the retired mode.
+            Notification::UserInputRequested { .. } => "plan-mode-prompt",
             Notification::AsyncQuestion { .. } => "async-question",
         }
     }
@@ -86,7 +87,7 @@ impl Notification {
             Notification::ExecApprovalRequested { .. }
             | Notification::EditApprovalRequested { .. }
             | Notification::ElicitationRequested { .. }
-            | Notification::PlanModePrompt { .. }
+            | Notification::UserInputRequested { .. }
             | Notification::AsyncQuestion { .. } => 1,
         }
     }

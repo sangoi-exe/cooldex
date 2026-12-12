@@ -235,6 +235,7 @@ mod collaboration_catalog_tests;
 mod compaction_tests;
 #[path = "tests/completion_styling_tests.rs"]
 mod completion_styling;
+mod composer_draft;
 mod composer_submission;
 #[path = "tests/computer_activity_tests.rs"]
 mod computer_activity_tests;
@@ -267,8 +268,10 @@ mod model_picker_tests;
 mod permission_picker_tests;
 #[path = "tests/permission_shortcuts_tests.rs"]
 mod permission_shortcuts_tests;
+// Merge-safety anchor: tests for retained input, interruption and checklist behavior live with those features, not retired modes.
+mod pending_steers;
 mod permissions;
-mod plan_mode;
+mod plan_updates;
 #[path = "tests/plugin_catalog_tests.rs"]
 mod plugin_catalog;
 mod popups_and_settings;
@@ -280,7 +283,6 @@ mod rate_limit_recovery_tests;
 mod reasoning_status_tests;
 #[path = "tests/replay_render_tests.rs"]
 mod replay_render_tests;
-mod review_mode;
 #[path = "tests/session_model_selection_tests.rs"]
 mod session_model_selection_tests;
 mod side;
@@ -303,6 +305,7 @@ mod terminal_program_status;
 mod terminal_title;
 #[path = "tests/tool_activity_tests.rs"]
 mod tool_activity_tests;
+mod turn_interruption;
 mod usage;
 #[path = "tests/worktree_picker_tests.rs"]
 mod worktree_picker;

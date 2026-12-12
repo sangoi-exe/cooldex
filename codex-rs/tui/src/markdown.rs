@@ -4,8 +4,7 @@
 //! to turn Markdown source into terminal lines. Common entry points include:
 //!
 //! - [`render_markdown_for_viewport`] -- physical rows for widgets that measure their content.
-//! - [`append_markdown`] -- general-purpose, used for plan blocks and history
-//!   cells that already hold pre-processed markdown (no fence unwrapping).
+//! - [`append_markdown`] -- for history cells that already hold pre-processed markdown (no fence unwrapping).
 //! - [`append_markdown_agent`] -- for agent responses.  Runs
 //!   [`normalize_markdown_for_rendering`] first so that `` ```md ``/`` ```markdown ``
 //!   fences containing tables are stripped and `pulldown-cmark` sees raw
