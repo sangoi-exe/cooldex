@@ -46,7 +46,6 @@ impl App {
             tui.frame_requester().schedule_frame();
             return Ok(());
         };
-        let history_window = app_server.thread_history_window(thread_id);
         let selection: Result<(String, Vec<Turn>)> = async {
             let channel = self.thread_event_channels.get(&thread_id).ok_or_else(|| {
                 color_eyre::eyre::eyre!("the selected thread is no longer available")
@@ -92,7 +91,7 @@ impl App {
             Ok((selected_turn_id, turns))
         }
         .await;
-        let (before_turn_id, mut retained_turns) = match selection {
+        let (before_turn_id, retained_turns) = match selection {
             Ok(selection) => selection,
             Err(err) => {
                 self.restore_backtrack_prompt_after_revert_error(prompt, err);
@@ -138,53 +137,22 @@ impl App {
             Err(color_eyre::eyre::eyre!("app-server disconnected"))
         }).await
             .wrap_err("history was reverted, but refreshing the session timed out; resume this session to reload it")??;
-        // Merge-safety anchor: a removed compaction must re-anchor the display after the committed edit, not during ordinary reattachment.
-        let had_older_history = app_server.has_older_history(thread_id);
-        let refreshed = app_server
-            .refresh_history_after_prompt_edit(&self.local_settings, self.config.clone(), thread_id)
-            .await
-            .wrap_err("history was reverted, but refreshing the session failed; resume this session to reload it")?;
-        let (rollout_path, retained_turns, session_prefix) = match refreshed {
-            // A new checkpoint defines a new view; only its resumed seed and pagination apply.
-            Some(started) if history_window != app_server.thread_history_window(thread_id) => {
-                (started.session.rollout_path, started.turns, Vec::new())
-            }
-            same_view => {
-                app_server.refresh_retained_history_after_prompt_edit(
-                    thread_id, &reverted, &mut retained_turns, had_older_history,
-                ).await
-                    .wrap_err("history was reverted, but refreshing retained items failed; resume this session to reload it")?;
-                // A same-view replay replaces turn items, not its session header or lineage.
-                let session_prefix = self
-                    .transcript_cells
-                    .iter()
-                    .filter(|cell| history_cell::is_session_history_prefix_cell(cell.as_ref()))
-                    .cloned()
-                    .collect();
-                let rollout_path =
-                    same_view.map_or(reverted.thread.path, |started| started.session.rollout_path);
-                (rollout_path, retained_turns, session_prefix)
-            }
-        };
-        app_server.select_older_page_after_prompt_edit(thread_id, &retained_turns).await
-            .wrap_err("history was reverted, but resolving older history failed; resume this session to reload it")?;
-        let latest_turn_id = match reverted.turns_backwards_cursor {
-            Some(cursor) => {
-                let page = app_server.thread_turns_page(thread_id, Some(cursor), 1).await
-                    .wrap_err("history was reverted, but reading the replacement tail failed; resume this session to reload it")?;
-                Some(
-                    page.data
-                        .into_iter()
-                        .next()
-                        .ok_or_else(|| {
-                            color_eyre::eyre::eyre!(
-                                "the replacement tail cursor did not identify a turn"
-                            )
-                        })?
-                        .id,
-                )
-            }
-            None => None,
+        let replay = app_server
+            .reconcile_prompt_edit(
+                &self.local_settings,
+                self.config.clone(),
+                reverted,
+                retained_turns,
+            )
+            .await?;
+        let session_prefix = if replay.preserve_session_prefix {
+            self.transcript_cells
+                .iter()
+                .filter(|cell| history_cell::is_session_history_prefix_cell(cell.as_ref()))
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
         };
         // Preserve the widget and unrelated threads; only replace this replay store.
         self.chat_widget.restore_thread_input_state(
@@ -225,30 +193,30 @@ impl App {
                 return Err(error);
             }
         };
-        session.rollout_path = rollout_path.clone();
+        session.rollout_path = replay.rollout_path.clone();
         if self.primary_thread_id == Some(thread_id) {
             self.primary_session_configured = Some(session.clone());
         }
         self.thread_event_channels.remove(&thread_id);
         self.active_thread_id = None;
         self.recap.reset_for_new_thread(Instant::now());
-        self.recap.seed_from_turns(&retained_turns, Instant::now());
+        self.recap.seed_from_turns(&replay.turns, Instant::now());
         self.retain_realtime_replay_state_before_replace();
         self.forget_realtime_replay_thread(thread_id);
         self.chat_widget
-            .reset_after_prompt_revert(rollout_path, &[]);
+            .reset_after_prompt_revert(replay.rollout_path, &[]);
         self.pending_thread_switch_resets += 1;
         self.app_event_tx
             .send(AppEvent::ResetTranscriptForThreadSwitch);
         self.chat_widget
-            .replay_thread_turns(retained_turns.clone(), ReplayKind::ThreadSnapshot);
+            .replay_thread_turns(replay.turns.clone(), ReplayKind::ThreadSnapshot);
         self.chat_widget.restore_user_message_to_composer(prompt);
         {
             let channel = self.ensure_thread_channel(thread_id);
             let mut store = channel.store.lock().await;
-            store.set_session(session, retained_turns);
+            store.set_session(session, replay.turns);
             // Display clipping must not replace the unwindowed lifecycle tail.
-            store.latest_turn_id = latest_turn_id;
+            store.latest_turn_id = replay.latest_turn_id;
         }
         self.activate_thread_channel(thread_id).await;
         // Finish after shutdown inserts and any fresh replay; the reset barrier keeps input blocked.

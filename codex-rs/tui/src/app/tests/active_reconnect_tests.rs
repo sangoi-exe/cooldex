@@ -200,8 +200,8 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             ),
         ]));
         assert_eq!(
-            session.begin_older_history_page(background_id).as_deref(),
-            Some("orphaned")
+            session.begin_older_history_page(background_id),
+            Some(("orphaned".to_string(), Some(window.clone())))
         );
         std::fs::write(
             app.config
@@ -343,7 +343,10 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
         app.finish_reconnect(&mut tui, &mut session, &mut events, connected, "2.1.0")
             .await?;
         assert_eq!(session.thread_history_window(id), Some(window.clone()));
-        assert_eq!(session.thread_history_window(background_id), Some(window));
+        assert_eq!(
+            session.thread_history_window(background_id),
+            Some(window.clone())
+        );
         assert_eq!(session.thread_history_window(unwindowed_id), None);
         assert!(
             session
@@ -351,8 +354,8 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
                 .contains_key(&unwindowed_id)
         );
         assert_eq!(
-            session.begin_older_history_page(background_id).as_deref(),
-            Some("orphaned")
+            session.begin_older_history_page(background_id),
+            Some(("orphaned".to_string(), Some(window.clone())))
         );
         assert_eq!(session.backend_id(), backend_id);
         if edit_offline {

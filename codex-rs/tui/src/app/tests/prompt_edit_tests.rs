@@ -392,7 +392,7 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
         prompt: prompt.clone(),
     };
     // A queued page shifts both identical prompts before confirmation is dispatched.
-    let cursor = app_server
+    let (cursor, _) = app_server
         .begin_older_history_page(source_thread_id)
         .expect("older page");
     let page = app_server

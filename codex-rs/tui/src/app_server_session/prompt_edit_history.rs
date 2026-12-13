@@ -3,9 +3,12 @@
 use super::AppServerSession;
 use super::HISTORY_ITEM_PAGE_LIMIT;
 use super::ThreadHistoryPagination;
+use crate::legacy_core::config::Config;
+use crate::local_settings::LocalSettings;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadHistoryMode;
+use codex_app_server_protocol::ThreadHistoryWindow;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadRevertParams;
@@ -14,17 +17,35 @@ use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnItemsView;
 use codex_protocol::ThreadId;
 use color_eyre::eyre::Result;
+use color_eyre::eyre::WrapErr;
 use std::collections::HashMap;
 use std::collections::HashSet;
+use std::path::PathBuf;
+
+/// Carry the original display boundary across the matching notification barrier.
+pub(crate) struct PromptRevert {
+    thread_id: ThreadId,
+    previous_window: Option<ThreadHistoryWindow>,
+    response: ThreadRevertResponse,
+}
+
+pub(crate) struct PromptEditReplay {
+    pub(crate) rollout_path: Option<PathBuf>,
+    pub(crate) turns: Vec<Turn>,
+    pub(crate) preserve_session_prefix: bool,
+    pub(crate) latest_turn_id: Option<String>,
+}
 
 impl AppServerSession {
     pub(crate) async fn revert_thread(
         &mut self,
         thread_id: ThreadId,
         before_turn_id: String,
-    ) -> std::result::Result<ThreadRevertResponse, codex_app_server_client::TypedRequestError> {
+    ) -> std::result::Result<PromptRevert, codex_app_server_client::TypedRequestError> {
+        let previous_window = self.thread_history_window(thread_id);
         let request_id = self.next_request_id();
-        self.request_handle
+        let response = self
+            .request_handle
             .request_typed(ClientRequest::ThreadRevert {
                 request_id,
                 params: ThreadRevertParams {
@@ -32,19 +53,91 @@ impl AppServerSession {
                     before_turn_id,
                 },
             })
+            .await?;
+        Ok(PromptRevert {
+            thread_id,
+            previous_window,
+            response,
+        })
+    }
+
+    /// Merge-safety anchor: a removed compaction must re-anchor the display after the committed edit, not during ordinary reattachment.
+    pub(crate) async fn reconcile_prompt_edit(
+        &mut self,
+        local_settings: &LocalSettings,
+        config: Config,
+        reverted: PromptRevert,
+        mut retained_turns: Vec<Turn>,
+    ) -> Result<PromptEditReplay> {
+        let PromptRevert {
+            thread_id,
+            previous_window,
+            response,
+        } = reverted;
+        let had_older_history = self.has_older_history(thread_id);
+        let refreshed = self
+            .refresh_history_after_prompt_edit(local_settings, config, thread_id, previous_window.as_ref())
             .await
+            .wrap_err("history was reverted, but refreshing the session failed; resume this session to reload it")?;
+        let (rollout_path, turns, preserve_session_prefix) = match refreshed {
+            Some(started) if previous_window != self.thread_history_window(thread_id) => {
+                (started.session.rollout_path, started.turns, false)
+            }
+            same_view => {
+                self.refresh_retained_history_after_prompt_edit(
+                    thread_id,
+                    &response,
+                    &mut retained_turns,
+                    had_older_history,
+                    previous_window,
+                )
+                .await
+                .wrap_err("history was reverted, but refreshing retained items failed; resume this session to reload it")?;
+                let rollout_path =
+                    same_view.map_or(response.thread.path, |started| started.session.rollout_path);
+                (rollout_path, retained_turns, true)
+            }
+        };
+        self.select_older_page_after_prompt_edit(thread_id, &turns).await
+            .wrap_err("history was reverted, but resolving older history failed; resume this session to reload it")?;
+
+        // The lifecycle tail comes from the unwindowed replacement, not the displayed seed.
+        let latest_turn_id = match response.turns_backwards_cursor {
+            Some(cursor) => {
+                let page = self.thread_turns_page(thread_id, Some(cursor), 1).await
+                    .wrap_err("history was reverted, but reading the replacement tail failed; resume this session to reload it")?;
+                Some(
+                    page.data
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| {
+                            color_eyre::eyre::eyre!(
+                                "the replacement tail cursor did not identify a turn"
+                            )
+                        })?
+                        .id,
+                )
+            }
+            None => None,
+        };
+        Ok(PromptEditReplay {
+            rollout_path,
+            turns,
+            preserve_session_prefix,
+            latest_turn_id,
+        })
     }
 
     /// Refresh only loaded items in retained turns: a late result from an earlier turn can
     /// disappear when the later selected turn is removed from the recording.
-    pub(crate) async fn refresh_retained_history_after_prompt_edit(
+    async fn refresh_retained_history_after_prompt_edit(
         &mut self,
         thread_id: ThreadId,
         response: &ThreadRevertResponse,
         retained_turns: &mut [Turn],
         had_older_history: bool,
+        history_window: Option<ThreadHistoryWindow>,
     ) -> Result<()> {
-        let history_window = self.thread_history_window(thread_id);
         for turn in retained_turns
             .iter_mut()
             .filter(|turn| !turn.items.is_empty())
@@ -141,7 +234,7 @@ impl AppServerSession {
     }
 
     /// An inclusive tip can overlap the entire retained view, including a fresh full-turn seed. Advertise a page only when its cursor yields an unseen item.
-    pub(crate) async fn select_older_page_after_prompt_edit(
+    async fn select_older_page_after_prompt_edit(
         &mut self,
         thread_id: ThreadId,
         retained: &[Turn],

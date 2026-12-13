@@ -233,7 +233,7 @@ async fn older_pagination_completion_footers_follow_answers_without_overlap_dupl
     let mut overlapping_answer = None;
     let mut snapshots = Vec::new();
     for limit in [1, 100] {
-        let cursor = app_server
+        let (cursor, _) = app_server
             .begin_older_history_page(thread_id)
             .expect("older page");
         let mut page: ThreadItemsListResponse = app_server
@@ -324,7 +324,7 @@ async fn beginning_navigation_holds_the_view_until_the_last_page_arrives() -> Re
         let before = render(&mut app, &mut tui)?;
 
         // Hold a small first page so the test can inspect each request/completion boundary.
-        let cursor = app_server
+        let (cursor, _) = app_server
             .begin_older_history_page(thread_id)
             .expect("older page");
         let first_page = app_server
@@ -433,7 +433,7 @@ async fn returning_to_latest_retains_pending_pages_without_continuing_to_the_beg
             KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL),
             &app.transcript_cells,
         );
-        let cursor = app_server
+        let (cursor, _) = app_server
             .begin_older_history_page(thread_id)
             .expect("older page");
         let page = app_server
@@ -498,7 +498,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
     app.transcript_view.history = TranscriptHistoryState::LoadingBeginning;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     tui.set_owned_screen(/*owned*/ true)?;
-    let cursor = app_server
+    let (cursor, _) = app_server
         .begin_older_history_page(thread_id)
         .expect("older page");
     let page = app_server
@@ -543,7 +543,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
     );
     assert_eq!(
         app_server.begin_older_history_page(thread_id),
-        Some(cursor.clone())
+        Some((cursor.clone(), None))
     );
     app_server.cancel_older_history_page(thread_id, "obsolete-cursor");
     assert!(app_server.is_older_history_page_pending(thread_id, &cursor));
@@ -584,7 +584,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
 
     assert_eq!(
         app_server.begin_older_history_page(thread_id),
-        Some(next_cursor.clone())
+        Some((next_cursor.clone(), None))
     );
     app.handle_older_history_page(
         &mut tui,

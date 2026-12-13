@@ -2936,7 +2936,7 @@ async fn older_pagination_preserves_prompt_selection_across_page_boundaries() ->
     let mut tui = crate::tui::test_support::make_test_tui()?;
     app.open_transcript_overlay(&mut tui);
     app.apply_backtrack_selection_internal(app.backtrack.nth_user_message);
-    let cursor = app_server
+    let (cursor, _) = app_server
         .begin_older_history_page(thread_id)
         .expect("older messages should remain on an older page");
     let request_id = app_server.next_request_id();

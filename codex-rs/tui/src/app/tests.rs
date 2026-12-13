@@ -6620,7 +6620,7 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
         .await?;
     app.scrollback_has_older_history = app_server.has_older_history(thread_id);
     assert!(app.scrollback_has_older_history);
-    let cursor = app_server
+    let (cursor, _) = app_server
         .begin_older_history_page(thread_id)
         .expect("older page");
     let page = app_server

@@ -156,7 +156,12 @@ async fn windowed_resume_reuses_full_seed_and_keeps_fixed_context_on_pages() -> 
     app.local_settings.tui.resume_from_last_compaction = true;
     assert!(
         session
-            .refresh_history_after_prompt_edit(&app.local_settings, app.config.clone(), id)
+            .refresh_history_after_prompt_edit(
+                &app.local_settings,
+                app.config.clone(),
+                id,
+                session.thread_history_window(id).as_ref(),
+            )
             .await?
             .is_none()
     );
@@ -189,7 +194,12 @@ async fn windowed_resume_reuses_full_seed_and_keeps_fixed_context_on_pages() -> 
     app.local_settings.tui.resume_from_last_compaction = false;
     assert!(
         session
-            .refresh_history_after_prompt_edit(&app.local_settings, app.config.clone(), id)
+            .refresh_history_after_prompt_edit(
+                &app.local_settings,
+                app.config.clone(),
+                id,
+                session.thread_history_window(id).as_ref(),
+            )
             .await?
             .is_none()
     );
@@ -267,7 +277,12 @@ async fn windowed_resume_reuses_full_seed_and_keeps_fixed_context_on_pages() -> 
     app.local_settings.tui.resume_from_last_compaction = false;
     assert!(
         session
-            .refresh_history_after_prompt_edit(&app.local_settings, app.config.clone(), id)
+            .refresh_history_after_prompt_edit(
+                &app.local_settings,
+                app.config.clone(),
+                id,
+                selected.as_ref(),
+            )
             .await
             .is_err()
     );
@@ -970,7 +985,7 @@ async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_k
             .collect::<Vec<_>>(),
         vec!["item-12-0"]
     );
-    let old_cursor = server
+    let (old_cursor, _) = server
         .begin_older_history_page(target.thread_id)
         .expect("older page");
     let page = server
@@ -1019,7 +1034,7 @@ async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_k
         }]
     );
 
-    let cursor = server
+    let (cursor, _) = server
         .begin_older_history_page(target.thread_id)
         .expect("next page");
     assert_ne!(old_cursor, cursor);

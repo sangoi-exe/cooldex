@@ -19,6 +19,7 @@ use codex_app_server_protocol::AskForApproval;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadHistoryMode;
+use codex_app_server_protocol::ThreadHistoryWindow;
 use codex_app_server_protocol::ThreadResumeHistoryWindow;
 use codex_app_server_protocol::ThreadResumeInitialTurnsPageParams;
 use codex_app_server_protocol::ThreadResumeResponse;
@@ -142,6 +143,24 @@ impl AppServerSession {
             .history_mode = history_mode;
     }
 
+    // Merge-safety anchor: deliberate resume resolves latest; automatic reattachment reuses the prior fixed window.
+    pub(crate) fn resume_window(
+        local_settings: &crate::local_settings::LocalSettings,
+    ) -> Option<ThreadResumeHistoryWindow> {
+        local_settings
+            .tui
+            .resume_from_last_compaction
+            .then_some(ThreadResumeHistoryWindow::LatestCompaction)
+    }
+
+    pub(crate) fn reattachment_window(
+        &self,
+        thread_id: ThreadId,
+    ) -> Option<ThreadResumeHistoryWindow> {
+        self.thread_history_window(thread_id)
+            .map(|window| ThreadResumeHistoryWindow::Resolved { window })
+    }
+
     pub(crate) async fn resume_thread(
         &mut self,
         local_settings: &crate::local_settings::LocalSettings,
@@ -167,11 +186,7 @@ impl AppServerSession {
         model_settings: ResumeModelSettings,
         permission_overrides: crate::resume_permissions::ResumePermissions,
     ) -> Result<AppServerStartedThread> {
-        // Merge-safety anchor: deliberate resume resolves latest; automatic reattachment reuses the prior fixed window.
-        let history_window = local_settings
-            .tui
-            .resume_from_last_compaction
-            .then_some(ThreadResumeHistoryWindow::LatestCompaction);
+        let history_window = Self::resume_window(local_settings);
         self.resume_thread_with_window(
             local_settings,
             config,
@@ -190,9 +205,7 @@ impl AppServerSession {
         thread_id: ThreadId,
         model_settings: ResumeModelSettings,
     ) -> Result<AppServerStartedThread> {
-        let history_window = self
-            .thread_history_window(thread_id)
-            .map(|window| ThreadResumeHistoryWindow::Resolved { window });
+        let history_window = self.reattachment_window(thread_id);
         self.resume_thread_with_window(
             local_settings,
             config,
@@ -210,12 +223,10 @@ impl AppServerSession {
         local_settings: &crate::local_settings::LocalSettings,
         config: Config,
         thread_id: ThreadId,
+        previous_window: Option<&ThreadHistoryWindow>,
     ) -> Result<Option<AppServerStartedThread>> {
         // Merge-safety anchor: only a checkpoint-based view re-resolves after a confirmed prompt edit.
-        if !self
-            .thread_history_window(thread_id)
-            .is_some_and(|window| window.checkpoint.is_some())
-        {
+        if !previous_window.is_some_and(|window| window.checkpoint.is_some()) {
             return Ok(None);
         }
         self.resume_thread_with_window(
@@ -230,7 +241,7 @@ impl AppServerSession {
         .map(Some)
     }
 
-    async fn resume_thread_with_window(
+    pub(crate) async fn resume_thread_with_window(
         &mut self,
         local_settings: &crate::local_settings::LocalSettings,
         config: Config,

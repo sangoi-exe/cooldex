@@ -22,7 +22,8 @@ impl App {
         app_server: &mut AppServerSession,
         thread_id: ThreadId,
     ) -> bool {
-        let Some(cursor) = app_server.begin_older_history_page(thread_id) else {
+        // Merge-safety anchor: asynchronous older-page requests carry the fixed window with the cursor.
+        let Some((cursor, history_window)) = app_server.begin_older_history_page(thread_id) else {
             return false;
         };
         tracing::debug!(
@@ -33,8 +34,6 @@ impl App {
         );
         let request_id = app_server.next_request_id();
         let request_handle = app_server.request_handle();
-        // Merge-safety anchor: asynchronous older-page requests carry the fixed window with the cursor.
-        let history_window = app_server.thread_history_window(thread_id);
         let app_event_tx = self.app_event_tx.clone();
         tokio::spawn(async move {
             let result = request_handle

@@ -403,31 +403,22 @@ impl App {
         }
 
         // Merge-safety anchor: cached replay channels reuse their stored window or unwindowed intent, not the current preference.
-        let cached = self.thread_event_channels.contains_key(&thread_id);
-        let selected_windowed = if cached {
-            app_server.thread_history_window(thread_id).is_some()
+        let history_window = if self.thread_event_channels.contains_key(&thread_id) {
+            app_server.reattachment_window(thread_id)
         } else {
-            self.local_settings.tui.resume_from_last_compaction
+            AppServerSession::resume_window(&self.local_settings)
         };
-        let resumed = if cached {
-            app_server
-                .reattach_thread(
-                    &self.local_settings,
-                    self.config.clone(),
-                    thread_id,
-                    crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
-                )
-                .await
-        } else {
-            app_server
-                .resume_thread(
-                    &self.local_settings,
-                    self.config.clone(),
-                    thread_id,
-                    crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
-                )
-                .await
-        };
+        let selected_windowed = history_window.is_some();
+        let resumed = app_server
+            .resume_thread_with_window(
+                &self.local_settings,
+                self.config.clone(),
+                thread_id,
+                crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+                crate::resume_permissions::ResumePermissions::default(),
+                history_window,
+            )
+            .await;
         let (session, turns, live_attached) = match resumed {
             Ok(started) => {
                 if let Some(entry) = self.agent_navigation.get(&thread_id).cloned() {

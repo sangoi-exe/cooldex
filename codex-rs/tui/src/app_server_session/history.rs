@@ -211,14 +211,17 @@ impl AppServerSession {
             .is_some_and(|page| page.rebased_turn_scan)
     }
 
-    pub(crate) fn begin_older_history_page(&mut self, thread_id: ThreadId) -> Option<String> {
+    pub(crate) fn begin_older_history_page(
+        &mut self,
+        thread_id: ThreadId,
+    ) -> Option<(String, Option<ThreadHistoryWindow>)> {
         let page = self.history_pagination.get_mut(&thread_id)?;
         if page.loading_older {
             return None;
         }
         let cursor = page.next_item_cursor.clone()?;
         page.loading_older = true;
-        Some(cursor)
+        Some((cursor, page.history_window.clone()))
     }
 
     /// Match a completion to the page still pending for this thread, before interpreting its result.
