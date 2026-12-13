@@ -142,6 +142,14 @@ pub(super) struct SamplingInput {
     step_preempt: Option<CancellationToken>,
 }
 
+impl SamplingInput {
+    /// With InstantInterrupt the step signal covers both human input and heartbeats.
+    /// Without it, only human input can end local backoff.
+    pub(super) fn backoff_signal(&self) -> &CancellationToken {
+        self.step_preempt.as_ref().unwrap_or(&self.human)
+    }
+}
+
 /// Session-scoped pending input storage and active-turn mailbox delivery coordination.
 pub(crate) struct InputQueue {
     activity_tx: watch::Sender<InputQueueActivity>,
@@ -750,6 +758,7 @@ mod tests {
         let ungated = Arc::new(SamplingInput::default());
         state.lock().await.pending_input.bind_sampling(&ungated);
         assert!(!ungated.other_preempt.is_cancelled());
+        assert!(!ungated.backoff_signal().is_cancelled());
 
         queue.take_pending_input_for_turn_state(&state).await;
         let next = Arc::new(SamplingInput {
@@ -762,6 +771,7 @@ mod tests {
             .extend_pending_input_and_notify_for_turn_state(&state, vec![heartbeat])
             .await;
         assert!(next.other_preempt.is_cancelled());
+        assert!(next.backoff_signal().is_cancelled());
         assert!(!next.human.is_cancelled());
     }
 

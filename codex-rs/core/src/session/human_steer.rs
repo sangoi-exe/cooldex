@@ -43,7 +43,8 @@ impl StartedItem {
         draining_for_mailbox: bool,
         defer_for_contributors: bool,
     ) -> bool {
-        // Mailbox-denied calls cannot publish effects. Contributors defer presentation, not keyed argument diffs.
+        // Do not start a new diff consumer during a mailbox drain. An existing consumer
+        // can still report argument progress; that does not authorize tool dispatch.
         if draining_for_mailbox {
             return false;
         }

@@ -10,6 +10,7 @@ use crate::client::ModelClientSession;
 use crate::client_common::MappedResponseEvent;
 use crate::client_common::Prompt;
 use crate::client_common::ResponseEvent;
+use crate::client_common::ResponseStream;
 use crate::compact::AutoCompactionDisabled;
 use crate::compact::run_inline_auto_compact_task;
 use crate::compact_remote_v2::BackgroundCompactionCandidate;
@@ -40,7 +41,6 @@ use crate::plugins::build_plugin_injections;
 use crate::responses_metadata::CodexResponsesMetadata;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::responses_retry::ResponsesStreamRetryState;
-use crate::responses_retry::SamplingRetry;
 use crate::responses_retry::handle_sampling_stream_error;
 use crate::session::PreviousTurnSettings;
 use crate::session::TurnInput;
@@ -1894,6 +1894,8 @@ async fn run_sampling_request(
             },
         };
 
+        // Merge-safety anchor: only a task abort can cancel classification or a server deadline.
+        let backoff_signal = sampling_input.backoff_signal();
         let retry = handle_sampling_stream_error(
             &mut retry_state,
             max_retries,
@@ -1901,26 +1903,16 @@ async fn run_sampling_request(
             client_session,
             &sess,
             &step_context,
-            &sampling_input.human,
+            backoff_signal,
         )
-        .or_cancel(&sampling_input.other_preempt)
         .or_cancel(&cancellation_token)
-        .await;
+        .await
+        .map_err(|_| CodexErr::TurnAborted)?;
         if cancellation_token.is_cancelled() {
             return Err(CodexErr::TurnAborted);
         }
-        let retry_completed = match retry {
-            Ok(Ok(Ok(SamplingRetry::Retry))) => true,
-            Ok(Ok(Ok(SamplingRetry::YieldForHuman))) => false,
-            Ok(Ok(Err(err))) => return Err(err),
-            _ => false,
-        };
-        // Recover typed errors (including filter guidance) before handing queued mail back
-        // to the turn loop. Terminal errors and exhausted retries must still propagate.
-        if sampling_input.human.is_cancelled()
-            || sampling_input.other_preempt.is_cancelled()
-            || (draining_for_mailbox && retry_completed)
-        {
+        retry?;
+        if backoff_signal.is_cancelled() || draining_for_mailbox {
             return Ok((
                 SamplingRequestResult {
                     needs_follow_up: true,
@@ -1928,9 +1920,6 @@ async fn run_sampling_request(
                 },
                 notify_messages,
             ));
-        }
-        if !retry_completed {
-            return Err(CodexErr::TurnAborted);
         }
         turn_context.turn_timing_state.record_sampling_retry();
     }
@@ -2350,9 +2339,24 @@ async fn drain_in_flight(
     Ok(())
 }
 
-enum HumanDrain {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResponseDrain {
+    Open,
     Lite,
     MapperStopped,
+}
+
+impl ResponseDrain {
+    // Merge-safety anchor: the first interrupt consumes the sender, not the obligation to
+    // read the terminal event. A later steer or mailbox cutoff joins the same Lite drain.
+    fn request_lite(&mut self, stream: &mut ResponseStream) -> bool {
+        if let Some(interrupt) = stream.interrupt.take() {
+            // A closed receiver can also mean the completion is already buffered.
+            let _ = interrupt.send(codex_api::ResponseInterrupt::Drain);
+            *self = Self::Lite;
+        }
+        *self == Self::Lite
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2535,7 +2539,7 @@ async fn try_run_sampling_request(
     let mut needs_follow_up = false;
     let mut last_agent_message: Option<String> = None;
     let mut started_items = StartedItems::new(human_input);
-    let mut human_drain = None;
+    let mut drain = ResponseDrain::Open;
     let mut should_emit_turn_diff = false;
     let mut should_emit_token_count = false;
     const MAX_ANALYTICS_TOOL_CALL_IDS_PER_RESPONSE: usize = 256;
@@ -2555,22 +2559,16 @@ async fn try_run_sampling_request(
         !sess.services.extensions.turn_item_contributors().is_empty();
     let receiving_span = trace_span!("receiving_stream");
     let outcome: Result<SamplingRequestResult, SamplingFailure> = loop {
-        if human_drain.is_none() && started_items.is_empty() && human_input.is_cancelled() {
+        if drain == ResponseDrain::Open && started_items.is_empty() && human_input.is_cancelled() {
             needs_follow_up = true;
-            human_drain = Some(if *draining_for_mailbox {
-                // The existing Lite mail drain already owns the interrupt.
-                HumanDrain::Lite
-            } else if step_context.settings.model_info.use_responses_lite
-                && let Some(interrupt) = stream.interrupt.take()
+            // A human steer waits for every admitted action before discarding partial items.
+            if !step_context.settings.model_info.use_responses_lite
+                || !drain.request_lite(&mut stream)
             {
-                // Lite discards partial items. Interrupt only after every admitted item reached its genuine done boundary.
-                let _ = interrupt.send(codex_api::ResponseInterrupt::Drain);
-                HumanDrain::Lite
-            } else {
                 // Stop the mapper before its next upstream read, then drain already-observed events through sender closure.
                 stream.consumer_dropped.cancel();
-                HumanDrain::MapperStopped
-            });
+                drain = ResponseDrain::MapperStopped;
+            }
         }
         let handle_responses = trace_span!(
             parent: &receiving_span,
@@ -2592,10 +2590,10 @@ async fn try_run_sampling_request(
         let event = tokio::select! {
             biased;
             _ = cancellation_token.cancelled() => Err(()),
-            _ = human_input.cancelled(), if started_items.is_empty() && human_drain.is_none() => continue,
-            _ = sampling_input.other_preempt.cancelled(), if listen_for_other_preempt && human_drain.is_none() => {
+            _ = human_input.cancelled(), if started_items.is_empty() && drain == ResponseDrain::Open => continue,
+            _ = sampling_input.other_preempt.cancelled(), if listen_for_other_preempt && drain == ResponseDrain::Open => {
                 listen_for_other_preempt = false;
-                if human_input.is_cancelled() || *draining_for_mailbox {
+                if human_input.is_cancelled() {
                     continue;
                 }
                 Ok(Err(()))
@@ -2612,9 +2610,9 @@ async fn try_run_sampling_request(
         let event = match event {
             Ok(Ok(event)) => event,
             Ok(Err(_)) => {
-                if let Some(interrupt) = stream.interrupt.take() {
+                if stream.interrupt.is_some() {
                     if step_context.settings.model_info.use_responses_lite {
-                        let _ = interrupt.send(codex_api::ResponseInterrupt::Drain);
+                        drain.request_lite(&mut stream);
                     }
                     // Drain the response normally before reusing its connection and history.
                     needs_follow_up = true;
@@ -2636,17 +2634,14 @@ async fn try_run_sampling_request(
             break Err(SamplingFailure::Request(CodexErr::TurnAborted));
         }
 
-        if event.is_none() && matches!(human_drain, Some(HumanDrain::MapperStopped)) {
+        if event.is_none() && drain == ResponseDrain::MapperStopped {
             break Ok(SamplingRequestResult {
                 needs_follow_up,
                 last_agent_message,
             });
         }
         let event = match event {
-            Some(MappedResponseEvent::WebsocketClosed(_))
-                if step_context.settings.model_info.use_responses_lite
-                    && (human_drain.is_some() || *draining_for_mailbox) =>
-            {
+            Some(MappedResponseEvent::WebsocketClosed(_)) if drain == ResponseDrain::Lite => {
                 break Ok(SamplingRequestResult {
                     needs_follow_up: true,
                     last_agent_message,
@@ -2675,7 +2670,7 @@ async fn try_run_sampling_request(
             }
         };
 
-        if matches!(human_drain, Some(HumanDrain::MapperStopped))
+        if drain == ResponseDrain::MapperStopped
             && !matches!(
                 &event,
                 ResponseEvent::Completed { .. }
@@ -2819,11 +2814,8 @@ async fn try_run_sampling_request(
                         turn.id = %turn_context.sub_id,
                     );
                     if step_context.settings.model_info.use_responses_lite
-                        && let Some(interrupt) = stream.interrupt.take()
+                        && drain.request_lite(&mut stream)
                     {
-                        // A closed receiver can mean completion is already buffered. Drain it
-                        // too; a transport failure below still takes the mailbox follow-up.
-                        let _ = interrupt.send(codex_api::ResponseInterrupt::Drain);
                         // Retain completed items and the response ID for incremental continuation.
                         // Further item boundaries must not drop the stream while it drains.
                         *draining_for_mailbox = true;
@@ -3115,7 +3107,9 @@ async fn try_run_sampling_request(
         }
     }
     drop(stream);
-    if human_drain.is_some() || started_items.discarded_suffix() {
+    if (drain != ResponseDrain::Open && human_input.is_cancelled())
+        || started_items.discarded_suffix()
+    {
         // Merge-safety anchor: a locally excluded suffix must not become a WebSocket continuation prefix.
         client_session.discard_response_continuation();
     }

@@ -743,30 +743,43 @@ enum DrainInput {
     HumanThenHeartbeat,
 }
 
+#[derive(Clone, Copy)]
+enum DrainEnd {
+    Close,
+    AdvisedFailure,
+    TerminalFailure,
+}
+
 // Merge-safety anchor: a heartbeat can initiate a Lite drain or arrive during a human drain's advised wait.
-#[test_case::test_case(false, DrainInput::Human; "human_plain_close")]
-#[test_case::test_case(true, DrainInput::Human; "human_advised_failure")]
-#[test_case::test_case(false, DrainInput::Heartbeat; "heartbeat_plain_close")]
-#[test_case::test_case(true, DrainInput::Heartbeat; "heartbeat_advised_failure")]
-#[test_case::test_case(true, DrainInput::HumanThenHeartbeat; "heartbeat_during_human_retry")]
+#[test_case::test_case(DrainInput::Human, DrainEnd::Close; "human_plain_close")]
+#[test_case::test_case(DrainInput::Human, DrainEnd::AdvisedFailure; "human_advised_failure")]
+#[test_case::test_case(DrainInput::Heartbeat, DrainEnd::Close; "heartbeat_plain_close")]
+#[test_case::test_case(DrainInput::Heartbeat, DrainEnd::AdvisedFailure; "heartbeat_advised_failure")]
+#[test_case::test_case(DrainInput::Heartbeat, DrainEnd::TerminalFailure; "heartbeat_terminal_failure")]
+#[test_case::test_case(DrainInput::HumanThenHeartbeat, DrainEnd::AdvisedFailure; "heartbeat_during_human_retry")]
 #[tokio::test(flavor = "current_thread")]
 async fn lite_drain_distinguishes_close_from_provider_failure(
-    advised: bool,
     input: DrainInput,
+    end: DrainEnd,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let mut telemetry = RetryTelemetryCapture::install();
     let reasoning = responses::ev_reasoning_item("held-reasoning", &["thinking"], &[]);
-    let drain_events = if advised {
-        vec![json!({
+    let drain_events = match end {
+        DrainEnd::Close => vec![],
+        DrainEnd::AdvisedFailure => vec![json!({
             "type": "response.failed",
             "response": {"id": "old", "error": {
                 "code": "temporary_failure", "message": "try later", "headers": {"retry-after": "1"}
             }}
-        })]
-    } else {
-        vec![]
+        })],
+        DrainEnd::TerminalFailure => vec![json!({
+            "type": "response.failed",
+            "response": {"id": "old", "error": {
+                "code": "model_not_found", "message": "Access to this deployment ended."
+            }}
+        })],
     };
     let server = responses::start_websocket_server(vec![
         vec![
@@ -831,7 +844,13 @@ async fn lite_drain_distinguishes_close_from_provider_failure(
         .await?
         .body_json();
     assert_eq!(interrupt["type"], "response.interrupt");
-    if advised {
+    if matches!(end, DrainEnd::TerminalFailure) {
+        assert_terminal_failure(&test, CodexErrorInfo::ModelNotFound, 0).await?;
+        assert_eq!(server.single_connection().len(), 3);
+        server.shutdown().await;
+        return Ok(());
+    }
+    if matches!(end, DrainEnd::AdvisedFailure) {
         let retry = telemetry.next_retry().await;
         assert_eq!(
             (retry.layer.as_str(), retry.operation.as_str()),
@@ -853,7 +872,7 @@ async fn lite_drain_distinguishes_close_from_provider_failure(
         assert!(follow_up.contains("scheduled check"));
     }
     tokio::time::timeout(Duration::from_secs(10), wait_for_turn_completion(&test)).await?;
-    if !advised {
+    if matches!(end, DrainEnd::Close) {
         assert_eq!(
             telemetry.events.try_recv(),
             Err(mpsc::error::TryRecvError::Empty)

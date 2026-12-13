@@ -1,6 +1,5 @@
 use super::ResponsesStreamRequest;
 use super::ResponsesStreamRetryState;
-use super::SamplingRetry;
 use super::handle_response_stream_error;
 use super::handle_sampling_stream_error;
 use super::log_retry;
@@ -230,7 +229,8 @@ async fn filter_guidance_is_recorded_before_retry_wait_can_yield() {
     let human_input = CancellationToken::new();
     human_input.cancel();
 
-    let outcome = handle_sampling_stream_error(
+    let started = Instant::now();
+    handle_sampling_stream_error(
         &mut retry_state,
         2,
         CodexErr::new(CodexErrorDetails::ContentFilter),
@@ -242,7 +242,7 @@ async fn filter_guidance_is_recorded_before_retry_wait_can_yield() {
     .await
     .expect("retry should yield to human input");
 
-    assert_eq!(outcome, SamplingRetry::YieldForHuman);
+    assert_eq!(Instant::now(), started, "local backoff should yield");
     let history = session.clone_history().await;
     assert!(history.raw_items().any(|item| {
         serde_json::to_string(item)
@@ -272,9 +272,6 @@ async fn human_input_does_not_cut_server_advised_retry_wait() {
     tokio::pin!(retry);
     assert!(futures::poll!(&mut retry).is_pending());
     tokio::time::advance(Duration::from_secs(15)).await;
-    assert_eq!(
-        retry.await.expect("retry should complete"),
-        SamplingRetry::Retry
-    );
+    retry.await.expect("retry should complete");
     assert!(Instant::now() >= advice.deadline());
 }

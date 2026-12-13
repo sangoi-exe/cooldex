@@ -72,15 +72,9 @@ pub(crate) async fn handle_response_stream_error(
         None,
     )
     .await
-    .map(|_| ())
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SamplingRetry {
-    Retry,
-    YieldForHuman,
-}
-
+/// The caller checks for queued input after the retry decision, including after a mandatory wait.
 pub(crate) async fn handle_sampling_stream_error(
     retry_state: &mut ResponsesStreamRetryState,
     max_retries: u64,
@@ -88,8 +82,8 @@ pub(crate) async fn handle_sampling_stream_error(
     client_session: &mut ModelClientSession,
     sess: &Session,
     step_context: &StepContext,
-    human_input: &CancellationToken,
-) -> Result<SamplingRetry, CodexErr> {
+    backoff_signal: &CancellationToken,
+) -> Result<(), CodexErr> {
     handle_response_stream_error_inner(
         retry_state,
         max_retries,
@@ -98,12 +92,12 @@ pub(crate) async fn handle_sampling_stream_error(
         sess,
         step_context,
         ResponsesStreamRequest::Sampling,
-        Some(human_input),
+        Some(backoff_signal),
     )
     .await
 }
 
-/// Classify and report an error before allowing human input to end a local retry wait.
+/// Classify and report an error before allowing new input to end a local retry wait.
 #[allow(clippy::too_many_arguments)]
 #[tracing::instrument(level = "trace", skip_all, fields(request = ?request))]
 async fn handle_response_stream_error_inner(
@@ -114,8 +108,8 @@ async fn handle_response_stream_error_inner(
     sess: &Session,
     step_context: &StepContext,
     request: ResponsesStreamRequest,
-    human_input: Option<&CancellationToken>,
-) -> Result<SamplingRetry, CodexErr> {
+    backoff_signal: Option<&CancellationToken>,
+) -> Result<(), CodexErr> {
     let turn_context = &step_context.turn;
     if matches!(request, ResponsesStreamRequest::Sampling)
         && matches!(err.details(), CodexErrorDetails::ContentFilter)
@@ -142,6 +136,8 @@ async fn handle_response_stream_error_inner(
         return Err(err);
     };
     let retry_after = err.retry_after();
+    // Merge-safety anchor: neither a steer nor a heartbeat may shorten server advice.
+    let local_wakeup = backoff_signal.filter(|_| retry_after.is_none());
 
     if turn_context
         .config
@@ -164,13 +160,12 @@ async fn handle_response_stream_error_inner(
         retry_state.connection_retries = retry_state.connection_retries.saturating_add(1);
         codex_client::record_retry!(retry_state.connection_retries, retry_delay, operation);
         let retry_at = Instant::now() + retry_delay;
-        if !wait_for_retry(retry_at, human_input.filter(|_| retry_after.is_none())).await {
-            return Ok(SamplingRetry::YieldForHuman);
+        if wait_for_retry(retry_at, local_wakeup).await {
+            retry_state.connection_retry_delay = retry_delay
+                .saturating_mul(2)
+                .min(MAX_CONNECTION_RETRY_DELAY);
         }
-        retry_state.connection_retry_delay = retry_delay
-            .saturating_mul(2)
-            .min(MAX_CONNECTION_RETRY_DELAY);
-        return Ok(SamplingRetry::Retry);
+        return Ok(());
     }
 
     if retry_state.retries >= max_retries
@@ -191,7 +186,7 @@ async fn handle_response_stream_error_inner(
         )
         .await;
         retry_state.retries = 0;
-        return Ok(SamplingRetry::Retry);
+        return Ok(());
     }
 
     if retry_state.retries < max_retries {
@@ -227,22 +222,17 @@ async fn handle_response_stream_error_inner(
         let retry_at = retry_after.map(RetryAfter::deadline).unwrap_or(now + delay);
         let delay = retry_at.saturating_duration_since(now);
         codex_client::record_retry!(retry_count, delay, operation);
-        return Ok(
-            if wait_for_retry(retry_at, human_input.filter(|_| retry_after.is_none())).await {
-                SamplingRetry::Retry
-            } else {
-                SamplingRetry::YieldForHuman
-            },
-        );
+        wait_for_retry(retry_at, local_wakeup).await;
+        return Ok(());
     }
 
     Err(err)
 }
 
-async fn wait_for_retry(retry_at: Instant, human_input: Option<&CancellationToken>) -> bool {
-    if let Some(human_input) = human_input {
+async fn wait_for_retry(retry_at: Instant, local_wakeup: Option<&CancellationToken>) -> bool {
+    if let Some(signal) = local_wakeup {
         tokio::select! {
-            _ = human_input.cancelled() => false,
+            _ = signal.cancelled() => false,
             _ = tokio::time::sleep_until(retry_at) => true,
         }
     } else {

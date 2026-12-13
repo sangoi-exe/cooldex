@@ -47,7 +47,8 @@ pub(super) async fn admit(
         .await
         .map_err(|_| CodexErr::new(CodexErrorDetails::TurnAborted))??;
 
-    // Acquiring this lock waits for turn registration to finish before attaching the permit.
+    // Merge-safety anchor: only the matching installed task accepts the host permit and
+    // releases its pending input. A finishing task stays installed for terminal delivery only.
     // A cancelled/replaced task must never install its permit into a newer task,
     // even if recovery reused the turn ID.
     let mut active = session.active_turn.lock().await;
