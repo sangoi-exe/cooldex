@@ -18,6 +18,7 @@ use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
+use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
@@ -130,8 +131,8 @@ enum MappedTerminal {
 
 struct RetryTelemetryLayer {
     events: mpsc::UnboundedSender<RetryTelemetryEvent>,
-    resumptions: mpsc::UnboundedSender<Duration>,
-    mapped_terminals: mpsc::UnboundedSender<MappedTerminal>,
+    resumptions: mpsc::UnboundedSender<(Instant, Instant)>,
+    mapped_terminals: mpsc::UnboundedSender<(MappedTerminal, Instant)>,
     last_request: Mutex<Option<Instant>>,
     pending_retry: Mutex<Option<Instant>>,
 }
@@ -149,7 +150,7 @@ impl RetryTelemetryLayer {
             .expect("pending retry should not be poisoned")
             .take();
         if let Some(started) = started {
-            let _ = self.resumptions.send(now.duration_since(started));
+            let _ = self.resumptions.send((started, now));
         }
         *last_request = Some(now);
     }
@@ -183,7 +184,7 @@ where
                     visitor.total_tokens.map(MappedTerminal::CompletedWithUsage)
                 };
                 if let Some(terminal) = terminal {
-                    let _ = self.mapped_terminals.send(terminal);
+                    let _ = self.mapped_terminals.send((terminal, Instant::now()));
                 }
             }
             return;
@@ -233,8 +234,8 @@ where
 
 pub(super) struct RetryTelemetryCapture {
     events: mpsc::UnboundedReceiver<RetryTelemetryEvent>,
-    resumptions: mpsc::UnboundedReceiver<Duration>,
-    mapped_terminals: mpsc::UnboundedReceiver<MappedTerminal>,
+    resumptions: mpsc::UnboundedReceiver<(Instant, Instant)>,
+    mapped_terminals: mpsc::UnboundedReceiver<(MappedTerminal, Instant)>,
     _subscriber: DefaultGuard,
     _interest_cache_guard: tracing::Dispatch,
 }
@@ -274,11 +275,11 @@ impl RetryTelemetryCapture {
             .expect("retry telemetry subscriber should remain installed")
     }
 
-    async fn wait_for_mapped_terminal(&mut self, expected: MappedTerminal) -> Result<()> {
+    async fn wait_for_mapped_terminal(&mut self, expected: MappedTerminal) -> Result<Instant> {
         tokio::time::timeout(Duration::from_secs(10), async {
-            while let Some(terminal) = self.mapped_terminals.recv().await {
+            while let Some((terminal, observed_at)) = self.mapped_terminals.recv().await {
                 if terminal == expected {
-                    return Ok(());
+                    return Ok(observed_at);
                 }
             }
             Err(anyhow::anyhow!(
@@ -287,19 +288,49 @@ impl RetryTelemetryCapture {
         })
         .await?
     }
+
+    async fn retry_window(&mut self, retry: &RetryTelemetryEvent) -> (Instant, Instant) {
+        tokio::time::timeout(
+            retry.delay + Duration::from_secs(10),
+            self.resumptions.recv(),
+        )
+        .await
+        .expect("timed out waiting for the request after a retry")
+        .expect("retry should start another request after its sleep")
+    }
+
+    async fn assert_advised_stream_retry(
+        &mut self,
+        failed_at: Instant,
+        retry: &RetryTelemetryEvent,
+    ) {
+        assert_eq!(
+            (retry.layer.as_str(), retry.operation.as_str()),
+            ("stream", "sampling")
+        );
+        let (started, resumed) = self.retry_window(retry).await;
+        // The one-second deadline starts before mapping. Only the remaining delay
+        // applies after mapping, independently of time spent setting up the request.
+        let elapsed = resumed.duration_since(started);
+        assert!(
+            elapsed >= Duration::from_secs(1),
+            "requests only {elapsed:?} apart"
+        );
+        let waited = resumed.duration_since(failed_at);
+        assert!(
+            waited >= retry.delay,
+            "resumed {waited:?} after failure, expected at least {:?}",
+            retry.delay
+        );
+    }
 }
 
 async fn wait_for_retry(
     telemetry: &mut RetryTelemetryCapture,
     retry: &RetryTelemetryEvent,
 ) -> Duration {
-    let elapsed = tokio::time::timeout(
-        retry.delay + Duration::from_secs(10),
-        telemetry.resumptions.recv(),
-    )
-    .await
-    .expect("timed out waiting for the request after a retry")
-    .expect("retry should start another request after its sleep");
+    let (started, resumed) = telemetry.retry_window(retry).await;
+    let elapsed = resumed.duration_since(started);
     assert!(
         elapsed >= retry.delay,
         "{} {} retry waited {elapsed:?}, less than its selected {:?} delay",
@@ -736,6 +767,103 @@ async fn steer_with_heartbeat(test: &TestCodex) -> Result<()> {
     Ok(())
 }
 
+// Merge-safety anchor: hold the sampler, not the mapper. The heartbeat must not
+// turn a failure already observed on the SSE stream into a successful follow-up.
+#[test_case::test_case(true; "terminal_error")]
+#[test_case::test_case(false; "server_deadline")]
+#[tokio::test(flavor = "current_thread")]
+async fn heartbeat_preserves_mapped_sse_failure(terminal: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+
+    let mut telemetry = RetryTelemetryCapture::install();
+    let gate = Arc::new(HeldTurnItem::default());
+    let mut extensions =
+        codex_extension_api::ExtensionRegistryBuilder::<codex_core::config::Config>::new();
+    extensions.turn_item_contributor(gate.clone());
+    let code = if terminal {
+        "model_not_found"
+    } else {
+        "server_is_overloaded"
+    };
+    let (server, _) = core_test_support::streaming_sse::start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse(vec![
+                responses::ev_response_created("old"),
+                responses::ev_reasoning_item_added("held-reasoning", &["thinking"]),
+                responses::ev_reasoning_item("held-reasoning", &["thinking"], &[]),
+                responses::ev_function_call(
+                    "stale-plan",
+                    "update_plan",
+                    r#"{"plan":[{"step":"must not run","status":"in_progress"}]}"#,
+                ),
+                json!({"type": "response.failed", "response": {"id": "old", "error": {
+                    "code": code, "message": "provider failure", "headers": {"Retry-After": "1"}
+                }}}),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: responses::sse_completed("follow-up"),
+        }],
+    ])
+    .await;
+    let test = test_codex()
+        .with_extensions(Arc::new(extensions.build()))
+        .with_config(|config| {
+            config.model_provider.supports_websockets = false;
+            config.model_provider.request_max_retries = Some(0);
+            config.model_provider.stream_max_retries = Some(1);
+            config.update_plan_enabled = true;
+            config
+                .features
+                .enable(codex_features::Feature::InstantInterrupt)
+                .unwrap();
+            config
+                .features
+                .disable(codex_features::Feature::EnableRequestCompression)
+                .unwrap();
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+    submit_user_input(&test, "first prompt").await?;
+    tokio::time::timeout(Duration::from_secs(10), gate.entered.notified()).await?;
+    let failed_at = telemetry
+        .wait_for_mapped_terminal(MappedTerminal::Failed)
+        .await?;
+    steer_with_heartbeat(&test).await?;
+    gate.release.notify_one();
+
+    if terminal {
+        assert_terminal_failure(&test, CodexErrorInfo::ModelNotFound, 0).await?;
+        assert_eq!(server.requests().await.len(), 1);
+    } else {
+        tokio::time::timeout(Duration::from_secs(10), server.wait_for_request_count(2)).await?;
+        let retry = telemetry.events.try_recv().unwrap_or_else(|error| {
+            panic!(
+                "follow-up {:?} after failure without a retry decision: {error}",
+                failed_at.elapsed()
+            )
+        });
+        telemetry
+            .assert_advised_stream_retry(failed_at, &retry)
+            .await;
+        wait_for_turn_completion(&test).await;
+        let requests = server.requests().await;
+        assert_eq!(requests.len(), 2);
+        let follow_up: serde_json::Value = serde_json::from_slice(&requests[1])?;
+        assert!(follow_up["input"].to_string().contains("scheduled check"));
+        assert!(!follow_up["input"].to_string().contains("stale-plan"));
+        test.codex.shutdown_and_wait().await?;
+    }
+    assert_eq!(
+        telemetry.events.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+    server.shutdown().await;
+    Ok(())
+}
+
 #[derive(Clone, Copy)]
 enum DrainInput {
     Human,
@@ -847,19 +975,24 @@ async fn lite_drain_distinguishes_close_from_provider_failure(
     if matches!(end, DrainEnd::TerminalFailure) {
         assert_terminal_failure(&test, CodexErrorInfo::ModelNotFound, 0).await?;
         assert_eq!(server.single_connection().len(), 3);
+        assert_eq!(
+            telemetry.events.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        );
         server.shutdown().await;
         return Ok(());
     }
     if matches!(end, DrainEnd::AdvisedFailure) {
+        let failed_at = telemetry
+            .wait_for_mapped_terminal(MappedTerminal::Failed)
+            .await?;
         let retry = telemetry.next_retry().await;
-        assert_eq!(
-            (retry.layer.as_str(), retry.operation.as_str()),
-            ("stream", "sampling")
-        );
         if matches!(input, DrainInput::HumanThenHeartbeat) {
             steer_with_heartbeat(&test).await?;
         }
-        assert!(wait_for_retry(&mut telemetry, &retry).await >= Duration::from_secs(1));
+        telemetry
+            .assert_advised_stream_retry(failed_at, &retry)
+            .await;
     }
     let follow_up = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(1, 0))
         .await?

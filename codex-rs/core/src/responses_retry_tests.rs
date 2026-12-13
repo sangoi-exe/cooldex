@@ -260,7 +260,8 @@ async fn human_input_does_not_cut_server_advised_retry_wait() {
     let advice = RetryAfter::from_delay(Duration::from_secs(15)).expect("retry deadline");
     let human_input = CancellationToken::new();
     human_input.cancel();
-    let retry = handle_sampling_stream_error(
+    // Merge-safety anchor: let Tokio reach the actual wakeup so an early retry on human input cannot hide behind a manual clock advance.
+    handle_sampling_stream_error(
         &mut retry_state,
         2,
         CodexErr::ServerOverloaded.with_retry_after(advice),
@@ -268,10 +269,13 @@ async fn human_input_does_not_cut_server_advised_retry_wait() {
         &session,
         &step_context,
         &human_input,
+    )
+    .await
+    .expect("retry should complete");
+
+    let resumed_at = Instant::now();
+    assert!(
+        (advice.deadline()..=advice.deadline() + Duration::from_millis(1)).contains(&resumed_at),
+        "retry resumed at {resumed_at:?}, expected {advice:?}"
     );
-    tokio::pin!(retry);
-    assert!(futures::poll!(&mut retry).is_pending());
-    tokio::time::advance(Duration::from_secs(15)).await;
-    retry.await.expect("retry should complete");
-    assert!(Instant::now() >= advice.deadline());
 }
