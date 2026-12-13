@@ -118,6 +118,7 @@ use codex_protocol::protocol::ReasoningContentDeltaEvent;
 use codex_protocol::protocol::ReasoningRawContentDeltaEvent;
 use codex_protocol::protocol::SafetyBufferingEvent;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnDiffEvent;
 use codex_protocol::protocol::WarningEvent;
 use codex_protocol::user_input::UserInput;
@@ -1703,6 +1704,56 @@ pub(crate) fn build_prompt(
     }
 }
 
+struct SamplingAttempt {
+    prompt: Prompt,
+    acceptance: SamplingAcceptance,
+}
+
+struct SamplingAcceptance {
+    input_item_count: usize,
+    recovery: Option<PostCompactRecoveryIdentity>,
+}
+
+enum SamplingFailure {
+    Request(CodexErr),
+    RecoveryApplication(CodexErr),
+}
+
+impl SamplingAcceptance {
+    // Merge-safety anchor: a genuine response.completed consumes recovery after accounting, even when tools still need to run. Interrupted responses count usage only.
+    async fn accept_completed(
+        self,
+        sess: &Session,
+        step_context: &StepContext,
+        token_usage: Option<&TokenUsage>,
+        includes_reasoning: bool,
+        interrupted: bool,
+        cancellation_token: &CancellationToken,
+    ) -> Result<(), SamplingFailure> {
+        sess.record_token_usage_info(
+            &step_context.turn,
+            &step_context.settings,
+            token_usage,
+            super::TokenUsageContext::Sampling {
+                includes_reasoning,
+                input_item_count: self.input_item_count,
+            },
+        )
+        .await
+        .map_err(SamplingFailure::Request)?;
+        if !interrupted && let Some(recovery) = self.recovery {
+            sess.record_post_compact_recovery_sampling_success_for_task(
+                &recovery,
+                &step_context.turn,
+                cancellation_token,
+            )
+            .await
+            .map_err(SamplingFailure::RecoveryApplication)?;
+        }
+        Ok(())
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 #[allow(deprecated)]
 #[instrument(level = "trace",
@@ -1756,15 +1807,7 @@ async fn run_sampling_request(
     let mut initial_input = Some(input);
     let mut notify_messages = Vec::new();
     let mut executed_tool_calls_by_output = HashMap::new();
-    loop {
-        // Running code-mode cells can request review while this response is in flight.
-        // Keep the latest received ID until response.created replaces it.
-        let first_attempt = initial_input.is_some();
-        let history = if let Some(input) = initial_input.take() {
-            input
-        } else {
-            sess.clone_history().await
-        };
+    let mut prepare_attempt = async |history: crate::context_manager::ContextManager| {
         let input_item_count = history.raw_items().len();
         let mut prompt_input = history
             .for_prompt(
@@ -1775,26 +1818,43 @@ async fn run_sampling_request(
         sess.services
             .executed_tool_calls
             .attach_to_prompt(&mut prompt_input, &mut executed_tool_calls_by_output);
-        let post_compact_recovery = sess
+        let recovery = sess
             .prepare_post_compact_recovery(turn_context.as_ref(), &mut prompt_input)
             .await?;
-        let mut prompt = build_prompt(
-            prompt_input,
-            step_context.as_ref(),
-            base_instructions.clone(),
-            incremental_tools,
-        );
+        CodexResult::Ok(SamplingAttempt {
+            prompt: build_prompt(
+                prompt_input,
+                step_context.as_ref(),
+                base_instructions.clone(),
+                incremental_tools,
+            ),
+            acceptance: SamplingAcceptance {
+                input_item_count,
+                recovery,
+            },
+        })
+    };
+    loop {
+        // Running code-mode cells can request review while this response is in flight.
+        // Keep the latest received ID until response.created replaces it.
+        let first_attempt = initial_input.is_some();
+        let history = if let Some(input) = initial_input.take() {
+            input
+        } else {
+            sess.clone_history().await
+        };
+        let mut attempt = prepare_attempt(history).await?;
         let responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
         // Merge-safety anchor: notification extraction reads only user input, never transient assistant/developer recovery carriers.
         if first_attempt && turn_context.config.notify.is_some() {
-            notify_messages = legacy_notify_input_messages(&prompt.input);
+            notify_messages = legacy_notify_input_messages(&attempt.prompt.input);
         }
         let _native_search = crate::model_search::SearchOwner::reserve_server_fallback(
             &step_context.extension_data,
             &sess.services.thread_extension_data,
-            &mut prompt.tools,
+            &mut attempt.prompt.tools,
         );
         let mut draining_for_mailbox = false;
         let sampling_result = try_run_sampling_request(
@@ -1805,9 +1865,7 @@ async fn run_sampling_request(
             client_session,
             &responses_metadata,
             Arc::clone(&turn_diff_tracker),
-            prompt,
-            post_compact_recovery.as_ref(),
-            input_item_count,
+            attempt,
             cancellation_token.child_token(),
             &sampling_input,
             &mut draining_for_mailbox,
@@ -2313,9 +2371,7 @@ async fn try_run_sampling_request(
     client_session: &mut ModelClientSession,
     responses_metadata: &CodexResponsesMetadata,
     turn_diff_tracker: SharedTurnDiffTracker,
-    prompt: Prompt,
-    post_compact_recovery: Option<&PostCompactRecoveryIdentity>,
-    input_item_count: usize,
+    attempt: SamplingAttempt,
     cancellation_token: CancellationToken,
     sampling_input: &SamplingInput,
     draining_for_mailbox: &mut bool,
@@ -2417,6 +2473,7 @@ async fn try_run_sampling_request(
     let mut response_completed = false;
     let mut request_token_usage = None;
     let mut includes_reasoning = step_context.settings.model_info.use_responses_lite;
+    let SamplingAttempt { prompt, acceptance } = attempt;
     // Merge-safety anchor: a steer skips an unopened request, but cannot cancel an in-progress setup and bypass its HTTP retry deadline.
     let stream = if human_input.is_cancelled() {
         None
@@ -2481,7 +2538,6 @@ async fn try_run_sampling_request(
     let mut human_drain = None;
     let mut should_emit_turn_diff = false;
     let mut should_emit_token_count = false;
-    let mut post_compact_recovery_application_error = None;
     const MAX_ANALYTICS_TOOL_CALL_IDS_PER_RESPONSE: usize = 256;
     let mut analytics_tool_call_ids = Vec::new();
     let reasoning_effort = step_context
@@ -2498,7 +2554,7 @@ async fn try_run_sampling_request(
     let defer_streamed_turn_items_for_contributors =
         !sess.services.extensions.turn_item_contributors().is_empty();
     let receiving_span = trace_span!("receiving_stream");
-    let outcome: CodexResult<SamplingRequestResult> = loop {
+    let outcome: Result<SamplingRequestResult, SamplingFailure> = loop {
         if human_drain.is_none() && started_items.is_empty() && human_input.is_cancelled() {
             needs_follow_up = true;
             human_drain = Some(if *draining_for_mailbox {
@@ -2570,14 +2626,14 @@ async fn try_run_sampling_request(
                     last_agent_message,
                 });
             }
-            Err(_) => break Err(CodexErr::TurnAborted),
+            Err(_) => break Err(SamplingFailure::Request(CodexErr::TurnAborted)),
         };
 
         if cancellation_token.is_cancelled()
             && !matches!(event.as_ref(), Some(MappedResponseEvent::Event(Err(err)))
                 if matches!(err.details(), CodexErrorDetails::ResponseIncomplete(_)))
         {
-            break Err(CodexErr::TurnAborted);
+            break Err(SamplingFailure::Request(CodexErr::TurnAborted));
         }
 
         if event.is_none() && matches!(human_drain, Some(HumanDrain::MapperStopped)) {
@@ -2615,7 +2671,7 @@ async fn try_run_sampling_request(
                     .await;
                     should_emit_token_count |= incomplete.token_usage.is_some();
                 }
-                break Err(err);
+                break Err(SamplingFailure::Request(err));
             }
         };
 
@@ -2731,7 +2787,7 @@ async fn try_run_sampling_request(
                         .await
                     {
                         Ok(output_result) => output_result,
-                        Err(err) => break Err(err),
+                        Err(err) => break Err(SamplingFailure::Request(err)),
                     };
                 if let Some(tool_future) = output_result.tool_future {
                     in_flight.push_back(tool_future);
@@ -2909,38 +2965,20 @@ async fn try_run_sampling_request(
                     usage_metadata.as_ref(),
                 )
                 .await;
-                let budget_result = sess
-                    .record_token_usage_info(
-                        &turn_context,
-                        &step_context.settings,
-                        token_usage.as_ref(),
-                        super::TokenUsageContext::Sampling {
-                            includes_reasoning,
-                            input_item_count,
-                        },
-                    )
-                    .await;
                 should_emit_token_count = true;
                 should_emit_turn_diff = true;
-                if let Err(err) = budget_result {
-                    break Err(err);
-                }
-                // Merge-safety anchor: acknowledge recovery only after a genuine response.completed passes accounting; preserve durable-proof failure through tool draining and cancellation.
-                if !interrupted
-                    && let Some(recovery) = post_compact_recovery
-                    && let Err(err) = sess
-                        .record_post_compact_recovery_sampling_success_for_task(
-                            recovery,
-                            &turn_context,
-                            &cancellation_token,
-                        )
-                        .await
+                if let Err(failure) = acceptance
+                    .accept_completed(
+                        &sess,
+                        &step_context,
+                        token_usage.as_ref(),
+                        includes_reasoning,
+                        interrupted,
+                        &cancellation_token,
+                    )
+                    .await
                 {
-                    post_compact_recovery_application_error = Some(err);
-                    break Ok(SamplingRequestResult {
-                        needs_follow_up,
-                        last_agent_message,
-                    });
+                    break Err(failure);
                 }
                 if let Some(false) = end_turn {
                     needs_follow_up = true;
@@ -3086,7 +3124,9 @@ async fn try_run_sampling_request(
     if let Some(finish_post_request) = finish_post_request {
         let (status, error) = match (response_completed, &outcome) {
             (true, _) => (ModelRequestStatus::Completed, None),
-            (false, Err(error)) if !matches!(error.details(), CodexErrorDetails::TurnAborted) => {
+            (false, Err(SamplingFailure::Request(error)))
+                if !matches!(error.details(), CodexErrorDetails::TurnAborted) =>
+            {
                 (ModelRequestStatus::Failed, Some(error.to_string()))
             }
             _ => (ModelRequestStatus::Cancelled, None),
@@ -3117,9 +3157,16 @@ async fn try_run_sampling_request(
         drain_in_flight(&mut in_flight, sess.clone(), &step_context).await
     };
 
-    if post_compact_recovery_application_error.is_none() {
-        drain_result?;
-    }
+    let outcome = match outcome {
+        Err(SamplingFailure::RecoveryApplication(error)) => {
+            // Completion accounted for usage before attempting the proof.
+            sess.send_token_count_event(&turn_context).await;
+            return Err(error);
+        }
+        Err(SamplingFailure::Request(error)) => Err(error),
+        Ok(output) => Ok(output),
+    };
+    drain_result?;
 
     if should_emit_token_count {
         // A tool call such as request_user_input can intentionally pause the turn. Emit token
@@ -3127,10 +3174,6 @@ async fn try_run_sampling_request(
         // turn is waiting on the user. This also needs to happen before returning cancellation so
         // token usage already recorded from the completed response is still persisted.
         sess.send_token_count_event(&turn_context).await;
-    }
-
-    if let Some(error) = post_compact_recovery_application_error {
-        return Err(error);
     }
 
     if cancellation_token.is_cancelled() {
