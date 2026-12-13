@@ -161,6 +161,7 @@ impl AppServerSession {
             .map(|window| ThreadResumeHistoryWindow::Resolved { window })
     }
 
+    #[cfg(test)]
     pub(crate) async fn resume_thread(
         &mut self,
         local_settings: &crate::local_settings::LocalSettings,
