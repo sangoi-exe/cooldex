@@ -242,12 +242,20 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
                 added["type"] = json!("response.output_item.added");
                 events.push(added);
             }
+            // Only the reasoning completion omits its ID; the overlapping tool keeps its own.
+            let mut buffered =
+                responses::ev_reasoning_item("buffered", &["Already completed"], &[]);
+            buffered["item"]
+                .as_object_mut()
+                .expect("reasoning item")
+                .remove("id");
             events.extend(vec![
                 responses::ev_reasoning_item_added("buffered", &[]),
-                responses::ev_reasoning_item("buffered", &["Already completed"], &[]),
+                buffered,
                 call,
                 responses::ev_reasoning_item_added("discarded", &[]),
                 responses::ev_reasoning_summary_text_delta("Unfinished reasoning"),
+                responses::ev_reasoning_text_delta("Unfinished reasoning text"),
                 json!({"type": "response.output_item.interrupted", "item_id": "discarded", "output_index": 3}),
                 completed,
             ]);
@@ -284,15 +292,17 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
         None
     };
     let test = start_mailbox_preemption(&server, release).await?;
+    // Merge-safety anchor: the steering barrier consumes the buffered completion before the final wait.
+    let mut drain = DrainEvents::default();
     if let Some(release_drain) = release_drain {
         server
             .wait_for_request(/*connection_index*/ 0, /*request_index*/ 2)
             .await;
         // This completed reasoning follows the call announcement, proving the call was admitted before steering.
-        wait_for_event(
-            &test.codex,
-            |event| matches!(event, EventMsg::ItemCompleted(item) if item.item.id() == "buffered"),
-        )
+        wait_for_event(&test.codex, |event| {
+            drain.observe(event);
+            matches!(event, EventMsg::ItemCompleted(item) if item.item.id() == "buffered")
+        })
         .await;
         let steering = "Use both worker updates.";
         let submission = test
@@ -305,10 +315,7 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
             tokio::time::timeout(
                 std::time::Duration::from_secs(1),
                 wait_for_event(&test.codex, |event| {
-                    assert!(
-                        !matches!(event, EventMsg::Error(_) | EventMsg::StreamError(_)),
-                        "{event:?}"
-                    );
+                    drain.observe(event);
                     matches!(event, EventMsg::UserMessage(_))
                 }),
             )
@@ -318,7 +325,18 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
         );
         release_drain.send(()).expect("release mailbox drain");
     }
-    finish_mailbox_preemption(test).await?;
+    drain.finish(test).await?;
+    if matches!(
+        scenario,
+        MailboxDrain::BufferedItems | MailboxDrain::UserSteering
+    ) {
+        let buffered = drain
+            .completed
+            .iter()
+            .filter(|id| *id == "buffered")
+            .count();
+        assert_eq!(buffered, 1);
+    }
 
     let connections = server.connections();
     let requests = &connections[0];
@@ -417,7 +435,7 @@ async fn mailbox_preemption_recovers_from_disconnect(
     .await;
     let release = server.gate_response_event(&boundary);
     let test = start_mailbox_preemption(&server, release).await?;
-    finish_mailbox_preemption(test).await?;
+    DrainEvents::default().finish(test).await?;
 
     // The first request after reconnect must include mail, rather than retry without it.
     let connections = server.connections();
@@ -605,10 +623,14 @@ async fn start_mailbox_preemption(
     Ok(test)
 }
 
-async fn finish_mailbox_preemption(test: TestCodex) -> anyhow::Result<()> {
-    let mut started_items = Vec::new();
-    let mut completed_items = Vec::new();
-    wait_for_event(&test.codex, |event| {
+#[derive(Default)]
+struct DrainEvents {
+    started: Vec<String>,
+    completed: Vec<String>,
+}
+
+impl DrainEvents {
+    fn observe(&mut self, event: &EventMsg) {
         assert!(
             !matches!(event, EventMsg::Error(_) | EventMsg::StreamError(_)),
             "{event:?}"
@@ -618,17 +640,24 @@ async fn finish_mailbox_preemption(test: TestCodex) -> anyhow::Result<()> {
             "buffered tool must not run"
         );
         match event {
-            EventMsg::ItemStarted(item) => started_items.push(item.item.id()),
-            EventMsg::ItemCompleted(item) => completed_items.push(item.item.id()),
+            EventMsg::ItemStarted(item) => self.started.push(item.item.id()),
+            EventMsg::ItemCompleted(item) => self.completed.push(item.item.id()),
             EventMsg::ReasoningContentDelta(delta) => assert_ne!(delta.item_id, "discarded"),
+            EventMsg::ReasoningRawContentDelta(delta) => assert_ne!(delta.item_id, "discarded"),
             _ => {}
         }
-        matches!(event, EventMsg::TurnComplete(_))
-    })
-    .await;
-    // The boundary's start was consumed above. Every newly exposed item must finish.
-    completed_items.retain(|id| id != "boundary");
-    assert_eq!(started_items, completed_items);
-    test.codex.shutdown_and_wait().await?;
-    Ok(())
+    }
+
+    async fn finish(&mut self, test: TestCodex) -> anyhow::Result<()> {
+        wait_for_event(&test.codex, |event| {
+            self.observe(event);
+            matches!(event, EventMsg::TurnComplete(_))
+        })
+        .await;
+        // The boundary's start was consumed above. Every newly exposed item must finish.
+        self.completed.retain(|id| id != "boundary");
+        assert_eq!(self.started, self.completed);
+        test.codex.shutdown_and_wait().await?;
+        Ok(())
+    }
 }
