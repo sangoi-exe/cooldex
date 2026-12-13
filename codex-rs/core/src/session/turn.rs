@@ -2347,6 +2347,13 @@ enum ResponseDrain {
 }
 
 impl ResponseDrain {
+    // Merge-safety anchor: stop new upstream reads, but keep receiving through
+    // sender closure so preemption cannot discard an already-mapped error or usage.
+    fn stop_mapper(&mut self, stream: &ResponseStream) {
+        stream.consumer_dropped.cancel();
+        *self = Self::MapperStopped;
+    }
+
     // Merge-safety anchor: the first interrupt consumes the sender, not the obligation to
     // read the terminal event. A later steer or mailbox cutoff joins the same Lite drain.
     fn request_lite(&mut self, stream: &mut ResponseStream) -> bool {
@@ -2565,9 +2572,7 @@ async fn try_run_sampling_request(
             if !step_context.settings.model_info.use_responses_lite
                 || !drain.request_lite(&mut stream)
             {
-                // Stop the mapper before its next upstream read, then drain already-observed events through sender closure.
-                stream.consumer_dropped.cancel();
-                drain = ResponseDrain::MapperStopped;
+                drain.stop_mapper(&stream);
             }
         }
         let handle_responses = trace_span!(
@@ -2610,19 +2615,14 @@ async fn try_run_sampling_request(
         let event = match event {
             Ok(Ok(event)) => event,
             Ok(Err(_)) => {
-                if stream.interrupt.is_some() {
-                    if step_context.settings.model_info.use_responses_lite {
-                        drain.request_lite(&mut stream);
-                    }
-                    // Drain the response normally before reusing its connection and history.
-                    needs_follow_up = true;
-                    continue;
+                needs_follow_up = true;
+                if stream.interrupt.is_none() {
+                    drain.stop_mapper(&stream);
+                } else if step_context.settings.model_info.use_responses_lite {
+                    drain.request_lite(&mut stream);
                 }
-                // TODO: Reconcile any response item already being presented to the client.
-                break Ok(SamplingRequestResult {
-                    needs_follow_up: true,
-                    last_agent_message,
-                });
+                // A full WebSocket drains normally before reusing its connection and history.
+                continue;
             }
             Err(_) => break Err(SamplingFailure::Request(CodexErr::TurnAborted)),
         };

@@ -48,7 +48,7 @@ pub(super) async fn admit(
         .map_err(|_| CodexErr::new(CodexErrorDetails::TurnAborted))??;
 
     // Merge-safety anchor: only the matching installed task accepts the host permit and
-    // releases its pending input. A finishing task stays installed for terminal delivery only.
+    // releases its pending input. A finishing task retains the active-turn slot for terminal delivery only.
     // A cancelled/replaced task must never install its permit into a newer task,
     // even if recovery reused the turn ID.
     let mut active = session.active_turn.lock().await;
