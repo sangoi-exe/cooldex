@@ -14,10 +14,10 @@ use serde::Deserialize;
 use serde::Serialize;
 use std::collections::VecDeque;
 use std::sync::Arc;
+use std::sync::Weak;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
-use tokio_util::task::AbortOnDropHandle;
 
 /// Per-input metadata, including steers within another turn.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,6 +104,14 @@ impl TurnInput {
         }
     }
 
+    fn is_human_input(&self) -> bool {
+        matches!(self, Self::UserInput { metadata, .. } if metadata.origin.is_user())
+    }
+
+    fn is_other_preempting_input(&self) -> bool {
+        matches!(self, Self::UserInput { metadata, .. } if !metadata.origin.is_user() && metadata.input_source != Some(TurnInputSource::AsyncQuestionAnswer))
+    }
+
     fn wait_activity(&self) -> InputQueueActivity {
         match self {
             Self::InterAgentCommunication(_)
@@ -124,6 +132,14 @@ pub(crate) struct TurnInputQueue {
     items: Vec<TurnInput>,
     /// Activity from notifying writes. Passive response items do not wake a wait.
     notified_activity: Option<InputQueueActivity>,
+    sampling: Weak<SamplingInput>,
+}
+
+#[derive(Default)]
+pub(super) struct SamplingInput {
+    pub(super) human: CancellationToken,
+    pub(super) other_preempt: CancellationToken,
+    step_preempt: Option<CancellationToken>,
 }
 
 /// Session-scoped pending input storage and active-turn mailbox delivery coordination.
@@ -330,53 +346,25 @@ impl InputQueue {
         let active_turn = active_turn.lock().await;
         let active_turn = active_turn.as_ref()?;
         (active_turn
-            .task
-            .as_ref()
+            .task()
             .is_some_and(|task| task.turn_context.sub_id == sub_id))
         .then(|| Arc::clone(&active_turn.turn_state))
     }
 
-    /// Wake the action-boundary scheduler for human input and retain the existing preemption signal for code-mode waits and non-human heartbeat input.
-    pub(crate) async fn watch_user_input(
+    pub(super) async fn bind_sampling_input(
         &self,
         active_turn: &Mutex<Option<ActiveTurn>>,
         sub_id: &str,
-        human_input: CancellationToken,
-        preempt: Option<CancellationToken>,
-        other_preempt: CancellationToken,
-    ) -> Option<AbortOnDropHandle<()>> {
-        let turn_state = self.turn_state_for_sub_id(active_turn, sub_id).await?;
-        // Subscribe before inspecting the queue so an arrival cannot be missed.
-        let mut activity = self.activity_tx.subscribe();
-        Some(AbortOnDropHandle::new(tokio::spawn(async move {
-            loop {
-                let (has_human, has_other_preempt) = {
-                    let state = turn_state.lock().await;
-                    (
-                        state.pending_input.has_human_input(),
-                        state.pending_input.has_other_preempting_input(),
-                    )
-                };
-                // Merge-safety anchor: human inputs share the FIFO and wake a safe action boundary, not an in-progress provider item.
-                if has_human {
-                    human_input.cancel();
-                    if let Some(preempt) = &preempt {
-                        preempt.cancel();
-                    }
-                }
-                if has_other_preempt && let Some(preempt) = &preempt {
-                    preempt.cancel();
-                    other_preempt.cancel();
-                }
-                if human_input.is_cancelled() && (preempt.is_none() || other_preempt.is_cancelled())
-                {
-                    return;
-                }
-                if activity.changed().await.is_err() {
-                    return;
-                }
-            }
-        })))
+        step_preempt: Option<CancellationToken>,
+    ) -> Arc<SamplingInput> {
+        let sampling = Arc::new(SamplingInput {
+            step_preempt,
+            ..Default::default()
+        });
+        if let Some(state) = self.turn_state_for_sub_id(active_turn, sub_id).await {
+            state.lock().await.pending_input.bind_sampling(&sampling);
+        }
+        sampling
     }
 
     /// Clear any pending waiters and input buffered for the current turn.
@@ -446,7 +434,10 @@ impl InputQueue {
             let mut turn_state = turn_state.lock().await;
             turn_state.pending_input.notified_activity =
                 turn_state.pending_input.notified_activity.max(activity);
-            turn_state.pending_input.items.extend(input);
+            let queue = &mut turn_state.pending_input;
+            let first_new = queue.items.len();
+            queue.items.extend(input);
+            queue.signal_sampling(&queue.items[first_new..]);
             if !queue_only_mail {
                 turn_state.accept_mailbox_delivery_for_current_turn();
             }
@@ -485,8 +476,7 @@ impl InputQueue {
             match active_turn.as_ref() {
                 Some(turn) => {
                     let active_turn_metadata = turn
-                        .task
-                        .as_ref()
+                        .task()
                         .map(|task| Arc::clone(&task.turn_context.turn_metadata_state));
                     let mut turn_state = turn.turn_state.lock().await;
                     let accepts_mailbox_delivery =
@@ -565,16 +555,32 @@ impl InputQueue {
 }
 
 impl TurnInputQueue {
-    fn has_human_input(&self) -> bool {
-        self.items.iter().any(|input| {
-            matches!(input, TurnInput::UserInput { metadata, .. } if metadata.origin.is_user())
-        })
+    // Merge-safety anchor: register and signal under the queue lock. A drain detaches the batch; dropping the request retires its signals without an async cleanup.
+    fn bind_sampling(&mut self, sampling: &Arc<SamplingInput>) {
+        self.sampling = Arc::downgrade(sampling);
+        self.signal_sampling(&self.items);
     }
 
-    fn has_other_preempting_input(&self) -> bool {
-        self.items.iter().any(|input| {
-            matches!(input, TurnInput::UserInput { metadata, .. } if !metadata.origin.is_user() && metadata.input_source != Some(TurnInputSource::AsyncQuestionAnswer))
-        })
+    fn signal_sampling(&self, input: &[TurnInput]) {
+        let Some(sampling) = self.sampling.upgrade() else {
+            return;
+        };
+        if input.iter().any(TurnInput::is_human_input) {
+            sampling.human.cancel();
+            if let Some(preempt) = &sampling.step_preempt {
+                preempt.cancel();
+            }
+        }
+        if let Some(preempt) = &sampling.step_preempt
+            && input.iter().any(TurnInput::is_other_preempting_input)
+        {
+            preempt.cancel();
+            sampling.other_preempt.cancel();
+        }
+    }
+
+    fn has_human_input(&self) -> bool {
+        self.items.iter().any(TurnInput::is_human_input)
     }
 
     pub(crate) fn is_empty(&self) -> bool {
@@ -704,6 +710,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn sampling_signals_cover_pending_and_new_input_but_not_a_later_batch() {
+        let queue = InputQueue::new();
+        let state = Mutex::new(TurnState::default());
+        let answer = TurnInput::UserInput {
+            content: Vec::new(),
+            client_id: None,
+            metadata: UserInputMetadata {
+                input_source: Some(TurnInputSource::AsyncQuestionAnswer),
+                ..Default::default()
+            },
+        };
+        let heartbeat = TurnInput::UserInput {
+            content: Vec::new(),
+            client_id: None,
+            metadata: UserInputMetadata {
+                origin: codex_history::UserInputOrigin::Heartbeat,
+                ..Default::default()
+            },
+        };
+        queue
+            .extend_pending_input_and_notify_for_turn_state(&state, vec![answer])
+            .await;
+        let step = CancellationToken::new();
+        let first = Arc::new(SamplingInput {
+            step_preempt: Some(step.clone()),
+            ..Default::default()
+        });
+        state.lock().await.pending_input.bind_sampling(&first);
+        assert!(first.human.is_cancelled());
+        assert!(step.is_cancelled());
+        assert!(!first.other_preempt.is_cancelled());
+
+        queue.take_pending_input_for_turn_state(&state).await;
+        queue
+            .extend_pending_input_and_notify_for_turn_state(&state, vec![heartbeat.clone()])
+            .await;
+        assert!(!first.other_preempt.is_cancelled());
+        let ungated = Arc::new(SamplingInput::default());
+        state.lock().await.pending_input.bind_sampling(&ungated);
+        assert!(!ungated.other_preempt.is_cancelled());
+
+        queue.take_pending_input_for_turn_state(&state).await;
+        let next = Arc::new(SamplingInput {
+            step_preempt: Some(CancellationToken::new()),
+            ..Default::default()
+        });
+        state.lock().await.pending_input.bind_sampling(&next);
+        assert!(!next.other_preempt.is_cancelled());
+        queue
+            .extend_pending_input_and_notify_for_turn_state(&state, vec![heartbeat])
+            .await;
+        assert!(next.other_preempt.is_cancelled());
+        assert!(!next.human.is_cancelled());
+    }
+
+    #[tokio::test]
     async fn async_answer_and_manual_steer_remain_in_the_human_fifo() {
         let input_queue = InputQueue::new();
         let turn_state = Mutex::new(TurnState::default());
@@ -728,7 +790,13 @@ mod tests {
         {
             let state = turn_state.lock().await;
             assert!(state.pending_input.has_human_input());
-            assert!(!state.pending_input.has_other_preempting_input());
+            assert!(
+                !state
+                    .pending_input
+                    .items
+                    .iter()
+                    .any(TurnInput::is_other_preempting_input)
+            );
         }
 
         let steer = user_input(None);
@@ -766,7 +834,7 @@ mod tests {
             ..Default::default()
         };
         assert!(!queue.has_human_input());
-        assert!(queue.has_other_preempting_input());
+        assert!(queue.items.iter().any(TurnInput::is_other_preempting_input));
     }
 
     #[tokio::test]

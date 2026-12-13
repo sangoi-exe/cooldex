@@ -3272,7 +3272,7 @@ impl Session {
         let active = self.active_turn.lock().await;
         active
             .as_ref()
-            .and_then(|turn| turn.task.as_ref())
+            .and_then(|turn| turn.task())
             .filter(|task| task.turn_context.sub_id == sub_id)
             .map(|task| Arc::clone(&task.turn_context))
     }
@@ -3281,7 +3281,7 @@ impl Session {
         &self,
     ) -> Option<(Arc<TurnContext>, CancellationToken)> {
         let active = self.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         Some((
             Arc::clone(&task.turn_context),
             task.cancellation_token.child_token(),
@@ -3482,7 +3482,7 @@ impl Session {
             if let Some(binding) = turn_binding
                 && active
                     .as_ref()
-                    .and_then(|turn| turn.task.as_ref())
+                    .and_then(|turn| turn.task())
                     .is_none_or(|task| {
                         binding == NetworkApprovalTurn::Originating
                             && task.turn_context.sub_id != turn_context.sub_id
@@ -3938,7 +3938,7 @@ impl Session {
     )> {
         let active = self.active_turn.lock().await;
         let active = active.as_ref()?;
-        let task = active.task.as_ref()?;
+        let task = active.task()?;
         let turn_context = Arc::clone(&task.turn_context);
         let settings = turn_context.next_step_settings.load_full();
         let environments = self.services.turn_environments.snapshot_now();
@@ -3982,7 +3982,7 @@ impl Session {
         let active = self.active_turn.lock().await;
         let turn = active.as_ref()?;
         // A live Cancel interrupts the turn servicing the prompt, which can differ from its origin.
-        let turn_id = turn.task.as_ref().map(|task| &task.turn_context.sub_id);
+        let turn_id = turn.task().map(|task| &task.turn_context.sub_id);
         let pending = turn
             .turn_state
             .lock()
@@ -4348,8 +4348,7 @@ impl Session {
             let active_turn = self.active_turn.lock().await;
             active_turn.as_ref().and_then(|active_turn| {
                 active_turn
-                    .task
-                    .as_ref()
+                    .task()
                     .filter(|task| task.turn_context.sub_id == step_context.turn.sub_id)
                     .map(|_| Arc::clone(&active_turn.turn_state))
             })

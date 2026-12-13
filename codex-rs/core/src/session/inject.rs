@@ -48,7 +48,7 @@ impl Session {
         let active_turn = self.active_turn.lock().await;
         let Some(active_turn) = active_turn
             .as_ref()
-            .filter(|turn| turn.task.is_some() && turn.finishing.is_none())
+            .filter(|turn| turn.installed_task().is_some())
         else {
             return Err(input);
         };
@@ -79,7 +79,7 @@ impl Session {
         let active_turn = self.active_turn.lock().await;
         let Some(active_turn) = active_turn
             .as_ref()
-            .filter(|turn| turn.task.is_some() && turn.finishing.is_none())
+            .filter(|turn| turn.installed_task().is_some())
         else {
             return Err(input);
         };
@@ -115,31 +115,24 @@ impl Session {
             .collect::<Vec<_>>();
         loop {
             let active_turn = self.active_turn.lock().await;
-            let Some(turn) = active_turn.as_ref() else {
-                self.record_annotated_conversation_items(
-                    turn_context,
-                    turn_context.model_info(),
-                    items,
-                )
-                .await;
-                return;
-            };
-            let Some(task) = turn.task.as_ref() else {
-                self.record_annotated_conversation_items(
-                    turn_context,
-                    turn_context.model_info(),
-                    items,
-                )
-                .await;
-                return;
-            };
-            if turn.finishing.is_some() {
-                let mut done = Box::pin(Arc::clone(&task.done).notified_owned());
-                let _ = done.as_mut().enable();
+            if let Some(task) = active_turn.as_ref().and_then(|turn| turn.finishing_task()) {
+                let done = task.subscribe_done();
                 drop(active_turn);
                 done.await;
                 continue;
             }
+            let Some(turn) = active_turn
+                .as_ref()
+                .filter(|turn| turn.installed_task().is_some())
+            else {
+                self.record_annotated_conversation_items(
+                    turn_context,
+                    turn_context.model_info(),
+                    items,
+                )
+                .await;
+                return;
+            };
             let turn_state = Arc::clone(&turn.turn_state);
             self.input_queue
                 .extend_pending_input_and_notify_for_turn_state(
@@ -336,7 +329,7 @@ impl Session {
             .lock()
             .await
             .as_ref()
-            .and_then(|turn| turn.finishing.clone());
+            .and_then(|turn| turn.recording_complete());
         if let Some(finishing) = finishing {
             finishing.cancelled().await;
         }

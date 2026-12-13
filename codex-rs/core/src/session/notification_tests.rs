@@ -51,7 +51,7 @@ async fn task_finish_preserves_notification_budget_and_queued_user_input() {
     let (turn_state, cancellation_token, mut done) = {
         let active = session.active_turn.lock().await;
         let active_turn = active.as_ref().expect("active turn");
-        let task = active_turn.task.as_ref().expect("running task");
+        let task = active_turn.task().expect("running task");
         let mut done = Box::pin(Arc::clone(&task.done).notified_owned());
         let _ = done.as_mut().enable();
         (
@@ -70,7 +70,7 @@ async fn task_finish_preserves_notification_budget_and_queued_user_input() {
             .await
             .as_ref()
             .expect("turn remains active while final recording is blocked")
-            .finishing
+            .finishing_task()
             .is_none()
         {
             tokio::task::yield_now().await;

@@ -145,7 +145,7 @@ impl Session {
         let target = {
             let active = self.active_turn.lock().await;
             active.as_ref().and_then(|active| {
-                active.task.as_ref().and_then(|task| {
+                active.task().and_then(|task| {
                     (task.turn_context.sub_id == turn_id && !task.cancellation_token.is_cancelled())
                         .then(|| {
                             (
@@ -203,7 +203,7 @@ impl Session {
 
         // Confirm the task we originally targeted is still running.
         let active = self.active_turn.lock().await;
-        let Some(task) = active.as_ref().and_then(|active| active.task.as_ref()) else {
+        let Some(task) = active.as_ref().and_then(|active| active.task()) else {
             return TurnSettingsUpdateOutcome::TargetUnavailable;
         };
         // A later task may reuse the same context and turn ID. `done` is a completion signal

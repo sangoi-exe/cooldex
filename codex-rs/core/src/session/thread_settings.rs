@@ -91,7 +91,7 @@ pub(super) async fn update(
     // Merge-safety anchor: retained finishing tasks have no interrupted work to continue; only genuinely running tasks preserve recovery lineage through standalone settings updates.
     if active_turn
         .as_ref()
-        .is_none_or(|active_turn| active_turn.task.is_none() || active_turn.finishing.is_some())
+        .is_none_or(|active_turn| active_turn.installed_task().is_none())
     {
         session.state.lock().await.last_started_turn_id = None;
     }

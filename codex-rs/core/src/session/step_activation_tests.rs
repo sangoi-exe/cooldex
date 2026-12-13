@@ -625,7 +625,7 @@ async fn submitted_sparse_updates_preserve_captured_steps_and_ordering() {
         Arc::clone(
             &active
                 .as_ref()
-                .and_then(|turn| turn.task.as_ref())
+                .and_then(|turn| turn.task())
                 .expect("active task")
                 .done,
         )
@@ -711,7 +711,7 @@ async fn delayed_activation_does_not_retarget_a_task(change: TaskChangeDuringLoo
         let active = session.active_turn.lock().await;
         let task = active
             .as_ref()
-            .and_then(|turn| turn.task.as_ref())
+            .and_then(|turn| turn.task())
             .expect("active task");
         (task.cancellation_token.clone(), Arc::clone(&task.done))
     };

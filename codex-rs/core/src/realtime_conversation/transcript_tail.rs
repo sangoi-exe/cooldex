@@ -26,7 +26,7 @@ pub(super) async fn record(session: &Session, text: String) -> std::io::Result<(
     let active = session.active_turn.lock().await;
     let running_turn = active
         .as_ref()
-        .and_then(|turn| turn.task.as_ref())
+        .and_then(|turn| turn.task())
         .map(|task| Arc::clone(&task.turn_context));
     let recording_turn = running_turn.is_none();
     let turn = running_turn.unwrap_or(recording_context);

@@ -59,7 +59,6 @@ use serde_json::Value;
 use tokio::sync::Mutex;
 use tracing::instrument;
 
-use crate::codex_thread::TryStartTurnIfIdleRejectionReason;
 use crate::context::ContextualUserFragment;
 use crate::context::HookAdditionalContext;
 use crate::environment_selection::TurnEnvironmentSnapshot;
@@ -770,41 +769,23 @@ pub(crate) async fn record_pending_input(
         } => {
             // Merge-safety anchor: prompt telemetry can contain full text, so emit it once for each selected user input before the durable admission branch can return.
             turn_context.session_telemetry.user_prompt(&content);
-            let awaiting_admission = client_id.as_deref().is_some_and(|client_id| {
-                sess.pending_user_message_admissions
-                    .contains_client_id(client_id)
-            });
-            let mut active = sess.active_turn.lock().await;
-            let input_persisted = active
-                .as_mut()
-                .filter(|active_turn| {
-                    active_turn
-                        .task
-                        .as_ref()
-                        .is_some_and(|task| Arc::ptr_eq(&task.turn_context, turn_context))
-                })
-                .and_then(|active_turn| active_turn.input_persisted.take());
-            if awaiting_admission || input_persisted.is_some() {
+            if let Some(client_id) = client_id
+                .as_deref()
+                .filter(|id| sess.pending_user_message_admissions.contains_client_id(id))
+            {
+                let _active = sess.active_turn.lock().await;
                 sess.record_user_prompt_and_emit_turn_item(
                     turn_context.as_ref(),
                     model_info,
                     content.as_slice(),
-                    client_id.clone(),
+                    Some(client_id.to_owned()),
                     metadata,
                     persist_context,
                 )
                 .await;
                 record_additional_contexts(sess, turn_context, additional_contexts).await;
-                match sess.flush_rollout().await {
-                    Ok(()) => {
-                        if awaiting_admission && let Some(client_id) = client_id.as_deref() {
-                            sess.pending_user_message_admissions
-                                .complete_persistence(client_id, Ok(()));
-                        }
-                        if let Some(sender) = input_persisted {
-                            let _ = sender.send(Ok(()));
-                        }
-                    }
+                let result = match sess.flush_rollout().await {
+                    Ok(()) => Ok(()),
                     Err(error) => {
                         let error = codex_protocol::error::CodexErr::from(error);
                         sess.send_event(
@@ -812,22 +793,13 @@ pub(crate) async fn record_pending_input(
                             EventMsg::Error(error.to_error_event(/*message_prefix*/ None)),
                         )
                         .await;
-                        if awaiting_admission && let Some(client_id) = client_id.as_deref() {
-                            sess.pending_user_message_admissions.complete_persistence(
-                                client_id,
-                                Err(UserMessageAdmissionError::PersistenceFailed(error)),
-                            );
-                        }
-                        if let Some(sender) = input_persisted {
-                            let _ = sender
-                                .send(Err(TryStartTurnIfIdleRejectionReason::PersistenceFailed));
-                        }
-                        return;
+                        Err(UserMessageAdmissionError::PersistenceFailed(error))
                     }
-                }
+                };
+                sess.pending_user_message_admissions
+                    .complete_persistence(client_id, result);
                 return;
             }
-            drop(active);
             sess.record_user_prompt_and_emit_turn_item(
                 turn_context.as_ref(),
                 model_info,
@@ -873,32 +845,14 @@ pub(crate) async fn record_pending_input(
     record_additional_contexts(sess, turn_context, additional_contexts).await;
 }
 
-pub(crate) async fn reject_pending_input(
-    sess: &Arc<Session>,
-    turn_context: &Arc<TurnContext>,
-    pending_input: &TurnInput,
-) {
-    let TurnInput::UserInput { client_id, .. } = pending_input else {
-        return;
-    };
-    if let Some(client_id) = client_id.as_deref() {
+pub(crate) fn reject_pending_input(sess: &Session, pending_input: &TurnInput) {
+    if let TurnInput::UserInput {
+        client_id: Some(client_id),
+        ..
+    } = pending_input
+    {
         sess.pending_user_message_admissions
             .complete_persistence(client_id, Err(UserMessageAdmissionError::RejectedByHook));
-    }
-    let input_persisted = {
-        let mut active = sess.active_turn.lock().await;
-        active
-            .as_mut()
-            .filter(|active_turn| {
-                active_turn
-                    .task
-                    .as_ref()
-                    .is_some_and(|task| Arc::ptr_eq(&task.turn_context, turn_context))
-            })
-            .and_then(|active_turn| active_turn.input_persisted.take())
-    };
-    if let Some(sender) = input_persisted {
-        let _ = sender.send(Err(TryStartTurnIfIdleRejectionReason::RejectedByHook));
     }
 }
 

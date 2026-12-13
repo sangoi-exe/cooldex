@@ -30,8 +30,7 @@ async fn interrupt_if_no_pending_input_handles_cancelled_submission() {
         .await
         .as_ref()
         .expect("active turn")
-        .task
-        .as_ref()
+        .task()
         .expect("active task")
         .cancellation_token
         .clone();

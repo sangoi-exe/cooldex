@@ -528,10 +528,7 @@ async fn start_if_idle(
             });
         }
         // Merge-safety anchor: continuation eligibility and the future turn's reservation commit under the same admission lock.
-        let turn = active.insert(ActiveTurn {
-            reserved_turn_id: Some(submission_id.clone()),
-            ..Default::default()
-        });
+        let turn = active.insert(ActiveTurn::reserve(submission_id.clone()));
         Arc::clone(&turn.turn_state)
     };
 
@@ -738,11 +735,8 @@ impl Session {
             return None;
         }
         // Merge-safety anchor: pending-work options and the unopened reservation, including automatic-message origin, are captured atomically so interrupt cleanup retains its provenance after mailbox draining.
-        let active_turn = active_turn.insert(ActiveTurn {
-            reserved_turn_id: Some(sub_id.to_owned()),
-            automatic_message_origin: !has_trigger_turn && !has_durable_sleep,
-            ..Default::default()
-        });
+        let active_turn = active_turn.insert(ActiveTurn::reserve(sub_id.to_owned()));
+        active_turn.automatic_message_origin = !has_trigger_turn && !has_durable_sleep;
         let previous_options = if has_trigger_turn {
             Default::default()
         } else {
@@ -874,7 +868,7 @@ async fn active_turn_output_schema_mismatch(
     };
     let active_turn_context = {
         let active_turn = session.active_turn.lock().await;
-        let Some(active_task) = active_turn.as_ref().and_then(|turn| turn.task.as_ref()) else {
+        let Some(active_task) = active_turn.as_ref().and_then(ActiveTurn::task) else {
             return false;
         };
         if let Some(expected_turn_id) = expected_turn_id
@@ -919,18 +913,17 @@ impl Session {
             let Some(active_turn) = active.as_ref() else {
                 return Err(SteerInputError::NoActiveTurn(retained_input));
             };
-            let Some(active_task) = active_turn.task.as_ref() else {
-                return Err(SteerInputError::NoActiveTurn(retained_input));
-            };
             // Merge-safety anchor: terminal slots remain non-admittable until their task
             // notifies retirement, so a fresh input cannot overtake the terminal event.
-            if active_turn.finishing.is_some() {
-                let mut done = Box::pin(Arc::clone(&active_task.done).notified_owned());
-                let _ = done.as_mut().enable();
+            if let Some(active_task) = active_turn.finishing_task() {
+                let done = active_task.subscribe_done();
                 drop(active);
                 done.await;
                 continue;
             }
+            let Some(active_task) = active_turn.installed_task() else {
+                return Err(SteerInputError::NoActiveTurn(retained_input));
+            };
             let active_turn_id = active_task.turn_context.sub_id.clone();
             if let Some(expected_turn_id) = expected_turn_id
                 && expected_turn_id != active_turn_id
@@ -994,23 +987,17 @@ impl Session {
                 _ => return Err(SteerInputError::EmptyInput),
             };
             let active = self.active_turn.lock().await;
-            if let Some(active_task) = active
-                .as_ref()
-                .filter(|active_turn| active_turn.finishing.is_some())
-                .and_then(|active_turn| active_turn.task.as_ref())
-            {
-                let mut done = Box::pin(Arc::clone(&active_task.done).notified_owned());
-                let _ = done.as_mut().enable();
+            if let Some(active_task) = active.as_ref().and_then(ActiveTurn::finishing_task) {
+                let done = active_task.subscribe_done();
                 drop(active);
                 done.await;
                 return Err(SteerInputError::NoActiveTurn(retained_input));
             }
             if !active.as_ref().is_some_and(|active_turn| {
-                active_turn.finishing.is_none()
-                    && active_turn.task.as_ref().is_some_and(|task| {
-                        Arc::ptr_eq(&task.turn_context, &active_turn_context)
-                            && Arc::ptr_eq(&active_turn.turn_state, &turn_state)
-                    })
+                active_turn.installed_task().is_some_and(|task| {
+                    Arc::ptr_eq(&task.turn_context, &active_turn_context)
+                        && Arc::ptr_eq(&active_turn.turn_state, &turn_state)
+                })
             }) {
                 return Err(SteerInputError::NoActiveTurn(retained_input));
             }

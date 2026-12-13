@@ -412,7 +412,7 @@ impl Session {
             let active_turn = self.active_turn.lock().await;
             active_turn
                 .as_ref()
-                .and_then(|turn| turn.task.as_ref())
+                .and_then(|turn| turn.task())
                 .is_some_and(|task| {
                     task.kind == TaskKind::Regular
                         && task.turn_context.sub_id == turn_context.sub_id

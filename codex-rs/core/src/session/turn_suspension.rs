@@ -20,13 +20,7 @@ pub(super) async fn suspend_turn_and_shutdown(
     {
         let _persistence_guard = session.acquire_thread_settings_persistence().await;
         let active = session.active_turn.lock().await;
-        let Some(active_turn) = active.as_ref() else {
-            return Ok(SuspendTurnOutcome::NotActive);
-        };
-        if active_turn.finishing.is_some() {
-            return Ok(SuspendTurnOutcome::NotActive);
-        }
-        let Some(task) = active_turn.task.as_ref() else {
+        let Some(task) = active.as_ref().and_then(|turn| turn.installed_task()) else {
             return Ok(SuspendTurnOutcome::NotActive);
         };
         if task.kind != TaskKind::Regular {
@@ -45,40 +39,26 @@ pub(super) async fn suspend_turn_and_shutdown(
     // The flush can yield while the active turn completes or changes. Recheck its kind while
     // taking the exact current ActiveTurn. Keep the persistence-publication permit through the
     // take and cancellation, so no late compaction or recovery publisher can cross retirement.
-    let (turn_state, input_persisted, task) = {
+    let (turn_state, task) = {
         let _persistence_guard = session.acquire_thread_settings_persistence().await;
         let mut active = session.active_turn.lock().await;
-        let Some(active_turn) = active.as_ref() else {
-            return Ok(SuspendTurnOutcome::NotActive);
-        };
-        if active_turn.finishing.is_some() {
-            return Ok(SuspendTurnOutcome::NotActive);
-        }
-        let Some(task) = active_turn.task.as_ref() else {
+        let Some(task) = active.as_ref().and_then(|turn| turn.installed_task()) else {
             return Ok(SuspendTurnOutcome::NotActive);
         };
         if task.kind != TaskKind::Regular {
             return Ok(SuspendTurnOutcome::UnsupportedTask);
         }
-        let mut active_turn = active.take().ok_or_else(|| {
-            CodexErr::Fatal("accepted root turn suspension had no running turn".to_string())
-        })?;
-        let task = active_turn.task.take().ok_or_else(|| {
-            CodexErr::Fatal("accepted root turn suspension had no running task".to_string())
-        })?;
+        let (turn_state, task) =
+            active
+                .take()
+                .and_then(|turn| turn.into_task())
+                .ok_or_else(|| {
+                    CodexErr::Fatal("accepted root turn suspension had no running task".to_string())
+                })?;
         task.cancellation_token.cancel();
-        (
-            active_turn.turn_state,
-            active_turn.input_persisted.take(),
-            task,
-        )
+        (turn_state, task)
     };
     let turn_id = task.turn_context.sub_id.clone();
-    if let Some(sender) = input_persisted {
-        let _ = sender.send(Err(
-            crate::codex_thread::TryStartTurnIfIdleRejectionReason::TaskEndedBeforePersistence,
-        ));
-    }
     // Normal shutdown records a terminal turn event, preventing another worker from
     // recovering this turn under its original ID. Cancel the task without that event.
     task.turn_context

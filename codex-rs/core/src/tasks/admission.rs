@@ -53,7 +53,7 @@ pub(super) async fn admit(
     let mut active = session.active_turn.lock().await;
     let task = active
         .as_mut()
-        .and_then(|turn| turn.task.as_mut())
+        .and_then(|turn| turn.installed_task_mut())
         .filter(|task| Arc::ptr_eq(&task.turn_context, context))
         .filter(|_| !cancellation.is_cancelled())
         .ok_or_else(|| CodexErr::new(CodexErrorDetails::TurnAborted))?;

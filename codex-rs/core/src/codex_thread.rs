@@ -420,7 +420,7 @@ impl CodexThread {
         T: Any + Send + Sync,
     {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         if task.turn_context.sub_id != expected_turn_id || task.cancellation_token.is_cancelled() {
             return None;
         }
@@ -431,7 +431,7 @@ impl CodexThread {
     /// Returns `None` if that turn is no longer running.
     pub async fn current_turn_model(&self, expected_turn_id: &str) -> Option<String> {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         if task.turn_context.sub_id != expected_turn_id || task.cancellation_token.is_cancelled() {
             return None;
         }
@@ -975,7 +975,7 @@ impl CodexThread {
         &self,
     ) -> Option<Vec<TurnEnvironmentSelection>> {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         Some(task.turn_context.initial_environments.all_selections())
     }
 
@@ -986,7 +986,7 @@ impl CodexThread {
         expected_turn_id: &str,
     ) -> Option<Vec<TurnEnvironmentSelection>> {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         if task.turn_context.sub_id != expected_turn_id || task.cancellation_token.is_cancelled() {
             return None;
         }
@@ -1011,13 +1011,13 @@ impl CodexThread {
     // the task context remains the identity owner instead of a second slot-owner field.
     pub async fn installed_turn_id(&self) -> Option<String> {
         let active = self.session.active_turn.lock().await;
-        Some(active.as_ref()?.task.as_ref()?.turn_context.sub_id.clone())
+        Some(active.as_ref()?.task()?.turn_context.sub_id.clone())
     }
 
     /// Returns the trusted root when the expected turn is currently active.
     pub async fn active_turn_root(&self, expected_turn_id: &str) -> Option<String> {
         let active = self.session.active_turn.lock().await;
-        let task = active.as_ref()?.task.as_ref()?;
+        let task = active.as_ref()?.task()?;
         if task.turn_context.sub_id != expected_turn_id {
             return None;
         }

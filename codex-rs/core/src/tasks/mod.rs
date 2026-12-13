@@ -309,10 +309,7 @@ impl Session {
         if active.is_some() {
             return None;
         }
-        let turn = ActiveTurn {
-            reserved_turn_id: Some(turn_id.to_string()),
-            ..Default::default()
-        };
+        let turn = ActiveTurn::reserve(turn_id.to_string());
         let turn_state = Arc::clone(&turn.turn_state);
         *active = Some(turn);
         Some(turn_state)
@@ -321,9 +318,10 @@ impl Session {
     /// Cancels only the matching unopened ActiveTurn reservation.
     pub(crate) async fn cancel_reserved_turn_start(&self, turn_id: &str) {
         let mut active = self.active_turn.lock().await;
-        if active.as_ref().is_some_and(|turn| {
-            turn.task.is_none() && turn.reserved_turn_id.as_deref() == Some(turn_id)
-        }) {
+        if active
+            .as_ref()
+            .is_some_and(|turn| turn.reserved_turn_id() == Some(turn_id))
+        {
             *active = None;
         }
     }
@@ -345,9 +343,7 @@ impl Session {
             let mut active = self.active_turn.lock().await;
             match active.as_mut() {
                 Some(turn)
-                    if turn.task.is_none()
-                        && turn.reserved_turn_id.as_deref()
-                            == Some(turn_context.sub_id.as_str())
+                    if turn.reserved_turn_id() == Some(turn_context.sub_id.as_str())
                         && expected_reservation
                             .as_ref()
                             .is_none_or(|expected| Arc::ptr_eq(&turn.turn_state, expected)) =>
@@ -356,10 +352,7 @@ impl Session {
                 }
                 Some(_) => return false,
                 None if expected_reservation.is_none() => {
-                    let turn = ActiveTurn {
-                        reserved_turn_id: Some(turn_context.sub_id.clone()),
-                        ..Default::default()
-                    };
+                    let turn = ActiveTurn::reserve(turn_context.sub_id.clone());
                     let turn_state = Arc::clone(&turn.turn_state);
                     *active = Some(turn);
                     turn_state
@@ -410,11 +403,10 @@ impl Session {
 
         let mut active = self.active_turn.lock().await;
         // Merge-safety anchor: task registration requires the same unopened reservation after asynchronous lifecycle work; upstream agent admission must not recreate a retired slot.
-        let Some(turn) = active.as_mut().filter(|turn| {
-            turn.task.is_none()
-                && turn.reserved_turn_id.as_deref() == Some(turn_context.sub_id.as_str())
-                && Arc::ptr_eq(&turn.turn_state, &turn_state)
-        }) else {
+        let Some(turn) = active
+            .as_mut()
+            .filter(|turn| turn.matches_reservation(&turn_context.sub_id, &turn_state))
+        else {
             return false;
         };
         // Merge-safety anchor: mailbox transfer and task installation share the reservation lock; tasks that ignore mailbox input leave it queued for the next regular turn.
@@ -540,8 +532,7 @@ impl Session {
             _diagnostics_guard: ACTIVE_TURNS.track(),
             _timer: timer,
         };
-        turn.reserved_turn_id = None;
-        turn.task = Some(running_task);
+        turn.install(running_task);
         true
     }
 
@@ -626,11 +617,10 @@ impl Session {
             Err(TurnContextBuildError::LiveApprovalReview(error)) => {
                 let released = {
                     let mut active = self.active_turn.lock().await;
-                    if active.as_ref().is_some_and(|turn| {
-                        turn.task.is_none()
-                            && turn.reserved_turn_id.as_deref() == Some(sub_id.as_str())
-                            && Arc::ptr_eq(&turn.turn_state, &turn_state)
-                    }) {
+                    if active
+                        .as_ref()
+                        .is_some_and(|turn| turn.matches_reservation(&sub_id, &turn_state))
+                    {
                         *active = None;
                         true
                     } else {
@@ -653,11 +643,10 @@ impl Session {
             }) => {
                 let input = {
                     let active = self.active_turn.lock().await;
-                    if let Some(turn) = active.as_ref().filter(|turn| {
-                        turn.task.is_none()
-                            && turn.reserved_turn_id.as_deref() == Some(sub_id.as_str())
-                            && Arc::ptr_eq(&turn.turn_state, &turn_state)
-                    }) {
+                    if let Some(turn) = active
+                        .as_ref()
+                        .filter(|turn| turn.matches_reservation(&sub_id, &turn_state))
+                    {
                         let mut input = self
                             .input_queue
                             .take_pending_input_for_turn_state(turn.turn_state.as_ref())
@@ -691,11 +680,10 @@ impl Session {
                     .cancel_git_enrichment_task();
                 {
                     let mut active = self.active_turn.lock().await;
-                    if active.as_ref().is_some_and(|turn| {
-                        turn.task.is_none()
-                            && turn.reserved_turn_id.as_deref() == Some(sub_id.as_str())
-                            && Arc::ptr_eq(&turn.turn_state, &turn_state)
-                    }) {
+                    if active
+                        .as_ref()
+                        .is_some_and(|turn| turn.matches_reservation(&sub_id, &turn_state))
+                    {
                         *active = None;
                     }
                 }
@@ -762,11 +750,9 @@ impl Session {
             let _settings_guard = self.acquire_thread_settings_persistence().await;
             let mut active = self.active_turn.lock().await;
             if active.as_ref().is_some_and(|active_turn| {
-                active_turn.finishing.is_none()
-                    && active_turn
-                        .task
-                        .as_ref()
-                        .is_some_and(|task| task.turn_context.sub_id == turn_id)
+                active_turn
+                    .installed_task()
+                    .is_some_and(|task| task.turn_context.sub_id == turn_id)
             }) {
                 if matches!(
                     reason,
@@ -775,7 +761,7 @@ impl Session {
                     self.mark_interrupted();
                 }
                 let active_turn = active.take();
-                if let Some(task) = active_turn.as_ref().and_then(|turn| turn.task.as_ref()) {
+                if let Some(task) = active_turn.as_ref().and_then(ActiveTurn::task) {
                     task.cancellation_token.cancel();
                 }
                 active_turn
@@ -793,37 +779,26 @@ impl Session {
 
     pub(crate) async fn finish_turn_abort(
         self: &Arc<Self>,
-        mut active_turn: ActiveTurn,
+        active_turn: ActiveTurn,
         reason: TurnAbortReason,
         error: Option<ErrorEvent>,
     ) {
-        let input_persisted = active_turn.input_persisted.take();
-        let task = active_turn.task.take();
-        let aborted_turn = task.is_some();
-        let turn_context = task.as_ref().map(|task| Arc::clone(&task.turn_context));
-        if let Some(sender) = input_persisted {
-            let _ = sender.send(Err(
-                crate::codex_thread::TryStartTurnIfIdleRejectionReason::TaskEndedBeforePersistence,
-            ));
-        }
+        let Some((turn_state, task)) = active_turn.into_task() else {
+            return;
+        };
+        let turn_context = Arc::clone(&task.turn_context);
         // Merge-safety anchor: the canonical abort handler owns the sole abort lifecycle emission, including already-cancelled tasks; fatal recovery completion uses stop instead.
-        if let Some(task) = task {
-            self.handle_task_abort(task, reason.clone(), &active_turn.turn_state, error)
-                .await;
-        }
-        if let Some(turn_context) = turn_context.as_deref() {
-            self.pending_user_message_admissions
-                .complete_task_end(&turn_context.sub_id);
-        }
-        if aborted_turn {
-            // Let interrupted tasks observe cancellation before dropping pending approvals, or an
-            // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
-            self.input_queue
-                .clear_pending_for_turn_state(&active_turn.turn_state)
-                .await;
-        }
+        self.handle_task_abort(task, reason.clone(), &turn_state, error)
+            .await;
+        self.pending_user_message_admissions
+            .complete_task_end(&turn_context.sub_id);
+        // Let interrupted tasks observe cancellation before dropping pending approvals, or an
+        // in-flight approval wait can surface as a model-visible rejection before TurnAborted.
+        self.input_queue
+            .clear_pending_for_turn_state(&turn_state)
+            .await;
 
-        if reason == TurnAbortReason::Interrupted && aborted_turn {
+        if reason == TurnAbortReason::Interrupted {
             self.maybe_start_turn_for_pending_work().await;
         }
     }
@@ -852,11 +827,11 @@ impl Session {
             regular_output.is_some() && turn_context.terminal_error.lock().await.is_none();
         let finishing = CancellationToken::new();
         let finish_recording = finishing.clone().drop_guard();
-        let (turn_state, input_persisted, unadmitted_task, pending_admission_input) = {
+        let (turn_state, unadmitted_task, pending_admission_input) = {
             let mut active = self.active_turn.lock().await;
             let active_turn = active.as_mut()?;
-            let task = active_turn.task.as_ref()?;
-            if !Arc::ptr_eq(&task.turn_context, &turn_context) || active_turn.finishing.is_some() {
+            let task = active_turn.installed_task()?;
+            if !Arc::ptr_eq(&task.turn_context, &turn_context) {
                 return None;
             }
             if can_continue && !task.cancellation_token.is_cancelled() {
@@ -867,20 +842,16 @@ impl Session {
                     return regular_output.map(|output| output.mcp_startup_requirements);
                 }
             }
-            let task = active_turn.task.as_mut()?;
+            let task = active_turn.installed_task_mut()?;
             let pending_admission_input = task.pending_admission_input.take();
             let unadmitted_task = pending_admission_input
                 .as_ref()
                 .map(|_| Arc::clone(&task.task));
             // Merge-safety anchor: terminal work retains the active slot through terminal
             // event delivery; cancellation stays reserved for genuine abort paths.
-            active_turn.finishing = Some(finishing);
-            (
-                Arc::clone(&active_turn.turn_state),
-                active_turn.input_persisted.take(),
-                unadmitted_task,
-                pending_admission_input,
-            )
+            let turn_state = Arc::clone(&active_turn.turn_state);
+            ActiveTurn::begin_finishing(&mut active, finishing)?;
+            (turn_state, unadmitted_task, pending_admission_input)
         };
         turn_context
             .turn_metadata_state
@@ -930,11 +901,6 @@ impl Session {
         }
         // Recording completion does not retire the retained task or reopen admission.
         drop(finish_recording);
-        if let Some(sender) = input_persisted {
-            let _ = sender.send(Err(
-                crate::codex_thread::TryStartTurnIfIdleRejectionReason::TaskEndedBeforePersistence,
-            ));
-        }
         self.pending_user_message_admissions
             .complete_task_end(&turn_context.sub_id);
         // A retry on the first error must start a new turn with the denied turn's input in history.
@@ -1116,30 +1082,15 @@ impl Session {
 
         let cleared_active_turn = {
             let mut active = self.active_turn.lock().await;
-            if let Some(active_turn) = active.as_ref()
-                && active_turn.finishing.is_some()
-                && active_turn.task.as_ref().is_some_and(|task| {
+            let retired = active.take_if(|turn| {
+                turn.finishing_task().is_some_and(|task| {
                     Arc::ptr_eq(&task.turn_context, &turn_context)
-                        && Arc::ptr_eq(&active_turn.turn_state, &turn_state)
+                        && Arc::ptr_eq(&turn.turn_state, &turn_state)
                 })
-            {
-                match active
-                    .as_mut()
-                    .and_then(|active_turn| active_turn.task.take())
-                {
-                    Some(task) => {
-                        task.handle.detach();
-                        *active = None;
-                        true
-                    }
-                    None => {
-                        warn!(
-                            turn_id = %turn_context.sub_id,
-                            "matching finishing active turn lost its task before terminal retirement"
-                        );
-                        false
-                    }
-                }
+            });
+            if let Some((_, task)) = retired.and_then(ActiveTurn::into_task) {
+                task.handle.detach();
+                true
             } else {
                 false
             }
@@ -1162,31 +1113,24 @@ impl Session {
             let done = {
                 let _settings_guard = self.acquire_thread_settings_persistence().await;
                 let mut active = self.active_turn.lock().await;
-                if active
-                    .as_ref()
-                    .is_some_and(|active_turn| active_turn.finishing.is_some())
-                {
+                if let Some(task) = active.as_ref().and_then(ActiveTurn::finishing_task) {
                     if !matches!(reason, TurnAbortReason::Replaced) {
                         return None;
                     }
-                    let task = active.as_ref()?.task.as_ref()?;
-                    let mut done = Box::pin(Arc::clone(&task.done).notified_owned());
-                    let _ = done.as_mut().enable();
-                    done
+                    task.subscribe_done()
                 } else {
                     if matches!(
                         reason,
                         TurnAbortReason::Interrupted | TurnAbortReason::BudgetLimited
                     ) && active.as_ref().is_some_and(|active_turn| {
-                        active_turn.task.is_some()
-                            || (active_turn.finishing.is_none()
-                                && (self.enabled(Feature::WakeOnAgentMessages)
-                                    || active_turn.automatic_message_origin))
+                        active_turn.task().is_some()
+                            || self.enabled(Feature::WakeOnAgentMessages)
+                            || active_turn.automatic_message_origin
                     }) {
                         self.mark_interrupted();
                     }
                     let active_turn = active.take();
-                    if let Some(task) = active_turn.as_ref().and_then(|turn| turn.task.as_ref()) {
+                    if let Some(task) = active_turn.as_ref().and_then(ActiveTurn::task) {
                         task.cancellation_token.cancel();
                     }
                     return active_turn;

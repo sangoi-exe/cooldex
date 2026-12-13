@@ -21,7 +21,6 @@ use tokio::sync::oneshot;
 
 use super::TurnTokenUsage;
 use crate::agent::types::AgentExecutionGuard;
-use crate::codex_thread::TryStartTurnIfIdleRejectionReason;
 use crate::function_tool::FunctionCallError;
 use crate::session::TurnInput;
 use crate::session::TurnInputQueue;
@@ -37,20 +36,20 @@ use codex_protocol::protocol::TokenUsage;
 
 /// Metadata about the currently running turn.
 pub(crate) struct ActiveTurn {
-    pub(crate) task: Option<RunningTask>,
-    /// Merge-safety anchor: token presence closes admission through terminal delivery while the task remains retained; cancellation only signals final-batch recording.
-    /// Reservations that have not started still accept inputs.
-    pub(crate) finishing: Option<CancellationToken>,
+    phase: TurnPhase,
     pub(crate) turn_state: Arc<Mutex<TurnState>>,
-    /// A start admitted before asynchronous preparation finishes. The ActiveTurn owner verifies
-    /// this ID before task installation so cancellation cannot admit a stale task.
-    pub(crate) reserved_turn_id: Option<String>,
     /// Queue-only automatic mail reserved this turn, even after the mailbox is drained.
     pub(crate) automatic_message_origin: bool,
-    /// Automatic idle admission resolves only after its first user input reaches durable
-    /// persistence, or a terminal lifecycle path settles it.
-    pub(crate) input_persisted:
-        Option<oneshot::Sender<Result<(), TryStartTurnIfIdleRejectionReason>>>,
+}
+
+// Merge-safety anchor: finishing closes admission but retains the task through terminal delivery. Only final-batch recording signals the milestone.
+enum TurnPhase {
+    Reserved(String),
+    Installed(RunningTask),
+    Finishing {
+        task: RunningTask,
+        recording_complete: CancellationToken,
+    },
 }
 
 /// Whether mailbox deliveries should still be folded into the current turn.
@@ -73,16 +72,115 @@ pub(crate) enum MailboxDeliveryPhase {
     NextTurn,
 }
 
+impl ActiveTurn {
+    pub(crate) fn reserve(turn_id: String) -> Self {
+        Self {
+            phase: TurnPhase::Reserved(turn_id),
+            turn_state: Arc::new(Mutex::new(TurnState::default())),
+            automatic_message_origin: false,
+        }
+    }
+
+    pub(crate) fn reserved_turn_id(&self) -> Option<&str> {
+        match &self.phase {
+            TurnPhase::Reserved(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn matches_reservation(&self, id: &str, state: &Arc<Mutex<TurnState>>) -> bool {
+        self.reserved_turn_id() == Some(id) && Arc::ptr_eq(&self.turn_state, state)
+    }
+
+    pub(crate) fn install(&mut self, task: RunningTask) {
+        debug_assert_eq!(
+            self.reserved_turn_id(),
+            Some(task.turn_context.sub_id.as_str())
+        );
+        self.phase = TurnPhase::Installed(task);
+    }
+
+    /// Includes the retained task during terminal delivery.
+    pub(crate) fn task(&self) -> Option<&RunningTask> {
+        match &self.phase {
+            TurnPhase::Reserved(_) => None,
+            TurnPhase::Installed(task) | TurnPhase::Finishing { task, .. } => Some(task),
+        }
+    }
+
+    pub(crate) fn installed_task(&self) -> Option<&RunningTask> {
+        match &self.phase {
+            TurnPhase::Installed(task) => Some(task),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn installed_task_mut(&mut self) -> Option<&mut RunningTask> {
+        match &mut self.phase {
+            TurnPhase::Installed(task) => Some(task),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn finishing_task(&self) -> Option<&RunningTask> {
+        match &self.phase {
+            TurnPhase::Finishing { task, .. } => Some(task),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn recording_complete(&self) -> Option<CancellationToken> {
+        match &self.phase {
+            TurnPhase::Finishing {
+                recording_complete, ..
+            } => Some(recording_complete.clone()),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn begin_finishing(
+        slot: &mut Option<Self>,
+        recording_complete: CancellationToken,
+    ) -> Option<()> {
+        let mut turn = slot.take()?;
+        let TurnPhase::Installed(task) = turn.phase else {
+            *slot = Some(turn);
+            return None;
+        };
+        turn.phase = TurnPhase::Finishing {
+            task,
+            recording_complete,
+        };
+        *slot = Some(turn);
+        Some(())
+    }
+
+    pub(crate) fn into_task(self) -> Option<(Arc<Mutex<TurnState>>, RunningTask)> {
+        match self.phase {
+            TurnPhase::Reserved(_) => None,
+            TurnPhase::Installed(task) | TurnPhase::Finishing { task, .. } => {
+                Some((self.turn_state, task))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_installed_for_test(slot: &mut Option<Self>) {
+        let mut turn = slot
+            .take()
+            .expect("finishing turn should retain its task through terminal delivery");
+        let TurnPhase::Finishing { task, .. } = turn.phase else {
+            panic!("expected a finishing task");
+        };
+        turn.phase = TurnPhase::Installed(task);
+        *slot = Some(turn);
+    }
+}
+
+#[cfg(test)]
 impl Default for ActiveTurn {
     fn default() -> Self {
-        Self {
-            task: None,
-            finishing: None,
-            turn_state: Arc::new(Mutex::new(TurnState::default())),
-            reserved_turn_id: None,
-            automatic_message_origin: false,
-            input_persisted: None,
-        }
+        Self::reserve("test-reservation".to_string())
     }
 }
 
@@ -105,6 +203,15 @@ pub(crate) struct RunningTask {
     pub(crate) _diagnostics_guard: GaugeGuard,
     // Timer recorded when the task drops to capture the full turn duration.
     pub(crate) _timer: Option<codex_otel::Timer>,
+}
+
+impl RunningTask {
+    /// Register under the active-turn lock so retirement cannot notify before the caller starts waiting.
+    pub(crate) fn subscribe_done(&self) -> impl Future<Output = ()> + use<> {
+        let mut done = Box::pin(Arc::clone(&self.done).notified_owned());
+        let _ = done.as_mut().enable();
+        done
+    }
 }
 
 /// Mutable state for a single turn.

@@ -6663,7 +6663,7 @@ async fn standalone_settings_preserve_running_but_invalidate_retained_finishing_
         let active = session.active_turn.lock().await;
         let task = active
             .as_ref()
-            .and_then(|turn| turn.task.as_ref())
+            .and_then(|turn| turn.task())
             .expect("running task is registered");
         let mut done = Box::pin(Arc::clone(&task.done).notified_owned());
         let _ = done.as_mut().enable();
@@ -6686,7 +6686,7 @@ async fn standalone_settings_preserve_running_but_invalidate_retained_finishing_
                         .lock()
                         .await
                         .as_ref()
-                        .and_then(|turn| turn.finishing.clone())
+                        .and_then(|turn| turn.recording_complete())
                     {
                         break finishing;
                     }
@@ -6702,8 +6702,8 @@ async fn standalone_settings_preserve_running_but_invalidate_retained_finishing_
         {
             let active = session.active_turn.lock().await;
             let turn = active.as_ref().expect("task retains its active slot");
-            assert!(turn.task.is_some());
-            assert_eq!(turn.finishing.is_some(), finishing);
+            assert!(turn.task().is_some());
+            assert_eq!(turn.finishing_task().is_some(), finishing);
         }
         assert_eq!(
             session.state.lock().await.last_started_turn_id,
@@ -13006,7 +13006,7 @@ async fn active_task_id(session: &Session) -> Option<String> {
     let active = session.active_turn.lock().await;
     active
         .as_ref()
-        .and_then(|active_turn| active_turn.task.as_ref())
+        .and_then(|active_turn| active_turn.task())
         .map(|task| task.turn_context.sub_id.clone())
 }
 
@@ -13765,7 +13765,7 @@ async fn replacement_preserves_queue_only_terminal_error_mail_after_wake_drain()
         let active = session.active_turn.lock().await;
         let task = active
             .as_ref()
-            .and_then(|turn| turn.task.as_ref())
+            .and_then(|turn| turn.task())
             .expect("held regular task is registered");
         let mut done = Box::pin(Arc::clone(&task.done).notified_owned());
         let _ = done.as_mut().enable();
@@ -13837,8 +13837,8 @@ async fn replacement_preserves_queue_only_terminal_error_mail_after_wake_drain()
     let (wake_reservation, reservation_input_was_empty) = {
         let active = session.active_turn.lock().await;
         let wake = active.as_ref().expect("automatic wake reserved a turn");
-        assert!(wake.task.is_none(), "wake reservation is still unopened");
-        assert!(wake.reserved_turn_id.is_some());
+        assert!(wake.task().is_none(), "wake reservation is still unopened");
+        assert!(wake.reserved_turn_id().is_some());
         assert!(wake.automatic_message_origin);
         (
             Arc::as_ptr(&wake.turn_state) as usize,
@@ -13886,10 +13886,7 @@ async fn replacement_preserves_queue_only_terminal_error_mail_after_wake_drain()
     {
         let active = session.active_turn.lock().await;
         let replacement = active.as_ref().expect("replacement turn is active");
-        let task = replacement
-            .task
-            .as_ref()
-            .expect("replacement task installed");
+        let task = replacement.task().expect("replacement task installed");
         assert_eq!(task.turn_context.sub_id, "replacement-turn");
         assert_ne!(
             Arc::as_ptr(&replacement.turn_state) as usize,
@@ -14072,7 +14069,7 @@ async fn replacement_during_before_task_registration_preserves_terminal_error_ma
         let active = session.active_turn.lock().await;
         let active = active.as_ref().expect("replacement remains reserved");
         assert!(Arc::ptr_eq(&active.turn_state, &replacement_reservation));
-        assert!(active.task.is_none(), "replacement remains unopened");
+        assert!(active.task().is_none(), "replacement remains unopened");
     }
     assert!(
         session
@@ -14092,7 +14089,7 @@ async fn replacement_during_before_task_registration_preserves_terminal_error_ma
         let active = active.as_ref().expect("replacement remains active");
         assert!(Arc::ptr_eq(&active.turn_state, &replacement_reservation));
         assert!(Arc::ptr_eq(
-            &active.task.as_ref().expect("replacement task").turn_context,
+            &active.task().expect("replacement task").turn_context,
             &replacement
         ));
     }
@@ -14438,7 +14435,7 @@ async fn direct_task_cancellation_retires_the_active_slot() {
         let active = session.active_turn.lock().await;
         let task = active
             .as_ref()
-            .and_then(|active_turn| active_turn.task.as_ref())
+            .and_then(|active_turn| active_turn.task())
             .expect("started task should remain active");
         let mut done = Box::pin(Arc::clone(&task.done).notified_owned());
         let _ = done.as_mut().enable();
@@ -14590,7 +14587,7 @@ async fn finishing_turn_preserves_mailbox_notices_after_its_pending_input_drain(
     let (turn_state, cancellation_token, mut done) = {
         let active = session.active_turn.lock().await;
         let active_turn = active.as_ref().expect("running turn");
-        let task = active_turn.task.as_ref().expect("installed task");
+        let task = active_turn.task().expect("installed task");
         let mut done = Box::pin(Arc::clone(&task.done).notified_owned());
         let _ = done.as_mut().enable();
         (
@@ -14634,7 +14631,7 @@ async fn finishing_turn_preserves_mailbox_notices_after_its_pending_input_drain(
                 .lock()
                 .await
                 .as_ref()
-                .is_some_and(|turn| turn.finishing.is_some());
+                .is_some_and(|turn| turn.finishing_task().is_some());
             let drained = turn_state.lock().await.pending_input.is_empty();
             if finishing && drained {
                 break;
@@ -14647,8 +14644,9 @@ async fn finishing_turn_preserves_mailbox_notices_after_its_pending_input_drain(
     let finishing = {
         let active = session.active_turn.lock().await;
         let turn = active.as_ref().expect("terminal delivery retains the slot");
-        assert!(turn.task.is_some());
-        turn.finishing.clone().expect("recording milestone exists")
+        assert!(turn.task().is_some());
+        turn.recording_complete()
+            .expect("recording milestone exists")
     };
     timeout(StdDuration::from_secs(/*secs*/ 5), finishing.cancelled())
         .await
@@ -14741,10 +14739,8 @@ async fn terminal_finalization_rejects_direct_interruption_and_suspension() {
     start_regular_never_ending_task(&session, &turn_context).await;
     {
         let mut active = session.active_turn.lock().await;
-        active
-            .as_mut()
-            .expect("started task should retain an active turn")
-            .finishing = Some(CancellationToken::new());
+        ActiveTurn::begin_finishing(&mut active, CancellationToken::new())
+            .expect("started task should retain an active turn");
     }
 
     let (reply, response) = tokio::sync::oneshot::channel();
@@ -14772,10 +14768,7 @@ async fn terminal_finalization_rejects_direct_interruption_and_suspension() {
 
     {
         let mut active = session.active_turn.lock().await;
-        active
-            .as_mut()
-            .expect("finishing turn should retain its task through terminal delivery")
-            .finishing = None;
+        ActiveTurn::restore_installed_for_test(&mut active);
     }
     session.abort_all_tasks(TurnAbortReason::Interrupted).await;
     recv_terminal_event(&events, TerminalEventKind::TurnAborted).await;

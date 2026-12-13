@@ -22,11 +22,7 @@ impl CodexThread {
     pub async fn interrupt_if_no_pending_input(&self, turn_id: &str) -> CodexResult<bool> {
         let cancellation_token = {
             let active = self.session.active_turn.lock().await;
-            let Some(task) = active
-                .as_ref()
-                .filter(|turn| turn.finishing.is_none())
-                .and_then(|turn| turn.task.as_ref())
-            else {
+            let Some(task) = active.as_ref().and_then(|turn| turn.installed_task()) else {
                 return Ok(false);
             };
             if task.turn_context.sub_id != turn_id {
@@ -70,11 +66,8 @@ impl Session {
             // Merge-safety anchor: terminal finalization retains event-delivery ownership of a
             // finishing turn, so conditional interruption can only retire a running task.
             let Some(turn) = active.as_ref().filter(|turn| {
-                turn.finishing.is_none()
-                    && turn
-                        .task
-                        .as_ref()
-                        .is_some_and(|task| task.turn_context.sub_id == turn_id)
+                turn.installed_task()
+                    .is_some_and(|task| task.turn_context.sub_id == turn_id)
             }) else {
                 let _ = reply.send(false);
                 return;
@@ -88,7 +81,7 @@ impl Session {
             }
             self.mark_interrupted();
             let active_turn = active.take();
-            if let Some(task) = active_turn.as_ref().and_then(|turn| turn.task.as_ref()) {
+            if let Some(task) = active_turn.as_ref().and_then(|turn| turn.task()) {
                 task.cancellation_token.cancel();
             }
             active_turn

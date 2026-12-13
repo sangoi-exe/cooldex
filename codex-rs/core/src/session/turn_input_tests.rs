@@ -1510,10 +1510,7 @@ async fn agent_message_wake_reservation_preserves_existing_boundaries(
         session.mark_interrupted();
     }
     if active {
-        *session.active_turn.lock().await = Some(ActiveTurn {
-            reserved_turn_id: Some("existing-turn".to_string()),
-            ..Default::default()
-        });
+        *session.active_turn.lock().await = Some(ActiveTurn::reserve("existing-turn".to_string()));
     }
     let communication = InterAgentCommunication::new(
         AgentPath::try_from("/root/worker").expect("valid worker path"),
@@ -1546,7 +1543,7 @@ async fn agent_message_wake_reservation_preserves_existing_boundaries(
     let active_turn = session.active_turn.lock().await;
     if active {
         assert_eq!(
-            active_turn.as_ref().unwrap().reserved_turn_id.as_deref(),
+            active_turn.as_ref().unwrap().reserved_turn_id(),
             Some("existing-turn")
         );
     } else {
