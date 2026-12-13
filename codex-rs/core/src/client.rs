@@ -305,6 +305,12 @@ pub(crate) struct ResponsesHttpExecutor<'a> {
     client: &'a ModelClient,
 }
 
+struct PreparedResponsesRequest {
+    request: ResponsesApiRequest,
+    responses_headers: ApiHeaderMap,
+    routing_hint: Option<HeaderValue>,
+}
+
 #[derive(Debug, Clone)]
 struct LastResponse {
     response_id: String,
@@ -1135,6 +1141,55 @@ impl ModelClient {
         Ok(request)
     }
 
+    // Merge-safety anchor: rebuild policy from the authenticated attempt and resolved model.
+    // Keep transport metadata out of the logical request used for WebSocket continuation.
+    #[allow(clippy::too_many_arguments)]
+    fn prepare_responses_request(
+        &self,
+        client_setup: &CurrentClientSetup,
+        prompt: &Prompt,
+        model_info: &ModelInfo,
+        effort: Option<ReasoningEffortConfig>,
+        summary: ReasoningSummaryConfig,
+        service_tier: Option<String>,
+        responses_metadata: &CodexResponsesMetadata,
+    ) -> Result<PreparedResponsesRequest> {
+        let auth = client_setup.auth.as_ref();
+        let include_internal = self
+            .state
+            .provider
+            .include_internal_metadata(&client_setup.api_provider);
+        let responses_headers = self.responses_headers(auth, &model_info.slug);
+        let mut request = self.build_responses_request(
+            prompt,
+            model_info,
+            effort,
+            summary,
+            service_tier,
+            responses_metadata,
+            include_internal,
+        )?;
+        if is_guardian_reviewer(&responses_headers) {
+            request.service_tier = None;
+        }
+        request.access_programs = cyber_access_program::for_auth(
+            auth,
+            prompt.cyber_access_program,
+            self.api_key_cyber_access_programs,
+        )?;
+        let routing_hint = self.build_routing_hint_header(
+            auth,
+            &responses_headers,
+            &request.model,
+            request.service_tier.as_deref(),
+        );
+        Ok(PreparedResponsesRequest {
+            request,
+            responses_headers,
+            routing_hint,
+        })
+    }
+
     fn prepare_response_items_for_request(&self, input: &mut [ResponseItem]) {
         for item in input {
             if item.id().is_some_and(|id| !id.is_prefixed()) {
@@ -1815,14 +1870,6 @@ impl ResponsesHttpExecutor<'_> {
             }) {
                 return Err(CodexErr::TurnAborted);
             }
-            let include_internal = self
-                .client
-                .state
-                .provider
-                .include_internal_metadata(&client_setup.api_provider);
-            let responses_headers = self
-                .client
-                .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
             tracing::Span::current().record("api.path", "/responses");
             let transport = client_setup.http_transport("/responses")?;
             let request_auth_context = AuthRequestTelemetryContext::new(
@@ -1848,14 +1895,18 @@ impl ResponsesHttpExecutor<'_> {
                 )
                 .await;
 
-            let mut request = self.client.build_responses_request(
+            let PreparedResponsesRequest {
+                mut request,
+                responses_headers,
+                routing_hint,
+            } = self.client.prepare_responses_request(
+                &client_setup,
                 prompt,
                 model_info,
                 effort.clone(),
                 summary,
                 service_tier.clone(),
                 responses_metadata,
-                include_internal,
             )?;
             self.client.set_guardian_metadata(
                 &mut request.client_metadata,
@@ -1863,24 +1914,11 @@ impl ResponsesHttpExecutor<'_> {
                 client_setup.auth.as_ref(),
                 &responses_headers,
             );
-            if is_guardian_reviewer(&responses_headers) {
-                request.service_tier = None;
-            }
-            if let Some(header_value) = self.client.build_routing_hint_header(
-                client_setup.auth.as_ref(),
-                &responses_headers,
-                &request.model,
-                request.service_tier.as_deref(),
-            ) {
+            if let Some(header_value) = routing_hint {
                 options
                     .extra_headers
                     .insert(X_CODEX_ROUTING_HINT_HEADER, header_value);
             }
-            request.access_programs = cyber_access_program::for_auth(
-                client_setup.auth.as_ref(),
-                prompt.cyber_access_program,
-                self.client.api_key_cyber_access_programs,
-            )?;
             self.client
                 .prepare_response_items_for_request(&mut request.input);
             let request_session_telemetry =
@@ -2008,14 +2046,6 @@ impl ModelClientSession {
                 .client
                 .current_client_setup(ClientRouting::Workspace)
                 .await?;
-            let include_internal = self
-                .client
-                .state
-                .provider
-                .include_internal_metadata(&client_setup.api_provider);
-            let responses_headers = self
-                .client
-                .responses_headers(client_setup.auth.as_ref(), &model_info.slug);
             tracing::Span::current().record("api.path", "/responses");
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
@@ -2024,30 +2054,21 @@ impl ModelClientSession {
                 pending_retry,
             )
             .map_err(|error| self.client.state.provider.map_api_error(error))?;
-            let mut request = self.client.build_responses_request(
+            let PreparedResponsesRequest {
+                mut request,
+                responses_headers,
+                routing_hint,
+            } = self.client.prepare_responses_request(
+                &client_setup,
                 prompt,
                 model_info,
                 effort.clone(),
                 summary,
                 service_tier.clone(),
                 responses_metadata,
-                include_internal,
-            )?;
-            if is_guardian_reviewer(&responses_headers) {
-                request.service_tier = None;
-            }
-            request.access_programs = cyber_access_program::for_auth(
-                client_setup.auth.as_ref(),
-                prompt.cyber_access_program,
-                self.client.api_key_cyber_access_programs,
             )?;
             let mut websocket_metadata = responses_metadata.clone();
-            websocket_metadata.routing_hint = self.client.build_routing_hint_header(
-                client_setup.auth.as_ref(),
-                &responses_headers,
-                &request.model,
-                request.service_tier.as_deref(),
-            );
+            websocket_metadata.routing_hint = routing_hint;
             let request_session_telemetry = if warmup {
                 // `generate=false` prewarm is connection setup, not an inference request.
                 session_telemetry.clone()
