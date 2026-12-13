@@ -14,6 +14,7 @@ use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::turn_input::TurnInputRequest;
+use codex_protocol::turn_input::TurnStartOptions;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
@@ -714,10 +715,45 @@ async fn steer_during_http_retry_after_waits_for_the_endpoint_deadline() -> Resu
     Ok(())
 }
 
-#[test_case::test_case(false; "plain_close")]
-#[test_case::test_case(true; "advised_provider_failure")]
+async fn steer_with_heartbeat(test: &TestCodex) -> Result<()> {
+    let submission = test
+        .codex
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "scheduled check".into(),
+                text_elements: Vec::new(),
+            }])
+            .on_start(TurnStartOptions {
+                turn_trigger: Some("automation_heartbeat_scheduled".into()),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    assert!(matches!(
+        submission,
+        codex_core::TurnInputSubmission::Steered { .. }
+    ));
+    Ok(())
+}
+
+#[derive(Clone, Copy)]
+enum DrainInput {
+    Human,
+    Heartbeat,
+    HumanThenHeartbeat,
+}
+
+// Merge-safety anchor: a heartbeat can initiate a Lite drain or arrive during a human drain's advised wait.
+#[test_case::test_case(false, DrainInput::Human; "human_plain_close")]
+#[test_case::test_case(true, DrainInput::Human; "human_advised_failure")]
+#[test_case::test_case(false, DrainInput::Heartbeat; "heartbeat_plain_close")]
+#[test_case::test_case(true, DrainInput::Heartbeat; "heartbeat_advised_failure")]
+#[test_case::test_case(true, DrainInput::HumanThenHeartbeat; "heartbeat_during_human_retry")]
 #[tokio::test(flavor = "current_thread")]
-async fn lite_human_drain_distinguishes_close_from_provider_failure(advised: bool) -> Result<()> {
+async fn lite_drain_distinguishes_close_from_provider_failure(
+    advised: bool,
+    input: DrainInput,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let mut telemetry = RetryTelemetryCapture::install();
@@ -775,17 +811,21 @@ async fn lite_human_drain_distinguishes_close_from_provider_failure(advised: boo
     )
     .await?;
     gate.wait_until_reached().await?;
-    let submission = test
-        .codex
-        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-            text: "queued steer".into(),
-            text_elements: Vec::new(),
-        }]))
-        .await?;
-    assert!(matches!(
-        submission,
-        codex_core::TurnInputSubmission::Steered { .. }
-    ));
+    if matches!(input, DrainInput::Heartbeat) {
+        steer_with_heartbeat(&test).await?;
+    } else {
+        let submission = test
+            .codex
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "queued steer".into(),
+                text_elements: Vec::new(),
+            }]))
+            .await?;
+        assert!(matches!(
+            submission,
+            codex_core::TurnInputSubmission::Steered { .. }
+        ));
+    }
     gate.release().await?;
     let interrupt = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(0, 2))
         .await?
@@ -797,12 +837,21 @@ async fn lite_human_drain_distinguishes_close_from_provider_failure(advised: boo
             (retry.layer.as_str(), retry.operation.as_str()),
             ("stream", "sampling")
         );
+        if matches!(input, DrainInput::HumanThenHeartbeat) {
+            steer_with_heartbeat(&test).await?;
+        }
         assert!(wait_for_retry(&mut telemetry, &retry).await >= Duration::from_secs(1));
     }
     let follow_up = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(1, 0))
         .await?
         .body_json();
-    assert!(follow_up.to_string().contains("queued steer"));
+    let follow_up = follow_up["input"].to_string();
+    if !matches!(input, DrainInput::Heartbeat) {
+        assert!(follow_up.contains("queued steer"));
+    }
+    if !matches!(input, DrainInput::Human) {
+        assert!(follow_up.contains("scheduled check"));
+    }
     tokio::time::timeout(Duration::from_secs(10), wait_for_turn_completion(&test)).await?;
     if !advised {
         assert_eq!(
@@ -816,8 +865,10 @@ async fn lite_human_drain_distinguishes_close_from_provider_failure(advised: boo
 }
 
 /// A 429 with server advice retries in the sampling loop and completes without a terminal error.
+#[test_case::test_case(false; "ordinary_retry")]
+#[test_case::test_case(true; "heartbeat_during_retry")]
 #[tokio::test(flavor = "current_thread")]
-async fn responses_http_429_uses_retry_after() -> Result<()> {
+async fn responses_http_429_uses_retry_after(heartbeat: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let mut telemetry = RetryTelemetryCapture::install();
@@ -837,6 +888,10 @@ async fn responses_http_429_uses_retry_after() -> Result<()> {
     .await;
     let test = test_codex()
         .with_config(|config| {
+            config
+                .features
+                .enable(codex_features::Feature::InstantInterrupt)
+                .unwrap();
             config.model_provider.request_max_retries = Some(0);
             config.model_provider.stream_max_retries = Some(1);
         })
@@ -855,6 +910,9 @@ async fn responses_http_429_uses_retry_after() -> Result<()> {
             operation: "sampling".into(),
         }
     );
+    if heartbeat {
+        steer_with_heartbeat(&test).await?;
+    }
     assert!(wait_for_retry(&mut telemetry, &retry).await >= Duration::from_secs(1));
     loop {
         match wait_for_event(&test.codex, |_| true).await {
@@ -867,6 +925,14 @@ async fn responses_http_429_uses_retry_after() -> Result<()> {
         }
     }
     assert_eq!(response_mock.requests().len(), 2);
+    if heartbeat {
+        assert!(
+            response_mock.requests()[1]
+                .message_input_texts("user")
+                .iter()
+                .any(|text| text == "scheduled check")
+        );
+    }
     assert_eq!(
         telemetry.events.try_recv(),
         Err(mpsc::error::TryRecvError::Empty)

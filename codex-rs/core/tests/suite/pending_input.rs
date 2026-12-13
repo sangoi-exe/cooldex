@@ -2012,6 +2012,125 @@ async fn steer_drains_lite_after_started_item(
     Ok(())
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn steer_preserves_lite_drain_started_by_heartbeat() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    let mut interrupted = ev_completed_with_tokens("first", /*total_tokens*/ 42);
+    interrupted["type"] = json!("response.incomplete");
+    interrupted["response"]["status"] = json!("incomplete");
+    interrupted["response"]["incomplete_details"] = json!({"reason": "interrupted"});
+    let stale = ev_function_call("stale-call", "exec_command", r#"{"cmd":"echo stale"}"#);
+    let server = responses::start_websocket_server(vec![
+        vec![
+            vec![ev_response_created("warmup"), ev_completed("warmup")],
+            vec![
+                ev_response_created("first"),
+                ev_reasoning_item_added("boundary", &[]),
+                ev_reasoning_item("boundary", &["thinking"], &[]),
+            ],
+            vec![
+                json!({"type": "response.interrupt.accepted", "response_id": "first"}),
+                stale.clone(),
+                interrupted,
+            ],
+        ],
+        vec![vec![ev_response_created("next"), ev_completed("next")]],
+    ])
+    .await;
+    let release = server.gate_response_event(&stale);
+    let test = test_codex()
+        .with_model("gpt-5.4")
+        .with_model_info_override("gpt-5.4", |model_info| {
+            model_info.use_responses_lite = true;
+        })
+        .with_config(|config| {
+            config
+                .features
+                .enable(Feature::InstantInterrupt)
+                .expect("enable InstantInterrupt feature");
+        })
+        .build_with_websocket_server(&server)
+        .await?;
+    let codex = &test.codex;
+    submit_user_input(codex, "first prompt").await;
+    wait_for_event(
+        codex,
+        |event| matches!(event, EventMsg::ItemCompleted(item) if item.item.id() == "boundary"),
+    )
+    .await;
+    let submission = codex
+        .start_or_steer_turn(
+            TurnInputRequest::user_input(vec![UserInput::Text {
+                text: "scheduled check".to_owned(),
+                text_elements: Vec::new(),
+            }])
+            .on_start(TurnStartOptions {
+                turn_trigger: Some("automation_heartbeat_scheduled".to_owned()),
+                ..Default::default()
+            }),
+        )
+        .await?;
+    assert!(matches!(submission, TurnInputSubmission::Steered { .. }));
+    let interrupt = tokio::time::timeout(Duration::from_secs(10), server.wait_for_request(0, 2))
+        .await?
+        .body_json();
+    assert_eq!(
+        interrupt,
+        json!({"type": "response.interrupt", "response_id": "first", "mode": "discard_partial_items"})
+    );
+    steer_user_input(codex, "human steer").await;
+    // Neither input may be delivered while the provider still owes the interrupted completion.
+    assert!(
+        tokio::time::timeout(
+            Duration::from_secs(1),
+            wait_for_event(codex, |event| {
+                assert!(
+                    !matches!(event, EventMsg::Error(_) | EventMsg::StreamError(_)),
+                    "{event:?}"
+                );
+                matches!(event, EventMsg::UserMessage(_) | EventMsg::TurnComplete(_))
+            }),
+        )
+        .await
+        .is_err(),
+        "steering abandoned the heartbeat drain"
+    );
+    release
+        .send(())
+        .expect("release excluded tail and completion");
+    let mut saw_usage = false;
+    wait_for_event(codex, |event| {
+        assert!(
+            !matches!(event, EventMsg::ExecCommandBegin(begin) if begin.call_id == "stale-call")
+        );
+        if matches!(event, EventMsg::TokenCount(count)
+            if count.info.as_ref().is_some_and(|info| info.last_token_usage.total_tokens == 42))
+        {
+            saw_usage = true;
+        }
+        matches!(event, EventMsg::TurnComplete(completed) if completed.error.is_none())
+    })
+    .await;
+    assert!(saw_usage, "drain must retain genuine usage");
+    let connections = server.connections();
+    assert_eq!(connections.len(), 2);
+    assert_eq!(connections[0].len(), 3);
+    assert_eq!(connections[1].len(), 1);
+    let follow_up = connections[1][0].body_json();
+    assert_eq!(follow_up["type"], "response.create");
+    assert_eq!(follow_up["previous_response_id"], Value::Null);
+    assert!(!follow_up.to_string().contains("stale-call"));
+    let prompts = message_input_texts(&follow_up, "user")
+        .into_iter()
+        .filter(|text| text == "scheduled check" || text == "human steer")
+        .collect::<Vec<_>>();
+    assert_eq!(prompts, vec!["scheduled check", "human steer"]);
+    codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
 // Merge-safety anchor: full Responses WebSockets reset the unfinished response instead of sending a Lite-only interrupt or reusing its excluded tail.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn steer_resets_full_websocket_after_started_item() -> anyhow::Result<()> {
