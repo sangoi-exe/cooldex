@@ -5,6 +5,7 @@ use codex_core::TurnInputRequest;
 use codex_core::TurnInputSubmission;
 use codex_features::Feature;
 use codex_protocol::AgentPath;
+use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::Op;
@@ -17,6 +18,7 @@ use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
+use core_test_support::wait_for_successful_turn;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
@@ -408,6 +410,162 @@ async fn mailbox_preemption_drains_websocket(scenario: MailboxDrain) -> anyhow::
         follow_up["input"].clone(),
     ));
     assert_eq!(input, json!(expected));
+    server.shutdown().await;
+    Ok(())
+}
+
+#[test_case("The answer is ready.", false; "visible_final")]
+#[test_case("", false; "empty_final")]
+#[test_case("The answer is ready.", true; "steer_after_final")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mailbox_preemption_retains_final(final_text: &str, steer: bool) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    let boundary = responses::ev_reasoning_item("boundary", &["Preparing the answer"], &[]);
+    let mut exchanges = mailbox_initial_responses(&boundary);
+    let mut final_answer = responses::ev_assistant_message("retained-final", final_text);
+    final_answer["item"]["phase"] = json!("final_answer");
+    let completed = responses::ev_completed_with_tokens("first", /*total_tokens*/ 42);
+    let mut drain = vec![
+        json!({"type": "response.interrupt.accepted", "response_id": "first"}),
+        final_answer,
+    ];
+    if steer {
+        // Merge-safety anchor: steer only after the fork has admitted and recorded the final.
+        // Its own ItemCompleted event precedes the change to the mailbox delivery phase.
+        drain.push(responses::ev_reasoning_item("after-final", &["Done"], &[]));
+    }
+    drain.push(completed.clone());
+    exchanges.push(drain);
+    let follow_up = vec![
+        responses::ev_response_created("next"),
+        responses::ev_assistant_message("next-final", "Both updates received."),
+        responses::ev_completed("next"),
+    ];
+    let connections = if steer {
+        // A human cutoff invalidates the interrupted WebSocket continuation.
+        vec![exchanges, vec![follow_up]]
+    } else {
+        exchanges.push(vec![
+            responses::ev_response_created("next-boundary"),
+            responses::ev_reasoning_item("next-reasoning", &["Reading the request"], &[]),
+            responses::ev_completed("next-boundary"),
+        ]);
+        exchanges.push(follow_up);
+        vec![exchanges]
+    };
+    let server = responses::start_websocket_server(connections).await;
+    let release = server.gate_response_event(&boundary);
+    let release_completion = steer.then(|| server.gate_response_event(&completed));
+    let test = start_mailbox_preemption(&server, release).await?;
+    let next_prompt = "Use both worker updates.";
+    let mut answers = Vec::new();
+    let mut observe = |event: &EventMsg| {
+        assert!(
+            !matches!(event, EventMsg::Error(_) | EventMsg::StreamError(_)),
+            "{event:?}"
+        );
+        if let EventMsg::ItemCompleted(item) = event
+            && let TurnItem::AgentMessage(message) = &item.item
+        {
+            answers.push(message.id.clone());
+        }
+    };
+    if let Some(release_completion) = release_completion {
+        wait_for_event(&test.codex, |event| {
+            observe(event);
+            matches!(event, EventMsg::ItemCompleted(item) if item.item.id() == "after-final")
+        })
+        .await;
+        let submission = test
+            .codex
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![super::text(next_prompt)]))
+            .await?;
+        assert!(matches!(submission, TurnInputSubmission::Steered { .. }));
+        release_completion.send(()).expect("release completion");
+    }
+    let mut saw_usage = false;
+    wait_for_event(&test.codex, |event| {
+        observe(event);
+        if let EventMsg::TokenCount(count) = event
+            && count
+                .info
+                .as_ref()
+                .is_some_and(|info| info.last_token_usage.total_tokens == 42)
+        {
+            saw_usage = true;
+        }
+        matches!(event, EventMsg::TurnComplete(done) if done.error.is_none())
+    })
+    .await;
+    assert!(saw_usage, "the retained completion must report usage");
+    if steer {
+        assert_eq!(answers, ["retained-final", "next-final"]);
+    } else {
+        assert_eq!(
+            server.single_connection().len(),
+            3,
+            "only warmup, generation and interrupt"
+        );
+        assert_eq!(answers, ["retained-final"]);
+        let submission = test
+            .codex
+            .start_or_steer_turn(TurnInputRequest::user_input(vec![super::text(next_prompt)]))
+            .await?;
+        assert!(matches!(submission, TurnInputSubmission::Started { .. }));
+        wait_for_successful_turn(&test.codex).await;
+    }
+
+    let connections = server.connections();
+    let first = &connections[0];
+    assert_eq!(first[0].body_json()["generate"], false);
+    assert_eq!(
+        first[2].body_json(),
+        json!({"type": "response.interrupt", "response_id": "first", "mode": "discard_partial_items"}),
+    );
+    let requests = connections.last().expect("mail delivery connection");
+    let prompt = if steer {
+        assert_eq!(connections.len(), 2);
+        assert_eq!(first.len(), 3);
+        assert_eq!(requests.len(), 1);
+        let request = requests[0].body_json();
+        assert_eq!(request["previous_response_id"], Value::Null);
+        request
+    } else {
+        assert_eq!(connections.len(), 1);
+        assert_eq!(requests.len(), 5);
+        let request = requests[3].body_json();
+        assert!(
+            request["input"]
+                .as_array()
+                .expect("fresh prompt")
+                .iter()
+                .all(|item| item["type"] != "agent_message")
+        );
+        request
+    };
+    assert!(
+        prompt["input"]
+            .as_array()
+            .expect("user input")
+            .iter()
+            .any(|item| {
+                item["role"] == "user"
+                    && item["content"] == json!([{"type": "input_text", "text": next_prompt}])
+            })
+    );
+    let input = responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(
+        requests.last().expect("mail delivery").body_json()["input"].clone(),
+    ));
+    let mail = input
+        .as_array()
+        .expect("delivery input")
+        .iter()
+        .filter(|item| item["type"] == "agent_message")
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(mail, expected_mailbox_input());
+    test.codex.shutdown_and_wait().await?;
     server.shutdown().await;
     Ok(())
 }

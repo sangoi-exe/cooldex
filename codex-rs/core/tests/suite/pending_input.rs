@@ -1761,6 +1761,38 @@ async fn queued_inter_agent_mail_does_not_restart_after_final_answer(final_answe
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn queued_inter_agent_mail_after_final_does_not_preempt_trailing_reasoning() {
+    let (release, gate) = oneshot::channel();
+    let mut answer = responses::ev_assistant_message("final", "The answer is ready.");
+    answer["item"]["phase"] = json!("final_answer");
+    let (server, _completions) = start_streaming_sse_server(vec![
+        vec![
+            chunk(ev_response_created("first")),
+            chunk(answer),
+            chunk(ev_reasoning_item_added("after-final", &["Done"])),
+            gated_chunk(
+                gate,
+                vec![
+                    ev_reasoning_item("after-final", &["Done"], &[]),
+                    ev_completed("first"),
+                ],
+            ),
+        ],
+        response_completed_chunks("unexpected-follow-up"),
+    ])
+    .await;
+    let codex = build_codex(&server).await;
+    submit_user_input(&codex, "first prompt").await;
+    wait_for_reasoning_item_started(&codex).await;
+    // Native mail must arrive after the final, not transfer into turn-local input at startup.
+    submit_queue_only_agent_mail(&codex, "late child update").await;
+    release.send(()).expect("release trailing reasoning");
+    wait_for_successful_turn(&codex).await;
+    assert_eq!(server.requests().await.len(), 1);
+    server.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn injected_response_item_reopens_turn_after_final_answer() {
     const INITIAL_PROMPT: &str = "first prompt";
     const INJECTED_CONTEXT: &str = "late injected context";
