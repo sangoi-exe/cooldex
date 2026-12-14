@@ -554,8 +554,65 @@ async fn mailbox_preemption_retains_final(final_text: &str, steer: bool) -> anyh
                     && item["content"] == json!([{"type": "input_text", "text": next_prompt}])
             })
     );
+    assert_worker_updates(requests.last().expect("mail delivery"));
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mailbox_preemption_delivers_mail_on_first_request_after_compaction() -> anyhow::Result<()>
+{
+    core_test_support::skip_if_no_network!(Ok(()));
+
+    let boundary = responses::ev_reasoning_item("boundary", &["Preparing the answer"], &[]);
+    let mut exchanges = mailbox_initial_responses(&boundary);
+    // Only the two worker updates require continuation. Force a rollover during that drain.
+    exchanges.push(vec![
+        json!({"type": "response.interrupt.accepted", "response_id": "first"}),
+        responses::ev_completed_with_tokens("first", /*total_tokens*/ 330_000),
+    ]);
+    exchanges.push(vec![
+        json!({
+            "type": "response.output_item.done",
+            "item": {"type": "compaction", "encrypted_content": "COMPACT_SUMMARY"}
+        }),
+        responses::ev_completed("compact"),
+    ]);
+    exchanges.push(vec![
+        responses::ev_response_created("continuation"),
+        responses::ev_assistant_message("answer", "Both updates received."),
+        responses::ev_completed("continuation"),
+    ]);
+    let handoff = vec![
+        responses::ev_assistant_message("handoff", "Continue with the worker updates."),
+        responses::ev_completed("handoff"),
+    ];
+    let server = responses::start_websocket_server(vec![exchanges, vec![handoff]]).await;
+    let release = server.gate_response_event(&boundary);
+    let test = start_mailbox_preemption(&server, release).await?;
+    wait_for_successful_turn(&test.codex).await;
+
+    let connections = server.connections();
+    let requests = &connections[0];
+    assert_eq!(requests.len(), 5);
+    assert_eq!(requests[2].body_json()["type"], "response.interrupt");
+    assert!(
+        requests[3].body_json()["input"]
+            .as_array()
+            .expect("compact input")
+            .iter()
+            .any(|item| item["type"] == "compaction_trigger")
+    );
+    assert_worker_updates(&requests[4]);
+    test.codex.shutdown_and_wait().await?;
+    server.shutdown().await;
+    Ok(())
+}
+
+fn assert_worker_updates(request: &responses::WebSocketRequest) {
     let input = responses::strip_response_item_ids_from_json(responses::strip_metadata_from_json(
-        requests.last().expect("mail delivery").body_json()["input"].clone(),
+        request.body_json()["input"].clone(),
     ));
     let mail = input
         .as_array()
@@ -565,9 +622,6 @@ async fn mailbox_preemption_retains_final(final_text: &str, steer: bool) -> anyh
         .cloned()
         .collect::<Vec<_>>();
     assert_eq!(mail, expected_mailbox_input());
-    test.codex.shutdown_and_wait().await?;
-    server.shutdown().await;
-    Ok(())
 }
 
 #[test_case(2; "disconnect_before_interrupt")]

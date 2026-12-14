@@ -2816,10 +2816,8 @@ async fn try_run_sampling_request(
                     if step_context.settings.model_info.use_responses_lite
                         && drain.request_lite(&mut stream)
                     {
-                        // Retain completed items and the response ID for incremental continuation.
-                        // Further item boundaries must not drop the stream while it drains.
+                        // Merge-safety anchor: a retained final can defer mail during the drain. Let run_turn check the queue separately from model-required follow-up.
                         *draining_for_mailbox = true;
-                        needs_follow_up = true;
                         continue;
                     }
                     break Ok(SamplingRequestResult {
