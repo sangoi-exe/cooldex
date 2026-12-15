@@ -1,11 +1,6 @@
-//! Coordinates maintenance jobs that replace local rollout files.
+//! Serializes rollout compression scans within one Codex home.
 //!
-//! Rollout compression and legacy rollout migration both publish by renaming a replacement over an
-//! existing rollout path. They must not do that at the same time for one Codex home, so they share
-//! this process-scoped, nonblocking file lock.
-//!
-//! This is separate from per-thread writer locks, which protect live rollout appenders. It is also
-//! separate from compression's durable run marker, which throttles how often compression scans.
+//! Merge-safety anchor: writable resume converts history under the thread's writer lock, not this home-wide lock. Compression also checks that thread's writer and pending import before publication. The durable run marker limits scan frequency.
 
 use std::fs;
 use std::fs::File;
@@ -19,7 +14,7 @@ const ROLLOUT_MAINTENANCE_LOCK: &str = "rollout-maintenance.lock";
 #[path = "maintenance_tests.rs"]
 mod tests;
 
-/// Holds exclusive ownership of operations that replace local rollout files.
+/// Holds the home-wide compression lock.
 pub struct RolloutMaintenanceGuard {
     file: File,
 }
@@ -31,7 +26,7 @@ impl Drop for RolloutMaintenanceGuard {
     }
 }
 
-/// Try to exclude rollout compression and migration for one Codex home.
+/// Try to claim the next compression scan without waiting for another process.
 pub fn try_acquire_rollout_maintenance_lock(
     codex_home: &Path,
 ) -> io::Result<Option<RolloutMaintenanceGuard>> {
