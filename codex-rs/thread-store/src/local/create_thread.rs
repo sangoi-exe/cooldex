@@ -69,18 +69,9 @@ pub(super) async fn create_thread(
     if root_id != params.thread_id {
         // Merge-safety anchor: even a deferred root has reserved its family's opening day.
         // A standalone controller can supply a session ID without a corresponding root thread.
-        let anchor = match store.live_rollout_path(root_id).await {
-            Ok(path) => Some(path),
-            Err(ThreadStoreError::ThreadNotFound { .. }) => {
-                super::thread_rollout_resolver::resolve_current_including_archived(store, root_id)
-                    .await?
-                    .map(|root| root.path)
-            }
-            Err(err) => return Err(err),
-        };
-        if let Some(anchor) = anchor {
-            recorder_params =
-                recorder_params.with_family_day(super::helpers::family_day(&anchor, root_id)?);
+        if let Some(anchor) = super::helpers::family_root_anchor(store, root_id).await? {
+            let day = super::helpers::resolve_family_day(store, root_id, &anchor).await?;
+            recorder_params = recorder_params.with_family_day(day);
         }
     }
     RolloutRecorder::new_with_writer_lock(&config, recorder_params, writer_lock)

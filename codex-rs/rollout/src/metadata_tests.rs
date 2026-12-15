@@ -585,7 +585,7 @@ async fn backfill_sessions_preserves_existing_paginated_memory_mode() {
     let dir = tempdir().expect("tempdir");
     let codex_home = dir.path().to_path_buf();
     let thread_uuid = Uuid::new_v4();
-    let rollout_path = write_rollout_in_sessions_with_cwd(
+    let family_path = write_rollout_in_sessions_with_cwd(
         codex_home.as_path(),
         "2026-01-27T12-34-56",
         "2026-01-27T12:34:56Z",
@@ -594,6 +594,10 @@ async fn backfill_sessions_preserves_existing_paginated_memory_mode() {
         /*git*/ None,
         ThreadHistoryMode::Paginated,
     );
+    let rollout_path = codex_home.join(format!(
+        "sessions/2026/01/27/rollout-2026-01-27T12-34-56-{thread_uuid}.jsonl"
+    ));
+    std::fs::rename(&family_path, &rollout_path).unwrap();
 
     let runtime = codex_state::StateRuntime::init(
         codex_state::SqliteConfig::new_for_testing(codex_home.as_path().abs()),
@@ -619,6 +623,12 @@ async fn backfill_sessions_preserves_existing_paginated_memory_mode() {
 
     backfill_sessions(runtime.as_ref(), codex_home.as_path(), "test-provider").await;
 
+    assert_eq!(
+        runtime.get_backfill_state().await.unwrap().last_watermark,
+        Some(backfill_watermark_for_path(&codex_home, &rollout_path))
+    );
+    assert!(rollout_path.is_file());
+    assert!(!family_path.exists());
     assert_eq!(
         runtime
             .get_thread_memory_mode(thread_id)

@@ -154,6 +154,75 @@ async fn child_inherits_unloaded_roots_opening_day() {
 }
 
 #[tokio::test]
+async fn old_child_uses_archived_root_birth_and_rejects_a_missing_root()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let store = LocalThreadStore::new(test_config(home.path()), None);
+    let root = ThreadId::new();
+    let archived = super::test_support::write_session_file_with(
+        home.path(),
+        home.path().join("archived_sessions"),
+        "2024-02-29T23-59-59",
+        root.to_string().parse()?,
+        "root",
+        Some("test-provider"),
+        ThreadHistoryMode::Paginated,
+    )?;
+    let original = std::fs::read(&archived)?;
+    let child = ThreadId::new();
+    let mut params = create_params(child, ThreadHistoryMode::Paginated);
+    params.session_id = root.into();
+    params.parent_thread_id = Some(root);
+    store.create_thread(params).await?;
+    let family = home
+        .path()
+        .join("sessions/2024/02/29")
+        .join(root.to_string());
+    assert!(store.live_rollout_path(child).await?.starts_with(&family));
+    assert_eq!(std::fs::read(&archived)?, original);
+
+    let holder = ThreadId::new();
+    let path = super::test_support::write_session_file_with(
+        home.path(),
+        home.path().join("sessions/2025/01/04"),
+        "2025-01-04T10-00-00",
+        holder.to_string().parse()?,
+        "old child",
+        Some("test-provider"),
+        ThreadHistoryMode::Paginated,
+    )?;
+    let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    header["payload"]["session_id"] = serde_json::json!(root);
+    header["payload"]["parent_thread_id"] = serde_json::json!(root);
+    std::fs::write(&path, format!("{header}\n"))?;
+    assert_eq!(
+        super::helpers::resolve_family_day(&store, root, &path).await?,
+        chrono::NaiveDate::from_ymd_opt(2024, 2, 29).expect("root date")
+    );
+    std::fs::remove_file(archived)?;
+    assert!(matches!(
+        super::helpers::resolve_family_day(&store, root, &path).await,
+        Err(crate::ThreadStoreError::ThreadNotFound { thread_id }) if thread_id == root
+    ));
+
+    header["payload"]
+        .as_object_mut()
+        .expect("metadata")
+        .remove("parent_thread_id");
+    std::fs::write(&path, format!("{header}\n"))?;
+    let edit = path.with_file_name(format!(
+        "rollout-2025-01-05T12-00-00-{holder}_{}.jsonl",
+        ThreadId::new()
+    ));
+    std::fs::copy(&path, &edit)?;
+    assert_eq!(
+        super::helpers::resolve_family_day(&store, root, &edit).await?,
+        chrono::NaiveDate::from_ymd_opt(2025, 1, 4).expect("standalone birth")
+    );
+    Ok(())
+}
+
+#[tokio::test]
 async fn append_receipt_maps_raw_positions_around_acknowledged_records() {
     let home = TempDir::new().expect("temp dir");
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);

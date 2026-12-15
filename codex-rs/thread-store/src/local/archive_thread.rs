@@ -114,6 +114,7 @@ mod tests {
 
     use super::*;
     use crate::ArchiveThreadParams;
+    use crate::DeleteThreadParams;
     use crate::ListThreadsParams;
     use crate::ThreadSortKey;
     use crate::ThreadStore;
@@ -121,7 +122,118 @@ mod tests {
     use crate::local::test_support::checkpoint;
     use crate::local::test_support::test_config;
     use crate::local::test_support::write_session_file;
+    use crate::local::test_support::write_session_file_with;
     use crate::local::test_support::write_session_file_with_history_mode;
+
+    #[tokio::test]
+    async fn monolith_lifecycle_preserves_selected_edit_and_shared_day()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let home = TempDir::new()?;
+        let config = test_config(home.path());
+        let db = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await?;
+        let store = LocalThreadStore::new(config, Some(db.clone()));
+        let uuid = Uuid::from_u128(211);
+        let thread_id = ThreadId::from_u128(uuid.as_u128());
+        let day = home.path().join("sessions/2025/01/03");
+        let birth = write_session_file_with(
+            home.path(),
+            day.clone(),
+            "2025-01-03T23-59-59",
+            uuid,
+            "root",
+            Some("test-provider"),
+            ThreadHistoryMode::Paginated,
+        )?;
+        let sibling = write_session_file_with(
+            home.path(),
+            day.clone(),
+            "2025-01-03T23-59-58",
+            Uuid::from_u128(212),
+            "sibling",
+            Some("test-provider"),
+            ThreadHistoryMode::Paginated,
+        )?;
+        let untouched = fs::read(&sibling)?;
+        let compressed = zstd::encode_all(fs::File::open(&birth)?, 1)?;
+        fs::write(birth.with_extension("jsonl.zst"), &compressed)?;
+        let edit = ThreadId::new();
+        let edit_day = home.path().join("sessions/2025/01/04");
+        fs::create_dir_all(&edit_day)?;
+        let selected = edit_day.join(format!(
+            "rollout-2025-01-04T00-00-01-{thread_id}_{edit}.jsonl.zst"
+        ));
+        fs::write(&selected, &compressed)?;
+        fs::File::options()
+            .write(true)
+            .open(&selected)?
+            .set_modified(SystemTime::now() - Duration::from_secs(86_400))?;
+        let old_time = selected.metadata()?.modified()?;
+        let mut builder = codex_state::ThreadMetadataBuilder::new(
+            thread_id,
+            selected.clone(),
+            Utc::now(),
+            SessionSource::Cli,
+        );
+        builder.history_mode = ThreadHistoryMode::Paginated;
+        builder.cwd = home.path().to_path_buf();
+        db.upsert_thread(&builder.build("test-provider")).await?;
+
+        store
+            .archive_thread(ArchiveThreadParams { thread_id })
+            .await?;
+        let archive = home.path().join(ARCHIVED_SESSIONS_SUBDIR);
+        let archived = archive.join(selected.file_name().expect("selected filename"));
+        assert_eq!(
+            db.get_thread(thread_id)
+                .await?
+                .expect("archived row")
+                .rollout_path,
+            archived
+        );
+        assert_eq!(fs::read(&archived)?, compressed);
+        assert_eq!(
+            crate::local::helpers::resolve_family_day(&store, thread_id, &archived).await?,
+            chrono::NaiveDate::from_ymd_opt(2025, 1, 3).expect("original local day")
+        );
+        assert_eq!(archived.metadata()?.modified()?, old_time);
+        assert!(
+            archive
+                .join(birth.file_name().expect("birth filename"))
+                .is_file()
+        );
+        assert!(!birth.exists());
+        assert!(!selected.exists());
+        assert_eq!(fs::read(&sibling)?, untouched);
+        store
+            .unarchive_thread(ArchiveThreadParams { thread_id })
+            .await?;
+        assert_eq!(
+            db.get_thread(thread_id)
+                .await?
+                .expect("restored row")
+                .rollout_path,
+            selected
+        );
+        assert_eq!(fs::read(&selected)?, compressed);
+        assert!(selected.metadata()?.modified()? > old_time);
+        assert!(birth.is_file());
+        assert!(birth.with_extension("jsonl.zst").is_file());
+        assert!(!archived.exists());
+
+        store
+            .delete_thread(DeleteThreadParams { thread_id })
+            .await?;
+        assert!(!birth.exists());
+        assert!(!birth.with_extension("jsonl.zst").exists());
+        assert!(!selected.exists());
+        assert!(edit_day.is_dir());
+        assert_eq!(fs::read(&sibling)?, untouched);
+        Ok(())
+    }
 
     #[tokio::test]
     async fn archive_round_trip_preserves_cut_and_touches_only_active_part() -> std::io::Result<()>
@@ -368,11 +480,9 @@ mod tests {
             .expect("session directory")
             .join("alternate");
         std::fs::create_dir(&alternate_directory).expect("alternate session directory");
-        let selected_rollout_path = alternate_directory.join("..").join(
-            active_path
-                .strip_prefix(home.path().join("sessions"))
-                .expect("branch"),
-        );
+        let selected_rollout_path = alternate_directory
+            .join("..")
+            .join(active_path.file_name().expect("birth filename"));
         let runtime = codex_state::StateRuntime::init(
             codex_state::SqliteConfig::new_for_testing(home.path().abs()),
             config.default_model_provider_id.clone(),

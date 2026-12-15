@@ -99,21 +99,70 @@ pub fn open_rollout_seekable_reader(
     Segmented::seekable(anchor, head, source, is_cancelled)
 }
 
+/// Returns the logical JSONL end from the current head without opening sealed parts.
+/// A sized frame supplies its declared length, not a validation of its payload.
+pub fn rollout_decoded_len(path: &Path, is_cancelled: impl Fn() -> bool) -> io::Result<u64> {
+    if is_cancelled() {
+        return Err(io::Error::other("rollout read cancelled"));
+    }
+    let anchor = plain_rollout_path(path);
+    let head = Part::head(&anchor)?;
+    let len = match RolloutReader::open(&head.path(&anchor))? {
+        RolloutReader::Plain(file) => file.metadata()?.len(),
+        RolloutReader::Compressed(file) => compressed_len(file, &is_cancelled)?,
+    };
+    if is_cancelled() {
+        return Err(io::Error::other("rollout read cancelled"));
+    }
+    head.byte_start
+        .checked_add(len)
+        .ok_or_else(|| io::Error::other("rollout byte offset overflow"))
+}
+
+fn compressed_len(file: File, is_cancelled: &impl Fn() -> bool) -> io::Result<u64> {
+    let len = file.metadata()?.len();
+    if len > zstd::zstd_safe::DCtx::in_size() as u64 {
+        return copy_decoded(file, &mut io::sink(), is_cancelled);
+    }
+    let mut bytes = vec![0; len as usize];
+    CancellableReader {
+        inner: file,
+        is_cancelled,
+    }
+    .read_exact(&mut bytes)?;
+    // Compressed representations are immutable. A first-frame size alone would miss
+    // appended frames, so only trust it when the frame spans the entire open file.
+    if zstd::zstd_safe::find_frame_compressed_size(&bytes) == Ok(bytes.len())
+        && let Ok(Some(size)) = zstd::zstd_safe::get_frame_content_size(&bytes)
+    {
+        return Ok(size);
+    }
+    copy_decoded(bytes.as_slice(), &mut io::sink(), is_cancelled)
+}
+
+fn copy_decoded(
+    source: impl Read,
+    output: &mut impl io::Write,
+    is_cancelled: &impl Fn() -> bool,
+) -> io::Result<u64> {
+    // Empty and skippable frames can consume input without producing decoded bytes.
+    let source = CancellableReader {
+        inner: source,
+        is_cancelled,
+    };
+    let mut reader = CancellableReader {
+        inner: zstd::stream::read::Decoder::new(source)?,
+        is_cancelled,
+    };
+    io::copy(&mut reader, output)
+}
+
 fn snapshot(source: RolloutReader, is_cancelled: &impl Fn() -> bool) -> io::Result<File> {
     match source {
         RolloutReader::Plain(file) => Ok(file),
         RolloutReader::Compressed(file) => {
             let mut decoded = tempfile::tempfile()?;
-            // Empty and skippable frames can consume input without producing decoded bytes.
-            let file = CancellableReader {
-                inner: file,
-                is_cancelled,
-            };
-            let mut reader = CancellableReader {
-                inner: zstd::stream::read::Decoder::new(file)?,
-                is_cancelled,
-            };
-            io::copy(&mut reader, &mut decoded)?;
+            copy_decoded(file, &mut decoded, is_cancelled)?;
             decoded.rewind()?;
             Ok(decoded)
         }

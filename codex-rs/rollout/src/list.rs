@@ -18,9 +18,10 @@ use uuid::Uuid;
 
 #[path = "list_files.rs"]
 mod files;
-pub(crate) use files::BRANCH_DEPTH;
-pub(crate) use files::birth_name;
+pub use files::ManagedRolloutLayout;
 pub(crate) use files::managed_directory;
+pub(crate) use files::managed_rollout;
+pub use files::managed_rollout_layout;
 
 use super::ARCHIVED_SESSIONS_SUBDIR;
 use super::SESSIONS_SUBDIR;
@@ -1091,12 +1092,12 @@ pub(crate) async fn visit_rollout_filenames<T>(
                 stack.push((path, depth + 1));
                 continue;
             }
-            if depth != BRANCH_DEPTH || !file_type.is_file() {
+            if !file_type.is_file() {
                 continue;
             }
             // Check filename matches before RolloutFile::from_path(), which calls
             // Path::exists() to check for a compressed rollout's plain sibling.
-            let Some(file_name) = birth_name(&path) else {
+            let Some((_, file_name)) = managed_rollout(root, &path) else {
                 continue;
             };
             if !matches(&file_name) {
@@ -1120,6 +1121,23 @@ pub(crate) async fn visit_rollout_filenames<T>(
         }
     }
     Ok(None)
+}
+
+/// Returns every managed filename claiming this thread in one collection. Retain conflicting
+/// copies and unreadable files: the writable owner must validate them before conversion.
+pub async fn managed_thread_rollouts(root: &Path, thread_id: ThreadId) -> io::Result<Vec<PathBuf>> {
+    let mut paths = Vec::new();
+    visit_rollout_filenames::<()>(
+        root,
+        /*excluded_path*/ None,
+        |name| name.thread_id() == thread_id,
+        |_, path| {
+            paths.push(path);
+            ControlFlow::Continue(())
+        },
+    )
+    .await?;
+    Ok(paths)
 }
 
 async fn find_rollout_path_by_rollout_id_from_filenames(
@@ -1252,14 +1270,16 @@ pub async fn prefetch_sibling_rollout_paths(
     let active_root = codex_home.join(SESSIONS_SUBDIR);
     let canonical_root = tokio::fs::canonicalize(&active_root).await?;
     let canonical_child = tokio::fs::canonicalize(child_path).await?;
-    let Some(directory) = canonical_child
-        .parent()
-        .and_then(Path::parent)
-        .filter(|directory| directory.starts_with(&canonical_root))
-    else {
+    if managed_rollout_layout(&canonical_root, &canonical_child)
+        != Some(ManagedRolloutLayout::Family)
+    {
+        return Ok(HashMap::new());
+    }
+    let Some(directory) = canonical_child.parent().and_then(Path::parent) else {
         return Ok(HashMap::new());
     };
     let ids = files::collect_sibling_rollout_ids(
+        &canonical_root,
         directory,
         child_name.thread_id(),
         child_name.rollout_id(),

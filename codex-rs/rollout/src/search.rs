@@ -28,8 +28,29 @@ use crate::segments::Part;
 const MATCH_CONTEXT_BEFORE_CHARS: usize = 48;
 const MATCH_CONTEXT_AFTER_CHARS: usize = 96;
 
-/// Search matches keyed by the canonical `.jsonl` path for each rollout.
-pub type RolloutSearchMatches = HashMap<PathBuf, Option<String>>;
+/// Physical candidates in decoded byte order, keyed by the canonical rollout birth path.
+pub type RolloutSearchMatches = HashMap<PathBuf, Vec<RolloutSearchHit>>;
+
+pub struct RolloutSearchHit {
+    file: SearchFile,
+    first: Option<ContentMatch>,
+}
+
+impl RolloutSearchHit {
+    /// A complete uncut compressed source already supplied its first visible snippet.
+    pub fn legacy_snippet(&self) -> Option<&str> {
+        if self.file.byte_start == 0 && self.file.byte_end.is_none() {
+            return self.first.as_ref().map(|hit| hit.snippet.as_str());
+        }
+        None
+    }
+}
+
+struct ContentMatch {
+    ordinal: Option<u64>,
+    local_end: u64,
+    snippet: String,
+}
 
 pub async fn search_rollout_paths(
     rg_command: &Path,
@@ -67,22 +88,40 @@ pub async fn search_rollout_matches(
     for file in search_files(&root).await? {
         if file.path.extension().is_some_and(|ext| ext == "zst") {
             compressed.push(file);
-        } else if let Some(pattern) = &fallback {
-            let mut lines = file.open().await?;
-            while let Some(line) = lines.next_line().await? {
-                if pattern.is_match(&line) {
-                    matches.insert(file.anchor, None);
-                    break;
+            continue;
+        }
+        let matched = if let Some(pattern) = &fallback {
+            let pattern = pattern.clone();
+            compression::read_physical_records(&file.path, file.local_limit(None), move |records| {
+                for record in records {
+                    if pattern.is_match(&record?.text) {
+                        return Ok(true);
+                    }
                 }
-            }
-        } else if plain_matches
-            .as_ref()
-            .is_some_and(|hits| hits.contains(&rollout_search_path(&file.path)))
-        {
-            matches.insert(file.anchor, None);
+                Ok(false)
+            })
+            .await?
+        } else {
+            plain_matches
+                .as_ref()
+                .is_some_and(|hits| hits.contains(&rollout_search_path(&file.path)))
+        };
+        if matched {
+            matches
+                .entry(file.anchor.clone())
+                .or_default()
+                .push(RolloutSearchHit { file, first: None });
         }
     }
-    matches.extend(scan_compressed_rollout_matches(&compressed, search_term).await);
+    for hit in scan_compressed_rollout_matches(&compressed, search_term).await {
+        matches
+            .entry(hit.file.anchor.clone())
+            .or_default()
+            .push(hit);
+    }
+    for hits in matches.values_mut() {
+        hits.sort_unstable_by_key(|hit| hit.file.byte_start);
+    }
     Ok(matches)
 }
 
@@ -151,18 +190,21 @@ pub fn rollout_search_path(path: &Path) -> PathBuf {
     path
 }
 
+#[derive(Clone)]
 struct SearchFile {
     anchor: PathBuf,
     path: PathBuf,
-    birth_limit: Option<u64>,
+    byte_start: u64,
+    byte_end: Option<u64>,
 }
 
 impl SearchFile {
-    async fn open(&self) -> io::Result<compression::RolloutLineReader> {
-        match self.birth_limit {
-            Some(limit) => compression::open_rollout_prefix_line_reader(&self.path, limit).await,
-            None => compression::open_rollout_line_reader(&self.path).await,
-        }
+    fn local_limit(&self, end: Option<HistoryPosition>) -> Option<u64> {
+        self.byte_end
+            .into_iter()
+            .chain(end.map(|end| end.end_byte_offset))
+            .min()
+            .map(|limit| limit.saturating_sub(self.byte_start))
     }
 }
 
@@ -184,24 +226,26 @@ async fn search_files(root: &Path) -> io::Result<Vec<SearchFile>> {
         for path in births {
             let anchor = compression::plain_rollout_path(&path);
             let head = Part::head(&anchor)?;
-            let mut birth_limit = None;
-            for number in 1..=head.number {
+            let mut byte_end = None;
+            for number in (1..=head.number).rev() {
                 let part = head.at(&anchor, number)?;
-                birth_limit.get_or_insert(part.byte_start);
                 if let Some((path, _)) =
                     compression::existing_rollout_with_metadata_sync(&part.path(&anchor))
                 {
                     files.push(SearchFile {
                         anchor: anchor.clone(),
                         path,
-                        birth_limit: None,
+                        byte_start: part.byte_start,
+                        byte_end,
                     });
                 }
+                byte_end = Some(part.byte_start);
             }
             files.push(SearchFile {
                 anchor,
                 path,
-                birth_limit,
+                byte_start: 0,
+                byte_end,
             });
         }
         Ok(files)
@@ -215,74 +259,118 @@ pub async fn first_rollout_content_match_snippet(
     search_term: &str,
 ) -> io::Result<Option<String>> {
     let lines = compression::open_rollout_line_reader(path).await?;
-    first_content_match_snippet(lines, search_term, &mut None, None).await
+    let (json_term, term) = search_patterns(search_term)?;
+    lines
+        .find_map(move |line| {
+            if !json_term.is_match(line) {
+                return None;
+            }
+            content_match_snippet(line, &term, None).map(|(_, snippet)| snippet)
+        })
+        .await
 }
 
-/// Search only the admitted, ordinal-bearing portion of a paginated source.
+/// Search matching physical parts in source order, clipped to the selected lineage.
 pub async fn first_rollout_range_match_snippet(
-    path: &Path,
+    hits: &[RolloutSearchHit],
     search_term: &str,
     start_ordinal: u64,
     end: Option<HistoryPosition>,
 ) -> io::Result<Option<String>> {
-    let lines = match end {
-        Some(end) => {
-            compression::open_rollout_prefix_line_reader(path, end.end_byte_offset).await?
-        }
-        None => compression::open_rollout_line_reader(path).await?,
-    };
     let ordinals = start_ordinal..end.map_or(u64::MAX, |end| end.end_ordinal_exclusive);
-    first_content_match_snippet(lines, search_term, &mut None, Some(ordinals)).await
+    let mut patterns = None;
+    for hit in hits {
+        let limit = hit.file.local_limit(end);
+        if limit == Some(0) {
+            break;
+        }
+        // Merge-safety anchor: a compressed scan proves only its first content match.
+        // A copied or excluded first item does not rule out later admitted records.
+        if let Some(first) = &hit.first {
+            if limit.is_some_and(|limit| first.local_end > limit) {
+                continue;
+            }
+            if first.ordinal.is_some_and(|n| ordinals.contains(&n)) {
+                return Ok(Some(first.snippet.clone()));
+            }
+        }
+        if let Some(found) = first_part_match(
+            &hit.file,
+            limit,
+            search_term,
+            &mut patterns,
+            Some(ordinals.clone()),
+        )
+        .await?
+        {
+            return Ok(Some(found.snippet));
+        }
+    }
+    Ok(None)
 }
 
-async fn first_content_match_snippet(
-    lines: compression::RolloutLineReader,
+fn search_patterns(search_term: &str) -> io::Result<(Regex, Regex)> {
+    Ok((
+        case_insensitive_literal_regex(json_escaped_search_term(search_term)?)?,
+        case_insensitive_literal_regex(search_term)?,
+    ))
+}
+
+async fn first_part_match(
+    file: &SearchFile,
+    limit: Option<u64>,
     search_term: &str,
     patterns: &mut Option<(Regex, Regex)>,
     ordinals: Option<std::ops::Range<u64>>,
-) -> io::Result<Option<String>> {
+) -> io::Result<Option<ContentMatch>> {
     // Keep compilation errors inside the caller's per-file error handler.
-    let (json_search_term, search_term) = match patterns {
+    let (json_term, term) = match patterns {
         Some(patterns) => patterns,
-        None => patterns.insert((
-            case_insensitive_literal_regex(json_escaped_search_term(search_term)?)?,
-            case_insensitive_literal_regex(search_term)?,
-        )),
+        None => patterns.insert(search_patterns(search_term)?),
     };
-    let json_search_term = json_search_term.clone();
-    let search_term = search_term.clone();
-    lines
-        .find_map(move |line| {
-            if json_search_term.is_match(line) {
-                content_match_snippet(line, &search_term, ordinals.as_ref())
-            } else {
-                None
+    let json_term = json_term.clone();
+    let term = term.clone();
+    compression::read_physical_records(&file.path, limit, move |records| {
+        for record in records {
+            let record = record?;
+            if json_term.is_match(&record.text)
+                && let Some((ordinal, snippet)) =
+                    content_match_snippet(&record.text, &term, ordinals.as_ref())
+            {
+                return Ok(Some(ContentMatch {
+                    ordinal,
+                    local_end: record.byte_end,
+                    snippet,
+                }));
             }
-        })
-        .await
+        }
+        Ok(None)
+    })
+    .await
 }
 
 async fn scan_compressed_rollout_matches(
     files: &[SearchFile],
     search_term: &str,
-) -> RolloutSearchMatches {
+) -> Vec<RolloutSearchHit> {
     const COMPRESSED_SEARCH_WORKERS: usize = 4;
     let scan = async |files: &[SearchFile]| {
-        let mut matches = HashMap::new();
+        let mut matches = Vec::new();
         let mut patterns = None;
         for file in files {
-            let result = async {
-                first_content_match_snippet(file.open().await?, search_term, &mut patterns, None)
-                    .await
-            }
-            .await;
-            match result {
-                Ok(Some(snippet)) => {
-                    // Only an uncut compressed birth can supply the first snippet for an entire branch.
-                    let complete = file.birth_limit.is_none()
-                        && compression::plain_rollout_path(&file.path) == file.anchor;
-                    matches.insert(file.anchor.clone(), complete.then_some(snippet));
-                }
+            match first_part_match(
+                file,
+                file.local_limit(None),
+                search_term,
+                &mut patterns,
+                None,
+            )
+            .await
+            {
+                Ok(Some(first)) => matches.push(RolloutSearchHit {
+                    file: file.clone(),
+                    first: Some(first),
+                }),
                 Ok(None) => {}
                 Err(err) => {
                     tracing::warn!(path = %file.path.display(), %err, "Failed to search compressed rollout")
@@ -291,7 +379,7 @@ async fn scan_compressed_rollout_matches(
         }
         matches
     };
-    let mut matches = HashMap::new();
+    let mut matches = Vec::new();
     let chunk_size = files.len().div_ceil(COMPRESSED_SEARCH_WORKERS).max(1);
     for batch in join_all(files.chunks(chunk_size).map(scan)).await {
         matches.extend(batch);
@@ -315,7 +403,7 @@ fn content_match_snippet(
     jsonl_line: &str,
     search_term: &Regex,
     ordinals: Option<&std::ops::Range<u64>>,
-) -> Option<String> {
+) -> Option<(Option<u64>, String)> {
     let rollout_line = crate::parse_rollout_line(jsonl_line.trim()).ok()?;
     if let Some(ordinals) = ordinals
         && !ordinals.contains(&rollout_line.ordinal?)
@@ -323,7 +411,10 @@ fn content_match_snippet(
         return None;
     }
     let text = conversation_text_from_item(&rollout_line.item)?;
-    excerpt_around_match(text.as_str(), search_term)
+    Some((
+        rollout_line.ordinal,
+        excerpt_around_match(text.as_str(), search_term)?,
+    ))
 }
 
 fn conversation_text_from_item(item: &RolloutItem) -> Option<String> {

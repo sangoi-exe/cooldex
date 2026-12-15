@@ -138,7 +138,21 @@ impl<'a> ResumePermit<'a> {
     }
 }
 
-pub(super) fn source_can_share(store: &dyn ThreadStore, source: &StoredThread) -> bool {
+// Merge-safety anchor: a cold writer can relocate a monolith, so only established family
+// anchors may pass the shared list probe. Warm reattachment does not start a writer.
+pub(super) fn cold_source_can_share(
+    store: &dyn ThreadStore,
+    source: &StoredThread,
+    codex_home: &Path,
+) -> bool {
+    source_can_share(store, source)
+        && source.rollout_path.as_ref().is_some_and(|path| {
+            codex_rollout::managed_rollout_layout(&codex_home.join("sessions"), path)
+                == Some(codex_rollout::ManagedRolloutLayout::Family)
+        })
+}
+
+fn source_can_share(store: &dyn ThreadStore, source: &StoredThread) -> bool {
     store.as_any().is::<LocalThreadStore>()
         && source.rollout_path.is_some()
         && source_kind_can_share(&source.source, source.parent_thread_id)
@@ -202,6 +216,13 @@ mod tests {
             verified_cold_source: None,
         };
         assert!(source_can_share(store, &source));
+        let home = test.config.codex_home.as_path();
+        assert!(cold_source_can_share(store, &source, home));
+        let mut monolith = source.clone();
+        monolith.rollout_path = Some(home.join(format!(
+            "sessions/2025/01/05/rollout-2025-01-05T12-00-00-{thread_id}.jsonl"
+        )));
+        assert!(!cold_source_can_share(store, &monolith, home));
         assert!(
             permit
                 .cold_history_can_share(&source, &history)

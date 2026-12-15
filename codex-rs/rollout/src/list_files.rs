@@ -55,8 +55,62 @@ impl Scan {
     }
 }
 
-// Merge-safety anchor: only birth files at YYYY/MM/DD/session/thread/rollout are discovery roots.
-pub(crate) const BRANCH_DEPTH: usize = 6;
+const BRANCH_DEPTH: usize = 6;
+
+/// Physical placement of a managed rollout, independent of its history mode.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ManagedRolloutLayout {
+    Monolith,
+    Family,
+}
+
+/// Classifies a birth path relative to the sessions or archived_sessions directory.
+/// This is a lexical check; discovery must also verify directory and file types.
+pub fn managed_rollout_layout(root: &Path, path: &Path) -> Option<ManagedRolloutLayout> {
+    managed_rollout(root, path).map(|(layout, _)| layout)
+}
+
+// Merge-safety anchor: old paginated files stay discoverable until writable resume converts them.
+// Neither a staged directory nor an individual numbered part is a managed source.
+pub(crate) fn managed_rollout(
+    root: &Path,
+    path: &Path,
+) -> Option<(ManagedRolloutLayout, RolloutFileName)> {
+    let archived = match root.file_name()?.to_str()? {
+        crate::SESSIONS_SUBDIR => false,
+        crate::ARCHIVED_SESSIONS_SUBDIR => true,
+        _ => return None,
+    };
+    let relative = path.strip_prefix(root).ok()?;
+    let basename = relative.file_name()?.to_str()?;
+    let name = RolloutFileName::parse(basename)?;
+    if name.render().ok()? != compression::parse_rollout_file_name(basename)? {
+        return None;
+    }
+    let parent = relative.parent()?;
+    if archived && parent.as_os_str().is_empty() {
+        return Some((ManagedRolloutLayout::Monolith, name));
+    }
+    let mut dirs = parent.iter();
+    let year = dirs.next()?.to_str()?;
+    let month = dirs.next()?.to_str()?;
+    let day = dirs.next()?.to_str()?;
+    if !managed_directory(0, year) || !managed_directory(1, month) || !managed_directory(2, day) {
+        return None;
+    }
+    chrono::NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)?;
+    let Some(session) = dirs.next() else {
+        return (!archived).then_some((ManagedRolloutLayout::Monolith, name));
+    };
+    if !managed_directory(3, session.to_str()?)
+        || dirs.next()?.to_str()? != name.thread_id().to_string()
+        || dirs.next()?.to_str()? != name.rollout_id().to_string()
+        || dirs.next().is_some()
+    {
+        return None;
+    }
+    Some((ManagedRolloutLayout::Family, name))
+}
 
 pub(crate) fn managed_directory(depth: usize, name: &str) -> bool {
     match depth {
@@ -67,20 +121,14 @@ pub(crate) fn managed_directory(depth: usize, name: &str) -> bool {
     }
 }
 
-pub(crate) fn birth_name(path: &Path) -> Option<RolloutFileName> {
-    let name = RolloutFileName::parse(path.file_name()?.to_str()?)?;
-    let branch = path.parent()?;
-    (branch.file_name()?.to_str()? == name.rollout_id().to_string()
-        && branch.parent()?.file_name()?.to_str()? == name.thread_id().to_string())
-    .then_some(name)
-}
-
 pub(super) async fn collect_sibling_rollout_ids(
+    root: &Path,
     directory: &Path,
     thread_id: ThreadId,
     child_rollout_id: RolloutId,
     first_ancestor_id: RolloutId,
 ) -> io::Result<HashSet<RolloutId>> {
+    let root = root.to_path_buf();
     let directory = directory.to_path_buf();
     run_scan(move |scan| {
         let mut ids = HashSet::new();
@@ -111,7 +159,9 @@ pub(super) async fn collect_sibling_rollout_ids(
                 scan.check_cancelled()?;
                 let file = file?;
                 if file.file_type()?.is_file()
-                    && birth_name(&file.path()).is_some_and(|name| name.thread_id() == thread_id)
+                    && managed_rollout(&root, &file.path()).is_some_and(|(_, name)| {
+                        name.thread_id() == thread_id && name.rollout_id() == id
+                    })
                 {
                     ids.insert(id);
                     break;
@@ -130,59 +180,34 @@ pub(super) async fn collect_candidates(root: &Path) -> io::Result<Vec<ThreadCand
     let root = root.to_path_buf();
     run_scan(move |scan| {
         let mut candidates = Vec::new();
-        collect_managed_files(&root, 0, &mut candidates, scan)?;
+        if collect_managed_files(&root, &root, 0, &mut candidates, scan)? {
+            // Unlike a family, a monolith can have a later edit in a different day directory.
+            for candidate in &mut candidates {
+                scan.check_cancelled()?;
+                if managed_rollout_layout(&root, &candidate.path)
+                    == Some(ManagedRolloutLayout::Monolith)
+                {
+                    candidate.incomplete_thread = true;
+                }
+            }
+        }
         Ok(candidates)
     })
     .await
 }
 
+/// Returns whether the budget left part of this subtree unvisited.
 fn collect_managed_files(
+    root: &Path,
     directory: &Path,
     depth: usize,
     candidates: &mut Vec<ThreadCandidate>,
     scan: &Scan,
-) -> io::Result<()> {
-    scan.check_cancelled()?;
-    if depth == BRANCH_DEPTH {
-        for (name, path) in collect_files(
-            directory,
-            |_, path| {
-                let name = birth_name(path)?;
-                let file = compression::RolloutFile::from_path(path.to_path_buf())?;
-                Some((name, file.into_path()))
-            },
-            scan,
-        )? {
-            scan.check_cancelled()?;
-            // Keep unreadable branches in the count: their absence must not elect a sibling.
-            let updated_at = crate::active_rollout_path(&path)
-                .inspect_err(
-                    |err| tracing::warn!(%err, path = %path.display(), "invalid rollout head"),
-                )
-                .ok()
-                .and_then(|active| compression::existing_rollout_with_metadata_sync(&active))
-                .and_then(|(_, metadata)| metadata.modified().ok())
-                .map(OffsetDateTime::from)
-                .and_then(truncate_to_millis);
-            candidates.push(ThreadCandidate {
-                path,
-                id: Uuid::parse_str(&name.thread_id().to_string()).map_err(io::Error::other)?,
-                created_at: name.timestamp(),
-                updated_at,
-                incomplete_thread: false,
-            });
-            if candidates.len() == MAX_SCAN_FILES {
-                break;
-            }
-        }
-        return Ok(());
-    }
-
+) -> io::Result<bool> {
     let mut children = Vec::new();
-    for entry in std::fs::read_dir(directory)? {
-        scan.check_cancelled()?;
-        let entry = entry?;
-        if entry.file_type()?.is_dir()
+    let truncated = visit_entries(directory, scan, |entry| {
+        let kind = entry.file_type()?;
+        if kind.is_dir()
             && entry
                 .file_name()
                 .to_str()
@@ -190,43 +215,71 @@ fn collect_managed_files(
         {
             children.push(entry.path());
         }
+        if !kind.is_file() {
+            return Ok(false);
+        }
+        let path = entry.path();
+        let Some((_, name)) = managed_rollout(root, &path) else {
+            return Ok(false);
+        };
+        let Some(file) = compression::RolloutFile::from_path(path) else {
+            return Ok(false);
+        };
+        if candidates.len() == MAX_SCAN_FILES {
+            return Ok(true);
+        }
+        let path = file.into_path();
+        // Keep unreadable branches in the count: their absence must not elect a sibling.
+        let updated_at = crate::active_rollout_path(&path)
+            .inspect_err(|err| tracing::warn!(%err, path = %path.display(), "invalid rollout head"))
+            .ok()
+            .and_then(|active| compression::existing_rollout_with_metadata_sync(&active))
+            .and_then(|(_, metadata)| metadata.modified().ok())
+            .map(OffsetDateTime::from)
+            .and_then(truncate_to_millis);
+        candidates.push(ThreadCandidate {
+            path,
+            id: Uuid::parse_str(&name.thread_id().to_string()).map_err(io::Error::other)?,
+            created_at: name.timestamp(),
+            updated_at,
+            incomplete_thread: false,
+        });
+        Ok(false)
+    })?;
+    if truncated {
+        return Ok(true);
     }
     children.sort_unstable();
     while let Some(child) = children.pop() {
-        collect_managed_files(&child, depth + 1, candidates, scan)?;
         if candidates.len() == MAX_SCAN_FILES {
             // A cap within one thread can hide another branch of the final candidate.
             if depth == BRANCH_DEPTH - 1
-                && !children.is_empty()
                 && let Some(last) = candidates.last_mut()
             {
                 last.incomplete_thread = true;
             }
-            break;
+            return Ok(true);
+        }
+        if collect_managed_files(root, &child, depth + 1, candidates, scan)? {
+            return Ok(true);
         }
     }
-    Ok(())
+    Ok(false)
 }
 
-/// Collects files in a directory and parses them with `parse`.
-fn collect_files<T, F>(parent: &Path, mut parse: F, scan: &Scan) -> io::Result<Vec<T>>
-where
-    F: FnMut(&str, &Path) -> Option<T>,
-{
+fn visit_entries(
+    parent: &Path,
+    scan: &Scan,
+    mut visit: impl FnMut(std::fs::DirEntry) -> io::Result<bool>,
+) -> io::Result<bool> {
     scan.check_cancelled()?;
-    let dir = std::fs::read_dir(parent)?;
-    let mut collected: Vec<T> = Vec::new();
-    for entry in dir {
+    for entry in std::fs::read_dir(parent)? {
         scan.check_cancelled()?;
-        let entry = entry?;
-        if entry.file_type().map(|ft| ft.is_file()).unwrap_or(false)
-            && let Some(s) = entry.file_name().to_str()
-            && let Some(v) = parse(s, &entry.path())
-        {
-            collected.push(v);
+        if visit(entry?)? {
+            return Ok(true);
         }
     }
-    Ok(collected)
+    Ok(false)
 }
 
 #[cfg(test)]

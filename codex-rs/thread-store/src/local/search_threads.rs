@@ -112,12 +112,12 @@ pub(super) async fn search_threads(
     };
     // Merge-safety anchor: an edit keeps the thread owner but selects a new rollout; old hits are candidates only for that owner's admitted prefixes.
     let mut remaining_rollouts = HashMap::new();
-    for (path, snippet) in matching_rollouts {
+    for (path, hits) in matching_rollouts {
         if let Some(owner) = thread_id_from_rollout_path(&path) {
             remaining_rollouts
                 .entry(owner)
                 .or_insert_with(HashMap::new)
-                .insert(rollout_search_path(&path), snippet);
+                .insert(rollout_search_path(&path), hits);
         }
     }
 
@@ -142,7 +142,7 @@ pub(super) async fn search_threads(
             let Some(thread_id) = item.thread_id else {
                 continue;
             };
-            let Some(mut candidates) = remaining_rollouts.remove(&thread_id) else {
+            let Some(candidates) = remaining_rollouts.remove(&thread_id) else {
                 continue;
             };
             if let Some(account) = &params.account
@@ -160,12 +160,14 @@ pub(super) async fn search_threads(
             }
             let snippet = match item.history_mode {
                 ThreadHistoryMode::Legacy => {
-                    match candidates.remove(&rollout_search_path(&item.path)) {
-                        Some(Some(snippet)) => Some(snippet),
-                        Some(None) => first_rollout_content_match_snippet(&item.path, search_term)
+                    let Some(hits) = candidates.get(&rollout_search_path(&item.path)) else {
+                        continue;
+                    };
+                    match hits.first().and_then(|hit| hit.legacy_snippet()) {
+                        Some(snippet) => Some(snippet.to_owned()),
+                        None => first_rollout_content_match_snippet(&item.path, search_term)
                             .await
                             .map_err(search_read_error)?,
-                        None => None,
                     }
                 }
                 ThreadHistoryMode::Paginated => {
@@ -174,11 +176,13 @@ pub(super) async fn search_threads(
                         .await?;
                     let mut snippet = None;
                     for segment in lineage.segments() {
-                        if !candidates.contains_key(&rollout_search_path(&segment.rollout_path)) {
+                        let Some(hits) =
+                            candidates.get(&rollout_search_path(&segment.rollout_path))
+                        else {
                             continue;
-                        }
+                        };
                         snippet = first_rollout_range_match_snippet(
-                            &segment.rollout_path,
+                            hits,
                             search_term,
                             segment.start_ordinal(),
                             segment.end,

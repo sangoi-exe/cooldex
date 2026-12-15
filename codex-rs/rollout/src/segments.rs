@@ -23,6 +23,11 @@ use crate::RolloutItem;
 use crate::plain_rollout_path;
 use crate::rollout_id_from_path;
 
+mod staging;
+
+pub use staging::stage_paginated_rollout;
+pub use staging::verify_staged_rollout;
+
 #[cfg(test)]
 #[path = "segments_tests.rs"]
 mod tests;
@@ -126,7 +131,7 @@ impl Part {
 
 /// Candidate positions are local to the sealed bytes: one-based raw line, zero-based byte.
 /// Readers apply their own message and marker rules to the original records.
-#[derive(Default, Serialize)]
+#[derive(Default, Deserialize, PartialEq, Serialize)]
 struct MessagePositions {
     users: Vec<(u64, u64)>,
     commentary: Vec<(u64, u64)>,
@@ -156,7 +161,7 @@ impl MessagePositions {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Deserialize, Serialize)]
 pub(crate) struct SealedStart {
     #[serde(flatten)]
     part: Part,

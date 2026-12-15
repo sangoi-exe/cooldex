@@ -117,6 +117,14 @@ fn tail_and_birth_reads_skip_damaged_middle_but_crossing_it_fails() -> io::Resul
     drop(reader);
     fs::remove_file(&middle)?;
     fs::write(middle.with_extension("jsonl.zst"), b"invalid frame")?;
+    assert_eq!(rollout_decoded_len(&anchor, || false)?, 23);
+    let active = head.path(&anchor);
+    fs::write(
+        active.with_extension("jsonl.zst"),
+        zstd::bulk::compress(b"tail\nlater\n", 3)?,
+    )?;
+    fs::remove_file(active)?;
+    assert_eq!(rollout_decoded_len(&anchor, || false)?, 23);
     assert_eq!(
         read_rollout_prefix(&anchor, 4)?,
         Some("α\r\n".as_bytes().to_vec())
@@ -236,7 +244,17 @@ fn cancellation_stops_compressed_input_and_output() -> io::Result<()> {
         assert!(open_rollout_seekable_reader(&path, cancelled).is_err());
         checks.set(0);
         assert!(rollout_contains_prefix(&path, original.len() as u64, cancelled).is_err());
+        checks.set(0);
+        assert!(rollout_decoded_len(&path, cancelled).is_err());
     }
+    // The same output fits in one small sized frame. Its length must be available
+    // within the cancellation budget that interrupted streaming the unsized frame.
+    fs::write(&path, zstd::bulk::compress(&original, 3)?)?;
+    let checks = Cell::new(0);
+    assert_eq!(
+        rollout_decoded_len(&path, || checks.replace(checks.get() + 1) >= 10)?,
+        original.len() as u64
+    );
     Ok(())
 }
 
@@ -311,6 +329,7 @@ fn prefix_bounds_support_sized_unsized_and_concatenated_frames() -> io::Result<(
         (concatenated, [first, second].concat()),
     ] {
         fs::write(&path, compressed)?;
+        assert_eq!(rollout_decoded_len(&path, || false)?, expected.len() as u64);
         let contains = |end| rollout_contains_prefix(&path, end, || false);
         assert!(contains(first.len() as u64)?);
         assert!(contains(expected.len() as u64)?);
@@ -320,5 +339,10 @@ fn prefix_bounds_support_sized_unsized_and_concatenated_frames() -> io::Result<(
         assert_eq!(actual, expected);
         assert!(!path.with_extension("").exists());
     }
+    fs::OpenOptions::new()
+        .append(true)
+        .open(&path)?
+        .write_all(b"invalid")?;
+    assert!(rollout_decoded_len(&path, || false).is_err());
     Ok(())
 }

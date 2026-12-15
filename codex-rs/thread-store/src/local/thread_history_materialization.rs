@@ -93,8 +93,7 @@ async fn logical_rollout_end(path: &Path) -> ThreadStoreResult<u64> {
     let path = path.to_owned();
     let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
     let result = tokio::task::spawn_blocking(move || {
-        let mut reader = codex_rollout::open_rollout_seekable_reader(&path, || stop.is_closed())?;
-        reader.seek(SeekFrom::End(0))
+        codex_rollout::rollout_decoded_len(&path, || stop.is_closed())
     })
     .await
     .map_err(|err| ThreadStoreError::Internal {

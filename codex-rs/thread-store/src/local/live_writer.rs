@@ -111,6 +111,18 @@ pub(super) async fn resume_thread(
             message: format!("thread {} is archived", params.thread_id),
         });
     }
+    let cwd = params
+        .metadata
+        .cwd
+        .clone()
+        .ok_or_else(|| ThreadStoreError::InvalidRequest {
+            message: "local thread store requires a cwd".to_string(),
+        })?;
+    // Merge-safety anchor: publish old local history under writer ownership before validating
+    // a cached revision or opening a recorder. Neither preview nor a warm attach may move it.
+    let rollout_path =
+        super::layout_import::on_resume(store, params.thread_id, rollout_path, writer_lock.clone())
+            .await?;
     let history = match params.history {
         Some(history)
             if !matches!(
@@ -134,13 +146,6 @@ pub(super) async fn resume_thread(
         ),
     };
     let history_mode = canonical_history_mode_from_rollout_items(&history);
-    let cwd = params
-        .metadata
-        .cwd
-        .clone()
-        .ok_or_else(|| ThreadStoreError::InvalidRequest {
-            message: "local thread store requires a cwd".to_string(),
-        })?;
     let config = RolloutConfig {
         codex_home: store.config.codex_home.clone(),
         sqlite: store.config.sqlite.clone(),

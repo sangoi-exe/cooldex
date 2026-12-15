@@ -31,7 +31,9 @@ async fn scans_active_archived_and_compressed_history_bases() -> anyhow::Result<
         archived_child_id,
         Some(archived_base),
     )?;
-    let compressed_path = archived_rollout_path(home.path(), Uuid::from_u128(4));
+    let compressed_path = home.path().join(format!(
+        "archived_sessions/rollout-2025-01-03T12-00-00-{compressed_child_id}.jsonl"
+    ));
     write_rollout(
         compressed_path.clone(),
         compressed_child_id,
@@ -39,6 +41,11 @@ async fn scans_active_archived_and_compressed_history_bases() -> anyhow::Result<
     )?;
     compress_now(compressed_path.as_path())?;
 
+    let old_edit = ThreadId::new();
+    let old_path = home.path().join(format!(
+        "sessions/2025/01/03/rollout-2025-01-03T12-00-00-{active_child_id}_{old_edit}.jsonl"
+    ));
+    write_rollout(old_path, active_child_id, Some(active_base))?;
     for nested in ["parts", ".pending"] {
         let candidate = active_rollout_path(home.path(), Uuid::from_u128(2))
             .parent()
@@ -52,7 +59,8 @@ async fn scans_active_archived_and_compressed_history_bases() -> anyhow::Result<
     }
     let index = RolloutReferenceIndex::scan(home.path()).await?;
 
-    assert_eq!(index.reference_count(source_id), 3);
+    assert_eq!(index.reference_count(source_id), 4);
+    assert_eq!(index.history_base(old_edit), Some(&active_base));
     assert_eq!(index.history_base(active_child_id), Some(&active_base));
     assert_eq!(index.history_base(archived_child_id), Some(&archived_base));
     assert_eq!(

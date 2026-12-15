@@ -747,6 +747,78 @@ fn write_session_file_with_meta_payload(
 }
 
 #[tokio::test]
+async fn discovery_pages_mixed_placements_without_relocating_paginated_files() -> Result<()> {
+    let home = TempDir::new()?;
+    for store in [crate::SESSIONS_SUBDIR, crate::ARCHIVED_SESSIONS_SUBDIR] {
+        let root = home.path().join(store);
+        let archived = store == crate::ARCHIVED_SESSIONS_SUBDIR;
+        let old_id = Uuid::from_u128(if archived { 41 } else { 31 });
+        let family_id = Uuid::from_u128(if archived { 42 } else { 32 });
+        let ts = "2025-01-03T12-00-00";
+        let old_ts = "2025-01-04T12-00-00";
+        for (id, timestamp) in [(old_id, old_ts), (family_id, ts)] {
+            write_session_file_with_meta_payload(
+                home.path(),
+                timestamp,
+                id,
+                serde_json::json!({
+                    "id": id, "timestamp": timestamp, "cwd": ".", "source": "cli",
+                    "originator": "test", "cli_version": "test", "history_mode": "paginated"
+                }),
+            )?;
+        }
+        let old = if archived {
+            root.clone()
+        } else {
+            root.join("2025/01/04")
+        }
+        .join(format!("rollout-{old_ts}-{old_id}.jsonl"));
+        let family = root.join(format!(
+            "2025/01/03/{family_id}/{family_id}/{family_id}/rollout-{ts}-{family_id}.jsonl"
+        ));
+        fs::create_dir_all(old.parent().unwrap())?;
+        fs::rename(session_path(home.path(), old_ts, old_id), &old)?;
+        if archived {
+            fs::create_dir_all(family.parent().unwrap())?;
+            fs::rename(session_path(home.path(), ts, family_id), &family)?;
+        }
+        let bytes = fs::read(&old)?;
+        let mut cursor = None;
+        for expected in [&old, &family] {
+            let page = crate::get_threads_in_root(
+                root.clone(),
+                1,
+                cursor.as_ref(),
+                ThreadSortKey::CreatedAt,
+                crate::ThreadListConfig {
+                    allowed_sources: &[],
+                    model_providers: None,
+                    cwd_filters: None,
+                    default_provider: TEST_PROVIDER,
+                    state_db_ctx: None,
+                },
+            )
+            .await?;
+            assert_eq!(page.num_scanned_files, 2);
+            assert_eq!(page.items.len(), 1);
+            assert_eq!(&page.items[0].path, expected);
+            assert_eq!(page.items[0].preview.as_deref(), Some("Hello from user"));
+            cursor = page.next_cursor;
+        }
+        assert!(cursor.is_none());
+        let id = thread_id_from_uuid(old_id);
+        assert_eq!(
+            find_rollout_path_by_rollout_id(home.path(), id)
+                .await?
+                .as_ref(),
+            Some(&old)
+        );
+        assert_eq!(fs::read(&old)?, bytes);
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn family_date_does_not_order_child_creation_or_its_cursor() -> Result<()> {
     let home = TempDir::new()?;
     let parent = Uuid::from_u128(101);

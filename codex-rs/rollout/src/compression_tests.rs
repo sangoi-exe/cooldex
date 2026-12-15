@@ -454,8 +454,11 @@ async fn search_rollout_matches_uses_logical_path_for_compressed_rollout() -> an
     .await?;
 
     assert_eq!(
-        matches.get(rollout_path.as_path()),
-        Some(&Some("targeted search term".to_string()))
+        matches
+            .get(rollout_path.as_path())
+            .and_then(|hits| hits.first())
+            .and_then(|hit| hit.legacy_snippet()),
+        Some("targeted search term")
     );
     Ok(())
 }

@@ -13,6 +13,7 @@ use std::time::Instant;
 use super::BlockingReader;
 use super::ReadFailureSource;
 use super::ReadMetrics;
+use super::RolloutLineReader;
 use super::RolloutLineReaderInner;
 use super::open_rollout_line_reader;
 use super::open_rollout_prefix_line_reader;
@@ -51,7 +52,37 @@ where
         Some(limit) => open_rollout_prefix_line_reader(path, limit).await?,
         None => open_rollout_line_reader(path).await?,
     };
-    let bounded = decoded_byte_limit.is_some();
+    scan_open_records(reader, read).await
+}
+
+/// Merge-safety anchor: search already selected a physical part. Even a birth-file prefix
+/// must not open the logical tail; its decoded offsets are local to this file.
+pub(crate) async fn read_physical_records<T, F>(
+    path: &Path,
+    decoded_byte_limit: Option<u64>,
+    read: F,
+) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut dyn Iterator<Item = io::Result<RawRolloutLine>>) -> io::Result<T>
+        + Send
+        + 'static,
+{
+    let reader = super::open_line_reader(path, decoded_byte_limit, /*include_parts*/ false).await?;
+    scan_open_records(reader, read).await
+}
+
+async fn scan_open_records<T, F>(reader: RolloutLineReader, read: F) -> io::Result<T>
+where
+    T: Send + 'static,
+    F: FnOnce(&mut dyn Iterator<Item = io::Result<RawRolloutLine>>) -> io::Result<T>
+        + Send
+        + 'static,
+{
+    let bounded = matches!(
+        reader.inner,
+        RolloutLineReaderInner::PlainPrefix(_) | RolloutLineReaderInner::BlockingPrefix(_)
+    );
     let input: BlockingReader = match reader.inner {
         RolloutLineReaderInner::Plain(lines) => {
             // The fresh reader has no buffered data to preserve when converting the file.

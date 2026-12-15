@@ -11,13 +11,14 @@ use std::time::Instant;
 #[cfg(unix)]
 use std::os::unix::fs::OpenOptionsExt;
 
-mod access_metadata;
+pub(crate) mod access_metadata;
 mod blocking_reader;
 mod error_metrics;
 mod path_metadata;
 mod read_diagnostics;
 mod read_metrics;
 
+pub(crate) use blocking_reader::read_physical_records;
 pub(crate) use blocking_reader::read_rollout_lines;
 pub(crate) use blocking_reader::read_rollout_records;
 use error_metrics::FailureMetric;
@@ -455,9 +456,8 @@ mod worker {
 
     use crate::ARCHIVED_SESSIONS_SUBDIR;
     use crate::SESSIONS_SUBDIR;
-    use crate::list::BRANCH_DEPTH;
-    use crate::list::birth_name;
     use crate::list::managed_directory;
+    use crate::list::managed_rollout;
     use crate::segments::Part;
 
     use super::RolloutCompressionTrigger;
@@ -761,10 +761,10 @@ mod worker {
                     }
                     continue;
                 }
-                if depth != BRANCH_DEPTH || !file_type.is_file() {
+                if !file_type.is_file() {
                     continue;
                 }
-                let Some(name) = birth_name(&path) else {
+                let Some((_, name)) = managed_rollout(root, &path) else {
                     continue;
                 };
                 let Some(rollout_file) = RolloutFile::from_path(path) else {

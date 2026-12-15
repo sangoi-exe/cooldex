@@ -108,7 +108,10 @@ pub use compression::spawn_rollout_compression_worker;
 pub use seekable_reader::open_rollout_seekable_reader;
 pub use seekable_reader::read_rollout_prefix;
 pub use seekable_reader::rollout_contains_prefix;
+pub use seekable_reader::rollout_decoded_len;
 pub use segments::active_rollout_path;
+pub use segments::stage_paginated_rollout;
+pub use segments::verify_staged_rollout;
 
 /// Materializes a compressed rollout as plain JSONL before another rollout references it.
 pub async fn materialize_rollout_for_reference(
@@ -120,6 +123,7 @@ pub use config::Config;
 pub use config::RolloutConfig;
 pub use config::RolloutConfigView;
 pub use list::Cursor;
+pub use list::ManagedRolloutLayout;
 pub use list::SortDirection;
 pub use list::ThreadItem;
 pub use list::ThreadListConfig;
@@ -134,6 +138,8 @@ pub use list::find_thread_path_by_id_str;
 pub use list::find_thread_path_by_id_str as find_conversation_path_by_id_str;
 pub use list::get_threads;
 pub use list::get_threads_in_root;
+pub use list::managed_rollout_layout;
+pub use list::managed_thread_rollouts;
 pub use list::parse_cursor;
 pub use list::prefetch_sibling_rollout_paths;
 pub use list::read_head_for_summary;

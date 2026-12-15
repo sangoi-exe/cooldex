@@ -21,7 +21,8 @@ use codex_rollout::find_thread_path_by_id_str;
 use codex_rollout::remove_thread_name_entries;
 
 use super::LocalThreadStore;
-use super::helpers::managed_rollout_branch;
+use super::helpers::ManagedSource;
+use super::helpers::managed_source;
 use crate::DeleteThreadParams;
 use crate::DeleteThreadsParams;
 use crate::ThreadStoreError;
@@ -76,7 +77,7 @@ impl ThreadRollouts {
         let mut paths = Vec::new();
         for (id, path) in reference_index.rollouts_for_thread(thread_id) {
             if let Some(anchor) = codex_rollout::existing_rollout_path(path).await {
-                managed_rollout_branch(home, collection(home, &anchor), thread_id, &anchor)?;
+                managed_source(home, collection(home, &anchor), thread_id, &anchor)?;
             }
             rollout_ids.insert(id);
             paths.push(path.to_path_buf());
@@ -100,7 +101,7 @@ impl ThreadRollouts {
             let Some(path) = path else {
                 continue;
             };
-            managed_rollout_branch(home, root, thread_id, &path)?;
+            managed_source(home, root, thread_id, &path)?;
             if let Ok(meta) = codex_rollout::read_session_meta_line(&path).await
                 && meta.meta.id != thread_id
             {
@@ -325,12 +326,20 @@ pub(super) fn delete_rollout_file(
     } else {
         return Ok(false);
     };
-    let branch = managed_rollout_branch(home, collection(home, anchor), thread_id, anchor)?;
-    delete_parts(&branch.join("parts")).map_err(io_error)?;
-    for path in [compressed, plain] {
-        remove_if_present(&path).map_err(io_error)?;
+    match managed_source(home, collection(home, anchor), thread_id, anchor)? {
+        ManagedSource::Monolith(files) => {
+            for file in files {
+                remove_if_present(&file).map_err(io_error)?;
+            }
+        }
+        ManagedSource::Family(branch) => {
+            delete_parts(&branch.join("parts")).map_err(io_error)?;
+            for path in [compressed, plain] {
+                remove_if_present(&path).map_err(io_error)?;
+            }
+            remove_empty_dir(&branch).map_err(io_error)?;
+        }
     }
-    remove_empty_dir(&branch).map_err(io_error)?;
     Ok(true)
 }
 

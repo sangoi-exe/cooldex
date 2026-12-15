@@ -28,7 +28,7 @@ unsafe extern "C" {
     fn acl_free(acl: *mut libc::c_void) -> libc::c_int;
 }
 
-pub(super) fn copy(source: &File, destination: &File) -> io::Result<()> {
+pub(crate) fn copy(source: &File, destination: &File) -> io::Result<()> {
     let metadata = source.metadata()?;
     #[cfg(unix)]
     {

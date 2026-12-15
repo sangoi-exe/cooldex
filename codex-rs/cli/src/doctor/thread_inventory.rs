@@ -30,7 +30,17 @@ struct RolloutAuditFile {
     key: PathBuf,
     archived: bool,
     thread_id: String,
-    managed_id: Option<codex_protocol::RolloutId>,
+    managed: Option<(ManagedOwner, codex_protocol::RolloutId)>,
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+enum ManagedOwner {
+    Family(PathBuf),
+    Monolith {
+        archived: bool,
+        session_id: String,
+        thread_id: codex_protocol::ThreadId,
+    },
 }
 
 #[derive(Default)]
@@ -515,21 +525,34 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
                     continue;
                 }
             };
-            let managed_id = session_id.and_then(|session_id| {
-                let branch = logical_path.parent()?;
+            let managed = session_id.and_then(|session_id| {
                 let id = codex_rollout::rollout_id_from_path(&logical_path)?;
                 let owner = codex_rollout::thread_id_from_rollout_path(&logical_path)?;
-                (super::is_managed_branch(root, branch)
-                    && owner.to_string() == thread_id
-                    && branch.ends_with(format!("{session_id}/{thread_id}/{id}")))
-                .then_some(id)
+                if owner.to_string() != thread_id {
+                    return None;
+                }
+                let owner = match codex_rollout::managed_rollout_layout(root, &logical_path)? {
+                    codex_rollout::ManagedRolloutLayout::Monolith => ManagedOwner::Monolith {
+                        archived,
+                        session_id,
+                        thread_id: owner,
+                    },
+                    codex_rollout::ManagedRolloutLayout::Family => {
+                        let directory = logical_path.parent()?.parent()?;
+                        if directory.parent()?.file_name()?.to_str()? != session_id {
+                            return None;
+                        }
+                        ManagedOwner::Family(directory.to_path_buf())
+                    }
+                };
+                Some((owner, id))
             });
             scan.files.push(RolloutAuditFile {
                 key,
                 path,
                 archived,
                 thread_id,
-                managed_id,
+                managed,
             });
         }
     }
@@ -634,7 +657,7 @@ fn catalog_candidates<'a>(
     let mut copies = HashMap::new();
     let mut selected = HashSet::new();
     for file in files {
-        let Some(id) = file.managed_id else {
+        let Some((owner, id)) = &file.managed else {
             continue;
         };
         *copies.entry(id).or_insert(0_usize) += 1;
@@ -642,7 +665,6 @@ fn catalog_candidates<'a>(
             && let [row] = rows.as_slice()
             && row.id == file.thread_id
             && row.archived == file.archived
-            && let Some(owner) = file.path.ancestors().nth(2)
         {
             selected.insert(owner);
         }
@@ -651,12 +673,10 @@ fn catalog_candidates<'a>(
         .iter()
         .filter(|file| {
             rows_by_key.contains_key(&file.key)
-                || file.managed_id.is_none_or(|id| copies[&id] != 1)
-                || !file
-                    .path
-                    .ancestors()
-                    .nth(2)
-                    .is_some_and(|owner| selected.contains(owner))
+                || file
+                    .managed
+                    .as_ref()
+                    .is_none_or(|(owner, id)| copies[id] != 1 || !selected.contains(owner))
         })
         .collect()
 }
@@ -839,6 +859,29 @@ mod tests {
         assert_detail(&check, "rollout DB missing archived rows", "0");
         assert_detail(&check, "rollout DB stale rows", "0");
         assert_detail(&check, "rollout DB archive mismatches", "0");
+    }
+
+    #[tokio::test]
+    async fn thread_inventory_recognizes_selected_monolith_edits_before_resume() {
+        for archived in [false, true] {
+            let fixture = Fixture::new().await;
+            let thread = "00000000-0000-0000-0000-000000000001";
+            let edit = "00000000-0000-0000-0000-000000000002";
+            let original = fixture.write_rollout(archived, "2025-01-02T10-00-00", thread);
+            let selected = original
+                .with_file_name(format!("rollout-2025-01-02T11-00-00-{thread}_{edit}.jsonl"));
+            std::fs::copy(&original, &selected).expect("write selected edit");
+            fixture.insert_thread_row(thread, &selected, archived).await;
+            let check = thread_inventory_check_for_roots(
+                fixture.codex_home.path(),
+                &fixture.sqlite(),
+                "test-provider",
+            )
+            .await;
+            assert_eq!(check.status, CheckStatus::Ok);
+            assert!(original.is_file());
+            assert!(selected.is_file());
+        }
     }
 
     #[tokio::test]

@@ -4092,7 +4092,11 @@ impl ThreadRequestProcessor {
             };
             permit.check_id(stored_thread.thread_id)?;
             if permit.is_shared()
-                && !resume_permit::source_can_share(self.thread_store.as_ref(), &stored_thread)
+                && !resume_permit::cold_source_can_share(
+                    self.thread_store.as_ref(),
+                    &stored_thread,
+                    self.config.codex_home.as_path(),
+                )
             {
                 retry.upgrade(permit).await?;
                 return Ok(ControlFlow::Continue(()));
@@ -4111,8 +4115,11 @@ impl ThreadRequestProcessor {
                 .await?;
             permit.check_id(stored_thread.thread_id)?;
             if permit.is_shared()
-                && (!resume_permit::source_can_share(self.thread_store.as_ref(), &stored_thread)
-                    || !permit.cold_history_can_share(&stored_thread, &thread_history)?)
+                && (!resume_permit::cold_source_can_share(
+                    self.thread_store.as_ref(),
+                    &stored_thread,
+                    self.config.codex_home.as_path(),
+                ) || !permit.cold_history_can_share(&stored_thread, &thread_history)?)
             {
                 retry.upgrade(permit).await?;
                 return Ok(ControlFlow::Continue(()));
@@ -5400,33 +5407,47 @@ impl ThreadRequestProcessor {
         let thread = match thread_history {
             InitialHistory::Resumed(resumed) => {
                 let fallback_provider = config_snapshot.model_provider_id.as_str();
+                // Merge-safety anchor: writable resume may retire the preflight monolith.
+                // Read the writer's selected anchor, never stale pre-conversion metadata.
                 if let Some(stored_thread) = resume_source_thread {
-                    let stored_thread =
-                        if let Some(rollout_path) = stored_thread.rollout_path.clone() {
-                            self.thread_store
-                                .read_thread_by_rollout_path(StoreReadThreadByRolloutPathParams {
-                                    rollout_path,
-                                    include_archived: true,
-                                    include_history: false,
-                                })
-                                .await
-                                .unwrap_or(StoredThread {
-                                    history: None,
-                                    ..stored_thread
-                                })
-                        } else {
-                            self.thread_store
-                                .read_thread(StoreReadThreadParams {
-                                    thread_id: stored_thread.thread_id,
-                                    include_archived: true,
-                                    include_history: false,
-                                })
-                                .await
-                                .unwrap_or(StoredThread {
-                                    history: None,
-                                    ..stored_thread
-                                })
-                        };
+                    let refreshed = if stored_thread.rollout_path.is_some() {
+                        self.thread_store
+                            .read_thread_by_rollout_path(StoreReadThreadByRolloutPathParams {
+                                rollout_path: rollout_path.to_path_buf(),
+                                include_archived: true,
+                                include_history: false,
+                            })
+                            .await
+                    } else {
+                        self.thread_store
+                            .read_thread(StoreReadThreadParams {
+                                thread_id: stored_thread.thread_id,
+                                include_archived: true,
+                                include_history: false,
+                            })
+                            .await
+                    };
+                    let relocated = stored_thread
+                        .rollout_path
+                        .as_deref()
+                        .is_some_and(|path| path != rollout_path);
+                    let stored_thread = match refreshed {
+                        Ok(source) if source.thread_id == thread_id => source,
+                        Ok(_) => {
+                            return Err(format!(
+                                "resumed rollout does not belong to thread {thread_id}"
+                            ));
+                        }
+                        Err(err) if relocated => {
+                            return Err(format!(
+                                "failed to read resumed thread {thread_id}: {err}"
+                            ));
+                        }
+                        Err(_) => StoredThread {
+                            history: None,
+                            ..stored_thread
+                        },
+                    };
                     Ok(thread_from_stored_thread(
                         stored_thread,
                         fallback_provider,

@@ -212,6 +212,13 @@ async fn independent_cold_resumes_overlap(windowed: bool) -> Result<()> {
     header["payload"]["attached_thread"] = json!(true);
     header["payload"]["forked_from_id"] = json!(slow.clone());
     std::fs::write(&attached_path, format!("{header}\n{remaining}"))?;
+    // All three already have family anchors so only attachment forces exclusive ordering.
+    for id in [&slow, &quick, &attached] {
+        let original = rollout_path(codex_home.path(), "2025-01-05T12-00-00", id);
+        let branch = original.parent().expect("date").join(id).join(id).join(id);
+        std::fs::create_dir_all(&branch)?;
+        std::fs::rename(&original, branch.join(original.file_name().expect("birth")))?;
+    }
     let mut client = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized()
@@ -330,6 +337,18 @@ async fn thread_resume_paginated_model_context_preserves_original_metadata() -> 
         .build_initialized()
         .await?;
 
+    let before = std::fs::read(&path)?;
+    let read_id = primary
+        .send_thread_read_request(ThreadReadParams {
+            thread_id: conversation_id.clone(),
+            include_turns: false,
+        })
+        .await?;
+    let read: ThreadReadResponse =
+        timeout(DEFAULT_READ_TIMEOUT, primary.read_response(read_id)).await??;
+    assert_eq!(read.thread.preview, "Saved user message");
+    assert_eq!(std::fs::read(&path)?, before);
+
     let resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: conversation_id.clone(),
@@ -347,6 +366,20 @@ async fn thread_resume_paginated_model_context_preserves_original_metadata() -> 
     assert_eq!(resumed.history_mode, ThreadHistoryMode::Paginated);
     assert_eq!(resumed.preview, "Saved user message");
     assert!(resumed.turns.is_empty());
+    let selected = resumed.path.expect("writer-selected rollout");
+    assert!(!path.exists());
+    let expected = path
+        .parent()
+        .expect("opening date")
+        .join(&conversation_id)
+        .join(&conversation_id)
+        .join(&conversation_id)
+        .join(path.file_name().expect("birth"));
+    assert_eq!(
+        normalized_existing_path(&selected)?,
+        normalized_existing_path(expected)?
+    );
+    let path = selected;
 
     timeout(
         DEFAULT_READ_TIMEOUT,

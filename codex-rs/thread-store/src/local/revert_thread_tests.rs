@@ -28,6 +28,15 @@ use crate::ThreadStore;
 
 #[tokio::test]
 async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
+    repeated_reverts(codex_rollout::ManagedRolloutLayout::Family).await;
+}
+
+#[tokio::test]
+async fn reverting_monolith_keeps_old_birth_and_selects_new_family_edit() {
+    repeated_reverts(codex_rollout::ManagedRolloutLayout::Monolith).await;
+}
+
+async fn repeated_reverts(layout: codex_rollout::ManagedRolloutLayout) {
     let home = TempDir::new().expect("temp dir");
     let config = test_config(home.path());
     let state_db = codex_state::StateRuntime::init(
@@ -64,9 +73,22 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         .join("sessions/2025/01/03")
         .join(thread_id.to_string());
     std::fs::create_dir_all(family.parent().expect("opening day")).expect("create opening day");
-    let current_family = original_path.ancestors().nth(3).expect("session directory");
-    std::fs::rename(current_family, &family).expect("place source under earlier opening day");
-    let original_path = family.join(original_path.strip_prefix(current_family).expect("branch"));
+    let original_path = match layout {
+        codex_rollout::ManagedRolloutLayout::Family => {
+            let current_family = original_path.ancestors().nth(3).expect("session directory");
+            std::fs::rename(current_family, &family)
+                .expect("place source under earlier opening day");
+            family.join(original_path.strip_prefix(current_family).expect("branch"))
+        }
+        codex_rollout::ManagedRolloutLayout::Monolith => {
+            let path = family
+                .parent()
+                .expect("opening day")
+                .join(format!("rollout-2025-01-03T12-00-00-{thread_id}.jsonl"));
+            std::fs::rename(&original_path, &path).expect("place unconverted source");
+            path
+        }
+    };
     codex_rollout::state_db::reconcile_rollout(
         Some(state_db.as_ref()),
         original_path.as_path(),
@@ -200,6 +222,20 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         .expect("unarchive reverted thread");
     let owned_rollout_paths = rollout_paths_for_thread(home.path(), thread_id).await;
     assert_eq!(owned_rollout_paths.len(), 3);
+    assert!(
+        owned_rollout_paths
+            .iter()
+            .any(|path| codex_rollout::plain_rollout_path(path) == original_path)
+    );
+    assert_eq!(
+        state_db
+            .get_thread(thread_id)
+            .await
+            .expect("read selection")
+            .expect("restored thread")
+            .rollout_path,
+        stored.rollout_path
+    );
     assert!(
         owned_rollout_paths
             .iter()

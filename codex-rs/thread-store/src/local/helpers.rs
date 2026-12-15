@@ -19,12 +19,15 @@ use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::NetworkAccess;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
+use codex_rollout::ManagedRolloutLayout;
 use codex_rollout::RolloutReferenceIndex;
 use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::ThreadItem;
 use codex_rollout::find_thread_names_by_ids;
+use codex_rollout::managed_rollout_layout;
 use codex_state::ThreadMetadata;
 
 use super::LocalThreadStore;
@@ -32,26 +35,124 @@ use crate::StoredThread;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
-// Merge-safety anchor: the family directory, not a branch filename or UUID, owns the opening day.
-pub(super) fn family_day(anchor: &Path, root_id: ThreadId) -> ThreadStoreResult<NaiveDate> {
+fn source_layout(home: &Path, anchor: &Path) -> Option<ManagedRolloutLayout> {
+    [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR]
+        .into_iter()
+        .find_map(|root| managed_rollout_layout(&home.join(root), anchor))
+}
+
+// Merge-safety anchor: an installed family owns its day. Before conversion, only the original
+// root's filename carries the local opening date; neither a child nor an edit can replace it.
+fn opening_day(
+    home: &Path,
+    anchor: &Path,
+    session_id: ThreadId,
+    owner: ThreadId,
+) -> ThreadStoreResult<Option<NaiveDate>> {
     let invalid = || ThreadStoreError::Internal {
         message: format!("invalid session family path: {}", anchor.display()),
     };
-    // <sessions>/YYYY/MM/DD/<session>/<thread>/<rollout>/<birth file>
+    let layout = source_layout(home, anchor).ok_or_else(invalid)?;
+    if layout == ManagedRolloutLayout::Monolith {
+        if codex_rollout::thread_id_from_rollout_path(anchor) != Some(owner)
+            || codex_rollout::rollout_id_from_path(anchor) != Some(owner)
+        {
+            return Ok(None);
+        }
+        return monolith_day(anchor).map(Some);
+    }
     let family = anchor.ancestors().nth(3).ok_or_else(invalid)?;
     let day = family.parent().ok_or_else(invalid)?;
     let root = day.ancestors().nth(3).ok_or_else(invalid)?;
-    if family.file_name().and_then(OsStr::to_str) != Some(root_id.to_string().as_str())
-        || !matches!(
-            root.file_name().and_then(OsStr::to_str),
-            Some(SESSIONS_SUBDIR | ARCHIVED_SESSIONS_SUBDIR)
-        )
-    {
+    if family.file_name().and_then(OsStr::to_str) != Some(session_id.to_string().as_str()) {
         return Err(invalid());
     }
     let date = day.strip_prefix(root).map_err(|_| invalid())?;
     NaiveDate::parse_from_str(&date.to_string_lossy().replace('\\', "/"), "%Y/%m/%d")
+        .map(Some)
         .map_err(|_| invalid())
+}
+
+fn monolith_day(anchor: &Path) -> ThreadStoreResult<NaiveDate> {
+    anchor
+        .file_name()
+        .and_then(codex_rollout::rollout_date_parts)
+        .and_then(|(year, month, day)| {
+            NaiveDate::from_ymd_opt(year.parse().ok()?, month.parse().ok()?, day.parse().ok()?)
+        })
+        .ok_or_else(|| ThreadStoreError::InvalidRequest {
+            message: format!("invalid rollout date: {}", anchor.display()),
+        })
+}
+
+pub(super) async fn family_root_anchor(
+    store: &LocalThreadStore,
+    root: ThreadId,
+) -> ThreadStoreResult<Option<PathBuf>> {
+    let home = &store.config.codex_home;
+    match store.live_rollout_path(root).await {
+        Ok(path) => {
+            if codex_rollout::rollout_id_from_path(&path) == Some(root)
+                || source_layout(home, &path) == Some(ManagedRolloutLayout::Family)
+            {
+                return Ok(Some(path));
+            }
+        }
+        Err(ThreadStoreError::ThreadNotFound { .. }) => {}
+        Err(err) => return Err(err),
+    }
+    if let Some(birth) = codex_rollout::find_rollout_path_by_rollout_id(home, root)
+        .await
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to locate session birth {root}: {err}"),
+        })?
+    {
+        return Ok(Some(birth));
+    }
+    // The selected family can outlive its first branch. Never infer its day from an old edit.
+    Ok(
+        super::thread_rollout_resolver::resolve_current_including_archived(store, root)
+            .await?
+            .map(|rollout| rollout.path),
+    )
+}
+
+pub(super) async fn resolve_family_day(
+    store: &LocalThreadStore,
+    session_id: ThreadId,
+    anchor: &Path,
+) -> ThreadStoreResult<NaiveDate> {
+    let home = &store.config.codex_home;
+    if let Some(day) = opening_day(home, anchor, session_id, session_id)? {
+        return Ok(day);
+    }
+    if let Some(root) = family_root_anchor(store, session_id).await? {
+        return opening_day(home, &root, session_id, session_id)?.ok_or(
+            ThreadStoreError::ThreadNotFound {
+                thread_id: session_id,
+            },
+        );
+    }
+    let meta = codex_rollout::read_session_meta_line(anchor)
+        .await
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to read session holder {}: {err}", anchor.display()),
+        })?
+        .meta;
+    if meta.id != session_id
+        && meta.parent_thread_id.is_none()
+        && !matches!(
+            meta.source,
+            SessionSource::SubAgent(SubAgentSource::ThreadSpawn { .. })
+        )
+        && let Some(birth) = family_root_anchor(store, meta.id).await?
+        && let Some(day) = opening_day(home, &birth, session_id, meta.id)?
+    {
+        return Ok(day);
+    }
+    Err(ThreadStoreError::ThreadNotFound {
+        thread_id: session_id,
+    })
 }
 
 pub(super) fn rollout_path_is_archived(codex_home: &Path, path: &Path) -> bool {
@@ -71,14 +172,19 @@ pub(super) fn owned_rollout_paths_from_index(
         .collect()
 }
 
-// Merge-safety anchor: the immutable birth filename selects a branch, not a standalone file.
-// Validate the whole managed suffix before moving the branch and all of its physical parts.
-pub(super) fn managed_rollout_branch(
+// Merge-safety anchor: until writable conversion a monolith owns only its physical files.
+// Only a classified family branch owns a directory and its published parts.
+pub(super) enum ManagedSource {
+    Monolith(Vec<PathBuf>),
+    Family(PathBuf),
+}
+
+pub(super) fn managed_source(
     codex_home: &Path,
     root_name: &str,
     thread_id: ThreadId,
     anchor: &Path,
-) -> ThreadStoreResult<PathBuf> {
+) -> ThreadStoreResult<ManagedSource> {
     let invalid = || ThreadStoreError::InvalidRequest {
         message: format!(
             "invalid managed rollout for thread {thread_id}: {}",
@@ -90,26 +196,30 @@ pub(super) fn managed_rollout_branch(
         .canonicalize()
         .map_err(|_| invalid())?;
     let canonical = anchor.canonicalize().map_err(|_| invalid())?;
-    let branch = canonical.parent().ok_or_else(invalid)?;
-    let thread = branch.parent().ok_or_else(invalid)?;
-    let session = thread.parent().ok_or_else(invalid)?;
-    let session_id = session
-        .file_name()
-        .and_then(OsStr::to_str)
-        .and_then(|id| ThreadId::from_string(id).ok())
-        .ok_or_else(invalid)?;
-    let rollout_id = codex_rollout::rollout_id_from_path(&canonical).ok_or_else(invalid)?;
-    if canonical.ancestors().nth(7) != Some(root.as_path())
-        || canonical.file_name() != anchor.file_name()
+    let layout = managed_rollout_layout(&root, &canonical).ok_or_else(invalid)?;
+    if canonical.file_name() != anchor.file_name()
         || codex_rollout::thread_id_from_rollout_path(&canonical) != Some(thread_id)
-        || thread.file_name() != Some(OsStr::new(&thread_id.to_string()))
-        || branch.file_name() != Some(OsStr::new(&rollout_id.to_string()))
         || !canonical.is_file()
+        || anchor
+            .symlink_metadata()
+            .map_err(|_| invalid())?
+            .is_symlink()
     {
         return Err(invalid());
     }
-    family_day(&canonical, session_id)?;
     let birth = codex_rollout::plain_rollout_path(&canonical);
+    if layout == ManagedRolloutLayout::Monolith {
+        let mut files = Vec::new();
+        for path in [birth.with_extension("jsonl.zst"), birth] {
+            match path.symlink_metadata() {
+                Ok(meta) if meta.is_file() => files.push(path),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                _ => return Err(invalid()),
+            }
+        }
+        return Ok(ManagedSource::Monolith(files));
+    }
+    let branch = canonical.parent().ok_or_else(invalid)?;
     for entry in branch.read_dir().map_err(|_| invalid())? {
         let path = entry.map_err(|_| invalid())?.path();
         if codex_rollout::rollout_id_from_path(&path).is_some()
@@ -118,7 +228,7 @@ pub(super) fn managed_rollout_branch(
             return Err(invalid());
         }
     }
-    Ok(branch.to_path_buf())
+    Ok(ManagedSource::Family(branch.to_path_buf()))
 }
 
 pub(super) struct RolloutMoves {
@@ -137,7 +247,7 @@ impl RolloutMoves {
     }
 }
 
-fn rename_branch(source: &Path, destination: &Path) -> std::io::Result<()> {
+fn require_vacant(destination: &Path) -> std::io::Result<()> {
     match destination.symlink_metadata() {
         Ok(_) => {
             return Err(std::io::Error::new(
@@ -148,6 +258,11 @@ fn rename_branch(source: &Path, destination: &Path) -> std::io::Result<()> {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
+    Ok(())
+}
+
+pub(super) fn rename_branch(source: &Path, destination: &Path) -> std::io::Result<()> {
+    require_vacant(destination)?;
     std::fs::rename(source, destination)
 }
 
@@ -176,28 +291,55 @@ pub(super) fn move_rollout_branches(
         paths.push(selected.to_path_buf());
     }
     for path in paths {
-        let branch = managed_rollout_branch(home, from, thread_id, &path)?;
-        let suffix = branch
-            .strip_prefix(&root)
-            .expect("validated managed branch");
-        let destination = destination_root.join(suffix);
-        if path == selected {
-            selected_destination =
-                Some(destination.join(path.file_name().expect("validated anchor name")));
-        }
-        if branches.iter().any(|(source, _)| source == &branch) {
-            continue;
-        }
-        let parent = destination.parent().expect("managed thread directory");
-        std::fs::create_dir_all(parent).map_err(io_error)?;
-        if parent.canonicalize().map_err(io_error)?
-            != canonical_destination.join(suffix.parent().expect("thread suffix"))
-        {
+        let name = path
+            .file_name()
+            .ok_or_else(|| ThreadStoreError::InvalidRequest {
+                message: format!("missing rollout filename: {}", path.display()),
+            })?;
+        let (sources, parent_suffix) = match managed_source(home, from, thread_id, &path)? {
+            ManagedSource::Family(branch) => {
+                let suffix = branch
+                    .strip_prefix(&root)
+                    .expect("validated managed branch");
+                if path == selected {
+                    selected_destination = Some(destination_root.join(suffix).join(name));
+                }
+                let parent = suffix.parent().expect("thread suffix").to_owned();
+                (vec![branch], parent)
+            }
+            ManagedSource::Monolith(files) => {
+                let parent = match source {
+                    RolloutLocation::Unarchived => PathBuf::new(),
+                    RolloutLocation::Archived => {
+                        PathBuf::from(monolith_day(&path)?.format("%Y/%m/%d").to_string())
+                    }
+                };
+                let destination = destination_root.join(&parent).join(name);
+                if path == selected {
+                    selected_destination = Some(destination.clone());
+                }
+                // A pre-existing opposite representation would shadow the moved source.
+                let plain = codex_rollout::plain_rollout_path(&destination);
+                for target in [plain.with_extension("jsonl.zst"), plain] {
+                    require_vacant(&target).map_err(io_error)?;
+                }
+                (files, parent)
+            }
+        };
+        let parent = destination_root.join(&parent_suffix);
+        std::fs::create_dir_all(&parent).map_err(io_error)?;
+        if parent.canonicalize().map_err(io_error)? != canonical_destination.join(&parent_suffix) {
             return Err(ThreadStoreError::InvalidRequest {
-                message: format!("invalid rollout destination: {}", destination.display()),
+                message: format!("invalid rollout destination: {}", parent.display()),
             });
         }
-        branches.push((branch, destination));
+        for source in sources {
+            if !branches.iter().any(|(existing, _)| existing == &source) {
+                let destination =
+                    parent.join(source.file_name().expect("validated rollout source"));
+                branches.push((source, destination));
+            }
+        }
     }
     let selected = selected_destination.expect("selected branch included");
     let mut moves = RolloutMoves { selected, branches };

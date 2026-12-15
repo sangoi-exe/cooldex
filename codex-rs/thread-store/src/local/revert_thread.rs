@@ -125,7 +125,8 @@ pub(super) async fn revert(
     let rollout_id = ThreadId::new();
     let recorder = create_replacement_recorder(
         store,
-        super::helpers::family_day(&source_path, source_meta.session_id.into())?,
+        super::helpers::resolve_family_day(store, source_meta.session_id.into(), &source_path)
+            .await?,
         source_meta,
         rollout_id,
         history_base,
