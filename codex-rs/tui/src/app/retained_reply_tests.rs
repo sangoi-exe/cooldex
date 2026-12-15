@@ -5,7 +5,6 @@ use crate::app::app_server_requests::BufferedServerRequest;
 use crate::app_event::AppEvent;
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::ThreadParamsMode;
-use crate::chatwidget::tests::helpers::set_active_cell;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::CommandExecutionApprovalDecision;
 use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
@@ -13,6 +12,9 @@ use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::JSONRPCResponse;
+use codex_app_server_protocol::McpToolCallResult;
+use codex_app_server_protocol::McpToolCallStatus;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ToolRequestUserInputAnswer;
 use codex_app_server_protocol::ToolRequestUserInputParams;
 use codex_app_server_protocol::ToolRequestUserInputResponse;
@@ -220,6 +222,30 @@ fn answer(id: i64) -> AppCommand {
     }
 }
 
+fn mcp_call(status: McpToolCallStatus) -> ThreadItemPayload {
+    ThreadItemPayload::McpToolCall {
+        id: "same-item".into(),
+        server: "search".into(),
+        tool: "find".into(),
+        arguments: json!({}),
+        app_context: None,
+        mcp_app_resource_uri: None,
+        mcp_app_ui: None,
+        plugin_id: None,
+        read_only_hint: None,
+        result: (status == McpToolCallStatus::Completed).then(|| {
+            Box::new(McpToolCallResult {
+                content: vec![json!({"type": "text", "text": "found"})],
+                structured_content: None,
+                meta: None,
+            })
+        }),
+        status,
+        error: None,
+        duration_ms: None,
+    }
+}
+
 #[tokio::test]
 async fn closed_origin_consumes_reply_without_falling_through() -> color_eyre::Result<()> {
     let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
@@ -234,6 +260,8 @@ async fn closed_origin_consumes_reply_without_falling_through() -> color_eyre::R
     }
     original.shutdown().await?;
     task.await??;
+    app.chat_widget
+        .handle_mcp_tool_call_started_now(mcp_call(McpToolCallStatus::InProgress));
 
     assert!(
         app.try_resolve_app_server_request(
@@ -253,15 +281,39 @@ async fn closed_origin_consumes_reply_without_falling_through() -> color_eyre::R
         !app.pending_app_server_requests
             .contains_server_request(&question(thread, /*id*/ 8))
     );
-    while let Ok(event) = events.try_recv() {
-        if let AppEvent::InsertHistoryCell(cell) = event {
-            assert!(
-                !cell
-                    .as_any()
-                    .is::<history_cell::RequestUserInputResultCell>()
-            );
-        }
-    }
+    let diagnostics = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => {
+                Some(cell.display_lines(/*width*/ 160)[0].to_string())
+            }
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(diagnostics.len(), 2);
+    let failure = format!("Failed to resolve app-server request for thread {thread}:");
+    assert!(diagnostics.iter().all(|line| line.contains(&failure)));
+    assert!(
+        app.chat_widget
+            .active_cell_transcript_lines(/*width*/ 80)
+            .is_some()
+    );
+    app.chat_widget
+        .handle_mcp_tool_call_completed_now(mcp_call(McpToolCallStatus::Completed));
+    let mut history =
+        std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event {
+            AppEvent::InsertHistoryCell(cell) => Some(cell),
+            _ => None,
+        });
+    let completed = history
+        .next()
+        .expect("the running MCP call should complete");
+    assert!(completed.as_any().is::<history_cell::McpToolCallCell>());
+    assert!(
+        completed.display_lines(/*width*/ 80)[0]
+            .to_string()
+            .contains("Called")
+    );
+    assert!(history.next().is_none());
     assert!(
         app.thread_event_channels[&thread]
             .store
@@ -280,16 +332,8 @@ async fn only_the_live_question_gets_a_reply_and_history() -> color_eyre::Result
     let thread = ThreadId::new();
     app.active_thread_id = Some(thread);
     // An MCP call can ask for approval after its activity has started.
-    let call = history_cell::new_active_mcp_tool_call(
-        "same-item".into(),
-        history_cell::McpInvocation {
-            server: "search".into(),
-            tool: "find".into(),
-            arguments: None,
-        },
-        /*animations_enabled*/ false,
-    );
-    set_active_cell(&mut app.chat_widget, Box::new(call));
+    app.chat_widget
+        .handle_mcp_tool_call_started_now(mcp_call(McpToolCallStatus::InProgress));
     let pending = &mut app.pending_app_server_requests;
     for id in [8, 9] {
         pending.note_buffered_request(&BufferedServerRequest::new(

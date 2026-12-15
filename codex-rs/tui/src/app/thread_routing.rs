@@ -966,14 +966,16 @@ impl App {
             ));
         };
 
+        // Merge-safety anchor: neither a diagnostic nor a decision may flush the tool awaiting this reply.
         if let Err(err) = reply.resolve(resolution.result).await {
-            self.chat_widget.add_error_message(format!(
+            let cell = history_cell::new_error_event(format!(
                 "Failed to resolve app-server request for thread {thread_id}: {err}"
             ));
+            self.app_event_tx
+                .send(AppEvent::InsertHistoryCell(Box::new(cell)));
         } else if self.current_displayed_thread_id() == Some(thread_id)
             && let Some(cell) = resolution.history
         {
-            // Leave a running tool's cell active so completion updates it in place.
             self.app_event_tx.send(AppEvent::InsertHistoryCell(cell));
         }
         if ThreadEventStore::op_can_change_pending_replay_state(op) {

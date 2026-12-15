@@ -27,6 +27,7 @@ use crate::bottom_pane::CancellationEvent;
 use crate::bottom_pane::ChatComposer;
 use crate::bottom_pane::ChatComposerConfig;
 use crate::bottom_pane::InputResult;
+use crate::bottom_pane::PromptHandoff;
 use crate::bottom_pane::bottom_pane_view::BottomPaneView;
 use crate::bottom_pane::scroll_state::ScrollState;
 use crate::bottom_pane::selection_popup_common::GenericDisplayRow;
@@ -149,7 +150,7 @@ pub(crate) struct RequestUserInputOverlay {
     request: UserInputRequest,
     // Queue of incoming requests to process after the current one.
     queue: VecDeque<UserInputRequest>,
-    queued_prompt_needs_draw: bool,
+    handoff: PromptHandoff,
     // Reuse the shared chat composer so notes/freeform answers match the
     // primary input styling and behavior.
     composer: ChatComposer,
@@ -213,7 +214,7 @@ impl RequestUserInputOverlay {
             app_event_tx,
             request,
             queue: VecDeque::new(),
-            queued_prompt_needs_draw: false,
+            handoff: PromptHandoff::Ready,
             composer,
             answers: Vec::new(),
             current_idx: 0,
@@ -262,7 +263,7 @@ impl RequestUserInputOverlay {
             // Finish any buffered text in the outgoing draft before resetting it.
             self.composer.flush_pending_input();
             self.request = next;
-            self.queued_prompt_needs_draw = true;
+            self.handoff = PromptHandoff::NeedsPaint(None);
             self.request_started_at = now;
             self.auto_resolution_snoozed = false;
             self.reset_for_request();
@@ -922,14 +923,20 @@ impl RequestUserInputOverlay {
     }
 
     fn dismiss_resolved_request(&mut self, request: &ResolvedAppServerRequest) -> bool {
-        let ResolvedAppServerRequest::UserInput { request_id } = request else {
+        let ResolvedAppServerRequest::UserInput {
+            thread_id,
+            request_id,
+        } = request
+        else {
             return false;
         };
 
+        let matches = |prompt: &UserInputRequest| {
+            prompt.request_id == *request_id && prompt.thread_id.to_string() == *thread_id
+        };
         let queue_len = self.queue.len();
-        self.queue
-            .retain(|queued_request| queued_request.request_id != *request_id);
-        if self.request.request_id == *request_id {
+        self.queue.retain(|queued| !matches(queued));
+        if matches(&self.request) {
             self.advance_queue_or_complete_at(Instant::now());
             return true;
         }
@@ -1488,12 +1495,9 @@ impl BottomPaneView for RequestUserInputOverlay {
         self.composer.is_in_paste_burst()
     }
 
-    fn queued_prompt_needs_draw(&self) -> bool {
-        self.queued_prompt_needs_draw
-    }
-
-    fn finish_queued_prompt_draw(&mut self) {
-        self.queued_prompt_needs_draw = false;
+    // Merge-safety anchor: pre-draw can advance a timer but cannot release a question before paint and a successful terminal drain.
+    fn prompt_handoff(&mut self) -> Option<&mut PromptHandoff> {
+        Some(&mut self.handoff)
     }
 
     fn pre_draw_tick(&mut self, now: Instant) -> bool {
@@ -2093,6 +2097,7 @@ mod tests {
 
         assert!(
             overlay.dismiss_app_server_request(&ResolvedAppServerRequest::UserInput {
+                thread_id: overlay.request.thread_id.to_string(),
                 request_id: RequestId::String("call-1".to_string()),
             })
         );
@@ -2124,6 +2129,7 @@ mod tests {
         assert!(overlay.is_in_paste_burst());
         assert!(
             overlay.dismiss_app_server_request(&ResolvedAppServerRequest::UserInput {
+                thread_id: overlay.request.thread_id.to_string(),
                 request_id: RequestId::String("call-1".to_string()),
             })
         );
@@ -2140,6 +2146,32 @@ mod tests {
             rx.try_recv().is_err(),
             "dismissing a stale request should not emit an interrupt or answer"
         );
+    }
+
+    #[test]
+    fn dismissal_matches_thread_for_visible_and_queued_questions_with_identical_ids() {
+        let (tx, mut rx) = test_sender();
+        let first = request_event("shared", vec![question_with_options("q1", "First")]);
+        let mut second = request_event("shared", vec![question_with_options("q2", "Second")]);
+        second.thread_id = ThreadId::new();
+        let resolved = |request: &UserInputRequest| ResolvedAppServerRequest::UserInput {
+            thread_id: request.thread_id.to_string(),
+            request_id: request.request_id.clone(),
+        };
+        let mut overlay = RequestUserInputOverlay::new(
+            first.clone(),
+            tx,
+            /*has_input_focus*/ true,
+            /*enhanced_keys_supported*/ false,
+            /*disable_paste_burst*/ false,
+        );
+        overlay.try_consume_user_input_request(second.clone());
+        assert!(overlay.dismiss_app_server_request(&resolved(&first)));
+        assert!(!overlay.done);
+        assert!(!overlay.dismiss_app_server_request(&resolved(&first)));
+        overlay.submit_answers();
+        let (thread, id, _) = expect_user_input_answer(rx.try_recv().unwrap());
+        assert_eq!((thread, id), (second.thread_id, second.request_id));
     }
 
     #[test]
@@ -2163,6 +2195,7 @@ mod tests {
 
         assert!(
             overlay.dismiss_app_server_request(&ResolvedAppServerRequest::UserInput {
+                thread_id: overlay.request.thread_id.to_string(),
                 request_id: RequestId::String("call-2".to_string()),
             })
         );

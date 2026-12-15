@@ -1781,12 +1781,8 @@ impl ChatWidget {
         self.bottom_pane.has_active_modal()
     }
 
-    pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
-        self.bottom_pane.queued_prompt_needs_draw()
-    }
-
-    pub(crate) fn finish_queued_prompt_draw(&mut self) {
-        self.bottom_pane.finish_queued_prompt_draw();
+    pub(crate) fn prompt_handoff(&mut self) -> Option<&mut crate::bottom_pane::PromptHandoff> {
+        self.bottom_pane.prompt_handoff()
     }
 
     pub(crate) fn show_esc_backtrack_hint(&mut self) {

@@ -161,8 +161,8 @@ impl QueuedInterrupt {
                     if &ev.request_id == request_id && ev.thread_id.to_string() == *thread_id)
             }
             QueuedInterrupt::RequestUserInput(ev) => {
-                matches!(request, ResolvedAppServerRequest::UserInput { request_id }
-                    if &ev.request_id == request_id)
+                matches!(request, ResolvedAppServerRequest::UserInput { request_id, thread_id }
+                    if &ev.request_id == request_id && ev.thread_id.to_string() == *thread_id)
             }
             QueuedInterrupt::ItemStarted(_) | QueuedInterrupt::ItemCompleted(_) => false,
         }
@@ -229,12 +229,23 @@ mod tests {
     #[test]
     fn remove_resolved_prompt_removes_matching_user_input_only() {
         let mut manager = InterruptManager::new();
-        manager.push_user_input(user_input("call-a"));
-        manager.push_user_input(user_input("call-b"));
+        let first = user_input("call-a");
+        let second = user_input("call-b");
+        let first_owner = first.thread_id;
+        let second_owner = second.thread_id;
+        manager.push_user_input(first);
+        manager.push_user_input(second);
         assert!(manager.has_pending_prompt());
 
         assert!(
+            !manager.remove_resolved_prompt(&ResolvedAppServerRequest::UserInput {
+                thread_id: first_owner.to_string(),
+                request_id: AppServerRequestId::String("call-b".to_string()),
+            })
+        );
+        assert!(
             manager.remove_resolved_prompt(&ResolvedAppServerRequest::UserInput {
+                thread_id: second_owner.to_string(),
                 request_id: AppServerRequestId::String("call-b".to_string()),
             })
         );
@@ -250,6 +261,7 @@ mod tests {
         );
         assert!(
             manager.remove_resolved_prompt(&ResolvedAppServerRequest::UserInput {
+                thread_id: first_owner.to_string(),
                 request_id: AppServerRequestId::String("call-a".to_string()),
             })
         );

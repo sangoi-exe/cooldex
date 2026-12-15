@@ -321,9 +321,10 @@ async fn permission_discovery_discards_stale_results_and_preserves_covering_moda
     chat.permission_discovery = None;
     chat.open_permissions_popup();
     let request_id = chat.permission_popup_request_id.unwrap();
+    let owner = codex_protocol::ThreadId::new();
     chat.on_request_user_input(crate::bottom_pane::UserInputRequest {
         request_id: codex_app_server_protocol::RequestId::String("question".into()),
-        thread_id: codex_protocol::ThreadId::new(),
+        thread_id: owner,
         questions: Vec::new(),
         is_blocking: true,
     });
@@ -331,6 +332,7 @@ async fn permission_discovery_discards_stale_results_and_preserves_covering_moda
     assert!(chat.bottom_pane.has_active_view());
     while rx.try_recv().is_ok() {}
     chat.dismiss_app_server_request(&ResolvedAppServerRequest::UserInput {
+        thread_id: owner.to_string(),
         request_id: codex_app_server_protocol::RequestId::String("question".into()),
     });
     assert!(!chat.bottom_pane.has_active_view());

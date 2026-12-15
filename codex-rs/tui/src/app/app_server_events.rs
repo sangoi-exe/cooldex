@@ -325,9 +325,11 @@ impl App {
                 if let Some(resolved) = self
                     .pending_app_server_requests
                     .resolve_notification(&notification.thread_id, &notification.request_id)
-                    // A background permission prompt can be visible in the foreground.
-                    // Its overlay checks both the owning thread and the RPC ID.
-                    && (matches!(resolved.request, ResolvedAppServerRequest::PermissionsApproval { .. })
+                    // Merge-safety anchor: replay can show a question before the widget has a session.
+                    // Questions and background permissions match their own thread and RPC ID.
+                    && (matches!(resolved.request,
+                        ResolvedAppServerRequest::PermissionsApproval { .. }
+                        | ResolvedAppServerRequest::UserInput { .. })
                         || self.chat_widget.thread_id().map(|id| id.to_string()) == Some(resolved.thread_id))
                 {
                     self.chat_widget

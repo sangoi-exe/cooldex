@@ -46,6 +46,7 @@ pub(crate) enum ResolvedAppServerRequest {
         request_id: AppServerRequestId,
     },
     UserInput {
+        thread_id: String,
         request_id: AppServerRequestId,
     },
     McpElicitation {
@@ -474,8 +475,9 @@ impl PendingAppServerRequests {
 
         if self.user_inputs.remove(&key).is_some() {
             return Some(ResolvedThreadAppServerRequest {
-                thread_id,
+                thread_id: thread_id.clone(),
                 request: ResolvedAppServerRequest::UserInput {
+                    thread_id,
                     request_id: request_id.clone(),
                 },
             });
@@ -1141,6 +1143,7 @@ mod tests {
             Some(ResolvedThreadAppServerRequest {
                 thread_id: "thread-1".to_string(),
                 request: ResolvedAppServerRequest::UserInput {
+                    thread_id: "thread-1".to_string(),
                     request_id: AppServerRequestId::Integer(8),
                 },
             })

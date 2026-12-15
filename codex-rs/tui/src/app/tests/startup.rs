@@ -941,7 +941,10 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     );
     let esc = TuiEvent::Key(KeyCode::Esc.into());
     app.handle_tui_event(&mut tui, &mut app_server, esc).await?;
-    assert!(app.chat_widget.queued_prompt_needs_draw());
+    assert!(matches!(
+        app.chat_widget.prompt_handoff(),
+        Some(PromptHandoff::NeedsPaint(_))
+    ));
     crossterm::event::buffer_input(b"y")?;
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
         .await?;
@@ -955,6 +958,88 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     app.handle_tui_event(&mut tui, &mut app_server, accept)
         .await?;
     assert!(!app.chat_widget.has_active_modal());
+
+    // A permission overlay can also cover an independent question. Let the drain
+    // outlast the press-only guard before completing the missing control sequence.
+    let enter = || TuiEvent::Key(KeyCode::Enter.into());
+    let esc = || TuiEvent::Key(KeyCode::Esc.into());
+    app.chat_widget
+        .handle_request_user_input_now(crate::bottom_pane::UserInputRequest {
+            thread_id,
+            request_id: AppServerRequestId::Integer(5),
+            questions: vec![single_choice_question()],
+            is_blocking: true,
+        });
+    app.chat_widget
+        .push_approval_request(ApprovalRequest::Permissions(PermissionsApprovalRequest {
+            thread_id,
+            thread_label: None,
+            request_id: AppServerRequestId::Integer(6),
+            environment_id: None,
+            reason: None,
+            permissions: Default::default(),
+        }));
+    app.handle_tui_event(&mut tui, &mut app_server, esc())
+        .await?;
+    app.handle_tui_event(&mut tui, &mut app_server, enter())
+        .await?;
+    assert!(app.chat_widget.has_active_modal());
+    crossterm::event::buffer_input(b"\r\x1b]10;")?;
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+        .await?;
+    assert!(buffer_text(tui.terminal.previous_buffer()).contains("Choose an option."));
+    assert!(matches!(
+        app.chat_widget.prompt_handoff(),
+        Some(PromptHandoff::RetryOnInput(_))
+    ));
+    let idle_start = Instant::now();
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+        .await?;
+    assert!(
+        idle_start.elapsed() < Duration::from_secs(/*secs*/ 1),
+        "idle draw retried the blocking drain"
+    );
+    crossterm::event::buffer_input(b"1\x1b\\\r\r")?;
+    let crossterm::event::Event::Key(retry) = crossterm::event::read()? else {
+        panic!("expected a buffered Enter after the control sequence");
+    };
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(retry))
+        .await?;
+    assert!(!crossterm::event::poll(Duration::ZERO)?);
+    assert!(!crate::tui::reports_key_releases());
+    app.handle_tui_event(&mut tui, &mut app_server, esc())
+        .await?;
+    assert!(
+        app.chat_widget.has_active_modal(),
+        "held Esc cancelled the exposed question"
+    );
+    app.handle_tui_event(&mut tui, &mut app_server, enter())
+        .await?;
+    assert!(!app.chat_widget.has_active_modal());
+    assert!(
+        std::iter::from_fn(|| app_event_rx.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::SubmitThreadOp {
+                op: Op::UserInputAnswer {
+                    id: AppServerRequestId::Integer(5),
+                    ..
+                },
+                ..
+            }
+        ))
+    );
+
+    // Start the approval idle deadline before a question covers the composer.
+    let (startup_pane, _events) = startup_bottom_pane();
+    let mut draft = startup_pane.composer_draft_snapshot();
+    draft.last_composer_activity_at = Some(Instant::now());
+    app.chat_widget.restore_startup_draft(draft);
+    app.chat_widget.handle_server_request(
+        exec_approval_request(thread_id, "turn-1", "delayed", /*approval_id*/ None),
+        /*replay_kind*/ None,
+    );
+    assert!(!app.chat_widget.has_active_modal());
+    assert!(app.chat_widget.has_pending_protected_request());
 
     // A remote resolution can advance a question without an activation key.
     // Both questions share an item; the RPC IDs differ only in type.
@@ -977,23 +1062,28 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     }
     app.chat_widget.dismiss_app_server_request(
         &crate::app::app_server_requests::ResolvedAppServerRequest::UserInput {
+            thread_id: thread_id.to_string(),
             request_id: AppServerRequestId::Integer(4),
         },
     );
-    let enter = || TuiEvent::Key(KeyCode::Enter.into());
     app.handle_tui_event(&mut tui, &mut app_server, enter())
         .await?;
     assert!(app.chat_widget.has_active_modal());
     crossterm::event::buffer_input(b"\x1b]10;")?;
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
         .await?;
+    crossterm::event::buffer_input(b"1\x1b\\\r")?;
     app.handle_tui_event(&mut tui, &mut app_server, enter())
         .await?;
-    assert!(app.chat_widget.has_active_modal());
-    crossterm::event::buffer_input(b"1\x1b\\\r")?;
-    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
-        .await?;
     assert!(!crossterm::event::poll(std::time::Duration::ZERO)?);
+    let repeat =
+        KeyEvent::new_with_kind(KeyCode::Char('1'), KeyModifiers::NONE, KeyEventKind::Repeat);
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(repeat))
+        .await?;
+    assert!(
+        app.chat_widget.has_active_modal(),
+        "held digit answered a remotely advanced question"
+    );
     app.handle_tui_event(&mut tui, &mut app_server, enter())
         .await?;
     assert!(!app.chat_widget.has_active_modal());
@@ -1006,6 +1096,23 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
             } if owner == thread_id && id == "4"
         ))
     );
+
+    // The approval is now due. Even a redraw before the pending Enter must drain it.
+    crossterm::event::buffer_input(b"\r")?;
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+        .await?;
+    assert!(buffer_text(tui.terminal.previous_buffer()).contains("echo hello"));
+    assert!(!crossterm::event::poll(Duration::ZERO)?);
+    assert!(app.chat_widget.has_active_modal());
+    app.handle_tui_event(&mut tui, &mut app_server, enter())
+        .await?;
+    assert!(!app.chat_widget.has_active_modal());
+    assert!(std::iter::from_fn(|| app_event_rx.try_recv().ok()).any(|event| matches!(event,
+        AppEvent::SubmitThreadOp {
+            op: Op::ExecApproval { id, decision: codex_app_server_protocol::CommandExecutionApprovalDecision::Accept, .. },
+            ..
+        } if id == "delayed"
+    )));
 
     // Replay the cached request with the startup boundary already ended.
     while app_event_rx.try_recv().is_ok() {}

@@ -1,4 +1,5 @@
 use super::UserInputRequest;
+use crate::activation_key_guard::ActivationKeyGuard;
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 use crate::bottom_pane::ApprovalRequest;
 use crate::bottom_pane::McpServerElicitationFormRequest;
@@ -7,9 +8,46 @@ use crate::keymap::KeymapContextSet;
 use crate::render::renderable::Renderable;
 use crate::terminal_program_status::ProgramStatusKind;
 use crossterm::event::KeyEvent;
+use crossterm::event::KeyEventKind;
 use std::time::Instant;
 
 use super::CancellationEvent;
+
+/// Lives with the incoming prompt so a covering view cannot release its quarantine.
+pub(crate) enum PromptHandoff {
+    Ready,
+    NeedsPaint(Option<KeyBinding>),
+    RetryOnInput(Option<KeyBinding>),
+    AwaitingPress(Option<ActivationKeyGuard>),
+}
+
+impl PromptHandoff {
+    pub(crate) fn drained(&mut self, activation: Option<KeyBinding>) {
+        *self = Self::AwaitingPress(activation.map(|key| {
+            ActivationKeyGuard::new_at(key, Instant::now(), crate::tui::reports_key_releases())
+        }));
+    }
+
+    pub(crate) fn consume_key(&mut self, key: KeyEvent) -> bool {
+        let Self::AwaitingPress(guard) = self else {
+            return false;
+        };
+        // Remote dismissal and timer expiry have no known activation key. A held
+        // digit can still select an option, so repeats alone cannot end the handoff.
+        if key.kind == KeyEventKind::Repeat {
+            return true;
+        }
+        if let Some(guard) = guard
+            && guard.consume(KeyBinding::from_event(key), key.kind)
+        {
+            return true;
+        }
+        if key.kind == KeyEventKind::Press {
+            *self = Self::Ready;
+        }
+        false
+    }
+}
 
 /// Reason an active bottom-pane view finished.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -188,12 +226,10 @@ pub(crate) trait BottomPaneView: Renderable {
         false
     }
 
-    /// Ignore old input until the replacement prompt is painted and typeahead is drained.
-    fn queued_prompt_needs_draw(&self) -> bool {
-        false
+    /// Only questions and approvals participate in prompt-to-prompt handoffs.
+    fn prompt_handoff(&mut self) -> Option<&mut PromptHandoff> {
+        None
     }
-
-    fn finish_queued_prompt_draw(&mut self) {}
 
     /// The patch whose inline review should end when this prompt is answered.
     fn current_patch_approval(&self) -> Option<&super::ApplyPatchApprovalRequest> {

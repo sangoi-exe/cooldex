@@ -21,6 +21,7 @@ use crate::app_event::AppEvent;
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::BottomPaneView;
 use crate::bottom_pane::CancellationEvent;
+use crate::bottom_pane::PromptHandoff;
 use crate::bottom_pane::list_selection_view::ListSelectionView;
 use crate::bottom_pane::list_selection_view::SelectionItem;
 use crate::bottom_pane::list_selection_view::SelectionViewParams;
@@ -210,7 +211,7 @@ pub(crate) struct ApprovalOverlay {
     app_event_tx: AppEventSender,
     list: ListSelectionView,
     options: Vec<ApprovalOption>,
-    queued_prompt_needs_draw: bool,
+    pub(super) handoff: PromptHandoff,
     done: bool,
     features: Features,
     approval_keymap: ApprovalKeymap,
@@ -231,7 +232,7 @@ impl ApprovalOverlay {
             app_event_tx: app_event_tx.clone(),
             list: ListSelectionView::new(Default::default(), app_event_tx, list_keymap.clone()),
             options: Vec::new(),
-            queued_prompt_needs_draw: false,
+            handoff: PromptHandoff::Ready,
             done: false,
             features,
             approval_keymap,
@@ -506,8 +507,7 @@ impl ApprovalOverlay {
 
     fn advance_queue(&mut self) {
         if let Some(next) = self.queue.pop() {
-            self.queued_prompt_needs_draw |=
-                matches!(self.current_request, Some(ApprovalRequest::Permissions(_)));
+            self.handoff = PromptHandoff::NeedsPaint(None);
             self.set_current(next);
         } else {
             self.done = true;
@@ -592,12 +592,9 @@ impl ApprovalOverlay {
 }
 
 impl BottomPaneView for ApprovalOverlay {
-    fn queued_prompt_needs_draw(&self) -> bool {
-        self.queued_prompt_needs_draw
-    }
-
-    fn finish_queued_prompt_draw(&mut self) {
-        self.queued_prompt_needs_draw = false;
+    // Merge-safety anchor: pre-draw must not release an approval before paint and a successful terminal drain.
+    fn prompt_handoff(&mut self) -> Option<&mut PromptHandoff> {
+        Some(&mut self.handoff)
     }
 
     fn keymap_contexts(&self) -> crate::keymap::KeymapContextSet {

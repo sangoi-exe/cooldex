@@ -50,6 +50,7 @@ use crate::terminal_palette::effective_stdout_color_level;
 use crate::terminal_program_status::ProgramStatusKind;
 use crate::tui::FrameRequester;
 pub(crate) use bottom_pane_view::BottomPaneView;
+pub(crate) use bottom_pane_view::PromptHandoff;
 pub(crate) use bottom_pane_view::ViewCompletion;
 pub(crate) use bottom_pane_view::ViewPresentation;
 use codex_app_server_protocol::SkillMetadata;
@@ -772,7 +773,7 @@ impl BottomPane {
     }
 
     fn pop_active_view_with_completion(&mut self, completion: Option<ViewCompletion>) {
-        if self.view_stack.pop().is_some() {
+        if let Some(mut removed) = self.view_stack.pop() {
             match completion {
                 Some(ViewCompletion::Accepted) => {
                     while self
@@ -790,14 +791,16 @@ impl BottomPane {
                 }
                 None => {}
             }
-            self.on_view_stack_depth_decreased();
+            self.on_view_stack_depth_decreased(removed.prompt_handoff().is_some());
         }
     }
 
-    fn on_view_stack_depth_decreased(&mut self) {
+    fn on_view_stack_depth_decreased(&mut self, removed_active_prompt: bool) {
         self.key_chord_reset_requested = true;
         if self.view_stack.is_empty() {
             self.on_active_view_complete();
+        } else if removed_active_prompt && let Some(handoff) = self.prompt_handoff() {
+            *handoff = PromptHandoff::NeedsPaint(None);
         }
     }
 
@@ -844,6 +847,7 @@ impl BottomPane {
         while let Some(delayed) = self.delayed_approval_requests.pop_back() {
             modal.enqueue_request(delayed.request);
         }
+        modal.handoff = PromptHandoff::NeedsPaint(None);
         self.pause_status_timer_for_modal();
         self.push_view(Box::new(modal));
     }
@@ -964,9 +968,6 @@ impl BottomPane {
                 )
             };
 
-            if self.queued_prompt_needs_draw() {
-                self.suppress_current_view_key_until_release(routed_key, Instant::now());
-            }
             if ctrl_c_completed {
                 self.pop_active_view_with_completion(completion);
                 if let Some(next_view) = self.view_stack.last()
@@ -979,6 +980,7 @@ impl BottomPane {
             } else if view_in_paste_burst {
                 self.request_redraw_in(ChatComposer::recommended_paste_flush_delay());
             }
+            self.record_prompt_activation(routed_key);
             self.request_redraw();
             InputResult::None
         } else {
@@ -1071,15 +1073,10 @@ impl BottomPane {
             let view_complete = view.is_complete();
             let completion = view.completion();
             if matches!(event, CancellationEvent::Handled) {
-                if self.queued_prompt_needs_draw() {
-                    self.suppress_current_view_key_until_release(
-                        key_hint::ctrl(KeyCode::Char('c')),
-                        Instant::now(),
-                    );
-                }
                 if view_complete {
                     self.pop_active_view_with_completion(completion);
                 }
+                self.record_prompt_activation(key_hint::ctrl(KeyCode::Char('c')));
                 self.show_quit_shortcut_hint(key_hint::ctrl(KeyCode::Char('c')));
                 self.request_redraw();
             }
@@ -1160,8 +1157,8 @@ impl BottomPane {
         let needs_redraw = view.pre_draw_tick(now);
         let view_complete = view.is_complete();
         if view_complete {
-            self.view_stack.clear();
-            self.on_active_view_complete();
+            let completion = view.completion();
+            self.pop_active_view_with_completion(completion);
         }
         if needs_redraw || view_complete {
             self.key_chord_reset_requested = true;
@@ -1940,14 +1937,13 @@ impl BottomPane {
                 .inline_popup_owns_physical_key_event(key_event)
     }
 
-    pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
-        self.active_view()
-            .is_some_and(BottomPaneView::queued_prompt_needs_draw)
+    pub(crate) fn prompt_handoff(&mut self) -> Option<&mut PromptHandoff> {
+        self.view_stack.last_mut()?.prompt_handoff()
     }
 
-    pub(crate) fn finish_queued_prompt_draw(&mut self) {
-        if let Some(view) = self.view_stack.last_mut() {
-            view.finish_queued_prompt_draw();
+    fn record_prompt_activation(&mut self, key: KeyBinding) {
+        if let Some(PromptHandoff::NeedsPaint(activation)) = self.prompt_handoff() {
+            *activation = Some(key);
         }
     }
 
@@ -2314,10 +2310,13 @@ impl BottomPane {
         if !changed {
             return false;
         }
+        let mut removed_active_prompt = false;
         for index in completed_indices {
-            self.view_stack.remove(index);
+            let was_active = index + 1 == self.view_stack.len();
+            let mut removed = self.view_stack.remove(index);
+            removed_active_prompt |= was_active && removed.prompt_handoff().is_some();
         }
-        self.on_view_stack_depth_decreased();
+        self.on_view_stack_depth_decreased(removed_active_prompt);
         self.request_redraw();
         true
     }
@@ -3362,6 +3361,79 @@ mod tests {
                 "delayed approval shortcut should not submit an approval: {event:?}"
             );
         }
+    }
+
+    #[test]
+    fn remote_dismissal_arms_only_the_prompt_it_exposes() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut pane = test_pane(AppEventSender::new(tx));
+        let approval = exec_request();
+        let thread_id = approval.thread_id();
+        let resolved = ResolvedAppServerRequest::ExecApproval {
+            thread_id: thread_id.to_string(),
+            id: "1".into(),
+        };
+        pane.push_approval_request(approval.clone(), &Features::with_defaults());
+        pane.push_user_input_request(UserInputRequest {
+            thread_id,
+            request_id: codex_app_server_protocol::RequestId::Integer(3),
+            questions: Vec::new(),
+            is_blocking: true,
+        });
+        assert!(pane.dismiss_app_server_request(&resolved));
+        assert!(matches!(pane.prompt_handoff(), Some(PromptHandoff::Ready)));
+        pane.push_approval_request(approval, &Features::with_defaults());
+        assert!(pane.dismiss_app_server_request(&resolved));
+        assert!(matches!(
+            pane.prompt_handoff(),
+            Some(PromptHandoff::NeedsPaint(None))
+        ));
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn timed_question_reveals_pending_approval_without_deciding_it() {
+        let (tx, mut rx) = unbounded_channel();
+        let mut pane = test_pane(AppEventSender::new(tx));
+        let approval = exec_request();
+        let thread_id = approval.thread_id();
+        pane.push_approval_request(approval, &Features::with_defaults());
+        pane.push_user_input_request(UserInputRequest {
+            thread_id,
+            request_id: codex_app_server_protocol::RequestId::Integer(3),
+            questions: Vec::new(),
+            is_blocking: false,
+        });
+        pane.pre_draw_tick_at(Instant::now() + Duration::from_secs(/*secs*/ 120));
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(AppEvent::SubmitThreadOp {
+                op: Op::UserInputAnswer {
+                    id: codex_app_server_protocol::RequestId::Integer(3),
+                    ..
+                },
+                ..
+            })
+        ));
+        assert!(rx.try_recv().is_err());
+        assert!(matches!(
+            pane.prompt_handoff(),
+            Some(PromptHandoff::NeedsPaint(None))
+        ));
+        pane.prompt_handoff().unwrap().drained(None);
+        pane.handle_key_event(KeyCode::Char('y').into());
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(
+                event,
+                AppEvent::SubmitThreadOp {
+                    op: Op::ExecApproval {
+                        decision: CommandExecutionApprovalDecision::Accept,
+                        ..
+                    },
+                    ..
+                }
+            ))
+        );
     }
 
     #[test]

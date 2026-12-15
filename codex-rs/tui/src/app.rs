@@ -33,6 +33,7 @@ use crate::bottom_pane::FeedbackAudience;
 use crate::bottom_pane::McpElicitationApprovalRequest;
 use crate::bottom_pane::McpServerElicitationFormRequest;
 use crate::bottom_pane::PermissionsApprovalRequest;
+use crate::bottom_pane::PromptHandoff;
 use crate::bottom_pane::RestrictedInputMode;
 use crate::bottom_pane::SelectionItem;
 use crate::bottom_pane::SelectionViewParams;
@@ -855,14 +856,7 @@ impl App {
         self.invalidate_right_click_paste(&event);
         self.finish_clipboard(tui, &event);
         let event = self.finish_right_click_paste(tui, event);
-        if self.overlay.is_none()
-            && self.chat_widget.queued_prompt_needs_draw()
-            && matches!(
-                &event,
-                TuiEvent::Key(_) | TuiEvent::Paste(_) | TuiEvent::Mouse(_)
-            )
-        {
-            tui.frame_requester().schedule_frame();
+        if self.overlay.is_none() && self.consume_prompt_handoff_input(tui, &event)? {
             return Ok(AppRunControl::Continue);
         }
         if self.startup_protected_input_boundary
@@ -1300,6 +1294,55 @@ impl App {
         protocol
     }
 
+    fn consume_prompt_handoff_input(
+        &mut self,
+        tui: &mut tui::Tui,
+        event: &TuiEvent,
+    ) -> Result<bool> {
+        if !matches!(
+            event,
+            TuiEvent::Key(_) | TuiEvent::Paste(_) | TuiEvent::Mouse(_)
+        ) {
+            return Ok(false);
+        }
+        match (self.chat_widget.prompt_handoff(), event) {
+            (Some(PromptHandoff::NeedsPaint(_)), _) => {
+                tui.frame_requester().schedule_frame();
+                Ok(true)
+            }
+            (Some(PromptHandoff::RetryOnInput(key)), _) => {
+                let key = *key;
+                self.drain_prompt_input(tui, key)?;
+                Ok(true)
+            }
+            (Some(handoff), TuiEvent::Key(key)) => Ok(handoff.consume_key(*key)),
+            _ => Ok(false),
+        }
+    }
+
+    fn drain_prompt_input(
+        &mut self,
+        tui: &mut tui::Tui,
+        activation: Option<KeyBinding>,
+    ) -> Result<()> {
+        let Some(handoff) = self.chat_widget.prompt_handoff() else {
+            return Ok(());
+        };
+        match tui.discard_pending_input_before_interactive_screen() {
+            Ok(()) => {
+                handoff.drained(activation);
+                if self.startup_protected_input_boundary {
+                    self.startup_pending_protected_request = false;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                *handoff = PromptHandoff::RetryOnInput(activation);
+            }
+            Err(err) => return Err(err.into()),
+        }
+        Ok(())
+    }
+
     fn render_chat_widget_frame(&mut self, tui: &mut tui::Tui, screen_size: Size) -> Result<Rect> {
         self.chat_widget
             .set_sparkle_terminal_focus(tui.is_terminal_focused());
@@ -1309,15 +1352,12 @@ impl App {
             self.render_inline_chat_widget_frame(tui, screen_size)?
         };
         // Merge-safety anchor: a queued prompt stays quarantined independently of startup, including when a redraw beats buffered input or a timer advances the queue during pre_draw_tick.
-        if !area.is_empty() && self.overlay.is_none() && self.chat_widget.queued_prompt_needs_draw()
+        if !area.is_empty()
+            && self.overlay.is_none()
+            && let Some(PromptHandoff::NeedsPaint(key)) = self.chat_widget.prompt_handoff()
         {
-            match tui.discard_pending_input_before_interactive_screen() {
-                Ok(()) => self.chat_widget.finish_queued_prompt_draw(),
-                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
-                    tui.frame_requester().schedule_frame();
-                }
-                Err(err) => return Err(err.into()),
-            }
+            let key = *key;
+            self.drain_prompt_input(tui, key)?;
         }
         Ok(area)
     }

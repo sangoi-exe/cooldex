@@ -857,6 +857,49 @@ async fn background_resolution_keeps_matching_foreground_user_input_visible() ->
     Ok(())
 }
 
+#[tokio::test]
+async fn sessionless_replayed_question_dismisses_only_for_its_owner() -> Result<()> {
+    let (mut app, _app_event_rx, _op_rx) = make_test_app_with_channels().await;
+    let app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    let owner = ThreadId::new();
+    let other = ThreadId::new();
+    let request = request_user_input_request(owner, "turn-1", "question");
+    app.pending_app_server_requests
+        .note_server_request(&request);
+    app.pending_app_server_requests
+        .note_server_request(&request_user_input_request(other, "turn-1", "question"));
+    app.enqueue_thread_request(owner, request).await?;
+    app.activate_thread_channel(owner).await;
+    let snapshot = app.thread_event_channels[&owner]
+        .store
+        .lock()
+        .await
+        .snapshot();
+    assert!(snapshot.session.is_none());
+    assert!(!app.chat_widget.has_active_view());
+    app.replay_thread_snapshot(snapshot, /*resume_restored_queue*/ false);
+    assert_eq!(app.chat_widget.thread_id(), None);
+    assert!(app.chat_widget.has_active_view());
+
+    for thread in [other, owner] {
+        app.handle_app_server_event(
+            &app_server,
+            codex_app_server_client::AppServerEvent::ServerNotification(Box::new(
+                ServerNotification::ServerRequestResolved(
+                    codex_app_server_protocol::ServerRequestResolvedNotification {
+                        thread_id: thread.to_string(),
+                        request_id: AppServerRequestId::Integer(2),
+                    },
+                ),
+            )),
+        )
+        .await;
+        assert_eq!(app.chat_widget.has_active_view(), thread != owner);
+    }
+    app_server.shutdown().await?;
+    Ok(())
+}
+
 fn set_test_initial_prompt(app: &mut App, initial_prompt: String) {
     let config = app.config.clone();
     let model = get_model_offline_for_tests(config.model.as_deref());

@@ -216,6 +216,14 @@ impl App {
     /// Keep a visible modal closed to input if the terminal has not settled yet. The next input
     /// event retries the drain instead of acting on the modal; server events can continue meanwhile.
     pub(super) fn discard_startup_modal_input(&mut self, tui: &mut tui::Tui) -> Result<()> {
+        // A replacement prompt owns its own paint and retry boundary. Never drain twice for one frame.
+        if let Some(handoff) = self.chat_widget.prompt_handoff()
+            && !matches!(handoff, PromptHandoff::Ready)
+        {
+            self.startup_pending_protected_request =
+                !matches!(handoff, PromptHandoff::AwaitingPress(_));
+            return Ok(());
+        }
         match tui.discard_pending_input_before_interactive_screen() {
             Ok(()) => self.startup_pending_protected_request = false,
             Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
