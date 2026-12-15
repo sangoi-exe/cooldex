@@ -156,6 +156,8 @@ async fn external_writer_view_opens_agents_with_left() -> Result<()> {
         app.app_server_target = AppServerTarget::Remote {
             endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
         };
+        app.chat_widget
+            .set_command_center_enabled(app.app_server_target.supports_command_center());
         app.chat_widget.insert_str("Retained draft");
         app.chat_widget.show_external_writer_thread();
         app.reconnect.offline = offline;
@@ -194,6 +196,8 @@ async fn external_writer_view_respects_remapped_left() -> Result<()> {
         app.app_server_target = AppServerTarget::Remote {
             endpoint: crate::resolve_remote_addr("ws://127.0.0.1:4500")?,
         };
+        app.chat_widget
+            .set_command_center_enabled(app.app_server_target.supports_command_center());
         app.chat_widget.apply_keymap_update(config.clone(), &keymap);
         app.keymap = keymap.clone();
         if vim {

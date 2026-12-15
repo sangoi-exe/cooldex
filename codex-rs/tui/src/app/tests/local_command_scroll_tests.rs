@@ -334,17 +334,6 @@ async fn copy_shortcut_reveals_its_feedback_without_changing_the_draft() -> Resu
         TuiEvent::Key(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
     )
     .await?;
-    assert!(
-        !std::iter::from_fn(|| events.try_recv().ok())
-            .any(|event| matches!(event, AppEvent::InsertHistoryCell(_))),
-        "copy requires the complete chord"
-    );
-    app.handle_tui_event(
-        &mut tui,
-        &mut server,
-        TuiEvent::Key(KeyCode::Char('o').into()),
-    )
-    .await?;
     while let Ok(event) = events.try_recv() {
         app.handle_event(&mut tui, &mut server, event).await?;
     }

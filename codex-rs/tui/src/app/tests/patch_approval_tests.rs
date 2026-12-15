@@ -248,8 +248,8 @@ async fn active_patch_approval_pager_preserves_changes_and_accepts_once() -> Res
             .iter()
             .any(|line| rendered_line_text(line).contains("after approval"))
     );
-    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
-        .await?;
+    // Flush scrollback without draining real terminal input for the queued approval.
+    app.render_inline_chat_widget_frame(&mut tui, size)?;
     assert!(tui.pending_history_lines_for_test().is_empty());
     Ok(())
 }
