@@ -136,6 +136,14 @@ Project trust falls back to `[projects].trust_level` when no applicable explicit
 
 Separate typed runtime lanes identify local packages by canonical direct source or managed-daemon release ancestry, not basename, version, or Git branch. Preserve local advertised-socket ownership validation and each lane's pinned subordinate managed package, daemon state, and transport namespace. Authentication, general configuration, SQLite, and history remain shared. See [install identity](../codex-rs/install-context/src/lib.rs), [daemon ownership](../codex-rs/app-server-daemon/src/lib.rs), [socket verification](../codex-rs/app-server-transport/src/transport/unix_socket.rs), and [transport paths](../codex-rs/app-server-transport/src/transport/mod.rs). Operations remain owned by [local complete-package promotion](cooldex-operations.md#branch-scoped-local-complete-package-promotion).
 
+### Interactive replies
+
+MCP peers assign request IDs independently. When the [Streamable HTTP adapter](../codex-rs/rmcp-client/src/http_client_adapter.rs) posts a JSON-RPC result or error, it handles session expiry and authentication first. It accepts HTTP 202 or 204 as acknowledgement. It must not dispatch a JSON or SSE body from that POST to a pending local request with the same ID.
+
+The TUI matches a question or permission decision to its thread and RPC request ID, not to a tool item or its position in the turn. [Pending requests](../codex-rs/tui/src/app/app_server_requests.rs) retain the original connection. [Routing](../codex-rs/tui/src/app/thread_routing.rs) consumes stale decisions without sending them to another connection. The displayed thread gets a history entry only after its connection accepts the reply. [Replay](../codex-rs/tui/src/app/pending_interactive_replay.rs) tracks unanswered prompts separately, even if two prompts share a tool item.
+
+Denying a permission request leaves other approvals pending. When the next question or an approval queued behind a permission request takes over, the [TUI](../codex-rs/tui/src/app.rs) draws it and drains buffered terminal input before accepting a fresh decision. This does not change tagged asynchronous answers or explicit interruption.
+
 ### Model requests, retry and remembered choice
 
 <!-- Merge-safety anchor: capacity retries share the existing stream budget, while remembered safety-buffering actions stay client-owned and use the active user configuration destination. -->
@@ -143,6 +151,8 @@ Separate typed runtime lanes identify local packages by canonical direct source 
 The [global `responses_format` setting](config.md#responses-request-format) applies once to [resolved model metadata](../codex-rs/models-manager/src/model_info.rs). `catalog` (the default) keeps the provider's effective metadata or the synthetic model default. `lite` and `full` override that choice for every model and provider, including child sessions. The setting does not change HTTP versus WebSocket selection or guarantee provider support.
 
 The [model client](../codex-rs/core/src/client.rs) prepares the logical request, effective headers and routing hint from each attempt's current setup. HTTP applies its request headers; WebSocket enriches the individual frame. Frame-only changes do not mutate the logical request used for continuation comparison.
+
+The [SSE reader](../codex-rs/codex-api/src/sse/responses.rs) delivers the first classified failure and stops, even if the provider leaves the connection open. For a recognized overload or capacity `error` event, [retry advice](../codex-rs/codex-api/src/sse/responses_error.rs) comes from valid error headers first, then event headers. An unrecognized standalone notification does not terminate the stream.
 
 For the typed capacity outcomes, `ServerOverloaded` uses mapped server retry advice or local backoff; `PolicyCapacityUnavailable` and `RetryLimit` require mapped advice, and `FlexUnavailable` is terminal. Sampling retains its existing stream retry budget, distinct from HTTP and remote V2 compaction budgets; this is not a blanket rule for optional connection retry. See [retry delay](../codex-rs/protocol/src/error.rs) and [Responses retries](../codex-rs/core/src/responses_retry.rs).
 

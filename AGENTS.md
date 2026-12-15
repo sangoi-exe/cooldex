@@ -139,6 +139,7 @@ Only for explicitly requested reusable releases, read the [WSL release procedure
 ## Cooldex Root Atlas
 
 - [Model requests, retry and remembered choice](docs/cooldex-runtime.md#model-requests-retry-and-remembered-choice) — model metadata, capacity retries, and client-owned safety choices.
+- [Interactive replies](docs/cooldex-runtime.md#interactive-replies) — MCP HTTP reply direction, TUI prompt identity, replay, and queued input.
 - `codex-rs/async-utils/src/lib.rs` and `codex-rs/arg0/src/lib.rs` — shared thread stack budget and its main-runtime and Tokio worker consumers.
 - [WhatsApp channel](docs/config.md#whatsapp-channel) — `codex-rs/config/src/whatsapp.rs` owns base settings; `codex-rs/wpp-server/` owns local device state, live admission and explicit recovery of the lane's abandoned service socket. The backend bridge in `codex-rs/app-server/src/whatsapp.rs` supplies typed message origins, `codex-rs/tui/src/app/wpp_menu.rs` owns the local `/wpp` controls, and `codex-rs/cli/src/main.rs` composes the private service with its base-file editor. No public WhatsApp app-server RPC is required.
 - [Effective TUI backend and package lanes](docs/cooldex-runtime.md#effective-tui-backend-and-package-lanes) — server selection and command-center capability; `codex-rs/tui/src/session_start.rs` and `codex-rs/tui/src/app/` remain navigation and exit followers.
