@@ -5,7 +5,7 @@
 //! Shared in-process app-server client facade for CLI surfaces.
 //!
 //! This crate wraps [`codex_app_server::in_process`] behind a single async API
-//! used by surfaces like TUI and exec. It centralizes:
+//! used by CLI callers. It centralizes:
 //!
 //! - Runtime startup and initialize-capabilities handshake.
 //! - Typed caller-provided startup identity (`SessionSource` + client name).
@@ -333,7 +333,7 @@ enum ClientCommand {
 /// Async facade over the in-process app-server runtime.
 ///
 /// This type owns a worker task that bridges between:
-/// - caller-facing async `mpsc` channels used by TUI/exec
+/// - caller-facing async `mpsc` channels
 /// - [`codex_app_server::in_process::InProcessClientHandle`], which speaks to
 ///   the embedded `MessageProcessor`
 ///

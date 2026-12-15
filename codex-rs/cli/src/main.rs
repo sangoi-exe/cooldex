@@ -19,8 +19,6 @@ use codex_cli::run_login_with_api_key;
 use codex_cli::run_login_with_browser;
 use codex_cli::run_login_with_device_code;
 use codex_cli::run_logout;
-use codex_exec::Cli as ExecCli;
-use codex_exec::Command as ExecCommand;
 use codex_execpolicy::ExecPolicyCheckCommand;
 use codex_responses_api_proxy::Args as ResponsesApiProxyArgs;
 use codex_rollout_trace::REDUCED_STATE_FILE_NAME;
@@ -59,9 +57,6 @@ mod daemon_telemetry;
 #[cfg(any(target_os = "macos", target_os = "windows"))]
 mod desktop_app;
 mod doctor;
-#[cfg(test)]
-#[path = "exec_args_tests.rs"]
-mod exec_args_tests;
 #[cfg(test)]
 #[path = "exec_server_args_tests.rs"]
 mod exec_server_args_tests;
@@ -163,11 +158,8 @@ enum Subcommand {
     #[cfg(target_os = "linux")]
     #[clap(hide = true)]
     WppServer,
-    // Merge-safety anchor: manual review is not a CLI command; `review` remains an ordinary prompt.
-    /// Run Codex non-interactively.
-    #[clap(visible_alias = "e")]
-    Exec(ExecCli),
 
+    // Merge-safety anchor: `exec`, `e`, and `review` are ordinary prompts, not commands.
     /// Manage login.
     Login(LoginCommand),
 
@@ -241,7 +233,7 @@ enum Subcommand {
     /// Fork a previous interactive session (picker by default; use --last to fork the most recent).
     Fork(ForkCommand),
 
-    // Merge-safety anchor: Cooldex omits the cloud-task command and alias while retaining the separate `exec` and `apply` commands.
+    // Merge-safety anchor: Cooldex omits the cloud-task command and alias while retaining `apply`.
     /// Internal: run the responses API proxy.
     #[clap(hide = true)]
     ResponsesApiProxy(ResponsesApiProxyArgs),
@@ -1188,22 +1180,6 @@ async fn dispatch_cli(
         }
         #[cfg(target_os = "linux")]
         Some(Subcommand::WppServer) => unreachable!("wpp-server is dispatched before TUI setup"),
-        Some(Subcommand::Exec(mut exec_cli)) => {
-            reject_remote_mode_for_subcommand(
-                root_remote.as_deref(),
-                root_remote_auth_token_env.as_deref(),
-                "exec",
-            )?;
-            exec_cli
-                .shared
-                .inherit_exec_root_options(&interactive.shared);
-            exec_cli.strict_config |= root_strict_config;
-            prepend_config_flags(
-                &mut exec_cli.config_overrides,
-                root_config_overrides.clone(),
-            );
-            codex_exec::run_main(exec_cli, arg0_paths.clone()).await?;
-        }
         Some(Subcommand::Mcp(mut mcp_cli)) => {
             reject_remote_mode_for_subcommand(
                 root_remote.as_deref(),
@@ -2057,7 +2033,6 @@ fn profile_v2_for_subcommand<'a>(
 
     match subcommand {
         Subcommand::Agents(_)
-        | Subcommand::Exec(_)
         | Subcommand::Resume(_)
         | Subcommand::Queue(_)
         | Subcommand::Archive(_)
@@ -2075,7 +2050,7 @@ fn profile_v2_for_subcommand<'a>(
             subcommand: DebugSubcommand::PromptInput(_),
         }) => Ok(Some(profile_v2)),
         _ => anyhow::bail!(
-            "--profile only applies to runtime commands, `codex mcp`, and `codex migrate-nfs-db`: `codex`, `codex exec`, `codex resume`, `codex queue`, `codex archive`, `codex delete`, `codex unarchive`, `codex fork`, `codex mcp`, `codex app-server`, `codex migrate-nfs-db`, `codex sandbox`, and `codex debug prompt-input`."
+            "--profile only applies to runtime commands, `codex mcp`, and `codex migrate-nfs-db`: `codex`, `codex resume`, `codex queue`, `codex archive`, `codex delete`, `codex unarchive`, `codex fork`, `codex mcp`, `codex app-server`, `codex migrate-nfs-db`, `codex sandbox`, and `codex debug prompt-input`."
         ),
     }
 }
@@ -2404,7 +2379,6 @@ fn reject_unsupported_worktree_for_subcommand(
     subcommand: &Option<Subcommand>,
 ) -> anyhow::Result<()> {
     let subcommand_worktree = match subcommand {
-        Some(Subcommand::Exec(command)) => command.shared.worktree,
         Some(Subcommand::Resume(command)) => command.config_overrides.0.shared.worktree,
         Some(Subcommand::Fork(command)) => command.config_overrides.0.shared.worktree,
         Some(Subcommand::Archive(command)) | Some(Subcommand::Unarchive(command)) => {
@@ -2425,17 +2399,7 @@ fn reject_unsupported_worktree_for_subcommand(
         Some(Subcommand::Fork(_)) => {
             anyhow::bail!("`codex fork --worktree` requires an explicit session ID")
         }
-        Some(Subcommand::Exec(command)) => match &command.command {
-            None | Some(ExecCommand::Fork(_)) => Ok(()),
-            Some(ExecCommand::Resume(_)) => anyhow::bail!(
-                "`--worktree` cannot resume an existing session; use `codex exec fork --worktree`"
-            ),
-        },
-        _ => {
-            anyhow::bail!(
-                "`--worktree` supports new interactive sessions, `codex fork`, `codex exec`, and `codex exec fork`"
-            )
-        }
+        _ => anyhow::bail!("`--worktree` supports new interactive sessions and `codex fork`"),
     }
 }
 
@@ -2473,7 +2437,6 @@ fn unsupported_subcommand_name_for_strict_config(
     match subcommand {
         None
         | Some(Subcommand::Agents(_))
-        | Some(Subcommand::Exec(_))
         | Some(Subcommand::ExecServer(_))
         | Some(Subcommand::Resume(_))
         | Some(Subcommand::Queue(_))
@@ -3156,18 +3119,6 @@ enabled = true
         finalize_fork_interactive(interactive, root_overrides, session_id, last, all, fork_cli)
     }
 
-    fn finalize_exec_from_args(args: &[&str]) -> ExecCli {
-        let mut cli = MultitoolCli::try_parse_from(args).expect("parse");
-        apply_runtime_psp_override(cli.psp, &mut cli.config_overrides);
-        let Some(Subcommand::Exec(mut exec)) = cli.subcommand else {
-            panic!("expected exec subcommand");
-        };
-        exec.shared
-            .inherit_exec_root_options(&cli.interactive.shared);
-        prepend_config_flags(&mut exec.config_overrides, cli.config_overrides);
-        exec
-    }
-
     fn finalize_archive_from_args(args: &[&str]) -> (String, TuiCli, InteractiveRemoteOptions) {
         let cli = MultitoolCli::try_parse_from(args).expect("parse");
         let MultitoolCli {
@@ -3299,9 +3250,6 @@ enabled = true
                 vec!["codex", flag],
                 vec!["codex", "resume", flag],
                 vec!["codex", "fork", flag],
-                vec!["codex", "exec", flag],
-                vec!["codex", "exec", "resume", "--last", flag],
-                vec!["codex", "exec", "fork", "session", flag],
                 vec!["codex", "agents", flag],
                 vec!["codex", "config", "update", flag],
                 vec!["codex", "doctor", flag],
@@ -3332,38 +3280,16 @@ enabled = true
                     "{args:?}"
                 );
             }
-            for args in [
-                vec!["codex-exec", flag],
-                vec!["codex-exec", "resume", "--last", flag],
-                vec!["codex-exec", "fork", "session", flag],
-            ] {
-                let error = ExecCli::try_parse_from(&args)
-                    .expect_err("retired provider flag should be rejected");
-                assert_eq!(
-                    error.kind(),
-                    clap::error::ErrorKind::UnknownArgument,
-                    "{args:?}"
-                );
-            }
         }
     }
 
     #[test]
-    fn worktree_flag_supports_interactive_exec_and_explicit_fork_positions() {
+    fn worktree_flag_supports_interactive_and_explicit_fork_positions() {
         let arguments = [
             vec!["codex", "--worktree"],
             vec!["codex", "--worktree", "hello"],
-            vec!["codex", "--worktree", "exec", "hello"],
-            vec!["codex", "exec", "--worktree", "hello"],
             vec![
                 "codex",
-                "fork",
-                "--worktree",
-                "019f1234-5678-7000-8000-000000000001",
-            ],
-            vec![
-                "codex",
-                "exec",
                 "fork",
                 "--worktree",
                 "019f1234-5678-7000-8000-000000000001",
@@ -3389,7 +3315,6 @@ enabled = true
             vec!["codex", "--worktree", "login"],
             vec!["codex", "fork", "--worktree"],
             vec!["codex", "fork", "--worktree", "--last"],
-            vec!["codex", "exec", "resume", "--worktree", "session"],
             vec!["codex", "resume", "--worktree", "session"],
             vec!["codex", "archive", "session", "--worktree"],
             vec![
@@ -3417,58 +3342,6 @@ enabled = true
     }
 
     #[test]
-    fn exec_resume_last_accepts_prompt_positional() {
-        let cli =
-            MultitoolCli::try_parse_from(["codex", "exec", "--json", "resume", "--last", "2+2"])
-                .expect("parse should succeed");
-
-        let Some(Subcommand::Exec(exec)) = cli.subcommand else {
-            panic!("expected exec subcommand");
-        };
-        let Some(codex_exec::Command::Resume(args)) = exec.command else {
-            panic!("expected exec resume");
-        };
-
-        assert!(args.last);
-        assert_eq!(args.session_id, None);
-        assert_eq!(args.prompt.as_deref(), Some("2+2"));
-    }
-
-    #[test]
-    fn exec_resume_accepts_output_flags_after_subcommand() {
-        let cli = MultitoolCli::try_parse_from([
-            "codex",
-            "exec",
-            "resume",
-            "session-123",
-            "-o",
-            "/tmp/resume-output.md",
-            "--output-schema",
-            "/tmp/schema.json",
-            "re-review",
-        ])
-        .expect("parse should succeed");
-
-        let Some(Subcommand::Exec(exec)) = cli.subcommand else {
-            panic!("expected exec subcommand");
-        };
-        let Some(codex_exec::Command::Resume(args)) = exec.command else {
-            panic!("expected exec resume");
-        };
-
-        assert_eq!(
-            exec.last_message_file,
-            Some(std::path::PathBuf::from("/tmp/resume-output.md"))
-        );
-        assert_eq!(
-            exec.output_schema,
-            Some(std::path::PathBuf::from("/tmp/schema.json"))
-        );
-        assert_eq!(args.session_id.as_deref(), Some("session-123"));
-        assert_eq!(args.prompt.as_deref(), Some("re-review"));
-    }
-
-    #[test]
     fn dangerous_bypass_conflicts_with_approval_policy() {
         let err = MultitoolCli::try_parse_from([
             "codex",
@@ -3486,8 +3359,6 @@ enabled = true
         for flag in ["--approve-for-me", "--not-so-yolo"] {
             for args in [
                 vec!["codex", flag],
-                vec!["codex", flag, "exec", "summarize"],
-                vec!["codex", "exec", flag, "summarize"],
                 vec!["codex", "resume", flag],
                 vec!["codex", "fork", flag],
             ] {
@@ -3500,50 +3371,6 @@ enabled = true
                 );
             }
         }
-    }
-
-    #[test]
-    fn exec_sandbox_subcommand_option_overrides_root() {
-        let exec = finalize_exec_from_args(&[
-            "codex",
-            "--sandbox",
-            "read-only",
-            "exec",
-            "--sandbox",
-            "workspace-write",
-        ]);
-
-        assert_matches!(
-            exec.sandbox_mode,
-            Some(codex_utils_cli::SandboxModeCliArg::WorkspaceWrite)
-        );
-        assert!(exec.config_overrides.raw_overrides.is_empty());
-    }
-
-    #[test]
-    fn exec_inherits_root_sandbox() {
-        let exec = finalize_exec_from_args(&["codex", "--sandbox", "read-only", "exec"]);
-
-        assert_matches!(
-            exec.sandbox_mode,
-            Some(codex_utils_cli::SandboxModeCliArg::ReadOnly)
-        );
-    }
-
-    #[test]
-    fn exec_subcommand_sandbox_and_bypass_override_root_modes() {
-        let sandbox =
-            finalize_exec_from_args(&["codex", "--yolo", "exec", "--sandbox", "read-only"]);
-        assert_matches!(
-            sandbox.sandbox_mode,
-            Some(codex_utils_cli::SandboxModeCliArg::ReadOnly)
-        );
-        assert!(!sandbox.dangerously_bypass_approvals_and_sandbox);
-
-        let bypass =
-            finalize_exec_from_args(&["codex", "--sandbox", "read-only", "exec", "--yolo"]);
-        assert!(bypass.sandbox_mode.is_none());
-        assert!(bypass.dangerously_bypass_approvals_and_sandbox);
     }
 
     #[test]
@@ -3636,18 +3463,40 @@ enabled = true
             assert_eq!(cli.interactive.prompt.as_deref(), Some(name));
         }
 
-        for name in ["exec", "apply"] {
-            let subcommand = command.find_subcommand(name).expect("retained command");
-            assert!(!subcommand.is_hide_set(), "{name} should remain visible");
-        }
-        let cli = MultitoolCli::try_parse_from(["codex", "exec", "hello"]).expect("parse exec");
-        assert!(matches!(cli.subcommand, Some(Subcommand::Exec(_))));
+        let apply = command.find_subcommand("apply").expect("retained command");
+        assert!(!apply.is_hide_set(), "apply should remain visible");
         let cli =
             MultitoolCli::try_parse_from(["codex", "apply", "task-123"]).expect("parse apply");
         let Some(Subcommand::Apply(apply)) = cli.subcommand else {
             panic!("expected apply subcommand");
         };
         assert_eq!(apply.task_id, "task-123");
+    }
+
+    #[test]
+    fn retired_manual_review_is_not_a_command() {
+        assert!(MultitoolCli::command().find_subcommand("review").is_none());
+        let help = help_from_args(&["codex", "--help"]);
+        assert!(
+            help.lines()
+                .all(|line| line.split_whitespace().next() != Some("review")),
+            "{help}"
+        );
+        let cli =
+            config_override_args::try_parse_from(["codex", "review"]).expect("ordinary prompt");
+        assert!(cli.subcommand.is_none());
+        assert_eq!(cli.interactive.prompt.as_deref(), Some("review"));
+        for args in [
+            vec!["codex", "review", "--uncommitted"],
+            vec!["codex", "review", "--base", "main"],
+        ] {
+            let error = config_override_args::try_parse_from(&args).expect_err("retired option");
+            assert_eq!(
+                error.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "{args:?}"
+            );
+        }
     }
 
     fn help_from_args(args: &[&str]) -> String {
@@ -4620,9 +4469,10 @@ enabled = true
 
     #[test]
     fn psp_is_forwarded_as_runtime_feature_override() {
-        let exec = finalize_exec_from_args(&["codex", "--psp", "exec"]);
+        let interactive = finalize_resume_from_args(&["codex", "--psp", "resume", "--last"]);
         assert!(
-            exec.config_overrides
+            interactive
+                .config_overrides
                 .raw_overrides
                 .contains(&"features.psp=true".to_string())
         );
@@ -4855,7 +4705,7 @@ enabled = true
         let err = reject_remote_mode_for_subcommand(
             Some("127.0.0.1:4500"),
             /*remote_auth_token_env*/ None,
-            "exec",
+            "apply",
         )
         .expect_err("non-interactive subcommands should reject --remote");
         assert!(
@@ -4869,7 +4719,7 @@ enabled = true
         let err = reject_remote_mode_for_subcommand(
             /*remote*/ None,
             Some("CODEX_REMOTE_AUTH_TOKEN"),
-            "exec",
+            "apply",
         )
         .expect_err("non-interactive subcommands should reject --remote-auth-token-env");
         assert!(

@@ -204,11 +204,14 @@ def smoke(binary: Path, version: str, env: dict, work: Path) -> None:
     codex_home = home / ".codex"
     codex_home.mkdir(parents=True)
     env = {**env, "HOME": str(home), "CODEX_HOME": str(codex_home)}
-    for args in (("--version",), ("--help",), ("exec", "--help"), ("app-server", "--help")):
+    for args in (("--version",), ("--help",), ("resume", "--help"), ("app-server", "--help")):
         result = subprocess.run([binary, *args], env=env, check=True, capture_output=True, timeout=30, text=True)
         if args == ("--version",):
             if result.stdout.strip() != f"codex-cli {version}":
                 raise RuntimeError(f"Staged CLI did not report codex-cli {version}")
+        elif args == ("resume", "--help"):
+            if not any(line.startswith("Usage: codex resume ") for line in result.stdout.splitlines()):
+                raise RuntimeError("Missing interactive resume usage for resume --help")
         elif "Usage:" not in result.stdout:
             raise RuntimeError(f"Missing CLI usage for {' '.join(args)}")
 

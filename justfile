@@ -25,10 +25,6 @@ alias c := codex
 codex *args:
     CARGO_GUARD_RESOURCE_PROFILE="${CARGO_GUARD_RESOURCE_PROFILE:-build}" bash ../scripts/cargo-guard.sh cargo run --bin codex -- {args}
 
-# `codex exec`
-exec *args:
-    CARGO_GUARD_RESOURCE_PROFILE="${CARGO_GUARD_RESOURCE_PROFILE:-build}" bash ../scripts/cargo-guard.sh cargo run --bin codex -- exec {args}
-
 # Start `codex exec-server` and run codex-tui.
 [no-cd]
 [positional-arguments]
@@ -186,12 +182,14 @@ strict-codex-bin:
     just clippy-strict -p codex-cli --bin codex
     just check-strict -p codex-cli --bin codex
 
+# Merge-safety anchor: smoke interactive resume, not the retired exec command whose name can parse as a root prompt.
 smoke-codex-bin:
     CARGO_GUARD_RESOURCE_PROFILE="${CARGO_GUARD_RESOURCE_PROFILE:-build}" bash ../scripts/cargo-guard.sh cargo build -p codex-cli --bin codex
     target_dir="$(bash ../scripts/cargo-guard.sh cargo metadata --format-version=1 --no-deps --quiet | python3 -c 'import json, sys; print(json.load(sys.stdin)["target_directory"])')" && \
         "$target_dir/debug/codex" --version && \
         "$target_dir/debug/codex" --help && \
-        "$target_dir/debug/codex" exec --help && \
+        resume_help="$("$target_dir/debug/codex" resume --help)" && \
+        printf '%s\n' "$resume_help" | grep '^Usage: codex resume ' && \
         "$target_dir/debug/codex" app-server --help
 
 # Run from the repository root so scripts that resolve paths from `cwd` see

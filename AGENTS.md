@@ -12,7 +12,7 @@
 ## Local Baseline
 
 - When the operator says `main`, use the local branch named `main`.
-- The supported operator path is WSL with ChatGPT Pro authentication through ordinary `codex` or `cdx` TUI or exec sessions.
+- The supported operator path is WSL with ChatGPT Pro authentication through ordinary `codex` or `cdx` TUI sessions.
 - The two supported independent local package lanes are `codex` and `cdx`, selected by the stable paths `/home/lucas/.cargo/bin/codex` and `/home/lucas/.local/bin/cdx`, respectively. Each lane owns its selected complete package, source-built helpers and sidecars, daemon namespace, and pinned subordinate managed daemon package; user authentication, sessions, general configuration, SQLite, and history remain shared under one `CODEX_HOME`.
 - Both `codex` and `cdx` resolve through their package selectors, not interactive Bash aliases. `cdx-pro` is retired and must not be recreated as an alias, wrapper, or compatibility path.
 - Before installing, promoting, removing, or publishing command surfaces, inspect the
@@ -159,7 +159,7 @@ Only for explicitly requested reusable releases, read the [WSL release procedure
 - `scripts/mcp_conformance/` and `.github/workflows/mcp-conformance.yml` — retained native-executable MCP conformance and reviewer checks and their advisory CI integration.
 - [Effective TUI backend and package lanes](docs/cooldex-runtime.md#effective-tui-backend-and-package-lanes) — typed lane recognition, package resources, managed-daemon state and lifecycle, socket, startup-lock, and recovery-path owners.
 - `codex-rs/exec-server-cli/` — shared executor command and configuration owner for the main CLI and standalone executor.
-- `codex-rs/cli/src/main.rs` and `codex-rs/Cargo.toml` — native CLI dispatch and workspace membership; omit the Cloud Tasks command family and dedicated crates while retaining separate top-level `exec` and `apply`.
+- `codex-rs/cli/src/main.rs` and `codex-rs/Cargo.toml` — native CLI dispatch and workspace membership; retain interactive startup, `resume` and `apply`. The Cloud Tasks command family, noninteractive `exec` command and their dedicated crates are retired.
 - The Python SDK and its runtime wheel, the TypeScript SDK, npm CLI/proxy distributions, the external-agent importer, and built-in Ollama/LM Studio integrations and bootstrap products are retired. `cloud-client` and its exclusive new native Cloud-backend consumers are also retired; preserve dependency-free channel scaffolding, generic backend functionality, shared cloud configuration, and authentication. Retain general configured providers, plugins, sessions, stored data, native package/release/install owners, and voice source under its unsupported boundary.
 - `codex-rs/backend-client/` and `codex-rs/codex-backend-openapi-models/src/models/` — shared HTTP/auth, configuration, quotas, analytics and task usage, plus curated backend models; omit the Cloud Tasks API and its model branch.
 - `codex-rs/app-server/`, `codex-rs/cli/`, and `codex-rs/tui/` — direct app-server, CLI, and TUI lane followers.

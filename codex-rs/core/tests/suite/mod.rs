@@ -64,7 +64,7 @@ mod bedrock_service_tier;
 mod builtin_model_catalog;
 mod canonical_plugin_connectors;
 mod catalog_permission_messages;
-mod cli_stream;
+// Merge-safety anchor: the noninteractive CLI suite is retired; Git metadata coverage lives in git_info_tests.
 mod client;
 mod client_websockets;
 mod cloud_config;

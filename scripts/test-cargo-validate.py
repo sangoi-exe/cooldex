@@ -72,7 +72,6 @@ class CargoValidateTests(unittest.TestCase):
             "codex-code-mode-protocol": "code-mode-protocol",
             "codex-code-mode-runtime": "code-mode-runtime",
             "codex-backend-openapi-models": "codex-backend-openapi-models",
-            "codex-exec": "exec",
             "codex-exec-server-cli": "exec-server-cli",
             "codex-exec-server-protocol": "exec-server-protocol",
             "codex-extension-items": "ext/items",
@@ -1002,7 +1001,6 @@ class CargoValidateTests(unittest.TestCase):
             [
                 "codex-core",
                 "codex-cli",
-                "codex-exec",
                 "codex-code-mode-host",
                 "codex-rmcp-client",
                 "codex-message-board-mcp",
@@ -1097,7 +1095,6 @@ class CargoValidateTests(unittest.TestCase):
                 "codex-core",
                 "codex-v8-poc",
                 "codex-cli",
-                "codex-exec",
                 "codex-rmcp-client",
                 "codex-message-board-mcp",
             ],
@@ -1176,7 +1173,6 @@ class CargoValidateTests(unittest.TestCase):
                 "codex-core",
                 [
                     "codex-cli",
-                    "codex-exec",
                     "codex-code-mode-host",
                     "codex-rmcp-client",
                     "codex-message-board-mcp",
@@ -1372,7 +1368,6 @@ class CargoValidateTests(unittest.TestCase):
                         expected_argv.insert(expected_argv.index("-E"), "--lib")
                         for prerequisite in (
                             "codex-cli",
-                            "codex-exec",
                             "codex-code-mode-host",
                             "codex-rmcp-client",
                             "codex-message-board-mcp",
@@ -5913,7 +5908,6 @@ class CargoValidateTests(unittest.TestCase):
             [
                 "codex-core",
                 "codex-cli",
-                "codex-exec",
                 "codex-code-mode-host",
                 "codex-rmcp-client",
                 "codex-message-board-mcp",
@@ -6943,6 +6937,7 @@ class CargoValidateTests(unittest.TestCase):
             "codex-rs/responses-api-proxy/README.md",
             "codex-rs/rust-toolchain.toml",
             "codex-rs/scripts/setup-windows.ps1",
+            "docs/install.md",
             "package.json",
             "pnpm-lock.yaml",
             "pnpm-workspace.yaml",

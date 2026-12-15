@@ -479,6 +479,20 @@ async fn test_collect_git_info_with_remote() {
         git_info.repository_url,
         Some(SanitizedGitUrl::try_from(expected_remote.as_str()).unwrap())
     );
+
+    // Merge-safety anchor: preserve the protocol round trip independently of the retired CLI suite.
+    let serialized = serde_json::to_string(&git_info).unwrap();
+    let deserialized: codex_protocol::protocol::GitInfo =
+        serde_json::from_str(&serialized).unwrap();
+    assert_eq!(git_info.commit_hash, deserialized.commit_hash);
+    assert_eq!(git_info.branch, deserialized.branch);
+    assert_eq!(
+        git_info
+            .repository_url
+            .as_ref()
+            .map(SanitizedGitUrl::as_str),
+        deserialized.repository_url.as_deref()
+    );
 }
 
 #[tokio::test]

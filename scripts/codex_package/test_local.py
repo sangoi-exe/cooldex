@@ -77,6 +77,7 @@ class LocalPackageTest(unittest.TestCase):
         self.builds = 0
         self.smokes = []
         self.banner = "codex-cli 1.2.3"
+        self.resume_help = "Resume a previous session\n\nUsage: codex resume [OPTIONS] [SESSION_ID] [PROMPT]"
 
     def git(self, argv, **kwargs):
         self.assertEqual(kwargs["cwd"], self.repo)
@@ -109,7 +110,13 @@ class LocalPackageTest(unittest.TestCase):
         self.assertFalse(smoke_codex_home.is_relative_to(Path(env["TMPDIR"])))
         self.assertGreater(kwargs["timeout"], 0)
         self.smokes.append(argv[1:])
-        return subprocess.CompletedProcess(argv, 0, stdout=self.banner if argv[1:] == ["--version"] else "Usage: codex")
+        stdout = {
+            ("--version",): self.banner,
+            ("--help",): "Usage: codex [OPTIONS] [PROMPT]",
+            ("resume", "--help"): self.resume_help,
+            ("app-server", "--help"): "Usage: codex app-server [OPTIONS]",
+        }[tuple(argv[1:])]
+        return subprocess.CompletedProcess(argv, 0, stdout=stdout)
 
     def invoke(self, action, *, lane="cdx", commit=HEAD, success=True):
         argv = ["builder", "local", action, "--lane", lane, "--branch", "dev", "--commit", commit]
@@ -142,7 +149,7 @@ class LocalPackageTest(unittest.TestCase):
     def test_stage_to_native_readback(self):
         stage = self.select()
         self.assertEqual(self.builds, 1)
-        self.assertEqual(self.smokes, [["--version"], ["--help"], ["exec", "--help"], ["app-server", "--help"]])
+        self.assertEqual(self.smokes, [["--version"], ["--help"], ["resume", "--help"], ["app-server", "--help"]])
         self.assertEqual(len(json.loads(self.report.read_text())["files"]), 8)
         (self.managed / "selection-history").write_text("native")
         result = self.invoke("verify")
@@ -150,6 +157,10 @@ class LocalPackageTest(unittest.TestCase):
         self.assertTrue(result["pinned"])
         self.assertTrue(result["excluded_unchanged"])
         self.assertEqual(self.builds, 1)
+
+    def test_stage_rejects_root_help_for_resume(self):
+        self.resume_help = "Usage: codex [OPTIONS] [PROMPT]\n       codex [OPTIONS] <COMMAND> [ARGS]"
+        self.assertIn("Missing interactive resume usage", self.invoke("stage", success=False))
 
     def test_partial_selection_reports_both_actual_targets(self):
         stage = self.select(managed=False)

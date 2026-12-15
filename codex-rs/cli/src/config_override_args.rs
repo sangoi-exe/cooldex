@@ -15,6 +15,15 @@ pub(super) fn try_parse_from(
     crate::queue_cmd::validate_options(&command, &matches)?;
     let mut cli = MultitoolCli::from_arg_matches_mut(&mut matches)
         .map_err(|error| error.format(&mut command))?;
+    // Merge-safety anchor: Clap can parse a live subcommand after a retired command name consumed as the root prompt.
+    if cli.subcommand.is_some()
+        && let Some(prompt @ ("exec" | "e")) = cli.interactive.prompt.as_deref()
+    {
+        return Err(command.error(
+            clap::error::ErrorKind::ArgumentConflict,
+            format!("the retired `{prompt}` command cannot precede a subcommand"),
+        ));
+    }
     if cli.subcommand.is_none() || cli.config_overrides.raw_overrides.is_empty() {
         return Ok(cli);
     }

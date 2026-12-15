@@ -21497,7 +21497,7 @@
                 "$ref": "#/definitions/v2/SessionSource"
               }
             ],
-            "description": "Origin of the thread (CLI, VSCode, codex exec, codex app-server, etc.)."
+            "description": "Origin of the thread, such as the CLI, VS Code, or app-server."
           },
           "status": {
             "allOf": [

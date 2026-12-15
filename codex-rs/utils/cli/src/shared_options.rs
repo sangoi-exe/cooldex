@@ -1,4 +1,4 @@
-//! Shared command-line flags used by both interactive and non-interactive Codex entry points.
+//! Shared command-line flags for interactive sessions.
 
 use crate::SandboxModeCliArg;
 use clap::Args;
@@ -60,62 +60,7 @@ pub struct SharedCliOptions {
 }
 
 impl SharedCliOptions {
-    pub fn inherit_exec_root_options(&mut self, root: &Self) {
-        let self_selected_sandbox_mode =
-            self.sandbox_mode.is_some() || self.dangerously_bypass_approvals_and_sandbox;
-        let Self {
-            images,
-            model,
-            config_profile_v2,
-            sandbox_mode,
-            dangerously_bypass_approvals_and_sandbox,
-            bypass_hook_trust,
-            cwd,
-            worktree,
-            add_dir,
-        } = self;
-        let Self {
-            images: root_images,
-            model: root_model,
-            config_profile_v2: root_config_profile_v2,
-            sandbox_mode: root_sandbox_mode,
-            dangerously_bypass_approvals_and_sandbox: root_dangerously_bypass_approvals_and_sandbox,
-            bypass_hook_trust: root_bypass_hook_trust,
-            cwd: root_cwd,
-            worktree: root_worktree,
-            add_dir: root_add_dir,
-        } = root;
-
-        if model.is_none() {
-            model.clone_from(root_model);
-        }
-        if config_profile_v2.is_none() {
-            config_profile_v2.clone_from(root_config_profile_v2);
-        }
-        if !self_selected_sandbox_mode {
-            *sandbox_mode = *root_sandbox_mode;
-            *dangerously_bypass_approvals_and_sandbox =
-                *root_dangerously_bypass_approvals_and_sandbox;
-        }
-        if !*bypass_hook_trust {
-            *bypass_hook_trust = *root_bypass_hook_trust;
-        }
-        if cwd.is_none() {
-            cwd.clone_from(root_cwd);
-        }
-        *worktree |= *root_worktree;
-        if !root_images.is_empty() {
-            let mut merged_images = root_images.clone();
-            merged_images.append(images);
-            *images = merged_images;
-        }
-        if !root_add_dir.is_empty() {
-            let mut merged_add_dir = root_add_dir.clone();
-            merged_add_dir.append(add_dir);
-            *add_dir = merged_add_dir;
-        }
-    }
-
+    // Merge-safety anchor: interactive subcommands override root flags; no separate exec inheritance.
     pub fn apply_subcommand_overrides(&mut self, subcommand: Self) {
         let subcommand_selected_sandbox_mode = subcommand.sandbox_mode.is_some()
             || subcommand.dangerously_bypass_approvals_and_sandbox;

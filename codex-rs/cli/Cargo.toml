@@ -49,7 +49,7 @@ codex-core-plugins = { workspace = true }
 codex-history = { workspace = true }
 codex-home = { workspace = true }
 codex-http-client = { workspace = true }
-codex-exec = { workspace = true }
+# Merge-safety anchor: native command execution does not depend on the retired noninteractive CLI.
 codex-exec-server = { workspace = true }
 codex-exec-server-cli = { workspace = true }
 codex-execpolicy = { workspace = true }

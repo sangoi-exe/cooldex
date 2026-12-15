@@ -52,7 +52,7 @@ members = [
     "history",
     "http-client",
     "secrets",
-    "exec",
+    # Merge-safety anchor: omit the standalone noninteractive CLI, not the execution services.
     "file-system",
     "exec-server-protocol",
     "exec-server",
@@ -228,7 +228,7 @@ codex-core-plugin-common = { path = "core-plugin-common" }
 codex-core-plugins = { path = "core-plugins" }
 codex-diagnostics = { path = "diagnostics" }
 codex-direct-tool-timing = { path = "direct-tool-timing" }
-codex-exec = { path = "exec" }
+# Merge-safety anchor: keep the retired standalone CLI out of workspace dependencies.
 codex-file-system = { path = "file-system" }
 codex-exec-server-protocol = { path = "exec-server-protocol" }
 codex-exec-server = { path = "exec-server" }

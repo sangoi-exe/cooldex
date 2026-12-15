@@ -35,7 +35,7 @@ pub mod responses;
 pub mod startup;
 pub mod streaming_sse;
 pub mod test_codex;
-pub mod test_codex_exec;
+// Merge-safety anchor: the standalone noninteractive CLI fixture is retired.
 mod test_environment;
 pub mod tracing;
 
