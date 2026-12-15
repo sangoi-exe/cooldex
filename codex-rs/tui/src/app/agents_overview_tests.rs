@@ -509,6 +509,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
         "2025-01-11T12-00-00",
         &ids[10].to_string(),
     );
+    let historical_time = std::fs::metadata(&message_path)?.modified()?;
     let mut history = std::fs::read_to_string(&message_path)?
         .lines()
         .map(serde_json::from_str::<serde_json::Value>)
@@ -552,9 +553,37 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
             format!("{record}\n")
         })
         .collect::<String>();
-    std::fs::write(message_path, contents)?;
+    std::fs::write(&message_path, contents)?;
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(message_path)?
+        .set_modified(historical_time)?;
     let config = app.config.clone();
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
+    app.app_server_target = AppServerTarget::LocalDaemon {
+        allow_embedded_fallback: true,
+        endpoint: crate::RemoteAppServerEndpoint::UnixSocket {
+            socket_path: test_path_buf("/tmp/unused.sock").abs(),
+        },
+    };
+    // Merge-safety anchor: snapshot the historical Updated column before writable resumes checkpoint missing settings. Discovery below uses recency, not the modification date.
+    {
+        let mut initial = make_test_app().await;
+        initial.app_server_target = app.app_server_target.clone();
+        let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+        initial.app_event_tx = crate::app_event_sender::AppEventSender::new(event_tx);
+        initial.refresh_agents_overview_threads(&app_server);
+        finish_overview_refresh(&mut initial, &app_server, &mut event_rx).await;
+        initial.open_agents_overview(&app_server);
+        let rendered = render_bottom_popup(&initial.chat_widget, /*width*/ 80)
+            .replace(&test_path_display("/"), "/");
+        let age = regex_lite::Regex::new(r" +[0-9]+d ago").unwrap();
+        insta::assert_snapshot!(
+            "agents_overview_recent_sessions",
+            age.replace_all(&rendered, " [age]")
+        );
+        finish_overview_refresh(&mut initial, &app_server, &mut event_rx).await;
+    }
     for thread_id in [ids[0], ids[11]] {
         app_server
             .resume_thread(
@@ -576,12 +605,6 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
         codex_protocol::protocol::SessionSource::Cli,
     )
     .expect("materialize unindexed session");
-    app.app_server_target = AppServerTarget::LocalDaemon {
-        allow_embedded_fallback: true,
-        endpoint: crate::RemoteAppServerEndpoint::UnixSocket {
-            socket_path: test_path_buf("/tmp/unused.sock").abs(),
-        },
-    };
     let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
     app.app_event_tx = crate::app_event_sender::AppEventSender::new(event_tx);
     app.refresh_agents_overview_threads(&app_server);
@@ -668,7 +691,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
     assert_eq!(app.primary_thread_id, Some(ids[2]));
     app_server.shutdown().await?;
 
-    // A fresh TUI/server has no in-memory additions; read-only resumes did not promote history.
+    // A fresh TUI/server has no in-memory additions. Resuming without a turn did not promote history.
     let mut restarted = make_test_app().await;
     restarted.app_server_target = app.app_server_target.clone();
     let app_server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
@@ -678,14 +701,9 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
     finish_overview_refresh(&mut restarted, &app_server, &mut event_rx).await;
     let retained: HashSet<_> = restarted.agents_overview.threads.keys().copied().collect();
     assert_eq!(retained, recent_ids);
+    let selected = restarted.agents_overview.threads[&ids[2]].as_ref().unwrap();
+    assert_eq!(selected.recency_at, Some(selected.created_at));
     restarted.open_agents_overview(&app_server);
-    let rendered = render_bottom_popup(&restarted.chat_widget, /*width*/ 80)
-        .replace(&test_path_display("/"), "/");
-    let age = regex_lite::Regex::new(r" +[0-9]+d ago").unwrap();
-    insta::assert_snapshot!(
-        "agents_overview_recent_sessions",
-        age.replace_all(&rendered, " [age]")
-    );
     assert!(restarted.agents_overview.discovery.has_more());
     // Opening starts a metadata refresh; Show more queues behind it.
     restarted.show_more_agents_overview(&app_server);
