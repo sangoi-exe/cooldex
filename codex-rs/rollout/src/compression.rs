@@ -72,7 +72,11 @@ pub(crate) async fn file_modified_time(path: &Path) -> io::Result<Option<time::O
 /// If the requested path disappears during a representation transition, this briefly retries
 /// resolution so callers do not need to know which representation is on disk.
 pub async fn open_rollout_line_reader(path: &Path) -> io::Result<RolloutLineReader> {
-    open_line_reader(path, /*decoded_byte_limit*/ None).await
+    open_line_reader(path, None, /*include_parts*/ true).await
+}
+
+pub(crate) async fn open_birth_line_reader(path: &Path) -> io::Result<RolloutLineReader> {
+    open_line_reader(path, None, /*include_parts*/ false).await
 }
 
 /// Opens a line reader limited to the first `decoded_byte_limit` original rollout bytes.
@@ -82,28 +86,31 @@ pub async fn open_rollout_prefix_line_reader(
     path: &Path,
     decoded_byte_limit: u64,
 ) -> io::Result<RolloutLineReader> {
-    open_line_reader(path, Some(decoded_byte_limit)).await
+    open_line_reader(path, Some(decoded_byte_limit), /*include_parts*/ true).await
 }
 
 // Merge-safety anchor: prefix limits apply to decoded bytes before line buffering, and a short physical stream must not be mistaken for successful exhaustion of the requested prefix.
 async fn open_line_reader(
     path: &Path,
     decoded_byte_limit: Option<u64>,
+    include_parts: bool,
 ) -> io::Result<RolloutLineReader> {
     let started_at = Instant::now();
     let mut metrics = ReadMetrics::default();
     let result = async {
         // Merge-safety anchor: one logical stream feeds both per-line and blocking scans; apply the prefix before either buffers decoded bytes.
-        let anchor = path.to_path_buf();
-        let segmented = tokio::task::spawn_blocking(move || {
-            crate::seekable_reader::open_segmented_stream(&anchor)
-        })
-        .await
-        .map_err(io::Error::other)
-        .inspect_err(|err| metrics.failed("open", ReadFailureSource::TaskJoin, err))??;
-        if let Some(stream) = segmented {
-            metrics.format = "segmented";
-            return Ok(reader::blocking(stream, decoded_byte_limit));
+        if include_parts {
+            let anchor = path.to_path_buf();
+            let segmented = tokio::task::spawn_blocking(move || {
+                crate::seekable_reader::open_segmented_stream(&anchor)
+            })
+            .await
+            .map_err(io::Error::other)
+            .inspect_err(|err| metrics.failed("open", ReadFailureSource::TaskJoin, err))??;
+            if let Some(stream) = segmented {
+                metrics.format = "segmented";
+                return Ok(reader::blocking(stream, decoded_byte_limit));
+            }
         }
         for _ in 0..MAX_NOT_FOUND_RETRIES {
             match reader::open_once(path, decoded_byte_limit, &mut metrics).await {

@@ -612,14 +612,14 @@ mod tests {
             .delete_thread(DeleteThreadParams { thread_id })
             .await
             .expect_err("missing source is still referenced");
-        assert_eq!(blocked, referenced_thread_error(thread_id));
+        assert_eq!(blocked.to_string(), err.to_string());
         let blocked = store
             .delete_threads(DeleteThreadsParams {
                 thread_ids: vec![thread_id],
             })
             .await
             .expect_err("batch also checks projected replacement ownership");
-        assert_eq!(blocked, referenced_thread_error(thread_id));
+        assert_eq!(blocked.to_string(), err.to_string());
         assert!(
             projection_state(&store, replacement_rollout_id)
                 .await
