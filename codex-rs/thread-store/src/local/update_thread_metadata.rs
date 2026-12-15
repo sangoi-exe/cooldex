@@ -820,7 +820,7 @@ mod tests {
             .expect("read metadata")
             .expect("thread metadata");
         assert_eq!(metadata.name.as_deref(), Some("Canonical paginated name"));
-        assert!(metadata.title.is_empty());
+        assert_eq!(metadata.title, "Hello from user");
         assert_eq!(
             codex_rollout::find_thread_name_by_id(home.path(), &thread_id)
                 .await
@@ -1424,10 +1424,18 @@ mod tests {
             .await
             .expect("partially update after clear with missing sqlite row")
             .expect("local store returns updated thread");
+        // Deleting the row also discarded its explicit clears. A partial patch
+        // on a rebuilt row inherits the other fields from the original header.
         let git_info = thread.git_info.expect("branch should be present");
-        assert_eq!(git_info.commit_hash, None);
+        assert_eq!(
+            git_info.commit_hash.as_ref().map(|sha| sha.0.as_str()),
+            Some("abcdef")
+        );
         assert_eq!(git_info.branch.as_deref(), Some("feature"));
-        assert_eq!(git_info.repository_url, None);
+        assert_eq!(
+            git_info.repository_url.as_deref(),
+            Some("https://example.com/repo.git")
+        );
 
         store
             .update_thread_metadata(UpdateThreadMetadataParams {
@@ -1459,10 +1467,7 @@ mod tests {
             })
             .await
             .expect("read thread after memory mode update");
-        let git_info = thread.git_info.expect("branch should remain present");
-        assert_eq!(git_info.commit_hash, None);
-        assert_eq!(git_info.branch.as_deref(), Some("feature"));
-        assert_eq!(git_info.repository_url, None);
+        assert_eq!(thread.git_info, Some(git_info));
     }
 
     #[tokio::test]

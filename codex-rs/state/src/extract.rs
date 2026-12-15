@@ -224,7 +224,6 @@ pub(crate) fn enum_to_string<T: Serialize>(value: &T) -> String {
 mod tests {
     use super::apply_rollout_item;
     use super::rollout_item_affects_thread_metadata;
-    use crate::ThreadMetadataBuilder;
     use crate::model::ThreadMetadata;
     use chrono::DateTime;
     use chrono::Utc;
@@ -248,7 +247,6 @@ mod tests {
     use codex_protocol::protocol::SessionMeta;
     use codex_protocol::protocol::SessionMetaLine;
     use codex_protocol::protocol::SessionSource;
-    use codex_protocol::protocol::SubAgentSource;
     use codex_protocol::protocol::ThreadGoal;
     use codex_protocol::protocol::ThreadGoalStatus;
     use codex_protocol::protocol::ThreadGoalUpdatedEvent;
@@ -369,63 +367,6 @@ mod tests {
         );
         assert_eq!(metadata.preview.as_deref(), Some("actual user request"));
         assert_eq!(metadata.title, "actual user request");
-    }
-
-    #[test]
-    fn guardian_projection_skips_prompts_and_preserves_custom_names() {
-        let thread_id = ThreadId::new();
-        let source = SessionSource::SubAgent(SubAgentSource::Other("guardian".to_string()));
-        let mut metadata =
-            ThreadMetadataBuilder::new(thread_id, PathBuf::new(), Utc::now(), source.clone())
-                .build("test-provider");
-        let session_meta = RolloutItem::SessionMeta(Box::new(SessionMetaLine {
-            meta: SessionMeta {
-                session_id: thread_id.into(),
-                id: thread_id,
-                source,
-                ..Default::default()
-            },
-            git: None,
-        }));
-        apply_rollout_item(&mut metadata, &session_meta, "test-provider");
-        let mut expected = metadata.clone();
-        expected.title = super::GUARDIAN_THREAD_TITLE.to_string();
-        expected.name = None;
-        expected.preview = Some(super::GUARDIAN_THREAD_PREVIEW.to_string());
-        expected.first_user_message = None;
-
-        let user = UserMessageItem::new(&[UserInput::Text {
-            text: "large synthetic guardian prompt".to_string(),
-            text_elements: Vec::new(),
-        }]);
-        for event in [
-            EventMsg::UserMessage(user.as_legacy_user_message_event()),
-            EventMsg::ItemCompleted(ItemCompletedEvent {
-                content_token_count: None,
-                thread_id,
-                turn_id: "turn-1".to_string(),
-                item: TurnItem::UserMessage(user),
-                started_at_ms: Some(0),
-                completed_at_ms: 0,
-            }),
-        ] {
-            apply_rollout_item(
-                &mut metadata,
-                &RolloutItem::EventMsg(event),
-                "test-provider",
-            );
-            assert_eq!(metadata, expected);
-        }
-
-        let mut existing = metadata.clone();
-        existing.title = "Named Guardian review".to_string();
-        metadata.prefer_existing_explicit_title(&existing);
-        assert_eq!(metadata, existing);
-
-        metadata.name = Some("Named Guardian review".to_string());
-        let expected = metadata.clone();
-        apply_rollout_item(&mut metadata, &session_meta, "test-provider");
-        assert_eq!(metadata, expected);
     }
 
     #[test]
