@@ -3,15 +3,23 @@
 use std::fs;
 use std::fs::File;
 use std::io;
+use std::io::BufRead;
+use std::io::BufWriter;
 use std::io::Seek;
 use std::io::SeekFrom;
+use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use codex_protocol::models::MessagePhase;
+use codex_protocol::models::ResponseItem;
+use codex_protocol::protocol::EventMsg;
 use serde::Deserialize;
 use serde::Serialize;
 use tempfile::NamedTempFile;
 
+use crate::ResponseItemEnvelope;
+use crate::RolloutItem;
 use crate::plain_rollout_path;
 use crate::rollout_id_from_path;
 
@@ -111,13 +119,114 @@ impl Part {
         format!("{}.jsonl", self.number)
     }
 
-    fn write(&self, dir: &Path, name: &str) -> io::Result<()> {
-        let mut staged = NamedTempFile::new_in(dir)?;
-        serde_json::to_writer(&mut staged, self)?;
-        staged.as_file().sync_all()?;
-        staged.persist(dir.join(name))?;
-        Ok(())
+    pub(crate) fn write_head(&self, parts_dir: &Path) -> io::Result<()> {
+        write_metadata(parts_dir, "head.json", self)
     }
+}
+
+/// Candidate positions are local to the sealed bytes: one-based raw line, zero-based byte.
+/// Readers apply their own message and marker rules to the original records.
+#[derive(Default, Serialize)]
+struct MessagePositions {
+    users: Vec<(u64, u64)>,
+    commentary: Vec<(u64, u64)>,
+}
+
+impl MessagePositions {
+    fn observe(&mut self, position: (u64, u64), bytes: &[u8]) {
+        match crate::parse_rollout_line_bytes(bytes).map(|line| line.item) {
+            Ok(RolloutItem::EventMsg(EventMsg::UserMessage(_))) => self.users.push(position),
+            Ok(RolloutItem::ResponseItem(ResponseItemEnvelope {
+                item: ResponseItem::Message { role, phase, .. },
+                ..
+            })) => {
+                if role == "user" {
+                    self.users.push(position);
+                } else if role == "assistant" && phase == Some(MessagePhase::Commentary) {
+                    self.commentary.push(position);
+                }
+            }
+            Ok(_) => {}
+            Err(_) => {
+                // Never hide a malformed record from a reader that would otherwise inspect it.
+                self.users.push(position);
+                self.commentary.push(position);
+            }
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(crate) struct SealedStart {
+    #[serde(flatten)]
+    part: Part,
+    messages: MessagePositions,
+    #[serde(skip)]
+    end_line: u64,
+    #[serde(skip)]
+    end_byte: u64,
+}
+
+impl SealedStart {
+    /// Scan exactly one decoded part, counting even blank and rejected raw records.
+    pub(crate) fn scan(part: Part, mut reader: impl BufRead) -> io::Result<Self> {
+        let mut messages = MessagePositions::default();
+        let mut end_line = part.line_start;
+        let mut end_byte = part.byte_start;
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            let len = reader.read_until(b'\n', &mut line)?;
+            if len == 0 {
+                break;
+            }
+            if line.last() != Some(&b'\n') {
+                return Err(invalid("partial line at sealed rollout boundary"));
+            }
+            end_line = end_line
+                .checked_add(1)
+                .ok_or_else(|| invalid("rollout line position overflow"))?;
+            messages.observe(
+                (end_line - part.line_start, end_byte - part.byte_start),
+                &line,
+            );
+            end_byte = end_byte
+                .checked_add(len as u64)
+                .ok_or_else(|| invalid("rollout byte position overflow"))?;
+        }
+        Ok(Self {
+            part,
+            messages,
+            end_line,
+            end_byte,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn scan_plain(anchor: &Path, part: &Part) -> io::Result<Self> {
+        let file = File::open(part.path(anchor))?;
+        Self::scan(part.clone(), io::BufReader::new(file))
+    }
+
+    pub(crate) fn end_line(&self) -> u64 {
+        self.end_line
+    }
+
+    pub(crate) fn write(&self, parts_dir: &Path) -> io::Result<()> {
+        write_metadata(parts_dir, &format!("{}.start.json", self.part.number), self)
+    }
+}
+
+fn write_metadata(dir: &Path, name: &str, value: &impl Serialize) -> io::Result<()> {
+    let mut staged = NamedTempFile::new_in(dir)?;
+    {
+        let mut writer = BufWriter::new(&mut staged);
+        serde_json::to_writer(&mut writer, value)?;
+        writer.flush()?;
+    }
+    staged.as_file().sync_all()?;
+    staged.persist(dir.join(name))?;
+    Ok(())
 }
 
 /// Returns the plain path of the selected append target without materializing compressed bytes.
@@ -129,13 +238,16 @@ pub fn active_rollout_path(anchor: &Path) -> io::Result<PathBuf> {
 /// publication requires reopening the branch, never resuming writes through the old handle.
 pub(crate) fn publish_part(
     anchor: &Path,
-    previous: &Part,
+    sealed: &SealedStart,
     next: &Part,
     mut staged: NamedTempFile,
 ) -> io::Result<File> {
     let branch = branch(anchor).ok_or_else(|| invalid("expected a branch rollout anchor"))?;
+    let previous = &sealed.part;
     if previous.number.checked_add(1) != Some(next.number)
         || !next.follows(previous)
+        || next.byte_start != sealed.end_byte
+        || next.line_start != sealed.end_line
         || next.byte_start < next.line_start
         || Part::head(anchor)? != *previous
     {
@@ -148,7 +260,8 @@ pub(crate) fn publish_part(
         // The first visible parts directory must already contain a usable head.
         let pending = tempfile::tempdir_in(branch)?;
         drop(staged.persist(pending.path().join(next.file_name()))?);
-        next.write(pending.path(), "head.json")?;
+        sealed.write(pending.path())?;
+        next.write_head(pending.path())?;
         sync_dir(pending.path())?;
         fs::rename(pending.path(), &parts)?;
         let _ = pending.keep();
@@ -164,9 +277,9 @@ pub(crate) fn publish_part(
     // A failed attempt may have left either file behind. Neither is authoritative until
     // the head advances, and a restarted writer may have appended more to the old part.
     let file = staged.persist(next.path(anchor))?;
-    previous.write(&parts, &format!("{}.start.json", previous.number))?;
+    sealed.write(&parts)?;
     sync_dir(&parts)?;
-    next.write(&parts, "head.json")?;
+    next.write_head(&parts)?;
     sync_dir(&parts)?;
     Ok(file)
 }

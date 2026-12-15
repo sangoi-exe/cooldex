@@ -1112,7 +1112,7 @@ async fn list_items_update_ordinals_use_selected_rollout_id() {
     let (home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
     let rollout_id = ThreadId::new();
     let selected_rollout_path = home.path().join(format!(
-        "sessions/2026/07/16/rollout-2026-07-16T00-00-00-{thread_id}_{rollout_id}.jsonl"
+        "sessions/2026/07/16/{thread_id}/{thread_id}/{rollout_id}/rollout-2026-07-16T00-00-00-{thread_id}_{rollout_id}.jsonl"
     ));
     write_rollout(
         selected_rollout_path.as_path(),
@@ -1878,9 +1878,10 @@ fn write_rollout_with_end(
     .expect("write rollout");
 }
 
+// Merge-safety anchor: inherited pages locate their frozen source through managed family discovery.
 fn rollout_path(home: &std::path::Path, thread_id: ThreadId) -> std::path::PathBuf {
     home.join(format!(
-        "sessions/2026/07/16/rollout-2026-07-16T00-00-00-{thread_id}.jsonl"
+        "sessions/2026/07/16/{thread_id}/{thread_id}/{thread_id}/rollout-2026-07-16T00-00-00-{thread_id}.jsonl"
     ))
 }
 

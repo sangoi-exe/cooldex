@@ -85,6 +85,7 @@ use crate::ThreadStore;
 use crate::ThreadStoreError;
 use crate::TurnPage;
 use crate::UpdateThreadMetadataParams;
+use crate::local::test_support::managed_branch;
 use crate::local::test_support::test_config;
 
 // Merge-safety anchor: migration fixtures cover persisted compaction and retained-answer rollback behavior.
@@ -106,7 +107,7 @@ fn write_rollout_with_fork(
     forked_from_id: Option<ThreadId>,
     items: Vec<RolloutItem>,
 ) -> PathBuf {
-    let directory = home.join("sessions/2025/01/03");
+    let directory = managed_branch(home.join("sessions/2025/01/03"), thread_id);
     fs::create_dir_all(&directory).expect("create rollout directory");
     let path = directory.join(format!("rollout-2025-01-03T12-00-00-{thread_id}.jsonl"));
     let mut file = fs::File::create(&path).expect("create legacy rollout");
@@ -144,11 +145,28 @@ fn write_rollout_with_fork(
 }
 
 fn move_to_archived(home: &Path, path: PathBuf) -> PathBuf {
-    let directory = home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR);
-    fs::create_dir_all(&directory).expect("create archived rollout directory");
-    let archived_path = directory.join(path.file_name().expect("rollout filename"));
-    fs::rename(path, &archived_path).expect("archive rollout");
-    archived_path
+    let branch = path.parent().expect("rollout branch");
+    let archived = home.join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR).join(
+        branch
+            .strip_prefix(home.join(codex_rollout::SESSIONS_SUBDIR))
+            .expect("active branch"),
+    );
+    fs::create_dir_all(archived.parent().expect("thread directory")).expect("create archive");
+    fs::rename(branch, &archived).expect("archive rollout");
+    archived.join(path.file_name().expect("rollout filename"))
+}
+
+fn move_to_replacement(path: &Path, owner: ThreadId) -> PathBuf {
+    let id = ThreadId::new();
+    let branch = path
+        .ancestors()
+        .nth(2)
+        .expect("thread directory")
+        .join(id.to_string());
+    fs::create_dir(&branch).expect("create replacement branch");
+    let replacement = branch.join(format!("rollout-2025-01-03T12-00-00-{owner}_{id}.jsonl"));
+    fs::rename(path, &replacement).expect("rename reverted rollout");
+    replacement
 }
 
 fn compress_rollout(path: &Path) -> PathBuf {
@@ -2374,7 +2392,7 @@ async fn dry_run_reports_migration_order() {
         SessionSource::Cli,
         vec![user_message("root question")],
     );
-    let newest_directory = home.path().join("sessions/2025/01/04");
+    let newest_directory = managed_branch(home.path().join("sessions/2025/01/04"), root_id);
     fs::create_dir_all(&newest_directory).expect("create newest rollout directory");
     let newest_root = newest_directory.join(format!("rollout-2025-01-04T12-00-00-{root_id}.jsonl"));
     fs::rename(&root, &newest_root).expect("move root rollout to newest date");
@@ -2393,12 +2411,12 @@ async fn dry_run_reports_migration_order() {
         SessionSource::SubAgent(SubAgentSource::MemoryConsolidation),
         vec![user_message("memory question")],
     );
-    let memory_directory = home.path().join("sessions/2025/01/01");
+    let memory_directory = managed_branch(home.path().join("sessions/2025/01/01"), memory_id);
     fs::create_dir_all(&memory_directory).expect("create memory rollout directory");
     let moved_memory = memory_directory.join(memory.file_name().expect("memory filename"));
     fs::rename(memory, &moved_memory).expect("move memory rollout");
     let compressed_id = ThreadId::new();
-    let oldest_directory = home.path().join("sessions/2025/01/02");
+    let oldest_directory = managed_branch(home.path().join("sessions/2025/01/02"), compressed_id);
     fs::create_dir_all(&oldest_directory).expect("create oldest rollout directory");
     let source_compressed_plain = write_rollout(
         home.path(),
@@ -3021,7 +3039,7 @@ async fn migration_recovers_pending_rollouts_before_new_work() {
         SessionSource::Cli,
         vec![user_message("new question")],
     );
-    let newer_directory = home.path().join("sessions/2025/01/04");
+    let newer_directory = managed_branch(home.path().join("sessions/2025/01/04"), new_thread_id);
     fs::create_dir_all(&newer_directory).expect("create newer rollout directory");
     fs::rename(
         &new_path,
@@ -3221,22 +3239,14 @@ async fn selected_migration_prunes_unrelated_indexed_rollouts() {
     let original = write_rollout(home.path(), owner, SessionSource::Cli, vec![]);
     let directory = original.parent().expect("rollout directory");
     let legacy = directory.join("rollout-imported.jsonl");
-    let reverted = directory.join(format!(
-        "rollout-2025-01-03T12-00-00-{owner}_{}.jsonl",
-        ThreadId::new()
-    ));
     fs::copy(&original, &legacy).expect("copy legacy rollout");
-    fs::rename(&original, &reverted).expect("rename reverted rollout");
+    let reverted = move_to_replacement(&original, owner);
     let reverted = compress_rollout(&reverted);
     let other = write_rollout(home.path(), ThreadId::new(), SessionSource::Cli, vec![]);
     fs::copy(&other, &original).expect("put another owner's metadata under the selected filename");
     let archived_owner = ThreadId::new();
-    let archived_reverted = directory.join(format!(
-        "rollout-2025-01-03T12-00-00-{archived_owner}_{}.jsonl",
-        ThreadId::new()
-    ));
     let archived = write_rollout(home.path(), archived_owner, SessionSource::Cli, vec![]);
-    fs::rename(archived, &archived_reverted).expect("rename unrelated reverted rollout");
+    let archived_reverted = move_to_replacement(&archived, archived_owner);
     let archived_reverted = move_to_archived(home.path(), archived_reverted);
     let misnamed = directory.join(format!(
         "rollout-2025-01-03T12-00-00-{}.jsonl",

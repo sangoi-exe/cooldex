@@ -137,7 +137,7 @@ async fn latest_checkpoint_respects_ancestor_cutoff_and_source_rollout_identity(
         &original,
         [(1, compacted("included")), (3, compacted("excluded"))],
     );
-    let source = original.with_file_name(format!(
+    let source = create_branch(home.path().join("sessions"), owner, source_rollout).join(format!(
         "rollout-2026-07-16T00-00-00-{owner}_{source_rollout}.jsonl"
     ));
     fs::rename(original, &source).expect("name reverted source rollout");
@@ -326,14 +326,7 @@ async fn finite_recall_stops_at_the_opening_checkpoint_across_a_frozen_parent_pr
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
     let parent = ThreadId::new();
     let child = ThreadId::new();
-    let branch = |id: ThreadId| {
-        home.path()
-            .join("sessions/2026/07/16")
-            .join(id.to_string())
-            .join(id.to_string())
-            .join(id.to_string())
-    };
-    let parent_path = write_rollout_under(branch(parent), parent, None, 1);
+    let parent_path = write_rollout(home.path(), parent, None, /*next_ordinal*/ 1);
     // An invalid earlier record distinguishes a bounded read from full replay followed by slicing.
     let mut file = fs::OpenOptions::new()
         .append(true)
@@ -351,7 +344,7 @@ async fn finite_recall_stops_at_the_opening_checkpoint_across_a_frozen_parent_pr
         end_byte_offset: fs::metadata(&parent_path).expect("parent prefix").len(),
     };
     append_rollout_lines(&parent_path, [(4, compacted("outside fork"))]);
-    let child_path = write_rollout_under(branch(child), child, Some(cutoff), 1);
+    let child_path = write_rollout(home.path(), child, Some(cutoff), /*next_ordinal*/ 1);
     append_rollout_lines(
         &child_path,
         [
@@ -453,9 +446,7 @@ async fn load_history_replays_nested_archived_lineage_with_frozen_ordinals() {
         serde_json::to_value(&expected).expect("serialize expected history")
     );
 
-    let archived_path = home
-        .path()
-        .join("archived_sessions")
+    let archived_path = create_branch(home.path().join("archived_sessions"), child, child)
         .join(child_path.file_name().expect("child rollout filename"));
     fs::rename(child_path, &archived_path).expect("archive current rollout");
     let err = store
@@ -517,14 +508,30 @@ async fn rejects_reference_lineage_escaping_symlinked_sessions_root() {
     fs::create_dir_all(escaped_rollouts.as_path()).expect("create escaped rollouts");
     std::os::unix::fs::symlink(escaped_rollouts.as_path(), external_sessions.join("2026"))
         .expect("symlink nested sessions directory");
-    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let store = store_with_state(home.path()).await;
     let thread_id = ThreadId::default();
-    write_rollout(
+    let path = write_rollout(
         home.path(),
         thread_id,
         /*history_base*/ None,
         /*next_ordinal*/ 3,
     );
+    // Discovery skips nested symlinks. Select this path through the catalog to exercise the
+    // reference reader's independent canonical-root check.
+    let mut metadata = codex_state::ThreadMetadataBuilder::new(
+        thread_id,
+        path,
+        chrono::Utc::now(),
+        codex_protocol::protocol::SessionSource::Cli,
+    );
+    metadata.history_mode = ThreadHistoryMode::Paginated;
+    store
+        .state_db()
+        .await
+        .expect("SQLite store")
+        .upsert_thread(&metadata.build("test-provider"))
+        .await
+        .expect("index selected rollout");
 
     let error = store
         .resolve_rollout_lineage_for_reference(thread_id)
@@ -641,13 +648,11 @@ async fn unreadable_ancestor_recovers_from_another_copy_of_the_same_rollout() {
     );
     // Reverted rollout filenames contain the owner's stable thread ID and a distinct rollout ID.
     let name = format!("rollout-2026-07-16T00-00-00-{owner}_{root}.jsonl");
-    let active = original.with_file_name(&name);
+    let active = create_branch(home.join("sessions"), owner, root).join(&name);
     fs::rename(original, &active).expect("name reverted rollout");
     let end = history_position(&active, root, /*end_ordinal_exclusive*/ 3);
     let child_path = write_rollout(&home, child, Some(end), /*next_ordinal*/ 2);
-    let archived_dir = home.join("archived_sessions");
-    fs::create_dir_all(&archived_dir).expect("create archive");
-    let archived = archived_dir.join(name);
+    let archived = create_branch(home.join("archived_sessions"), owner, root).join(name);
     let contents = fs::read_to_string(&active).expect("read active rollout");
     let load_context = || {
         store.load_latest_model_context(LoadThreadHistoryParams {
@@ -927,9 +932,7 @@ async fn indexed_ancestor_must_be_managed_and_owned_by_the_indexed_thread() {
         )
         .expect("restore compressed archive");
         std::os::unix::fs::symlink(&external, &archived).expect("link plain sibling outside home");
-        let alias = home
-            .join("sessions")
-            .join(compressed.file_name().expect("filename"));
+        let alias = active.with_file_name(format!("rollout-2026-07-16T00-00-01-{root}.jsonl.zst"));
         std::os::unix::fs::symlink(&compressed, &alias).expect("link indexed compressed rollout");
         assert_lookup(&alias, &active).await;
     }
@@ -1200,21 +1203,27 @@ fn write_rollout(
     history_base: Option<HistoryPosition>,
     next_ordinal: u64,
 ) -> std::path::PathBuf {
-    write_rollout_under(
-        home.join("sessions/2026/07/16"),
-        thread_id,
-        history_base,
-        next_ordinal,
-    )
+    write_rollout_under(home.join("sessions"), thread_id, history_base, next_ordinal)
+}
+
+// Merge-safety anchor: discovery matches both the stable thread and immutable rollout directories, including archived alternatives.
+fn create_branch(
+    collection: std::path::PathBuf,
+    thread_id: ThreadId,
+    rollout_id: ThreadId,
+) -> std::path::PathBuf {
+    let directory = collection.join(format!("2026/07/16/{thread_id}/{thread_id}/{rollout_id}"));
+    fs::create_dir_all(&directory).expect("create rollout directory");
+    directory
 }
 
 fn write_rollout_under(
-    directory: std::path::PathBuf,
+    collection: std::path::PathBuf,
     thread_id: ThreadId,
     history_base: Option<HistoryPosition>,
     next_ordinal: u64,
 ) -> std::path::PathBuf {
-    fs::create_dir_all(directory.as_path()).expect("create rollout directory");
+    let directory = create_branch(collection, thread_id, thread_id);
     let path = directory.join(format!("rollout-2026-07-16T00-00-00-{thread_id}.jsonl"));
     let initial_ordinal = history_base.map_or(0, |base| base.end_ordinal_exclusive);
     let mut lines = vec![rollout_line(

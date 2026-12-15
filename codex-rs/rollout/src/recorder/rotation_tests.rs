@@ -130,6 +130,80 @@ async fn only_installed_checkpoints_rotate_and_resume_at_global_positions() -> s
 }
 
 #[tokio::test]
+async fn sealed_positions_use_local_raw_lines_and_decoded_bytes_without_copying_messages()
+-> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let config = test_config(home.path());
+    let thread = ThreadId::new();
+    let branch = home.path().join(thread.to_string());
+    fs::create_dir(&branch)?;
+    let anchor = branch.join(format!("rollout-2025-01-03T12-00-00-{thread}.jsonl"));
+    write_paginated_rollout(&anchor, thread, &[])?;
+    let mut bytes = fs::read(&anchor)?;
+    let user = bytes.len();
+    let human = json!({
+        "timestamp": "t", "ordinal": 1, "type": "response_item",
+        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "human 界🙂"}]}
+    });
+    write!(bytes, "{human}\r\n")?;
+    let tool = json!({
+        "timestamp": "t", "ordinal": 2, "type": "response_item",
+        "payload": {"type": "function_call_output", "call_id": "call", "output": "x".repeat(256 * 1024)}
+    });
+    writeln!(bytes, "{tool}")?;
+    let assistant = |ordinal: u64, phase: &str| {
+        json!({
+            "timestamp": "t", "ordinal": ordinal, "type": "response_item",
+            "payload": {"type": "message", "role": "assistant", "phase": phase, "content": []}
+        })
+    };
+    let commentary = bytes.len();
+    writeln!(bytes, "{}", assistant(3, "commentary"))?;
+    let malformed = bytes.len();
+    bytes.extend_from_slice(b"not json\r\n");
+    writeln!(bytes, "{}", assistant(4, "final_answer"))?;
+    fs::write(&anchor, &bytes)?;
+    let recorder =
+        RolloutRecorder::new(&config, RolloutRecorderParams::resume(anchor.clone())).await?;
+    recorder
+        .install_compaction(&checkpoint(home.path(), "a")?)
+        .await?;
+    let parts = branch.join("parts");
+    let start: Value = serde_json::from_slice(&fs::read(parts.join("0.start.json"))?)?;
+    assert_eq!(
+        start,
+        json!({
+            "number": 0, "byte_start": 0, "line_start": 0, "ordinal_start": null, "window_id": null,
+            "messages": {"users": [[2, user], [5, malformed]], "commentary": [[4, commentary], [5, malformed]]}
+        })
+    );
+    let first = fs::read(parts.join("1.jsonl"))?;
+    let event = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+        message: "second part".into(),
+        ..Default::default()
+    }));
+    recorder.record_canonical_items(&[event]).await?;
+    recorder
+        .install_compaction(&checkpoint(home.path(), "b")?)
+        .await?;
+    recorder.shutdown().await?;
+    let start: Value = serde_json::from_slice(&fs::read(parts.join("1.start.json"))?)?;
+    assert_eq!(
+        start,
+        json!({
+            "number": 1, "byte_start": bytes.len(), "line_start": 6, "ordinal_start": 5, "window_id": "a",
+            "messages": {"users": [[5, first.len()]], "commentary": []}
+        })
+    );
+    let head: Value = serde_json::from_slice(&fs::read(parts.join("head.json"))?)?;
+    assert_eq!(head["line_start"], 11);
+    assert!(head.get("messages").is_none());
+    assert!(!parts.join("2.start.json").exists());
+    assert_eq!(fs::read(anchor)?, bytes);
+    Ok(())
+}
+
+#[tokio::test]
 async fn failed_publication_stops_the_writer_without_retrying_the_checkpoint() -> std::io::Result<()>
 {
     let home = TempDir::new()?;

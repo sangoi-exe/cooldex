@@ -362,6 +362,7 @@ mod tests {
     use crate::MoveThreadToSectionParams;
     use crate::ThreadStore;
     use crate::local::LocalThreadStore;
+    use crate::local::test_support::managed_branch;
     use crate::local::test_support::test_config;
     use crate::local::test_support::write_archived_session_file;
     use crate::local::test_support::write_session_file;
@@ -371,11 +372,12 @@ mod tests {
     async fn list_threads_uses_default_provider_when_rollout_omits_provider() {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+        let uuid = Uuid::from_u128(102);
         write_session_file_with(
             home.path(),
-            home.path().join("sessions/2025/01/03"),
+            managed_branch(home.path().join("sessions/2025/01/03"), uuid),
             "2025-01-03T12-00-00",
-            Uuid::from_u128(102),
+            uuid,
             "Hello from user",
             /*model_provider*/ None,
             ThreadHistoryMode::Legacy,

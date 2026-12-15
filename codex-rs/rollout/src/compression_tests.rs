@@ -666,7 +666,8 @@ async fn compressed_birth_discovers_only_published_parts_and_uses_tail_mtime() -
         let line = format!("{record}\n");
         let mut staged = tempfile::NamedTempFile::new_in(anchor.parent().unwrap())?;
         staged.write_all(line.as_bytes())?;
-        drop(publish_part(&anchor, &previous, &next, staged)?);
+        let sealed = crate::segments::SealedStart::scan_plain(&anchor, &previous)?;
+        drop(publish_part(&anchor, &sealed, &next, staged)?);
         expected.extend_from_slice(line.as_bytes());
         set_old_mtime(&next.path(&anchor))?;
         previous = next;

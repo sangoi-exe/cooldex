@@ -8,6 +8,7 @@ use std::io::Write;
 use pretty_assertions::assert_eq;
 
 use super::*;
+use crate::segments::SealedStart;
 use crate::segments::publish_part;
 
 fn three_parts(home: &Path) -> io::Result<std::path::PathBuf> {
@@ -27,7 +28,8 @@ fn three_parts(home: &Path) -> io::Result<std::path::PathBuf> {
         };
         let mut staged = tempfile::NamedTempFile::new_in(&branch)?;
         staged.write_all(text.as_bytes())?;
-        drop(publish_part(&anchor, &previous, &next, staged)?);
+        let sealed = SealedStart::scan_plain(&anchor, &previous)?;
+        drop(publish_part(&anchor, &sealed, &next, staged)?);
         previous = next;
     }
     Ok(anchor)
@@ -145,7 +147,8 @@ async fn streams_keep_their_open_tail_across_publication_and_compression() -> io
     };
     let mut staged = tempfile::NamedTempFile::new_in(anchor.parent().expect("branch"))?;
     staged.write_all(b"new\n")?;
-    drop(publish_part(&anchor, &head, &next, staged)?);
+    let sealed = SealedStart::scan_plain(&anchor, &head)?;
+    drop(publish_part(&anchor, &sealed, &next, staged)?);
     let old = head.path(&anchor);
     fs::write(
         old.with_extension("jsonl.zst"),

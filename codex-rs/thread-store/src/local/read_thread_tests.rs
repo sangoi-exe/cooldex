@@ -15,6 +15,7 @@ use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 
 use super::LocalThreadStore;
+use super::test_support::managed_branch;
 use super::test_support::test_config;
 use crate::ReadThreadParams;
 use crate::ThreadStore;
@@ -28,7 +29,7 @@ async fn empty_archived_reads_without_sqlite_preserve_source_and_file_time()
     let timestamp = "2026-07-09T00:00:00Z";
     let created_at = DateTime::parse_from_rfc3339(timestamp)?.with_timezone(&Utc);
     let updated_at = DateTime::parse_from_rfc3339("2026-07-10T00:00:00Z")?.with_timezone(&Utc);
-    let directory = home.path().join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR);
+    let directory = managed_branch(home.path().join("archived_sessions/2026/07/09"), thread_id);
     fs::create_dir_all(&directory)?;
     let path = directory.join(format!("rollout-2026-07-09T00-00-00-{thread_id}.jsonl"));
     let line = RolloutLine {

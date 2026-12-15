@@ -30,6 +30,7 @@ struct RolloutAuditFile {
     key: PathBuf,
     archived: bool,
     thread_id: String,
+    managed_id: Option<codex_protocol::RolloutId>,
 }
 
 #[derive(Default)]
@@ -42,7 +43,7 @@ struct RolloutScan {
 }
 
 enum RolloutThreadId {
-    Id(String),
+    Id(String, Option<String>),
     MalformedName,
     Unusable(String),
 }
@@ -236,8 +237,9 @@ fn parity_check_from_scan_and_rows(
             .push(row);
     }
 
-    let missing_active = missing_rollout_paths(&scan.files, &rows_by_key, /*archived*/ false);
-    let missing_archived = missing_rollout_paths(&scan.files, &rows_by_key, /*archived*/ true);
+    let inventory = catalog_candidates(&scan.files, &rows_by_key);
+    let missing_active = missing_rollout_paths(&inventory, &rows_by_key, /*archived*/ false);
+    let missing_archived = missing_rollout_paths(&inventory, &rows_by_key, /*archived*/ true);
     let scan_complete = !scan.reached_scan_cap;
     let stale_rows = if scan_complete {
         rows.iter()
@@ -271,7 +273,7 @@ fn parity_check_from_scan_and_rows(
     } else {
         Vec::new()
     };
-    let duplicate_rollout_thread_ids = duplicate_rollout_thread_ids(&scan.files);
+    let duplicate_rollout_thread_ids = duplicate_rollout_thread_ids(&inventory);
     let duplicate_db_paths = duplicate_db_paths(&rows_by_key);
     let archived_rows = rows.iter().filter(|row| row.archived).count();
     let active_rows = rows.len() - archived_rows;
@@ -376,7 +378,7 @@ fn parity_check_from_scan_and_rows(
                 missing_active.len(),
                 missing_archived.len()
             ))
-            .expected("every rollout file has a matching threads row"),
+            .expected("each thread has a matching row for its selected rollout"),
         );
     }
     if !stale_rows.is_empty() {
@@ -412,7 +414,7 @@ fn parity_check_from_scan_and_rows(
                 duplicate_rollout_thread_ids.len(),
                 duplicate_db_paths.len()
             ))
-            .expected("one rollout path and thread id per thread")
+            .expected("one selected rollout per thread and one copy per rollout id")
             .remedy("Attach the doctor report to a bug report so support can inspect samples."),
         );
     }
@@ -502,8 +504,8 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
             }
             let key = path_key(&logical_path);
             scan.existing_keys.insert(key.clone());
-            let thread_id = match thread_id_from_rollout(&path).await {
-                RolloutThreadId::Id(thread_id) => thread_id,
+            let (thread_id, session_id) = match thread_id_from_rollout(&path).await {
+                RolloutThreadId::Id(thread_id, session_id) => (thread_id, session_id),
                 RolloutThreadId::MalformedName => {
                     scan.record_malformed_name(path.clone());
                     continue;
@@ -513,11 +515,21 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
                     continue;
                 }
             };
+            let managed_id = session_id.and_then(|session_id| {
+                let branch = logical_path.parent()?;
+                let id = codex_rollout::rollout_id_from_path(&logical_path)?;
+                let owner = codex_rollout::thread_id_from_rollout_path(&logical_path)?;
+                (super::is_managed_branch(root, branch)
+                    && owner.to_string() == thread_id
+                    && branch.ends_with(format!("{session_id}/{thread_id}/{id}")))
+                .then_some(id)
+            });
             scan.files.push(RolloutAuditFile {
                 key,
                 path,
                 archived,
                 thread_id,
+                managed_id,
             });
         }
     }
@@ -544,9 +556,10 @@ async fn thread_id_from_rollout(path: &Path) -> RolloutThreadId {
         if item_type == "session_meta" {
             return match codex_rollout::parse_rollout_line(line.trim()) {
                 Ok(line) => match line.item {
-                    RolloutItem::SessionMeta(session_meta) => {
-                        RolloutThreadId::Id(session_meta.meta.id.to_string())
-                    }
+                    RolloutItem::SessionMeta(session_meta) => RolloutThreadId::Id(
+                        session_meta.meta.id.to_string(),
+                        Some(session_meta.meta.session_id.to_string()),
+                    ),
                     _ => RolloutThreadId::Unusable(format!(
                         "rollout at {} has invalid session metadata",
                         path.display()
@@ -573,7 +586,7 @@ async fn thread_id_from_rollout(path: &Path) -> RolloutThreadId {
     // the bounded prefix without retaining the first item or loading the full history.
     let logical_path = codex_rollout::plain_rollout_path(path);
     codex_rollout::builder_from_items(&[], &logical_path)
-        .map(|builder| RolloutThreadId::Id(builder.id.to_string()))
+        .map(|builder| RolloutThreadId::Id(builder.id.to_string(), None))
         .unwrap_or(RolloutThreadId::MalformedName)
 }
 
@@ -612,8 +625,44 @@ fn archived_from_rollout_path(codex_home: &Path, path: &Path) -> Option<bool> {
     None
 }
 
-fn missing_rollout_paths<'a>(
+// Merge-safety anchor: edits retain immutable sources, but only a proven catalog selection
+// exempts distinct sibling sources from requiring their own row.
+fn catalog_candidates<'a>(
     files: &'a [RolloutAuditFile],
+    rows_by_key: &HashMap<PathBuf, Vec<&ThreadStateAuditRow>>,
+) -> Vec<&'a RolloutAuditFile> {
+    let mut copies = HashMap::new();
+    let mut selected = HashSet::new();
+    for file in files {
+        let Some(id) = file.managed_id else {
+            continue;
+        };
+        *copies.entry(id).or_insert(0_usize) += 1;
+        if let Some(rows) = rows_by_key.get(&file.key)
+            && let [row] = rows.as_slice()
+            && row.id == file.thread_id
+            && row.archived == file.archived
+            && let Some(owner) = file.path.ancestors().nth(2)
+        {
+            selected.insert(owner);
+        }
+    }
+    files
+        .iter()
+        .filter(|file| {
+            rows_by_key.contains_key(&file.key)
+                || file.managed_id.is_none_or(|id| copies[&id] != 1)
+                || !file
+                    .path
+                    .ancestors()
+                    .nth(2)
+                    .is_some_and(|owner| selected.contains(owner))
+        })
+        .collect()
+}
+
+fn missing_rollout_paths<'a>(
+    files: &[&'a RolloutAuditFile],
     rows_by_key: &HashMap<PathBuf, Vec<&ThreadStateAuditRow>>,
     archived: bool,
 ) -> Vec<&'a Path> {
@@ -634,7 +683,7 @@ fn has_matching_thread_row(
     rows.iter().any(|row| row.id == file.thread_id.as_str())
 }
 
-fn duplicate_rollout_thread_ids(files: &[RolloutAuditFile]) -> Vec<String> {
+fn duplicate_rollout_thread_ids(files: &[&RolloutAuditFile]) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut duplicates = HashSet::new();
     for thread_id in files.iter().map(|file| file.thread_id.as_str()) {
@@ -790,6 +839,51 @@ mod tests {
         assert_detail(&check, "rollout DB missing archived rows", "0");
         assert_detail(&check, "rollout DB stale rows", "0");
         assert_detail(&check, "rollout DB archive mismatches", "0");
+    }
+
+    #[tokio::test]
+    async fn thread_inventory_exempts_only_distinct_history_of_a_present_selected_edit() {
+        let fixture = Fixture::new().await;
+        let thread = "00000000-0000-0000-0000-000000000001";
+        let edit = "00000000-0000-0000-0000-000000000002";
+        let raw = fixture.write_rollout(/*archived*/ false, "2025-01-02T10-00-00", thread);
+        let owner = raw.parent().expect("date").join(thread).join(thread);
+        let original = owner.join(thread).join(raw.file_name().expect("anchor"));
+        let selected = owner
+            .join(edit)
+            .join(format!("rollout-2025-01-02T11-00-00-{thread}_{edit}.jsonl"));
+        std::fs::create_dir_all(owner.join(thread)).expect("original branch");
+        std::fs::create_dir_all(owner.join(edit)).expect("edit branch");
+        std::fs::rename(raw, &original).expect("place original");
+        std::fs::copy(&original, &selected).expect("write edit");
+        let sqlite = fixture.sqlite();
+        let check = || {
+            thread_inventory_check_for_roots(fixture.codex_home.path(), &sqlite, "test-provider")
+        };
+
+        let ambiguous = check().await;
+        assert_detail(&ambiguous, "rollout DB missing active rows", "2");
+        assert_detail(&ambiguous, "rollout DB duplicate rollout thread ids", "1");
+
+        fixture
+            .insert_thread_row(thread, &selected, /*archived*/ false)
+            .await;
+        let valid = check().await;
+        assert_eq!(valid.status, CheckStatus::Ok);
+        assert_detail(&valid, "rollout DB missing active rows", "0");
+        assert_detail(&valid, "rollout DB duplicate rollout thread ids", "0");
+
+        let duplicate =
+            original.with_file_name(format!("rollout-2025-01-02T10-01-00-{thread}.jsonl"));
+        std::fs::copy(&original, &duplicate).expect("duplicate original");
+        let repeated = check().await;
+        assert_detail(&repeated, "rollout DB duplicate rollout thread ids", "1");
+        std::fs::remove_file(duplicate).expect("remove duplicate");
+        std::fs::remove_file(selected).expect("remove selected branch anchor");
+        let missing = check().await;
+        assert_eq!(missing.status, CheckStatus::Warning);
+        assert_detail(&missing, "rollout DB stale rows", "1");
+        assert_detail(&missing, "rollout DB missing active rows", "1");
     }
 
     #[tokio::test]
@@ -1095,7 +1189,7 @@ mod tests {
 
         assert!(matches!(
             thread_id_from_rollout(&valid_path).await,
-            RolloutThreadId::Id(id) if id == thread_id
+            RolloutThreadId::Id(id, _) if id == thread_id
         ));
         assert!(matches!(
             thread_id_from_rollout(&malformed_path).await,
@@ -1133,7 +1227,7 @@ mod tests {
 
         assert!(matches!(
             thread_id_from_rollout(&path).await,
-            RolloutThreadId::Id(id) if id == metadata_id.to_string()
+            RolloutThreadId::Id(id, _) if id == metadata_id.to_string()
         ));
     }
 
@@ -1174,7 +1268,7 @@ mod tests {
 
         assert!(matches!(
             thread_id_from_rollout(&path).await,
-            RolloutThreadId::Id(id) if id == metadata_id.to_string()
+            RolloutThreadId::Id(id, _) if id == metadata_id.to_string()
         ));
     }
 
@@ -1200,7 +1294,7 @@ mod tests {
 
         assert!(matches!(
             thread_id_from_rollout(&path).await,
-            RolloutThreadId::Id(id) if id == thread_id
+            RolloutThreadId::Id(id, _) if id == thread_id
         ));
     }
 

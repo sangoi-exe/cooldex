@@ -117,9 +117,8 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         replacement_meta.runtime_workspace_roots,
         Some(vec![home.path().join("workspace")])
     );
-    assert_eq!(turn_ids(&store, thread_id).await, vec!["turn-1"]);
 
-    // Simulate an older binary replacing the rollout without the creator fields it does not know.
+    // Merge-safety anchor: simulate the older binary's header before the first page projects its byte ranges.
     let rollout = tokio::fs::read_to_string(&first_replacement_path)
         .await
         .expect("read replacement rollout");
@@ -137,6 +136,7 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
     )
     .await
     .expect("write legacy replacement rollout");
+    assert_eq!(turn_ids(&store, thread_id).await, vec!["turn-1"]);
 
     for (user, expected) in [("creator-user", true), ("other-user", false)] {
         let account = LocalHistoryAccount {

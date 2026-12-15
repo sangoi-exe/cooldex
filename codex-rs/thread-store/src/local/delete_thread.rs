@@ -358,7 +358,7 @@ fn delete_parts(parts: &Path) -> std::io::Result<()> {
                         .is_ok_and(|n| n > 0 && n.to_string() == number)
                 })
             });
-        if name == "head.json" || numbered_part {
+        if matches!(name, "head.json" | "0.start.json") || numbered_part {
             remove_if_present(&entry.path())?;
         }
     }
@@ -410,6 +410,23 @@ mod tests {
     use crate::local::thread_history::projection_state;
     use crate::local::thread_history_materialization::materialize_to_sqlite;
 
+    #[test]
+    fn delete_parts_owns_zero_start_but_not_zero_data_or_noncanonical_names() -> std::io::Result<()>
+    {
+        let home = TempDir::new()?;
+        let parts = home.path().join("parts");
+        std::fs::create_dir(&parts)?;
+        for name in ["0.start.json", "0.jsonl", "0.jsonl.zst", "00.start.json"] {
+            std::fs::write(parts.join(name), b"fixture")?;
+        }
+        delete_parts(&parts)?;
+        assert!(!parts.join("0.start.json").exists());
+        for name in ["0.jsonl", "0.jsonl.zst", "00.start.json"] {
+            assert_eq!(std::fs::read(parts.join(name))?, b"fixture");
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn delete_thread_removes_active_and_archived_rollouts() {
         let home = TempDir::new().expect("temp dir");
@@ -421,6 +438,7 @@ mod tests {
         std::fs::write(&compressed_path, b"compressed sibling").expect("compressed sibling");
         let parts = active_path.with_file_name("parts");
         std::fs::create_dir(&parts).expect("parts");
+        std::fs::write(parts.join("0.start.json"), b"{}").expect("birth message positions");
         let birth_size = active_path.metadata().expect("birth metadata").len();
         for (number, name) in [(1_u64, "1.start.json"), (2, "head.json")] {
             let start = serde_json::json!({

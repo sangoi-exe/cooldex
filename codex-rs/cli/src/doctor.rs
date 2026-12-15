@@ -2169,11 +2169,11 @@ impl RolloutStats {
 
 fn collect_rollout_stats(root: &Path) -> RolloutStats {
     let mut stats = RolloutStats::default();
-    collect_rollout_stats_inner(root, &mut stats);
+    collect_rollout_stats_inner(root, root, &mut stats);
     stats
 }
 
-fn collect_rollout_stats_inner(path: &Path, stats: &mut RolloutStats) {
+fn collect_rollout_stats_inner(root: &Path, path: &Path, stats: &mut RolloutStats) {
     if stats.error.is_some() {
         return;
     }
@@ -2203,21 +2203,60 @@ fn collect_rollout_stats_inner(path: &Path, stats: &mut RolloutStats) {
             }
         };
         if metadata.is_dir() {
-            collect_rollout_stats_inner(&path, stats);
-        } else if metadata.is_file() && is_rollout_file(&path) {
+            collect_rollout_stats_inner(root, &path, stats);
+        } else if metadata.is_file() && is_rollout_file(root, &path) {
             stats.files += 1;
             stats.total_bytes = stats.total_bytes.saturating_add(metadata.len());
         }
     }
 }
 
-fn is_rollout_file(path: &Path) -> bool {
+// Merge-safety anchor: disk totals include physical parts, even when a head does not select them.
+fn is_rollout_file(root: &Path, path: &Path) -> bool {
     let path = codex_rollout::plain_rollout_path(path);
-    path.extension() == Some(OsStr::new("jsonl"))
-        && path
-            .file_name()
+    let Some(stem) = path
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|name| name.strip_suffix(".jsonl"))
+    else {
+        return false;
+    };
+    if stem.starts_with("rollout-") {
+        return true;
+    }
+    stem.parse::<u64>()
+        .is_ok_and(|number| number > 0 && number.to_string() == stem)
+        && path.parent().is_some_and(|parts| {
+            parts.file_name() == Some(OsStr::new("parts"))
+                && parts
+                    .parent()
+                    .is_some_and(|branch| is_managed_branch(root, branch))
+        })
+}
+
+fn is_managed_branch(root: &Path, branch: &Path) -> bool {
+    let Ok(relative) = branch.strip_prefix(root) else {
+        return false;
+    };
+    let mut components = relative.iter();
+    for width in [4, 2, 2] {
+        if !components
+            .next()
             .and_then(OsStr::to_str)
-            .is_some_and(|name| name.starts_with("rollout-"))
+            .is_some_and(|s| s.len() == width && s.bytes().all(|b| b.is_ascii_digit()))
+        {
+            return false;
+        }
+    }
+    for _ in 0..3 {
+        let Some(name) = components.next().and_then(OsStr::to_str) else {
+            return false;
+        };
+        if !codex_protocol::ThreadId::from_string(name).is_ok_and(|id| id.to_string() == name) {
+            return false;
+        }
+    }
+    components.next().is_none()
 }
 
 async fn websocket_reachability_check(
@@ -4073,6 +4112,23 @@ mod tests {
         )
         .expect("write compression temp file");
 
+        let id = "00000000-0000-0000-0000-000000000001";
+        let parts = nested.join(format!("{id}/{id}/{id}/parts"));
+        std::fs::create_dir_all(&parts).expect("create parts");
+        std::fs::write(parts.join("1.jsonl"), "123456").expect("write plain part");
+        std::fs::write(parts.join("1.jsonl.zst"), "1234").expect("write compressed part");
+        for name in [
+            "head.json",
+            "1.start.json",
+            "0.jsonl",
+            "01.jsonl",
+            "other.jsonl",
+        ] {
+            std::fs::write(parts.join(name), "ignored").expect("write non-part");
+        }
+        std::fs::create_dir(nested.join("parts")).expect("create unrelated parts");
+        std::fs::write(nested.join("parts/1.jsonl"), "ignored").expect("write unrelated file");
+
         let archived = temp.path().join("archived_sessions");
         std::fs::create_dir(&archived).expect("create archived rollout dir");
         std::fs::write(
@@ -4084,7 +4140,7 @@ mod tests {
         let mut details = Vec::new();
         rollout_stats_details(&mut details, temp.path());
         insta::assert_snapshot!(details.join("\n"), @r"
-        active rollout files: 3 files, 15 total bytes, 5 average bytes
+        active rollout files: 5 files, 25 total bytes, 5 average bytes
         archived rollout files: 1 files, 4 total bytes, 4 average bytes
         ");
     }

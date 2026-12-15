@@ -35,7 +35,7 @@ pub(super) fn write_session_file_with_history_mode(
 ) -> std::io::Result<PathBuf> {
     write_session_file_with(
         root,
-        managed_branch(root, codex_rollout::SESSIONS_SUBDIR, uuid),
+        managed_branch(root.join("sessions/2025/01/03"), uuid),
         ts,
         uuid,
         "Hello from user",
@@ -51,7 +51,7 @@ pub(super) fn write_archived_session_file(
 ) -> std::io::Result<PathBuf> {
     write_session_file_with(
         root,
-        managed_branch(root, ARCHIVED_SESSIONS_SUBDIR, uuid),
+        managed_branch(root.join(ARCHIVED_SESSIONS_SUBDIR).join("2025/01/03"), uuid),
         ts,
         uuid,
         "Archived user message",
@@ -60,9 +60,9 @@ pub(super) fn write_archived_session_file(
     )
 }
 
-fn managed_branch(home: &Path, collection: &str, id: Uuid) -> PathBuf {
-    home.join(collection)
-        .join(format!("2025/01/03/{id}/{id}/{id}"))
+// Merge-safety anchor: discoverable root fixtures include the session, thread and branch directories.
+pub(super) fn managed_branch(day: PathBuf, id: impl std::fmt::Display) -> PathBuf {
+    day.join(format!("{id}/{id}/{id}"))
 }
 
 pub(super) fn checkpoint(cwd: &Path) -> std::io::Result<[RolloutItem; 4]> {

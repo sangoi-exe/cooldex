@@ -81,8 +81,9 @@ async fn search_maps_only_published_plain_and_compressed_parts_to_birth() -> io:
         let bytes = line(text);
         let mut staged = tempfile::NamedTempFile::new_in(anchor.parent().expect("branch"))?;
         staged.write_all(bytes.as_bytes())?;
+        let sealed = crate::segments::SealedStart::scan_plain(&anchor, &previous)?;
         drop(crate::segments::publish_part(
-            &anchor, &previous, &next, staged,
+            &anchor, &sealed, &next, staged,
         )?);
         byte_start += bytes.len() as u64;
         previous = next;

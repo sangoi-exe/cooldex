@@ -9,6 +9,7 @@ use pretty_assertions::assert_eq;
 use tempfile::NamedTempFile;
 
 use super::Part;
+use super::SealedStart;
 use super::active_rollout_path;
 use super::publish_part;
 
@@ -42,13 +43,15 @@ fn restart_selects_only_published_parts_and_preserves_sealed_starts() -> io::Res
         ordinal_start: Some(21),
         window_id: Some("first".into()),
     };
-    let mut active = publish_part(&anchor, &Part::first(), &first_cut, stage(&anchor, b"1\n")?)?;
+    let birth = SealedStart::scan_plain(&anchor, &Part::first())?;
+    let mut active = publish_part(&anchor, &birth, &first_cut, stage(&anchor, b"1\n")?)?;
     assert_eq!(active.stream_position()?, 2);
     active.write_all(b"2\n")?;
     active.sync_all()?;
     drop(active);
 
     fs::write(parts.join("2.jsonl"), b"unpublished\n")?;
+    fs::write(parts.join("1.start.json"), b"unpublished locations")?;
     let restarted = Part::head(&compressed)?;
     assert_eq!(restarted, first_cut);
     assert_eq!(active_rollout_path(&anchor)?, parts.join("1.jsonl"));
@@ -60,7 +63,8 @@ fn restart_selects_only_published_parts_and_preserves_sealed_starts() -> io::Res
         ordinal_start: Some(23),
         window_id: Some("second".into()),
     };
-    let mut active = publish_part(&anchor, &restarted, &second_cut, stage(&anchor, b"3\n")?)?;
+    let sealed = SealedStart::scan_plain(&anchor, &restarted)?;
+    let mut active = publish_part(&anchor, &sealed, &second_cut, stage(&anchor, b"3\n")?)?;
     active.write_all(b"4\n")?;
     drop(active);
 
@@ -68,9 +72,15 @@ fn restart_selects_only_published_parts_and_preserves_sealed_starts() -> io::Res
     assert_eq!(head, second_cut);
     assert_eq!(head.at(&anchor, 0)?, Part::first());
     assert_eq!(head.at(&anchor, 1)?, first_cut);
+    let updated: serde_json::Value =
+        serde_json::from_slice(&fs::read(parts.join("1.start.json"))?)?;
+    assert_eq!(
+        updated["messages"]["users"],
+        serde_json::json!([[1, 0], [2, 2]])
+    );
     assert_eq!(active_rollout_path(&compressed)?, parts.join("2.jsonl"));
     let stale = stage(&anchor, b"stale\n")?;
-    assert!(publish_part(&anchor, &restarted, &second_cut, stale).is_err());
+    assert!(publish_part(&anchor, &sealed, &second_cut, stale).is_err());
     assert_eq!(fs::read_to_string(&anchor)?, "0\n");
     assert_eq!(fs::read_to_string(parts.join("1.jsonl"))?, "1\n2\n");
     assert_eq!(fs::read_to_string(parts.join("2.jsonl"))?, "3\n4\n");
