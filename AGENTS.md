@@ -150,6 +150,7 @@ Only for explicitly requested reusable releases, read the [WSL release procedure
 - `.sangoi/reference/areas/cooldex-fork-feature-inventory.md` —
   detailed current fork-feature inventory, operator-support layout, and evidence limits.
 - [Explicit Recall](docs/cooldex-runtime.md#explicit-recall) — closed persisted intervals, distinct from automatic recovery.
+- [Segmented session history](docs/cooldex-runtime.md#segmented-session-history) — family placement, branch selection, active hook paths, writable conversion and deletion.
 - [Compaction continuity](docs/cooldex-runtime.md#compaction-continuity) — model-facing continuity and its durable recovery boundary.
 - [MultiAgentV2 child identity and role configuration](docs/cooldex-runtime.md#multiagentv2-child-identity-and-role-configuration) — fresh role projection and instruction sources, full-history identity, and child lifecycle owners.
 - [Native V2 coordination and turn lifecycle](docs/cooldex-runtime.md#native-v2-coordination-and-turn-lifecycle) — conditional wait, status presentation, terminal-error wake, admission, and finishing.

@@ -191,7 +191,7 @@ The default is `false`. A deliberate resume resolves the latest checkpoint once,
 
 When only part of a conversation is loaded, editing a prompt rewinds to the selected occurrence, even if an earlier turn contains the same text. After the edit, the TUI refreshes the surviving items before another prompt can be edited against that view.
 
-For paginated history, Cooldex records the latest compaction position in its existing SQLite history projection. When the saved position covers the requested window, finding the checkpoint does not scan the rollout body. Older projections may need a one-time lookup from a saved turn boundary. A cold projection, an older frozen window, compressed data, or a rollout with no compaction can require more reading. A full initial seed for an active thread can exceed the budgets for further history loads. Legacy history still uses its full native replay to preserve IDs, so this preference does not impose a hard resume-latency ceiling.
+Cooldex records the latest compaction position in SQLite. When that position covers the requested window, finding the checkpoint does not scan the rollout body. A cold index, an older frozen window, compressed data or a rollout with no compaction can require more reading. The initial load for an active thread can exceed later page budgets. This preference does not guarantee a resume time. See [segmented session history](cooldex-runtime.md#segmented-session-history) for how Cooldex reads existing paginated files and converts them on first writable resume.
 
 `features.local_thread_store_compression` is a separate existing setting for physical rollout compression and defaults to `false`. It is not a new context-compaction control.
 
