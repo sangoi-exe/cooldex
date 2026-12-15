@@ -5,13 +5,12 @@
 //! Legacy Config-based lifecycle adapters remain until their interfaces are migrated.
 //! Audio preferences exclude project layers so thread cwd cannot route local capture.
 //! Effective animations also respect the TUI host's launch-time accessibility preference.
-//! The selected transcript ownership and alternate-screen restrictions survive local reloads.
+//! Alternate-screen restrictions for overlays survive local reloads.
 
 use crate::legacy_core::config::Config;
 use crate::legacy_core::config::ConfigTomlLoadResult;
 use crate::legacy_core::config::TerminalResizeReflowConfig;
 use crate::legacy_core::config::TerminalResizeReflowMaxRows;
-use crate::transcript_mode::TranscriptMode;
 use codex_config::ConfigLayerStack;
 use codex_config::types::CopyOnSelect;
 use codex_config::types::History;
@@ -25,7 +24,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 pub(crate) struct LocalSettings {
     pub(crate) audio: Result<codex_config::config_toml::RealtimeAudioToml, String>,
     pub(crate) tui: Tui,
-    pub(crate) transcript_mode: TranscriptMode,
     pub(crate) history: History,
     pub(crate) notices: Notice,
     pub(crate) custom_notification_filters: bool,
@@ -44,13 +42,6 @@ impl From<&Config> for LocalSettings {
 }
 
 impl LocalSettings {
-    pub(crate) fn workspace_enabled(&self, config: &Config) -> bool {
-        self.transcript_mode.is_owned()
-            && config
-                .features
-                .enabled(codex_features::Feature::TuiWorkspace)
-    }
-
     fn with_accessibility_preferences(
         config: &Config,
         system_motion: crate::motion::MotionMode,
@@ -58,10 +49,6 @@ impl LocalSettings {
     ) -> Self {
         let mut settings = Self {
             audio: Ok(Default::default()),
-            transcript_mode: TranscriptMode::resolve(
-                config.tui_fullscreen_transcript,
-                config.tui_alternate_screen != codex_config::types::AltScreenMode::Never,
-            ),
             tui: Tui {
                 default_hosts: Default::default(),
                 notification_settings: config.tui_notifications.clone(),
@@ -79,11 +66,9 @@ impl LocalSettings {
                 // Merge-safety anchor: preserve the fork-owned app-server mode alongside the
                 // upstream local transcript, effects, rendering, and terminal preferences.
                 app_server_mode: config.tui_app_server_mode,
-                fullscreen_transcript: config.tui_fullscreen_transcript,
                 mouse_scroll_speed: config.tui_mouse_scroll_speed,
                 copy_on_select: config.tui_copy_on_select,
                 copy_on_select_clear_selection: config.tui_copy_on_select_clear_selection,
-                right_click_paste: config.tui_right_click_paste,
                 alternate_screen: config.tui_alternate_screen,
                 status_line: config.tui_status_line.clone(),
                 status_line_use_colors: config.tui_status_line_use_colors,
@@ -145,10 +130,6 @@ impl LocalSettings {
         tui.screen_reader_detection_done = None;
         let mut settings = Self {
             audio: Ok(Default::default()),
-            transcript_mode: TranscriptMode::resolve(
-                tui.fullscreen_transcript,
-                tui.alternate_screen != codex_config::types::AltScreenMode::Never,
-            ),
             tui,
             history: config.history.clone().unwrap_or_default(),
             notices: config.notice.clone().unwrap_or_default(),
@@ -216,10 +197,9 @@ fn custom_notification_filters(layers: &ConfigLayerStack) -> bool {
 }
 
 impl LocalSettings {
-    /// Adopt the screen selected before first paint, including command-line restrictions.
+    /// Adopt the launch's overlay policy, including command-line restrictions.
     pub(crate) fn for_tui(config: &Config, tui: &crate::tui::Tui) -> Self {
         let mut settings = Self::from(config);
-        settings.transcript_mode = tui.transcript_mode();
         if !tui.is_alt_screen_enabled() {
             settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
         } else if settings.tui.alternate_screen == codex_config::types::AltScreenMode::Never {
@@ -228,10 +208,9 @@ impl LocalSettings {
         settings
     }
 
-    /// Refresh editable preferences without changing this launch's terminal ownership.
+    /// Refresh editable preferences without changing this launch's overlay policy.
     pub(crate) fn reloaded(&self, config: &Config) -> Self {
         let mut settings = Self::from(config);
-        settings.transcript_mode = self.transcript_mode;
         settings.tui.alternate_screen = self.tui.alternate_screen;
         // Generic reloads do not update these values in the live UI. The config panel updates
         // both copies when the user changes one.

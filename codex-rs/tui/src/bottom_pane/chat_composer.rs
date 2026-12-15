@@ -10,19 +10,10 @@
 //! clicks preserve selected draft text.
 //! Local recall retains full draft metadata for composer submissions and accepted command-line
 //! initial prompts; transcript replay seeds earlier prompts separately.
-//! When enabled, fullscreen right-click paste requires an editable composer without a selection,
-//! search, or blocking view. The app reads clipboard text asynchronously and delivers a normal
-//! paste only while the same thread, draft, and cursor remain eligible. Intervening input or focus
-//! loss cancels the pending paste; a late clipboard result cannot overwrite newer input.
 //! Pending WSL images preserve their original insertion target across disjoint edits and attachment relabeling, and block submission. A leading shell marker inserted into the draft at that target is deferred until cancellation; an image inserted before it keeps the marker literal. The separate Vim Normal `!` command still enters shell mode directly.
 //! The live voice strip renders after effort ignition, followed by the Astra sparkle when eligible.
-//! Owned transcripts keep persistent status below the composer and hints on a separate final row.
-//! Shortcut help expands above the composer, with its close hint replacing the final shortcuts row
-//! so input and persistent status stay anchored when help opens or closes.
+//! Shortcut help expands above the composer, with its close hint on the final row.
 //! Escape dismisses visible shortcut help before editing, transcript backtracking, or interruption.
-//! Fullscreen limits the composer height; wheel browsing preserves the caret until editor input.
-//! Transcript interactions borrow the hint footer through `ComposerRenderOptions`;
-//! its resolved presentation drives height, painting, and the focused cursor together.
 //!
 //! Preset submenu hints borrow slots and reflow with the composer.
 //!
@@ -56,8 +47,6 @@
 //! # Completion and Popup Dismissal
 //!
 //! All completion suggestions render above the composer and preserve its footer.
-//! Owned transcript frames overlay suggestions with blank rows above and below, without reserving
-//! layout space. Those rows show scroll arrows when suggestions extend beyond the visible menu.
 //! Warning and transcript views hide suggestions without losing the draft, query, or selection.
 //! Measurement, painting, and cursor placement share that layout, including clipped views.
 //! Unified mention tabs retain their position across filters; Left/Right also works at a bare `@`.
@@ -269,9 +258,7 @@
 //!
 //! Submission flushes expired characters and buffers before classifying Enter, independent of
 //! UI flush ticks. `disable_paste_burst` bypasses detection; setting it flushes and clears in-flight state.
-//! Mouse edits flush pending typing; selection and copy behavior lives in [`mouse`]. Confirmed
-//! explicit copies clear the selection while preserving the draft and cursor. Footer text uses a separate
-//! read-only selection owner over its final rendered cells.
+//! Clipboard text fallback captures the active draft or search query and its edit target in [`paste_input`].
 //!
 //! See `codex-rs/tui/src/bottom_pane/paste_burst.rs` for the detailed state machine.
 //!
@@ -344,7 +331,6 @@ use super::effort_status_line::EFFORT_STATUS_LINE_FRAME_TICK;
 use super::effort_status_line::EffortStatusLineTransition;
 use super::file_search_popup::FileSearchPopup;
 use super::footer::FooterMode;
-use super::footer::FooterProps;
 use super::footer::GoalStatusIndicator;
 use super::footer::SummaryLeft;
 use super::footer::can_show_left_with_context;
@@ -406,15 +392,13 @@ mod footer_state;
 mod history_search;
 mod image_paste;
 mod inline_input;
-mod mouse;
-pub(crate) use mouse::ClipboardPasteTarget;
 mod paste_input;
+pub(crate) use paste_input::ClipboardPasteTarget;
 mod popup_state;
 mod reconnect;
 pub(crate) use reconnect::RestrictedInputMode;
 mod slash_input;
 mod sparkle;
-mod status_surface;
 mod vim_history;
 mod vim_register;
 mod vim_search;
@@ -423,7 +407,6 @@ mod warning_notice;
 use self::attachment_state::AttachmentState;
 use self::draft_state::ComposerMentionBinding;
 use self::draft_state::DraftState;
-pub(crate) use self::footer_state::CommandPopupPlacement;
 use self::footer_state::ComposerLayout;
 pub(crate) use self::footer_state::ComposerRenderOptions;
 use self::footer_state::FooterState;
@@ -809,7 +792,6 @@ impl ChatComposer {
                 external_editor_key: default_keymap
                     .primary_hint(KeymapContext::Global, "open_external_editor"),
                 warning_notice_area: std::cell::Cell::default(),
-                selection_revision: std::cell::Cell::default(),
                 show_warnings_key: default_keymap
                     .primary_hint(KeymapContext::Global, "open_warnings"),
                 show_transcript_key: default_keymap
@@ -1376,7 +1358,6 @@ impl ChatComposer {
         self.attachments.local_images = kept_images;
 
         // Import literally so placeholders remain atomic and Replace recovery starts empty.
-        self.draft.textarea_state.get_mut().follow_cursor();
         self.draft.textarea.set_text_clearing_elements("");
         let mut remaining: HashMap<&str, usize> = HashMap::new();
         for img in &self.attachments.local_images {
@@ -1647,7 +1628,6 @@ impl ChatComposer {
         // Clear any existing content, placeholders, and attachments first.
         self.footer.flash = None;
         self.vim_history = VimHistory::default();
-        self.draft.textarea_state.get_mut().follow_cursor();
         self.draft.textarea.set_text_clearing_elements("");
         self.draft.is_bash_mode = false;
         self.draft.pending_pastes.clear();
@@ -1912,6 +1892,7 @@ impl ChatComposer {
         self.attachments.local_image_paths()
     }
 
+    #[cfg(test)]
     pub(crate) fn status_line_content(&self) -> Option<&FooterContent> {
         self.footer.status_line_value.as_ref()
     }
@@ -2068,7 +2049,6 @@ impl ChatComposer {
             self.draft.textarea.enter_vim_insert_mode();
         }
 
-        self.draft.textarea_state.get_mut().follow_cursor();
         let before = self.before_sparkle_key(key_event);
         let result = self.handle_key_event_inner(key_event);
         self.after_sparkle_key(before, &result.0);
@@ -3491,9 +3471,6 @@ impl ChatComposer {
         &mut self,
         key_event: &KeyEvent,
     ) -> Option<(InputResult, bool)> {
-        if self.draft.textarea.mouse_selection_range().is_some() {
-            return None;
-        }
         let removes_remote_image = matches!(key_event.code, KeyCode::Delete | KeyCode::Backspace)
             && self.attachments.selected_remote_image_index.is_some();
         let started_vim_edit = removes_remote_image && self.begin_direct_vim_edit();
@@ -3605,11 +3582,9 @@ impl ChatComposer {
             )
         };
         if history_up_pressed || history_down_pressed {
-            if self.draft.textarea.mouse_selection_range().is_none()
-                && self.history.should_handle_navigation(
-                    &self.current_text(),
-                    self.history_navigation_cursor(),
-                )
+            if self
+                .history
+                .should_handle_navigation(&self.current_text(), self.history_navigation_cursor())
             {
                 let replace_entry = if history_up_pressed {
                     self.history.navigate_up(&self.app_event_tx)
@@ -3778,7 +3753,6 @@ impl ChatComposer {
 
         if self.draft.is_bash_mode
             && self.draft.textarea.vim_query().is_none()
-            && self.draft.textarea.mouse_selection_range().is_none()
             && self.draft.textarea.is_delete_backward_key(input)
             && self.draft.textarea.cursor() == 0
         {
@@ -3940,7 +3914,7 @@ impl ChatComposer {
             self.popups.dismissed_mention_token = None;
             return;
         }
-        if !self.popups_enabled() || self.draft.textarea.mouse_selection_range().is_some() {
+        if !self.popups_enabled() {
             self.popups.active = ActivePopup::None;
             return;
         }
@@ -4597,7 +4571,6 @@ impl ChatComposer {
         options: ComposerRenderOptions<'_>,
     ) {
         let ComposerLayout {
-            status,
             composer: composer_rect,
             remote_images: remote_images_rect,
             thumbnails,
@@ -4605,39 +4578,7 @@ impl ChatComposer {
             popup: popup_rect,
             footer: footer_rect,
         } = self.layout_with_options(area, options);
-        self.render_status_surface(status, buf);
-        if self.popups.active.is_above_composer()
-            && options.command_popup_placement != CommandPopupPlacement::Hidden
-        {
-            let popup_rect = if options.command_popup_placement == CommandPopupPlacement::Overlay {
-                let rows_above_composer = composer_rect
-                    .y
-                    .saturating_sub(options.overlay_top.max(buf.area.y));
-                let height = self
-                    .popups
-                    .active
-                    .required_height(composer_rect.width, /*footer_total_height*/ 0)
-                    .min(rows_above_composer);
-                // Command and unified mention menus can render in a single row.
-                let height = if matches!(
-                    self.popups.active,
-                    ActivePopup::Command(_) | ActivePopup::MentionV2(_)
-                ) || height > 2
-                {
-                    height
-                } else {
-                    0
-                };
-                Rect::new(
-                    composer_rect.x,
-                    composer_rect.y - height,
-                    composer_rect.width,
-                    height,
-                )
-            } else {
-                popup_rect
-            };
-            // Overlay rows must erase both glyphs and styles from the transcript underneath.
+        if self.popups.active.is_above_composer() {
             ratatui::widgets::Clear.render(popup_rect, buf);
             match &self.popups.active {
                 ActivePopup::Command(popup) => popup.render_ref(popup_rect, buf),
@@ -4649,207 +4590,200 @@ impl ChatComposer {
                 }
             }
         }
-        let transcript_hint_area = inset_footer_hint_area(footer_rect);
-        let warning_notice = self.warning_notice_layout(transcript_hint_area, options);
+        let hint_area = inset_footer_hint_area(footer_rect);
+        let warning_notice = self.warning_notice_layout(hint_area, options);
         let warning_area = warning_notice.as_ref().map(|(area, _)| *area);
-        match options.footer {
-            Some(footer) => {
-                self.render_transcript_footer(transcript_hint_area, buf, footer, warning_area);
-            }
-            None if self.shortcuts_above_composer(options) => {
-                let props = self.hint_footer_props(options);
-                super::shortcut_overlay::render(&props, inset_footer_hint_area(popup_rect), buf);
-                super::shortcut_overlay::close_hint(&props, transcript_hint_area.width)
-                    .render(transcript_hint_area, buf);
-            }
-            None => {
-                let footer_props = self.hint_footer_props(options);
-                let show_shortcuts_hint = match footer_props.mode {
-                    FooterMode::ComposerEmpty => !self.is_in_paste_burst(),
-                    FooterMode::ComposerHasDraft => false,
-                    FooterMode::HistorySearch
-                    | FooterMode::QuitShortcutReminder
-                    | FooterMode::ShortcutOverlay
-                    | FooterMode::EscHint => false,
-                };
-                let show_queue_hint = match footer_props.mode {
-                    FooterMode::ComposerHasDraft => footer_props.is_task_running,
-                    FooterMode::HistorySearch
-                    | FooterMode::QuitShortcutReminder
-                    | FooterMode::ComposerEmpty
-                    | FooterMode::ShortcutOverlay
-                    | FooterMode::EscHint => false,
-                };
-                let hint_rect = if let Some(warning_area) = warning_area {
-                    Rect {
-                        width: warning_area
-                            .x
-                            .saturating_sub(footer_rect.x)
-                            .saturating_sub(/*rhs*/ 2),
-                        ..footer_rect
-                    }
+        let footer_props = self.footer_props();
+        if self.shortcut_overlay_visible() {
+            super::shortcut_overlay::render(&footer_props, inset_footer_hint_area(popup_rect), buf);
+            super::shortcut_overlay::close_hint(&footer_props, hint_area.width)
+                .render(hint_area, buf);
+        } else {
+            let show_shortcuts_hint = match footer_props.mode {
+                FooterMode::ComposerEmpty => !self.is_in_paste_burst(),
+                FooterMode::ComposerHasDraft => false,
+                FooterMode::HistorySearch
+                | FooterMode::QuitShortcutReminder
+                | FooterMode::ShortcutOverlay
+                | FooterMode::EscHint => false,
+            };
+            let show_queue_hint = match footer_props.mode {
+                FooterMode::ComposerHasDraft => footer_props.is_task_running,
+                FooterMode::HistorySearch
+                | FooterMode::QuitShortcutReminder
+                | FooterMode::ComposerEmpty
+                | FooterMode::ShortcutOverlay
+                | FooterMode::EscHint => false,
+            };
+            let hint_rect = if let Some(warning_area) = warning_area {
+                Rect {
+                    width: warning_area
+                        .x
+                        .saturating_sub(footer_rect.x)
+                        .saturating_sub(/*rhs*/ 2),
+                    ..footer_rect
+                }
+            } else {
+                footer_rect
+            };
+            if let Some(input) = self.draft.textarea.vim_query() {
+                input.render(inset_footer_hint_area(hint_rect), buf);
+            } else if let Some(line) = self.history_search_footer_line() {
+                render_footer_line(hint_rect, buf, line);
+            } else {
+                let mut status_line_width =
+                    hint_rect.width.saturating_sub(FOOTER_INDENT_COLS as u16);
+                let status_line_active = uses_passive_footer_status_layout(&footer_props);
+                let combined_status_line = if status_line_active {
+                    passive_footer_status_line(&footer_props)
                 } else {
-                    footer_rect
+                    None
                 };
-                if let Some(input) = self.draft.textarea.vim_query() {
-                    input.render(inset_footer_hint_area(hint_rect), buf);
-                } else if let Some(line) = self.history_search_footer_line() {
-                    render_footer_line(hint_rect, buf, line);
+                let status_line_visible = status_line_active
+                    && !self.footer.flash_visible()
+                    && self.footer.hint_override.is_none();
+                let transition_active = status_line_visible
+                    && self
+                        .effort_status_line_transition
+                        .as_ref()
+                        .is_some_and(|transition| !transition.is_finished());
+                let combined_status_line = if status_line_visible
+                    && let Some(transition) = &self.effort_status_line_transition
+                    && !transition.is_finished()
+                {
+                    let current = combined_status_line.map(FooterContent::into_hyperlink_line);
+                    transition
+                        .render_line(current, status_line_width)
+                        .map(FooterContent::HyperlinkLine)
                 } else {
-                    let mut status_line_width =
-                        hint_rect.width.saturating_sub(FOOTER_INDENT_COLS as u16);
-                    let status_line_active = uses_passive_footer_status_layout(&footer_props);
-                    let combined_status_line = if status_line_active {
-                        passive_footer_status_line(&footer_props)
-                    } else {
+                    combined_status_line
+                };
+                let active_footer_hint_override = self.footer.hint_override.as_ref();
+                let mut left_width = if self.footer.flash_visible() {
+                    self.footer
+                        .flash
+                        .as_ref()
+                        .map(|flash| flash.line.width() as u16)
+                        .unwrap_or(0)
+                } else if let Some(items) = active_footer_hint_override {
+                    footer_hint_items_width(items)
+                } else if status_line_active {
+                    combined_status_line
+                        .as_ref()
+                        .map_or(/*default*/ 0, FooterContent::width)
+                } else {
+                    footer_line_width(&footer_props, show_shortcuts_hint, show_queue_hint)
+                };
+                let right_line =
+                    if let Some(label) = self.footer.side_conversation_context_label.as_ref() {
+                        Some(side_conversation_context_line(label))
+                    } else if let Some(line) = self.shell_mode_footer_line() {
+                        Some(line)
+                    } else if transition_active {
                         None
-                    };
-                    let status_line_visible = status_line_active
-                        && !self.footer.flash_visible()
-                        && self.footer.hint_override.is_none();
-                    let transition_active = status_line_visible
-                        && self
-                            .effort_status_line_transition
-                            .as_ref()
-                            .is_some_and(|transition| !transition.is_finished());
-                    let combined_status_line = if status_line_visible
-                        && let Some(transition) = &self.effort_status_line_transition
-                        && !transition.is_finished()
-                    {
-                        let current = combined_status_line.map(FooterContent::into_hyperlink_line);
-                        transition
-                            .render_line(current, status_line_width)
-                            .map(FooterContent::HyperlinkLine)
-                    } else {
-                        combined_status_line
-                    };
-                    let active_footer_hint_override = self.footer.hint_override.as_ref();
-                    let mut left_width = if self.footer.flash_visible() {
-                        self.footer
-                            .flash
-                            .as_ref()
-                            .map(|flash| flash.line.width() as u16)
-                            .unwrap_or(0)
-                    } else if let Some(items) = active_footer_hint_override {
-                        footer_hint_items_width(items)
                     } else if status_line_active {
-                        combined_status_line
-                            .as_ref()
-                            .map_or(/*default*/ 0, FooterContent::width)
+                        self.status_indicators_line()
                     } else {
-                        footer_line_width(&footer_props, show_shortcuts_hint, show_queue_hint)
+                        Some(self.right_footer_line_with_context())
                     };
-                    let right_line =
-                        if let Some(label) = self.footer.side_conversation_context_label.as_ref() {
-                            Some(side_conversation_context_line(label))
-                        } else if let Some(line) = self.shell_mode_footer_line() {
-                            Some(line)
-                        } else if self.status_surface_height(options) > 0 || transition_active {
-                            None
-                        } else if status_line_active {
-                            self.status_indicators_line()
-                        } else {
-                            Some(self.right_footer_line_with_context())
-                        };
-                    let right_width = right_line.as_ref().map(|l| l.width() as u16).unwrap_or(0);
-                    if status_line_visible
-                        && let Some(max_left) = max_left_width_for_right(hint_rect, right_width)
-                    {
-                        status_line_width = max_left;
-                        left_width = left_width.min(max_left);
-                    }
-                    let can_show_left_and_context =
-                        can_show_left_with_context(hint_rect, left_width, right_width);
-                    let has_override =
-                        self.footer.flash_visible() || active_footer_hint_override.is_some();
-                    let single_line_layout = if has_override || status_line_active {
-                        None
-                    } else {
-                        match footer_props.mode {
-                            FooterMode::ComposerEmpty | FooterMode::ComposerHasDraft => {
-                                // Both of these modes render the single-line footer style (with
-                                // either the shortcuts hint or the optional queue hint). We still
-                                // apply the single-line collapse rules at narrow widths.
-                                Some(single_line_footer_layout(
-                                    hint_rect,
-                                    right_width,
-                                    show_shortcuts_hint,
-                                    show_queue_hint,
-                                    footer_props.key_hints,
-                                ))
-                            }
-                            FooterMode::EscHint
-                            | FooterMode::HistorySearch
-                            | FooterMode::QuitShortcutReminder
-                            | FooterMode::ShortcutOverlay => None,
+                let right_width = right_line.as_ref().map(|l| l.width() as u16).unwrap_or(0);
+                if status_line_visible
+                    && let Some(max_left) = max_left_width_for_right(hint_rect, right_width)
+                {
+                    status_line_width = max_left;
+                    left_width = left_width.min(max_left);
+                }
+                let can_show_left_and_context =
+                    can_show_left_with_context(hint_rect, left_width, right_width);
+                let has_override =
+                    self.footer.flash_visible() || active_footer_hint_override.is_some();
+                let single_line_layout = if has_override || status_line_active {
+                    None
+                } else {
+                    match footer_props.mode {
+                        FooterMode::ComposerEmpty | FooterMode::ComposerHasDraft => {
+                            // Both of these modes render the single-line footer style (with
+                            // either the shortcuts hint or the optional queue hint). We still
+                            // apply the single-line collapse rules at narrow widths.
+                            Some(single_line_footer_layout(
+                                hint_rect,
+                                right_width,
+                                show_shortcuts_hint,
+                                show_queue_hint,
+                                footer_props.key_hints,
+                            ))
                         }
-                    };
-                    let show_right = if matches!(
-                        footer_props.mode,
                         FooterMode::EscHint
-                            | FooterMode::HistorySearch
-                            | FooterMode::QuitShortcutReminder
-                            | FooterMode::ShortcutOverlay
-                    ) {
-                        false
-                    } else {
-                        single_line_layout
-                            .as_ref()
-                            .map(|(_, show_context)| *show_context)
-                            .unwrap_or(can_show_left_and_context)
-                    };
+                        | FooterMode::HistorySearch
+                        | FooterMode::QuitShortcutReminder
+                        | FooterMode::ShortcutOverlay => None,
+                    }
+                };
+                let show_right = if matches!(
+                    footer_props.mode,
+                    FooterMode::EscHint
+                        | FooterMode::HistorySearch
+                        | FooterMode::QuitShortcutReminder
+                        | FooterMode::ShortcutOverlay
+                ) {
+                    false
+                } else {
+                    single_line_layout
+                        .as_ref()
+                        .map(|(_, show_context)| *show_context)
+                        .unwrap_or(can_show_left_and_context)
+                };
 
-                    if let Some((summary_left, _)) = single_line_layout {
-                        match summary_left {
-                            SummaryLeft::Default => {
-                                render_footer_from_props(
-                                    hint_rect,
-                                    buf,
-                                    &footer_props,
-                                    show_shortcuts_hint,
-                                    show_queue_hint,
-                                );
-                            }
-                            SummaryLeft::Custom(line) => {
-                                render_footer_line(hint_rect, buf, line);
-                            }
-                            SummaryLeft::None => {}
-                        }
-                    } else if self.footer.flash_visible() {
-                        if let Some(flash) = self.footer.flash.as_ref() {
-                            Widget::render(&flash.line, inset_footer_hint_area(hint_rect), buf);
-                        }
-                    } else if let Some(items) = active_footer_hint_override {
-                        render_footer_hint_items(hint_rect, buf, items);
-                    } else if status_line_active {
-                        if let Some(content) = combined_status_line {
-                            content.render(
-                                Rect {
-                                    width: status_line_width,
-                                    ..inset_footer_hint_area(hint_rect)
-                                },
+                if let Some((summary_left, _)) = single_line_layout {
+                    match summary_left {
+                        SummaryLeft::Default => {
+                            render_footer_from_props(
+                                hint_rect,
                                 buf,
+                                &footer_props,
+                                show_shortcuts_hint,
+                                show_queue_hint,
                             );
                         }
-                    } else {
-                        render_footer_from_props(
-                            hint_rect,
+                        SummaryLeft::Custom(line) => {
+                            render_footer_line(hint_rect, buf, line);
+                        }
+                        SummaryLeft::None => {}
+                    }
+                } else if self.footer.flash_visible() {
+                    if let Some(flash) = self.footer.flash.as_ref() {
+                        Widget::render(&flash.line, inset_footer_hint_area(hint_rect), buf);
+                    }
+                } else if let Some(items) = active_footer_hint_override {
+                    render_footer_hint_items(hint_rect, buf, items);
+                } else if status_line_active {
+                    if let Some(content) = combined_status_line {
+                        content.render(
+                            Rect {
+                                width: status_line_width,
+                                ..inset_footer_hint_area(hint_rect)
+                            },
                             buf,
-                            &footer_props,
-                            show_shortcuts_hint,
-                            show_queue_hint,
                         );
                     }
-                    if show_right && let Some(line) = &right_line {
-                        render_context_right(hint_rect, buf, line);
-                    }
-                    if status_line_visible
-                        && let Some(transition) = &self.effort_status_line_transition
-                        && !transition.is_finished()
-                        && let Some(frame_requester) = &self.frame_requester
-                    {
-                        frame_requester.schedule_frame_in(EFFORT_STATUS_LINE_FRAME_TICK);
-                    }
+                } else {
+                    render_footer_from_props(
+                        hint_rect,
+                        buf,
+                        &footer_props,
+                        show_shortcuts_hint,
+                        show_queue_hint,
+                    );
+                }
+                if show_right && let Some(line) = &right_line {
+                    render_context_right(hint_rect, buf, line);
+                }
+                if status_line_visible
+                    && let Some(transition) = &self.effort_status_line_transition
+                    && !transition.is_finished()
+                    && let Some(frame_requester) = &self.frame_requester
+                {
+                    frame_requester.schedule_frame_in(EFFORT_STATUS_LINE_FRAME_TICK);
                 }
             }
         }
@@ -4857,19 +4791,8 @@ impl ChatComposer {
         if let Some((warning_area, line)) = warning_notice {
             line.render(warning_area, buf);
         }
-        if let Some(selection) = options.rendered_selection
-            && !self.popup_active()
-            && options.footer.is_none_or(|footer| !footer.is_interactive)
-        {
-            let revision = (options.warning_count, self.footer_props().is_task_running);
-            let changed = self.footer.selection_revision.replace(revision) != revision;
-            let mut selection = selection.borrow_mut();
-            selection.register(status.intersection(buf.area), changed);
-            selection.register(footer_rect.intersection(buf.area), changed);
-        }
         let style = user_message_style();
-        let background = composer_layout::background_rect(composer_rect, buf.area, options);
-        Block::default().style(style).render(background, buf);
+        Block::default().style(style).render(composer_rect, buf);
         if let Some(previews) = options.image_previews {
             previews.render(
                 thumbnails,
@@ -4925,9 +4848,6 @@ impl ChatComposer {
         }
 
         let mut state = self.draft.textarea_state.borrow_mut();
-        if options.max_height.is_none() {
-            state.follow_cursor();
-        }
         let textarea_is_empty = self.draft.textarea.text().is_empty() && !self.draft.is_bash_mode;
         if self.draft.input_enabled {
             if let Some(mask_char) = mask_char {
@@ -4977,26 +4897,6 @@ impl ChatComposer {
                 Line::from(vec![placeholder]).render(textarea_rect.inner(Margin::new(0, 0)), buf);
             }
         }
-        // The reserved right margin indicates hidden rows without changing wrapping.
-        if options.max_height.is_some()
-            && self.draft.input_enabled
-            && !textarea_rect.is_empty()
-            && textarea_rect.right() < composer_rect.right()
-        {
-            if state.scroll > 0 {
-                buf.set_span(textarea_rect.right(), textarea_rect.y, &"↑".dim(), 1);
-            }
-            if state.scroll.saturating_add(textarea_rect.height)
-                < self.draft.textarea.desired_height(textarea_rect.width)
-            {
-                buf.set_span(
-                    textarea_rect.right(),
-                    textarea_rect.bottom() - 1,
-                    &"↓".dim(),
-                    1,
-                );
-            }
-        }
         if matches!(self.popups.active, ActivePopup::None)
             && let Some(ignition) = &self.effort_ignition
             && !ignition.is_finished()
@@ -5026,11 +4926,12 @@ impl ChatComposer {
             self.cursor_pos_with_options(area, options),
             buf,
         );
-        if options.footer.is_some_and(|footer| footer.is_interactive) {
-            buf.set_style(composer_rect, Style::default().dim());
-        }
     }
 }
+
+#[cfg(test)]
+#[path = "chat_composer/status_surface_tests.rs"]
+mod status_surface_tests;
 
 #[cfg(test)]
 #[path = "chat_composer/agents_navigation_tests.rs"]
@@ -5347,7 +5248,7 @@ mod tests {
         );
     }
 
-    fn set_non_wsl_shortcut_overlay_for_snapshot(composer: &mut ChatComposer) {
+    pub(super) fn set_non_wsl_shortcut_overlay_for_snapshot(composer: &mut ChatComposer) {
         #[cfg(target_os = "linux")]
         {
             composer.shortcut_overlay_wsl_override = Some(false);
@@ -11928,64 +11829,55 @@ mod tests {
     }
 
     #[test]
-    fn reserved_image_replacement_survives_disjoint_attachment_renumbering() {
-        use crossterm::event::MouseButton;
-        use crossterm::event::MouseEvent;
-        use crossterm::event::MouseEventKind;
-
-        for delete_target in [false, true] {
+    fn recovery_previews_held_vim_replace_without_mutating_the_draft() {
+        for (text, expected) in [("abcd", "aXcd"), ("!abcd", "!aXcd")] {
             let (mut composer, _rx) = new_test_composer();
-            composer.attach_image(PathBuf::from("first.png"));
-            composer.attach_image(PathBuf::from("second.png"));
-            let area = Rect::new(0, 0, 80, 2);
-            let mut state = super::super::textarea::TextAreaState::default();
-            StatefulWidgetRef::render_ref(
-                &&composer.draft.textarea,
-                area,
-                &mut Buffer::empty(area),
-                &mut state,
-            );
-            for (kind, column) in [
-                (MouseEventKind::Down(MouseButton::Left), 10),
-                (MouseEventKind::Drag(MouseButton::Left), 20),
-            ] {
-                assert!(composer.draft.textarea.handle_mouse(
-                    MouseEvent {
-                        kind,
-                        column,
-                        row: 0,
-                        modifiers: KeyModifiers::NONE,
-                    },
-                    state,
-                ));
-            }
-            assert_eq!(
-                composer.draft.textarea.mouse_selection_range(),
-                Some(10..20)
-            );
-            let cancel = tokio_util::sync::CancellationToken::new();
-            composer.reserve_image_paste(cancel.clone());
-            composer
-                .draft
-                .textarea
-                .set_cursor(if delete_target { 10 } else { 0 });
-            composer.handle_key_event(KeyCode::Delete.into());
-            if delete_target {
-                assert!(cancel.is_cancelled());
-                assert!(!composer.image_paste_is_current());
-                continue;
-            }
-            assert!(!cancel.is_cancelled());
-            assert!(composer.image_paste_is_current());
-            assert_eq!(composer.current_text(), "[Image #1]");
-            let dir = tempdir().unwrap();
-            let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
-            let replacement = file.path().to_path_buf();
-            composer.finish_image_paste(file.into_temp_path()).unwrap();
-            composer.cancel_image_paste();
-            assert_eq!(composer.current_text(), "[Image #1]");
-            assert_eq!(composer.attachments.local_image_paths(), vec![replacement]);
+            composer.set_text_content(text.into(), Vec::new(), Vec::new());
+            composer.draft.textarea.set_cursor(1);
+            composer.set_vim_enabled(/*enabled*/ true);
+            composer.handle_key_event(KeyCode::Char('R').into());
+            let now = Instant::now();
+            composer.handle_input_basic_with_time(KeyCode::Char('X').into(), now);
+            let before = composer.draft_snapshot();
+            assert_eq!(composer.recovery_snapshot().text, expected);
+            assert_eq!(composer.draft_snapshot(), before);
+            assert!(composer.handle_paste_burst_flush(now + PasteBurst::recommended_flush_delay()));
+            assert_eq!(composer.current_text(), expected);
         }
+    }
+
+    #[test]
+    fn clipboard_target_tracks_cursor_changes_without_text_edits() {
+        let (mut composer, _rx) = new_test_composer();
+        composer.insert_str("abc");
+        let target = composer.clipboard_paste_target().unwrap();
+        composer.handle_key_event(KeyCode::Left.into());
+        assert_eq!(composer.current_text(), "abc");
+        assert_ne!(composer.clipboard_paste_target(), Some(target));
+    }
+
+    #[test]
+    fn reserved_image_insertion_survives_disjoint_attachment_renumbering() {
+        let (mut composer, _rx) = new_test_composer();
+        composer.attach_image(PathBuf::from("first.png"));
+        composer.attach_image(PathBuf::from("second.png"));
+        let cancel = tokio_util::sync::CancellationToken::new();
+        composer.reserve_image_paste(cancel.clone());
+        composer.draft.textarea.set_cursor(0);
+        composer.handle_key_event(KeyCode::Delete.into());
+        assert!(!cancel.is_cancelled());
+        assert!(composer.image_paste_is_current());
+        assert_eq!(composer.current_text(), "[Image #1]");
+        let dir = tempdir().unwrap();
+        let file = tempfile::NamedTempFile::new_in(dir.path()).unwrap();
+        let replacement = file.path().to_path_buf();
+        composer.finish_image_paste(file.into_temp_path()).unwrap();
+        composer.cancel_image_paste();
+        assert_eq!(composer.current_text(), "[Image #1][Image #2]");
+        assert_eq!(
+            composer.attachments.local_image_paths(),
+            vec![PathBuf::from("second.png"), replacement]
+        );
     }
 
     #[test]

@@ -13,8 +13,7 @@
 //! - Left/Right choose prompts, Ctrl+T toggles details, and Esc restores the browsing origin.
 //! - `Enter` requests a revert before the selected prompt and reopens it for editing.
 //!
-//! Owned sessions use the shared transcript viewport for `Ctrl+T`; inline sessions retain the
-//! overlay. Both render committed cells and a live tail from the current `ChatWidget.active_cell`.
+//! The `Ctrl+T` overlay renders committed cells and a live tail from `ChatWidget.active_cell`.
 //!
 //! That live tail is kept in sync during `TuiEvent::Draw` handling for `Overlay::Transcript` by
 //! asking `ChatWidget` for an active-cell cache key and transcript lines and by passing them into
@@ -147,7 +146,7 @@ impl App {
         }
 
         if !self.backtrack.primed {
-            self.remember_browsing_origin(tui);
+            self.remember_browsing_origin();
             self.prime_backtrack();
         } else if self.overlay.is_none() {
             self.open_backtrack_preview(tui);
@@ -189,21 +188,9 @@ impl App {
             .add_error_message(format!("Failed to edit the selected prompt: {err:#}"));
     }
 
-    /// Show detailed history in the owned viewport or the inline session's transcript overlay.
+    /// Show detailed history in the transcript overlay.
     pub(crate) fn open_transcript_overlay(&mut self, tui: &mut tui::Tui) {
-        if tui.is_owned_screen() {
-            if self.scrollback_has_older_history
-                && !self.transcript_view.history.has_unloaded_history()
-            {
-                self.transcript_view.history = TranscriptHistoryState::Partial;
-            }
-            self.transcript_view.set_presentation(
-                /*detailed*/ true,
-                self.chat_widget.history_render_mode(),
-            );
-            tui.frame_requester().schedule_frame();
-            return;
-        }
+        // Merge-safety anchor: detailed history is a temporary overlay, not a main-screen mode.
         let _ = tui.enter_alt_screen();
         self.overlay = Some(
             Overlay::new_transcript(
@@ -230,16 +217,6 @@ impl App {
 
     /// Close the current overlay and restore normal UI, retaining Analytics navigation state.
     pub(crate) fn close_transcript_overlay(&mut self, tui: &mut tui::Tui) {
-        if tui.is_owned_screen() && self.overlay.is_none() {
-            self.transcript_view.set_presentation(
-                /*detailed*/ false,
-                self.chat_widget.history_render_mode(),
-            );
-            self.backtrack.overlay_preview_active = false;
-            self.reset_backtrack_state();
-            tui.frame_requester().schedule_frame();
-            return;
-        }
         let _ = tui.leave_alt_screen();
         let was_backtrack = self.backtrack.overlay_preview_active;
         if !self.deferred_history_lines.is_empty() {
@@ -304,7 +281,7 @@ impl App {
             return;
         }
 
-        self.remember_browsing_origin(tui);
+        self.remember_browsing_origin();
         self.backtrack.nth_user_message = usize::MAX;
         self.backtrack.primed = true;
         self.backtrack.base_id = self.chat_widget.thread_id();
@@ -368,17 +345,11 @@ impl App {
             if let Some(Overlay::Transcript(t)) = &mut self.overlay {
                 t.set_highlight_cell(Some(cell_idx));
             }
-            if self.overlay.is_none() {
-                self.transcript_view.set_highlight(Some(cell_idx));
-                self.transcript_view
-                    .ensure_entry_visible(&self.transcript_cells, cell_idx);
-            }
         } else {
             self.backtrack.nth_user_message = usize::MAX;
             if let Some(Overlay::Transcript(t)) = &mut self.overlay {
                 t.set_highlight_cell(/*cell*/ None);
             }
-            self.transcript_view.set_highlight(/*index*/ None);
         }
     }
 
@@ -406,8 +377,7 @@ impl App {
         let width = tui.terminal.last_known_screen_size.width.max(/*other*/ 1);
         let footer = self.prompt_navigation_footer(width.saturating_sub(/*rhs*/ 2));
         if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
-            overlay.browsing_footer =
-                footer.and_then(|footer| footer.text.lines.into_iter().next());
+            overlay.browsing_footer = footer;
         }
         let input = matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
             || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != crossterm::event::MouseEventKind::Moved);
@@ -518,7 +488,6 @@ impl App {
         self.backtrack.overlay_preview_active = false;
         self.backtrack.base_id = None;
         self.backtrack.nth_user_message = usize::MAX;
-        self.transcript_view.set_highlight(/*index*/ None);
         // In case a hint is somehow still visible (e.g., race with overlay open/close).
         self.chat_widget.clear_esc_backtrack_hint();
     }

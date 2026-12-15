@@ -1510,12 +1510,10 @@ fn config_toml_deserializes_model_availability_nux() {
             vim_mode_default: false,
             question_esc_back: true,
             raw_output_mode: false,
-            fullscreen_transcript: true,
             app_server_mode: AppServerMode::Upstream,
             mouse_scroll_speed: None,
             copy_on_select: Default::default(),
             copy_on_select_clear_selection: false,
-            right_click_paste: Default::default(),
             alternate_screen: AltScreenMode::default(),
             status_line: None,
             status_line_use_colors: true,
@@ -1697,21 +1695,17 @@ fn tui_app_server_mode_defaults_to_upstream() {
 }
 
 #[test]
-fn tui_app_server_mode_and_fullscreen_transcript_deserialize() {
+fn tui_app_server_mode_deserializes() {
     let parsed: ConfigToml = toml::from_str(
         r#"
         [tui]
         app_server_mode = "instance_child"
-        fullscreen_transcript = false
         "#,
     )
-    .expect("deserialize TUI app-server mode and fullscreen transcript");
+    .expect("deserialize TUI app-server mode");
 
     let tui = parsed.tui.expect("config should include tui section");
-    assert_eq!(
-        (tui.app_server_mode, tui.fullscreen_transcript),
-        (AppServerMode::InstanceChild, false)
-    );
+    assert_eq!(tui.app_server_mode, AppServerMode::InstanceChild);
 }
 
 #[test]
@@ -5033,12 +5027,10 @@ fn tui_config_missing_notifications_field_defaults_to_enabled() {
             vim_mode_default: false,
             question_esc_back: true,
             raw_output_mode: false,
-            fullscreen_transcript: true,
             app_server_mode: AppServerMode::Upstream,
             mouse_scroll_speed: None,
             copy_on_select: Default::default(),
             copy_on_select_clear_selection: false,
-            right_click_paste: Default::default(),
             alternate_screen: AltScreenMode::Auto,
             status_line: None,
             status_line_use_colors: true,

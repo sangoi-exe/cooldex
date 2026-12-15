@@ -46,16 +46,12 @@ const LIST_RESERVED_BINDINGS: &[(&str, KeyBinding)] = &[
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub(crate) struct KeymapContextSet(u32);
 
-const ACTIVITY_FOCUS: u32 = 1 << 13;
-const TRANSCRIPT_CLOSE: u32 = 1 << 15;
 const WARNINGS_FOCUS: u32 = 1 << 16;
 const VOICE_TOGGLE: u32 = 1 << 17;
 const RAW_KEY_CAPTURE: u32 = 1 << 18;
 const VOICE_TOGGLE_BLOCKED: u32 = 1 << 19;
 const TRANSCRIPT_ACTIONS: u32 = 1 << 20;
 const BACKEND_CYCLING: u32 = 1 << 21;
-const SIDE_PANE: u32 = 1 << 22;
-const MAIN_COMPOSER_FOCUS: u32 = 1 << 23;
 const OPEN_AGENTS_DISABLED: u32 = 1 << 24;
 
 const TRANSCRIPT_BROWSING: u32 = 1 << 14;
@@ -65,20 +61,9 @@ impl KeymapContextSet {
         Self(context_bit(context))
     }
 
-    /// Activity navigation combines list actions with global focus and Find.
-    /// Other global actions remain inactive so existing list remaps keep priority.
-    pub(crate) const fn activity() -> Self {
-        Self(context_bit(KeymapContext::List) | context_bit(KeymapContext::Global) | ACTIVITY_FOCUS)
-    }
-
     /// Offer backend cycling only while the new conversation control is visible.
     pub(crate) const fn with_backend_cycling(self) -> Self {
         Self(self.0 | BACKEND_CYCLING)
-    }
-
-    /// Add only the detail-close action to an owned composer path.
-    pub(crate) const fn with_transcript_close(self) -> Self {
-        Self(self.0 | context_bit(KeymapContext::Pager) | TRANSCRIPT_CLOSE)
     }
 
     /// Native browsing keeps pager actions and the configured detail toggle active.
@@ -164,26 +149,10 @@ impl KeymapContextSet {
         }
     }
 
-    pub(crate) const fn with_main_composer_focus(self) -> Self {
-        Self(self.0 | MAIN_COMPOSER_FOCUS)
-    }
-
-    pub(crate) const fn with_side_pane(self) -> Self {
-        Self(self.0 | SIDE_PANE)
-    }
-
     /// Whether this input path can dispatch the action, including focus-specific exclusions.
     pub(crate) fn contains_action(self, action: KeymapActionId) -> bool {
         if action.context == KeymapContext::Global && action.action == "change_host" {
             return self.0 & BACKEND_CYCLING != 0;
-        }
-        if action.is_side_pane() {
-            let required = if action.action == "focus_main_composer" {
-                MAIN_COMPOSER_FOCUS
-            } else {
-                SIDE_PANE
-            };
-            return self.0 & required != 0;
         }
         if action.context == KeymapContext::Chat && action.action == "open_presets" {
             return self.contains(KeymapContext::Chat)
@@ -199,15 +168,6 @@ impl KeymapContextSet {
             && (self.0 & OPEN_AGENTS_DISABLED == 0
                 || action.context != KeymapContext::Global
                 || action.action != "open_agents")
-            && (self.0 & ACTIVITY_FOCUS == 0
-                || action.context != KeymapContext::Global
-                || matches!(
-                    action.action,
-                    "focus_activity" | "find_transcript" | "select_transcript"
-                ))
-            && (self.0 & TRANSCRIPT_CLOSE == 0
-                || action.context != KeymapContext::Pager
-                || action.action == "close_transcript")
             && (self.0 & TRANSCRIPT_BROWSING == 0
                 || action.context != KeymapContext::Global
                 || matches!(action.action, "open_transcript" | "select_transcript"))
@@ -279,16 +239,8 @@ impl RuntimeChordBinding {
             )) && KeymapContextSet::transcript().contains_action(self.action)
                 && KeymapContextSet::transcript().contains_action(action)
             || self.is_leader()
-                && [
-                    KeymapContextSet::browsing(),
-                    KeymapContextSet::new(KeymapContext::Global)
-                        .with(KeymapContext::Chat)
-                        .with_transcript_close(),
-                ]
-                .iter()
-                .any(|contexts| {
-                    contexts.contains_action(self.action) && contexts.contains_action(action)
-                })
+                && KeymapContextSet::browsing().contains_action(self.action)
+                && KeymapContextSet::browsing().contains_action(action)
     }
 }
 
@@ -438,9 +390,6 @@ Reduce `tui.keymap.global.leader` alternatives or `leader ...` bindings."
             })
             .min_by_key(|binding| {
                 (
-                    !(contexts.0 & TRANSCRIPT_CLOSE != 0
-                        && binding.action.context == KeymapContext::Pager
-                        && binding.action.action == "close_transcript"),
                     !(contexts.0 & TRANSCRIPT_ACTIONS != 0
                         && binding.action.context == KeymapContext::Pager),
                     contexts.is_warnings() && binding.action.context != KeymapContext::List,

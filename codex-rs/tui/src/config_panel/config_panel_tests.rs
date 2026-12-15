@@ -10,7 +10,6 @@ use crate::render::renderable::Renderable;
 use codex_config::types::CopyOnSelect;
 use codex_config::types::Notifications;
 use codex_config::types::ResumeCwdMode;
-use codex_config::types::RightClickPaste;
 use codex_config::types::SessionPickerViewMode;
 use codex_config::types::Tui;
 use crossterm::event::KeyCode;
@@ -25,7 +24,6 @@ use tokio::sync::mpsc::unbounded_channel;
 
 const STATUS: ConfigPanelStatus = ConfigPanelStatus {
     copy_on_select: true,
-    right_click_paste: Ok(false),
     custom_notification_filters: false,
 };
 
@@ -357,55 +355,6 @@ fn copy_on_select_uses_editor_handoff_and_saves_choice() {
     assert!(matches!(
         rx.try_recv().expect("save choice event"),
         AppEvent::SaveConfigPreference(ConfigPreference::CopyOnSelect(CopyOnSelect::Always))
-    ));
-}
-
-#[test]
-fn unavailable_right_click_paste_remains_editable() {
-    let (tx, mut rx) = unbounded_channel();
-    let mut panel = ConfigPanel::new(
-        &Tui {
-            right_click_paste: RightClickPaste::On,
-            ..Tui::default()
-        },
-        AppEventSender::new(tx),
-        RuntimeKeymap::defaults().list,
-        ConfigPanelStatus {
-            right_click_paste: Err("Unavailable in inline mode; use your terminal's paste command"),
-            ..STATUS
-        },
-    );
-    for _ in 0..4 {
-        panel.handle_key_event(KeyCode::Right.into());
-    }
-    panel.handle_key_event(KeyCode::Down.into());
-    panel.handle_key_event(KeyCode::Down.into());
-    insta::assert_snapshot!(
-        "config_right_click_paste_unavailable",
-        render(&panel, /*width*/ 140)
-    );
-    panel.handle_key_event(KeyCode::Enter.into());
-    assert!(matches!(
-        rx.try_recv().expect("open editor event"),
-        AppEvent::OpenConfigEditor(handoff) if handoff.editor == ConfigEditor::RightClickPaste
-    ));
-
-    let (tx, mut rx) = unbounded_channel();
-    let keymap = RuntimeKeymap::defaults().list;
-    let mut picker = ListSelectionView::new(
-        right_click_paste(&Tui::default(), &keymap),
-        AppEventSender::new(tx),
-        keymap,
-    );
-    insta::assert_snapshot!(
-        "config_right_click_paste_choice",
-        render(&picker, /*width*/ 100)
-    );
-    picker.handle_key_event(KeyCode::Down.into());
-    picker.handle_key_event(KeyCode::Enter.into());
-    assert!(matches!(
-        rx.try_recv().expect("save choice event"),
-        AppEvent::SaveConfigPreference(ConfigPreference::RightClickPaste(RightClickPaste::On))
     ));
 }
 

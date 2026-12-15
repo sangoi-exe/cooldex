@@ -8,19 +8,6 @@ use crate::tui::FrameRequester;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 
-pub(super) fn background_rect(
-    composer: Rect,
-    buffer: Rect,
-    options: ComposerRenderOptions<'_>,
-) -> Rect {
-    let gutter = u16::from(options.extend_composer_background_left && composer.x > buffer.x);
-    Rect {
-        x: composer.x - gutter,
-        width: composer.width + gutter,
-        ..composer
-    }
-}
-
 impl ChatComposer {
     pub(crate) fn set_voice_strip(
         &mut self,
@@ -55,41 +42,17 @@ impl ChatComposer {
         options: ComposerRenderOptions<'_>,
     ) -> ComposerLayout {
         let footer_hint_height = self.footer_hint_height(area.width, options);
-        // Preserve input and hints before allocating the persistent status row.
-        let status_height = self.status_surface_height(options).min(
-            area.height
-                .saturating_sub(footer_hint_height.saturating_add(/*rhs*/ 3)),
-        );
-        let status = Rect {
-            y: area
-                .bottom()
-                .saturating_sub(footer_hint_height)
-                .saturating_sub(status_height)
-                .max(area.y),
-            height: status_height,
-            ..area
-        };
-        let area = Rect {
-            height: area.height - status_height,
-            ..area
-        };
-        let popup_height = if self.popups.active.is_above_composer()
-            && options.command_popup_placement != CommandPopupPlacement::AboveComposer
-        {
-            footer_hint_height
-        } else {
-            self.popups
-                .active
-                .required_height(area.width, footer_hint_height)
-        };
+        let popup_height = self
+            .popups
+            .active
+            .required_height(area.width, footer_hint_height);
         let voice_rows = self
             .voice_strip
             .as_ref()
             .map_or(0, |strip| strip.desired_height(area.width) + 1);
-        let shortcuts_above = self.shortcuts_above_composer(options);
-        let (composer_rect, popup_rect, mut footer_rect) = if shortcuts_above {
+        let (composer_rect, popup_rect, footer_rect) = if self.shortcut_overlay_visible() {
             let [shortcuts, composer, footer] = Layout::vertical([
-                Constraint::Max(footer_height(&self.hint_footer_props(options), area.width)),
+                Constraint::Max(footer_height(&self.footer_props(), area.width)),
                 Constraint::Min(3 + voice_rows),
                 Constraint::Length(footer_hint_height),
             ])
@@ -114,7 +77,6 @@ impl ChatComposer {
             .areas(area);
             (composer, popup, popup)
         };
-        footer_rect.y = footer_rect.y.saturating_add(status.height);
         // Keep the draft visible when clipped.
         let voice_rows = voice_rows * u16::from(composer_rect.height >= voice_rows + 3);
         let mut textarea_rect = composer_rect.inset(Insets::tlbr(
@@ -158,7 +120,6 @@ impl ChatComposer {
         textarea_rect.height = available - thumbnails.height;
         ComposerLayout {
             thumbnails,
-            status,
             composer: composer_rect,
             remote_images: remote_images_rect,
             textarea: textarea_rect,
@@ -179,13 +140,6 @@ impl ChatComposer {
         options: ComposerRenderOptions<'_>,
     ) -> Option<(u16, u16)> {
         let layout = self.layout_with_options(area, options);
-        if let Some(footer) = options.footer.filter(|footer| footer.is_interactive) {
-            let area = inset_footer_hint_area(layout.footer);
-            return footer
-                .cursor_column
-                .filter(|column| *column < area.width && area.height > 0)
-                .map(|column| (area.x + column, area.y));
-        }
         if !self.draft.input_enabled || self.attachments.selected_remote_image_index.is_some() {
             return None;
         }
@@ -223,9 +177,8 @@ impl ChatComposer {
             + remote_images_height
             + self.thumbnail_height(inner_width, options)
             + remote_images_separator
-            + self.status_surface_height(options)
-            + if self.shortcuts_above_composer(options) {
-                footer_height(&self.hint_footer_props(options), width)
+            + if self.shortcut_overlay_visible() {
+                footer_height(&self.footer_props(), width)
             } else {
                 0
             }
@@ -234,14 +187,9 @@ impl ChatComposer {
                 .voice_strip
                 .as_ref()
                 .map_or(0, |strip| strip.desired_height(width) + 1)
-            + if self.popups.active.is_above_composer()
-                && options.command_popup_placement != CommandPopupPlacement::AboveComposer
-            {
-                footer_hint_height
-            } else {
-                self.popups
-                    .active
-                    .required_height(width, footer_hint_height)
-            }
+            + self
+                .popups
+                .active
+                .required_height(width, footer_hint_height)
     }
 }

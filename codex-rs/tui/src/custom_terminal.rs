@@ -922,19 +922,17 @@ mod tests {
     fn transcript_images_survive_unrelated_redraws_and_are_removed_for_overlays() {
         let _tmux = EnvVarGuard::new("TMUX", /*value*/ None);
         let _pane = EnvVarGuard::new("TMUX_PANE", /*value*/ None);
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("viewed.png");
-        image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 110, 200, 255]))
-            .save(&path)
-            .unwrap();
         for protocol in [
             crate::pets::ImageProtocol::Kitty,
             crate::pets::ImageProtocol::KittyLocalFile,
         ] {
-            let image = std::sync::Arc::new(
-                crate::transcript_image::TranscriptImage::load(&path, /*width*/ 40, protocol)
-                    .unwrap(),
-            );
+            let image = std::sync::Arc::new(crate::transcript_image::TranscriptImage {
+                protocol,
+                columns: 4,
+                rows: 2,
+                pixels: image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 110, 200, 255])),
+                cell_height: 16,
+            });
             let mut terminal =
                 Terminal::with_options(CaptureBackend::new(/*width*/ 40, /*height*/ 12)).unwrap();
             let size = terminal.last_known_screen_size;
@@ -1000,7 +998,6 @@ mod tests {
             columns: 1,
             rows: 1,
             pixels: image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 110, 200, 255])),
-            cell_width: 8,
             cell_height: 16,
         });
         let mut terminal = Terminal::with_options(CaptureBackend::new(40, 12)).unwrap();

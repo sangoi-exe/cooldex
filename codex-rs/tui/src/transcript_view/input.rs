@@ -7,7 +7,6 @@
 //! Wheel input accumulates fractional rows and discards the remainder when direction reverses.
 
 use crate::key_hint::KeyBindingListExt;
-use codex_protocol::ThreadId;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
@@ -27,12 +26,6 @@ pub(crate) enum ViewAction {
     PrimarySelection(String),
     CopyAndFollow(String),
     OpenLink(String),
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum MouseMode<'a> {
-    Interactive,
-    Selection(Option<(ThreadId, &'a str)>),
 }
 
 /// Transcript jumps shared with input routing so legacy terminals preserve their Alt modifier.
@@ -163,9 +156,6 @@ impl TranscriptView {
         {
             return true;
         }
-        if self.copy_mode.is_some() {
-            return true;
-        }
         if self.select_mode.is_some() {
             return true;
         }
@@ -198,9 +188,6 @@ impl TranscriptView {
     ) -> Option<ViewAction> {
         if key.kind == KeyEventKind::Release {
             return None;
-        }
-        if let Some(action) = self.handle_copy_mode_key(key, cells) {
-            return Some(action);
         }
         if self.select_mode.is_some() {
             if self.is_search_editing() {
@@ -251,19 +238,9 @@ impl TranscriptView {
         event: MouseEvent,
         cells: &[Arc<dyn HistoryCell>],
     ) -> Option<ViewAction> {
-        if self.select_mode.is_some() {
-            return self.handle_selection_mouse(event, cells, /*patch_approval*/ None);
+        if !self.is_select_mode() {
+            return self.handle_pointer_event(event, cells);
         }
-        self.handle_mouse_with_mode(event, cells, MouseMode::Interactive)
-    }
-
-    /// Modals allow transcript disclosure, while select mode keeps clicks for text selection.
-    pub(crate) fn handle_selection_mouse(
-        &mut self,
-        event: MouseEvent,
-        cells: &[Arc<dyn HistoryCell>],
-        patch_approval: Option<(ThreadId, &str)>,
-    ) -> Option<ViewAction> {
         let endpoint_changed = matches!(
             event.kind,
             MouseEventKind::Down(MouseButton::Left)
@@ -274,34 +251,24 @@ impl TranscriptView {
             .selection
             .as_ref()
             .map(|selection| (selection.start, selection.end, selection.unit()));
-        let action =
-            self.handle_mouse_with_mode(event, cells, MouseMode::Selection(patch_approval));
+        let action = self.handle_pointer_event(event, cells);
         let after = self
             .selection
             .as_ref()
             .map(|selection| (selection.start, selection.end, selection.unit()));
         if endpoint_changed && before != after {
-            if self.has_selection_range() {
-                self.disclosure.resume_after_approval = None;
-            }
             self.adopt_select_mouse_range();
         }
         action
     }
 
-    fn handle_mouse_with_mode(
+    fn handle_pointer_event(
         &mut self,
         event: MouseEvent,
         cells: &[Arc<dyn HistoryCell>],
-        mode: MouseMode<'_>,
     ) -> Option<ViewAction> {
-        if mode == MouseMode::Interactive
-            && let Some(action) = self.handle_follow_control_mouse(event)
-        {
-            return Some(action);
-        }
         let point = ScreenPosition::new(event.column, event.row);
-        if mode == MouseMode::Interactive
+        if !self.is_select_mode()
             && event.kind == MouseEventKind::Down(MouseButton::Left)
             && event.modifiers.is_empty()
             && let Some((area, key)) = self.prompt_header_target
@@ -315,22 +282,6 @@ impl TranscriptView {
                 self.jump_to_entry(cells, index);
             }
             return Some(ViewAction::Changed);
-        }
-        if mode == MouseMode::Interactive
-            && event.kind == MouseEventKind::Down(MouseButton::Left)
-            && event
-                .modifiers
-                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
-            && let Some((area, tip)) = &self.composer_tip
-            && area.contains(point)
-        {
-            let column = usize::from(event.column - area.x);
-            return tip
-                .hyperlinks
-                .iter()
-                .find(|link| link.columns.contains(&column))?
-                .terminal_destination()
-                .map(ViewAction::OpenLink);
         }
         let inside = self.area.contains(point);
         let dragging = self
@@ -377,7 +328,7 @@ impl TranscriptView {
                     .map(ViewAction::Copy);
             }
             MouseEventKind::Down(MouseButton::Left) => {
-                return self.pointer_down(event, cells, mode);
+                return self.pointer_down(event, cells);
             }
             MouseEventKind::Drag(MouseButton::Left) if dragging => {
                 self.extend_selection(event.column, event.row);
@@ -385,7 +336,7 @@ impl TranscriptView {
             MouseEventKind::Up(MouseButton::Left) if dragging => {
                 // Open only a stationary click. Dragging back to the origin is still selection,
                 // and wheel scrolling clears the pointer even when it cannot move the viewport.
-                let link = if mode == MouseMode::Interactive {
+                let link = if !self.is_select_mode() {
                     self.selection.as_mut().and_then(|selection| {
                         (inside
                             && !selection.moved
@@ -504,24 +455,18 @@ impl TranscriptView {
         &mut self,
         event: MouseEvent,
         cells: &[Arc<dyn HistoryCell>],
-        mode: MouseMode<'_>,
     ) -> Option<ViewAction> {
-        let was_following = self.is_following();
         if !self.is_select_mode()
             && event.modifiers.is_empty()
             && self.toggle_disclosure_at(cells, event.column, event.row)
         {
-            // Keep the patch anchored for inspection, then follow again when the prompt closes.
-            if was_following && let MouseMode::Selection(Some((thread_id, id))) = mode {
-                self.disclosure.resume_after_approval = Some((thread_id, id.to_owned()));
-            }
             return Some(ViewAction::Changed);
         }
         self.disclosure.focused = None;
         let visible = self
             .visible
             .get(usize::from(event.row.checked_sub(self.area.y)?))?;
-        if mode == MouseMode::Interactive
+        if !self.is_select_mode()
             && event
                 .modifiers
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER)
@@ -549,7 +494,7 @@ impl TranscriptView {
         {
             return None;
         }
-        let link = (mode == MouseMode::Interactive && clicks == 1 && event.modifiers.is_empty())
+        let link = (!self.is_select_mode() && clicks == 1 && event.modifiers.is_empty())
             .then(|| self.link_at(event.column, event.row))
             .flatten();
         self.begin_selection(cells, event.column, event.row, clicks);

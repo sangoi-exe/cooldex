@@ -6,7 +6,6 @@ use std::collections::HashSet;
 use super::AppServerSession;
 use crate::history_cell::HistoryRenderMode;
 use crate::legacy_core::config::Config;
-use crate::local_settings::LocalSettings;
 use crate::resize_reflow_cap::resize_reflow_max_rows;
 use crate::thread_transcript::RawReasoningVisibility;
 use crate::thread_transcript::thread_items_to_transcript_cells;
@@ -52,21 +51,8 @@ impl HistoryLoadBudget {
         scope: HistoryHydrationScope,
         config: Option<&Config>,
         local_settings: Option<&crate::local_settings::LocalSettings>,
-        terminal_height: u16,
     ) -> Self {
-        let transcript_mode = local_settings
-            .map(|settings| settings.transcript_mode)
-            .or_else(|| config.map(|config| LocalSettings::from(config).transcript_mode));
-        if scope == HistoryHydrationScope::Initial
-            && transcript_mode.is_some_and(crate::transcript_mode::TranscriptMode::is_owned)
-        {
-            // A few screenfuls cover the first viewport and nearby reading without coupling
-            // owned history to terminal scrollback settings, including unlimited scrollback.
-            return Self {
-                rows: Some(usize::from(terminal_height.max(/*other*/ 1)) * 3),
-                items: Some(HISTORY_ITEM_SCAN_LIMIT),
-            };
-        }
+        // Merge-safety anchor: initial display uses the scrollback cap, independent of viewport height.
         let rows = local_settings
             .and_then(|settings| resize_reflow_max_rows(settings.terminal_resize_reflow()));
         let items = match (scope, config, rows) {
@@ -549,9 +535,8 @@ impl AppServerSession {
             next_item_cursor,
             ..ThreadHistoryPagination::default()
         };
-        let (width, height) = crossterm::terminal::size().unwrap_or(/*default*/ (80, 24));
-        let width = width.max(/*other*/ 1);
-        let budget = HistoryLoadBudget::new(scope, config, local_settings, height);
+        let width = crossterm::terminal::size().map_or(80, |(width, _)| width.max(1));
+        let budget = HistoryLoadBudget::new(scope, config, local_settings);
         // A Full seed can contain live items unavailable from item pages. Keep it intact and
         // account for it before deciding whether the viewport needs any additional requests.
         let seed_items = thread

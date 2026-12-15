@@ -8,7 +8,6 @@ use crate::bottom_pane::TranscriptFooter;
 use crate::key_hint::KeyBindingListExt;
 use crate::keymap::ListAction;
 use crate::keymap::RuntimeKeymap;
-use codex_protocol::ThreadId;
 use crossterm::event::KeyEvent;
 use ratatui::style::Modifier;
 use ratatui::style::Style;
@@ -18,8 +17,6 @@ use super::*;
 pub(super) struct Disclosure {
     pub(super) expanded: HashSet<String>,
     pub(super) focused: Option<Vec<String>>,
-    pub(super) resume_after_approval: Option<(ThreadId, String)>,
-    pub(super) live_ids: Vec<String>,
     pub(super) keymap: RuntimeKeymap,
 }
 
@@ -28,8 +25,6 @@ impl Default for Disclosure {
         Self {
             expanded: HashSet::new(),
             focused: None,
-            resume_after_approval: None,
-            live_ids: Vec::new(),
             keymap: RuntimeKeymap::defaults(),
         }
     }
@@ -42,14 +37,6 @@ impl Disclosure {
 }
 
 impl TranscriptView {
-    pub(crate) fn sync_patch_approval(&mut self, current: Option<(ThreadId, &str)>) {
-        if let Some((thread_id, id)) = &self.disclosure.resume_after_approval
-            && current != Some((*thread_id, id.as_str()))
-        {
-            self.jump_to_latest();
-        }
-    }
-
     pub(crate) fn is_activity_focused(&self) -> bool {
         self.disclosure.focused.is_some() && !self.detailed && self.mode == HistoryRenderMode::Rich
     }
@@ -58,55 +45,20 @@ impl TranscriptView {
         self.disclosure.focused = None;
     }
 
-    /// Live member identities survive the transition from active widget to committed history.
-    pub(crate) fn sync_live_activity(
-        &mut self,
-        cells: &[Arc<dyn HistoryCell>],
-        ids: Vec<String>,
-    ) -> bool {
-        // Disclosure follows its activity into history instead of an unrelated next live tail.
-        if self.snapshot().is_none()
-            && let Position::Reading(anchor) = self.position
-            && anchor.key == EntryKey::Live
-            && let Some(index) = self.canonical_activity_index(cells, &self.disclosure.live_ids)
-            && let Some(cell) = cells.get(index)
-        {
-            self.position = Position::Reading(Anchor {
-                key: EntryKey::cell(cell),
-                index,
-                offset: 0,
-                row_bias: 0,
-            });
-        }
-        if self.disclosure.live_ids != ids {
-            self.live_key = None;
-        }
-        let expanded = self.disclosure.is_expanded(&ids);
-        if expanded {
-            self.disclosure.expanded.extend(ids.iter().cloned());
-        }
-        self.disclosure.live_ids = ids;
-        expanded
-    }
-
-    pub(super) fn activity_ids(&self, cells: &[Arc<dyn HistoryCell>], index: usize) -> Vec<String> {
-        cells.get(index).map_or_else(
-            || self.disclosure.live_ids.clone(),
-            |cell| cell.activity_ids(),
-        )
-    }
-
-    /// Retired live entries and replaced groups keep the identities of their displayed revision.
+    /// Replaced groups keep the identities of their displayed revision.
     pub(super) fn displayed_activity_ids(
         &self,
         cells: &[Arc<dyn HistoryCell>],
         index: usize,
     ) -> Arc<[String]> {
-        let key = cells.get(index).map_or(EntryKey::Live, EntryKey::cell);
+        let Some(cell) = cells.get(index) else {
+            return Arc::default();
+        };
+        let key = EntryKey::cell(cell);
         self.snapshot()
             .and_then(|snapshot| snapshot.activities.get(&key))
             .cloned()
-            .unwrap_or_else(|| self.activity_ids(cells, index).into())
+            .unwrap_or_else(|| cell.activity_ids().into())
     }
 
     pub(super) fn render_disclosure(
@@ -191,9 +143,8 @@ impl TranscriptView {
                     .iter()
                     .rev()
                     .find_map(|row| self.canonical_activity_index(cells, &row.activity_ids));
-                for index in visible.into_iter().chain((0..=cells.len()).rev()) {
-                    if !self.activity_ids(cells, index).is_empty()
-                        && self.focus_activity(cells, index)
+                for index in visible.into_iter().chain((0..cells.len()).rev()) {
+                    if !cells[index].activity_ids().is_empty() && self.focus_activity(cells, index)
                     {
                         break;
                     }
@@ -219,7 +170,7 @@ impl TranscriptView {
             ListAction::Cancel => self.disclosure.focused = None,
             ListAction::Accept => self.toggle_activity(cells, focused),
             ListAction::MoveLeft | ListAction::MoveRight => {
-                let ids = self.activity_ids(cells, focused);
+                let ids = cells[focused].activity_ids();
                 let expanded = self.disclosure.is_expanded(&ids)
                     || self.is_search_expanded(self.entry_key(cells, focused));
                 if expanded != (action == ListAction::MoveRight) {
@@ -235,10 +186,10 @@ impl TranscriptView {
                 let (mut range, backwards, steps) = match action {
                     ListAction::MoveUp => (0..focused, true, 1),
                     ListAction::PageUp => (0..focused, true, 5),
-                    ListAction::JumpTop => (0..cells.len() + 1, false, 1),
-                    ListAction::MoveDown => (focused + 1..cells.len() + 1, false, 1),
-                    ListAction::PageDown => (focused + 1..cells.len() + 1, false, 5),
-                    ListAction::JumpBottom => (0..cells.len() + 1, true, 1),
+                    ListAction::JumpTop => (0..cells.len(), false, 1),
+                    ListAction::MoveDown => (focused + 1..cells.len(), false, 1),
+                    ListAction::PageDown => (focused + 1..cells.len(), false, 5),
+                    ListAction::JumpBottom => (0..cells.len(), true, 1),
                     ListAction::MoveLeft
                     | ListAction::MoveRight
                     | ListAction::Accept
@@ -250,11 +201,11 @@ impl TranscriptView {
                         range
                             .by_ref()
                             .rev()
-                            .find(|index| !self.activity_ids(cells, *index).is_empty())
+                            .find(|index| !cells[*index].activity_ids().is_empty())
                     } else {
                         range
                             .by_ref()
-                            .find(|index| !self.activity_ids(cells, *index).is_empty())
+                            .find(|index| !cells[*index].activity_ids().is_empty())
                     };
                     let Some(index) = candidate else { break };
                     next = index;
@@ -286,21 +237,19 @@ impl TranscriptView {
         }
         // A visible immutable cell resolves directly; replaced groups fall back to member IDs.
         if let Some(row) = self.visible.iter().find(|row| {
-            row.index <= cells.len()
+            row.index < cells.len()
                 && row.activity_ids.iter().any(|id| ids.contains(id))
-                && cells.get(row.index).map_or(EntryKey::Live, EntryKey::cell) == row.key
-                && self
-                    .activity_ids(cells, row.index)
+                && EntryKey::cell(&cells[row.index]) == row.key
+                && cells[row.index]
+                    .activity_ids()
                     .iter()
                     .any(|id| ids.contains(id))
         }) {
             return Some(row.index);
         }
-        (0..=cells.len()).find(|index| {
-            self.activity_ids(cells, *index)
-                .iter()
-                .any(|id| ids.contains(id))
-        })
+        cells
+            .iter()
+            .position(|cell| cell.activity_ids().iter().any(|id| ids.contains(id)))
     }
 
     fn focus_activity(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize) -> bool {
@@ -310,7 +259,7 @@ impl TranscriptView {
         {
             return false;
         }
-        let ids = self.activity_ids(cells, index);
+        let ids = cells[index].activity_ids();
         let header_visible = self.visible.iter().any(|row| {
             row.layout.disclosure
                 && row.activity_ids.iter().any(|id| ids.contains(id))
@@ -324,7 +273,7 @@ impl TranscriptView {
     }
 
     fn toggle_activity(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize) {
-        let ids = self.activity_ids(cells, index);
+        let ids = cells[index].activity_ids();
         if ids.is_empty() {
             return;
         }
@@ -347,22 +296,21 @@ impl TranscriptView {
         } else {
             self.release_live_reading();
         }
-        // Source offsets only survive an unchanged cell. Regrouped/retired live entries resolve
-        // through their member IDs and anchor at their header, never a stale positional index.
+        // Regrouped cells resolve through member IDs and anchor at their header.
         let anchor = previous_top
             .and_then(|(key, top_ids, offset, row_bias)| {
                 let unchanged = cells.iter().position(|cell| EntryKey::cell(cell) == key);
                 let top = unchanged.or_else(|| self.canonical_activity_index(cells, &top_ids))?;
                 let preserve_offset = unchanged.is_some() && top != index;
                 Some(Anchor {
-                    key: cells.get(top).map_or(EntryKey::Live, EntryKey::cell),
+                    key: EntryKey::cell(&cells[top]),
                     index: top,
                     offset: if preserve_offset { offset } else { 0 },
                     row_bias: if preserve_offset { row_bias } else { 0 },
                 })
             })
             .unwrap_or(Anchor {
-                key: cells.get(index).map_or(EntryKey::Live, EntryKey::cell),
+                key: EntryKey::cell(&cells[index]),
                 index,
                 offset: 0,
                 row_bias: 0,
@@ -419,7 +367,6 @@ impl TranscriptView {
         Some(TranscriptFooter {
             text: text.into(),
             cursor_column: None,
-            is_interactive: true,
         })
     }
 }

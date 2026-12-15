@@ -87,25 +87,6 @@ async fn select_enter_closes_and_remapped_action_marks_in_the_inline_overlay() -
     enter.handle_event(&mut tui, TuiEvent::Key(KeyCode::Enter.into()))?;
     assert!(enter.is_done());
 
-    let mut ordinary = transcript_overlay(vec![Arc::new(history_cell::AgentMarkdownCell::new(
-        "copy me".to_string(),
-        std::path::Path::new("/"),
-    ))]);
-    ordinary.render(area, &mut Buffer::empty(area));
-    ordinary.browsing_footer = Some("browsing prompts".into());
-    assert!(
-        ordinary
-            .view
-            .begin_copy_mode(&ordinary.cells, /*guard*/ None)
-    );
-    ordinary.handle_event(&mut tui, TuiEvent::Key(KeyCode::Enter.into()))?;
-    if let Some((id, close_overlay)) = ordinary.pending_follow_close {
-        assert!(close_overlay);
-        ordinary.browsing_footer = None;
-        ordinary.finish_pending_copy(&(id, Ok(crate::clipboard_copy::CopyStatus::Confirmed)));
-    }
-    assert!(ordinary.is_done());
-
     Ok(())
 }
 

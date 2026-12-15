@@ -4,7 +4,6 @@ use super::*;
 use crate::transcript_view::TranscriptBookmark;
 
 pub(super) enum BrowsingOrigin {
-    Owned(TranscriptBookmark),
     Overlay(TranscriptBookmark),
     Inline,
 }
@@ -14,10 +13,7 @@ impl App {
     pub(crate) fn browsing_needs_history(&self) -> bool {
         self.backtrack.overlay_preview_active
             && matches!(self.backtrack.nth_user_message, 0 | usize::MAX)
-            && match &self.overlay {
-                Some(Overlay::Transcript(overlay)) => !overlay.has_active_interaction(),
-                _ => !self.transcript_view.has_active_interaction(),
-            }
+            && matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if !overlay.has_active_interaction())
     }
 
     pub(crate) fn cancel_primed_browsing_for_event(&mut self, event: &TuiEvent) {
@@ -40,15 +36,12 @@ impl App {
         }
     }
 
-    pub(super) fn remember_browsing_origin(&mut self, tui: &tui::Tui) {
+    pub(super) fn remember_browsing_origin(&mut self) {
         if self.backtrack.origin.is_some() {
             return;
         }
         self.backtrack.origin = Some(match &mut self.overlay {
             Some(Overlay::Transcript(overlay)) => BrowsingOrigin::Overlay(overlay.bookmark()),
-            _ if tui.is_owned_screen() => {
-                BrowsingOrigin::Owned(self.transcript_view.bookmark(&self.transcript_cells))
-            }
             _ => BrowsingOrigin::Inline,
         });
     }
@@ -57,9 +50,6 @@ impl App {
         let origin = self.backtrack.origin.take();
         self.reset_backtrack_state();
         match origin {
-            Some(BrowsingOrigin::Owned(bookmark)) => {
-                self.transcript_view.restore_bookmark(bookmark);
-            }
             Some(BrowsingOrigin::Overlay(bookmark)) => {
                 if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
                     overlay.restore_bookmark(bookmark);
@@ -75,22 +65,11 @@ impl App {
         let mode = self.chat_widget.history_render_mode();
         if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
             overlay.set_presentation(detailed, mode);
-        } else {
-            self.transcript_view.set_presentation(detailed, mode);
-            if let Some(index) =
-                nth_user_position(&self.transcript_cells, self.backtrack.nth_user_message)
-            {
-                self.transcript_view
-                    .jump_to_entry(&self.transcript_cells, index);
-            }
         }
         self.apply_backtrack_selection_internal(self.backtrack.nth_user_message);
     }
 
     pub(super) fn browsing_details(&self) -> bool {
-        match &self.overlay {
-            Some(Overlay::Transcript(overlay)) => overlay.is_detailed(),
-            _ => self.transcript_view.is_detailed(),
-        }
+        matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.is_detailed())
     }
 }

@@ -95,67 +95,54 @@ async fn inactive_thread_user_verification_replays_queued_request_once() -> Resu
 
 #[tokio::test]
 async fn side_toggle_surfaces_pending_verification_from_an_inactive_thread() -> Result<()> {
-    let check_return = async |hide: bool| -> Result<()> {
-        let (mut app, _events, _ops) = make_test_app_with_channels().await;
-        let mut app_server =
-            crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
-        let primary = app_server.start_thread(&app.config).await?;
-        let primary_thread_id = primary.session.thread_id;
-        app.enqueue_primary_thread_session(primary.session, primary.turns)
-            .await?;
-
-        let side_thread_id = ThreadId::new();
-        app.side_threads
-            .insert(side_thread_id, SideThreadState::new(primary_thread_id));
-        app.thread_event_channels.insert(
-            side_thread_id,
-            ThreadEventChannel::new_with_session(
-                /*capacity*/ 4,
-                test_thread_session(side_thread_id, test_path_buf("/tmp/side")),
-                Vec::new(),
-            ),
-        );
-        let mut tui = crate::tui::test_support::make_test_tui()?;
-        enable_side_retention(&mut app)?;
-        tui.set_owned_screen(/*owned*/ true)?;
-        app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
-            .await?;
-        assert_eq!(app.active_thread_id, Some(side_thread_id));
-
-        let agent_thread_id = ThreadId::new();
-        app.agent_navigation.upsert(
-            agent_thread_id,
-            Some("Verifier".to_string()),
-            Some("worker".to_string()),
-            /*is_closed*/ false,
-        );
-        app.enqueue_thread_request(
-            agent_thread_id,
-            user_verification_server_request(agent_thread_id, /*request_id*/ 17),
-        )
+    let (mut app, _events, _ops) = make_test_app_with_channels().await;
+    let mut app_server =
+        crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
+    let primary = app_server.start_thread(&app.config).await?;
+    let primary_thread_id = primary.session.thread_id;
+    app.enqueue_primary_thread_session(primary.session, primary.turns)
         .await?;
-        assert!(!app.chat_widget.has_active_view());
 
-        if hide {
-            app.hide_focused_side_pane(&mut tui, &mut app_server)
-                .await?;
-        } else {
-            app.toggle_side_conversation(&mut tui, &mut app_server)
-                .await?;
-        }
-        assert_eq!(app.active_thread_id, Some(primary_thread_id));
-        assert!(
-            app.chat_widget.has_active_view(),
-            "missing verification prompt after return (hide={hide})"
-        );
-        assert!(
-            render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Approve deployment?")
-        );
-        app_server.shutdown().await?;
-        Ok(())
-    };
-    Box::pin(check_return(/*hide*/ false)).await?;
-    Box::pin(check_return(/*hide*/ true)).await
+    let side_thread_id = ThreadId::new();
+    app.side_threads
+        .insert(side_thread_id, SideThreadState::new(primary_thread_id));
+    app.thread_event_channels.insert(
+        side_thread_id,
+        ThreadEventChannel::new_with_session(
+            /*capacity*/ 4,
+            test_thread_session(side_thread_id, test_path_buf("/tmp/side")),
+            Vec::new(),
+        ),
+    );
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
+        .await?;
+    assert_eq!(app.active_thread_id, Some(side_thread_id));
+
+    let agent_thread_id = ThreadId::new();
+    app.agent_navigation.upsert(
+        agent_thread_id,
+        Some("Verifier".to_string()),
+        Some("worker".to_string()),
+        /*is_closed*/ false,
+    );
+    app.enqueue_thread_request(
+        agent_thread_id,
+        user_verification_server_request(agent_thread_id, /*request_id*/ 17),
+    )
+    .await?;
+    assert!(!app.chat_widget.has_active_view());
+
+    app.toggle_side_conversation(&mut tui, &mut app_server)
+        .await?;
+    assert_eq!(app.active_thread_id, Some(primary_thread_id));
+    assert!(
+        app.chat_widget.has_active_view(),
+        "missing verification prompt after return"
+    );
+    assert!(render_bottom_popup(&app.chat_widget, /*width*/ 80).contains("Approve deployment?"));
+    app_server.shutdown().await?;
+    Ok(())
 }
 
 #[tokio::test]

@@ -628,7 +628,6 @@ async fn combined_model_picker_rejection_does_not_publish_or_keep_replaced_choic
     let mut messages = Vec::new();
     while let Ok(event) = events.try_recv() {
         assert!(!matches!(event, AppEvent::PersistModelSelection { .. }));
-        assert!(!matches!(event, AppEvent::FollowTranscript));
         if let AppEvent::InsertHistoryCell(cell) = event {
             messages.push(lines_to_single_string(
                 &cell.transcript_lines(/*width*/ 200),
@@ -688,10 +687,7 @@ async fn ultra_picker_confirms_offscreen_without_changing_displayed_thread() -> 
     );
     assert_eq!(std::fs::read_to_string(&config_path)?, original);
     while let Ok(event) = events.try_recv() {
-        assert!(!matches!(
-            event,
-            AppEvent::FollowTranscript | AppEvent::InsertHistoryCell(_)
-        ));
+        assert!(!matches!(event, AppEvent::InsertHistoryCell(_)));
     }
 
     app.store_active_thread_receiver().await;
@@ -721,10 +717,7 @@ async fn ultra_picker_confirms_offscreen_without_changing_displayed_thread() -> 
     assert_eq!(app.chat_widget.current_model(), other_model);
     assert_eq!(app.chat_widget.current_reasoning_effort(), other_effort);
     while let Ok(event) = events.try_recv() {
-        assert!(!matches!(
-            event,
-            AppEvent::FollowTranscript | AppEvent::InsertHistoryCell(_)
-        ));
+        assert!(!matches!(event, AppEvent::InsertHistoryCell(_)));
     }
     let persisted: toml::Value = toml::from_str(&std::fs::read_to_string(&config_path)?)?;
     assert_eq!(persisted["model"].as_str(), Some("gpt-5.6-terra"));
@@ -982,15 +975,11 @@ async fn combined_model_picker_confirms_displayed_and_offscreen_defaults() -> Re
     assert_eq!(persisted["model"].as_str(), Some("gpt-5.5"));
     assert_eq!(persisted["model_reasoning_effort"].as_str(), Some("low"));
     while let Ok(event) = events.try_recv() {
-        match event {
-            AppEvent::FollowTranscript => {
-                panic!("offscreen selection must not follow another thread")
-            }
-            AppEvent::InsertHistoryCell(cell) => assert!(
+        if let AppEvent::InsertHistoryCell(cell) = event {
+            assert!(
                 !lines_to_single_string(&cell.transcript_lines(/*width*/ 200))
                     .contains("Model changed to gpt-5.5")
-            ),
-            _ => {}
+            );
         }
     }
     server.shutdown().await?;

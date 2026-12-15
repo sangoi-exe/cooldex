@@ -26,8 +26,6 @@ const FOCUS_PROBE_INPUT: &str = "focus-palette-24527";
 mod external_editor;
 #[path = "gov_cloud_guidance_tests.rs"]
 mod gov_cloud_guidance;
-#[path = "tui_mode_picker_tests.rs"]
-mod tui_mode_picker;
 
 #[test]
 fn focus_gained_with_unanswered_palette_queries_preserves_immediate_input() -> Result<()> {
@@ -161,72 +159,22 @@ async fn interactive_startup_honors_codex_home_symlink_opt_out() -> Result<()> {
     );
 }
 
+// Merge-safety anchor: exercise default startup without disabling temporary alternate screens.
 #[test]
-fn default_owned_screen_entry_paints_before_sync_ends_and_exit_clears_inline_draft() -> Result<()> {
+fn default_startup_uses_terminal_scrollback_and_drains_exit_reports() -> Result<()> {
     let repo_root = codex_utils_cargo_bin::repo_root()?;
     let codex_home = tempfile::tempdir()?;
     write_test_config(codex_home.path(), &repo_root)?;
     let mut terminal = PtyCodex::start(&repo_root, codex_home, &["--no-daemon"])?;
     terminal.wait_for_startup()?;
-    let deadline = Instant::now() + STARTUP_TIMEOUT;
-    while !terminal.parser.screen().alternate_screen() && Instant::now() < deadline {
-        terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
-        terminal.answer_startup_queries()?;
-        terminal.ensure_running()?;
-    }
-    ensure!(
-        terminal.parser.screen().alternate_screen(),
-        "owned screen did not open"
-    );
     terminal.wait_for_screen("GPT-5.6-Terra")?;
     ensure!(
-        terminal.parser.screen().alternate_screen(),
-        "fullscreen did not survive application startup"
+        !contains_bytes(&terminal.output, b"\x1b[?1049h"),
+        "default startup entered the alternate screen"
     );
-    let enter_alt = b"\x1b[?1049h";
-    let begin_sync = b"\x1b[?2026h";
-    let end_sync = b"\x1b[?2026l";
-    let entry = terminal
-        .output
-        .windows(enter_alt.len())
-        .position(|bytes| bytes == enter_alt)
-        .context("missing owned-screen entry")?;
-    let begin = terminal.output[..entry]
-        .windows(begin_sync.len())
-        .rposition(|bytes| bytes == begin_sync)
-        .context("missing synchronized update before owned-screen entry")?;
-    ensure!(
-        !terminal.output[begin..entry]
-            .windows(end_sync.len())
-            .any(|bytes| bytes == end_sync),
-        "owned-screen entry happened outside a synchronized update"
-    );
-    let end = entry
-        + terminal.output[entry..]
-            .windows(end_sync.len())
-            .position(|bytes| bytes == end_sync)
-            .context("missing synchronized update end after owned-screen entry")?;
-    let (rows, cols) = terminal.parser.screen().size();
-    let mut first_frame = vt100::Parser::new(rows, cols, /*scrollback_len*/ 0);
-    first_frame.process(&terminal.output[..end]);
-    let first_contents = first_frame.screen().contents();
-    ensure!(
-        first_contents.contains("OpenAI Codex")
-            && first_contents.contains("Ask Codex to do anything"),
-        "owned-screen synchronization ended before its first complete loading frame:\n{first_contents}"
-    );
-    let composer_row = first_contents
-        .lines()
-        .position(|line| line.contains("Ask Codex to do anything"))
-        .context("missing composer in first owned-screen frame")?;
     assert_eq!(
-        (
-            first_contents.matches("Ask Codex to do anything").count(),
-            first_frame.screen().cursor_position(),
-            first_frame.screen().hide_cursor(),
-        ),
-        (1, (u16::try_from(composer_row)?, 2), false),
-        "first owned-screen frame must contain one composer with its visible cursor"
+        terminal.parser.screen().mouse_protocol_mode(),
+        vt100::MouseProtocolMode::None
     );
     let exit_start = terminal.output.len();
     terminal.write_input(b"\x1b[99;5u")?;
@@ -247,12 +195,12 @@ fn default_owned_screen_entry_paints_before_sync_ends_and_exit_clears_inline_dra
     loop {
         terminal.read_output(Duration::from_millis(/*millis*/ 50))?;
         if let Some(status) = terminal.child.try_wait()? {
-            ensure!(status.success(), "owned screen exited with {status}");
+            ensure!(status.success(), "TUI exited with {status}");
             break;
         }
         ensure!(
             Instant::now() < deadline,
-            "owned screen did not exit; screen:\n{}",
+            "TUI did not exit; screen:\n{}",
             terminal.screen_contents()
         );
     }
@@ -263,34 +211,6 @@ fn default_owned_screen_entry_paints_before_sync_ends_and_exit_clears_inline_dra
     ensure!(
         !terminal.parser.screen().alternate_screen(),
         "alternate screen was not restored"
-    );
-    ensure!(
-        !terminal
-            .screen_contents()
-            .contains("Ask Codex to do anything"),
-        "owned-screen exit left the inline composer visible"
-    );
-    Ok(())
-}
-
-#[test]
-fn fullscreen_transcript_can_opt_out_to_terminal_scrollback() -> Result<()> {
-    let repo_root = codex_utils_cargo_bin::repo_root()?;
-    let codex_home = tempfile::tempdir()?;
-    write_test_config(codex_home.path(), &repo_root)?;
-    let mut terminal = PtyCodex::start(
-        &repo_root,
-        codex_home,
-        &["--no-daemon", "-c", "tui.fullscreen_transcript=false"],
-    )?;
-    terminal.wait_for_startup()?;
-    terminal.wait_for_screen("GPT-5.6-Terra")?;
-    ensure!(
-        !terminal
-            .output
-            .windows(b"\x1b[?1049h".len())
-            .any(|bytes| bytes == b"\x1b[?1049h"),
-        "fullscreen opt-out entered the alternate screen"
     );
     Ok(())
 }

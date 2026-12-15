@@ -144,7 +144,6 @@ async fn prompt_edit_adopts_newer_surviving_checkpoint_seed() -> Result<()> {
     let c2 = checkpoint(checkpoints[1].1);
 
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
     app.local_settings.tui.resume_from_last_compaction = true;
     let latest = server
@@ -294,7 +293,6 @@ async fn prompt_edit_same_checkpoint_preserves_fork_lineage_and_pages_survivors(
     )
     .await?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
     app.local_settings.tui.resume_from_last_compaction = true;
     server
@@ -448,7 +446,6 @@ async fn prompt_edit_bounded_regular_fork_keeps_older_inputs_unloaded() -> Resul
     )
     .await?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
     server
         .resume_thread(

@@ -369,14 +369,11 @@ pub(super) async fn run_main_inner(
             ));
         }
     }
+    // Merge-safety anchor: apply terminal restrictions to overlays without switching the startup draft away from scrollback.
     screen.use_alt_screen = determine_alt_screen_mode(
         cli.no_alt_screen,
         local_settings.tui.alternate_screen,
         initialized_terminal.terminal_app_over_ssh,
-    );
-    screen.transcript_mode = crate::transcript_mode::TranscriptMode::resolve(
-        screen.transcript_mode.is_owned(),
-        screen.use_alt_screen,
     );
     let mut startup_draft = startup_draft::StartupDraft::new(
         initialized_terminal,

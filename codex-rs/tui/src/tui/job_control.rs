@@ -185,7 +185,6 @@ impl PreparedResumeAction {
         self,
         terminal: &mut Terminal,
         screen_size: Size,
-        owned: bool,
         capture_mouse: bool,
     ) -> Result<()> {
         match self {
@@ -193,10 +192,8 @@ impl PreparedResumeAction {
                 terminal.set_viewport_area(area);
             }
             PreparedResumeAction::RestoreAltScreen => {
+                // Merge-safety anchor: restore the temporary overlay's input policy, not a session-wide capture.
                 super::ALTERNATE_SCREEN.enter(terminal.backend_mut(), capture_mouse)?;
-                if owned {
-                    terminal.hide_cursor()?;
-                }
                 terminal.set_viewport_area(Rect::from(screen_size));
                 terminal.clear()?;
             }

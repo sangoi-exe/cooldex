@@ -6,7 +6,6 @@ use codex_config::types::CopyOnSelect;
 use codex_config::types::NotificationCondition;
 use codex_config::types::Notifications;
 use codex_config::types::ResumeCwdMode;
-use codex_config::types::RightClickPaste;
 use codex_config::types::SessionPickerViewMode;
 use codex_config::types::Tui;
 
@@ -31,7 +30,6 @@ pub(crate) enum ConfigPreference {
     },
     CopyOnSelect(CopyOnSelect),
     NotificationCondition(NotificationCondition),
-    RightClickPaste(RightClickPaste),
     SessionPickerLayout(SessionPickerViewMode),
     ResumeDirectory(Option<ResumeCwdMode>),
 }
@@ -52,14 +50,6 @@ impl ConfigPreference {
                 segments: vec!["tui".to_string(), "notification_condition".to_string()],
                 value: toml_edit::value(condition.to_string()),
             },
-            Self::RightClickPaste(mode) => ConfigEdit::SetPath {
-                segments: vec!["tui".to_string(), "right_click_paste".to_string()],
-                value: toml_edit::value(match mode {
-                    RightClickPaste::Auto => "auto",
-                    RightClickPaste::On => "on",
-                    RightClickPaste::Off => "off",
-                }),
-            },
             Self::SessionPickerLayout(mode) => session_picker_view_edit(mode),
             Self::ResumeDirectory(None) => ConfigEdit::ClearPath {
                 segments: vec!["tui".to_string(), "resume_cwd".to_string()],
@@ -79,7 +69,6 @@ impl ConfigPreference {
             Self::NotificationCondition(_) => {
                 target.notification_settings.condition = source.notification_settings.condition;
             }
-            Self::RightClickPaste(_) => target.right_click_paste = source.right_click_paste,
             Self::SessionPickerLayout(_) => {
                 target.session_picker_view = source.session_picker_view;
             }

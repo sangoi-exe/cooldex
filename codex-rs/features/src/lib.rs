@@ -107,7 +107,8 @@ pub enum Feature {
     CliDaybreak,
     /// Restrict CLI resume of attributed local threads to their creator.
     CliResumeAccountCheck,
-    /// Removed no-op; use `tui.fullscreen_transcript` instead.
+    // Merge-safety anchor: neither a replacement transcript setting nor a workspace feature selects the main screen.
+    /// Removed transcript experiment; ignored when configured.
     TranscriptV2,
     // Stable.
     /// Enable the default shell tool.
@@ -125,8 +126,6 @@ pub enum Feature {
     DaemonAutoStart,
     /// Allow the TUI to discover and select among multiple conversation backends.
     TuiMultiBackend,
-    /// Enable workspace behavior for side conversations in the owned TUI.
-    TuiWorkspace,
     /// Render the configured status line through the experimental TUI Extensions renderer.
     TuiExtensionsStatusLine,
     /// Enable negotiated zstd compression for app-server WebSocket and UDS connections.
@@ -842,7 +841,7 @@ fn legacy_usage_notice(alias: &str, feature: Feature) -> (String, Option<String>
         ),
         Feature::TranscriptV2 => (
             "`[features].transcript_v2` is deprecated and ignored.".to_string(),
-            Some("Use `[tui].fullscreen_transcript` in config.toml instead.".to_string()),
+            None,
         ),
         Feature::WebSearchRequest | Feature::WebSearchCached => {
             let label = match alias {
@@ -1119,12 +1118,6 @@ pub const FEATURES: &[FeatureSpec] = &[
         key: "daemon_auto_start",
         stage: Stage::Removed,
         default_enabled: true,
-    },
-    FeatureSpec {
-        id: Feature::TuiWorkspace,
-        key: "tui_workspace",
-        stage: Stage::UnderDevelopment,
-        default_enabled: false,
     },
     FeatureSpec {
         id: Feature::TuiMultiBackend,

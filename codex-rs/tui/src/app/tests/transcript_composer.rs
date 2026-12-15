@@ -1,6 +1,6 @@
 //! Regression coverage for transcript viewer input, prompt selection, and restoration.
 //!
-//! The default-off feature must leave the existing viewer and its draft intact.
+//! The temporary viewer must preserve the inline draft.
 //! Analytics also preserves the composer and stays separate from transcript backtracking.
 
 use super::*;
@@ -10,21 +10,6 @@ use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
-
-pub(super) fn buffer_text(buffer: &ratatui::buffer::Buffer) -> String {
-    buffer
-        .content()
-        .chunks(usize::from(buffer.area.width))
-        .map(|row| {
-            row.iter()
-                .map(ratatui::buffer::Cell::symbol)
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-}
 
 async fn press_key(
     app: &mut App,
@@ -219,7 +204,7 @@ async fn analytics_keeps_queued_and_late_startup_history_out_of_the_overlay() ->
 }
 
 #[tokio::test]
-async fn transcript_flag_off_preserves_viewer_and_backtracking() -> Result<()> {
+async fn transcript_overlay_preserves_viewer_and_backtracking() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let keymap_config = toml::from_str("[composer]\nsubmit = [\"ctrl-x enter\"]")?;
     app.keymap =
@@ -270,7 +255,7 @@ async fn transcript_flag_off_preserves_viewer_and_backtracking() -> Result<()> {
         panic!("viewer closed")
     };
     overlay.render(area, &mut buffer);
-    insta::assert_snapshot!("transcript_flag_off_viewer", buffer_text(&buffer));
+    insta::assert_snapshot!("transcript_overlay_viewer", buffer_text(&buffer));
     for (key, selected) in [
         (KeyCode::Esc, 1),
         (KeyCode::Left, 0),

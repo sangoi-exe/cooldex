@@ -5,13 +5,38 @@
 //! inserted text or placeholder leave the cursor in the next Markdown block, including in embedded
 //! answer fields.
 //! Provisional startup input, search queries, and shell input remain literal.
-//! Paste classification and insertion share one textarea edit target, including selection replacement.
+//! Paste classification and insertion share one textarea edit target.
 
 use super::*;
 use crate::bottom_pane::paste_burst::FlushResult;
 use crate::bottom_pane::textarea::EditTarget;
 
+/// The input that will receive clipboard text, independent of a search preview.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ClipboardPasteTarget {
+    Draft(String, EditTarget),
+    HistorySearch(String),
+    VimSearch(String, EditTarget),
+}
+
 impl ChatComposer {
+    // Merge-safety anchor: keyboard fallback targets the active search or draft, including its insertion position.
+    pub(crate) fn clipboard_paste_target(&self) -> Option<ClipboardPasteTarget> {
+        if !self.draft.input_enabled || self.blocks_direct_input {
+            return None;
+        }
+        Some(if let Some(search) = &self.history_search {
+            ClipboardPasteTarget::HistorySearch(search.query.clone())
+        } else if let Some(search) = self.draft.textarea.vim_query() {
+            ClipboardPasteTarget::VimSearch(
+                search.editor.text().to_string(),
+                search.editor.edit_target(),
+            )
+        } else {
+            ClipboardPasteTarget::Draft(self.current_text(), self.draft.textarea.edit_target())
+        })
+    }
+
     pub(crate) fn insert_str(&mut self, text: &str) {
         self.insert_str_at_target(self.draft.textarea.edit_target(), text);
     }
@@ -21,14 +46,8 @@ impl ChatComposer {
             self.dismiss_sparkle();
         }
         let started_vim_edit = self.begin_direct_vim_edit();
-        let elements_before = target
-            .replaces_text()
-            .then(|| self.draft.textarea.element_payloads());
         let inserts_shell_prefix = target.start() == 0 && text.starts_with('!');
         self.draft.textarea.insert_str_at_target(target, text);
-        if let Some(elements_before) = elements_before {
-            self.reconcile_deleted_elements(elements_before);
-        }
         if inserts_shell_prefix {
             self.sync_bash_mode_from_text();
         }
@@ -50,15 +69,7 @@ impl ChatComposer {
         match pending {
             FlushResult::Typed(ch) if self.draft.textarea.is_vim_replace_mode() => {
                 textarea.set_cursor(snapshot.cursor);
-                if let Some(selection) = self.draft.textarea.mouse_selection_range() {
-                    let offset = usize::from(self.draft.is_bash_mode);
-                    textarea.replace_range(
-                        selection.start + offset..selection.end + offset,
-                        &ch.to_string(),
-                    );
-                } else {
-                    textarea.replace_vim_text(&ch.to_string());
-                }
+                textarea.replace_vim_text(&ch.to_string());
             }
             FlushResult::Typed(ch) => textarea.insert_str_at(snapshot.cursor, &ch.to_string()),
             FlushResult::Paste(pasted) => textarea.insert_str_at(snapshot.cursor, &pasted),
@@ -165,7 +176,6 @@ impl ChatComposer {
             query.editor.insert_str(&pasted);
             return true;
         }
-        self.draft.textarea_state.get_mut().follow_cursor();
         let started_vim_edit = self.begin_direct_vim_edit();
         let elements_before = self.draft.textarea.element_payloads();
         let target = self.draft.textarea.edit_target();

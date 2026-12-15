@@ -203,7 +203,6 @@ impl ChatWidget {
             self.add_error_message(format!("Preset {slot}: {reason}"));
             return;
         }
-        self.app_event_tx.send(AppEvent::FollowTranscript);
         self.queue_user_message_with_options(
             dial.input.into(),
             QueuedInputAction::ParseSlash,

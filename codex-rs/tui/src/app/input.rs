@@ -12,12 +12,8 @@ use crate::keymap::keymap_action_ids;
 mod select_mode;
 
 impl App {
-    pub(super) fn should_recover_vim_insert_escape(
-        &self,
-        tui: &tui::Tui,
-        key_event: KeyEvent,
-    ) -> bool {
-        let active_contexts = self.key_chord_contexts(tui);
+    pub(super) fn should_recover_vim_insert_escape(&self, key_event: KeyEvent) -> bool {
+        let active_contexts = self.active_keymap_contexts();
         let rename_active = self
             .chat_widget
             .selected_index_for_active_view(AGENTS_OVERVIEW_VIEW_ID)
@@ -39,7 +35,6 @@ impl App {
         cfg!(unix)
             && !self.enhanced_keys_supported
             && self.overlay.is_none()
-            && !self.transcript_view.is_search_editing()
             && insert_escape
             && matches!(key_event.code, KeyCode::Char(_))
             && matches!(key_event.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -89,14 +84,13 @@ impl App {
         // consumes it.
         self.chat_widget
             .observe_config_editor_transition_key_event(key_event);
-        self.transcript_view.set_keymap_bindings(&self.keymap);
         if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
             overlay.set_keymap_bindings(&self.keymap);
         }
         if self.overlay.is_none() && self.chat_widget.handle_quick_dial_menu(key_event) {
             return None;
         }
-        let contexts = self.key_chord_contexts(tui);
+        let contexts = self.active_keymap_contexts();
         // Merge-safety anchor: image-paste dispatch and help use these same effective chord contexts.
         self.chat_widget.set_image_paste_contexts(contexts);
         // Merge-safety anchor: an active form's physical keys precede both configurable chords and global shortcuts.
@@ -135,53 +129,11 @@ impl App {
             self.cancel_pending_key_chord();
             return Some(key_event);
         }
-        let select_mode_chord = self.select_mode_owns_chord(tui, key_event);
-        if (matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.owns_interaction_key(key_event))
-            || (tui.is_owned_screen()
-                && self.overlay.is_none()
-                && self.chat_widget.no_modal_or_popup_active()
-                && self.transcript_view.owns_interaction_key(key_event)
-                && (self.transcript_view.has_active_interaction()
-                    || self.backtrack.overlay_preview_active
-                    || crate::transcript_view::JumpTarget::from_key(key_event).is_none())))
-            && !select_mode_chord
+        if matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.owns_interaction_key(key_event))
+            && !self.select_mode_owns_chord(key_event)
         {
-            let close = tui.is_owned_screen()
-                && self.overlay.is_none()
-                && self.transcript_view.is_detailed()
-                && !self.transcript_view.has_active_interaction()
-                && !self.backtrack.overlay_preview_active;
-            let allowed = |action: crate::keymap::KeymapActionId| {
-                (close
-                    && action.context == crate::keymap::KeymapContext::Pager
-                    && action.action == "close_transcript")
-                    || (action.is_side_pane() && contexts.contains_action(action))
-            };
-            let chord = match self.key_chord_matcher.clone().advance(
-                key_event,
-                &self.keymap.chords,
-                contexts,
-            ) {
-                crate::keymap::KeyChordMatch::Completed(event) => {
-                    self.keymap.chords.bindings.iter().any(|binding| {
-                        allowed(binding.action)
-                            && crate::keymap::dispatch_event(binding.action) == Some(event)
-                    })
-                }
-                crate::keymap::KeyChordMatch::Pending(prefix) => self
-                    .keymap
-                    .chords
-                    .bindings
-                    .iter()
-                    .any(|binding| binding.chord.prefix == prefix && allowed(binding.action)),
-                crate::keymap::KeyChordMatch::PassThrough
-                | crate::keymap::KeyChordMatch::Cancelled
-                | crate::keymap::KeyChordMatch::Ignored => false,
-            };
-            if !chord {
-                self.cancel_pending_key_chord();
-                return Some(key_event);
-            }
+            self.cancel_pending_key_chord();
+            return Some(key_event);
         }
         let was_pending = self.key_chord_matcher.is_pending();
         if !was_pending
@@ -246,11 +198,11 @@ impl App {
         }
     }
 
-    pub(super) fn expire_pending_key_chord(&mut self, tui: &tui::Tui) {
+    pub(super) fn expire_pending_key_chord(&mut self) {
         if self.chat_widget.take_key_chord_reset() {
             self.cancel_pending_key_chord();
         }
-        let contexts = self.key_chord_contexts(tui);
+        let contexts = self.active_keymap_contexts();
         self.chat_widget.set_image_paste_contexts(contexts);
         if self.key_chord_matcher.expire(contexts) {
             self.set_key_chord_hint_override(/*items*/ None);
@@ -274,19 +226,6 @@ impl App {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .key_chord_hint = items.clone();
         self.chat_widget.set_footer_hint_override(items);
-    }
-
-    fn key_chord_contexts(&self, tui: &tui::Tui) -> crate::keymap::KeymapContextSet {
-        let contexts = self.active_keymap_contexts();
-        if !self.main_composer_shortcut_available(tui) {
-            return contexts;
-        }
-        let contexts = contexts.with_main_composer_focus();
-        if self.side_pane_switch_available() {
-            contexts.with_side_pane()
-        } else {
-            contexts
-        }
     }
 
     pub(super) fn active_keymap_contexts(&self) -> crate::keymap::KeymapContextSet {
@@ -323,31 +262,13 @@ impl App {
                 contexts
             };
         }
-        if self.transcript_view.is_search_editing() && self.chat_widget.no_modal_or_popup_active() {
-            return KeymapContextSet::new(KeymapContext::Editor);
-        }
-        if self.transcript_view.is_select_mode() && self.chat_widget.no_modal_or_popup_active() {
-            return KeymapContextSet::transcript();
-        }
-        if self.transcript_view.is_activity_focused() && self.chat_widget.no_modal_or_popup_active()
-        {
-            return KeymapContextSet::activity();
-        }
-        if self.backtrack.overlay_preview_active && self.chat_widget.no_modal_or_popup_active() {
-            return KeymapContextSet::browsing();
-        }
         let voice_available = self.chat_widget.realtime_microphone_shortcut_available()
             || self.voice_owner_thread_id().is_some();
         let contexts = self.chat_widget.keymap_contexts();
-        let contexts = if self.chat_widget.no_modal_or_popup_active() {
+        if self.chat_widget.no_modal_or_popup_active() {
             let contexts = contexts
                 .with(KeymapContext::Global)
                 .with(KeymapContext::Chat);
-            let contexts = if self.transcript_view.is_detailed() {
-                contexts.with_transcript_close()
-            } else {
-                contexts
-            };
             if voice_available {
                 contexts.with(KeymapContext::Voice)
             } else {
@@ -355,15 +276,10 @@ impl App {
             }
         } else {
             contexts
-        };
-        contexts
+        }
     }
 
     pub(super) async fn launch_external_editor(&mut self, tui: &mut tui::Tui) {
-        self.chat_widget
-            .empty_state_animation
-            .borrow_mut()
-            .pause_clock();
         let editor_cmd = match external_editor::resolve_editor_command() {
             Ok(cmd) => cmd,
             Err(external_editor::EditorError::MissingEditor) => {
@@ -420,10 +336,6 @@ impl App {
 
     pub(super) fn request_external_editor_launch(&mut self, tui: &mut tui::Tui) {
         self.chat_widget
-            .empty_state_animation
-            .borrow_mut()
-            .pause_clock();
-        self.chat_widget
             .set_external_editor_state(ExternalEditorState::Requested);
         self.chat_widget.set_footer_hint_override(Some(vec![(
             EXTERNAL_EDITOR_HINT.to_string(),
@@ -449,14 +361,6 @@ impl App {
             self.chat_widget.set_raw_output_mode_and_notify(enabled);
         } else {
             self.chat_widget.set_raw_output_mode(enabled);
-        }
-        if tui.is_owned_screen() {
-            self.transcript_view.set_presentation(
-                self.transcript_view.is_detailed(),
-                self.chat_widget.history_render_mode(),
-            );
-            tui.frame_requester().schedule_frame();
-            return;
         }
         if self.overlay.is_some() {
             self.schedule_immediate_resize_reflow(tui);

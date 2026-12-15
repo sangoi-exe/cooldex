@@ -202,13 +202,10 @@ fn incremental_raw_render_preserves_blank_lines() {
 }
 
 #[test]
-fn compact_list_spacing_keeps_incremental_and_full_renders_aligned() {
-    use crate::markdown_render::ListSpacing;
-
+fn mixed_lists_keep_incremental_and_full_renders_aligned_across_widths() {
     let cwd = test_cwd();
     for mode in [HistoryRenderMode::Rich, HistoryRenderMode::Raw] {
         let mut render = StreamingRender::new();
-        render.list_spacing = ListSpacing::Compact;
         let mut source = String::new();
         for chunk in [
             "- Short\n",
@@ -221,13 +218,12 @@ fn compact_list_spacing_keeps_incremental_and_full_renders_aligned() {
             append(&mut render, &mut source, chunk, Some(24), &cwd, mode);
             assert_eq!(
                 render.lines,
-                super::render_source_with_list_spacing(
+                render_source(
                     &source,
                     Some(24),
                     &cwd,
                     mode,
                     /*inline_visualization_context*/ None,
-                    ListSpacing::Compact,
                 )
             );
         }
@@ -241,13 +237,12 @@ fn compact_list_spacing_keeps_incremental_and_full_renders_aligned() {
             );
             assert_eq!(
                 render.lines,
-                super::render_source_with_list_spacing(
+                render_source(
                     &source,
                     Some(width),
                     &cwd,
                     mode,
                     /*inline_visualization_context*/ None,
-                    ListSpacing::Compact,
                 )
             );
         }

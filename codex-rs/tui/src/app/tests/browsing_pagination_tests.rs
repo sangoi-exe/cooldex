@@ -1,6 +1,7 @@
 //! Prompt browsing pages past a partial answer without losing its selection or exit origin.
 
 use super::pagination_completion_tests::completed_history_app;
+use super::pagination_completion_tests::transcript_overlay;
 use super::session_lifecycle_requests::start_recording_app_server;
 use super::*;
 use crate::history_cell::PlainHistoryCell;
@@ -27,7 +28,7 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
             )
             .await?;
         // A transport page may begin inside the preceding answer, well before its first prompt.
-        app.transcript_cells = (0..30)
+        app.transcript_cells = (0..60)
             .map(|index| {
                 Arc::new(PlainHistoryCell::new(vec![
                     format!("Earlier answer fragment {index}").into(),
@@ -47,11 +48,7 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
         app.scrollback_has_older_history = app_server.has_older_history(thread_id);
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         app.app_event_tx = crate::app_event_sender::AppEventSender::new(event_tx);
-        app.transcript_view.history = TranscriptHistoryState::Partial;
         let mut tui = crate::tui::test_support::make_test_tui()?;
-        tui.set_owned_screen(/*owned*/ true)?;
-        let size = tui.terminal.size()?;
-        app.render_owned_transcript(&mut tui, size)?;
         for _ in 0..2 {
             app.handle_tui_event(
                 &mut tui,
@@ -67,11 +64,11 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
             ),
             (true, 0)
         );
-        assert!(!app.transcript_view.needs_history(&app.transcript_cells));
         app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
             .await?;
+        assert!(!transcript_overlay(&mut app).needs_history());
         assert_eq!(
-            app.transcript_view.history,
+            transcript_overlay(&mut app).history_state(),
             TranscriptHistoryState::LoadingOlder
         );
         let first_event = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), event_rx.recv())
@@ -113,18 +110,17 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
             Ok(first_page),
         )
         .await?;
+        if !cancel_before_completion {
+            app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+                .await?;
+        }
         assert_eq!(
             app_server.is_older_history_page_pending(thread_id, &next_cursor),
             !cancel_before_completion
         );
         if cancel_before_completion {
-            assert_eq!(
-                (
-                    app.backtrack.overlay_preview_active,
-                    app.transcript_view.is_following()
-                ),
-                (false, true)
-            );
+            assert!(!app.backtrack.overlay_preview_active);
+            assert!(app.overlay.is_none());
         } else {
             let final_event =
                 tokio::time::timeout(Duration::from_secs(/*secs*/ 5), event_rx.recv())
@@ -132,7 +128,10 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
                     .expect("older prompt completion");
             Box::pin(app.handle_event(&mut tui, &mut app_server, final_event)).await?;
             assert_eq!(
-                (app.backtrack.nth_user_message, app.transcript_view.history),
+                (
+                    app.backtrack.nth_user_message,
+                    transcript_overlay(&mut app).history_state()
+                ),
                 (2, TranscriptHistoryState::Complete)
             );
             for (code, selected) in [(KeyCode::Left, 1), (KeyCode::Char('h'), 0)] {
@@ -140,7 +139,8 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
                     .await?;
                 assert_eq!(app.backtrack.nth_user_message, selected);
             }
-            app.render_owned_transcript(&mut tui, size)?;
+            app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+                .await?;
             let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
             let text = buffer
                 .content()
@@ -149,7 +149,6 @@ async fn browsing_loads_before_the_oldest_prompt_after_a_partial_answer() -> Res
                 .collect::<String>();
             assert!(text.contains("Oldest prompt"), "{text}");
         }
-        tui.set_owned_screen(/*owned*/ false)?;
         app_server.shutdown().await?;
         proxy.await??;
     }

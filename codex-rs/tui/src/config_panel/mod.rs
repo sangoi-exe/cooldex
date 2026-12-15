@@ -12,7 +12,6 @@ pub(crate) use render::effects;
 pub(crate) use render::effects_with_toggle_states;
 pub(crate) use render::notification_condition;
 pub(crate) use render::resume_directory;
-pub(crate) use render::right_click_paste;
 pub(crate) use render::session_picker_layout;
 pub(crate) use toggle::ConfigPreference;
 pub(crate) use toggle::ConfigToggle;
@@ -28,13 +27,10 @@ use crate::keymap::ListKeymap;
 use codex_config::types::CopyOnSelect;
 use codex_config::types::NotificationCondition;
 use codex_config::types::Notifications;
-use codex_config::types::RightClickPaste;
 use codex_config::types::Tui;
 use std::sync::Arc;
 use std::sync::Mutex;
 use std::time::Instant;
-
-const RIGHT_CLICK_PASTE_DESCRIPTION: &str = "Paste when nothing is selected, with Auto following platform defaults and On also enabling macOS";
 
 pub(crate) struct ConfigPanelUpdate {
     pub(crate) tui: Tui,
@@ -61,7 +57,6 @@ pub(crate) enum ConfigEditor {
     SessionPickerLayout,
     ResumeDirectory,
     CopyOnSelect,
-    RightClickPaste,
     NotificationCondition,
 }
 
@@ -75,7 +70,6 @@ pub(crate) enum ResumeCurrentAvailability {
 #[derive(Clone, Copy)]
 pub(crate) struct ConfigPanelStatus {
     pub(crate) copy_on_select: bool,
-    pub(crate) right_click_paste: Result<bool, &'static str>,
     pub(crate) custom_notification_filters: bool,
 }
 
@@ -158,20 +152,6 @@ impl ConfigEditor {
                 CopyOnSelect::Always => "On".to_string(),
                 CopyOnSelect::Never => "Off".to_string(),
             },
-            Self::RightClickPaste => {
-                let preference = match tui.right_click_paste {
-                    RightClickPaste::Auto => "Auto",
-                    RightClickPaste::On => "On",
-                    RightClickPaste::Off => "Off",
-                };
-                match status.right_click_paste {
-                    Ok(enabled) if tui.right_click_paste == RightClickPaste::Auto => {
-                        format!("Auto · {}", if enabled { "On" } else { "Off" })
-                    }
-                    Ok(_) => preference.to_string(),
-                    Err(_) => format!("{preference} · Unavailable"),
-                }
-            }
             Self::NotificationCondition => match tui.notification_settings.condition {
                 NotificationCondition::Unfocused => "Unfocused",
                 NotificationCondition::Always => "Always",
@@ -425,16 +405,6 @@ fn settings(tui: &Tui, status: ConfigPanelStatus) -> Vec<ConfigSetting> {
                 dependency_met: status.copy_on_select,
                 unavailable_reason: "Turn on Copy on select to deselect after copying",
             },
-        },
-        ConfigSetting {
-            section: ConfigSection::TextSelection,
-            label: "Right-click paste",
-            description: status
-                .right_click_paste
-                .err()
-                .unwrap_or(RIGHT_CLICK_PASTE_DESCRIPTION),
-            keywords: "clipboard mouse paste automatic",
-            value: ConfigEditor::RightClickPaste.value(tui, status),
         },
     ]
 }

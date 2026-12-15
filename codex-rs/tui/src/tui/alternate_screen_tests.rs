@@ -16,47 +16,6 @@ struct KeyboardScreens {
     alternate_scroll: bool,
 }
 
-#[test]
-fn mouse_policy_applies_to_fullscreen_and_overlays() {
-    for owned in [false, true] {
-        let screen = AlternateScreen::default();
-        let mut output = Vec::new();
-        let mut terminal = vt100::Parser::new(
-            /*rows*/ 24, /*cols*/ 80, /*scrollback_len*/ 0,
-        );
-        let mut input = MouseCapture::Inherit;
-        screen
-            .enter(&mut output, input.captures_mouse(owned))
-            .unwrap();
-        for next in [
-            MouseCapture::Enabled,
-            MouseCapture::Inherit,
-            MouseCapture::Disabled,
-        ] {
-            input.apply(&screen, &mut output, next, owned).unwrap();
-            terminal.process(&std::mem::take(&mut output));
-            let capture = match next {
-                MouseCapture::Inherit => owned,
-                MouseCapture::Enabled => true,
-                MouseCapture::Disabled => false,
-            };
-            let expected = if capture {
-                vt100::MouseProtocolMode::AnyMotion
-            } else {
-                vt100::MouseProtocolMode::None
-            };
-            assert_eq!(
-                (
-                    terminal.screen().alternate_screen(),
-                    terminal.screen().mouse_protocol_mode()
-                ),
-                (true, expected),
-            );
-        }
-        screen.leave(&mut output).unwrap();
-    }
-}
-
 impl KeyboardScreens {
     fn process(&mut self, output: &[u8]) {
         for sequence in std::str::from_utf8(output).unwrap().split('\x1b') {
@@ -502,7 +461,7 @@ fn failed_main_keyboard_cleanup_is_not_retried() {
 }
 
 #[test]
-fn owned_overlay_promotion_and_handoff_balance_both_keyboard_stacks() {
+fn overlay_capture_and_handoff_balance_both_keyboard_stacks() {
     if keyboard_modes::keyboard_enhancement_disabled() {
         return;
     }
@@ -603,7 +562,7 @@ fn failed_mouse_encoding_setup_is_cleaned_up() {
 }
 
 #[test]
-fn failed_mouse_cleanup_still_leaves_owned_screen_and_remains_retryable() {
+fn failed_mouse_cleanup_still_leaves_alternate_screen_and_remains_retryable() {
     let screen = AlternateScreen::default();
     let mut output = Vec::new();
     screen.enter(&mut output, /*capture_mouse*/ true).unwrap();
@@ -667,9 +626,7 @@ fn pager_capture_restores_picker_input_without_a_screen_transition() {
     );
     let mut input = MouseCapture::Inherit;
     for requested in [MouseCapture::Enabled, MouseCapture::Disabled] {
-        input
-            .apply(&screen, &mut output, requested, /*owned*/ false)
-            .unwrap();
+        input.apply(&screen, &mut output, requested).unwrap();
         let capture = requested != MouseCapture::Disabled;
         assert_eq!(
             output
@@ -699,12 +656,7 @@ fn pager_capture_restores_picker_input_without_a_screen_transition() {
             ),
         );
         input
-            .apply(
-                &screen,
-                &mut output,
-                MouseCapture::Inherit,
-                /*owned*/ false,
-            )
+            .apply(&screen, &mut output, MouseCapture::Inherit)
             .unwrap();
         terminal.process(&std::mem::take(&mut output));
         assert_eq!(
@@ -728,12 +680,7 @@ fn failed_pager_capture_setup_restores_requested_and_actual_picker_policy() {
     };
     let mut input = MouseCapture::Inherit;
     let error = input
-        .apply(
-            &screen,
-            &mut writer,
-            MouseCapture::Enabled,
-            /*owned*/ false,
-        )
+        .apply(&screen, &mut writer, MouseCapture::Enabled)
         .unwrap_err();
     assert_eq!(error.to_string(), "injected cleanup write failure");
     assert!(input == MouseCapture::Inherit);
@@ -790,23 +737,13 @@ fn identical_default_request_retries_after_failed_fallback_cleanup() {
     };
     screen.enter(&mut writer, /*capture_mouse*/ false).unwrap();
     let mut input = MouseCapture::Inherit;
-    let result = input.apply(
-        &screen,
-        &mut writer,
-        MouseCapture::Enabled,
-        /*owned*/ false,
-    );
+    let result = input.apply(&screen, &mut writer, MouseCapture::Enabled);
     assert_eq!(result.unwrap_err().to_string(), "partial setup");
     assert!(input == MouseCapture::Inherit);
     assert!(screen.mouse_active.load(Ordering::Relaxed));
     assert!(!screen.input_configured.load(Ordering::Relaxed));
     input
-        .apply(
-            &screen,
-            &mut writer,
-            MouseCapture::Inherit,
-            /*owned*/ false,
-        )
+        .apply(&screen, &mut writer, MouseCapture::Inherit)
         .unwrap();
     assert!(!screen.mouse_active.load(Ordering::Relaxed));
     assert!(screen.input_configured.load(Ordering::Relaxed));

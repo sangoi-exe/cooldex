@@ -1,7 +1,6 @@
 //! Queue native terminal output behind unfinished dynamic tools.
-//! Fullscreen rendering reads retained cells directly and never queues terminal output.
 //!
-//! Entries own their render source independently of the retained view. Consolidation remaps their
+//! Entries own their render source independently of the overlay. Consolidation remaps their
 //! canonical owner, so pagination, pointer reuse, and replacing stream fragments cannot cause a
 //! second emission. Clearing the transcript starts a new journal; rollback prunes removed owners.
 
@@ -116,7 +115,7 @@ impl NativeHistory {
 
 impl App {
     pub(super) fn flush_native_history(&mut self, tui: &mut tui::Tui) {
-        if tui.is_owned_screen() || self.overlay.is_some() {
+        if self.overlay.is_some() {
             return;
         }
         let mut ready = Vec::new();

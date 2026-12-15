@@ -31,8 +31,6 @@ pub(crate) enum CommitTickScope {
     AnyMode,
     /// Run model transitions and policy updates, but commit lines only in `CatchUp`.
     CatchUpOnly,
-    /// Commit all stable replay lines before restoring the reader, leaving the live tail open.
-    Replay,
 }
 
 /// Describes what a single commit tick produced.
@@ -70,9 +68,6 @@ pub(crate) fn run_commit_tick(
     now: Instant,
 ) -> CommitTickOutput {
     let snapshot = stream_queue_snapshot(stream_controller.as_deref(), now);
-    if scope == CommitTickScope::Replay {
-        return apply_commit_tick_plan(DrainPlan::Batch(snapshot.queued_lines), stream_controller);
-    }
     let decision = resolve_chunking_plan(policy, snapshot, now);
     if scope == CommitTickScope::CatchUpOnly && decision.mode != ChunkingMode::CatchUp {
         return CommitTickOutput::default();

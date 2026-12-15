@@ -47,7 +47,6 @@ pub(super) fn policies(candidates: &[FixedOption]) -> anyhow::Result<Vec<(Option
                 ["tui", "effects", "starfield"] => active(defaults.effects.starfield)?,
                 ["tui", "effects", "title"] => active(defaults.effects.title)?,
                 ["tui", "effects", "welcome"] => active(defaults.effects.welcome)?,
-                ["tui", "fullscreen_transcript"] => active(defaults.fullscreen_transcript)?,
                 ["tui", "keymap", _, _] => {
                     commented(
                         Vec::<String>::new(),
@@ -76,7 +75,6 @@ pub(super) fn policies(candidates: &[FixedOption]) -> anyhow::Result<Vec<(Option
                 ["tui", "resume_from_last_compaction"] => {
                     active(defaults.resume_from_last_compaction)?
                 }
-                ["tui", "right_click_paste"] => active(defaults.right_click_paste)?,
                 ["tui", "safety_buffering_auto_apply"] => {
                     active(defaults.safety_buffering_auto_apply)?
                 }

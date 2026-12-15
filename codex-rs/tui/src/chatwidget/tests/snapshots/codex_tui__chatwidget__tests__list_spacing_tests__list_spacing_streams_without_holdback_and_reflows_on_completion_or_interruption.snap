@@ -1,0 +1,23 @@
+---
+source: tui/src/chatwidget/tests/list_spacing_tests.rs
+expression: "stages[0]"
+---
+Streaming:
+• 1. One
+  2. This item has enough
+     words to wrap
+
+  3. Three
+  4. Four
+Completed:
+• 1. One
+  2. This item has enough
+     words to wrap
+
+  3. Three
+  4. Four
+Wide:
+• 1. One
+  2. This item has enough words to wrap
+  3. Three
+  4. Four

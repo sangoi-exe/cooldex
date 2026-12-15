@@ -1,4 +1,4 @@
-//! Load bounded history pages into the transcript before updating its owned or inline viewport.
+//! Load bounded history pages for terminal scrollback and the transcript overlay.
 
 use std::ops::Range;
 
@@ -69,11 +69,7 @@ impl App {
         if !app_server.is_older_history_page_pending(thread_id, cursor) {
             return Ok(());
         }
-        // The widget can already belong to the destination while the transcript still replays.
-        if self.chat_widget.thread_id() != Some(thread_id)
-            || self.awaiting_side_replay(tui)
-            || (tui.is_owned_screen() && !self.scrollback_has_older_history)
-        {
+        if self.chat_widget.thread_id() != Some(thread_id) {
             app_server.cancel_older_history_page(thread_id, cursor);
             return Ok(());
         }
@@ -109,8 +105,6 @@ impl App {
         // Merge-safety anchor: older pages retain inputs without native Review-only filtering.
         let cells = self.project_older_history_cells(items, &turns, thread_id, &cwd, visibility);
         let inserted = self.prepend_older_transcript_cells(cells);
-        self.transcript_view
-            .history_loaded(&self.transcript_cells, inserted.clone());
         if !inserted.is_empty() {
             self.join_older_activity_group(inserted.end, &turns);
         }
@@ -134,11 +128,7 @@ impl App {
             );
         }
 
-        if tui.is_owned_screen() {
-            self.finish_owned_history_page(tui, app_server, thread_id);
-            return Ok(());
-        }
-        self.finish_inline_history_page(tui, app_server, thread_id, width);
+        self.finish_history_page(tui, app_server, thread_id, width);
         Ok(())
     }
 
@@ -199,49 +189,8 @@ impl App {
         inserted
     }
 
-    /// Continue explicit history traversal without rewriting native scrollback.
-    fn finish_owned_history_page(
-        &mut self,
-        tui: &mut tui::Tui,
-        app_server: &mut AppServerSession,
-        thread_id: ThreadId,
-    ) {
-        let previous = self.transcript_view.history;
-        self.transcript_view.history = if self.scrollback_has_older_history {
-            TranscriptHistoryState::Partial
-        } else {
-            TranscriptHistoryState::Complete
-        };
-        let continue_to_start = previous == TranscriptHistoryState::LoadingBeginning;
-        if continue_to_start && !self.scrollback_has_older_history {
-            if self.transcript_view.is_select_mode() {
-                self.transcript_view
-                    .complete_select_beginning(&self.transcript_cells);
-            } else {
-                self.transcript_view
-                    .jump_to_beginning(&self.transcript_cells);
-            }
-        }
-        if self.scrollback_has_older_history
-            && (continue_to_start
-                || self.browsing_needs_history()
-                || self.transcript_view.needs_history(&self.transcript_cells))
-            && self.request_older_history_page(app_server, thread_id)
-        {
-            self.transcript_view.history = if continue_to_start {
-                TranscriptHistoryState::LoadingBeginning
-            } else {
-                TranscriptHistoryState::LoadingOlder
-            };
-        }
-        if self.backtrack.overlay_preview_active {
-            self.apply_backtrack_selection_internal(self.backtrack.nth_user_message);
-        }
-        tui.frame_requester().schedule_frame();
-    }
-
-    /// Preserve the legacy overlay and inline scrollback refill behavior.
-    fn finish_inline_history_page(
+    /// Continue overlay traversal or refill terminal scrollback.
+    fn finish_history_page(
         &mut self,
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,

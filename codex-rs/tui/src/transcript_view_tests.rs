@@ -254,7 +254,7 @@ fn page_keys_follow_pager_scroll_bindings() {
 }
 
 #[test]
-fn terminal_output_disclosure_follows_live_history_and_keymap() {
+fn terminal_output_disclosure_follows_the_transcript_keymap() {
     use crate::exec_cell::CommandOutput;
     use crate::exec_cell::new_active_exec_command;
     use crate::keymap::RuntimeKeymap;
@@ -275,34 +275,12 @@ fn terminal_output_disclosure_follows_live_history_and_keymap() {
     );
     let cell: Arc<dyn HistoryCell> = Arc::new(cell);
     let mut view = TranscriptView::default();
-    view.sync_live_activity(&[], cell.activity_ids());
-    view.sync_live_activity_tail(
-        /*width*/ 72,
-        /*key*/ None,
-        /*expanded*/ false,
-        |width| {
-            Some(ActivityTranscriptLines {
-                activity: cell.compact_hyperlink_lines(width),
-                auxiliary: Vec::new(),
-                disclosure: cell.activity_disclosure(width),
-            })
-        },
-    );
-    let live = text(&render(
-        &mut view,
-        &[],
-        /*width*/ 72,
-        /*height*/ 6,
-    ));
     let cells = [cell];
-    view.sync_live_activity(&cells, Vec::new());
-    view.sync_live_tail(/*width*/ 72, /*key*/ None, |_| None);
     let committed = text(&render(
         &mut view, &cells, /*width*/ 72, /*height*/ 6,
     ));
-    assert_eq!(live, committed);
     let hint = " (⌃t to expand)";
-    assert!(live.contains(&format!("+ 5 lines{hint}")));
+    assert!(committed.contains(&format!("+ 5 lines{hint}")));
     // Check where the hint is visible, so the copy/search exclusion cannot pass vacuously.
     assert!(
         !view
@@ -327,7 +305,7 @@ fn terminal_output_disclosure_follows_live_history_and_keymap() {
             text(&render(
                 &mut view, &cells, /*width*/ 72, /*height*/ 6,
             )),
-            live.replace(hint, expected),
+            committed.replace(hint, expected),
         );
     }
 }

@@ -254,22 +254,6 @@ impl TextArea {
                 | VimAction::KillLine
                 | VimAction::KillLineEnd
         );
-        if deletion && let Some(range) = self.mouse_selection_range() {
-            self.vim_commands = VimCommandState::default();
-            if matches!(action, VimAction::DeleteBackward | VimAction::DeleteForward) {
-                self.replace_range(range, "");
-            } else {
-                self.kill_range(range);
-            }
-            return true;
-        }
-        let selection_yank =
-            matches!(action, VimAction::Yank(_)) && self.mouse_selection_range().is_some();
-        if selection_yank {
-            self.vim_commands = VimCommandState::default();
-        } else {
-            self.mouse_selection = None;
-        }
         let recording = self.vim_enabled
             && matches!(self.vim_mode, VimMode::Insert | VimMode::Replace)
             && !self.vim_commands.replaying

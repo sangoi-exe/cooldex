@@ -387,7 +387,6 @@ async fn paginated_items_keep_turn_groups_and_completion_boundaries() {
 async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Result<()> {
     let mut app = make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
     app.scrollback_has_older_history = true;
     app.transcript_cells = vec![
         user_cell(""),
@@ -451,6 +450,5 @@ async fn browsing_waits_for_a_prompt_outside_the_initial_history_window() -> Res
             .collect::<Vec<_>>(),
         vec!["older prompt", "latest prompt"]
     );
-    tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }

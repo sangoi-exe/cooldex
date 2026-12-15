@@ -5,12 +5,13 @@
 //! app-owned behavior.
 //! Return the large fixture on the heap so async scenarios do not embed it in their stack frames.
 
-use super::owned_transcript::tests::buffer_text;
 use super::*;
 use crate::chatwidget::tests::make_chatwidget_manual_with_sender;
+use crate::history_cell::UserHistoryCell;
 use crate::test_support::boxed_future;
 use codex_models_manager::test_support::construct_model_info_offline_for_tests;
 use codex_models_manager::test_support::get_model_offline_for_tests;
+use ratatui::buffer::Buffer;
 
 impl App {
     /// Direct event fixtures have no startup queues to release. Startup scenarios pass
@@ -26,22 +27,57 @@ impl App {
     }
 }
 
-pub(super) fn enable_side_retention(app: &mut App) -> Result<()> {
-    app.config.features.enable(Feature::TuiWorkspace)?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
-    app.keymap = crate::keymap::RuntimeKeymap::for_session(
-        &app.local_settings.tui.keymap,
-        app.local_settings.workspace_enabled(&app.config),
-    )
-    .map_err(color_eyre::eyre::Report::msg)?;
-    Ok(())
+pub(super) fn user_cell(message: &str) -> Arc<dyn HistoryCell> {
+    Arc::new(UserHistoryCell {
+        source: None,
+        client_id: None,
+        presentation: Default::default(),
+        message: message.to_string(),
+        text_elements: Vec::new(),
+        local_image_paths: Vec::new(),
+        remote_image_urls: Vec::new(),
+    })
 }
 
-pub(super) fn side_frame(app: &mut App, tui: &mut tui::Tui, size: Size) -> Result<String> {
-    let size = tui.screen_size_for_event(&TuiEvent::Resize(size))?;
-    app.handle_draw_pre_render(tui, size)?;
-    app.render_chat_widget_frame(tui, size)?;
-    Ok(buffer_text(tui.terminal.previous_buffer()))
+pub(super) fn attach_thread(app: &mut App, thread_id: ThreadId) {
+    app.chat_widget.handle_thread_session(ThreadSessionState {
+        daybreak_enabled: false,
+        windows_sandbox_host: crate::app::WindowsSandboxHost::Local,
+        thread_id,
+        forked_from_id: None,
+        fork_parent_title: None,
+        thread_name: None,
+        model: "gpt-test".to_string(),
+        model_provider_id: "test-provider".to_string(),
+        service_tier: None,
+        approval_policy: AskForApproval::Never,
+        approvals_reviewer: ApprovalsReviewer::User,
+        permission_profile: PermissionProfile::read_only(),
+        active_permission_profile: None,
+        cwd: test_path_buf("/tmp/project").abs(),
+        runtime_workspace_roots: Vec::new(),
+        instruction_source_paths: Vec::new(),
+        reasoning_effort: None,
+        collaboration_mode: None,
+        message_history: None,
+        network_proxy: None,
+        rollout_path: None,
+    });
+}
+
+pub(super) fn buffer_text(buffer: &Buffer) -> String {
+    buffer
+        .content()
+        .chunks(usize::from(buffer.area.width))
+        .map(|row| {
+            row.iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>()
+                .trim_end()
+                .to_string()
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 pub(crate) async fn make_test_app() -> Box<App> {
@@ -83,9 +119,6 @@ pub(crate) async fn make_test_app() -> Box<App> {
         file_search,
         transcript_cells: Vec::new(),
         native_history: Default::default(),
-        turn_tips: Default::default(),
-        transcript_view: Default::default(),
-        conversation_frame: Default::default(),
         last_rendered_history_tail: None,
         last_thread_usage_status_cell: None,
         pending_thread_usage_history_refresh: false,
@@ -111,14 +144,7 @@ pub(crate) async fn make_test_app() -> Box<App> {
         feedback_audience: FeedbackAudience::External,
         environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
         app_server_target: crate::AppServerTarget::Embedded,
-        pending_right_click_paste: None,
-        right_click_paste_environment: super::right_click_paste::PasteEnvironment {
-            primary: false,
-            platform_default: true,
-            ssh: false,
-            wsl: false,
-            vscode: crate::tui::VscodeDetection::Other,
-        },
+        pending_clipboard_text_paste: None,
         reconnect: Default::default(),
         daemon_cli_executable: None,
         #[cfg(target_os = "linux")]
@@ -139,7 +165,6 @@ pub(crate) async fn make_test_app() -> Box<App> {
         agent_navigation: AgentNavigationState::default(),
         agents_overview: Default::default(),
         side_threads: HashMap::new(),
-        side_companions: HashMap::new(),
         abandoned_side_threads: HashSet::new(),
         active_thread_id: None,
         active_thread_rx: None,

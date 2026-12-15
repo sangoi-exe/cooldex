@@ -36,12 +36,10 @@ pub(super) static ALTERNATE_SCREEN: AlternateScreen = AlternateScreen {
     keyboard_active: AtomicBool::new(/*v*/ false),
     main_keyboard_cleanup: AtomicU8::new(MainKeyboardCleanup::None as u8),
     parent_reports_key_releases: AtomicBool::new(/*v*/ false),
-    link_pointer: super::link_pointer::LinkPointer::new(),
 };
 
 #[derive(Default)]
 pub(super) struct AlternateScreen {
-    link_pointer: super::link_pointer::LinkPointer,
     active: AtomicBool,
     mouse_active: AtomicBool,
     // A cleanup/setup error must not make the next identical request look already applied.
@@ -63,7 +61,7 @@ enum MainKeyboardCleanup {
     PopOrReset,
 }
 
-/// Report pointer motion so the owned transcript can update its return-to-bottom hover state.
+/// Report mouse gestures to temporary overlays.
 struct EnablePointerCapture;
 
 impl Command for EnablePointerCapture {
@@ -97,15 +95,6 @@ impl AlternateScreen {
         move || {
             self.main_keyboard_cleanup
                 .store(MainKeyboardCleanup::PopOrReset as u8, Ordering::Relaxed);
-        }
-    }
-
-    pub(super) fn set_link_pointer(&self, writer: &mut impl Write, over_link: bool) -> Result<()> {
-        if self.mouse_active.load(Ordering::Relaxed) {
-            self.link_pointer.update(writer, over_link)
-        } else {
-            self.link_pointer
-                .restore(writer, codex_terminal_detection::terminal_info().name)
         }
     }
 
@@ -158,9 +147,6 @@ impl AlternateScreen {
     }
 
     fn disable_mouse(&self, writer: &mut impl Write) -> Result<()> {
-        let pointer_result = self
-            .link_pointer
-            .restore(writer, codex_terminal_detection::terminal_info().name);
         if self.mouse_active.load(Ordering::Relaxed) {
             let result = execute!(writer, DisableMouseCapture);
             #[cfg(windows)]
@@ -189,7 +175,7 @@ impl AlternateScreen {
 
             self.mouse_active.store(/*val*/ false, Ordering::Relaxed);
         }
-        pointer_result
+        Ok(())
     }
 
     /// Release input modes without changing the screen, so an editor can take it over.
@@ -273,21 +259,20 @@ impl AlternateScreen {
 
 impl super::MouseCapture {
     /// Roll back a partial overlay setup immediately; callers still receive the original error.
-    /// The fallback keeps capture when the session owns the screen, otherwise restores the picker.
     pub(super) fn apply(
         &mut self,
         screen: &AlternateScreen,
         writer: &mut impl Write,
         next: Self,
-        owned: bool,
     ) -> Result<()> {
         if *self == next && screen.input_configured.load(Ordering::Relaxed) {
             return Ok(());
         }
         *self = next;
-        if let Err(error) = screen.configure_input(writer, next.captures_mouse(owned)) {
+        if let Err(error) = screen.configure_input(writer, next.captures_mouse()) {
             *self = Self::Inherit;
-            let _ = screen.configure_input(writer, owned);
+            // Merge-safety anchor: failed overlay setup returns pointer handling to the terminal.
+            let _ = screen.configure_input(writer, /*capture_mouse*/ false);
             return Err(error);
         }
         Ok(())

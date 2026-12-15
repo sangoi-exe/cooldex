@@ -1,4 +1,4 @@
-//! Row-aware tab projection for owned transcript layout. Source bytes remain unchanged.
+//! Row-aware tab projection for transcript layout. Source bytes remain unchanged.
 //!
 //! Tab-free runs use the existing wrapping primitives. Each tab then advances to the next
 //! eight-column stop in its actual display row, including the synthetic gutter. Sparse stops

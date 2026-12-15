@@ -62,7 +62,7 @@ fn copying_wrapped_text_preserves_only_hard_newlines() {
 }
 
 #[test]
-fn scrolled_plaintext_selection_matches_painted_tab_and_word_boundaries() {
+fn scrolled_text_preserves_tab_and_word_boundaries() {
     let layout = TextLayout::new(
         vec![
             "hidden".into(),
@@ -78,12 +78,6 @@ fn scrolled_plaintext_selection_matches_painted_tab_and_word_boundaries() {
     layout.render(area, &mut buffer, /*start_row*/ 1);
     assert_eq!(buffer[(8, 0)].symbol(), "B");
     assert_eq!(buffer[(0, 2)].symbol(), "w");
-
-    let visible = layout.visible_plaintext(/*start*/ 1, area.height);
-    let start = visible.position_at(/*row*/ 0, /*column*/ 2);
-    let end = visible.position_at(/*row*/ 2, /*column*/ 4);
-    assert_eq!(&visible.text()[start..end], "A\tBCD\nThese few words will");
-    assert_eq!(visible.text(), "  A\tBCD\nThese few words will");
 }
 
 #[test]

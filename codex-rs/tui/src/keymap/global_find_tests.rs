@@ -5,7 +5,7 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 
 #[test]
-fn global_find_resolves_remaps_unbinding_and_dispatch_in_main_and_activity_contexts() {
+fn global_find_resolves_remaps_unbinding_and_dispatch_in_main_context() {
     for (configured, label) in [
         (json!("f12"), Some("f12")),
         (json!([]), None),
@@ -32,26 +32,22 @@ fn global_find_resolves_remaps_unbinding_and_dispatch_in_main_and_activity_conte
     }
     let config = serde_json::from_value(json!({"global":{"find_transcript":"ctrl-x f"}})).unwrap();
     let runtime = RuntimeKeymap::from_config(&config).unwrap();
-    for context in [
-        KeymapContextSet::new(KeymapContext::Global),
-        KeymapContextSet::activity(),
-    ] {
-        let mut matcher = KeyChordMatcher::default();
-        assert!(matches!(
-            matcher.advance(
-                KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
-                &runtime.chords,
-                context
-            ),
-            KeyChordMatch::Pending(_)
-        ));
-        let KeyChordMatch::Completed(key) =
-            matcher.advance(KeyCode::Char('f').into(), &runtime.chords, context)
-        else {
-            panic!("Find chord")
-        };
-        assert!(runtime.app.find_transcript.is_pressed(key));
-    }
+    let context = KeymapContextSet::new(KeymapContext::Global);
+    let mut matcher = KeyChordMatcher::default();
+    assert!(matches!(
+        matcher.advance(
+            KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL),
+            &runtime.chords,
+            context
+        ),
+        KeyChordMatch::Pending(_)
+    ));
+    let KeyChordMatch::Completed(key) =
+        matcher.advance(KeyCode::Char('f').into(), &runtime.chords, context)
+    else {
+        panic!("Find chord")
+    };
+    assert!(runtime.app.find_transcript.is_pressed(key));
 }
 
 #[test]

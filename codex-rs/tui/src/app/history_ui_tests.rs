@@ -70,19 +70,18 @@ async fn viewed_image_links_follow_workspace_locality() -> Result<()> {
 }
 
 #[tokio::test]
-async fn owned_clear_resets_navigation_and_retains_one_fresh_header() -> Result<()> {
+async fn clear_closes_the_transcript_overlay_and_retains_one_fresh_header() -> Result<()> {
     let (mut app, _rx, _op_rx) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
     app.insert_history_cell(
         &mut tui,
         Box::new(PlainHistoryCell::new(vec!["old".into()])),
     );
-    app.transcript_view
-        .jump_to_entry(&app.transcript_cells, /*index*/ 0);
+    tui.set_alt_screen_enabled(/*enabled*/ false);
+    app.open_transcript_overlay(&mut tui);
     app.reset_transcript_state_after_clear();
-    app.queue_clear_ui_header(&mut tui);
-    app.queue_clear_ui_header(&mut tui);
+    app.start_cleared_display(&mut tui);
+    app.start_cleared_display(&mut tui);
 
     assert_eq!(app.transcript_cells.len(), 1);
     assert_eq!(
@@ -91,11 +90,15 @@ async fn owned_clear_resets_navigation_and_retains_one_fresh_header() -> Result<
     );
     app.chat_widget.set_raw_output_mode(/*enabled*/ true);
     assert_eq!(
-        app.transcript_cells[0].raw_lines(),
+        app.transcript_cells[0].live_raw_lines(),
         app.clear_ui_header_lines(/*width*/ 80),
     );
-    assert!(app.transcript_view.is_following());
-    assert!(tui.pending_history_lines_for_test().is_empty());
-    tui.set_owned_screen(/*owned*/ false)?;
+    assert!(
+        app.transcript_cells[0]
+            .transcript_lines(/*width*/ 80)
+            .is_empty()
+    );
+    assert!(app.overlay.is_none());
+    assert!(!tui.pending_history_lines_for_test().is_empty());
     Ok(())
 }

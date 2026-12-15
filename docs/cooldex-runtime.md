@@ -86,6 +86,12 @@ The `recall` tool is exposed for non-ephemeral turns and explicitly reads the cu
 
 Results contain persisted assistant messages and visible reasoning, not synthetic replacement history, other roles, or encrypted-only reasoning. Recall imposes no tool-owned transport cap, but does not promise unrestricted context. It is explicit retrieval, not automatic post-compaction recovery; preserve that distinction and the thread store's [lineage read](../codex-rs/thread-store/src/local/read_thread.rs).
 
+### Terminal Scrollback and overlays
+
+The [main conversation](../codex-rs/tui/src/app.rs) always runs inline, with committed history in [native terminal scrollback](../codex-rs/tui/src/tui.rs). The [alternate-screen policy](../codex-rs/tui/src/lib.rs) controls temporary overlays independently: `--no-alt-screen` overrides `tui.alternate_screen`. The [transcript pager](../codex-rs/tui/src/app_backtrack.rs) has its [own viewport](../codex-rs/tui/src/pager_overlay.rs) and can request older pages within the [displayed history window](#fixed-displayed-history).
+
+[`/side` and `/btw`](../codex-rs/tui/src/chatwidget/slash_dispatch.rs) use [ordinary thread navigation](../codex-rs/tui/src/app/side.rs) to enter a side conversation and return to its parent, without parking a companion pane. The terminal handles ordinary right-click paste. The TUI handles [keyboard and image paste](../codex-rs/tui/src/app/clipboard.rs).
+
 ### Fixed displayed history
 
 `tui.resume_from_last_compaction` defaults off. When enabled, a deliberate resume resolves the latest persisted compaction checkpoint once, or fixes the beginning of history if none exists; that fixed beginning is distinct from an unwindowed view. Preserve the source-bound checkpoint and exclusions for active items born before the cut; active content after the cut remains visible. Pagination and automatic reattachment reuse the resolved view, including cached unwindowed intent. A new deliberate resume resolves anew; after a successful prompt edit only a checkpoint-based view re-resolves to the latest remaining checkpoint or fixed beginning, while a fixed beginning or unwindowed view keeps its choice. See [window types](../codex-rs/protocol/src/history_window.rs), [server resolution](../codex-rs/app-server/src/request_processors/thread_history_window.rs), [resume handling](../codex-rs/tui/src/app_server_session/rollout_history.rs), [prompt edit coordination](../codex-rs/tui/src/app/prompt_edit.rs), and [cached attachment](../codex-rs/tui/src/app/session_lifecycle.rs).

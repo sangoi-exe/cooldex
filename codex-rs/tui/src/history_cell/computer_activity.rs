@@ -131,8 +131,7 @@ impl HistoryCell for ComputerActivityCell {
     fn compact_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
         let mut lines = self.display_lines(width);
         if width > 0 && !self.is_active() && self.group.calls.len() > 3 {
-            // The owned transcript supplies the shared disclosure control. Legacy history keeps
-            // its built-in summary, which is the final row whenever completed calls are hidden.
+            // The pager supplies its own disclosure control. Terminal scrollback keeps the final summary row for hidden calls.
             lines.pop();
             if let Some(line) = lines.last_mut()
                 && let Some(prefix) = line.spans.first_mut()

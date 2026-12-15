@@ -22,7 +22,6 @@ use std::path::Path;
 /// The prefix before both boundaries is immutable; only the final top-level Markdown block is
 /// re-rendered as committed source arrives.
 pub(super) struct StreamingRender {
-    pub(super) list_spacing: ListSpacing,
     pub(super) lines: Vec<HyperlinkLine>,
     pub(super) pending_math_start: Option<usize>,
     pub(super) mutable_fence_start: Option<usize>,
@@ -43,7 +42,6 @@ pub(super) struct StreamingRender {
 impl StreamingRender {
     pub(super) fn new() -> Self {
         Self {
-            list_spacing: ListSpacing::AfterMultiline,
             lines: Vec::with_capacity(64),
             pending_math_start: None,
             mutable_fence_start: None,
@@ -91,7 +89,7 @@ impl StreamingRender {
                     source,
                     width,
                     Some(cwd),
-                    self.list_spacing,
+                    ListSpacing::AfterMultiline,
                 );
                 self.has_reference_link_definition = rendered.has_reference_link_definition;
                 self.completed_source_len = rendered.last_top_level_block_start.unwrap_or(0);
@@ -106,20 +104,19 @@ impl StreamingRender {
                         source,
                         width,
                         Some(cwd),
-                        self.list_spacing,
+                        ListSpacing::AfterMultiline,
                     );
                     self.has_reference_link_definition = rendered.has_reference_link_definition;
                     self.completed_source_len = rendered.last_top_level_block_start.unwrap_or(0);
                     self.pending_math_start = rendered.pending_math_start;
                     self.mutable_fence_start = rendered.mutable_fence_start;
                 }
-                render_source_with_list_spacing(
+                render_source(
                     source,
                     width,
                     cwd,
                     render_mode,
                     inline_visualization_context,
-                    self.list_spacing,
                 )
             }
         };
@@ -187,7 +184,7 @@ impl StreamingRender {
             pending_source,
             width,
             Some(cwd),
-            self.list_spacing,
+            ListSpacing::AfterMultiline,
         );
         self.pending_math_start = pending
             .pending_math_start
@@ -218,13 +215,12 @@ impl StreamingRender {
         let mut newly_stable_rendered_len = None;
         if let Some(boundary) = pending.last_top_level_block_start {
             let newly_stable_source = &pending_source[..boundary];
-            let newly_stable = render_source_with_list_spacing(
+            let newly_stable = render_source(
                 newly_stable_source,
                 width,
                 cwd,
                 render_mode,
                 inline_visualization_context,
-                self.list_spacing,
             );
             self.stable_source_len += boundary;
             newly_stable_rendered_len = Some(newly_stable.len());
@@ -252,31 +248,13 @@ pub(super) fn render_source(
     render_mode: HistoryRenderMode,
     inline_visualization_context: Option<&InlineVisualizationContext>,
 ) -> Vec<HyperlinkLine> {
-    render_source_with_list_spacing(
-        source,
-        width,
-        cwd,
-        render_mode,
-        inline_visualization_context,
-        ListSpacing::AfterMultiline,
-    )
-}
-
-pub(super) fn render_source_with_list_spacing(
-    source: &str,
-    width: Option<usize>,
-    cwd: &Path,
-    render_mode: HistoryRenderMode,
-    inline_visualization_context: Option<&InlineVisualizationContext>,
-    list_spacing: ListSpacing,
-) -> Vec<HyperlinkLine> {
     match render_mode {
         HistoryRenderMode::Rich => render_markdown_agent_with_list_spacing(
             source,
             width,
             Some(cwd),
             inline_visualization_context,
-            list_spacing,
+            ListSpacing::AfterMultiline,
         ),
         HistoryRenderMode::Raw => plain_hyperlink_lines(raw_lines_from_source(source)),
     }

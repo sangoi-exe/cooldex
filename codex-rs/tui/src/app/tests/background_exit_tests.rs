@@ -161,7 +161,6 @@ async fn external_writer_view_opens_agents_with_left() -> Result<()> {
         app.reconnect.offline = offline;
         let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
-        tui.set_owned_screen(/*owned*/ true)?;
 
         app.handle_tui_event(
             &mut tui,
@@ -179,7 +178,6 @@ async fn external_writer_view_opens_agents_with_left() -> Result<()> {
             app.chat_widget.composer_text_with_pending(),
             "Retained draft"
         );
-        tui.set_owned_screen(/*owned*/ false)?;
         app_server.shutdown().await?;
     }
     Ok(())

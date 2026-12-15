@@ -15,7 +15,7 @@ fn list_spacing_is_uniform_per_list_and_preserves_item_paragraphs() {
     ];
     let mut stages = Vec::new();
     for source in sources {
-        for spacing in [ListSpacing::Compact, ListSpacing::Uniform] {
+        for spacing in [ListSpacing::AfterMultiline, ListSpacing::Uniform] {
             let lines = render_markdown_agent_with_list_spacing(
                 source,
                 Some(24),
@@ -48,11 +48,11 @@ fn list_spacing_preserves_links_and_source_when_removing_separators() {
             spacing,
         )
     };
-    let compact = render(ListSpacing::Compact);
+    let terminal = render(ListSpacing::AfterMultiline);
     let uniform = render(ListSpacing::Uniform);
-    assert_eq!(&compact, &uniform);
+    assert_eq!(&terminal, &uniform);
     assert_eq!(
-        compact.iter().map(|line| &line.source).collect::<Vec<_>>(),
+        terminal.iter().map(|line| &line.source).collect::<Vec<_>>(),
         uniform.iter().map(|line| &line.source).collect::<Vec<_>>()
     );
 }

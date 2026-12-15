@@ -123,7 +123,6 @@ impl App {
         else {
             return;
         };
-        self.chat_widget.start_usage_notice_read(request_id);
         let request_handle = app_server.request_handle();
         let app_event_tx = self.app_event_tx.clone();
         tokio::spawn(async move {
@@ -693,7 +692,6 @@ impl App {
 
         let should_send = {
             let mut guard = store.lock().await;
-            guard.replay_may_have_output |= !guard.active;
             guard.push_buffered_event(ThreadBufferedEvent::FeedbackSubmission(event.clone()));
             guard.active
         };

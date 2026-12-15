@@ -1395,9 +1395,6 @@
             "tui_multi_backend": {
               "type": "boolean"
             },
-            "tui_workspace": {
-              "type": "boolean"
-            },
             "ultrafast_mode": {
               "type": "boolean"
             },
@@ -4455,32 +4452,6 @@
         }
       ]
     },
-    "RightClickPaste": {
-      "description": "Right-click text paste when the fullscreen TUI has no selection.",
-      "oneOf": [
-        {
-          "description": "Enable on Windows/WSL/Linux, except recognized terminal-owned paste paths.",
-          "enum": [
-            "auto"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Enable on supported local platforms; selection and terminal-owned paste still win.",
-          "enum": [
-            "on"
-          ],
-          "type": "string"
-        },
-        {
-          "description": "Leave right-click paste to the terminal.",
-          "enum": [
-            "off"
-          ],
-          "type": "string"
-        }
-      ]
-    },
     "RolloutBudgetConfigToml": {
       "additionalProperties": false,
       "properties": {
@@ -5081,11 +5052,6 @@
           },
           "description": "Individual visual effects. Each also requires animations to be enabled."
         },
-        "fullscreen_transcript": {
-          "default": true,
-          "description": "Own the fullscreen transcript, including scrolling, selection, and search. Defaults to `true`; alternate-screen restrictions take precedence.",
-          "type": "boolean"
-        },
         "keymap": {
           "allOf": [
             {
@@ -5162,9 +5128,6 @@
               "copy": null,
               "find_transcript": null,
               "focus_activity": null,
-              "focus_main_composer": null,
-              "focus_sidebar_content": null,
-              "hide_pane": null,
               "leader": null,
               "open_agents": null,
               "open_external_editor": null,
@@ -5385,15 +5348,6 @@
           "default": false,
           "description": "Prefer the last persisted compaction checkpoint as the start of resumed TUI history. Defaults to `false`, retaining the current resume behavior.",
           "type": "boolean"
-        },
-        "right_click_paste": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/RightClickPaste"
-            }
-          ],
-          "default": "auto",
-          "description": "Right-click text paste fallback. Defaults to `auto` (Windows/WSL/Linux). `on` also enables macOS; neither mode reads over SSH or in recognized VS Code terminals. This controls the fullscreen fallback, not the terminal's own paste binding."
         },
         "safety_buffering_auto_apply": {
           "default": false,
@@ -6011,31 +5965,7 @@
               "$ref": "#/definitions/KeybindingsSpec"
             }
           ],
-          "description": "Focus activity groups in the owned transcript to inspect their details."
-        },
-        "focus_main_composer": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/KeybindingsSpec"
-            }
-          ],
-          "description": "Focus the main conversation composer."
-        },
-        "focus_sidebar_content": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/KeybindingsSpec"
-            }
-          ],
-          "description": "Focus the side conversation, or hide it when already focused."
-        },
-        "hide_pane": {
-          "allOf": [
-            {
-              "$ref": "#/definitions/KeybindingsSpec"
-            }
-          ],
-          "description": "Hide the focused sidebar pane."
+          "description": "Focus transcript activity groups to inspect their details."
         },
         "leader": {
           "allOf": [
@@ -6250,9 +6180,6 @@
             "copy": null,
             "find_transcript": null,
             "focus_activity": null,
-            "focus_main_composer": null,
-            "focus_sidebar_content": null,
-            "hide_pane": null,
             "leader": null,
             "open_agents": null,
             "open_external_editor": null,
@@ -8126,9 +8053,6 @@
           "type": "boolean"
         },
         "tui_multi_backend": {
-          "type": "boolean"
-        },
-        "tui_workspace": {
           "type": "boolean"
         },
         "ultrafast_mode": {

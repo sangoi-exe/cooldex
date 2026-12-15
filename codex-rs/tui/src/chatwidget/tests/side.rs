@@ -190,7 +190,6 @@ async fn side_aliases_without_args_start_empty_side_conversations() {
 
         chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
         assert_matches!(
             rx.try_recv(),
             Ok(AppEvent::StartSide {
@@ -221,7 +220,6 @@ async fn side_aliases_request_forked_questions_while_task_running() {
 
         chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
         assert_matches!(
             rx.try_recv(),
             Ok(AppEvent::StartSide {

@@ -181,7 +181,6 @@ impl ComposerImages {
             columns: WIDTH,
             rows: HEIGHT,
             pixels: tile,
-            cell_width,
             cell_height,
         })
     }

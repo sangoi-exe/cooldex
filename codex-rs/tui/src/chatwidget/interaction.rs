@@ -15,59 +15,14 @@ pub(crate) enum KeyEventAction {
 }
 
 impl ChatWidget {
-    pub(crate) fn current_patch_approval(&self) -> Option<(ThreadId, &str)> {
-        let patch = self.bottom_pane.current_patch_approval()?;
-        Some((patch.thread_id, &patch.id))
-    }
-
-    pub(crate) fn clear_composer_selection(&mut self) {
-        self.bottom_pane.clear_composer_selection();
-    }
-
-    pub(crate) fn end_composer_drag(&mut self) {
-        self.bottom_pane.end_composer_drag();
-    }
-
-    pub(crate) fn cancel_composer_primary(&mut self) {
-        self.bottom_pane.cancel_composer_primary();
-    }
-
-    pub(crate) fn copy_composer_selection(
-        &mut self,
-        event: &crate::tui::TuiEvent,
-        copy: impl FnOnce(&str) -> Result<crate::clipboard_copy::CopyStatus, String>,
-    ) -> Option<(usize, Result<crate::clipboard_copy::CopyStatus, String>)> {
-        self.bottom_pane.copy_composer_selection(event, copy)
-    }
-
-    pub(crate) fn copy_composer_selection_on_release(
-        &mut self,
-        event: crossterm::event::MouseEvent,
-        selection_copy: crate::tui::SelectionCopy,
-        copy: impl FnOnce(&str, crate::tui::SelectionCopy) -> (CopyResult, Option<Arc<()>>),
-    ) -> Option<(usize, Option<CopyResult>)> {
-        self.bottom_pane
-            .copy_composer_selection_on_release(event, selection_copy, copy)
-    }
-
-    pub(crate) fn handle_composer_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
-        self.bottom_pane.handle_composer_mouse(event)
-    }
-
-    /// Snapshot the paste target without changing pending submissions. Unlike mouse paste,
-    /// a keyboard paste may replace a composer selection or complete an active popup.
+    /// Keyboard paste may complete an active popup without submitting the draft.
     pub(crate) fn clipboard_paste_target(
         &self,
-        shortcut: Option<KeyCode>,
     ) -> Option<crate::bottom_pane::ClipboardPasteTarget> {
         if self.blocks_direct_input {
             return None;
         }
-        self.bottom_pane.clipboard_paste_target(shortcut)
-    }
-
-    pub(crate) fn prepare_composer_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
-        self.bottom_pane.prepare_composer_mouse(event)
+        self.bottom_pane.clipboard_paste_target()
     }
 
     pub(crate) fn set_command_center_enabled(&mut self, enabled: bool) {
@@ -494,7 +449,6 @@ impl ChatWidget {
 
     /// Capture the last response for the app to copy before processing another key.
     pub(super) fn prepare_last_response_copy(&mut self) -> KeyEventAction {
-        self.app_event_tx.send(AppEvent::FollowTranscript);
         let action = match self.transcript.last_agent_markdown.as_deref() {
             Some(markdown) if !markdown.is_empty() => {
                 KeyEventAction::CopyLastResponse(markdown.into())

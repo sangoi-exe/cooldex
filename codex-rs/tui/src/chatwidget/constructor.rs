@@ -65,7 +65,6 @@ impl ChatWidget {
             settings: fallback_default,
         };
 
-        let empty_state_animation = crate::empty_state_animation::EmptyStateAnimation::default();
         let header = Self::placeholder_session_header_cell(&config);
         let active_cell = Some(header);
 
@@ -76,11 +75,7 @@ impl ChatWidget {
             &header_model,
             &model_catalog.try_list_models().unwrap_or_default(),
         );
-        let runtime_keymap = RuntimeKeymap::for_session(
-            &local_settings.tui.keymap,
-            local_settings.workspace_enabled(&config),
-        )
-        .ok();
+        let runtime_keymap = RuntimeKeymap::from_config(&local_settings.tui.keymap).ok();
         let default_keymap = RuntimeKeymap::defaults();
         let copy_last_response_binding = runtime_keymap
             .as_ref()
@@ -103,7 +98,6 @@ impl ChatWidget {
         );
         let config_panel_tui = local_settings.tui.clone();
         let mut widget = Self {
-            empty_state_animation: std::cell::RefCell::new(empty_state_animation),
             daybreak_enabled: false,
             app_event_tx: app_event_tx.clone(),
             frame_requester: frame_requester.clone(),
@@ -172,7 +166,6 @@ impl ChatWidget {
             codex_spend_control_reached: None,
             rate_limit_warnings: RateLimitWarningState::default(),
             clock_format: crate::clock_format::ClockFormat::system(),
-            usage_notice_state: usage_notice::UsageNoticeState::default(),
             backend_banner_state: backend_banners::BackendBannerState::default(),
             security_setup_request_id: uuid::Uuid::new_v4(),
             security_setup_presented: false,
@@ -183,7 +176,6 @@ impl ChatWidget {
             luna_reserve_notice_account_id: None,
             warning_display_state: WarningDisplayState::default(),
             composer_images: None,
-            rendered_selection: Default::default(),
             rate_limit_switch_prompt: RateLimitSwitchPromptState::default(),
             add_credits_nudge_email_in_flight: None,
             adaptive_chunking: AdaptiveChunkingPolicy::default(),

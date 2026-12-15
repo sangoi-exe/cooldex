@@ -1,7 +1,6 @@
 //! Marketplace startup failures reach the warning notice and its details view.
 
 use super::*;
-use crate::app::owned_transcript::tests::buffer_text;
 use crate::chatwidget::tests::helpers::normalize_snapshot_paths;
 use crate::custom_terminal::test_support::last_rendered_buffer;
 use codex_app_server_client::AppServerEvent;
@@ -60,6 +59,10 @@ async fn automatic_marketplace_upgrade_failure_shows_warning() -> Result<()> {
         })
         .build()
         .await?;
+    // Merge-safety anchor: automatic upgrades are opt-in. Keep the unrelated curated sync offline
+    // by preventing its lock file from opening in this fixture's private home.
+    std::fs::create_dir_all(app.config.codex_home.join(".tmp/plugins.sync.lock"))?;
+    app.config.features.enable(Feature::PluginAutoSync)?;
     app.local_settings.tui.animations = false;
     app.local_settings.tui.show_tooltips = false;
     while events.try_recv().is_ok() {}
@@ -80,23 +83,22 @@ async fn automatic_marketplace_upgrade_failure_shows_warning() -> Result<()> {
     }
 
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
     while let Ok(event) = events.try_recv() {
         Box::pin(app.handle_event(&mut tui, &mut server, event)).await?;
     }
     let size = Size::new(/*width*/ 80, /*height*/ 16);
     tui.screen_size_for_event(&TuiEvent::Resize(size))?;
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let notice = buffer_text(last_rendered_buffer(&tui.terminal));
 
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::F(2).into())))
         .await?;
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let first_details = buffer_text(last_rendered_buffer(&tui.terminal));
 
     Box::pin(app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(KeyCode::Right.into())))
         .await?;
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let second_details = buffer_text(last_rendered_buffer(&tui.terminal));
     server.shutdown().await?;
 

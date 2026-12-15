@@ -1,17 +1,10 @@
-//! Expose live activity identity and local detail rendering to the owned transcript.
+//! Render live activity for the transcript pager preview.
 //! Canonical cells retain all available data; presentation does not modify tool execution.
 
 use super::*;
 use crate::transcript_view::ActivityTranscriptLines;
 
 impl ChatWidget {
-    pub(crate) fn active_activity_ids(&self) -> Vec<String> {
-        self.transcript
-            .active_cell
-            .as_ref()
-            .map_or_else(Vec::new, |cell| cell.activity_ids())
-    }
-
     /// Render only the chosen activity presentation, before any auxiliary live text.
     pub(crate) fn active_cell_owned_transcript_lines(
         &self,

@@ -5,10 +5,8 @@
 
 use super::rate_limit_refresh::RateLimitReadStatus;
 use super::rate_limit_refresh::RateLimitRefreshOutcome;
-use super::resize_reflow::trailing_run_start;
 use super::session_lifecycle::ThreadAttachPresentation;
 use super::*;
-use crate::app_event::CapturedSideStream;
 use crate::app_event::RecapTrigger;
 use crate::app_event::ThreadTitleDestination;
 use crate::app_server_session::ForkGoalContinuation;
@@ -87,14 +85,10 @@ impl App {
                     | AppEvent::CopyWarning(_)
                     | AppEvent::UpdateWarnings { .. }
                     | AppEvent::CopySelection { .. }
-                    | AppEvent::SelectTranscriptCopy { .. }
-                    | AppEvent::TranscriptCopyClosed
                     | AppEvent::ConfirmDaemonUpdate(_)
                     | AppEvent::RunDaemonUpdate(_)
                     | AppEvent::InsertHistoryCell(_)
                     | AppEvent::CommitRealtimeTranscriptHistory
-                    | AppEvent::ParkSideCompanion { .. }
-                    | AppEvent::SideReplayFinished(_)
                     | AppEvent::ResetTranscriptForThreadSwitch
                     | AppEvent::ResetTranscriptForThreadSwitchPreservingScreen
                     | AppEvent::FinishPromptRevert { .. }
@@ -492,7 +486,6 @@ impl App {
                 {
                     app_server.cancel_older_history_page(thread_id, &cursor);
                     if self.chat_widget.thread_id() == Some(thread_id) {
-                        self.transcript_view.history = TranscriptHistoryState::Failed;
                         if let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut() {
                             overlay.set_history_state(TranscriptHistoryState::Failed);
                         }
@@ -533,16 +526,6 @@ impl App {
                         .set_queue_autosend_suppressed(/*suppressed*/ false);
                     self.chat_widget.maybe_send_next_queued_input();
                 }
-            }
-            AppEvent::TranscriptCopyClosed => {
-                self.chat_widget.maybe_send_next_queued_input();
-            }
-            AppEvent::SelectTranscriptCopy { guard } => {
-                self.refresh_owned_transcript(tui)?;
-                if !self.transcript_view.begin_copy_mode(&self.transcript_cells, Some(guard)) {
-                    self.chat_widget.add_info_message("Nothing to copy".into(), /*hint*/ None);
-                }
-                tui.frame_requester().schedule_frame();
             }
             AppEvent::CopySelection { text, label, format } => {
                 let result = tui.clipboard.copy(text, format, tui.frame_requester());
@@ -749,63 +732,9 @@ impl App {
             AppEvent::BeginThreadSwitchHistoryReplayBuffer => {
                 self.begin_thread_switch_history_replay_buffer();
             }
-            AppEvent::ParkSideCompanion { pair, thread_id, stream, display } => {
-                if self.side_threads.contains_key(&pair) {
-                    self.transcript_view.sync_history_tail(&self.transcript_cells);
-                    if let Some(stream) = stream {
-                        let cells = &mut self.transcript_cells;
-                        let (start, replacement): (_, Arc<dyn HistoryCell>) = match stream {
-                            CapturedSideStream::Answer(cell) => {
-                                (trailing_run_start::<history_cell::AgentMessageCell>(cells), cell)
-                            }
-                        };
-                        let range = start..cells.len();
-                        self.transcript_view.replace_group(cells, range.clone(), &replacement);
-                        cells.splice(range, [replacement]);
-                    }
-                    self.side_companions.insert(thread_id, SideCompanion {
-                        display,
-                        cells: std::mem::take(&mut self.transcript_cells),
-                        view: std::mem::take(&mut self.transcript_view),
-                    });
-                }
-            }
             AppEvent::ResetTranscriptForThreadSwitch => {
                 self.reset_for_thread_switch(tui)?;
                 self.pending_thread_switch_resets -= 1;
-            }
-            AppEvent::SideReplayFinished(id) => {
-                self.pending_thread_switch_resets -= 1;
-                let finished_current_replay = self.pending_thread_switch_resets == 0
-                    && self.current_displayed_thread_id() == Some(id);
-                // Keys typed against the old frame must not answer the newly revealed modal.
-                self.startup_protected_input_boundary |=
-                    finished_current_replay && self.chat_widget.has_active_modal();
-                if finished_current_replay && let Some(companion) = self.side_companions.remove(&id)
-                {
-                    let replay_may_have_output = match self.thread_event_channels.get(&id) {
-                        Some(channel) => channel.store.lock().await.replay_may_have_output,
-                        None => true,
-                    };
-                    self.transcript_view = companion.view;
-                    self.transcript_view.restore_after_replay(
-                        &companion.cells,
-                        &self.transcript_cells,
-                        replay_may_have_output,
-                        self.chat_widget.active_cell_transcript_key(),
-                    );
-                    self.scrollback_has_older_history = app_server.has_older_history(id);
-                    if self.transcript_view.history == TranscriptHistoryState::LoadingOlder
-                        && app_server.pending_older_history_cursor(id).is_none()
-                    {
-                        self.transcript_view.history = if self.scrollback_has_older_history {
-                            TranscriptHistoryState::Partial
-                        } else {
-                            TranscriptHistoryState::Complete
-                        };
-                    }
-                    tui.frame_requester().schedule_frame();
-                }
             }
             AppEvent::ResetTranscriptForThreadSwitchPreservingScreen => {
                 self.reset_transcript_state_after_clear();
@@ -818,25 +747,14 @@ impl App {
                     self.insert_history_cell(tui, cell);
                 }
             }
-            AppEvent::FollowTranscript => {
-                self.transcript_view.jump_to_latest();
-                tui.frame_requester().schedule_frame();
-            }
             AppEvent::InsertHistoryCell(cell) => {
                 self.insert_history_cell(tui, cell);
-            }
-            AppEvent::TurnTipReady { thread_id, turn_id } => {
-                self.turn_tips.ready(thread_id, &turn_id, self.transcript_cells.last());
-                tui.frame_requester().schedule_frame();
             }
             AppEvent::EndInitialHistoryReplayBuffer => {
                 self.scrollback_has_older_history = self
                     .chat_widget
                     .thread_id()
                     .is_some_and(|thread_id| app_server.has_older_history(thread_id));
-                if tui.is_owned_screen() {
-                    self.transcript_view.history = if self.scrollback_has_older_history { TranscriptHistoryState::Partial } else { TranscriptHistoryState::Complete };
-                }
                 self.finish_initial_history_replay_buffer(tui);
             }
             AppEvent::ConsolidateAgentMessage {
@@ -984,34 +902,6 @@ impl App {
                 self.chat_widget.on_images_prepared(id);
             }
             AppEvent::ReleasePickerInput { .. } => unreachable!("picker input was normalized before dispatch"),
-            AppEvent::CodexOp(AppCommand::ListSkills { cwds, force_reload: true })
-                if self.awaiting_side_replay(tui)
-                    && let Some(thread_id) = self.active_thread_id
-                    && self.side_pair_key(thread_id).is_some()
-                    && !self.thread_unavailable(thread_id) =>
-            {
-                // Session replay refreshes skill metadata. Let focus paint while that RPC is pending.
-                let cwd = self.chat_widget.config_ref().cwd.to_path_buf();
-                if cwds.contains(&cwd) {
-                    let request_id = Uuid::new_v4();
-                    app_server.pending_side_skills_refresh = Some(request_id);
-                    let rpc_id = app_server.next_request_id();
-                    let request_handle = app_server.request_handle();
-                    let app_event_tx = self.app_event_tx.clone();
-                    tokio::spawn(async move {
-                        let result = background_requests::fetch_skills_list(
-                            request_handle,
-                            rpc_id,
-                            SkillsListParams { cwds, force_reload: true },
-                        )
-                        .await
-                        .map_err(|err| format!("{err:#}"));
-                        app_event_tx.send(AppEvent::SideReplaySkillsLoaded {
-                            request_id, thread_id, cwd, result,
-                        });
-                    });
-                }
-            }
             AppEvent::CodexOp(mut op) => {
                 if self.active_thread_id == self.chat_widget.thread_id() {
                     if matches!(&op, AppCommand::UserTurn { .. })
@@ -1663,20 +1553,6 @@ impl App {
             } => {
                 self.handle_mcp_inventory_result(result, detail, thread_id);
             }
-            AppEvent::SideReplaySkillsLoaded { request_id, thread_id, cwd, result } => {
-                if app_server.pending_side_skills_refresh == Some(request_id) {
-                    app_server.pending_side_skills_refresh = None;
-                    if !self.awaiting_side_replay(tui)
-                        && self.current_displayed_thread_id() == Some(thread_id)
-                        && !cwds_differ(&cwd, self.chat_widget.config_ref().cwd.as_path())
-                    {
-                        self.handle_skills_list_result(
-                            result.map_err(|err| color_eyre::eyre::eyre!(err)),
-                            "failed to refresh skills",
-                        );
-                    }
-                }
-            }
             AppEvent::SkillsListLoaded { result, .. } => {
                 self.handle_skills_list_result(
                     result.map_err(|err| color_eyre::eyre::eyre!(err)),
@@ -1809,7 +1685,6 @@ impl App {
                     let rate_limit_reset_credits = response.rate_limit_reset_credits.clone();
                     let snapshots = if accepted
                     {
-                        self.chat_widget.apply_usage_notice_read(request_id);
                         self.chat_widget.update_backend_banner(&response);
                         self.apply_backend_banner_fallback(app_server).await;
                         app_server_rate_limit_snapshots(response)
@@ -2068,6 +1943,7 @@ impl App {
                 self.clear_pending_model_default_for_thread(Some(thread_id));
                 self.update_luna_reserve_reasoning(app_server, thread_id, effort)
                     .await;
+                tui.frame_requester().schedule_frame();
             }
             AppEvent::UpdateModel(model) => {
                 self.clear_pending_model_default_for_thread(self.active_thread_id);
@@ -2224,7 +2100,6 @@ impl App {
                 if app_server.thread_params_mode().settings_owner()
                     == ThreadSettingsOwner::Server
                 {
-                    self.app_event_tx.send(AppEvent::FollowTranscript);
                     self.select_session_model(
                         app_server,
                         model,
@@ -2450,7 +2325,6 @@ impl App {
                 self.persist_daybreak_selection(app_server, thread_id, enabled).await;
             }
             AppEvent::SelectSessionModel { model, effort, service_tier } => {
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.select_session_model(app_server, model, effort, service_tier).await;
             }
             AppEvent::OpenQuickDialEditor { target, dial } => {
@@ -2461,7 +2335,6 @@ impl App {
             }
             AppEvent::ConfirmQuickDial { slot, dial } => self.chat_widget.confirm_quick_dial(slot, dial),
             AppEvent::SaveQuickDial { slot, dial } => {
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.save_quick_dial(slot, dial).await;
             }
             AppEvent::RecallQuickDial { slot, thread_id } => {
@@ -3104,9 +2977,6 @@ impl App {
                     ));
                 }
             },
-            AppEvent::FullscreenTranscriptSelected { enabled } => {
-                self.save_fullscreen_transcript(enabled).await;
-            }
             AppEvent::StatusLineSetup {
                 items,
                 use_theme_colors,
@@ -3129,7 +2999,6 @@ impl App {
                     Err(err) => {
                         let error = format_config_error(&err);
                         tracing::error!(error = %error, "failed to persist status line settings; keeping previous selection");
-                        self.app_event_tx.send(AppEvent::FollowTranscript);
                         let message = format!("Failed to save status line settings: {error}");
                         self.chat_widget.report_config_save_error(message);
                     }
@@ -3170,7 +3039,6 @@ impl App {
                     }
                     Err(err) => {
                         tracing::error!(error = %err, "failed to persist terminal title items; keeping previous selection");
-                        self.app_event_tx.send(AppEvent::FollowTranscript);
                         self.chat_widget.revert_terminal_title_setup_preview();
                         let message = format!("Failed to save terminal title items: {err}");
                         self.chat_widget.report_config_save_error(message);
@@ -3243,7 +3111,6 @@ impl App {
                         self.restore_runtime_theme_from_config();
                         self.refresh_status_line();
                         tracing::error!(error = %err, "failed to persist theme selection");
-                        self.app_event_tx.send(AppEvent::FollowTranscript);
                         let message = format!("Failed to save theme: {err}");
                         self.chat_widget.report_config_save_error(message);
                     }
@@ -3385,7 +3252,6 @@ impl App {
         ) {
             Ok(outcome) => outcome,
             Err(err) => {
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.chat_widget.add_error_message(err);
                 return;
             }
@@ -3397,16 +3263,12 @@ impl App {
                 message,
             } => (*keymap_config, bindings, message),
             crate::keymap_setup::KeymapEditOutcome::Unchanged { message } => {
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.chat_widget.add_info_message(message, /*hint*/ None);
                 return;
             }
         };
 
-        let runtime_keymap = match RuntimeKeymap::for_session(
-            &keymap_config,
-            self.local_settings.workspace_enabled(&self.config),
-        ) {
+        let runtime_keymap = match RuntimeKeymap::from_config(&keymap_config) {
             Ok(runtime_keymap) => runtime_keymap,
             Err(err) => {
                 let params = crate::keymap_setup::build_keymap_conflict_params(
@@ -3466,12 +3328,10 @@ impl App {
                 self.sync_side_thread_ui();
                 self.chat_widget
                     .return_to_keymap_picker(&context, &action, &runtime_keymap);
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.chat_widget.add_info_message(message, /*hint*/ None);
             }
             Err(err) => {
                 tracing::error!(error = %err, "failed to persist keymap binding");
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.chat_widget
                     .report_config_save_error(format!("Failed to save shortcut: {err}"));
             }
@@ -3493,19 +3353,14 @@ impl App {
         ) {
             Ok(keymap_config) => keymap_config,
             Err(err) => {
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.chat_widget.add_error_message(err);
                 return;
             }
         };
 
-        let runtime_keymap = match RuntimeKeymap::for_session(
-            &keymap_config,
-            self.local_settings.workspace_enabled(&self.config),
-        ) {
+        let runtime_keymap = match RuntimeKeymap::from_config(&keymap_config) {
             Ok(runtime_keymap) => runtime_keymap,
             Err(err) => {
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.chat_widget
                     .add_error_message(format!("Failed to refresh shortcuts: {err}"));
                 return;
@@ -3527,7 +3382,6 @@ impl App {
                 self.sync_side_thread_ui();
                 self.chat_widget
                     .return_to_keymap_picker(&context, &action, &runtime_keymap);
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.chat_widget.add_info_message(
                     format!("Removed custom shortcut for `{context}.{action}`."),
                     /*hint*/ None,
@@ -3535,7 +3389,6 @@ impl App {
             }
             Err(err) => {
                 tracing::error!(error = %err, "failed to clear keymap binding");
-                self.app_event_tx.send(AppEvent::FollowTranscript);
                 self.chat_widget
                     .report_config_save_error(format!("Failed to remove shortcut: {err}"));
             }

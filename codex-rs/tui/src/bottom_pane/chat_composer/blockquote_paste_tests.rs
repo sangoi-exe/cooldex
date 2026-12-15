@@ -1,8 +1,6 @@
 use super::super::tests::new_test_composer;
 use super::super::tests::snapshot_composer_state_with_width;
 use super::super::*;
-use crossterm::event::MouseEvent;
-use crossterm::event::MouseEventKind;
 use pretty_assertions::assert_eq;
 
 #[test]
@@ -88,36 +86,6 @@ fn blockquote_paste_rendered() {
             composer.insert_str("Next block");
         },
     );
-}
-
-#[test]
-fn blockquote_paste_replacing_selected_prefix_stays_literal() {
-    let (mut composer, _rx) = new_test_composer();
-    composer.insert_str("> selected");
-    let area = Rect::new(
-        /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 10,
-    );
-    composer.render(area, &mut Buffer::empty(area));
-    let (x, y) = composer.cursor_pos(area).unwrap();
-    for (kind, column) in [
-        (
-            MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            x - 10,
-        ),
-        (MouseEventKind::Drag(crossterm::event::MouseButton::Left), x),
-    ] {
-        let event = MouseEvent {
-            kind,
-            column,
-            row: y,
-            modifiers: KeyModifiers::NONE,
-        };
-        assert!(composer.prepare_mouse(event));
-        composer.render(area, &mut Buffer::empty(area));
-        assert!(composer.handle_mouse(event));
-    }
-    composer.handle_paste("first\nsecond".to_string());
-    assert_eq!(composer.current_text(), "first\nsecond");
 }
 
 #[test]

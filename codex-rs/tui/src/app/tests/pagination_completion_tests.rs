@@ -25,7 +25,6 @@ pub(super) async fn completed_history_app(
     app.config.codex_home = codex_home.path().to_path_buf().abs();
     app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
     // The inline scrollback row cap fixes the page boundary used by this regression.
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(2);
     let completed_at = chrono::Local
@@ -123,76 +122,11 @@ pub(super) async fn completed_history_app(
     Ok((app, codex_home, thread_id))
 }
 
-#[tokio::test]
-async fn side_replay_retries_an_older_find_page_discarded_while_inactive() -> Result<()> {
-    let (mut app, _codex_home, thread_id) = completed_history_app(&["Oldest", "Newest"]).await?;
-    let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
-    let started = app_server
-        .resume_thread(
-            &app.local_settings,
-            app.config.clone(),
-            thread_id,
-            crate::app_server_session::ResumeModelSettings::RestoreFromThread,
-        )
-        .await?;
-    let session = started.session;
-    app.enqueue_primary_thread_session(session.clone(), started.turns)
-        .await?;
-    let (event_tx, mut events) = tokio::sync::mpsc::unbounded_channel();
-    app.app_event_tx = crate::app_event_sender::AppEventSender::new(event_tx);
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    enable_side_retention(&mut app)?;
-    tui.set_owned_screen(/*owned*/ true)?;
-
-    app.scrollback_has_older_history = app_server.has_older_history(thread_id);
-    app.transcript_cells = vec![plain_line_cell("Newest answer")];
-    app.transcript_view.history = TranscriptHistoryState::Partial;
-    app.transcript_view.begin_search();
-    app.transcript_view.paste_search("Oldest answer");
-    while app.transcript_view.advance_search(&app.transcript_cells) {}
-    app.request_owned_history(&mut tui, &mut app_server);
-    let page = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
-        .await?
-        .expect("first page requested by Find");
-
-    let child = ThreadId::new();
-    app.side_threads
-        .insert(child, SideThreadState::new(thread_id));
-    let (stream, display) = app.chat_widget.take_side_display(/*width*/ 100);
-    boxed_future!(app.handle_event(
-        &mut tui,
-        &mut app_server,
-        AppEvent::ParkSideCompanion {
-            pair: child,
-            thread_id,
-            stream,
-            display
-        },
-    ))
-    .await?;
-    app.chat_widget
-        .handle_side_thread_session(test_thread_session(child, app.config.cwd.to_path_buf()));
-    boxed_future!(app.handle_event(&mut tui, &mut app_server, page)).await?;
-
-    app.chat_widget.handle_thread_session(session);
-    app.transcript_cells = vec![plain_line_cell("Newest answer")];
-    app.pending_thread_switch_resets = 1;
-    boxed_future!(app.handle_event(
-        &mut tui,
-        &mut app_server,
-        AppEvent::SideReplayFinished(thread_id)
-    ))
-    .await?;
-    app.request_owned_history(&mut tui, &mut app_server);
-    let retry = tokio::time::timeout(Duration::from_secs(/*secs*/ 5), events.recv())
-        .await?
-        .expect("page retried by Find");
-    boxed_future!(app.handle_event(&mut tui, &mut app_server, retry)).await?;
-
-    let frame = side_frame(&mut app, &mut tui, Size::new(/*width*/ 100, /*height*/ 16))?;
-    assert!(frame.contains("Oldest answer"), "{frame}");
-    app_server.shutdown().await?;
-    Ok(())
+pub(super) fn transcript_overlay(app: &mut App) -> &mut crate::pager_overlay::TranscriptOverlay {
+    let Some(Overlay::Transcript(overlay)) = &mut app.overlay else {
+        panic!("expected an open transcript overlay");
+    };
+    overlay
 }
 
 #[tokio::test]
@@ -303,25 +237,27 @@ async fn beginning_navigation_holds_the_view_until_the_last_page_arrives() -> Re
         let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
         app.app_event_tx = crate::app_event_sender::AppEventSender::new(event_tx);
         app.scrollback_has_older_history = app_server.has_older_history(thread_id);
-        app.transcript_view.history = TranscriptHistoryState::Partial;
         let mut tui = crate::tui::test_support::make_test_tui()?;
-        tui.set_owned_screen(/*owned*/ true)?;
-        let size = ratatui::layout::Size::new(/*width*/ 80, /*height*/ 12);
-        let render = |app: &mut App, tui: &mut tui::Tui| -> Result<Buffer> {
-            tui.screen_size_for_event(&TuiEvent::Resize(size))?;
-            let bottom = app.render_owned_transcript(tui, size)?;
-            let area = Rect::new(/*x*/ 0, /*y*/ 0, size.width, bottom.y);
+        app.open_transcript_overlay(&mut tui);
+        let render = |app: &mut App| {
+            let area = Rect::new(
+                /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 8,
+            );
             let mut buffer = Buffer::empty(area);
-            app.transcript_view
-                .render(area, &mut buffer, &app.transcript_cells);
-            Ok(buffer)
+            transcript_overlay(app).render(area, &mut buffer);
+            // Compare transcript rows, not the loading indicator in the pager footer.
+            crate::app::test_support::buffer_text(&buffer)
+                .lines()
+                .skip(1)
+                .take(3)
+                .collect::<Vec<_>>()
+                .join("\n")
         };
-        render(&mut app, &mut tui)?;
+        render(&mut app);
         if initial_scroll != 0 {
-            app.transcript_view
-                .scroll(&app.transcript_cells, initial_scroll);
+            transcript_overlay(&mut app).scroll(initial_scroll);
         }
-        let before = render(&mut app, &mut tui)?;
+        let before = render(&mut app);
 
         // Hold a small first page so the test can inspect each request/completion boundary.
         let (cursor, _) = app_server
@@ -336,14 +272,12 @@ async fn beginning_navigation_holds_the_view_until_the_last_page_arrives() -> Re
             )
             .await?;
         let final_cursor = first_page.next_cursor.clone().expect("another older page");
-        tui.screen_size_for_event(&TuiEvent::Resize(size))?;
-        assert!(app.handle_owned_transcript_event(
-            &mut tui,
-            &mut app_server,
-            &TuiEvent::Key(KeyEvent::new(KeyCode::Char('<'), KeyModifiers::ALT)),
-        )?);
+        transcript_overlay(&mut app).handle_event(&mut tui, TuiEvent::Key(KeyCode::Home.into()))?;
         assert_eq!(
-            (render(&mut app, &mut tui)?, app.transcript_view.history),
+            (
+                render(&mut app),
+                transcript_overlay(&mut app).history_state()
+            ),
             (before.clone(), TranscriptHistoryState::LoadingBeginning),
         );
         app.handle_older_history_page(
@@ -364,28 +298,24 @@ async fn beginning_navigation_holds_the_view_until_the_last_page_arrives() -> Re
                 if page.next_cursor.is_none()
         ));
         // A draw while the completion is waiting must leave the viewport and loading intent intact.
-        app.handle_owned_transcript_event(&mut tui, &mut app_server, &TuiEvent::Draw)?;
         assert_eq!(
-            (render(&mut app, &mut tui)?, app.transcript_view.history),
+            (
+                render(&mut app),
+                transcript_overlay(&mut app).history_state()
+            ),
             (before, TranscriptHistoryState::LoadingBeginning),
         );
         Box::pin(app.handle_event(&mut tui, &mut app_server, final_event)).await?;
-        let final_buffer = render(&mut app, &mut tui)?;
-        let visible = final_buffer
-            .content()
-            .iter()
-            .map(ratatui::buffer::Cell::symbol)
-            .collect::<String>();
+        let visible = render(&mut app);
         assert!(visible.contains("Oldest prompt"), "visible: {visible}");
         assert_eq!(
             (
-                app.transcript_view.history,
-                app.transcript_view.is_following(),
+                transcript_overlay(&mut app).history_state(),
+                transcript_overlay(&mut app).is_scrolled_to_bottom(),
                 app_server.has_older_history(thread_id),
             ),
             (TranscriptHistoryState::Complete, false, false),
         );
-        tui.set_owned_screen(/*owned*/ false)?;
         app_server.shutdown().await?;
         proxy.await??;
     }
@@ -421,18 +351,14 @@ async fn returning_to_latest_retains_pending_pages_without_continuing_to_the_beg
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.scrollback_has_older_history = app_server.has_older_history(thread_id);
-    app.transcript_view.history = TranscriptHistoryState::Partial;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
+    app.open_transcript_overlay(&mut tui);
 
     for (limit, expected_history) in [
         (1, TranscriptHistoryState::Partial),
         (100, TranscriptHistoryState::Complete),
     ] {
-        app.transcript_view.handle_key(
-            KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL),
-            &app.transcript_cells,
-        );
+        transcript_overlay(&mut app).handle_event(&mut tui, TuiEvent::Key(KeyCode::Home.into()))?;
         let (cursor, _) = app_server
             .begin_older_history_page(thread_id)
             .expect("older page");
@@ -446,10 +372,7 @@ async fn returning_to_latest_retains_pending_pages_without_continuing_to_the_beg
             .await?;
         let next_cursor = page.next_cursor.clone();
         let before = app.transcript_cells.len();
-        app.transcript_view.handle_key(
-            KeyEvent::new(KeyCode::End, KeyModifiers::CONTROL),
-            &app.transcript_cells,
-        );
+        transcript_overlay(&mut app).handle_event(&mut tui, TuiEvent::Key(KeyCode::End.into()))?;
         app.handle_older_history_page(&mut tui, &mut app_server, thread_id, &cursor, Ok(page))
             .await?;
         assert!(
@@ -458,8 +381,8 @@ async fn returning_to_latest_retains_pending_pages_without_continuing_to_the_beg
         );
         assert_eq!(
             (
-                app.transcript_view.history,
-                app.transcript_view.is_following()
+                transcript_overlay(&mut app).history_state(),
+                transcript_overlay(&mut app).is_scrolled_to_bottom()
             ),
             (expected_history, true),
         );
@@ -467,7 +390,6 @@ async fn returning_to_latest_retains_pending_pages_without_continuing_to_the_beg
             assert!(!app_server.is_older_history_page_pending(thread_id, &next_cursor));
         }
     }
-    tui.set_owned_screen(/*owned*/ false)?;
     app_server.shutdown().await?;
     proxy.await??;
     Ok(())
@@ -495,9 +417,9 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await?;
     app.scrollback_has_older_history = app_server.has_older_history(thread_id);
-    app.transcript_view.history = TranscriptHistoryState::LoadingBeginning;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
+    app.open_transcript_overlay(&mut tui);
+    transcript_overlay(&mut app).set_history_state(TranscriptHistoryState::LoadingBeginning);
     let (cursor, _) = app_server
         .begin_older_history_page(thread_id)
         .expect("older page");
@@ -521,7 +443,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
         assert_eq!(
             (
                 app.transcript_cells.len(),
-                app.transcript_view.history,
+                transcript_overlay(&mut app).history_state(),
                 app_server.is_older_history_page_pending(thread_id, &cursor),
             ),
             (0, TranscriptHistoryState::LoadingBeginning, true),
@@ -533,10 +455,11 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
         result: Err("current request failed".to_string()),
     };
     Box::pin(app.handle_event(&mut tui, &mut app_server, failure)).await?;
-    app.handle_owned_transcript_event(&mut tui, &mut app_server, &TuiEvent::Draw)?;
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+        .await?;
     assert_eq!(
         (
-            app.transcript_view.history,
+            transcript_overlay(&mut app).history_state(),
             app_server.is_older_history_page_pending(thread_id, &cursor),
         ),
         (TranscriptHistoryState::Failed, false),
@@ -547,40 +470,33 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
     );
     app_server.cancel_older_history_page(thread_id, "obsolete-cursor");
     assert!(app_server.is_older_history_page_pending(thread_id, &cursor));
-    app.transcript_view.history = TranscriptHistoryState::LoadingOlder;
-    // Initialize the viewport as the app's first draw does before accepting Find input.
-    let area = Rect::new(
-        /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 1,
-    );
-    let mut buffer = Buffer::empty(area);
-    app.transcript_view
-        .render(area, &mut buffer, &app.transcript_cells);
-    app.transcript_view
-        .jump_to_entry(&app.transcript_cells, /*index*/ 0);
-    app.transcript_view.begin_search();
-    app.transcript_view.paste_search("Middle answer");
-    app.transcript_view.advance_search(&app.transcript_cells);
+    let overlay = transcript_overlay(&mut app);
+    overlay.set_history_state(TranscriptHistoryState::LoadingOlder);
+    overlay.begin_search();
+    overlay.handle_event(&mut tui, TuiEvent::Paste("Middle answer".into()))?;
+    overlay.draw(&mut tui)?;
     let next_cursor = page.next_cursor.clone().expect("another older page");
     app.handle_older_history_page(&mut tui, &mut app_server, thread_id, &cursor, Ok(page))
         .await?;
-    assert_eq!(app.transcript_view.history, TranscriptHistoryState::Partial);
+    assert_eq!(
+        transcript_overlay(&mut app).history_state(),
+        TranscriptHistoryState::Partial
+    );
     assert!(!app.transcript_cells.is_empty());
     // The received page must be searched before another page can start, even near the top.
     assert!(!app_server.is_older_history_page_pending(thread_id, &next_cursor));
-    // Scanning yields after the completion footer before reaching the answer in the same page.
+    // A scan can yield at the completion footer before reaching the answer.
     for _ in 0..8 {
-        if !app.transcript_view.advance_search(&app.transcript_cells) {
-            break;
-        }
+        transcript_overlay(&mut app).draw(&mut tui)?;
     }
-    app.transcript_view
-        .render(area, &mut buffer, &app.transcript_cells);
-    let rendered = buffer
+    let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
+    let highlighted = buffer
         .content()
         .iter()
+        .filter(|cell| cell.modifier.contains(ratatui::style::Modifier::REVERSED))
         .map(ratatui::buffer::Cell::symbol)
         .collect::<String>();
-    assert!(rendered.contains("Middle answer"), "rendered: {rendered:?}",);
+    assert!(highlighted.contains("Middle answer"), "{highlighted}");
 
     assert_eq!(
         app_server.begin_older_history_page(thread_id),
@@ -595,7 +511,7 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
     )
     .await?;
     assert!(app_server.is_older_history_page_pending(thread_id, &next_cursor));
-    let history = app.transcript_view.history;
+    let history = transcript_overlay(&mut app).history_state();
     let cell_count = app.transcript_cells.len();
     app.chat_widget.handle_thread_session(test_thread_session(
         ThreadId::new(),
@@ -611,13 +527,12 @@ async fn stale_history_completions_preserve_the_current_request_and_failure_can_
     .await?;
     assert_eq!(
         (
-            app.transcript_view.history,
+            transcript_overlay(&mut app).history_state(),
             app.transcript_cells.len(),
             app_server.is_older_history_page_pending(thread_id, &next_cursor),
         ),
         (history, cell_count, false),
     );
-    tui.set_owned_screen(/*owned*/ false)?;
     app_server.shutdown().await?;
     proxy.await??;
     Ok(())

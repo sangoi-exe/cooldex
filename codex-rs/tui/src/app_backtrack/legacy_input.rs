@@ -1,8 +1,4 @@
-//! Input routing for detailed transcripts in owned and inline sessions.
-//!
-//! Preview selection is shared with the interactive transcript path so both
-//! modes retain the same prompt navigation and confirmation behavior. Owned
-//! preview entry respects active work and modal input owners.
+//! Input routing for the transcript overlay and compact prompt preview.
 
 use super::*;
 use crate::key_hint::KeyBindingListExt;
@@ -12,60 +8,6 @@ use crate::keymap::keymap_action_ids;
 use crossterm::event::KeyModifiers;
 
 impl App {
-    /// Reuse prompt selection without forwarding draws to the inline transcript overlay.
-    pub(crate) fn handle_owned_backtrack_event(
-        &mut self,
-        tui: &mut tui::Tui,
-        event: &TuiEvent,
-    ) -> Result<bool> {
-        if !tui.is_owned_screen() || self.overlay.is_some() {
-            return Ok(false);
-        }
-        let TuiEvent::Key(key) = event else {
-            return Ok(false);
-        };
-        if !matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
-            return Ok(false);
-        }
-        if self.backtrack.overlay_preview_active {
-            if self.handle_backtrack_preview_key(tui, *key) {
-                return Ok(true);
-            }
-            if self.keymap.pager.find.is_pressed(*key) {
-                self.transcript_view.begin_search();
-            } else if self.keymap.pager.close.is_pressed(*key)
-                || self.keymap.pager.close_transcript.is_pressed(*key)
-            {
-                self.close_transcript_overlay(tui);
-            } else if !self.transcript_view.navigate_pager(
-                *key,
-                &self.transcript_cells,
-                &self.keymap.pager,
-            ) {
-                return Ok(false);
-            }
-            tui.frame_requester().schedule_frame();
-            return Ok(true);
-        }
-        if !self.transcript_view.is_detailed() {
-            return Ok(false);
-        }
-        if self.keymap.pager.close_transcript.is_pressed(*key) {
-            if !self.transcript_view.has_active_interaction() {
-                self.close_transcript_overlay(tui);
-            }
-            return Ok(true);
-        }
-        if key.code == KeyCode::Esc
-            && key.kind == KeyEventKind::Press
-            && self.should_handle_backtrack_esc(*key)
-        {
-            self.begin_overlay_backtrack_preview(tui);
-            return Ok(true);
-        }
-        Ok(false)
-    }
-
     pub(super) fn handle_legacy_transcript_event(
         &mut self,
         tui: &mut tui::Tui,
@@ -217,8 +159,6 @@ impl App {
             ) if self.backtrack.base_id.is_some() => {
                 if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
                     overlay.cancel_pending_jump();
-                } else {
-                    self.transcript_view.cancel_beginning();
                 }
                 if matches!(code, KeyCode::Left | KeyCode::Char('h')) {
                     self.step_backtrack_and_highlight(tui);
@@ -237,8 +177,6 @@ impl App {
                 };
                 if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
                     overlay.scroll(rows);
-                } else {
-                    self.transcript_view.scroll(&self.transcript_cells, rows);
                 }
                 tui.frame_requester().schedule_frame();
             }

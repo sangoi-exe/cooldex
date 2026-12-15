@@ -1,18 +1,13 @@
 //! A persistent mode label and responsive hints, using the configured action for details.
 
 use super::*;
-use crate::bottom_pane::TranscriptFooter;
 use crate::footer_hint::first_fitting_line;
 use ratatui::style::Stylize;
 use ratatui::text::Line;
 
 impl App {
-    pub(crate) fn prompt_navigation_footer(&self, width: u16) -> Option<TranscriptFooter> {
-        if !self.backtrack.overlay_preview_active
-            || (self.overlay.is_none()
-                && (self.transcript_view.has_active_interaction()
-                    || self.transcript_view.history == TranscriptHistoryState::Failed))
-        {
+    pub(crate) fn prompt_navigation_footer(&self, width: u16) -> Option<Line<'static>> {
+        if !self.backtrack.overlay_preview_active {
             return None;
         }
         let details = self
@@ -62,10 +57,6 @@ impl App {
             }),
             width,
         );
-        Some(TranscriptFooter {
-            text: line.into(),
-            cursor_column: None,
-            is_interactive: true,
-        })
+        Some(line)
     }
 }

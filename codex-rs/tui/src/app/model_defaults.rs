@@ -272,10 +272,6 @@ impl App {
         displayed: bool,
         offer_sparkle: bool,
     ) {
-        if displayed {
-            self.app_event_tx
-                .send(crate::app_event::AppEvent::FollowTranscript);
-        }
         let default_effort = if displayed {
             let default_effort = self.on_apply_advanced_reasoning(&model, effort.clone());
             self.sync_active_thread_service_tier_to_cached_session()
@@ -324,10 +320,6 @@ impl App {
         effort: Option<ReasoningEffort>,
         displayed: bool,
     ) {
-        if displayed {
-            self.app_event_tx
-                .send(crate::app_event::AppEvent::FollowTranscript);
-        }
         let edits =
             crate::config_update::build_model_selection_edits(model.as_str(), effort.as_ref());
         match self

@@ -218,13 +218,11 @@ mod backend_events;
 pub(crate) mod backend_selection;
 pub(crate) mod backend_sessions;
 mod background_requests;
-mod composer_hints;
 mod config_panel;
 mod config_persistence;
 mod connector_mentions;
 mod daemon_menu;
 mod daybreak;
-mod empty_state_policy;
 mod event_dispatch;
 mod exit_summary;
 mod experimental_features;
@@ -233,21 +231,17 @@ mod file_change_approvals;
 mod history_pagination;
 mod history_ui;
 mod input;
-mod link_hover;
 mod loaded_threads;
 mod managed_worktree_creation;
 mod misalignment_policy;
 mod model_defaults;
 mod new_session;
 mod quick_dials;
-mod turn_tips;
 #[cfg(target_os = "linux")]
 pub(crate) mod wpp_menu;
 pub(crate) use new_session::has_launch_setting;
 mod clipboard;
-mod footer_selection;
 mod native_history;
-mod owned_transcript;
 mod pending_interactive_replay;
 mod permission_shortcuts;
 mod pets;
@@ -264,16 +258,12 @@ mod replay_filter;
 mod resize_reflow;
 mod resume_config;
 mod resume_preparation;
-mod right_click_paste;
-pub(crate) use right_click_paste::PasteEnvironment;
 mod safety_buffering;
 mod safety_recourse;
 mod server_version_notice;
 mod session_lifecycle;
 mod session_picker;
 mod side;
-mod side_focus;
-mod side_pane;
 mod startup;
 pub(crate) mod startup_bootstrap;
 mod startup_prompts;
@@ -286,12 +276,14 @@ mod thread_session_state;
 mod thread_settings;
 mod thread_title;
 mod transcript_export;
-mod tui_mode_picker;
 mod user_turn_submission;
 mod user_verification;
 mod user_verification_errors;
 mod user_verification_requests;
 mod voice_owner;
+#[cfg(test)]
+#[path = "app/warning_notice_tests.rs"]
+mod warning_notice_tests;
 #[cfg(test)]
 #[path = "app/warnings_tests.rs"]
 mod warnings_tests;
@@ -304,7 +296,6 @@ use self::loaded_threads::find_loaded_subagent_threads_for_primary;
 use self::pending_interactive_replay::PendingInteractiveReplayState;
 pub(crate) use self::platform_actions::WindowsSandboxHost;
 use self::platform_actions::*;
-use self::side::SideCompanion;
 use self::side::SideParentStatus;
 use self::side::SideParentStatusChange;
 use self::side::SideThreadState;
@@ -544,9 +535,6 @@ pub(crate) struct App {
 
     pub(crate) transcript_cells: Vec<Arc<dyn HistoryCell>>,
     native_history: native_history::NativeHistory,
-    turn_tips: turn_tips::TurnTips,
-    pub(crate) transcript_view: crate::transcript_view::TranscriptView,
-    conversation_frame: owned_transcript::ConversationFrame,
     last_rendered_history_tail: Option<history_ui::RenderedHistoryTail>,
     last_thread_usage_status_cell: Option<history_ui::ThreadUsageStatusHistory>,
     pub(crate) pending_thread_usage_history_refresh: bool,
@@ -586,8 +574,7 @@ pub(crate) struct App {
     environment_manager: Arc<EnvironmentManager>,
     app_server_target: AppServerTarget,
     reconnect: reconnect::ReconnectState,
-    pending_right_click_paste: Option<right_click_paste::PendingPaste>,
-    right_click_paste_environment: right_click_paste::PasteEnvironment,
+    pending_clipboard_text_paste: Option<clipboard::PendingPaste>,
     /// Set when the user confirms an update; propagated on exit.
     daemon_cli_executable: Option<AbsolutePathBuf>,
     #[cfg(target_os = "linux")]
@@ -622,8 +609,6 @@ pub(crate) struct App {
     agent_navigation: AgentNavigationState,
     agents_overview: agents_overview::AgentsOverviewState,
     side_threads: HashMap<ThreadId, SideThreadState>,
-    /// A parked parent view survives child cleanup until its own replay finishes.
-    side_companions: HashMap<ThreadId, SideCompanion>,
     abandoned_side_threads: HashSet<ThreadId>,
     active_thread_id: Option<ThreadId>,
     active_thread_rx: Option<mpsc::Receiver<ThreadBufferedEvent>>,
@@ -853,13 +838,9 @@ impl App {
         let can_end_startup = startup_ready
             && (matches!(&event, TuiEvent::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat))
                 || matches!(&event, TuiEvent::Paste(_)));
-        self.transcript_view
-            .sync_patch_approval(self.chat_widget.current_patch_approval());
-        tui.link_hover.observe(&event);
-        self.refresh_link_hover(tui)?;
-        self.invalidate_right_click_paste(&event);
+        self.invalidate_clipboard_text_paste(&event);
         self.finish_clipboard(tui, &event);
-        let event = self.finish_right_click_paste(tui, event);
+        let event = self.finish_clipboard_text_paste(tui, event);
         if self.overlay.is_none() && self.consume_prompt_handoff_input(tui, &event)? {
             return Ok(AppRunControl::Continue);
         }
@@ -903,34 +884,9 @@ impl App {
             }
             self.backtrack.select_exit_key = None;
         }
-        if self.handle_rendered_selection_event(tui, &event)? {
-            return Ok(AppRunControl::Continue);
-        }
-        if matches!(&event, TuiEvent::Key(_))
-            && self.handle_composer_copy_event(tui, &event, |tui, text| {
-                tui.copy_transcript_selection(text, crate::clipboard_copy::CopyFormat::PlainText)
-            })
-        {
-            return Ok(AppRunControl::Continue);
-        }
-        // Resume arrives after suspension; retain the last painted phase across hidden owners.
-        if matches!(&event, TuiEvent::Resume) || !tui.is_owned_screen() || self.overlay.is_some() {
-            self.chat_widget
-                .empty_state_animation
-                .borrow_mut()
-                .pause_clock();
-        }
-        let transcript_owns_input = match (&event, &self.overlay) {
-            (TuiEvent::Key(key), Some(Overlay::Transcript(overlay))) => {
-                overlay.owns_interaction_key(*key)
-            }
-            (TuiEvent::Key(key), None) => {
-                tui.is_owned_screen()
-                    && self.chat_widget.no_modal_or_popup_active()
-                    && self.transcript_view.owns_interaction_key(*key)
-            }
-            _ => false,
-        };
+        let transcript_owns_input = matches!((&event, &self.overlay),
+            (TuiEvent::Key(key), Some(Overlay::Transcript(overlay))) if overlay.owns_interaction_key(*key)
+        );
         if self.reconnect.offline
             && !transcript_owns_input
             && !self.chat_widget.keymap_contexts().is_warnings()
@@ -953,7 +909,7 @@ impl App {
             &event,
             TuiEvent::Key(_) | TuiEvent::Mouse(_) | TuiEvent::Paste(_) | TuiEvent::FocusLost
         ) {
-            self.expire_pending_key_chord(tui);
+            self.expire_pending_key_chord();
             self.handle_draw_pre_render(tui, screen_size)?;
         }
 
@@ -977,12 +933,9 @@ impl App {
             return Ok(AppRunControl::Continue);
         }
 
-        let mut event = if let TuiEvent::Key(mut key_event) = event {
+        let event = if let TuiEvent::Key(mut key_event) = event {
             let escape = KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE);
-            if self.should_recover_vim_insert_escape(tui, key_event)
-                && !(tui.is_owned_screen()
-                    && crate::transcript_view::JumpTarget::from_key(key_event).is_some())
-            {
+            if self.should_recover_vim_insert_escape(key_event) {
                 // Restore both strokes before chords or global shortcuts can consume them.
                 if let Some(escape) = self.route_key_chord_event(tui, escape) {
                     self.handle_key_event(tui, app_server, escape).await;
@@ -998,56 +951,16 @@ impl App {
             event
         };
 
-        if let TuiEvent::Key(key) = &event
-            && self.handle_side_focus_key(tui, app_server, *key).await
-        {
-            return Ok(AppRunControl::Continue);
-        }
         self.cancel_primed_browsing_for_event(&event);
-        let voice_toggle = |app: &Self, key: KeyEvent| {
-            key.kind == KeyEventKind::Press
-                && app
-                    .active_keymap_contexts()
-                    .contains_action(crate::keymap::KeymapActionId {
-                        context: crate::keymap::KeymapContext::Chat,
-                        action: "toggle_voice",
-                    })
-                && app.keymap.chat.toggle_voice.is_pressed(key)
-        };
-        // Transcript interactions consume otherwise-unhandled keys; let enabled voice controls
-        // reach App.
-        if !matches!(&event, TuiEvent::Key(key)
-            if voice_toggle(self, *key)
-                && (!self.transcript_view.owns_interaction_key(*key)
-                    || self.transcript_view.is_select_mode()))
-            && self.handle_owned_transcript_event(tui, app_server, &event)?
-        {
-            return Ok(AppRunControl::Continue);
-        }
-        // Leave browsing before unhandled editing input reaches shortcuts or offline input.
-        // Offline Enter cannot confirm a rewind and leaves the preview available to read.
-        if tui.is_owned_screen()
-            && self.overlay.is_none()
-            && self.backtrack.overlay_preview_active
-            && (matches!(&event, TuiEvent::Key(key)
-                if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                    && !(self.reconnect.offline && key.code == KeyCode::Enter))
-                || matches!(&event, TuiEvent::Paste(text) if !text.is_empty()))
-        {
-            self.cancel_transcript_browsing(tui);
-            // The first lookup used browsing contexts; retry after restoring composer contexts.
-            // Completed chords already identify an action and must not be matched again.
-            if let TuiEvent::Key(key) = event
-                && !crate::keymap::is_dispatch_token_event(key)
-            {
-                let Some(key) = self.route_key_chord_event(tui, key) else {
-                    return Ok(AppRunControl::Continue);
-                };
-                event = TuiEvent::Key(key);
-            }
-        }
         if let TuiEvent::Key(key_event) = &event
-            && voice_toggle(self, *key_event)
+            && key_event.kind == KeyEventKind::Press
+            && self
+                .active_keymap_contexts()
+                .contains_action(crate::keymap::KeymapActionId {
+                    context: crate::keymap::KeymapContext::Chat,
+                    action: "toggle_voice",
+                })
+            && self.keymap.chat.toggle_voice.is_pressed(*key_event)
         {
             self.cancel_transcript_browsing(tui);
             if !self.chat_widget.handle_startup_submission_key(*key_event) {
@@ -1177,7 +1090,7 @@ impl App {
                     }
                 }
                 TuiEvent::Draw | TuiEvent::Resume | TuiEvent::Resize(_) | TuiEvent::FocusGained => {
-                    if self.backtrack_render_pending && !tui.is_owned_screen() {
+                    if self.backtrack_render_pending {
                         self.rebuild_transcript_after_backtrack(tui, screen_size.into())?;
                         self.backtrack_render_pending = false;
                     }
@@ -1197,12 +1110,6 @@ impl App {
                     self.chat_widget.pre_draw_tick();
                     self.refresh_agents_overview_usage(app_server, tui.frame_requester());
                     let rendered_area = self.render_chat_widget_frame(tui, screen_size)?;
-                    if tui.is_owned_screen()
-                        && self.transcript_view.history
-                            != crate::pager_overlay::TranscriptHistoryState::Failed
-                    {
-                        self.request_owned_history(tui, app_server);
-                    }
                     if !had_active_modal
                         && self.chat_widget.has_active_modal()
                         && self.startup_protected_input_boundary
@@ -1210,10 +1117,9 @@ impl App {
                         self.discard_startup_modal_input(tui)?;
                     }
                     if self.chat_widget.ambient_pet_image_enabled() {
-                        let ambient_pet_area = self.conversation_area(screen_size.into());
                         if let Err(err) = tui.draw_ambient_pet_image(
                             self.chat_widget
-                                .ambient_pet_draw(ambient_pet_area, rendered_area.bottom()),
+                                .ambient_pet_draw(screen_size.into(), rendered_area.bottom()),
                         ) {
                             self.handle_ambient_pet_image_render_error(tui, err)?;
                         }
@@ -1233,8 +1139,7 @@ impl App {
                         self.app_event_tx.send(AppEvent::LaunchExternalEditor);
                     }
                 }
-                TuiEvent::Mouse(mouse) => self.start_right_click_paste(tui, mouse),
-                TuiEvent::FocusLost => {}
+                TuiEvent::Mouse(_) | TuiEvent::FocusLost => {}
             }
         }
         if draws_history {
@@ -1277,7 +1182,7 @@ impl App {
                 });
             }
         }
-        // Both transcript owners must consume completions before automatic work advances.
+        // Let the pager consume clipboard completions before advancing automatic work.
         if idle_draw {
             tui.clipboard.advance(tui.frame_requester());
         }
@@ -1294,13 +1199,12 @@ impl App {
         Ok(())
     }
 
-    fn prepare_frame_images(&mut self) -> Option<crate::pets::ImageProtocol> {
+    fn prepare_frame_images(&mut self) {
         let protocol = self.chat_widget.pet_image_support().protocol().filter(|_| {
             !self.app_server_target.uses_remote_workspace()
                 && crate::projectless::has_only_local_environments(&self.environment_manager)
         });
         self.chat_widget.prepare_composer_images(protocol);
-        protocol
     }
 
     fn consume_prompt_handoff_input(
@@ -1372,11 +1276,8 @@ impl App {
         self.reconcile_pending_startup_request();
         self.chat_widget
             .set_sparkle_terminal_focus(tui.is_terminal_focused());
-        let area = if tui.is_owned_screen() {
-            self.render_owned_transcript(tui, screen_size)?
-        } else {
-            self.render_inline_chat_widget_frame(tui, screen_size)?
-        };
+        // Merge-safety anchor: the main conversation always renders into terminal scrollback; only temporary overlays own a separate viewport.
+        let area = self.render_inline_chat_widget_frame(tui, screen_size)?;
         // Merge-safety anchor: a queued prompt stays quarantined independently of startup, including when a redraw beats buffered input or a timer advances the queue during pre_draw_tick.
         if !area.is_empty()
             && self.overlay.is_none()
@@ -1394,10 +1295,6 @@ impl App {
         screen_size: Size,
     ) -> Result<Rect> {
         self.prepare_frame_images();
-        self.chat_widget
-            .empty_state_animation
-            .borrow_mut()
-            .pause_clock();
         self.chat_widget.sync_warnings(&self.transcript_cells);
         let dashboard_visible = self
             .chat_widget

@@ -1,9 +1,12 @@
-//! Follow gestures and the visible return control share one reading-state contract.
+//! Transcript reading position across selection, search, and live updates.
 
 use super::*;
 use crate::history_cell::PlainHistoryCell;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyModifiers;
+use crossterm::event::MouseButton;
+use crossterm::event::MouseEvent;
+use crossterm::event::MouseEventKind;
 use pretty_assertions::assert_eq;
 
 fn cell(text: &str) -> Arc<dyn HistoryCell> {
@@ -13,19 +16,9 @@ fn cell(text: &str) -> Arc<dyn HistoryCell> {
 }
 
 fn paint(view: &mut TranscriptView, cells: &[Arc<dyn HistoryCell>], width: u16) -> Buffer {
-    let area = Rect::new(/*x*/ 0, /*y*/ 0, width, /*height*/ 4);
+    let area = Rect::new(/*x*/ 0, /*y*/ 0, width, /*height*/ 3);
     let mut buf = Buffer::empty(area);
-    view.render(
-        Rect::new(/*x*/ 0, /*y*/ 0, width, /*height*/ 3),
-        &mut buf,
-        cells,
-    );
-    view.render_follow_control(
-        Some(Rect::new(
-            /*x*/ 0, /*y*/ 3, width, /*height*/ 1,
-        )),
-        &mut buf,
-    );
+    view.render(area, &mut buf, cells);
     buf
 }
 
@@ -103,29 +96,11 @@ fn no_op_scroll_keeps_following_and_real_scroll_pauses() {
 }
 
 #[test]
-fn empty_viewport_does_not_show_back_to_bottom() {
-    let cells = vec![cell("one")];
-    let mut view = TranscriptView::default();
-    let gap = Rect::new(
-        /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 1,
-    );
-    let mut buffer = Buffer::empty(gap);
-    view.render(Rect { height: 0, ..gap }, &mut buffer, &cells);
-    view.render_follow_control(Some(gap), &mut buffer);
-
-    assert!(view.is_following());
-    assert!(view.follow_control.area.is_none());
-    assert_eq!(buffer, Buffer::empty(gap));
-    insta::assert_snapshot!(crate::transcript_view::tests::text(&buffer), @"");
-}
-
-#[test]
-fn copying_selection_at_bottom_does_not_show_back_to_bottom() {
+fn copying_selection_at_bottom_keeps_the_tail_visible() {
     let cells = vec![cell("one\ntwo\nthree\nfour\nneedle")];
     let mut view = TranscriptView::default();
     let before = paint(&mut view, &cells, /*width*/ 40);
     assert!(view.tail_visible);
-    assert!(view.follow_control.area.is_none());
 
     view.begin_selection(&cells, /*column*/ 0, /*row*/ 2, /*clicks*/ 2);
     view.end_drag();
@@ -145,7 +120,6 @@ fn copying_selection_at_bottom_does_not_show_back_to_bottom() {
     assert!(view.selected_text(&cells).is_none());
     assert!(!view.is_following());
     assert!(view.tail_visible);
-    assert!(view.follow_control.area.is_none());
     assert_eq!(after, before);
     insta::assert_snapshot!(crate::transcript_view::tests::text(&after), @"
     three
@@ -155,7 +129,7 @@ fn copying_selection_at_bottom_does_not_show_back_to_bottom() {
 }
 
 #[test]
-fn closing_find_at_bottom_does_not_show_back_to_bottom() {
+fn closing_find_at_bottom_keeps_the_tail_visible() {
     let cells = vec![cell("one\ntwo\nthree\nfour\nneedle")];
     let mut view = TranscriptView::default();
     paint(&mut view, &cells, /*width*/ 40);
@@ -171,39 +145,25 @@ fn closing_find_at_bottom_does_not_show_back_to_bottom() {
     assert!(!view.is_search_editing());
     assert!(!view.is_following());
     assert!(view.tail_visible);
-    assert!(view.follow_control.area.is_none());
     assert_eq!(after, before);
 }
 
 #[test]
-fn enlarging_paused_view_hides_back_to_bottom_when_tail_fits() {
+fn enlarging_paused_view_reveals_the_tail_without_following() {
     let cells = vec![cell("one\ntwo\nthree\nfour\nfive")];
     let mut view = TranscriptView::default();
     paint(&mut view, &cells, /*width*/ 40);
     view.scroll(&cells, /*rows*/ -2);
     paint(&mut view, &cells, /*width*/ 40);
-    assert!(view.follow_control.area.is_some());
+    assert!(!view.tail_visible);
 
     let area = Rect::new(
-        /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 6,
+        /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 5,
     );
     let mut buffer = Buffer::empty(area);
-    view.render(
-        Rect::new(
-            /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 5,
-        ),
-        &mut buffer,
-        &cells,
-    );
-    view.render_follow_control(
-        Some(Rect::new(
-            /*x*/ 0, /*y*/ 5, /*width*/ 40, /*height*/ 1,
-        )),
-        &mut buffer,
-    );
+    view.render(area, &mut buffer, &cells);
     assert!(!view.is_following());
     assert!(view.tail_visible);
-    assert!(view.follow_control.area.is_none());
     insta::assert_snapshot!(crate::transcript_view::tests::text(&buffer), @"
     one
     two
@@ -236,98 +196,11 @@ fn copying_live_selection_retains_the_displayed_revision() {
     let buffer = paint(&mut view, &cells, /*width*/ 40);
     assert!(!view.is_following());
     assert!(!view.tail_visible);
-    assert!(view.follow_control.area.is_some());
     assert!(format!("{buffer:?}").contains("original live text"));
-    assert!(
-        crate::transcript_view::tests::text(&buffer).contains("New activity · ↓ Back to bottom")
-    );
     view.jump_to_latest();
     let buffer = paint(&mut view, &cells, /*width*/ 40);
     assert!(format!("{buffer:?}").contains("changed live text"));
     assert!(view.tail_visible);
-    assert!(view.follow_control.area.is_none());
-}
-
-#[test]
-fn control_tracks_pause_activity_hover_resize_and_click() {
-    let mut cells = vec![cell("one\ntwo\nthree\nfour\nfive")];
-    let mut view = TranscriptView::default();
-    paint(&mut view, &cells, /*width*/ 80);
-    assert!(view.follow_control.area.is_none());
-    view.scroll(&cells, /*rows*/ -2);
-    let mut snapshots = vec![format!(
-        "paused\n{:?}",
-        paint(&mut view, &cells, /*width*/ 80)
-    )];
-    cells.push(cell("new output"));
-    for width in [80, 20] {
-        snapshots.push(format!(
-            "activity at {width}\n{:?}",
-            paint(&mut view, &cells, width)
-        ));
-        if width == 80 {
-            let area = view.follow_control.area.unwrap();
-            mouse(&mut view, &cells, MouseEventKind::Moved, area.x, area.y);
-            snapshots.push(format!("hover\n{:?}", paint(&mut view, &cells, width)));
-        }
-    }
-    let area = view.follow_control.area.unwrap();
-    mouse(
-        &mut view,
-        &cells,
-        MouseEventKind::Down(MouseButton::Left),
-        area.x,
-        area.y,
-    );
-    mouse(
-        &mut view,
-        &cells,
-        MouseEventKind::Up(MouseButton::Left),
-        area.x,
-        area.y,
-    );
-    assert!(view.is_following());
-    paint(&mut view, &cells, /*width*/ 20);
-    assert!(view.follow_control.area.is_none());
-    insta::assert_snapshot!("follow_control", snapshots.join("\n\n"));
-}
-
-#[test]
-fn hidden_control_does_not_consume_clicks_and_drag_out_cancels() {
-    let cells = vec![cell("one\ntwo\nthree\nfour")];
-    let mut view = TranscriptView::default();
-    paint(&mut view, &cells, /*width*/ 40);
-    view.scroll(&cells, /*rows*/ -1);
-    paint(&mut view, &cells, /*width*/ 40);
-    let area = view.follow_control.area.unwrap();
-    mouse(
-        &mut view,
-        &cells,
-        MouseEventKind::Down(MouseButton::Left),
-        area.x,
-        area.y,
-    );
-    mouse(
-        &mut view,
-        &cells,
-        MouseEventKind::Up(MouseButton::Left),
-        /*column*/ 0,
-        /*row*/ 0,
-    );
-    assert!(!view.is_following());
-    let mut buf = Buffer::empty(Rect::new(
-        /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 4,
-    ));
-    view.render_follow_control(/*area*/ None, &mut buf);
-    assert!(
-        view.handle_follow_control_mouse(MouseEvent {
-            kind: MouseEventKind::Down(MouseButton::Left),
-            column: area.x,
-            row: area.y,
-            modifiers: KeyModifiers::NONE,
-        })
-        .is_none()
-    );
 }
 
 #[test]

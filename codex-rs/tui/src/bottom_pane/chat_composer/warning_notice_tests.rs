@@ -21,12 +21,10 @@ fn composer() -> ChatComposer {
 }
 
 fn render(composer: &ChatComposer, width: u16, count: usize) -> Buffer {
-    let options = composer.resolve_render_options(ComposerRenderOptions {
-        separate_status_line: true,
+    let options = ComposerRenderOptions {
         warning_count: count,
-        command_popup_placement: CommandPopupPlacement::Overlay,
         ..Default::default()
-    });
+    };
     let area = Rect::new(
         /*x*/ 0,
         /*y*/ 0,
@@ -105,17 +103,6 @@ fn warning_notice_respects_shortcuts_and_interactive_hints() {
     assert!(text(&render(&composer, /*width*/ 64, /*count*/ 2)).contains("f12 to view"));
     composer.footer.show_warnings_key = None;
     assert!(text(&render(&composer, /*width*/ 64, /*count*/ 2)).contains("⚠ 2 · /warnings"));
-    let interactive = TranscriptFooter {
-        text: Line::from("Find: needle").into(),
-        cursor_column: Some(6),
-        is_interactive: true,
-    };
-    let options = composer.resolve_render_options(ComposerRenderOptions {
-        warning_count: 2,
-        footer: Some(&interactive),
-        ..Default::default()
-    });
-    assert!(!composer.show_warning_notice(options));
     let passive = ComposerRenderOptions {
         warning_count: 2,
         ..Default::default()
@@ -133,7 +120,7 @@ fn warning_notice_respects_shortcuts_and_interactive_hints() {
 }
 
 #[test]
-fn warnings_yield_to_queue_controls_and_complete_navigation_hints() {
+fn warnings_yield_to_queue_controls() {
     let mut composer = composer();
     composer.set_text_content("queued draft".into(), Vec::new(), Vec::new());
     composer.set_task_running(/*running*/ true);
@@ -141,25 +128,4 @@ fn warnings_yield_to_queue_controls_and_complete_navigation_hints() {
         render(&composer, /*width*/ 32, /*count*/ 4),
         render(&composer, /*width*/ 32, /*count*/ 0),
     );
-    composer.set_task_running(/*running*/ false);
-    let footer = TranscriptFooter {
-        text: "esc latest".into(),
-        cursor_column: None,
-        is_interactive: false,
-    };
-    let options = composer.resolve_render_options(ComposerRenderOptions {
-        footer: Some(&footer),
-        warning_count: 4,
-        separate_status_line: true,
-        ..Default::default()
-    });
-    for width in [12, 20] {
-        let area = Rect::new(/*x*/ 0, /*y*/ 0, width, /*height*/ 1);
-        let notice = composer.warning_notice_layout(area, options);
-        assert_eq!(notice.is_some(), width > 12);
-        if let Some((warning, _)) = notice {
-            assert!(warning.x >= footer.text.width() as u16 + 2);
-            assert_eq!(warning.right(), area.right() - 1);
-        }
-    }
 }

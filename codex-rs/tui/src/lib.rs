@@ -1,6 +1,6 @@
 // Forbid accidental stdout/stderr writes in the *library* portion of the TUI.
-// The standalone `codex-tui` binary prints a short help message before the
-// alternate‑screen mode starts; that file opts‑out locally via `allow`.
+// The standalone `codex-tui` binary prints a short help message before
+// terminal initialization; that file opts out locally via `allow`.
 #![recursion_limit = "256"]
 #![deny(clippy::print_stdout, clippy::print_stderr)]
 #![deny(clippy::disallowed_methods)]
@@ -75,7 +75,6 @@ use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_absolute_path::canonicalize_existing_preserving_symlinks;
 use codex_utils_home_dir::find_codex_home;
 use color_eyre::eyre::WrapErr;
-use crossterm::SynchronizedUpdate;
 use cwd_prompt::CwdPromptAction;
 pub use daemon_startup::uses_wsl_drvfs;
 pub use session_archive_commands::DeleteConfirmation;
@@ -135,7 +134,6 @@ mod collaboration_modes;
 mod color;
 mod config_panel;
 mod config_update;
-mod copy_input_guard;
 pub(crate) mod custom_terminal;
 mod daybreak;
 mod experimental_features;
@@ -178,7 +176,6 @@ mod keymap_setup;
 mod line_truncation;
 pub(crate) mod live_wrap;
 mod local_settings;
-mod rendered_selection;
 pub use live_wrap::RowBuilder;
 mod local_chatgpt_auth;
 mod managed_new_thread_defaults;
@@ -243,11 +240,9 @@ mod token_usage;
 mod tool_output;
 mod tooltips;
 mod transcript_image;
-mod transcript_mode;
 mod transcript_reflow;
 mod transcript_view;
 mod tui;
-mod turn_tip;
 mod ui_consts;
 mod ui_tree;
 mod unarchive_prompt;
@@ -2237,35 +2232,13 @@ async fn run_ratatui_app(
         config.cwd.as_path(),
     );
 
-    // Count launches that reach final config resolution, regardless of screen policy.
-    if config.analytics_enabled != Some(false)
-        && config.otel.metrics_exporter != codex_config::types::OtelExporterKind::None
-        && let Some(metrics) = codex_otel::global()
-    {
-        let _ = metrics.counter(
-            "codex.tui.fullscreen_transcript",
-            /*inc*/ 1,
-            &[("enabled", &config.tui_fullscreen_transcript.to_string())],
-        );
-    }
-
-    // Cloud configuration and session selection can change screen policy after first paint.
+    // Merge-safety anchor: final configuration can change overlay policy, never the inline conversation.
     let use_alt_screen = determine_alt_screen_mode(
         cli.no_alt_screen,
         config.tui_alternate_screen,
         tui.terminal_app_over_ssh,
     );
-    let mode = crate::transcript_mode::TranscriptMode::resolve(
-        config.tui_fullscreen_transcript,
-        use_alt_screen,
-    );
-    if use_alt_screen != tui.is_alt_screen_enabled() || mode.is_owned() != tui.is_owned_screen() {
-        std::io::stdout().sync_update(|_| {
-            tui.set_alt_screen_enabled(use_alt_screen);
-            tui.set_owned_screen(mode.is_owned())?;
-            startup_draft.redraw_if_visible(&mut tui)
-        })??;
-    }
+    tui.set_alt_screen_enabled(use_alt_screen);
 
     let local_settings = crate::local_settings::LocalSettings::for_tui(&config, &tui);
     crate::markdown_render::preferences::init(local_settings.tui.rendering);

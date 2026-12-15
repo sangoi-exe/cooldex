@@ -70,11 +70,10 @@ mod input_boundary;
 #[cfg(unix)]
 mod job_control;
 mod keyboard_modes;
-mod link_pointer;
 mod notification_preview;
 #[cfg(test)]
-#[path = "tui/owned_screen_tests.rs"]
-mod owned_screen_tests;
+#[path = "tui/overlay_lifecycle_tests.rs"]
+mod overlay_lifecycle_tests;
 #[cfg(all(test, unix))]
 #[path = "tui_panic_tests.rs"]
 mod panic_tests;
@@ -677,7 +676,7 @@ pub enum TuiEvent {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum MouseCapture {
     #[default]
-    /// Follow the session default: capture only when the TUI owns the screen.
+    /// Restore the default terminal input policy when no pager requests capture.
     Inherit,
     Enabled,
     /// Let the terminal handle gestures, including selection and opening links.
@@ -685,17 +684,12 @@ pub(crate) enum MouseCapture {
 }
 
 impl MouseCapture {
-    fn captures_mouse(self, owned_screen: bool) -> bool {
-        match self {
-            Self::Inherit => owned_screen,
-            Self::Enabled => true,
-            Self::Disabled => false,
-        }
+    fn captures_mouse(self) -> bool {
+        self == Self::Enabled
     }
 }
 
 pub struct Tui {
-    pub(crate) link_hover: link_pointer::LinkHover,
     frame_requester: FrameRequester,
     draw_tx: broadcast::Sender<()>,
     pub(super) event_broker: Arc<EventBroker>,
@@ -710,7 +704,7 @@ pub struct Tui {
     alt_saved_viewport: Option<ratatui::layout::Rect>,
     #[cfg(unix)]
     suspend_context: SuspendContext,
-    // True when an overlay or the owned transcript uses the alternate screen.
+    // True while an overlay uses the alternate screen.
     alt_screen_active: Arc<AtomicBool>,
     // True when terminal/tab is focused; updated internally from crossterm events
     terminal_focused: Arc<AtomicBool>,
@@ -720,10 +714,8 @@ pub struct Tui {
     notification_backend: Option<DesktopNotificationBackend>,
     notification_condition: NotificationCondition,
     scrollback: ScrollbackStrategy,
-    // When false, overlays stay on the inline screen.
+    // Merge-safety anchor: only temporary overlays can switch screens; the conversation stays inline.
     alt_screen_enabled: bool,
-    // Keep the alternate screen alive when an overlay closes.
-    owned_screen: bool,
     pub(crate) mouse_capture: MouseCapture,
     // Copies and native ownership survive closing an overlay or startup picker.
     pub(crate) clipboard: crate::clipboard_copy::worker::ClipboardWorker,
@@ -769,7 +761,6 @@ impl Tui {
         let event_broker = EventBroker::new();
 
         Self {
-            link_hover: link_pointer::LinkHover::default(),
             frame_requester,
             draw_tx,
             event_broker: Arc::new(event_broker),
@@ -792,7 +783,6 @@ impl Tui {
             notification_condition: NotificationCondition::default(),
             scrollback,
             alt_screen_enabled: true,
-            owned_screen: false,
             mouse_capture: MouseCapture::Inherit,
             clipboard: Default::default(),
             _stderr_guard: stderr_guard,
@@ -801,60 +791,7 @@ impl Tui {
 
     /// Set whether overlays switch to the alternate screen or stay inline.
     pub fn set_alt_screen_enabled(&mut self, enabled: bool) {
-        if !enabled && self.owned_screen {
-            let _ = self.set_owned_screen(/*owned*/ false);
-        }
         self.alt_screen_enabled = enabled;
-    }
-
-    /// Defer a fresh fullscreen launch until its first synchronized frame is ready.
-    pub(crate) fn prepare_owned_screen(&mut self, owned: bool) -> Result<()> {
-        if owned && self.alt_screen_enabled && !self.is_alt_screen_active() {
-            self.owned_screen = true;
-            self.frame_requester.schedule_frame();
-            Ok(())
-        } else {
-            self.set_owned_screen(owned)
-        }
-    }
-
-    /// Own the terminal for the session, unless alternate-screen rendering is disabled.
-    ///
-    /// Closing an overlay retains the screen; external programs and suspension temporarily
-    /// restore the shell. Startup resolves ownership before the conversation begins.
-    pub fn set_owned_screen(&mut self, owned: bool) -> Result<()> {
-        let owned = owned && self.alt_screen_enabled;
-        if self.owned_screen == owned {
-            return Ok(());
-        }
-        let transition = if owned {
-            self.owned_screen = true;
-            if self.is_alt_screen_active() {
-                ALTERNATE_SCREEN
-                    .configure_input(self.terminal.backend_mut(), /*capture_mouse*/ true)
-            } else {
-                self.enter_alt_screen()
-            }
-        } else {
-            self.leave_alt_screen_for_handoff()
-        };
-        if let Err(error) = transition {
-            self.owned_screen = self.is_alt_screen_active();
-            self.terminal.invalidate_viewport();
-            return Err(error);
-        }
-        self.owned_screen = owned;
-        self.frame_requester.schedule_frame();
-        Ok(())
-    }
-
-    /// Whether the session owns the screen, including while temporarily yielding to an editor.
-    pub fn is_owned_screen(&self) -> bool {
-        self.transcript_mode().is_owned()
-    }
-
-    pub(crate) fn transcript_mode(&self) -> crate::transcript_mode::TranscriptMode {
-        crate::transcript_mode::TranscriptMode::resolve(self.owned_screen, self.alt_screen_enabled)
     }
 
     /// Retain the mouse capture policy across temporary editor, suspend and panic handoffs.
@@ -865,7 +802,6 @@ impl Tui {
                 &ALTERNATE_SCREEN,
                 self.terminal.backend_mut(),
                 mouse_capture,
-                self.owned_screen,
             )
         } else {
             self.mouse_capture = mouse_capture;
@@ -904,7 +840,6 @@ impl Tui {
 
     // Drop crossterm EventStream to avoid stdin conflicts with other processes.
     pub fn pause_events(&mut self) {
-        self.link_hover.mouse = None;
         self.event_broker.pause_events();
     }
 
@@ -928,7 +863,7 @@ impl Tui {
         set_modes()?;
         self._stderr_guard.recover_after_caught_panic()?;
         self.terminal.invalidate_cursor_state();
-        if self.is_owned_screen() || self.mouse_capture != MouseCapture::Inherit {
+        if self.mouse_capture != MouseCapture::Inherit {
             let saved = self.alt_saved_viewport;
             self.alt_screen_active
                 .store(/*val*/ false, Ordering::Relaxed);
@@ -1125,23 +1060,14 @@ impl Tui {
             .clear_frame_images(&mut self.retained_images)?;
         // Entry can change buffers before later input-mode configuration fails.
         self.terminal.invalidate_cursor_state();
-        if self.owned_screen {
-            // Returning to the shell must not resurrect an editable inline composer.
-            self.terminal.hide_cursor()?;
-            self.terminal.clear()?;
-        }
         let result = ALTERNATE_SCREEN.enter(
             self.terminal.backend_mut(),
-            self.mouse_capture.captures_mouse(self.owned_screen),
+            self.mouse_capture.captures_mouse(),
         );
         self.alt_screen_active
             .store(ALTERNATE_SCREEN.is_active(), Ordering::Relaxed);
         if !self.is_alt_screen_active() {
             return result;
-        }
-        if self.owned_screen {
-            // A newly entered screen may have its own visible cursor state.
-            self.terminal.hide_cursor()?;
         }
         if let Ok(size) = self.terminal.size() {
             self.alt_saved_viewport = Some(self.terminal.viewport_area);
@@ -1157,18 +1083,14 @@ impl Tui {
         result
     }
 
-    /// Close an overlay, preserving the alternate screen when the session owns it.
+    /// Close the overlay and restore the inline viewport.
     pub fn leave_alt_screen(&mut self) -> Result<()> {
         let input_result = self.set_mouse_capture(MouseCapture::Inherit);
-        if self.is_owned_screen() {
-            self.terminal.invalidate_viewport();
-            return input_result;
-        }
         let leave_result = self.leave_alt_screen_for_handoff();
         input_result.and(leave_result)
     }
 
-    /// Yield to the shell even when the session owns the alternate screen.
+    /// Yield to an external program without forgetting the overlay's input policy.
     fn leave_alt_screen_for_handoff(&mut self) -> Result<()> {
         if !self.alt_screen_enabled || !self.is_alt_screen_active() {
             return Ok(());
@@ -1232,15 +1154,11 @@ impl Tui {
         if self.is_alt_screen_active() {
             self.leave_alt_screen()?;
         }
-        if self.is_owned_screen() {
-            self.terminal.clear()?;
-        } else {
-            self.terminal.clear_scrollback_and_visible_screen_ansi()?;
-            let mut area = self.terminal.viewport_area;
-            if area.y > 0 {
-                area.y = 0;
-                self.terminal.set_viewport_area(area);
-            }
+        self.terminal.clear_scrollback_and_visible_screen_ansi()?;
+        let mut area = self.terminal.viewport_area;
+        if area.y > 0 {
+            area.y = 0;
+            self.terminal.set_viewport_area(area);
         }
         Ok(())
     }
@@ -1350,17 +1268,12 @@ impl Tui {
                 prepared.apply(
                     &mut self.terminal,
                     screen_size,
-                    self.owned_screen,
-                    self.mouse_capture.captures_mouse(self.owned_screen),
+                    self.mouse_capture.captures_mouse(),
                 )?;
             }
 
             if self.clear_thread_switch_on_draw {
                 self.clear_for_thread_switch()?;
-                pending_viewport_area = None;
-            }
-            if self.owned_screen && !self.is_alt_screen_active() {
-                self.enter_alt_screen()?;
                 pending_viewport_area = None;
             }
 
@@ -1499,16 +1412,12 @@ impl Tui {
                 prepared.apply(
                     &mut self.terminal,
                     screen_size,
-                    self.owned_screen,
-                    self.mouse_capture.captures_mouse(self.owned_screen),
+                    self.mouse_capture.captures_mouse(),
                 )?;
             }
 
             if self.clear_thread_switch_on_draw {
                 self.clear_for_thread_switch()?;
-            }
-            if self.owned_screen && !self.is_alt_screen_active() {
-                self.enter_alt_screen()?;
             }
 
             let terminal = &mut self.terminal;

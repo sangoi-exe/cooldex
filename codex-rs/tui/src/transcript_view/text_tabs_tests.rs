@@ -1,4 +1,4 @@
-//! Tab display and source-coordinate regressions for owned transcript rows.
+//! Tab display and source-coordinate regressions for transcript rows.
 
 use super::TextLayout;
 use crate::terminal_hyperlinks::HyperlinkLine;

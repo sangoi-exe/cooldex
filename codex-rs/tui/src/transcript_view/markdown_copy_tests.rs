@@ -470,11 +470,7 @@ fn copied_selection_keeps_its_revision_and_format_across_resize() {
         .unwrap();
         assert_eq!(view.selected_text(&cells).as_deref(), Some("selected"));
         assert_eq!(
-            view.finish_copy(
-                &cells,
-                &(1, Ok(CopyStatus::Confirmed)),
-                /*current*/ true
-            ),
+            view.finish_copy(&cells, &(1, Ok(CopyStatus::Confirmed))),
             Some(false)
         );
         assert_eq!(view.has_selection_range(), !clear_selection);

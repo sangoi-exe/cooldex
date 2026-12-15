@@ -422,10 +422,7 @@ impl App {
             return;
         }
         let local_settings = self.local_settings.reloaded(&config);
-        let keymap = match RuntimeKeymap::for_session(
-            &local_settings.tui.keymap,
-            local_settings.workspace_enabled(&config),
-        ) {
+        let keymap = match RuntimeKeymap::from_config(&local_settings.tui.keymap) {
             Ok(keymap) => keymap,
             Err(error) => return self.chat_widget.add_error_message(error),
         };

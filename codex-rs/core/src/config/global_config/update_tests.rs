@@ -658,7 +658,7 @@ fn global_layer_identity_and_native_precedence_are_respected() -> anyhow::Result
             ConfigLayerSource::Project {
                 dot_codex_folder: AbsolutePathBuf::from_absolute_path("/virtual/work/.codex")?,
             },
-            source("[tui]\nfullscreen_transcript = false\n")?,
+            source("[tui]\ncopy_on_select_clear_selection = true\n")?,
         ),
         ConfigLayerEntry::new(
             ConfigLayerSource::SessionFlags,
@@ -680,7 +680,10 @@ fn global_layer_identity_and_native_precedence_are_respected() -> anyhow::Result
     assert_eq!(main["tui"]["auto_recap"].as_bool(), Some(true));
     assert_eq!(main["tui"]["raw_output_mode"].as_bool(), Some(false));
     assert_eq!(main["tui"]["question_esc_back"].as_bool(), Some(true));
-    assert_eq!(main["tui"]["fullscreen_transcript"].as_bool(), Some(true));
+    assert_eq!(
+        main["tui"]["copy_on_select_clear_selection"].as_bool(),
+        Some(false)
+    );
     assert_eq!(main["tui"]["status_line_use_colors"].as_bool(), Some(true));
     assert!(
         !main["tui"]

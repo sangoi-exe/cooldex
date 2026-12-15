@@ -1,4 +1,4 @@
-//! Resolve first-frame screen ownership from the existing client configuration loader.
+//! Resolve first-frame preferences from the existing client configuration loader.
 //!
 //! The caller supplies its resolved profile overrides and configuration cwd, so this path does
 //! not introduce separate profile or project precedence. Loading excludes cloud fetches and
@@ -56,15 +56,11 @@ pub(super) async fn load(
     )
     .map_err(io::Error::other)?;
     let settings = &local_settings.tui;
-    // Terminal probing happens after configuration loads; startup finalizes this before painting.
+    // Merge-safety anchor: only temporary screens use this preference; terminal probing can restrict it further.
     let use_alt_screen = crate::determine_alt_screen_mode(
         cli.no_alt_screen,
         settings.alternate_screen,
         /*terminal_app_over_ssh*/ false,
-    );
-    let transcript_mode = crate::transcript_mode::TranscriptMode::resolve(
-        settings.fullscreen_transcript,
-        use_alt_screen,
     );
     let status_line_enabled = settings
         .status_line
@@ -72,17 +68,12 @@ pub(super) async fn load(
         .is_none_or(|items| !items.is_empty());
     let keymap = RuntimeKeymap::from_config(&settings.keymap).map_err(io::Error::other)?;
     let disable_paste_burst = settings.disable_paste_burst.unwrap_or(false);
-    let welcome_motion = crate::motion::MotionMode::from_animations_enabled(
-        settings.animations && settings.effects.welcome,
-    );
     Ok(StartupPresentation {
         bootstrap_config,
         local_settings,
         screen: StartupScreen {
             use_alt_screen,
-            transcript_mode,
             status_line_enabled,
-            welcome_motion,
             keymap,
             disable_paste_burst,
         },

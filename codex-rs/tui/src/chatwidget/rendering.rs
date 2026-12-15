@@ -1,4 +1,4 @@
-//! Shared composer and live-history composition for inline and owned transcript surfaces.
+//! Compose the inline conversation and live history above the composer.
 
 use super::provider_error::ProviderErrorNotice;
 use super::transcript::ActiveCellLayoutCache;
@@ -167,8 +167,7 @@ impl ChatWidget {
                     .selected_index_for_present_view(crate::app::AGENTS_OVERVIEW_VIEW_ID)
                     .is_some())
         {
-            return self
-                .bottom_pane_renderable(crate::bottom_pane::ComposerRenderOptions::default());
+            return self.bottom_pane_renderable();
         }
 
         let active_cell_right_reserve = self.ambient_pet_wrap_reserved_cols();
@@ -229,22 +228,15 @@ impl ChatWidget {
         }
         flex.push(
             /*flex*/ 0,
-            self.bottom_pane_renderable(crate::bottom_pane::ComposerRenderOptions::default())
-                .inset(Insets::tlbr(
-                    /*top*/ 1, /*left*/ 0, /*bottom*/ 0, /*right*/ 0,
-                )),
+            self.bottom_pane_renderable().inset(Insets::tlbr(
+                /*top*/ 1, /*left*/ 0, /*bottom*/ 0, /*right*/ 0,
+            )),
         );
         RenderableItem::Owned(Box::new(flex))
     }
 
     /// Returns the composer, footer, and active modal without the live transcript above it.
-    ///
-    /// Both transcript surfaces use this composition so read-only notices and cursor placement
-    /// remain consistent. Owned transcripts reserve their shared hint row above the composer.
-    pub(crate) fn bottom_pane_renderable<'a>(
-        &'a self,
-        mut options: crate::bottom_pane::ComposerRenderOptions<'a>,
-    ) -> RenderableItem<'a> {
+    pub(crate) fn bottom_pane_renderable(&self) -> RenderableItem<'_> {
         if self.fork_in_progress {
             RenderableItem::Owned(Box::new(
                 Paragraph::new("Forking conversation…".dim()).inset(Insets::tlbr(
@@ -289,13 +281,13 @@ impl ChatWidget {
             } else {
                 self.ambient_pet_wrap_reserved_cols()
             };
-            options.rendered_selection = Some(&self.rendered_selection);
-            options.image_previews = self.composer_images.as_ref();
-            options.warning_count = self.warning_display_state.count;
-            options.textarea_right_reserve = right_reserve;
-            options.separate_status_line = options.command_popup_placement
-                != crate::bottom_pane::CommandPopupPlacement::AboveComposer;
-            let bottom_pane = self.bottom_pane.backdrop_with_options(options);
+            let bottom_pane =
+                self.bottom_pane
+                    .backdrop_with_options(crate::bottom_pane::ComposerRenderOptions {
+                        image_previews: self.composer_images.as_ref(),
+                        warning_count: self.warning_display_state.count,
+                        textarea_right_reserve: right_reserve,
+                    });
             let above_composer = if self.quick_dial_menu {
                 RenderableItem::Owned(Box::new(self.quick_dial_hud()))
             } else if let Some(pending) = &self.safety_recourse

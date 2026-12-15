@@ -76,17 +76,14 @@ fn contains_text(buffer: &Buffer, text: &str) -> bool {
 }
 
 #[tokio::test]
-async fn owned_bottom_pane_preserves_draft_cursor_and_read_only_notice() {
+async fn bottom_pane_preserves_draft_cursor_and_read_only_notice() {
     let (mut widget, _sender, _events, _operations) = make_chatwidget_manual_with_sender().await;
     widget.handle_paste("draft stays here".to_string());
     let area = Rect::new(
         /*x*/ 0, /*y*/ 8, /*width*/ 60, /*height*/ 8,
     );
     let render_bottom = |widget: &ChatWidget| {
-        let bottom = widget.bottom_pane_renderable(crate::bottom_pane::ComposerRenderOptions {
-            command_popup_placement: crate::bottom_pane::CommandPopupPlacement::Overlay,
-            ..Default::default()
-        });
+        let bottom = widget.bottom_pane_renderable();
         let mut buffer = Buffer::empty(area);
         bottom.render(area, &mut buffer);
         (buffer, bottom.cursor_pos(area), bottom.cursor_style(area))

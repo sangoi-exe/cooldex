@@ -245,7 +245,6 @@ async fn queued_slash_compact_dispatches_after_active_turn() {
     handle_turn_started(&mut chat, "turn-1");
 
     queue_composer_text_with_tab(&mut chat, "/compact");
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
     assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
     assert_eq!(
@@ -821,7 +820,6 @@ async fn goal_slash_command_with_extra_os_emits_set_goal_event() {
     let command = "/goooooooooooal --tokens 98.5K improve benchmark coverage";
 
     submit_composer_text(&mut chat, command);
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
     let event = rx.try_recv().expect("expected goal draft event");
     let AppEvent::SetThreadGoalDraft {
@@ -918,8 +916,6 @@ async fn bare_goal_slash_command_drains_pending_submission_state() {
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
-
     assert_matches!(
         rx.try_recv(),
         Ok(AppEvent::OpenThreadGoalMenu { thread_id: opened }) if opened == thread_id
@@ -947,7 +943,6 @@ async fn goal_control_slash_commands_emit_goal_events() {
             .set_composer_text(command.into(), Vec::new(), Vec::new());
         chat.handle_key_event(KeyCode::Esc.into());
         chat.handle_key_event(KeyCode::Enter.into());
-        assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
         match status {
             Some(status) => {
@@ -1004,7 +999,6 @@ async fn goal_edit_slash_command_opens_goal_editor() {
         chat.thread_id = thread_id;
 
         submit_composer_text(&mut chat, "/goal edit");
-        assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
         let event = rx.try_recv().expect("expected goal editor event");
         let AppEvent::OpenThreadGoalEditor {
@@ -1673,7 +1667,6 @@ async fn slash_copy_state_tracks_turn_complete_final_reply() {
 #[tokio::test]
 async fn slash_copy_picker_uses_completed_commentary_during_active_turn() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     complete_turn_with_message(&mut chat, "turn-1", Some("Previous final response"));
     handle_turn_started(&mut chat, "active");
     let commentary = "Here is the command:\n\n```sh\necho current\n```";
@@ -1709,7 +1702,6 @@ async fn slash_copy_picker_uses_completed_commentary_during_active_turn() {
 #[tokio::test]
 async fn slash_copy_picker_preserves_completed_source_whitespace_and_hides_directives() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     let source = concat!(
         "Intro ::git-push{cwd=\"/repo\"}\r\n\r\n",
         "```powershell\r\nWrite-Output value  \r\nWrite-Output done\t\r\n```\r\n\r\n",
@@ -1766,7 +1758,6 @@ async fn slash_copy_picker_defers_queued_input_until_selection_or_cancellation_s
         for close_key in [KeyCode::Enter, KeyCode::Esc] {
             let (mut chat, mut rx, mut op_rx) =
                 make_chatwidget_manual(/*model_override*/ None).await;
-            chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
             chat.thread_id = Some(ThreadId::new());
             complete_turn_with_message(&mut chat, "previous", Some("Previous response"));
             handle_turn_started(&mut chat, "active");
@@ -1820,7 +1811,6 @@ async fn slash_copy_picker_defers_queued_input_until_selection_or_cancellation_s
 #[tokio::test]
 async fn slash_copy_picker_previews_whole_response_code_blocks_and_blockquotes() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     chat.transcript.last_agent_markdown = Some(
         "Overview\n\n```python\nprint('first')\nprint('second')\n```\n\n> Important quote\n\n```sh\necho done\n```"
             .to_string(),
@@ -1940,7 +1930,6 @@ async fn slash_copy_status_yields_to_later_turns_and_commands_even_after_refresh
         NextTurn::ShellCommand,
     ] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(Some("gpt-5.4")).await;
-        chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
         chat.thread_id = Some(ThreadId::new());
         complete_turn_with_message(&mut chat, "turn-1", Some("Original reply"));
         set_chatgpt_auth(&mut chat);
@@ -1989,7 +1978,6 @@ async fn slash_copy_status_yields_to_later_turns_and_commands_even_after_refresh
 async fn slash_copy_status_yields_to_queued_commands_after_queued_status() {
     for command in ["/rename Queued rename", "!echo hello"] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-        chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
         chat.thread_id = Some(ThreadId::new());
         handle_turn_started(&mut chat, "turn-1");
         queue_composer_text_with_tab(&mut chat, "/status");
@@ -2016,7 +2004,6 @@ async fn slash_copy_status_yields_to_queued_commands_after_queued_status() {
 async fn slash_copy_picker_waits_for_submission_after_typing_or_autocomplete() {
     for select_from_autocomplete in [false, true] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-        chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
         chat.transcript.last_agent_markdown = Some("Ready to copy".to_string());
         chat.bottom_pane
             .set_composer_text("/cop".to_string(), Vec::new(), Vec::new());
@@ -2041,7 +2028,6 @@ async fn slash_copy_picker_waits_for_submission_after_typing_or_autocomplete() {
 
         chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-        assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
         let popup = render_bottom_popup(&chat, /*width*/ 80);
         assert!(popup.contains("Whole response"), "picker: {popup}");
         assert!(chat.bottom_pane.composer_text().is_empty());
@@ -2052,7 +2038,6 @@ async fn slash_copy_picker_waits_for_submission_after_typing_or_autocomplete() {
 #[tokio::test]
 async fn slash_copy_picker_waits_for_submission_after_paste() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     chat.transcript.last_agent_markdown = Some("Ready to copy".to_string());
 
     chat.handle_paste("/copy".to_string());
@@ -2063,7 +2048,6 @@ async fn slash_copy_picker_waits_for_submission_after_paste() {
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
     assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Whole response"));
     assert!(chat.bottom_pane.composer_text().is_empty());
     assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
@@ -2072,7 +2056,6 @@ async fn slash_copy_picker_waits_for_submission_after_paste() {
 #[tokio::test]
 async fn slash_copy_picker_numeric_shortcuts_copy_whole_response_and_exact_code() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     let markdown = "Intro\n\n```rust\nfn main() {\n    run();\n}\n```";
     chat.transcript.last_agent_markdown = Some(markdown.to_string());
 
@@ -2099,7 +2082,6 @@ async fn slash_copy_picker_renders_only_whole_responses_as_markdown() {
     use crate::clipboard_copy::CopyFormat;
 
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     let markdown = "**Intro**\n\n```text\n# literal *code*\n```\n\n> **Quote**\n";
     chat.transcript.last_agent_markdown = Some(markdown.to_string());
     for (key, expected) in [
@@ -2129,7 +2111,6 @@ async fn slash_copy_picker_renders_only_whole_responses_as_markdown() {
 #[tokio::test]
 async fn slash_copy_picker_preserves_nested_blockquote_markdown_and_code() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     chat.transcript.last_agent_markdown =
         Some("> **outer**\n> > _nested_\n> ```sh\n> nested()\n> ```\n".to_string());
 
@@ -2154,7 +2135,6 @@ async fn slash_copy_picker_preserves_nested_blockquote_markdown_and_code() {
 #[tokio::test]
 async fn slash_copy_picker_supports_arrow_navigation_enter_and_scrolling() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     chat.transcript.last_agent_markdown = Some(
         (1..=11)
             .map(|index| format!("```sh\nexample_{index}()\n```\n"))
@@ -2181,7 +2161,6 @@ async fn slash_copy_picker_supports_arrow_navigation_enter_and_scrolling() {
 #[tokio::test]
 async fn slash_copy_picker_escape_dismisses_without_copying() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     chat.transcript.last_agent_markdown = Some("Nothing copied".to_string());
 
     chat.dispatch_command(SlashCommand::Copy);
@@ -2196,7 +2175,6 @@ async fn slash_copy_picker_escape_dismisses_without_copying() {
 #[tokio::test]
 async fn slash_copy_picker_remains_available_from_parent_owned_threads() {
     let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     chat.transcript.last_agent_markdown = Some("Safe local copy".to_string());
     chat.set_parent_owned_thread();
     chat.bottom_pane
@@ -2205,7 +2183,6 @@ async fn slash_copy_picker_remains_available_from_parent_owned_threads() {
     chat.handle_key_event(KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
     assert!(!render_bottom_popup(&chat, /*width*/ 80).contains("Whole response"));
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
     assert!(render_bottom_popup(&chat, /*width*/ 80).contains("Whole response"));
     chat.handle_key_event(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
 
@@ -2369,7 +2346,6 @@ async fn assert_daybreak_catalog_and_account_gates(provider_id: &str) {
 #[tokio::test]
 async fn slash_copy_reports_when_no_agent_response_exists() {
     let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-    chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
 
     chat.dispatch_command(SlashCommand::Copy);
 
@@ -2678,7 +2654,6 @@ async fn copy_shortcut_submits_markdown_and_reports_completion_once() {
         chat.handle_key_event(KeyEvent::new(KeyCode::Char('o'), KeyModifiers::CONTROL)),
         crate::chatwidget::KeyEventAction::CopyLastResponse(text) if &*text == "copy me"
     );
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
     assert!(rx.try_recv().is_err());
     chat.show_copy_result(
         "last message",
@@ -2687,10 +2662,10 @@ async fn copy_shortcut_submits_markdown_and_reports_completion_once() {
     let pending = lines_to_single_string(&drain_insert_history(&mut rx)[0]);
     insta::assert_snapshot!("pending_copy", pending);
     let completion = (1, Ok(crate::clipboard_copy::CopyStatus::Confirmed));
-    chat.finish_clipboard(&completion, /*composer_visible*/ true);
+    chat.finish_clipboard(&completion);
     let result = lines_to_single_string(&drain_insert_history(&mut rx)[0]);
     assert!(result.contains("Copied last message to clipboard"));
-    chat.finish_clipboard(&completion, /*composer_visible*/ true);
+    chat.finish_clipboard(&completion);
     assert!(drain_insert_history(&mut rx).is_empty());
     chat.show_copy_result(
         "last message",
@@ -2848,8 +2823,6 @@ async fn slash_new_with_name_requests_named_session() {
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
-
     assert_matches!(
         rx.try_recv(),
         Ok(AppEvent::NewSession {
@@ -2865,8 +2838,6 @@ async fn slash_clear_with_name_requests_named_session() {
         .set_composer_text("/clear   Add User  ".to_string(), Vec::new(), Vec::new());
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
     assert_matches!(
         rx.try_recv(),
@@ -2898,7 +2869,6 @@ async fn slash_clear_after_ctrl_c_keeps_stashed_draft_recallable() {
     chat.bottom_pane
         .set_composer_text("/clear".to_string(), Vec::new(), Vec::new());
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
     assert_matches!(rx.try_recv(), Ok(AppEvent::ClearUi { name: None }));
     chat.handle_key_event(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
@@ -2993,7 +2963,6 @@ async fn slash_mcp_verbose_requests_full_inventory_via_app_server() {
     chat.thread_id = Some(thread_id);
 
     submit_composer_text(&mut chat, "/mcp verbose");
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
     assert!(active_blob(&chat).contains("Loading MCP inventory"));
     assert_matches!(
@@ -3014,7 +2983,6 @@ async fn slash_mcp_login_targets_the_active_thread() {
 
     submit_composer_text(&mut chat, "/mcp login enterprise");
 
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
     assert_matches!(
         rx.try_recv(),
         Ok(AppEvent::StartMcpLogin { name, thread_id: actual_thread_id })
@@ -3194,7 +3162,6 @@ async fn slash_resume_with_arg_requests_named_session_while_mcp_startup_is_runni
         Vec::new(),
     );
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
     assert_matches!(
         rx.try_recv(),
@@ -3227,7 +3194,6 @@ async fn slash_pets_with_arg_selects_named_pet() {
     chat.bottom_pane
         .set_composer_text("/pets chefito".to_string(), Vec::new(), Vec::new());
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
 
     assert_matches!(
         rx.try_recv(),
@@ -3246,7 +3212,6 @@ async fn slash_pet_disable_aliases_work_on_unsupported_terminal() {
         chat.bottom_pane
             .set_composer_text(input.to_string(), Vec::new(), Vec::new());
         chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-        assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
         assert_matches!(rx.try_recv(), Ok(AppEvent::PetDisabled));
         assert_matches!(rx.try_recv(), Err(TryRecvError::Empty));
         assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
@@ -3373,8 +3338,6 @@ async fn slash_fork_with_name_requests_named_fork() {
 
     chat.handle_key_event(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
 
-    assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
-
     assert_matches!(
         rx.try_recv(),
         Ok(AppEvent::ForkCurrentSession {
@@ -3452,10 +3415,6 @@ async fn slash_cd_changes_current_session_after_replay_and_defaults_to_home() {
         .set_composer_text("/cd".to_string(), Vec::new(), Vec::new());
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
     for expected in ["/tmp", "~"] {
-        // Only the interactive submission adds a follow event; queued dispatch already owns it.
-        if expected == "~" {
-            assert_matches!(rx.try_recv(), Ok(AppEvent::FollowTranscript));
-        }
         assert_matches!(
             rx.try_recv(),
             Ok(AppEvent::ChangeWorkingDirectory { thread_id: actual, requested_cwd })
@@ -3938,36 +3897,4 @@ async fn transcript_copy_feedback_stays_in_the_footer_without_history_or_interru
         "transcript_copy_failure",
         render_bottom_popup(&chat, /*width*/ 80)
     );
-}
-
-#[tokio::test]
-async fn owned_copy_guard_defers_queued_input_until_released() {
-    for queued in ["/new", "/clear", "follow-up prompt"] {
-        let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
-        chat.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
-        chat.thread_id = Some(ThreadId::new());
-        complete_turn_with_message(&mut chat, "previous", Some("Previous response"));
-        handle_turn_started(&mut chat, "active");
-        queue_composer_text_with_tab(&mut chat, queued);
-        chat.dispatch_command(SlashCommand::Copy);
-        let guard = std::iter::from_fn(|| rx.try_recv().ok())
-            .find_map(|event| match event {
-                AppEvent::SelectTranscriptCopy { guard, .. } => Some(guard),
-                _ => None,
-            })
-            .unwrap();
-        complete_turn_with_message(&mut chat, "active", Some("New response"));
-        assert_eq!(chat.input_queue.queued_user_messages.len(), 1);
-        assert_matches!(op_rx.try_recv(), Err(TryRecvError::Empty));
-        while let Ok(event) = rx.try_recv() {
-            assert!(!matches!(
-                event,
-                AppEvent::NewSession { .. } | AppEvent::ClearUi { .. }
-            ));
-        }
-        drop(guard);
-        assert_matches!(rx.try_recv(), Ok(AppEvent::TranscriptCopyClosed));
-        chat.maybe_send_next_queued_input();
-        assert!(chat.input_queue.queued_user_messages.is_empty());
-    }
 }

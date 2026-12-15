@@ -1,8 +1,7 @@
 ---
 source: tui/src/app/tests/background_task_defaults_tests.rs
-expression: "snapshots.join(\"\\n\\n\")"
+expression: "crate::chatwidget::tests::helpers::normalize_snapshot_paths(snapshot)"
 ---
-owned=false
 startup:
 
 
@@ -11,19 +10,6 @@ startup:
 
 attached:
 
-
-› draft during startup
-
-  GPT-6.1-Sol default · /tmp/project
-
-owned=true
-startup:
-
-› draft during startup
-
-
-
-attached:
 
 › draft during startup
 

@@ -17,9 +17,7 @@
 //! breaks, interior separators hang off the preceding row without changing the editable text.
 //! Visible web URLs carry their complete terminal hyperlink destination across wrapped rows;
 //! masked rendering never exposes hyperlink destinations.
-//! Mouse selection and wheel browsing use those same visual rows and keep graphemes and elements
-//! atomic. Wheel browsing leaves the caret in place; moving or editing returns to caret following.
-//! The editing module resolves replacement targets shared by insertion and paste-context inspection.
+//! Merge-safety anchor: editing and paste classification share the same atomic insertion target. The viewport follows the keyboard caret.
 
 use crate::key_hint::KeyBindingListExt;
 use crate::key_hint::is_altgr;
@@ -46,7 +44,6 @@ use ratatui::text::Span;
 use ratatui::widgets::StatefulWidgetRef;
 use ratatui::widgets::WidgetRef;
 use std::borrow::Cow;
-use std::cell::Cell;
 use std::cell::OnceCell;
 use std::cell::Ref;
 use std::cell::RefCell;
@@ -56,7 +53,6 @@ use unicode_segmentation::UnicodeSegmentation;
 
 mod editing;
 mod hyperlinks;
-mod mouse;
 mod paste_anchor;
 pub(in crate::bottom_pane) mod register;
 mod single_line;
@@ -151,9 +147,6 @@ pub(crate) struct TextArea {
     text: String,
     single_line: bool,
     cursor_pos: usize,
-    mouse_selection: Option<mouse::MouseSelection>,
-    last_click: Option<(std::time::Instant, u16, u16, u8)>,
-    rendered_area: Cell<Rect>,
     wrap_cache: RefCell<Option<WrapCache>>,
     preferred_col: Option<usize>,
     elements: Vec<TextElement>,
@@ -185,14 +178,6 @@ struct WrapCache {
 pub(crate) struct TextAreaState {
     /// Index into wrapped lines of the first visible line.
     pub(in crate::bottom_pane) scroll: u16,
-    /// Caret at the time of manual scrolling. A changed caret resumes following automatically.
-    manual_cursor: Option<usize>,
-}
-
-impl TextAreaState {
-    pub(crate) fn follow_cursor(&mut self) {
-        self.manual_cursor = None;
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,9 +211,6 @@ impl TextArea {
             prefix_insertion_revision: 0,
             single_line: false,
             cursor_pos: 0,
-            mouse_selection: None,
-            last_click: None,
-            rendered_area: Cell::new(Rect::default()),
             wrap_cache: RefCell::new(None),
             preferred_col: None,
             elements: Vec::new(),
@@ -288,7 +270,6 @@ impl TextArea {
         self.deferred_shell_prefix = None;
         let filtered = self.filter_line_breaks(text);
         let text = filtered.as_ref();
-        self.mouse_selection = None;
         // Stage 1: replace the raw text and keep the cursor in a safe byte range.
         self.text = text.to_string();
         self.cursor_pos = self.cursor_pos.clamp(0, self.text.len());
@@ -488,7 +469,6 @@ impl TextArea {
     pub fn insert_str_at(&mut self, pos: usize, text: &str) {
         let filtered = self.filter_line_breaks(text);
         let text = filtered.as_ref();
-        self.mouse_selection = None;
         self.clear_vim_replace_recovery();
         let pos = self.clamp_pos_for_insertion(pos);
         if pos == 0 && !text.is_empty() {
@@ -518,7 +498,6 @@ impl TextArea {
     fn replace_range_raw(&mut self, range: std::ops::Range<usize>, text: &str) {
         let filtered = self.filter_line_breaks(text);
         let text = filtered.as_ref();
-        self.mouse_selection = None;
         assert!(range.start <= range.end);
         let start = range.start.clamp(0, self.text.len());
         let end = range.end.clamp(0, self.text.len());
@@ -560,7 +539,6 @@ impl TextArea {
     }
 
     pub fn set_cursor(&mut self, pos: usize) {
-        self.mouse_selection = None;
         self.cursor_pos = pos.clamp(0, self.text.len());
         self.cursor_pos = self.clamp_pos_to_nearest_boundary(self.cursor_pos);
         self.preferred_col = None;
@@ -665,11 +643,7 @@ impl TextArea {
         if !matches!(event.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
             return;
         }
-        self.last_click = None;
         if self.vim_enabled {
-            if self.is_vim_normal_mode() {
-                self.mouse_selection = None;
-            }
             self.handle_vim_input(event);
         } else {
             let keymap = self.editor_keymap.clone();
@@ -678,8 +652,6 @@ impl TextArea {
     }
 
     pub fn input_with_keymap(&mut self, event: KeyEvent, keymap: &EditorKeymap) {
-        self.last_click = None;
-        self.end_mouse_drag();
         if keymap.insert_newline.is_pressed(event) {
             self.insert_str("\n");
             return;
@@ -797,8 +769,6 @@ impl TextArea {
         } else {
             tracing::debug!(kind = ?event.kind, modifiers = ?event.modifiers, "Unhandled key event in TextArea");
         }
-
-        self.mouse_selection = None;
     }
 
     fn handle_vim_input(&mut self, event: KeyEvent) {
@@ -823,7 +793,6 @@ impl TextArea {
             return;
         }
         if self.is_vim_replace_mode()
-            && self.mouse_selection_range().is_none()
             && self.is_delete_backward_key(event)
             && self.apply_vim_insert_action(VimAction::RestoreReplacedCharacter)
         {
@@ -838,7 +807,6 @@ impl TextArea {
     }
 
     fn leave_vim_insert_mode(&mut self) {
-        self.mouse_selection = None;
         let bol = self.beginning_of_current_line();
         if self.cursor_pos > bol {
             self.cursor_pos = self.prev_atomic_boundary(self.cursor_pos).max(bol);
@@ -1369,7 +1337,7 @@ impl TextArea {
             self.insert_str(text);
         } else {
             // Rich objects use the same insertion boundary as insert_element, including in R.
-            self.replace_range(self.mouse_selection_range().unwrap_or(start..start), text);
+            self.replace_range(start..start, text);
         }
         self.vim_commands.replaying = replaying;
         register::paste_elements(self, start, snapshot.elements.clone());
@@ -1735,7 +1703,7 @@ impl TextArea {
             .map(|element| element.id)
     }
 
-    /// Merge-safety anchor: semantic relabeling preserves a reserved image target; replacing that element still cancels it.
+    /// Merge-safety anchor: relabeling must move a pending image insertion point with the surrounding draft.
     /// Renames a single text element in-place, keeping it atomic.
     ///
     /// Use this when the element payload is an identifier (e.g. a placeholder) that must be
@@ -1751,14 +1719,10 @@ impl TextArea {
             return false;
         };
 
-        self.update_element_payload(self.elements[idx].id, new, /*rename*/ true)
+        self.replace_element_payload_by_id(self.elements[idx].id, new)
     }
 
     pub(crate) fn replace_element_payload_by_id(&mut self, id: u64, new: &str) -> bool {
-        self.update_element_payload(id, new, /*rename*/ false)
-    }
-
-    fn update_element_payload(&mut self, id: u64, new: &str, rename: bool) -> bool {
         let Some(idx) = self.elements.iter().position(|element| element.id == id) else {
             return false;
         };
@@ -1773,12 +1737,7 @@ impl TextArea {
         let inserted_len = new.len();
         let diff = inserted_len as isize - removed_len as isize;
 
-        self.shift_selection_origin(end, diff);
-        if rename {
-            self.rename_paste_anchor(range.clone(), new.len());
-        } else {
-            self.edit_paste_anchor(range.clone(), new.len());
-        }
+        self.edit_paste_anchor(range.clone(), new.len());
         self.text.replace_range(range, new);
         self.wrap_cache.replace(None);
         self.preferred_col = None;
@@ -2201,7 +2160,7 @@ impl TextArea {
     /// Calculate the scroll offset that should be used to satisfy the
     /// invariants given the current area size and wrapped lines.
     ///
-    /// - Cursor is on screen unless the user scrolled away without moving it.
+    /// - Keep the cursor on screen.
     /// - No scrolling if content fits in the area.
     fn effective_scroll(&self, area: Rect, lines: &[Range<usize>], state: TextAreaState) -> u16 {
         let total_lines = u16::try_from(lines.len()).unwrap_or(u16::MAX);
@@ -2215,9 +2174,6 @@ impl TextArea {
 
         let max_scroll = total_lines.saturating_sub(area.height);
         let mut scroll = state.scroll.min(max_scroll);
-        if state.manual_cursor == Some(self.cursor_pos) {
-            return scroll;
-        }
 
         // Ensure cursor is visible within [scroll, scroll + area_height)
         if cursor_line_idx < scroll {
@@ -2251,7 +2207,6 @@ impl StatefulWidgetRef for &TextArea {
     type State = TextAreaState;
 
     fn render_ref(&self, area: Rect, buf: &mut Buffer, state: &mut Self::State) {
-        self.rendered_area.set(area);
         if self.single_line {
             if !area.is_empty() {
                 let (start, _) = self.single_line_viewport(area.width);
@@ -2284,7 +2239,6 @@ impl TextArea {
         state: &mut TextAreaState,
         mask_char: char,
     ) {
-        self.rendered_area.set(area);
         let lines = self.wrapped_lines(area.width);
         let scroll = self.effective_scroll(area, &lines, *state);
         state.scroll = scroll;
@@ -2306,7 +2260,6 @@ impl TextArea {
         base_style: Style,
         highlights: &[(Range<usize>, Style)],
     ) {
-        self.rendered_area.set(area);
         let lines = self.wrapped_lines(area.width);
         let scroll = self.effective_scroll(area, &lines, *state);
         state.scroll = scroll;
@@ -2342,18 +2295,11 @@ impl TextArea {
                 base_style,
             );
 
-            // Selection takes precedence over elements and search highlights.
-            let selection = self.mouse_selection_range();
             let overlays = self
                 .elements
                 .iter()
                 .map(|element| (&element.range, element_style))
-                .chain(highlights.iter().map(|(range, style)| (range, *style)))
-                .chain(
-                    selection
-                        .as_ref()
-                        .map(|range| (range, base_style.reversed())),
-                );
+                .chain(highlights.iter().map(|(range, style)| (range, *style)));
             for (overlay_range, style) in overlays {
                 let overlap_start = overlay_range.start.max(line_range.start);
                 let overlap_end = overlay_range.end.min(line_range.end);

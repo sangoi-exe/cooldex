@@ -4,9 +4,7 @@ use super::*;
 use crate::clipboard_copy::CopyStatus;
 use crate::transcript_view::tests::cell;
 use crate::transcript_view::tests::render;
-use crate::transcript_view::tests::text;
 use pretty_assertions::assert_eq;
-use std::time::Instant;
 
 #[test]
 fn right_click_retains_selection_until_confirmed_and_preserves_reading_position() {
@@ -24,7 +22,6 @@ fn right_click_retains_selection_until_confirmed_and_preserves_reading_position(
         row: 0,
         modifiers: KeyModifiers::NONE,
     };
-    let mut frames = Vec::new();
     for result in [
         Err("clipboard unavailable".to_owned()),
         Ok(CopyStatus::Unconfirmed),
@@ -51,28 +48,7 @@ fn right_click_retains_selection_until_confirmed_and_preserves_reading_position(
                 position,
             )
         );
-        view.show_copy_feedback(&copied, selected.chars().count());
-        let mut buffer = Buffer::empty(Rect::new(
-            /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 4,
-        ));
-        view.render(
-            Rect::new(
-                /*x*/ 0, /*y*/ 0, /*width*/ 40, /*height*/ 3,
-            ),
-            &mut buffer,
-            &cells,
-        );
-        view.render_composer_gap(
-            Some(Rect::new(
-                /*x*/ 0, /*y*/ 3, /*width*/ 40, /*height*/ 1,
-            )),
-            /*hint*/ None,
-            &mut buffer,
-            Instant::now(),
-        );
-        frames.push(format!("{result:?}\n{}", text(&buffer)));
     }
-    insta::assert_snapshot!(frames.join("\n\n"));
     assert!(view.handle_mouse(click, &cells).is_none());
 }
 

@@ -96,7 +96,6 @@ impl TranscriptView {
         if self.select_mode.is_some() {
             return true;
         }
-        self.copy_mode = None;
         self.cancel_beginning();
         let has_range = self.has_selection_range();
         if self.selection.is_none() {

@@ -43,7 +43,7 @@ async fn text_selection_temporarily_replaces_the_rendered_backtrack_highlight() 
         let Some(Overlay::Transcript(overlay)) = app.overlay.as_mut() else {
             panic!("expected transcript overlay");
         };
-        overlay.browsing_footer = footer.and_then(|footer| footer.text.lines.into_iter().next());
+        overlay.browsing_footer = footer;
         overlay.render(area, &mut buffer);
         let highlighted = buffer
             .content

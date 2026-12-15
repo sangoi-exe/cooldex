@@ -1,8 +1,19 @@
 ---
 source: tui/src/app/tests.rs
-expression: "transcript_composer::buffer_text(&buffer).trim()"
+expression: detailed.trim()
 ---
+/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / / / /
+
 › Earlier exchange
 
 
 New exchange
+
+
+
+
+
+
+Earlier messages available.  ⌃space select
+ ↑/↓ to scroll · pgup/pgdn to page · home/end to jump
+ q close · f3 find · esc browse prompts

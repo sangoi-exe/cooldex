@@ -55,12 +55,6 @@ impl ChatWidget {
                 let params = crate::config_panel::copy_on_select(&self.local_settings.tui, &keymap);
                 self.bottom_pane.show_selection_view(params);
             }
-            ConfigEditor::RightClickPaste => {
-                let keymap = self.bottom_pane.list_keymap();
-                let params =
-                    crate::config_panel::right_click_paste(&self.local_settings.tui, &keymap);
-                self.bottom_pane.show_selection_view(params);
-            }
             ConfigEditor::NotificationCondition => {
                 let keymap = self.bottom_pane.list_keymap();
                 let params =
@@ -195,10 +189,6 @@ impl ChatWidget {
             copy_on_select: self
                 .local_settings
                 .copy_on_select(&codex_terminal_detection::terminal_info()),
-            right_click_paste: crate::app::PasteEnvironment::detect().status(
-                self.local_settings.tui.right_click_paste,
-                self.local_settings.transcript_mode,
-            ),
             custom_notification_filters: self.local_settings.custom_notification_filters,
         }
     }

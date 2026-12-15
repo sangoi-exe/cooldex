@@ -1,11 +1,7 @@
 //! One session-lived worker owns blocking clipboard operations and native leases.
 //! Setup has a five-second budget, but abandoning it cannot interrupt an OS call.
-//! There is no general backlog: the worker stays busy until that call returns. Only the
-//! latest selection publication and one PRIMARY read can wait, with publication ordered
-//! first. Their UI owners cancel by dropping their scopes. Once delivery starts it must
-//! finish. Text reads have the same budget for the whole operation; late results are
-//! discarded. Image reads share the same arbitration and remain busy until the native call
-//! actually returns, even if their draft cancels. Terminal escape sequences are emitted by the UI.
+//! There is no general backlog: the worker stays busy until that call returns. Only the latest PRIMARY publication can wait. Its UI owner cancels by dropping its scope before delivery starts.
+//! Text reads have the same budget for the whole operation; late results are discarded. Image reads share the same arbitration and remain busy until the native call actually returns, even if their draft cancels. Terminal escape sequences are emitted by the UI.
 
 use super::ClipboardLease;
 use super::CopyFormat;
@@ -91,14 +87,7 @@ pub(crate) enum CopyDestination {
     ClipboardAndPrimary(Arc<str>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub(crate) enum PasteSource {
-    Clipboard,
-    Primary,
-}
-
 enum Request {
-    WarmTextReader,
     Copy {
         text: Arc<str>,
         format: CopyFormat,
@@ -106,7 +95,6 @@ enum Request {
         setup: Arc<CopySetup>,
     },
     Read {
-        source: PasteSource,
         deadline: Instant,
         response: mpsc::Sender<Result<String, String>>,
     },
@@ -121,9 +109,8 @@ enum Request {
 struct PendingRead {
     frames: FrameRequester,
     deadline: Instant,
-    source: PasteSource,
     owner: Weak<()>,
-    response: Option<mpsc::Receiver<Result<String, String>>>,
+    response: mpsc::Receiver<Result<String, String>>,
     expired: bool,
 }
 
@@ -162,12 +149,7 @@ pub(crate) struct ClipboardWorker {
 
 impl ClipboardWorker {
     pub(crate) fn is_busy(&self) -> bool {
-        self.pending.is_some()
-            || self.pending_image.is_some()
-            || self
-                .pending_read
-                .as_ref()
-                .is_some_and(|read| read.response.is_some())
+        self.pending.is_some() || self.pending_image.is_some() || self.pending_read.is_some()
     }
 
     pub(crate) fn copy(
@@ -247,15 +229,6 @@ impl ClipboardWorker {
         Ok(CopyStatus::Pending(id))
     }
 
-    pub(crate) fn warm_text_reader(&mut self, frames: FrameRequester) -> Result<(), String> {
-        self.ensure_started(frames)?;
-        self.requests
-            .as_ref()
-            .ok_or("clipboard worker stopped")?
-            .send(Request::WarmTextReader)
-            .map_err(|_| "clipboard worker stopped".to_string())
-    }
-
     /// Merge-safety anchor: image reads use the same worker as copy, text, and PRIMARY and never queue behind them.
     pub(crate) fn read_image(
         &mut self,
@@ -305,53 +278,31 @@ impl ClipboardWorker {
         Ok(())
     }
 
-    /// Accept one text read. PRIMARY may wait behind its publication; CLIPBOARD never queues.
-    /// The caller must retain the scope until it consumes or cancels the read.
-    pub(crate) fn read_text(
-        &mut self,
-        source: PasteSource,
-        frames: FrameRequester,
-    ) -> Result<Option<Arc<()>>, String> {
-        if self.pending_read.is_some() || (source == PasteSource::Clipboard && self.is_busy()) {
+    /// Merge-safety anchor: keyboard reads never queue; the pager publishes PRIMARY but does not read it.
+    /// Keep the returned scope until delivery or cancellation.
+    pub(crate) fn read_text(&mut self, frames: FrameRequester) -> Result<Option<Arc<()>>, String> {
+        if self.is_busy() {
             return Ok(None);
         }
         self.ensure_started(frames.clone())?;
         let deadline = Instant::now() + SETUP_TIMEOUT;
-        let owner = Arc::new(());
-        let wait = self.is_busy() || (source == PasteSource::Primary && self.primary.is_some());
-        self.pending_read = Some(PendingRead {
-            frames: frames.clone(),
-            deadline,
-            source,
-            owner: Arc::downgrade(&owner),
-            response: None,
-            expired: false,
-        });
-        self.read_result = None;
-        if !wait {
-            self.start_read()?;
-        }
-        frames.schedule_frame_in(SETUP_TIMEOUT);
-        Ok(Some(owner))
-    }
-
-    fn start_read(&mut self) -> Result<(), String> {
-        let read = self
-            .pending_read
-            .as_mut()
-            .ok_or("no clipboard read pending")?;
         let (response, receiver) = mpsc::channel();
         self.requests
             .as_ref()
             .ok_or("clipboard worker stopped")?
-            .send(Request::Read {
-                source: read.source,
-                deadline: read.deadline,
-                response,
-            })
+            .send(Request::Read { deadline, response })
             .map_err(|_| "clipboard worker stopped".to_string())?;
-        read.response = Some(receiver);
-        Ok(())
+        let owner = Arc::new(());
+        self.pending_read = Some(PendingRead {
+            frames: frames.clone(),
+            deadline,
+            owner: Arc::downgrade(&owner),
+            response: receiver,
+            expired: false,
+        });
+        self.read_result = None;
+        frames.schedule_frame_in(SETUP_TIMEOUT);
+        Ok(Some(owner))
     }
 
     pub(crate) fn take_text_result(&mut self) -> Option<Result<String, String>> {
@@ -371,14 +322,6 @@ impl ClipboardWorker {
         if self.is_busy() {
             return;
         }
-        // Target validation may have dropped the scope after this draw's poll.
-        if self
-            .pending_read
-            .as_ref()
-            .is_some_and(|read| read.owner.strong_count() == 0)
-        {
-            self.pending_read = None;
-        }
         if let Some((text, owner)) = self.primary.take()
             && owner.strong_count() > 0
         {
@@ -389,13 +332,6 @@ impl ClipboardWorker {
                 frames,
                 Some(owner),
             );
-        }
-        if !self.is_busy()
-            && self.pending_read.is_some()
-            && let Err(error) = self.start_read()
-            && let Some(read) = self.pending_read.take()
-        {
-            self.read_result = Some((read.deadline, read.owner, Err(error)));
         }
     }
 
@@ -426,10 +362,6 @@ impl ClipboardWorker {
                 let mut primary_lease: Option<ClipboardLease> = None;
                 while let Ok(request) = incoming.recv() {
                     let (outcome, terminal_sequence) = match request {
-                        Request::WarmTextReader => {
-                            LazyCell::force(&read);
-                            continue;
-                        }
                         Request::Copy {
                             text,
                             format,
@@ -455,16 +387,8 @@ impl ClipboardWorker {
                                 _ => copy(&text, format, &setup),
                             }
                         }
-                        Request::Read {
-                            source,
-                            deadline,
-                            response,
-                        } => {
-                            let result = match source {
-                                PasteSource::Clipboard => read(deadline),
-                                PasteSource::Primary => super::primary::read(deadline),
-                            };
-                            let _ = response.send(result);
+                        Request::Read { deadline, response } => {
+                            let _ = response.send(read(deadline));
                             frames.schedule_frame();
                             continue;
                         }
@@ -531,14 +455,14 @@ impl ClipboardWorker {
                     Err("clipboard read timed out".into()),
                 ));
             }
-            match read.response.as_ref().map(mpsc::Receiver::try_recv) {
-                Some(Ok(result)) => {
+            match read.response.try_recv() {
+                Ok(result) => {
                     if !read.expired {
                         self.read_result = Some((read.deadline, read.owner.clone(), result));
                     }
                     self.pending_read = None;
                 }
-                Some(Err(mpsc::TryRecvError::Disconnected)) => {
+                Err(mpsc::TryRecvError::Disconnected) => {
                     if !read.expired {
                         self.read_result = Some((
                             read.deadline,
@@ -548,8 +472,7 @@ impl ClipboardWorker {
                     }
                     self.pending_read = None;
                 }
-                None if read.expired => self.pending_read = None,
-                Some(Err(mpsc::TryRecvError::Empty)) | None => {
+                Err(mpsc::TryRecvError::Empty) => {
                     if !read.expired {
                         read.frames.schedule_frame_in(
                             read.deadline.saturating_duration_since(Instant::now()),
@@ -632,12 +555,7 @@ mod image_tests {
             panic!("expected image request");
         };
         assert!(worker.is_busy());
-        assert!(
-            worker
-                .read_text(PasteSource::Clipboard, frames.clone())
-                .unwrap()
-                .is_none()
-        );
+        assert!(worker.read_text(frames.clone()).unwrap().is_none());
         assert_eq!(
             worker.copy("copy".into(), CopyFormat::PlainText, frames),
             Ok(CopyStatus::Busy)

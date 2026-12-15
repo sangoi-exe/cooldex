@@ -14,22 +14,15 @@ impl App {
         .then(|| KeyBinding::from_event(*key))
     }
 
-    pub(super) fn select_mode_owns_chord(&self, tui: &tui::Tui, key_event: KeyEvent) -> bool {
-        let select_mode = matches!(
-            &self.overlay,
-            Some(Overlay::Transcript(overlay)) if overlay.is_select_mode()
-        ) || (tui.is_owned_screen()
-            && self.overlay.is_none()
-            && self.transcript_view.is_select_mode());
-        if !select_mode {
+    pub(super) fn select_mode_owns_chord(&self, key_event: KeyEvent) -> bool {
+        let Some(Overlay::Transcript(overlay)) = &self.overlay else {
+            return false;
+        };
+        if !overlay.is_select_mode() {
             return false;
         }
-        let contexts = self.key_chord_contexts(tui);
-        let search_editing = matches!(
-            &self.overlay,
-            Some(Overlay::Transcript(overlay)) if overlay.is_search_editing()
-        ) || (self.overlay.is_none()
-            && self.transcript_view.is_search_editing());
+        let contexts = self.active_keymap_contexts();
+        let search_editing = overlay.is_search_editing();
         let (code, modifiers) =
             crate::key_hint::normalize_key_parts(key_event.code, key_event.modifiers);
         let fixed_search_control = search_editing
@@ -92,7 +85,9 @@ impl App {
                             | (crate::keymap::KeymapContext::Chat, "toggle_voice")
                             | (
                                 crate::keymap::KeymapContext::Pager,
-                                "find"
+                                "close"
+                                    | "close_transcript"
+                                    | "find"
                                     | "scroll_up"
                                     | "scroll_down"
                                     | "page_up"
@@ -102,9 +97,7 @@ impl App {
                                     | "jump_top"
                                     | "jump_bottom"
                             )
-                    ) || (self.overlay.is_some()
-                        && action.context == crate::keymap::KeymapContext::Pager
-                        && matches!(action.action, "close" | "close_transcript"))
+                    )
                 }
         };
         let completed_action = |dispatch| {

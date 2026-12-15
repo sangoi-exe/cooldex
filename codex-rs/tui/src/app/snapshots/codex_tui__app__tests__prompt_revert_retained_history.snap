@@ -1,0 +1,27 @@
+---
+source: tui/src/app/tests.rs
+expression: transcript
+---
+/ T R A N S C R I P T / / / / / / / / / / / / / / / / / / / / / / / / / / / / /
+
+› retained prompt
+
+  [Image #1]
+  [Image #2]
+
+› selected prompt [Image #1]
+
+
+• Conversation reverted to this point. File changes are unchanged.
+
+
+
+
+
+
+
+
+
+Earlier messages available.  ⌃space select
+ ↑/↓ to scroll · pgup/pgdn to page · home/end to jump
+ q close · f3 find · esc browse prompts

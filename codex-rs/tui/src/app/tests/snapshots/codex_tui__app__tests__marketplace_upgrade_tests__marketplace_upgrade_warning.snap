@@ -5,24 +5,11 @@ expression: "normalize_snapshot_paths(format!(\"Warning notice:\\n{notice}\\n\\n
 Warning notice:
 
 
-
-
-
-
-
-
-
-
-
-
 › Ask Codex to do anything
 
-  GPT-5.6-Sol default · /tmp/project
-  ? for shortcuts                                     ⚠ 2 warnings · f2 to view
+  GPT-5.6-Sol default · /tmp/project                  ⚠ 2 warnings · f2 to view
 
 First warning details:
-
-
 
 
   Warnings · 1 of 2 · Startup
@@ -39,8 +26,6 @@ First warning details:
   k keep & next · esc dismiss & close · ⌃o copy · ←/→ warning
 
 Second warning details:
-
-
 
 
   Warnings · 2 of 2 · Startup

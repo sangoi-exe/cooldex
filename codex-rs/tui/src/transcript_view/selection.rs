@@ -19,7 +19,6 @@ struct PendingCopy {
     detailed: bool,
     follow: bool,
     clear_selection: bool,
-    characters: usize,
 }
 
 pub(super) struct Selection {
@@ -90,49 +89,6 @@ impl Selection {
 }
 
 impl TranscriptView {
-    pub(super) fn select_copy_range(
-        &mut self,
-        cells: &[Arc<dyn HistoryCell>],
-        index: usize,
-        range: std::ops::Range<usize>,
-    ) {
-        let Some(layout) = self.layout(cells, index) else {
-            return;
-        };
-        let key = self.entry_key(cells, index);
-        let start = Anchor {
-            key,
-            index,
-            offset: range.start,
-            row_bias: 0,
-        };
-        let end = Anchor {
-            offset: range.end,
-            ..start
-        };
-        let mut snapshot = self.capture_snapshot(cells);
-        snapshot.pinned.retain(|key, _| *key == EntryKey::Live);
-        snapshot.pinned.insert(key, layout);
-        self.selection = Some(Selection {
-            pending_copy: None,
-            primary_owner: None,
-            snapshot,
-            start,
-            end,
-            dragging: false,
-            moved: false,
-            moved_vertically: false,
-            pointer_origin_row: 0,
-            resume_on_empty: false,
-            pointer: None,
-            pressed_link: None,
-            origin: (start, end),
-            unit: SelectionUnit::Character,
-            preferred_column: None,
-        });
-        self.reveal_copy_context(cells);
-    }
-
     pub(super) fn begin_selection(
         &mut self,
         cells: &[Arc<dyn HistoryCell>],
@@ -140,7 +96,6 @@ impl TranscriptView {
         row: u16,
         clicks: u8,
     ) {
-        self.copy_mode = None;
         let Some((anchor, layout)) = self.hit_test(column, row) else {
             return;
         };
@@ -183,7 +138,6 @@ impl TranscriptView {
     /// Rejoin current history, retaining Find offsets or a replaced group until navigation.
     /// Real selections keep their reading position, including a retired live revision.
     pub(crate) fn end_selection(&mut self, cells: &[Arc<dyn HistoryCell>]) {
-        self.copy_mode = None;
         let Some(selection) = self.selection.take() else {
             return;
         };
@@ -235,7 +189,6 @@ impl TranscriptView {
         let Some(mut selection) = self.selection.take() else {
             return;
         };
-        self.copy_mode = None;
         // A Shift-click starts a new pointer gesture while retaining the text anchor.
         if !selection.dragging {
             selection.pointer_origin_row = row;
@@ -370,42 +323,20 @@ impl TranscriptView {
             layout.copy_lines(range, separator, &mut lines);
             previous = Some(layout);
         }
-        let override_payload = self.copy_mode.as_ref().and_then(|mode| {
-            if mode.whole {
-                mode.response.as_ref().map(|(_, text)| {
-                    (
-                        text.to_string(),
-                        crate::clipboard_copy::CopyFormat::Markdown,
-                    )
-                })
-            } else {
-                mode.source
-                    .as_ref()
-                    .map(|text| (text.clone(), crate::clipboard_copy::CopyFormat::PlainText))
-            }
-        });
-        let (text, format) = override_payload.unwrap_or_else(|| {
-            let (serialized, format) = crate::markdown_copy::selection(&lines, text);
-            if format == CopyFormat::Markdown {
-                (
-                    crate::markdown_copy::literal_selection(&lines, text),
-                    CopyFormat::MarkdownSelection(serialized.into()),
-                )
-            } else {
-                (serialized, format)
-            }
-        });
-        let characters = text.chars().count();
+        let (serialized, format) = crate::markdown_copy::selection(&lines, text);
+        let (text, format) = if format == CopyFormat::Markdown {
+            (
+                crate::markdown_copy::literal_selection(&lines, text),
+                CopyFormat::MarkdownSelection(serialized.into()),
+            )
+        } else {
+            (serialized, format)
+        };
         let result = copy(&text, format);
-        self.show_copy_feedback(&result, characters);
         match result {
             Ok(crate::clipboard_copy::CopyStatus::Confirmed) => {
                 if clear_selection {
-                    let copy_mode = self.copy_mode.is_some();
                     self.end_selection(cells);
-                    if copy_mode {
-                        self.jump_to_latest();
-                    }
                 }
             }
             Ok(crate::clipboard_copy::CopyStatus::Pending(id)) => {
@@ -416,9 +347,8 @@ impl TranscriptView {
                         end: selection.end,
                         position: self.position,
                         detailed: self.detailed,
-                        follow: clear_selection && self.copy_mode.is_some(),
+                        follow: false,
                         clear_selection,
-                        characters,
                     });
                 }
             }
@@ -431,17 +361,14 @@ impl TranscriptView {
         result
     }
 
-    /// Apply selection copy keys consistently in owned, overlay and rendered-region views.
-    /// Plain UI regions keep their visible text; transcript copies retain Markdown metadata.
+    /// Transcript copies retain Markdown metadata.
     /// PRIMARY is always plaintext, and automatic copies update both X11 selections.
     pub(crate) fn copy_action(
         &mut self,
         tui: &mut Tui,
         cells: &[Arc<dyn HistoryCell>],
         action: &ViewAction,
-        format: crate::clipboard_copy::CopyFormat,
-    ) -> Option<(usize, CopyResult)> {
-        use crate::clipboard_copy::CopyFormat;
+    ) -> Option<CopyResult> {
         use crate::clipboard_copy::CopyStatus;
 
         let text = match action {
@@ -464,14 +391,7 @@ impl TranscriptView {
         let mut primary_owner = None;
         let result =
             self.copy_selected_text_with(cells, text, clear_selection, |rich, rich_format| {
-                let (copy_text, format) = match format {
-                    CopyFormat::PlainText => (text, CopyFormat::PlainText),
-                    CopyFormat::Markdown => (rich, rich_format),
-                    CopyFormat::MarkdownSelection(source) => {
-                        (text, CopyFormat::MarkdownSelection(source))
-                    }
-                };
-                let (result, owner) = tui.copy_selection(copy_text, format, selection_copy, text);
+                let (result, owner) = tui.copy_selection(rich, rich_format, selection_copy, text);
                 primary_owner = owner;
                 result
             });
@@ -485,7 +405,7 @@ impl TranscriptView {
         {
             self.follow_pending_copy();
         }
-        Some((text.chars().count(), result))
+        Some(result)
     }
 
     pub(crate) fn follow_pending_copy(&mut self) {
@@ -503,40 +423,23 @@ impl TranscriptView {
         &mut self,
         cells: &[Arc<dyn HistoryCell>],
         completion: &(u64, crate::clipboard_copy::worker::CopyResult),
-        current: bool,
     ) -> Option<bool> {
-        // Feedback also belongs to composer copies and survives selection changes. Complete
-        // its matching ticket even when the selection can no longer consume the result.
-        if let Some(feedback) = &self.copy_feedback
-            && let Ok(crate::clipboard_copy::CopyStatus::Pending(id)) = feedback.result
-        {
-            if id == completion.0 {
-                self.show_copy_feedback(&completion.1, feedback.characters);
-            } else if id < completion.0 {
-                // A picker can consume this result and start another copy while the view
-                // is hidden. A newer completion proves the older request is no longer pending.
-                self.copy_feedback = None;
-            }
-        }
         let selection = self.selection.as_mut()?;
         if selection.pending_copy.as_ref()?.id != completion.0 {
             return None;
         }
         let pending = selection.pending_copy.take()?;
-        if !current
-            || (pending.start, pending.end) != (selection.start, selection.end)
+        if (pending.start, pending.end) != (selection.start, selection.end)
             || pending.position != self.position
             || pending.detailed != self.detailed
         {
             return None;
         }
-        let characters = pending.characters;
         if pending.clear_selection
             && completion.1 == Ok(crate::clipboard_copy::CopyStatus::Confirmed)
         {
             self.end_selection(cells);
         }
-        self.show_copy_feedback(&completion.1, characters);
         Some(pending.follow && completion.1 == Ok(crate::clipboard_copy::CopyStatus::Confirmed))
     }
 
@@ -551,7 +454,6 @@ impl TranscriptView {
 
     /// End the pointer gesture without discarding selected text when input ownership changes.
     pub(crate) fn end_drag(&mut self) {
-        self.follow_control = Default::default();
         if self.has_pending_latest_selection() {
             self.position = Position::Latest;
             self.selection = None;
@@ -684,20 +586,6 @@ impl TranscriptView {
                 self.area.width,
                 /*height*/ 1,
             );
-            if self.copy_mode.is_some() {
-                // Full-entry selections include final padding; partial ranges stay half-open.
-                let last = if begin == 0 && finish == visible.layout.text().len() {
-                    finish
-                } else {
-                    finish.saturating_sub(/*rhs*/ 1)
-                };
-                let rows =
-                    visible.layout.row_for_offset(begin)..=visible.layout.row_for_offset(last);
-                if rows.contains(&visible.row) {
-                    buf.set_style(area, crate::style::selection_style());
-                }
-                continue;
-            }
             let next = (visible.index + 1..=end.index)
                 .filter_map(|index| {
                     selection

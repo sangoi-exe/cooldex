@@ -523,12 +523,7 @@ impl TranscriptOverlay {
         let close_overlay = self.view.is_select_mode() || self.browsing_footer.is_some();
         if matches!(action, ViewAction::ExitSelectMode) {
             self.is_done = true;
-        } else if let Some((_, result)) = self.view.copy_action(
-            tui,
-            &self.cells,
-            &action,
-            crate::clipboard_copy::CopyFormat::Markdown,
-        ) {
+        } else if let Some(result) = self.view.copy_action(tui, &self.cells, &action) {
             if resume_following {
                 match result {
                     Ok(crate::clipboard_copy::CopyStatus::Confirmed) => {
@@ -571,10 +566,7 @@ impl TranscriptOverlay {
             }
             _ => None,
         };
-        if let Some(follow) = self
-            .view
-            .finish_copy(&self.cells, completion, /*current*/ true)
-        {
+        if let Some(follow) = self.view.finish_copy(&self.cells, completion) {
             self.notice = Some(match &completion.1 {
                 Ok(status) => status.message("selection"),
                 Err(error) => format!("Copy failed: {error}"),

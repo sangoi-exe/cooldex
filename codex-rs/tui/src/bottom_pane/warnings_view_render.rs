@@ -70,7 +70,6 @@ impl Renderable for WarningsView {
         let offset = self.offset.get().min(self.max_offset.get());
         self.offset.set(offset);
         layout.render(body, buf, offset);
-        self.body_layout.set(Some((layout, offset)));
         // Plain k belongs to this viewer, including when configured as a chord prefix.
         let hint = |context, action| {
             self.keymap.primary_hint(context, action).filter(|hint| {

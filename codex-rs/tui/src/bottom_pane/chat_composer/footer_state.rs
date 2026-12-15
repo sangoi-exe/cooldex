@@ -1,46 +1,33 @@
 //! Footer and status-row presentation state for the chat composer.
 //! Owners schedule flash expiry redraws; replacing a draft clears its flash.
-//! One resolved layout supplies the status, input, popup, and hint rectangles to each consumer.
+//! One resolved layout supplies the input, popup, and hint rectangles to each consumer.
 //! Slash-command and unified mention suggestions preserve passive footer content while keeping input.
-//! Interactive transcript footers keep focus over nonempty composer hints. Their owner projects
-//! actual pending chord hints; unrelated hints resume when the transcript interaction closes.
-//! While the transcript owns input, the composer is dimmed and yields its cursor to the footer.
-//! Hidden suggestions retain their query and selection until their input owner returns.
 //! A pending quit contributes a derived release hint without changing stored footer state.
 //! Warning notices use the passive hint row, including while typing, and yield to input controls.
-//! Only the two base composer modes opt into fresh-thread decoration; queries and help do not.
 //! Shortcut help occupies the space above the composer and keeps its close hint on the final row.
-//! Passive transcript hints retain the shortcuts entry when it fits beside the complete hint.
 
 use std::time::Instant;
 
 use super::super::footer::footer_height;
 use super::super::footer::reset_mode_after_activity;
-use super::super::footer::shows_passive_footer_line;
 use super::ActivePopup;
 use crate::bottom_pane::footer::FooterKeyHints;
 use crate::bottom_pane::footer::FooterProps;
 use crate::bottom_pane::footer_content::FooterContent;
 use crate::key_hint;
 use crossterm::event::KeyCode;
-use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Styled;
 use ratatui::text::Line;
 use ratatui::text::Text;
-use ratatui::widgets::Paragraph;
-use ratatui::widgets::Widget;
 
 use crate::bottom_pane::footer::FooterMode;
 use crate::bottom_pane::footer::GoalStatusIndicator;
 use crate::key_hint::KeyBinding;
 use crate::key_hint::ShortcutHint;
-use crate::style::secondary_text_style;
 use std::time::Duration;
 
 /// Resolved rectangles shared by painting and cursor placement, without retained layout state.
 pub(super) struct ComposerLayout {
-    pub(super) status: Rect,
     pub(super) composer: Rect,
     pub(super) remote_images: Rect,
     pub(super) thumbnails: Rect,
@@ -49,44 +36,18 @@ pub(super) struct ComposerLayout {
     pub(super) footer: Rect,
 }
 
-/// Per-frame transcript content; the composer remains the only footer layout owner.
+/// The transcript pager's footer text and optional search cursor.
 pub(crate) struct TranscriptFooter {
     pub(crate) text: Text<'static>,
     pub(crate) cursor_column: Option<u16>,
-    pub(crate) is_interactive: bool,
-}
-
-/// Whether composer suggestions reserve space, cover transcript rows, or stay hidden.
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) enum CommandPopupPlacement {
-    #[default]
-    AboveComposer,
-    Overlay,
-    /// Retain suggestions while another surface owns input above the draft.
-    Hidden,
 }
 
 /// A borrowed presentation shared by measurement, painting, and cursor placement.
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ComposerRenderOptions<'a> {
-    /// Fullscreen limits the composer independently of activity and modal views.
-    pub(crate) max_height: Option<u16>,
-    /// Fill the empty cell next to the right pane's divider without moving the input.
-    pub(crate) extend_composer_background_left: bool,
     pub(crate) image_previews: Option<&'a crate::transcript_image::composer::ComposerImages>,
-    pub(crate) rendered_selection:
-        Option<&'a std::cell::RefCell<crate::rendered_selection::RenderedSelection>>,
-    /// Reserve a shared hint row independently of whether it currently contains a notice.
-    pub(crate) composer_gap: Option<&'a crate::bottom_pane::ComposerGap>,
-    pub(crate) working_tip: Option<&'a crate::turn_tip::TurnTip>,
     pub(crate) warning_count: usize,
     pub(crate) textarea_right_reserve: u16,
-    /// Keep configured status below the composer while hints occupy the final row.
-    pub(crate) separate_status_line: bool,
-    /// Topmost frame row available for suggestions overlaying the transcript.
-    pub(crate) overlay_top: u16,
-    pub(crate) command_popup_placement: CommandPopupPlacement,
-    pub(crate) footer: Option<&'a TranscriptFooter>,
 }
 
 impl super::ChatComposer {
@@ -269,118 +230,18 @@ impl super::ChatComposer {
             .map(|items| if items.is_empty() { 0 } else { 1 })
     }
 
-    pub(crate) fn empty_state_composer(
-        &self,
-    ) -> Option<crate::empty_state_animation::ComposerState> {
-        use crate::empty_state_animation::ComposerState;
-
-        let composer = match self.footer_mode() {
-            FooterMode::ComposerEmpty if self.is_in_paste_burst() => Some(ComposerState::Draft),
-            FooterMode::ComposerEmpty => Some(ComposerState::Empty),
-            FooterMode::ComposerHasDraft => Some(ComposerState::Draft),
-            FooterMode::HistorySearch
-            | FooterMode::QuitShortcutReminder
-            | FooterMode::ShortcutOverlay
-            | FooterMode::EscHint => None,
-        };
-        match &self.popups.active {
-            ActivePopup::None => composer,
-            ActivePopup::Command(_)
-            | ActivePopup::File(_)
-            | ActivePopup::Skill(_)
-            | ActivePopup::MentionV2(_) => None,
-        }
-    }
-
-    pub(crate) fn resolve_render_options<'a>(
-        &self,
-        mut options: ComposerRenderOptions<'a>,
-    ) -> ComposerRenderOptions<'a> {
-        options.footer = options.footer.filter(|footer| {
-            if (self.popups.active.is_above_composer()
-                && options.command_popup_placement != CommandPopupPlacement::Hidden
-                && footer.is_interactive)
-                || self
-                    .footer
-                    .hint_override
-                    .as_ref()
-                    .is_some_and(|items| items.is_empty() || !footer.is_interactive)
-                || self.history_search.is_some()
-                || self.draft.textarea.vim_query().is_some()
-                || self.quit_shortcut_hint_visible()
-            {
-                return false;
-            }
-            footer.is_interactive || shows_passive_footer_line(&self.footer_props())
-        });
-        options
-    }
-
     pub(crate) fn shortcut_overlay_visible(&self) -> bool {
         self.footer_mode() == FooterMode::ShortcutOverlay
             && matches!(self.popups.active, ActivePopup::None)
             && self.custom_footer_height().is_none()
     }
 
-    pub(super) fn shortcuts_above_composer(&self, options: ComposerRenderOptions<'_>) -> bool {
-        self.shortcut_overlay_visible() && options.footer.is_none()
-    }
-
     pub(super) fn footer_hint_height(&self, width: u16, options: ComposerRenderOptions<'_>) -> u16 {
-        if self.show_warning_notice(options) || self.shortcuts_above_composer(options) {
+        if self.show_warning_notice(options) || self.shortcut_overlay_visible() {
             return 1;
         }
-        options
-            .footer
-            .map_or_else(
-                || {
-                    self.custom_footer_height()
-                        .unwrap_or_else(|| footer_height(&self.hint_footer_props(options), width))
-                },
-                |footer| footer.text.height().try_into().unwrap_or(u16::MAX),
-            )
-            .max(u16::from(options.separate_status_line))
-    }
-
-    pub(super) fn render_transcript_footer(
-        &self,
-        mut hint_area: Rect,
-        buf: &mut Buffer,
-        footer: &TranscriptFooter,
-        warning_area: Option<Rect>,
-    ) {
-        let mut text = footer.text.clone();
-        if footer.cursor_column.is_none()
-            && self.footer.flash_visible()
-            && let Some(flash) = &self.footer.flash
-            && let Some(line) = text.lines.last_mut()
-        {
-            *line = flash.line.clone();
-        }
-        if let Some(warning_area) = warning_area {
-            hint_area.width = warning_area
-                .x
-                .saturating_sub(hint_area.x)
-                .saturating_sub(/*rhs*/ 2);
-        }
-        if !footer.is_interactive
-            && !self.footer.flash_visible()
-            && self.footer_mode() == FooterMode::ComposerEmpty
-            && !self.is_in_paste_burst()
-            && let Some(key) = self.footer.toggle_shortcuts_key
-            && let Some(line) = text.lines.last_mut()
-        {
-            let mut shortcuts = Line::default();
-            if line.width() > 0 {
-                shortcuts.push_span(" · ".set_style(secondary_text_style()));
-            }
-            shortcuts.extend(key.spans());
-            shortcuts.push_span(" shortcuts".set_style(secondary_text_style()));
-            if line.width() + shortcuts.width() <= usize::from(hint_area.width) {
-                line.extend(shortcuts.spans);
-            }
-        }
-        Paragraph::new(text).render(hint_area, buf);
+        self.custom_footer_height()
+            .unwrap_or_else(|| footer_height(&self.footer_props(), width))
     }
 
     pub(crate) fn footer_flash_delay(&self) -> Option<Duration> {
@@ -418,7 +279,6 @@ pub(super) struct FooterState {
     pub(super) show_transcript_key: Option<ShortcutHint>,
     pub(super) show_warnings_key: Option<ShortcutHint>,
     pub(super) warning_notice_area: std::cell::Cell<Option<Rect>>,
-    pub(super) selection_revision: std::cell::Cell<(usize, bool)>,
     pub(super) find_transcript_key: Option<ShortcutHint>,
     pub(super) focus_activity_key: Option<ShortcutHint>,
     pub(super) insert_newline_key: Option<ShortcutHint>,
@@ -450,7 +310,3 @@ impl FooterState {
         self.flash = Some(FooterFlash { line, expires_at });
     }
 }
-
-#[cfg(test)]
-#[path = "footer_state_tests.rs"]
-mod tests;

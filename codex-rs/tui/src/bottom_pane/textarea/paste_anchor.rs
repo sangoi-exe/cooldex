@@ -25,12 +25,9 @@ impl TextArea {
         let delta =
             edit_offset(&current.range, &target.range, label.len()).filter(|_| current != target);
         let cursor = self.cursor_pos;
-        let selection = self.mouse_selection.take();
         self.insert_element_at_target(target, label);
         if let Some(delta) = delta {
             self.set_cursor(cursor.saturating_add_signed(delta));
-            self.mouse_selection = selection;
-            self.shift_selection_origin(0, delta);
         }
     }
 
@@ -62,14 +59,6 @@ impl TextArea {
     }
 
     pub(super) fn edit_paste_anchor(&mut self, range: Range<usize>, inserted: usize) {
-        self.update_paste_anchor(range, inserted, /*rename*/ false);
-    }
-
-    pub(super) fn rename_paste_anchor(&mut self, range: Range<usize>, inserted: usize) {
-        self.update_paste_anchor(range, inserted, /*rename*/ true);
-    }
-
-    fn update_paste_anchor(&mut self, range: Range<usize>, inserted: usize, rename: bool) {
         if let Some(prefix) = &mut self.deferred_shell_prefix {
             if let Some(delta) = edit_offset(prefix, &range, inserted) {
                 prefix.start = prefix.start.saturating_add_signed(delta);
@@ -81,12 +70,7 @@ impl TextArea {
         let Some(anchor) = &mut self.paste_anchor else {
             return;
         };
-        if rename && anchor.range.start <= range.start && range.end <= anchor.range.end {
-            anchor.range.end = anchor
-                .range
-                .end
-                .saturating_add_signed(inserted as isize - range.len() as isize);
-        } else if let Some(delta) = edit_offset(&anchor.range, &range, inserted) {
+        if let Some(delta) = edit_offset(&anchor.range, &range, inserted) {
             anchor.range = anchor.range.start.saturating_add_signed(delta)
                 ..anchor.range.end.saturating_add_signed(delta);
         } else {

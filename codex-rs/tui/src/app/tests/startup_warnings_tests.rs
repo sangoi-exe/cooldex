@@ -44,7 +44,6 @@ fn drain_history(app: &mut App, tui: &mut tui::Tui, events: &mut UnboundedReceiv
 async fn deprecation_delivery_deduplicates_retained_transcript() -> Result<()> {
     let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ false)?;
     let notice = ServerNotification::DeprecationNotice(
         codex_app_server_protocol::DeprecationNoticeNotification {
             summary: "`legacy_option` is deprecated.".into(),

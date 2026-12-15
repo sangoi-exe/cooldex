@@ -137,12 +137,7 @@ pub struct TuiGlobalKeymap {
     pub leader: Option<KeybindingsSpec>,
     /// Change where a new conversation runs.
     pub change_host: Option<KeybindingsSpec>,
-    /// Focus the main conversation composer.
-    pub focus_main_composer: Option<KeybindingsSpec>,
-    /// Focus the side conversation, or hide it when already focused.
-    pub focus_sidebar_content: Option<KeybindingsSpec>,
-    /// Hide the focused sidebar pane.
-    pub hide_pane: Option<KeybindingsSpec>,
+    // Merge-safety anchor: side conversations use ordinary navigation, not workspace pane bindings.
     /// Open the shared agent-session overview.
     pub open_agents: Option<KeybindingsSpec>,
     /// Open the transcript overlay.
@@ -151,7 +146,7 @@ pub struct TuiGlobalKeymap {
     pub find_transcript: Option<KeybindingsSpec>,
     /// Enter keyboard selection mode for the transcript.
     pub select_transcript: Option<KeybindingsSpec>,
-    /// Focus activity groups in the owned transcript to inspect their details.
+    /// Focus transcript activity groups to inspect their details.
     pub focus_activity: Option<KeybindingsSpec>,
     /// Open the external editor for the current draft.
     pub open_external_editor: Option<KeybindingsSpec>,

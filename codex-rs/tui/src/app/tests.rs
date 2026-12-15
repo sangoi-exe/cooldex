@@ -3,8 +3,8 @@
 #[path = "tests/terminal_size_telemetry_tests.rs"]
 mod terminal_size_telemetry_tests;
 
-#[path = "tests/copy_mode_tests.rs"]
-mod copy_mode_tests;
+#[path = "tests/inline_transcript_tests.rs"]
+mod inline_transcript_tests;
 #[path = "tests/mcp_login_tests.rs"]
 mod mcp_login_tests;
 
@@ -119,9 +119,7 @@ mod user_verification_routes;
 mod worktree_background_terminals_tests;
 
 use super::agent_navigation::AgentPickerThreadVisibility;
-use super::owned_transcript::tests::buffer_text;
-use super::test_support::enable_side_retention;
-use super::test_support::side_frame;
+use super::test_support::buffer_text;
 use super::*;
 use crate::app_backtrack::BacktrackSelection;
 use crate::app_backtrack::BacktrackState;
@@ -1264,21 +1262,9 @@ async fn drain_app_events(
     Ok(())
 }
 
-fn read_side_history(app: &mut App, tui: &mut tui::Tui, label: &str) -> Result<()> {
-    app.transcript_cells = (0..64)
-        .map(|row| plain_line_cell(format!("{label}-{row:02}")))
-        .collect();
-    app.refresh_owned_transcript(tui)?;
-    app.transcript_view
-        .jump_to_entry(&app.transcript_cells, /*index*/ 24);
-    app.refresh_owned_transcript(tui)
-}
-
 #[tokio::test]
 async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
-    app.config.features.enable(Feature::TuiWorkspace)?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
     let mut app_server = crate::start_embedded_app_server_for_picker(&app.config).await?;
     let primary = app_server.start_thread(&app.config).await?;
     let primary_thread_id = primary.session.thread_id;
@@ -1303,8 +1289,7 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
         .insert(side_thread_id, SideThreadState::new(primary_thread_id));
 
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
-    read_side_history(&mut app, &mut tui, "parent")?;
+    app.chat_widget.insert_str("parent draft");
     app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
         .await?;
     assert_eq!(app.active_thread_id, Some(side_thread_id));
@@ -1323,8 +1308,7 @@ async fn selected_side_thread_close_is_handled_by_foreground_event_owner() -> Re
     assert!(!app.thread_event_channels.contains_key(&side_thread_id));
     assert!(app.active_thread_rx.is_some());
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut events).await?;
-    app.refresh_owned_transcript(&mut tui)?;
-    assert!(buffer_text(tui.terminal.previous_buffer()).contains("parent-24"));
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "parent draft");
     app_server.shutdown().await?;
     Ok(())
 }
@@ -3274,92 +3258,6 @@ async fn refresh_agent_picker_thread_liveness_prunes_closed_metadata_only_thread
 }
 
 #[tokio::test]
-async fn docked_replay_finishes_while_skills_refresh_is_pending() -> Result<()> {
-    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
-    let parent = ThreadId::new();
-    let side = ThreadId::new();
-    app.side_threads
-        .insert(side, side::SideThreadState::new(parent));
-    enable_side_retention(&mut app)?;
-    let _ = app.config.features.disable(Feature::Plugins);
-    app.chat_widget.sync_plugin_mentions_config(&app.config);
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
-    let cwd = app.chat_widget.config_ref().cwd.to_path_buf();
-
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
-    let endpoint = crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?;
-    let (pending_tx, mut pending_rx) = tokio::sync::mpsc::unbounded_channel();
-    let proxy = tokio::spawn(async move {
-        let (stream, _) = listener.accept().await?;
-        let socket = tokio_tungstenite::accept_async(stream).await?;
-        disconnect::serve_reconnect_requests(socket, |request| {
-            assert_eq!(request.method, "skills/list");
-            let (release, wait) = tokio::sync::oneshot::channel();
-            pending_tx
-                .send((request.params, release))
-                .expect("test is running");
-            async move {
-                wait.await.expect("release the pending skills refresh");
-                Some(serde_json::json!({"result": {"data": []}}))
-            }
-        })
-        .await
-    });
-    let mut app_server = AppServerSession::new(
-        crate::backend_id::BackendId::new(),
-        crate::connect_remote_app_server(endpoint).await?,
-        crate::app_server_session::ThreadParamsMode::Embedded,
-    );
-    let deadline = std::time::Duration::from_secs(/*secs*/ 5);
-    while events.try_recv().is_ok() {}
-
-    for thread_id in [side, parent] {
-        app.active_thread_id = Some(thread_id);
-        app.pending_thread_switch_resets = 1;
-        app.app_event_tx
-            .send(AppEvent::CodexOp(AppCommand::list_skills(
-                vec![cwd.clone()],
-                /*force_reload*/ true,
-            )));
-        app.app_event_tx
-            .send(AppEvent::SideReplayFinished(thread_id));
-
-        time::timeout(
-            deadline,
-            drain_app_events(&mut app, &mut tui, &mut app_server, &mut events),
-        )
-        .await??;
-        let (params, release) = time::timeout(deadline, pending_rx.recv())
-            .await?
-            .expect("skills/list should be requested");
-        assert_eq!(
-            params,
-            Some(serde_json::json!({"cwds": [cwd], "forceReload": true}))
-        );
-        assert!(!app.awaiting_side_replay(&tui));
-
-        release
-            .send(())
-            .expect("skills/list should still be pending");
-        let event = time::timeout(deadline, events.recv())
-            .await?
-            .expect("receive the skills refresh");
-        assert!(matches!(
-            &event,
-            AppEvent::SideReplaySkillsLoaded { thread_id: loaded_thread_id, result: Ok(_), .. }
-                if *loaded_thread_id == thread_id
-        ));
-        boxed_future!(app.handle_event(&mut tui, &mut app_server, event)).await?;
-        assert_eq!(app_server.pending_side_skills_refresh, None);
-    }
-
-    app_server.shutdown().await?;
-    proxy.await??;
-    Ok(())
-}
-
-#[tokio::test]
 async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let config = app.chat_widget.config_ref().clone();
@@ -3477,11 +3375,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     assert_eq!(app.active_thread_id, Some(side_thread_id));
     assert_eq!(app.side_threads.len(), 1);
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-    enable_side_retention(&mut app)?;
-    tui.set_owned_screen(/*owned*/ true)?;
-    read_side_history(&mut app, &mut tui, "child")?;
     app.chat_widget.insert_str("child draft");
-    app.chat_widget.handle_key_event(KeyCode::Char('!').into());
     app.select_agent_thread(&mut tui, &mut app_server, parent_thread_id)
         .await?;
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
@@ -3496,7 +3390,6 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     )
     .await;
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-    read_side_history(&mut app, &mut tui, "parent")?;
     app.chat_widget.insert_str("parent draft");
     assert!(
         app.agents_overview
@@ -3526,12 +3419,7 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     app.select_agent_thread(&mut tui, &mut app_server, parent_thread_id)
         .await?;
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-    app.refresh_owned_transcript(&mut tui)?;
-    let frame = buffer_text(tui.terminal.previous_buffer());
-    assert!(
-        frame.contains("parent-24") && !frame.contains("New activity"),
-        "{frame}"
-    );
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "parent draft");
 
     app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
         .await?;
@@ -3549,14 +3437,6 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     app.select_agent_thread(&mut tui, &mut app_server, parent_thread_id)
         .await?;
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-    app.refresh_owned_transcript(&mut tui)?;
-    let frame = buffer_text(tui.terminal.previous_buffer());
-    let parent_row = "parent-24";
-    let child_row = "child-24";
-    assert!(
-        frame.contains(parent_row) && frame.contains("New activity"),
-        "{frame}"
-    );
     assert_eq!(app.chat_widget.composer_text_with_pending(), "parent draft");
     assert_eq!(
         app.config
@@ -3573,200 +3453,25 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
         ))
     );
 
-    macro_rules! keys {
-        ($($key:expr),+) => {{
-            for key in [$($key),+] {
-                boxed_future!(app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(key))).await?;
-            }
-            drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-        }};
-    }
-    let leader = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-    let [minus, repeat, release] = [
-        KeyEventKind::Press,
-        KeyEventKind::Repeat,
-        KeyEventKind::Release,
-    ]
-    .map(|kind| KeyEvent::new_with_kind(KeyCode::Char('-'), KeyModifiers::NONE, kind));
-    let main = KeyEvent::from(KeyCode::Char('c'));
-    let side = KeyEvent::from(KeyCode::Char('s'));
-    // Hide is consumed on the parent without closing the visible pane or typing its completion.
-    keys!(leader, minus, repeat, release);
-    assert!(!app.chat_widget.is_in_paste_burst());
-    assert_eq!(app.current_displayed_thread_id(), Some(parent_thread_id));
-    assert_eq!(app.chat_widget.composer_text_with_pending(), "parent draft");
-
-    for width in [100, 99, 100] {
-        let frame = side_frame(&mut app, &mut tui, Size::new(width, /*height*/ 18))?;
-        assert!(
-            frame.contains(parent_row) && frame.contains("parent draft"),
-            "{frame}"
-        );
-        for marker in [child_row, "child draft!", "│"] {
-            assert_eq!(frame.contains(marker), width == 100, "{frame}");
-        }
-        assert!(tui.terminal.last_known_cursor_pos.x < 62);
-        assert!(frame.contains("New activity"), "{frame}");
-    }
-    let wide = buffer_text(tui.terminal.previous_buffer());
-    let (panel, _) = wide.rsplit_once('\n').expect("split frame has a footer");
-    assert_app_snapshot!("single_side_chat", panel);
-
-    let size = Size::new(/*width*/ 100, /*height*/ 18);
-    let composer_gutter = |app: &mut App, tui: &mut crate::tui::Tui| -> Result<String> {
-        crate::terminal_palette::with_test_default_colors(
-            crate::terminal_probe::DefaultColors {
-                fg: (220, 220, 220),
-                bg: (20, 20, 20),
-            },
-            || {
-                side_frame(app, tui, size)?;
-                let buffer = tui.terminal.previous_buffer();
-                let divider = 62;
-                let row = (0..size.height)
-                    .find(|&y| buffer[(divider + 2, y)].symbol() == "›")
-                    .expect("right composer prompt");
-                let snapshot_row = |y| {
-                    (divider..=divider + 2)
-                        .map(|x| {
-                            let cell = &buffer[(x, y)];
-                            format!("{:?} {:?}", cell.symbol(), cell.bg)
-                        })
-                        .collect::<Vec<_>>()
-                        .join(" | ")
-                };
-                Ok(format!(
-                    "{}\n{}",
-                    snapshot_row(row),
-                    snapshot_row(size.height - 1)
-                ))
-            },
-        )
-    };
-    let inactive = composer_gutter(&mut app, &mut tui)?;
-
-    let toggle = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL);
-    keys!(toggle);
-    assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
-    let wide = side_frame(&mut app, &mut tui, size)?;
-    assert!(
-        wide.contains(parent_row) && wide.contains(child_row),
-        "{wide}"
-    );
-    assert_eq!(tui.terminal.last_known_cursor_pos.x, 78);
-    let focused = composer_gutter(&mut app, &mut tui)?;
-    assert_app_snapshot!(
-        "side_composer_gutter",
-        format!("Inactive\n{inactive}\n\nFocused\n{focused}")
-    );
-
     let channel = Arc::clone(&app.thread_event_channels[&side_thread_id].store);
-    let mut frames = Vec::new();
-    for width in [100, 99] {
-        let size = Size::new(width, /*height*/ 18);
-        side_frame(&mut app, &mut tui, size)?;
-        let prefix = if width == 100 {
-            leader
-        } else {
-            app.local_settings.tui.keymap = toml::from_str("[global]\nleader = 'f12'")?;
-            enable_side_retention(&mut app)?;
-            KeyCode::F(12).into()
-        };
-        // Park an interaction on the parent so both hide shortcuts must clear it on return.
-        keys!(prefix, main);
-        app.transcript_view.begin_search();
-        app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
+    let toggle = KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL);
+    for (thread_id, draft) in [
+        (side_thread_id, "child draft"),
+        (parent_thread_id, "parent draft"),
+        (side_thread_id, "child draft"),
+    ] {
+        boxed_future!(app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(toggle)))
             .await?;
         drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-        side_frame(&mut app, &mut tui, size)?;
-        assert!(app.transcript_view.begin_select_mode(&app.transcript_cells));
-        keys!(prefix, if width == 100 { minus } else { side });
-        assert_eq!(app.current_displayed_thread_id(), Some(parent_thread_id));
-        assert!(!app.transcript_view.has_active_interaction());
-        if width == 100 {
-            keys!(repeat, release);
-        }
-        assert!(!app.chat_widget.is_in_paste_burst());
-        let hidden = side_frame(&mut app, &mut tui, size)?;
-        assert!(
-            hidden.contains(parent_row) && !hidden.contains(child_row) && !hidden.contains('│'),
-            "{hidden}"
-        );
-        if width == 100 {
-            frames.push(format!("{width} columns, hidden\n{hidden}"));
-            assert_eq!(app.chat_widget.composer_text_with_pending(), "parent draft");
-            // A new physical press after release belongs to the parent, including its final raw key.
-            keys!(minus, toggle);
-        } else {
-            assert_eq!(
-                app.chat_widget.composer_text_with_pending(),
-                "parent draft-"
-            );
-            boxed_future!(app.handle_start_side(
-                &mut tui,
-                &mut app_server,
-                parent_thread_id,
-                /*user_message*/ None
-            ))
-            .await?;
-            drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-        }
-        assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
+        assert_eq!(app.current_displayed_thread_id(), Some(thread_id));
+        assert_eq!(app.chat_widget.composer_text_with_pending(), draft);
         assert!(Arc::ptr_eq(
             &channel,
             &app.thread_event_channels[&side_thread_id].store
         ));
-        assert!(app.transcript_view.is_select_mode());
-        app.transcript_view.end_select_mode();
-        let reopened = side_frame(&mut app, &mut tui, size)?;
-        assert!(
-            reopened.contains(child_row) && reopened.contains("child draft!"),
-            "{reopened}"
-        );
-        assert_eq!(
-            reopened.contains("parent draft-"),
-            width == 100,
-            "{reopened}"
-        );
-        frames.push(format!("{width} columns, reopened\n{reopened}"));
     }
-    assert_app_snapshot!("hide_and_reopen_side_conversation", frames.join("\n\n"));
 
-    // The parent is browsing a saved prompt and the child has a selection.
-    let prefix = KeyCode::F(12).into();
-    keys!(toggle);
-    app.apply_backtrack_selection_internal(/*nth_user_message*/ 0);
-    let highlighted = side_frame(&mut app, &mut tui, size)?;
-    assert!(
-        highlighted.contains("Saved user message") && !highlighted.contains("Back to bottom"),
-        "{highlighted}"
-    );
-    keys!(toggle);
-    side_frame(&mut app, &mut tui, size)?;
-    assert!(app.transcript_view.begin_select_mode(&app.transcript_cells));
-
-    keys!(prefix, main);
-    assert_eq!(app.current_displayed_thread_id(), Some(parent_thread_id));
-    let restored = side_frame(&mut app, &mut tui, size)?;
-    assert!(
-        restored.contains("Saved user message")
-            && restored.contains("Back to bottom")
-            && restored.contains('│'),
-        "{restored}"
-    );
-    assert!(app.transcript_view.begin_select_mode(&app.transcript_cells));
-    keys!(prefix, side);
-    assert_eq!(app.current_displayed_thread_id(), Some(side_thread_id));
-    assert!(app.transcript_view.is_select_mode());
-    assert!(
-        !app.side_companions[&parent_thread_id]
-            .view
-            .has_active_interaction()
-    );
-    app.transcript_view.end_select_mode();
-
-    read_side_history(&mut app, &mut tui, "child")?;
-    // The upload finishes before the app event loop can park the now-inactive child.
+    // The upload completes while the app switches away from the originating thread.
     app.app_event_tx.send(AppEvent::FeedbackSubmitted {
         origin_thread_id: Some(side_thread_id),
         category: FeedbackCategory::Bug,
@@ -3779,18 +3484,12 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
         .await?;
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-    let frame = side_frame(&mut app, &mut tui, size)?;
-    assert!(
-        frame.contains(child_row) && frame.contains("New activity"),
-        "{frame}"
-    );
     assert!(app.transcript_cells.iter().any(|cell| {
         lines_to_single_string(&cell.display_lines(/*width*/ 120))
             .contains("Feedback recorded (no logs).")
     }));
 
-    // A delta queued just before switching must appear once in the inactive pane.
-    app.transcript_view.jump_to_latest();
+    // Output queued just before switching belongs only to the child on replay.
     app.enqueue_thread_notification(
         side_thread_id,
         turn_started_notification(side_thread_id, "live"),
@@ -3804,8 +3503,24 @@ async fn handle_start_side_seeds_navigation_before_thread_started() -> Result<()
     app.select_agent_thread(&mut tui, &mut app_server, parent_thread_id)
         .await?;
     drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
-    let frame = side_frame(&mut app, &mut tui, size)?;
-    assert_eq!(frame.matches("unfinished answer").count(), 1, "{frame}");
+    let answer_count = |app: &App| {
+        let mut lines = app
+            .transcript_cells
+            .iter()
+            .flat_map(|cell| cell.transcript_lines(/*width*/ 120))
+            .collect::<Vec<_>>();
+        if let Some(active) = app.chat_widget.active_cell_transcript_lines(/*width*/ 120) {
+            lines.extend(active);
+        }
+        lines_to_single_string(&lines)
+            .matches("unfinished answer")
+            .count()
+    };
+    assert_eq!(answer_count(&app), 0);
+    app.select_agent_thread(&mut tui, &mut app_server, side_thread_id)
+        .await?;
+    drain_app_events(&mut app, &mut tui, &mut app_server, &mut app_event_rx).await?;
+    assert_eq!(answer_count(&app), 1);
 
     app_server.shutdown().await?;
     Ok(())
@@ -6663,17 +6378,6 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
         .await?;
     app.scrollback_has_older_history = app_server.has_older_history(thread_id);
     assert!(app.scrollback_has_older_history);
-    let (cursor, _) = app_server
-        .begin_older_history_page(thread_id)
-        .expect("older page");
-    let page = app_server
-        .thread_items_page(
-            thread_id,
-            /*turn_id*/ None,
-            Some(cursor.clone()),
-            /*limit*/ 100,
-        )
-        .await?;
     app.chat_widget.set_model("gpt-test");
     app.chat_widget.insert_str("draft survives");
     app.transcript_cells = vec![Arc::new(history_cell::new_user_prompt(
@@ -6682,27 +6386,16 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
         Vec::new(),
         Vec::new(),
     ))];
-    tui.set_owned_screen(/*owned*/ true)?;
-    let size = ratatui::layout::Size::new(/*width*/ 80, /*height*/ 12);
-    app.render_owned_transcript(&mut tui, size)?;
+    let size = Size::new(/*width*/ 80, /*height*/ 12);
+    app.render_chat_widget_frame(&mut tui, size)?;
     app.handle_tui_event(
         &mut tui,
         &mut app_server,
         TuiEvent::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
     )
     .await?;
-    app.render_owned_transcript(&mut tui, size)?;
-    app.handle_older_history_page(
-        &mut tui,
-        &mut app_server,
-        thread_id,
-        &cursor,
-        Ok(page.clone()),
-    )
-    .await?;
+    assert!(!app.scrollback_has_older_history);
     assert!(app_server.has_older_history(thread_id));
-    app.request_owned_history(&mut tui, &mut app_server);
-    assert!(!app_server.is_older_history_page_pending(thread_id, &cursor));
     app.insert_history_cell(
         &mut tui,
         Box::new(history_cell::PlainHistoryCell::new(vec![
@@ -6711,10 +6404,12 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
     );
     let size = Size::new(/*width*/ 64, /*height*/ 16);
     tui.screen_size_for_event(&TuiEvent::Resize(size))?;
-    app.render_owned_transcript(&mut tui, size)?;
-    let compact = transcript_composer::buffer_text(
-        crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal),
-    );
+    let compact = tui
+        .pending_history_lines_for_test()
+        .iter()
+        .map(rendered_line_text)
+        .collect::<Vec<_>>()
+        .join("\n");
     assert!(compact.contains("OpenAI Codex"));
     assert!(compact.contains("New exchange"));
     assert!(!compact.contains("Earlier exchange"));
@@ -6723,35 +6418,36 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
         .await?;
     let area = Rect::new(/*x*/ 0, /*y*/ 0, size.width, size.height);
     let mut buffer = ratatui::buffer::Buffer::empty(area);
-    app.transcript_view
-        .render(area, &mut buffer, &app.transcript_cells);
-    assert_app_snapshot!(
-        "ctrl_l_detailed_transcript",
-        transcript_composer::buffer_text(&buffer).trim()
-    );
+    pagination_completion_tests::transcript_overlay(&mut app).render(area, &mut buffer);
+    let detailed = buffer_text(&buffer);
+    assert!(detailed.contains("Earlier exchange"));
+    assert!(detailed.contains("New exchange"));
+    assert_app_snapshot!("ctrl_l_detailed_transcript", detailed.trim());
 
+    let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
+    app.app_event_tx = crate::app_event_sender::AppEventSender::new(event_tx);
     let home = KeyEvent::new(KeyCode::Home, KeyModifiers::CONTROL);
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(home))
         .await?;
     assert_eq!(
-        app.transcript_view.history,
+        pagination_completion_tests::transcript_overlay(&mut app).history_state(),
         crate::pager_overlay::TranscriptHistoryState::LoadingBeginning
     );
-    assert!(app_server.is_older_history_page_pending(thread_id, &cursor));
+    assert!(app_server.pending_older_history_cursor(thread_id).is_some());
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(ctrl_t))
         .await?;
-    app.handle_older_history_page(&mut tui, &mut app_server, thread_id, &cursor, Ok(page))
+    assert!(app.overlay.is_none());
+    let completion = time::timeout(Duration::from_secs(/*secs*/ 5), event_rx.recv())
+        .await?
+        .expect("older history completion");
+    assert!(matches!(
+        &completion,
+        AppEvent::OlderThreadHistoryLoaded { result: Ok(_), .. }
+    ));
+    Box::pin(app.handle_event(&mut tui, &mut app_server, completion)).await?;
+    assert!(app_server.pending_older_history_cursor(thread_id).is_none());
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
         .await?;
-    for event in [TuiEvent::Draw, TuiEvent::Key(home)] {
-        app.handle_tui_event(&mut tui, &mut app_server, event)
-            .await?;
-        app.render_owned_transcript(&mut tui, size)?;
-        let compact = transcript_composer::buffer_text(
-            crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal),
-        );
-        assert!(!compact.contains("Earlier exchange"));
-    }
-    // Native scrollback replay uses a separate renderer when the terminal changes width.
     app.local_settings.tui.terminal_resize_reflow_max_rows = None;
     let replay = app
         .render_transcript_lines_for_reflow(size.width)
@@ -6766,8 +6462,7 @@ async fn ctrl_l_preserves_the_transcript_and_draft_after_clearing_the_screen() -
         app.chat_widget.composer_text_with_pending(),
         "draft survives"
     );
-    assert!(tui.is_owned_screen());
-    tui.set_owned_screen(/*owned*/ false)?;
+    assert!(!tui.is_alt_screen_active());
     app_server.shutdown().await?;
     Ok(())
 }
@@ -6811,9 +6506,6 @@ async fn make_test_app() -> Box<App> {
         file_search,
         transcript_cells: Vec::new(),
         native_history: Default::default(),
-        turn_tips: Default::default(),
-        transcript_view: Default::default(),
-        conversation_frame: Default::default(),
         last_rendered_history_tail: None,
         last_thread_usage_status_cell: None,
         pending_thread_usage_history_refresh: false,
@@ -6840,14 +6532,7 @@ async fn make_test_app() -> Box<App> {
         environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
         app_server_target: crate::AppServerTarget::Embedded,
         reconnect: Default::default(),
-        pending_right_click_paste: None,
-        right_click_paste_environment: super::right_click_paste::PasteEnvironment {
-            primary: false,
-            platform_default: true,
-            ssh: false,
-            wsl: false,
-            vscode: crate::tui::VscodeDetection::Other,
-        },
+        pending_clipboard_text_paste: None,
         daemon_cli_executable: None,
         #[cfg(target_os = "linux")]
         wpp_menu: Default::default(),
@@ -6867,7 +6552,6 @@ async fn make_test_app() -> Box<App> {
         agent_navigation: AgentNavigationState::default(),
         agents_overview: Default::default(),
         side_threads: HashMap::new(),
-        side_companions: HashMap::new(),
         abandoned_side_threads: HashSet::new(),
         active_thread_id: None,
         active_thread_rx: None,
@@ -6946,9 +6630,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             file_search,
             transcript_cells: Vec::new(),
             native_history: Default::default(),
-            turn_tips: Default::default(),
-            transcript_view: Default::default(),
-            conversation_frame: Default::default(),
             last_rendered_history_tail: None,
             last_thread_usage_status_cell: None,
             pending_thread_usage_history_refresh: false,
@@ -6975,14 +6656,7 @@ pub(super) async fn make_test_app_with_channels() -> (
             environment_manager: Arc::new(EnvironmentManager::default_for_tests()),
             app_server_target: crate::AppServerTarget::Embedded,
             reconnect: Default::default(),
-            pending_right_click_paste: None,
-            right_click_paste_environment: super::right_click_paste::PasteEnvironment {
-                primary: false,
-                platform_default: true,
-                ssh: false,
-                wsl: false,
-                vscode: crate::tui::VscodeDetection::Other,
-            },
+            pending_clipboard_text_paste: None,
             daemon_cli_executable: None,
             #[cfg(target_os = "linux")]
             wpp_menu: Default::default(),
@@ -7002,7 +6676,6 @@ pub(super) async fn make_test_app_with_channels() -> (
             agent_navigation: AgentNavigationState::default(),
             agents_overview: Default::default(),
             side_threads: HashMap::new(),
-            side_companions: HashMap::new(),
             abandoned_side_threads: HashSet::new(),
             active_thread_id: None,
             active_thread_rx: None,
@@ -7291,82 +6964,6 @@ fn plain_line_cell(text: impl Into<String>) -> Arc<dyn HistoryCell> {
 }
 
 #[tokio::test]
-async fn owned_stream_reflows_at_allocated_width_without_reporting_activity() -> Result<()> {
-    let table = "| Left | Right |\n| --- | --- |\n| one two three four five six seven | red blue green white orange |\n";
-    let mut app = make_test_app().await;
-    let id = ThreadId::new();
-    super::owned_transcript::tests::attach_thread(&mut app, id);
-    app.transcript_cells = (0..40)
-        .map(|i| plain_line_cell(format!("history-{i}")))
-        .collect();
-    let delta = |text: &str| agent_message_delta_notification(id, "answer", "answer", text);
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
-    let mut draw = |app: &mut App, width| -> Result<String> {
-        let screen = tui.terminal.last_known_screen_size;
-        app.handle_draw_pre_render(&mut tui, screen)?;
-        let frames = tui.frame_requester();
-        let mut painted = Default::default();
-        tui.draw(screen.height, |frame| {
-            let area = Rect {
-                width,
-                ..frame.area()
-            };
-            let prepared = app.prepare_conversation(frame.area(), Some(area), &frames);
-            painted = app.paint_conversation(frame, &prepared);
-        })?;
-        app.finish_conversation(&mut tui, painted)?;
-        Ok(super::owned_transcript::tests::buffer_text(
-            tui.terminal.previous_buffer(),
-        ))
-    };
-    app.chat_widget
-        .handle_server_notification(delta(table), /*replay_kind*/ None);
-    for width in [80, 44, 80] {
-        let frame = draw(&mut app, width)?;
-        let mut expected = Vec::new();
-        crate::markdown::append_markdown_agent(table, Some(usize::from(width) - 2), &mut expected);
-        let separator = expected
-            .iter()
-            .map(ToString::to_string)
-            .find(|line| line.contains('━'))
-            .unwrap();
-        assert!(
-            frame.lines().any(|line| line.trim() == separator.trim()),
-            "at {width}: {frame}"
-        );
-        if width == 44 {
-            insta::assert_snapshot!(
-                "allocated_stream_table",
-                normalize_snapshot_paths(frame.as_str())
-            );
-        }
-    }
-    app.transcript_view
-        .jump_to_entry(&app.transcript_cells, /*index*/ 8);
-    for width in [80, 44, 80] {
-        let held = draw(&mut app, width)?;
-        assert!(
-            held.contains("history-8")
-                && held.contains("Back to bottom")
-                && !held.contains("New activity"),
-            "{held}"
-        );
-    }
-    // Deliver output without painting it. The next resize must preserve that unseen revision.
-    app.chat_widget
-        .handle_server_notification(delta("| new row | arrived |\n"), /*replay_kind*/ None);
-    let changed = draw(&mut app, 44)?;
-    assert!(
-        changed.contains("history-8") && changed.contains("New activity"),
-        "{changed}"
-    );
-    app.transcript_view.jump_to_latest();
-    assert_eq!(draw(&mut app, 80)?.matches("new row").count(), 1);
-    Ok(())
-}
-
-#[tokio::test]
 async fn app_server_thread_replacement_clears_previous_transcript_before_replay() -> Result<()> {
     let (mut app, mut events, _op_rx) = make_test_app_with_channels().await;
     app.local_settings.tui.show_tooltips = false;
@@ -7635,8 +7232,6 @@ async fn closing_fullscreen_inline_overlay_restores_history_once() -> Result<()>
 #[tokio::test]
 async fn copy_picker_opening_preserves_terminal_scrollback_without_reflow() {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
-    app.chat_widget.local_settings.transcript_mode =
-        crate::transcript_mode::TranscriptMode::Terminal;
     let response = "Existing response\n\n```rust\nkeep_scrollback();\n```";
     app.chat_widget.handle_server_notification(
         ServerNotification::ItemCompleted(
@@ -9160,7 +8755,7 @@ async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_place() -> Res
         )
     )
     .await?;
-    insta::assert_snapshot!("owned_prompt_revert_retained_history", transcript);
+    insta::assert_snapshot!("prompt_revert_retained_history", transcript);
     Ok(())
 }
 

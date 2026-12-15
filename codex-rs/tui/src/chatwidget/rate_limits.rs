@@ -50,12 +50,7 @@ impl RateLimitWarningState {
                 && secondary_used_percent >= RATE_LIMIT_WARNING_THRESHOLDS[self.secondary_index]
             {
                 let threshold = RATE_LIMIT_WARNING_THRESHOLDS[self.secondary_index];
-                if threshold
-                    >= f64::from(usage_notice::warning_threshold(
-                        plan_type,
-                        secondary_window_minutes,
-                    ))
-                {
+                if threshold >= warning_threshold(plan_type, secondary_window_minutes) {
                     highest_secondary = Some(threshold);
                 }
                 self.secondary_index += 1;
@@ -76,12 +71,7 @@ impl RateLimitWarningState {
                 && primary_used_percent >= RATE_LIMIT_WARNING_THRESHOLDS[self.primary_index]
             {
                 let threshold = RATE_LIMIT_WARNING_THRESHOLDS[self.primary_index];
-                if threshold
-                    >= f64::from(usage_notice::warning_threshold(
-                        plan_type,
-                        primary_window_minutes,
-                    ))
-                {
+                if threshold >= warning_threshold(plan_type, primary_window_minutes) {
                     highest_primary = Some(threshold);
                 }
                 self.primary_index += 1;
@@ -139,7 +129,19 @@ pub(crate) fn fallback_limit_label(is_secondary: bool) -> &'static str {
     }
 }
 
-pub(super) fn is_approximate_window(minutes: i64, expected_minutes: i64) -> bool {
+fn warning_threshold(plan_type: Option<PlanType>, window_minutes: Option<i64>) -> f64 {
+    if matches!(plan_type, Some(PlanType::Plus | PlanType::Team))
+        && window_minutes.is_some_and(|minutes| {
+            is_approximate_window(minutes, /*expected_minutes*/ 5 * 60)
+        })
+    {
+        50.0
+    } else {
+        75.0
+    }
+}
+
+fn is_approximate_window(minutes: i64, expected_minutes: i64) -> bool {
     let minutes = minutes as f64;
     let expected_minutes = expected_minutes as f64;
     minutes >= expected_minutes * 0.95 && minutes <= expected_minutes * 1.05
@@ -181,7 +183,7 @@ pub(super) fn is_app_server_cyber_policy_error(info: &AppServerCodexErrorInfo) -
 }
 
 #[derive(Clone, Copy)]
-pub(super) enum RateLimitSnapshotSource {
+enum RateLimitSnapshotSource {
     AccountUsage,
     RollingUpdate,
 }
@@ -257,7 +259,7 @@ impl ChatWidget {
         snapshot: Option<RateLimitSnapshot>,
         source: RateLimitSnapshotSource,
     ) {
-        let usage_notice_blocked = self.codex_rate_limit_reached_type.is_some()
+        let was_blocked = self.codex_rate_limit_reached_type.is_some()
             || self.codex_spend_control_reached == Some(true);
         if let Some(mut snapshot) = snapshot {
             let limit_id = snapshot
@@ -265,13 +267,6 @@ impl ChatWidget {
                 .clone()
                 .unwrap_or_else(|| "codex".to_string());
             let is_codex_limit = limit_id.eq_ignore_ascii_case("codex");
-            if is_codex_limit
-                && self
-                    .usage_notice_state
-                    .update(&snapshot, source, self.plan_type)
-            {
-                self.request_redraw();
-            }
             if matches!(source, RateLimitSnapshotSource::RollingUpdate)
                 && snapshot.credits.is_none()
             {
@@ -402,7 +397,7 @@ impl ChatWidget {
             self.codex_rate_limit_reached_type = None;
             self.codex_spend_control_reached = None;
         }
-        if usage_notice_blocked
+        if was_blocked
             != (self.codex_rate_limit_reached_type.is_some()
                 || self.codex_spend_control_reached == Some(true))
         {
@@ -649,5 +644,40 @@ impl ChatWidget {
         if hidden {
             self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Idle;
         }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn redraws_when_only_limit_blockers_change() {
+    let (frame_requester, mut draw_rx) = FrameRequester::test_channel();
+    let (mut chat, _, _, _) = super::tests::make_chatwidget_manual_with_sender().await;
+    chat.frame_requester = frame_requester;
+    chat.local_settings.tui.status_line = Some(Vec::new());
+    chat.local_settings.tui.terminal_title = Some(Vec::new());
+    let low: RateLimitSnapshot = serde_json::from_value(serde_json::json!({
+        "primary": {"usedPercent": 92, "windowDurationMins": 300, "resetsAt": 1000},
+    }))
+    .unwrap();
+    chat.on_rate_limit_snapshot(Some(low.clone()));
+    for (limit_id, spend_control_reached, rate_limit_reached_type) in [
+        (None, Some(true), None),
+        (None, None, Some(RateLimitReachedType::RateLimitReached)),
+        (
+            Some("codex_other".to_string()),
+            None,
+            Some(RateLimitReachedType::RateLimitReached),
+        ),
+    ] {
+        while draw_rx.try_recv().is_ok() {}
+        let mut blocked = low.clone();
+        blocked.limit_id = limit_id;
+        blocked.spend_control_reached = spend_control_reached;
+        blocked.rate_limit_reached_type = rate_limit_reached_type;
+        chat.on_rolling_rate_limit_snapshot(blocked);
+        assert!(draw_rx.try_recv().is_ok());
+        while draw_rx.try_recv().is_ok() {}
+        chat.on_rate_limit_snapshot(/*snapshot*/ None);
+        assert!(draw_rx.try_recv().is_ok());
     }
 }

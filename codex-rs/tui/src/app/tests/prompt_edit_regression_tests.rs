@@ -184,7 +184,6 @@ async fn prompt_edit_rejects_clipped_steer_with_late_older_item() -> Result<()> 
     .await?;
 
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(3);
     let started = server
         .resume_thread(
@@ -300,7 +299,6 @@ async fn warm_duplicate_scenario(later_count: usize) -> Result<()> {
     )
     .await;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.resume_from_last_compaction = true;
     let started = server
         .resume_thread(
@@ -557,7 +555,6 @@ async fn prompt_edit_repages_survivors_and_edits_projected_task_reference() -> R
     let _model_response =
         responses::mount_sse_once(&model, responses::sse_completed("replacement-response")).await;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
     app.local_settings.tui.resume_from_last_compaction = true;
     let started = server

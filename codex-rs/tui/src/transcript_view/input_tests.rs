@@ -310,6 +310,7 @@ fn ordinary_click_opens_bare_and_markdown_links_on_release() {
 fn selection_mouse_does_not_open_links() {
     for modifiers in [KeyModifiers::NONE, KeyModifiers::CONTROL] {
         let (mut view, cells) = transcript("[docs](https://example.com/docs)", /*width*/ 60);
+        assert!(view.begin_select_mode(&cells));
         let down = MouseEvent {
             modifiers,
             ..mouse(
@@ -319,19 +320,18 @@ fn selection_mouse_does_not_open_links() {
             )
         };
         assert!(matches!(
-            view.handle_selection_mouse(down, &cells, /*patch_approval*/ None),
+            view.handle_mouse(down, &cells),
             Some(ViewAction::Changed)
         ));
         let area = view.area;
         view.render(area, &mut Buffer::empty(area), &cells);
         assert!(matches!(
-            view.handle_selection_mouse(
+            view.handle_mouse(
                 MouseEvent {
                     kind: MouseEventKind::Up(MouseButton::Left),
                     ..down
                 },
                 &cells,
-                /*patch_approval*/ None,
             ),
             Some(ViewAction::Changed)
         ));

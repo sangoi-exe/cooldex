@@ -196,42 +196,6 @@ pub(crate) fn copy_on_select(
     }
 }
 
-pub(crate) fn right_click_paste(
-    tui: &codex_config::types::Tui,
-    keymap: &ListKeymap,
-) -> SelectionViewParams {
-    use codex_config::types::RightClickPaste;
-
-    let current = tui.right_click_paste;
-    let modes = [
-        ("Auto (default)", RightClickPaste::Auto),
-        ("On", RightClickPaste::On),
-        ("Off", RightClickPaste::Off),
-    ];
-    SelectionViewParams {
-        title: Some("Right-click paste".to_string()),
-        subtitle: Some(super::RIGHT_CLICK_PASTE_DESCRIPTION.to_string()),
-        footer_hint: Some(picker_hint_line_for_keymap(keymap)),
-        initial_selected_idx: modes.iter().position(|(_, mode)| *mode == current),
-        allow_input_when_disconnected: true,
-        items: modes
-            .into_iter()
-            .map(|(label, mode)| SelectionItem {
-                name: label.to_string(),
-                is_current: mode == current,
-                actions: vec![Box::new(move |tx| {
-                    tx.send(AppEvent::SaveConfigPreference(
-                        ConfigPreference::RightClickPaste(mode),
-                    ));
-                })],
-                dismiss_on_select: true,
-                ..Default::default()
-            })
-            .collect(),
-        ..SelectionViewParams::picker()
-    }
-}
-
 pub(crate) fn session_picker_layout(
     tui: &codex_config::types::Tui,
     keymap: &ListKeymap,

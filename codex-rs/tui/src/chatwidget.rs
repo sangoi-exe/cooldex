@@ -250,7 +250,6 @@ mod connector_mentions;
 mod connectors;
 mod constructor;
 mod dynamic_activity;
-mod empty_state_policy;
 pub(crate) use self::connectors::ConnectorScopeGeneration;
 use self::connectors::ConnectorsState;
 mod exec_state;
@@ -332,7 +331,6 @@ pub(crate) use backend_banners::AutomaticModelSwitchReason;
 mod protocol;
 mod protocol_requests;
 mod rate_limits;
-mod usage_notice;
 use self::rate_limits::RateLimitErrorKind;
 use self::rate_limits::RateLimitSwitchPromptState;
 use self::rate_limits::RateLimitWarningState;
@@ -385,7 +383,6 @@ mod tool_lifecycle;
 mod tool_requests;
 mod transcript;
 mod transcript_export;
-mod tui_mode_picker;
 mod usage_history;
 use self::transcript::TranscriptState;
 mod turn_lifecycle;
@@ -514,8 +511,6 @@ pub(crate) enum ExternalEditorState {
 /// (which view gets Ctrl+C), while `ChatWidget` owns process-level decisions such as interrupting
 /// active work, arming the double-press quit shortcut, and requesting shutdown-first exit.
 pub(crate) struct ChatWidget {
-    pub(crate) empty_state_animation:
-        std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
     pub(crate) daybreak_enabled: bool,
     app_event_tx: AppEventSender,
     codex_op_target: CodexOpTarget,
@@ -580,7 +575,6 @@ pub(crate) struct ChatWidget {
     codex_spend_control_reached: Option<bool>,
     rate_limit_warnings: RateLimitWarningState,
     clock_format: crate::clock_format::ClockFormat,
-    usage_notice_state: usage_notice::UsageNoticeState,
     backend_banner_state: backend_banners::BackendBannerState,
     pub(crate) security_setup_request_id: uuid::Uuid,
     security_setup_presented: bool,
@@ -592,7 +586,6 @@ pub(crate) struct ChatWidget {
     luna_reserve_notice_account_id: Option<String>,
     pub(crate) warning_display_state: WarningDisplayState,
     pub(crate) composer_images: Option<crate::transcript_image::composer::ComposerImages>,
-    pub(crate) rendered_selection: std::cell::RefCell<crate::rendered_selection::RenderedSelection>,
     rate_limit_switch_prompt: RateLimitSwitchPromptState,
     add_credits_nudge_email_in_flight: Option<rate_limits::PendingCreditsNudge>,
     adaptive_chunking: AdaptiveChunkingPolicy,
@@ -1700,17 +1693,6 @@ impl ChatWidget {
         }
     }
 
-    /// Reflow at the allocated conversation width and report any presentation-only revision change.
-    pub(crate) fn resize_owned_conversation(&mut self, width: u16) -> Option<(u64, u64)> {
-        if self.last_rendered_width.get() == Some(width) {
-            return None;
-        }
-        let previous = self.transcript.active_cell_revision;
-        self.on_terminal_resize(width);
-        let reflowed = self.transcript.active_cell_revision;
-        (previous != reflowed).then_some((previous, reflowed))
-    }
-
     /// Whether an agent message stream is active.
     pub(crate) fn has_active_agent_stream(&self) -> bool {
         self.stream_controller.is_some()
@@ -2025,12 +2007,14 @@ impl ChatWidget {
         &self.config
     }
 
+    #[cfg(test)]
     pub(crate) fn status_line_text(&self) -> Option<String> {
         self.status_line_content()
             .cloned()
             .map(|content| content.into_hyperlink_line().line.to_string())
     }
 
+    #[cfg(test)]
     pub(crate) fn status_line_content(
         &self,
     ) -> Option<&crate::bottom_pane::footer_content::FooterContent> {

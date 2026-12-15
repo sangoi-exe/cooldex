@@ -120,7 +120,7 @@ impl HistoryCell for ForkedThreadHistoryCell {
 #[derive(Debug)]
 pub struct SessionInfoCell(CompositeHistoryCell);
 
-/// Fullscreen transcript presentation omits tips; scrollback retains the original cells.
+/// The transcript pager omits tips; terminal scrollback retains the original cells.
 pub(crate) fn fullscreen_session_lines(
     cell: &dyn HistoryCell,
     width: u16,

@@ -1,4 +1,4 @@
-//! Keep the first composer editable and bottom-anchored while startup work continues.
+//! Keep the inline composer editable while startup work continues.
 //! Submit keys confirm one draft locally; session dispatch waits for the protected handoff.
 //! Presentation accepts client preferences and cwd; effective permissions remain unknown here.
 
@@ -11,7 +11,6 @@ use std::task::Poll;
 use std::time::Duration;
 use tokio::time::Instant;
 
-use crossterm::SynchronizedUpdate;
 use ratatui::layout::Size;
 use ratatui::style::Stylize;
 use tokio::sync::mpsc::UnboundedReceiver;
@@ -46,9 +45,6 @@ use crate::version::CODEX_CLI_VERSION;
 const STARTUP_EVENT_BATCH_SIZE: usize = 64;
 const STARTUP_PASTE_NEWLINE_TIMEOUT: Duration = Duration::from_millis(120);
 
-#[path = "startup_draft_layout.rs"]
-mod layout;
-
 #[path = "startup_draft_input.rs"]
 mod input;
 #[cfg(test)]
@@ -57,9 +53,7 @@ use input::handle_startup_draft_key;
 /// Locally resolved presentation used before the first editable frame.
 pub(crate) struct StartupScreen {
     pub(crate) use_alt_screen: bool,
-    pub(crate) transcript_mode: crate::transcript_mode::TranscriptMode,
     pub(crate) status_line_enabled: bool,
-    pub(crate) welcome_motion: crate::motion::MotionMode,
     pub(crate) keymap: RuntimeKeymap,
     pub(crate) disable_paste_burst: bool,
 }
@@ -104,8 +98,6 @@ pub(crate) struct StartupDraft {
 /// Keeps terminal input responsive and carries one submission intent into the live session.
 pub(crate) struct StartupDraftPump {
     header: Box<dyn HistoryCell>,
-    pub(crate) blossom: std::cell::RefCell<crate::empty_state_animation::EmptyStateAnimation>,
-    motion: crate::motion::MotionMode,
     bottom_pane: BottomPane,
     events: Pin<Box<dyn Stream<Item = TuiEvent> + Send>>,
     app_event_rx: UnboundedReceiver<AppEvent>,
@@ -139,7 +131,6 @@ impl StartupDraft {
         tui.terminal_app_over_ssh = initialized_terminal.terminal_app_over_ssh;
         tui.set_alt_screen_enabled(screen.use_alt_screen);
         let mut pump = StartupDraftPump::new(&tui, initial_screen, session_action);
-        pump.motion = screen.welcome_motion;
         pump.bottom_pane
             .set_status_line_enabled(screen.status_line_enabled);
         pump.bottom_pane.set_keymap_bindings(&screen.keymap);
@@ -151,13 +142,7 @@ impl StartupDraft {
             terminal_restore_guard,
             pump,
         };
-        // Present the screen switch and its first composer frame together.
-        std::io::stdout().sync_update(|_| {
-            draft
-                .tui
-                .set_owned_screen(screen.transcript_mode.is_owned())?;
-            draft.pump.redraw_if_visible(&mut draft.tui)
-        })??;
+        draft.pump.redraw_if_visible(&mut draft.tui)?;
         Ok(draft)
     }
 
@@ -198,18 +183,9 @@ impl StartupDraftPump {
         session_action: StartupDraftSessionAction,
     ) -> Self {
         let (app_event_tx, app_event_rx) = unbounded_channel();
-        let mut blossom = crate::empty_state_animation::EmptyStateAnimation::default();
-        if matches!(
-            session_action,
-            StartupDraftSessionAction::New | StartupDraftSessionAction::NewFromCommandCenter
-        ) {
-            blossom.start_fresh();
-        }
         let header = startup_session_header(/*cwd*/ None);
         Self {
             header,
-            blossom: std::cell::RefCell::new(blossom),
-            motion: crate::system_motion::mode(),
             bottom_pane: startup_draft_bottom_pane(
                 AppEventSender::new(app_event_tx),
                 tui.frame_requester(),
@@ -259,9 +235,6 @@ impl StartupDraftPump {
             self.cancel_submission();
         }
         self.configured_cwd = Some(cwd.to_path_buf());
-        self.motion = crate::motion::MotionMode::from_animations_enabled(
-            local_settings.tui.animations && local_settings.tui.effects.welcome,
-        );
         self.header = startup_session_header(Some(cwd));
         self.bottom_pane.set_status_line_enabled(
             local_settings
@@ -324,11 +297,6 @@ impl StartupDraftPump {
         }
         self.resolved_selection = Some(session_selection.clone());
         self.session_action = session_action;
-        if matches!(session_selection, SessionSelection::StartFresh)
-            && !self.blossom.borrow().is_eligible()
-        {
-            self.blossom.borrow_mut().start_fresh();
-        }
         if self.initial_screen == StartupDraftInitialScreen::Composer {
             self.draw(tui, tui.terminal.last_known_screen_size)?;
         }
@@ -438,18 +406,10 @@ impl StartupDraftPump {
                 .schedule_frame_in(ChatComposer::recommended_paste_flush_delay());
         }
         self.bottom_pane.pre_draw_tick();
-        let owned = tui.is_owned_screen();
-        let owned_layout = layout::OwnedStartupLayout::new(self);
-        let renderable = if owned {
-            RenderableItem::Borrowed(&owned_layout)
-        } else {
-            startup_draft_renderable(&self.header, &self.bottom_pane, self.session_action)
-        };
-        let desired_height = if owned {
-            screen_size.height
-        } else {
-            renderable.desired_height(screen_size.width)
-        };
+        // Merge-safety anchor: the startup composer uses the same inline viewport as the conversation.
+        let renderable =
+            startup_draft_renderable(&self.header, &self.bottom_pane, self.session_action);
+        let desired_height = renderable.desired_height(screen_size.width);
         tui.draw_with_resize_reflow(desired_height, screen_size, |frame| {
             let area = frame.area();
             renderable.render(area, frame.buffer);
@@ -457,11 +417,7 @@ impl StartupDraftPump {
                 frame.set_cursor_style(renderable.cursor_style(area));
                 frame.set_cursor_position((x, y));
             }
-        })?;
-        if let Some(delay) = owned_layout.next_frame.get() {
-            tui.frame_requester().schedule_frame_in(delay);
-        }
-        Ok(())
+        })
     }
 }
 
@@ -495,14 +451,12 @@ fn startup_draft_renderable<'a>(
     }
     renderable.push(
         /*flex*/ 0,
-        bottom_pane
-            .as_renderable_with_options(crate::bottom_pane::ComposerRenderOptions::default())
-            .inset(Insets::tlbr(
-                /*top*/ u16::from(loading_message.is_none()),
-                /*left*/ 0,
-                /*bottom*/ 0,
-                /*right*/ 0,
-            )),
+        RenderableItem::Borrowed(bottom_pane).inset(Insets::tlbr(
+            /*top*/ u16::from(loading_message.is_none()),
+            /*left*/ 0,
+            /*bottom*/ 0,
+            /*right*/ 0,
+        )),
     );
     RenderableItem::Owned(Box::new(renderable))
 }

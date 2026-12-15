@@ -238,13 +238,12 @@ impl App {
         self.pending_thread_switch_resets -= 1;
         if self.chat_widget.thread_id() == Some(thread_id) {
             self.transcript_cells.splice(..0, session_prefix);
-            self.transcript_view = Default::default();
             self.scrollback_has_older_history = app_server.has_older_history(thread_id);
             self.deferred_history_lines.clear();
             self.last_rendered_history_tail = None;
             self.last_thread_usage_status_cell = None;
             self.pending_thread_usage_history_refresh = false;
-            self.backtrack_render_pending = !tui.is_owned_screen();
+            self.backtrack_render_pending = true;
             self.chat_widget
                 .set_queue_autosend_suppressed(/*suppressed*/ false);
             self.chat_widget.emit_prompt_edit_thread_event();

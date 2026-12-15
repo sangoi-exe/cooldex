@@ -47,7 +47,6 @@ Environment
 Configuration
   ✓ config       loaded
       feature flags            0 enabled · 0 overridden
-      configured TUI mode      fullscreen
   ✗ auth         token expired — Run `codex login`.
       OPENAI_API_KEY           present
 

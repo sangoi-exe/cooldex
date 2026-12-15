@@ -629,14 +629,7 @@ fn loading_older_history_extends_the_snapshot_without_adopting_new_commits() {
 #[test]
 fn pending_copy_only_finishes_the_original_selection() {
     use crate::clipboard_copy::CopyStatus;
-    for change in [
-        "none",
-        "replace",
-        "move",
-        "navigate",
-        "hide",
-        "presentation",
-    ] {
+    for change in ["none", "replace", "move", "navigate", "presentation"] {
         let cells = vec![
             Arc::new(PlainHistoryCell::new(vec!["selected text".into()])) as Arc<dyn HistoryCell>,
         ];
@@ -666,7 +659,7 @@ fn pending_copy_only_finishes_the_original_selection() {
             _ => {}
         }
         let before = view.selected_text(&cells);
-        let result = view.finish_copy(&cells, &(1, Ok(CopyStatus::Confirmed)), change != "hide");
+        let result = view.finish_copy(&cells, &(1, Ok(CopyStatus::Confirmed)));
         assert_eq!(result, (change == "none").then_some(/*t*/ true), "{change}");
         assert_eq!(
             view.selected_text(&cells),

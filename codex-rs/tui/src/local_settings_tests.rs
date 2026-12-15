@@ -3,14 +3,12 @@ use crate::legacy_core::config::ConfigBuilder;
 use crate::legacy_core::config::edit::ConfigEditsBuilder;
 use codex_config::LoaderOverrides;
 use codex_config::types::AppServerMode;
-use codex_config::types::RightClickPaste;
 use codex_config::types::SessionPickerViewMode;
 use codex_terminal_detection::Multiplexer;
 use pretty_assertions::assert_eq;
 
 #[tokio::test]
 async fn launch_screen_mode_survives_configuration_reload() -> anyhow::Result<()> {
-    use crate::transcript_mode::TranscriptMode;
     use codex_config::types::AltScreenMode;
 
     let home = tempfile::tempdir()?;
@@ -19,10 +17,8 @@ async fn launch_screen_mode_survives_configuration_reload() -> anyhow::Result<()
         .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
         .build()
         .await?;
-    config.tui_fullscreen_transcript = true;
     config.tui_copy_on_select = CopyOnSelect::Always;
     config.tui_copy_on_select_clear_selection = true;
-    config.tui_right_click_paste = RightClickPaste::On;
     config.tui_alternate_screen = AltScreenMode::Auto;
     config.animations = true;
     config.tui_auto_recap = true;
@@ -30,25 +26,17 @@ async fn launch_screen_mode_survives_configuration_reload() -> anyhow::Result<()
     config.disable_paste_burst = false;
     config.show_tooltips = true;
 
-    for (alternate_screen, owned, expected_mode, expected_alt) in [
-        (true, true, TranscriptMode::Owned, AltScreenMode::Auto),
-        (true, false, TranscriptMode::Terminal, AltScreenMode::Auto),
-        (false, true, TranscriptMode::Terminal, AltScreenMode::Never),
-    ] {
+    for (alternate_screen, expected_alt) in
+        [(true, AltScreenMode::Auto), (false, AltScreenMode::Never)]
+    {
         let mut tui = crate::tui::test_support::make_test_tui()?;
         tui.set_alt_screen_enabled(alternate_screen);
-        tui.set_owned_screen(owned)?;
         let local = LocalSettings::for_tui(&config, &tui);
-        assert_eq!(
-            (local.transcript_mode, local.tui.alternate_screen),
-            (expected_mode, expected_alt),
-        );
+        assert_eq!(local.tui.alternate_screen, expected_alt);
 
         let mut reloaded_config = config.clone();
-        reloaded_config.tui_fullscreen_transcript = false;
         reloaded_config.tui_copy_on_select = CopyOnSelect::Never;
         reloaded_config.tui_copy_on_select_clear_selection = false;
-        reloaded_config.tui_right_click_paste = RightClickPaste::Off;
         reloaded_config.tui_alternate_screen = AltScreenMode::Never;
         reloaded_config.tui_theme = Some("nord".into());
         // Merge-safety anchor: reload and fresh-launch expectations both retain remembered safety actions while upstream reload preserves only the presentation already live in the UI.
@@ -61,7 +49,6 @@ async fn launch_screen_mode_survives_configuration_reload() -> anyhow::Result<()
         reloaded_config.disable_paste_burst = true;
         reloaded_config.show_tooltips = false;
         let mut expected_reload = LocalSettings::from(&reloaded_config);
-        expected_reload.transcript_mode = expected_mode;
         expected_reload.tui.alternate_screen = expected_alt;
         expected_reload.tui.animations = local.tui.animations;
         expected_reload.tui.auto_recap = local.tui.auto_recap;
@@ -71,13 +58,11 @@ async fn launch_screen_mode_survives_configuration_reload() -> anyhow::Result<()
         assert_eq!(local.reloaded(&reloaded_config), expected_reload);
 
         let mut expected_launch = LocalSettings::from(&reloaded_config);
-        expected_launch.transcript_mode = expected_mode;
         expected_launch.tui.alternate_screen = expected_alt;
         assert_eq!(
             LocalSettings::for_tui(&reloaded_config, &tui),
             expected_launch
         );
-        tui.set_owned_screen(/*owned*/ false)?;
     }
     Ok(())
 }
@@ -134,12 +119,10 @@ animations = false
 show_tooltips = false
 show_server_version_notice = false
 auto_recap = false
-fullscreen_transcript = true
 app_server_mode = "instance_child"
 mouse_scroll_speed = 0.5
 copy_on_select = "never"
 copy_on_select_clear_selection = true
-right_click_paste = "off"
 vim_mode_default = true
 terminal_resize_reflow_max_rows = 0
 session_picker_view = "comfortable"
@@ -179,7 +162,6 @@ fast_default_opt_out = true
         )?;
         let cli_overrides = vec![
             ("tui.disable_paste_burst".into(), true.into()),
-            ("tui.right_click_paste".into(), "on".into()),
             ("tui.mouse_scroll_speed".into(), 1.5.into()),
             // The removed flag must not override the TUI preference.
             (
@@ -206,7 +188,6 @@ fast_default_opt_out = true
             config.tui_safety_buffering_auto_apply,
             !config_text.is_empty()
         );
-        assert!(config.tui_fullscreen_transcript);
         let bootstrap = crate::legacy_core::config::load_config_toml_with_layer_stack(
             home.path(),
             Some(&project_cwd),

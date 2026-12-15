@@ -589,7 +589,7 @@ impl App {
             self.refresh_agents_overview_threads(app_server);
             // The Overview survived request cleanup, but terminal typeahead may have survived too.
             if self.startup_protected_input_boundary {
-                self.render_startup_frame(tui, app_event_rx)?;
+                self.render_startup_frame(tui)?;
             }
         }
         #[cfg(any(target_os = "windows", test))]

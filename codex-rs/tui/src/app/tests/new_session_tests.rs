@@ -782,7 +782,6 @@ async fn provider_continuation_starts_current_provider_and_drafts_saved_referenc
             .thread_set_name(source_id, "Launch readiness".into())
             .await?;
         let mut tui = crate::tui::test_support::make_test_tui()?;
-        tui.set_owned_screen(matches!(mode, ThreadParamsMode::Embedded))?;
         let target = crate::resume_picker::SessionTarget {
             backend_id: server.backend_id(),
             path: None,
@@ -892,7 +891,6 @@ async fn provider_continuation_starts_current_provider_and_drafts_saved_referenc
         assert_eq!(recorded_params(&requests, "thread/start").len(), 1);
         assert!(recorded_params(&requests, "turn/start").is_empty());
         assert_eq!(std::fs::read(&path)?, original_history);
-        tui.set_owned_screen(/*owned*/ false)?;
         server.shutdown().await?;
         proxy.await??;
     }

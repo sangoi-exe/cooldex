@@ -2,10 +2,11 @@
 source: tui/src/markdown_render/list_spacing_tests.rs
 expression: "stages.join(\"\\n\\n---\\n\\n\")"
 ---
-Compact:
+AfterMultiline:
 1. One
 2. This item has enough
    words to wrap
+
 3. Three
 4. Four
 
@@ -23,15 +24,17 @@ Uniform:
 
 ---
 
-Compact:
+AfterMultiline:
 • Parent
     • Short
     • Small
+
 • Other
 
 > • Quote
 > • This quoted item has
 >   enough words to wrap
+>
 > • End
 
 ---
@@ -52,10 +55,11 @@ Uniform:
 
 ---
 
-Compact:
+AfterMultiline:
 • First paragraph
 
   Second paragraph
+
 • Next
 • Last
 
@@ -72,10 +76,12 @@ Uniform:
 
 ---
 
-Compact:
+AfterMultiline:
 • One
+
 •
   code
+
 • Three
 
   after paragraph
@@ -94,7 +100,7 @@ Uniform:
 
 ---
 
-Compact:
+AfterMultiline:
 • https://example.com/a-very-long-path-with-many-segments
 • Short
 • End

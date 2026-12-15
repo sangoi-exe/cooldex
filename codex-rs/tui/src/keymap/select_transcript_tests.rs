@@ -29,11 +29,10 @@ fn dispatch_select(
 }
 
 #[test]
-fn select_transcript_uses_the_shared_leader_in_main_activity_and_overlay_contexts() {
+fn select_transcript_uses_the_shared_leader_in_main_and_overlay_contexts() {
     let runtime = RuntimeKeymap::defaults();
     for contexts in [
         KeymapContextSet::new(KeymapContext::Global),
-        KeymapContextSet::activity(),
         KeymapContextSet::transcript(),
     ] {
         assert!(dispatch_select(

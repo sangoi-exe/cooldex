@@ -113,7 +113,6 @@ impl TranscriptView {
         if self.is_search_editing() {
             return;
         }
-        self.copy_mode = None;
         if self.search.is_reading() {
             self.pin_current_search_match();
         }

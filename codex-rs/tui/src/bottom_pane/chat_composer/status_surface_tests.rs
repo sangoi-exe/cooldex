@@ -1,4 +1,4 @@
-//! Persistent status survives transient footer modes and suggestion overlays.
+//! Native composer footer, shortcut help, and suggestion layout.
 
 use super::*;
 use crate::terminal_hyperlinks::HyperlinkLine;
@@ -15,6 +15,7 @@ fn composer() -> ChatComposer {
         "Ask Codex".to_string(),
         /*disable_paste_burst*/ true,
     );
+    super::tests::set_non_wsl_shortcut_overlay_for_snapshot(&mut composer);
     composer.set_status_line_enabled(/*enabled*/ true);
     composer.set_status_line(Some(
         Line::from("MODEL · ~/project · Context 20% used").into(),
@@ -39,61 +40,45 @@ fn extension_status_line_clips_links_to_footer_layout() {
     .unwrap();
     composer.set_status_line(Some(FooterContent::Extension { content: tree }));
 
-    for separate_status_line in [false, true] {
-        for width in [12, 40] {
-            let options = composer.resolve_render_options(ComposerRenderOptions {
-                separate_status_line,
-                ..ComposerRenderOptions::default()
-            });
-            let area = Rect::new(
-                /*x*/ 0,
-                /*y*/ 0,
-                width,
-                composer.desired_height_with_options(width, options),
-            );
-            let mut buffer = Buffer::empty(area);
-            composer.render_with_options(area, &mut buffer, /*mask_char*/ None, options);
-            let linked = buffer
-                .content
-                .iter()
-                .filter(|cell| cell.symbol().contains("https://example.com/pr/42"))
-                .collect::<Vec<_>>();
-            assert_eq!(linked.len(), if width == 12 { 1 } else { 6 }, "{buffer:?}");
-            assert!(linked.iter().all(|cell| !cell.symbol().contains('…')));
-            assert!(buffer.content.iter().any(|cell| cell.symbol() == "p"));
-        }
+    for width in [12, 40] {
+        let options = ComposerRenderOptions::default();
+        let area = Rect::new(
+            /*x*/ 0,
+            /*y*/ 0,
+            width,
+            composer.desired_height_with_options(width, options),
+        );
+        let mut buffer = Buffer::empty(area);
+        composer.render_with_options(area, &mut buffer, /*mask_char*/ None, options);
+        let linked = buffer
+            .content
+            .iter()
+            .filter(|cell| cell.symbol().contains("https://example.com/pr/42"))
+            .collect::<Vec<_>>();
+        assert_eq!(linked.len(), if width == 12 { 1 } else { 6 }, "{buffer:?}");
+        assert!(linked.iter().all(|cell| !cell.symbol().contains('…')));
+        assert!(buffer.content.iter().any(|cell| cell.symbol() == "p"));
     }
 
     composer.set_active_agent_label(Some("bot".to_string()));
-    let (output, _) = render(&composer, /*width*/ 40, /*footer*/ None);
+    let (output, _) = render(&composer, /*width*/ 40);
     assert!(output.contains("plain"), "{output}");
     assert!(!output.contains("bot"), "{output}");
 }
 
-fn render(
-    composer: &ChatComposer,
-    width: u16,
-    footer: Option<&TranscriptFooter>,
-) -> (String, Option<(u16, u16)>) {
-    render_with_height(composer, width, footer, /*height*/ None)
+fn render(composer: &ChatComposer, width: u16) -> (String, Option<(u16, u16)>) {
+    render_with_height(composer, width, /*height*/ None)
 }
 
 fn render_with_height(
     composer: &ChatComposer,
     width: u16,
-    footer: Option<&TranscriptFooter>,
     height: Option<u16>,
 ) -> (String, Option<(u16, u16)>) {
-    let options = composer.resolve_render_options(ComposerRenderOptions {
-        separate_status_line: true,
-        command_popup_placement: CommandPopupPlacement::Overlay,
-        footer,
-        ..ComposerRenderOptions::default()
-    });
-    let height = height.unwrap_or_else(|| composer.desired_height_with_options(width, options));
-    let area = Rect::new(/*x*/ 0, /*y*/ 8, width, height);
-    let mut buf = Buffer::empty(Rect::new(/*x*/ 0, /*y*/ 0, width, area.bottom()));
-    composer.render_with_options(area, &mut buf, /*mask_char*/ None, options);
+    let height = height.unwrap_or_else(|| composer.desired_height(width));
+    let area = Rect::new(/*x*/ 0, /*y*/ 0, width, height);
+    let mut buf = Buffer::empty(area);
+    composer.render(area, &mut buf);
     let text = buf
         .content
         .chunks(usize::from(width))
@@ -106,101 +91,42 @@ fn render_with_height(
         })
         .collect::<Vec<_>>()
         .join("\n");
-    (text, composer.cursor_pos_with_options(area, options))
+    (text, composer.cursor_pos(area))
 }
 
 #[test]
-fn passive_activity_keeps_shortcuts_only_when_the_complete_hint_fits() {
-    let mut composer = composer();
-    let mut line = Line::from(key_hint::key_label_spans("ctrl+o t/f4"));
-    line.push_span(" inspect activity".dim());
-    let mut footer = TranscriptFooter {
-        text: line.into(),
-        cursor_column: None,
-        is_interactive: false,
-    };
-    for (width, expected) in [
-        (80, "ctrl+o t/f4 inspect activity · ? shortcuts"),
-        (40, "ctrl+o t/f4 inspect activity"),
-    ] {
-        let (text, _) = render(&composer, width, Some(&footer));
-        assert_eq!(text.lines().last().map(str::trim), Some(expected));
-    }
-    footer.is_interactive = true;
-    let (text, _) = render(&composer, /*width*/ 80, Some(&footer));
-    assert_eq!(
-        text.lines().last().map(str::trim),
-        Some("ctrl+o t/f4 inspect activity")
-    );
-    footer.is_interactive = false;
-    composer.footer.toggle_shortcuts_key = None;
-    let (text, _) = render(&composer, /*width*/ 80, Some(&footer));
-    assert_eq!(
-        text.lines().last().map(str::trim),
-        Some("ctrl+o t/f4 inspect activity")
-    );
-}
-
-#[test]
-fn fullscreen_goal_indicator_survives_status_and_input_states() {
+fn goal_indicator_shares_the_native_status_row() {
     let mut composer = composer();
     composer.set_goal_status_indicator(Some(GoalStatusIndicator::Active { usage: None }));
-    let (wide, _) = render(&composer, /*width*/ 100, /*footer*/ None);
-    assert!(wide.contains("Pursuing goal"), "{wide}");
-    assert!(!wide.contains("⇧tab"), "{wide}");
+    let (wide, _) = render(&composer, /*width*/ 100);
+    let status = wide.lines().last().unwrap();
+    assert!(status.contains("MODEL · ~/project · Context 20% used"));
+    assert!(status.contains("Pursuing goal"));
 
     let mut status = HyperlinkLine::from("project · ");
     status.push_span("PR #42".underlined(), Some("https://example.com/pull/42"));
     composer.set_status_line(Some(status.into()));
     composer.set_active_agent_label(Some("reviewer".to_string()));
-    let (narrow, _) = render(&composer, /*width*/ 37, /*footer*/ None);
-    let row = narrow.lines().rev().nth(1).expect("persistent status row");
+    let (narrow, _) = render(&composer, /*width*/ 37);
+    let row = narrow.lines().last().unwrap();
     assert!(strip_osc8(row).contains("project"));
     assert!(row.contains("Pursuing goal"));
     composer.set_active_agent_label(/*active_agent_label*/ None);
 
-    composer.set_task_running(/*running*/ true);
-    let (running, _) = render(&composer, /*width*/ 100, /*footer*/ None);
-    assert!(running.contains("Pursuing goal"), "{running}");
-    assert!(!running.contains("⇧tab"), "{running}");
-    composer.set_task_running(/*running*/ false);
-
-    let footer = TranscriptFooter {
-        text: "Search: verify".into(),
-        cursor_column: Some(8),
-        is_interactive: true,
-    };
-    let (search, _) = render(&composer, /*width*/ 100, Some(&footer));
-    assert!(search.contains("Pursuing goal"), "{search}");
-    assert!(!search.contains("⇧tab"), "{search}");
-
     // Configured items such as git-branch can have no value outside a repository.
     composer.set_status_line(/*status_line*/ None);
-    let (empty_narrow, _) = render(&composer, /*width*/ 24, /*footer*/ None);
-    assert_eq!(
-        empty_narrow.lines().rev().nth(1).map(str::trim),
-        Some("Pursuing goal")
-    );
-    let (empty_wide, _) = render(&composer, /*width*/ 100, /*footer*/ None);
-    assert!(empty_wide.contains("Pursuing goal"), "{empty_wide}");
-
-    composer.set_input_enabled(/*enabled*/ false, /*placeholder*/ None);
-    let (read_only, _) = render(&composer, /*width*/ 100, /*footer*/ None);
-    assert_eq!(
-        read_only.lines().rev().nth(1).map(str::trim),
-        Some("Pursuing goal")
-    );
-    composer.set_input_enabled(/*enabled*/ true, /*placeholder*/ None);
-    composer.set_parent_owned_thread();
-    let (parent_owned, _) = render(&composer, /*width*/ 100, /*footer*/ None);
-    assert_eq!(
-        parent_owned.lines().rev().nth(1).map(str::trim),
-        Some("Pursuing goal")
+    let (empty_narrow, _) = render(&composer, /*width*/ 24);
+    assert!(
+        empty_narrow
+            .lines()
+            .last()
+            .unwrap()
+            .contains("Pursuing goal")
     );
 }
 
 #[test]
-fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
+fn shortcut_help_stays_above_the_prompt_and_close_hint() {
     let mut composer = composer();
     composer.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
     for (width, height, snapshot) in [
@@ -209,7 +135,7 @@ fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
         (40, None, Some("shortcut_help_above_narrow")),
         (80, Some(12), None),
     ] {
-        let (text, cursor) = render_with_height(&composer, width, /*footer*/ None, height);
+        let (text, cursor) = render_with_height(&composer, width, height);
         let rows: Vec<_> = text.lines().collect();
         let help_row = rows
             .iter()
@@ -226,19 +152,9 @@ fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
                 .any(|line| line.trim() == "/keymap customize")
         );
         assert_eq!(text.matches("? / esc close").count(), 1);
-        assert_eq!(
-            (
-                rows.last().map(|line| line.trim()),
-                rows[rows.len() - 2].trim(),
-                cursor,
-            ),
-            (
-                Some("? / esc close"),
-                "MODEL · ~/project · Context 20% used",
-                Some((2, prompt_row as u16))
-            ),
-        );
-        assert_eq!(prompt_row + 3, rows.len() - 1);
+        assert_eq!(rows.last().map(|line| line.trim()), Some("? / esc close"));
+        assert_eq!(cursor, Some((2, prompt_row as u16)));
+        assert_eq!(prompt_row + 2, rows.len() - 1);
         if let Some(name) = snapshot {
             insta::assert_snapshot!(name, text);
         }
@@ -246,7 +162,7 @@ fn shortcut_help_stays_above_the_prompt_and_bottom_status() {
 }
 
 #[test]
-fn shortcut_help_keeps_bottom_anchored_composer_status_and_cursor_stable() {
+fn shortcut_help_keeps_bottom_anchored_composer_and_cursor_stable() {
     let (width, available_height) = (40, 12);
     let mut composer = composer();
     let mut geometry = Vec::new();
@@ -258,10 +174,7 @@ fn shortcut_help_keeps_bottom_anchored_composer_status_and_cursor_stable() {
         if let Some(event) = event {
             composer.handle_key_event(event);
         }
-        let options = composer.resolve_render_options(ComposerRenderOptions {
-            separate_status_line: true,
-            ..ComposerRenderOptions::default()
-        });
+        let options = ComposerRenderOptions::default();
         let height = composer
             .desired_height_with_options(width, options)
             .min(available_height);
@@ -269,12 +182,10 @@ fn shortcut_help_keeps_bottom_anchored_composer_status_and_cursor_stable() {
         let ComposerLayout {
             composer: surface,
             footer,
-            status,
             ..
         } = composer.layout_with_options(area, options);
         geometry.push((
             surface,
-            status,
             footer,
             composer.cursor_pos_with_options(area, options),
         ));
@@ -288,10 +199,7 @@ fn shortcut_help_keeps_input_and_close_hint_visible_when_height_is_tiny() {
         let mut composer = composer();
         composer.set_status_line_enabled(status_enabled);
         composer.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
-        let options = composer.resolve_render_options(ComposerRenderOptions {
-            separate_status_line: true,
-            ..ComposerRenderOptions::default()
-        });
+        let options = ComposerRenderOptions::default();
         for height in 0..=7 {
             let area = Rect::new(/*x*/ 3, /*y*/ 5, /*width*/ 40, height);
             let mut buf = Buffer::empty(area);
@@ -335,12 +243,7 @@ fn shortcut_help_close_row_uses_runtime_binding_and_narrow_fallback() {
         let mut composer = composer();
         composer.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
         composer.footer.toggle_shortcuts_key = binding;
-        let (text, _) = render_with_height(
-            &composer,
-            width,
-            /*footer*/ None,
-            /*height*/ Some(8),
-        );
+        let (text, _) = render_with_height(&composer, width, /*height*/ Some(8));
         assert_eq!(text.lines().last().map(str::trim), Some(expected));
         assert_eq!(text.matches("close").count(), 1);
         assert_eq!(text.matches("/keymap customize").count(), 1);
@@ -348,60 +251,33 @@ fn shortcut_help_close_row_uses_runtime_binding_and_narrow_fallback() {
 }
 
 #[test]
-fn status_survives_hints_feedback_and_queue() {
+fn status_yields_to_feedback_hints_and_queue_then_returns() {
     let mut composer = composer();
-    composer.set_goal_status_indicator(Some(GoalStatusIndicator::Active { usage: None }));
-    let mut states = Vec::new();
-    states.push(render(&composer, /*width*/ 64, /*footer*/ None).0);
-    composer.footer.mode = FooterMode::ShortcutOverlay;
+    let status = "MODEL · ~/project · Context 20% used";
     composer.show_footer_flash("Copied selection".into(), Duration::from_secs(/*secs*/ 3));
-    states.push(render(&composer, /*width*/ 64, /*footer*/ None).0);
+    let (feedback, _) = render(&composer, /*width*/ 64);
+    assert!(feedback.contains("Copied selection"));
+    assert!(!feedback.contains(status));
     composer.footer.flash = None;
-    composer.footer.mode = FooterMode::ComposerEmpty;
     composer.set_footer_hint_override(Some(vec![("Ctrl+X".into(), "waiting for chord".into())]));
-    states.push(render(&composer, /*width*/ 64, /*footer*/ None).0);
+    let (hint, _) = render(&composer, /*width*/ 64);
+    assert!(hint.contains("waiting for chord"));
+    assert!(!hint.contains(status));
     composer.set_footer_hint_override(/*items*/ None);
     composer.set_text_content("Continue the task".into(), Vec::new(), Vec::new());
     composer.set_task_running(/*running*/ true);
-    states.push(render(&composer, /*width*/ 64, /*footer*/ None).0);
-    for popup in [
-        ActivePopup::File(FileSearchPopup::new()),
-        ActivePopup::Skill(SkillPopup::new(Vec::new())),
-    ] {
-        composer.popups.active = popup;
-        let (text, _) = render(&composer, /*width*/ 64, /*footer*/ None);
-        assert!(text.contains("MODEL · ~/project · Context 20% used"));
-        assert_eq!(text.matches("Pursuing goal").count(), 1);
-    }
-    for state in &states {
-        assert_eq!(state.matches("Pursuing goal").count(), 1);
-        assert!(state.contains("MODEL · ~/project · Context 20% used"));
-    }
-    insta::assert_snapshot!("persistent_status_and_messages", states.join("\n---\n"));
-}
-
-#[test]
-fn transcript_search_keeps_status_and_query_cursor() {
-    let composer = composer();
-    let footer = TranscriptFooter {
-        text: vec![
-            Line::from("Find: needle"),
-            Line::from("Enter next · Esc close"),
-        ]
-        .into(),
-        cursor_column: Some(8),
-        is_interactive: true,
-    };
-    let (text, cursor) = render(&composer, /*width*/ 48, Some(&footer));
-    assert_eq!(cursor, Some((10, text.lines().count() as u16 - 2)));
-    assert!(text.contains("MODEL · ~/project · Context 20% used"));
+    let (queue, _) = render(&composer, /*width*/ 64);
+    assert!(queue.contains("to queue"));
+    assert!(!queue.contains(status));
+    composer.set_task_running(/*running*/ false);
+    assert!(render(&composer, /*width*/ 64).0.contains(status));
 }
 
 #[test]
 fn input_history_search_uses_the_final_row() {
     let mut composer = composer();
     composer.begin_history_search();
-    let (text, cursor) = render(&composer, /*width*/ 48, /*footer*/ None);
+    let (text, cursor) = render(&composer, /*width*/ 48);
     assert_eq!(
         cursor.map(|(_, y)| y),
         Some(text.lines().count() as u16 - 1)
@@ -450,30 +326,6 @@ fn slash_popup_preserves_footer_and_selection_style() {
             insta::assert_snapshot!("slash_popup_footer_wide", format!("{buf:?}"));
         }
     }
-
-    let footer = TranscriptFooter {
-        text: "transcript status".into(),
-        cursor_column: None,
-        is_interactive: false,
-    };
-    let options = composer.resolve_render_options(ComposerRenderOptions {
-        footer: Some(&footer),
-        ..Default::default()
-    });
-    assert!(options.footer.is_some());
-    let width = 80;
-    let area = Rect::new(
-        /*x*/ 0,
-        /*y*/ 0,
-        width,
-        composer.desired_height_with_options(width, options),
-    );
-    let mut buf = Buffer::empty(area);
-    composer.render_with_options(area, &mut buf, /*mask_char*/ None, options);
-    let footer_text: String = (0..width)
-        .map(|x| buf[(x, area.bottom() - 1)].symbol())
-        .collect();
-    assert!(footer_text.contains("transcript status"));
 }
 
 #[test]
@@ -492,7 +344,7 @@ fn activity_shortcut_help_follows_runtime_binding() {
         let mut composer = composer();
         composer.set_keymap_bindings(&keymap);
         composer.handle_key_event(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::NONE));
-        let (text, _) = render(&composer, /*width*/ 130, /*footer*/ None);
+        let (text, _) = render(&composer, /*width*/ 130);
         snapshots.push(format!("{configured}\n{text}"));
     }
     insta::assert_snapshot!(snapshots.join("\n---\n"));

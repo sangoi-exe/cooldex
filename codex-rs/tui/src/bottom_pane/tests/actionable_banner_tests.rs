@@ -98,17 +98,9 @@ fn hidden_banner_preserves_input_before_render_and_after_resize() {
 
     // Keys remain composer input before the first frame and after resizing a
     // previously visible banner out of view.
-    for (render_hidden, composer_gap) in [
-        (false, None),
-        (true, None),
-        (true, Some(super::super::ComposerGap::default())),
-    ] {
+    for render_hidden in [false, true] {
         if render_hidden {
-            let renderable = pane.as_renderable_with_options(ComposerRenderOptions {
-                composer_gap: composer_gap.as_ref(),
-                ..Default::default()
-            });
-            let rendered = render_snapshot(&renderable, hidden_area);
+            let rendered = render_snapshot(&pane, hidden_area);
             assert!(!rendered.contains("View usage"));
         }
         pane.handle_key_event(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));
@@ -118,22 +110,7 @@ fn hidden_banner_preserves_input_before_render_and_after_resize() {
         assert!(pane.is_normal_backtrack_mode());
         pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
-        let rendered = {
-            let renderable = pane.as_renderable_with_options(ComposerRenderOptions {
-                composer_gap: composer_gap.as_ref(),
-                ..Default::default()
-            });
-            render_snapshot(
-                &renderable,
-                Rect {
-                    height: renderable.desired_height(width),
-                    ..visible_area
-                },
-            )
-        };
-        if composer_gap.is_some() {
-            assert_snapshot!("actionable_banner_with_composer_gap", rendered);
-        }
+        let rendered = render_snapshot(&pane, visible_area);
         assert!(rendered.contains("View usage"));
         assert!(!pane.is_normal_backtrack_mode());
         pane.handle_key_event(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE));

@@ -2798,7 +2798,6 @@ async fn check_dynamic_tool_requests(
 async fn older_pagination_preserves_prompt_selection_across_page_boundaries() -> Result<()> {
     let (mut app, codex_home) = make_history_test_app().await?;
     // The inline scrollback row cap fixes the page boundary between ordinary messages.
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(100);
     let thread_id = create_fake_paginated_rollout(
@@ -3540,7 +3539,6 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
     app.config.codex_home = codex_home.path().to_path_buf().abs();
     app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
     // Keep initial hydration within the inline scrollback budget so refill has work to do.
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(8);
     let thread_id = create_history_rollout(

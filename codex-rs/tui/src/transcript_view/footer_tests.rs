@@ -189,7 +189,7 @@ fn loading_preserves_selected_content_and_copy_action() {
         let footer = view
             .footer(/*width*/ 80, MotionMode::Reduced)
             .expect("loading selection footer");
-        assert_eq!((footer.cursor_column, footer.is_interactive), (None, true));
+        assert_eq!(footer.cursor_column, None);
         insta::allow_duplicates! {
             insta::assert_snapshot!(footer.text.to_string(), @"↑ Loading earlier messages… · ⌃c copy · enter copy & follow · esc clear");
         }
@@ -259,7 +259,6 @@ fn loading_and_failure_preserve_search_query_and_caret() {
                 (footer.text.lines[0].clone(), footer.cursor_column),
                 (editor.0.clone(), Some(editor.1)),
             );
-            assert!(footer.is_interactive);
             let hint = &footer.text.lines[1];
             assert!(hint.width() <= usize::from(width));
             hints.push(format!("{width} columns, {state:?}: {hint}"));
@@ -299,7 +298,7 @@ fn reading_a_find_result_shows_history_loading_and_failure() {
     ] {
         view.history = history;
         let footer = view.footer(/*width*/ 80, MotionMode::Reduced).unwrap();
-        assert_eq!((footer.cursor_column, footer.is_interactive), (None, false));
+        assert_eq!(footer.cursor_column, None);
         hints.push(footer.text.to_string());
     }
     insta::assert_snapshot!(hints.join("\n"), @"
@@ -436,70 +435,11 @@ impl HistoryCell for ActivityCell {
 }
 
 #[test]
-fn patch_disclosure_preserves_manual_scrolling() {
-    let cells: Vec<Arc<dyn HistoryCell>> = vec![
-        Arc::new(PlainHistoryCell::new(vec!["older output".into(); 20])),
-        Arc::new(ActivityCell::default()),
-        Arc::new(PlainHistoryCell::new(vec!["tail".into()])),
-    ];
-    let area = Rect::new(
-        /*x*/ 0, /*y*/ 0, /*width*/ 32, /*height*/ 10,
-    );
-    for scroll_before_click in [false, true] {
-        let mut view = TranscriptView::default();
-        let mut buf = Buffer::empty(area);
-        view.render(area, &mut buf, &cells);
-        if scroll_before_click {
-            view.scroll(&cells, /*rows*/ -1);
-            view.render(area, &mut buf, &cells);
-        }
-        let (column, row) = crate::transcript_view::tests::text(&buf)
-            .lines()
-            .enumerate()
-            .find_map(|(row, line)| line.find("+ Show details").map(|column| (column, row)))
-            .expect("activity disclosure");
-        view.handle_selection_mouse(
-            MouseEvent {
-                kind: MouseEventKind::Down(MouseButton::Left),
-                column: column as u16,
-                row: row as u16,
-                modifiers: KeyModifiers::NONE,
-            },
-            &cells,
-            Some((codex_protocol::ThreadId::new(), "patch")),
-        );
-        assert!(view.is_activity_focused());
-        if !scroll_before_click {
-            view.scroll(&cells, /*rows*/ -1);
-        }
-        let position = view.position;
-        view.sync_patch_approval(/*current*/ None);
-        assert_eq!(view.position, position);
-        assert!(!view.is_following());
-    }
-}
-
-#[test]
 fn activity_focus_keeps_controls_without_passive_hints() {
-    let mut cells: Vec<Arc<dyn HistoryCell>> = Vec::new();
     let cell = Arc::new(ActivityCell::default());
     let mut view = TranscriptView::default();
-    let render_live = |view: &mut TranscriptView| {
-        let expanded = view.sync_live_activity(&cells, cell.activity_ids());
-        view.sync_live_activity_tail(/*width*/ 32, /*key*/ None, expanded, |width| {
-            Some(ActivityTranscriptLines {
-                activity: if expanded {
-                    cell.expanded_hyperlink_lines(width)
-                } else {
-                    cell.compact_hyperlink_lines(width)
-                },
-                auxiliary: Vec::new(),
-                disclosure: cell.activity_disclosure(width),
-            })
-        });
-        render(view, &[])
-    };
-    let collapsed = render_live(&mut view);
+    let cells: Vec<Arc<dyn HistoryCell>> = vec![cell.clone()];
+    let collapsed = render(&mut view, &cells);
     let mut hints = vec![format!("collapsed\n{collapsed:?}")];
     for width in [20, 32, 80] {
         hints.push(format!(
@@ -512,23 +452,19 @@ fn activity_focus_keeps_controls_without_passive_hints() {
     }
     view.handle_key(KeyEvent::new(KeyCode::F(4), KeyModifiers::NONE), &cells);
     assert!(view.is_activity_focused());
-    hints.push(format!("focused\n{:?}", render_live(&mut view)));
+    hints.push(format!("focused\n{:?}", render(&mut view, &cells)));
     for width in [20, 32, 80] {
         let footer = view.footer(width, MotionMode::Reduced).unwrap();
-        assert!(footer.is_interactive);
         hints.push(format!("focused, {width} columns: {}", footer.text));
     }
     view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &cells);
     assert!(view.disclosure.is_expanded(&["sample-activity".to_owned()]));
-    let expanded = render_live(&mut view);
+    let expanded = render(&mut view, &cells);
     hints.push(format!("expanded\n{expanded:?}"));
     let hidden = Rect::new(
         /*x*/ 0, /*y*/ 0, /*width*/ 32, /*height*/ 0,
     );
     view.render(hidden, &mut Buffer::empty(hidden), &cells);
-    cells.push(cell.clone());
-    view.sync_live_activity(&cells, Vec::new());
-    view.sync_live_tail(/*width*/ 32, /*key*/ None, |_| None);
     assert_eq!(render(&mut view, &cells), expanded);
     assert!(cell.expanded_renders.swap(/*val*/ 0, Ordering::Relaxed) > 0);
     view.handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE), &cells);

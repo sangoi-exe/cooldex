@@ -1,33 +1,21 @@
-//! Exercise warning delivery, detailed transcript toggling, and clearing through the owned UI.
+//! Warning badges stay inline while diagnostics remain available in the transcript overlay.
 
 use super::*;
 use pretty_assertions::assert_eq;
 
 fn screen(tui: &tui::Tui) -> String {
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
-    buffer
-        .content
-        .chunks(usize::from(buffer.area.width))
-        .map(|row| {
-            row.iter()
-                .map(ratatui::buffer::Cell::symbol)
-                .collect::<String>()
-                .trim_end()
-                .to_owned()
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
+    crate::app::test_support::buffer_text(buffer)
 }
 
 #[tokio::test]
 async fn warning_notice_keeps_details_in_transcript_and_preserves_draft() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
     let size = Size::new(/*width*/ 80, /*height*/ 24);
     app.chat_widget
         .apply_external_edit("draft stays here".into());
-    let before = app.render_owned_transcript(&mut tui, size)?;
+    let before = app.render_chat_widget_frame(&mut tui, size)?;
     let cursor = tui.terminal.last_known_cursor_pos;
     for message in [
         "MCP example handshake failed",
@@ -50,7 +38,7 @@ async fn warning_notice_keeps_details_in_transcript_and_preserves_draft() -> Res
             )),
         );
     }
-    assert_eq!(app.render_owned_transcript(&mut tui, size)?, before);
+    assert_eq!(app.render_chat_widget_frame(&mut tui, size)?, before);
     assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
     let live = screen(&tui);
     assert!(live.contains("⚠ 2 warnings"));
@@ -78,22 +66,21 @@ async fn warning_notice_keeps_details_in_transcript_and_preserves_draft() -> Res
     ));
     app.chat_widget.handle_key_event(KeyCode::Esc.into());
     app.open_transcript_overlay(&mut tui);
-    app.render_owned_transcript(&mut tui, size)?;
+    let Some(Overlay::Transcript(overlay)) = &mut app.overlay else {
+        panic!("expected the transcript overlay");
+    };
+    overlay.draw(&mut tui)?;
     let detailed = screen(&tui);
     assert!(detailed.contains("MCP example handshake failed"));
     assert!(detailed.contains("Sample runtime warning"));
-    assert!(app.handle_owned_backtrack_event(
-        &mut tui,
-        &TuiEvent::Key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL))
-    )?);
-    app.render_owned_transcript(&mut tui, size)?;
+    app.close_transcript_overlay(&mut tui);
+    app.render_chat_widget_frame(&mut tui, size)?;
     assert_eq!(screen(&tui), live);
     assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
     app.reset_transcript_state_after_clear();
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     assert!(!screen(&tui).contains("warnings"));
     assert_eq!(history_cell::warning_count(&app.transcript_cells), 0);
-    tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }
 
@@ -101,7 +88,6 @@ async fn warning_notice_keeps_details_in_transcript_and_preserves_draft() -> Res
 async fn elevated_launch_warning_appears_in_warning_center() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
     let size = Size::new(/*width*/ 80, /*height*/ 24);
     app.insert_history_cell(
         &mut tui,
@@ -110,8 +96,7 @@ async fn elevated_launch_warning_appears_in_warning_center() -> Result<()> {
         ])),
     );
     app.chat_widget.open_warnings(&app.transcript_cells);
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     insta::assert_snapshot!("elevated_launch_warning_center", screen(&tui));
-    tui.set_owned_screen(/*owned*/ false)?;
     Ok(())
 }

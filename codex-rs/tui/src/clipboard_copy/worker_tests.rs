@@ -354,8 +354,7 @@ fn delivery_claim_cannot_be_abandoned() {
 }
 
 #[tokio::test]
-async fn right_click_paste_uses_normal_input_and_discards_stale_reads() {
-    use codex_config::types::RightClickPaste;
+async fn shortcut_paste_uses_normal_input_and_discards_stale_reads() {
     use crossterm::event::MouseButton;
     use crossterm::event::MouseEvent;
     use crossterm::event::MouseEventKind;
@@ -376,7 +375,6 @@ async fn right_click_paste_uses_normal_input_and_discards_stale_reads() {
         )
         .unwrap();
     let mut app = Box::new(crate::app::test_support::make_test_app().await);
-    app.local_settings.tui.right_click_paste = RightClickPaste::On;
     let mut server = crate::start_embedded_app_server_for_picker(&app.config)
         .await
         .unwrap();
@@ -392,92 +390,60 @@ async fn right_click_paste_uses_normal_input_and_discards_stale_reads() {
     assert!(!tui.clipboard.is_busy());
     let ctrl_v = KeyCode::Char('v');
     let shift_insert = KeyCode::Insert;
-    for (shortcut, change, expected) in [
-        (None, "none", "draft café\nsecond line\n"),
-        (None, "native", "draft native"),
-        (None, "edit", "replacement"),
-        (None, "disable", "draft "),
-        (Some(ctrl_v), "none", "draft café\nsecond line\n"),
-        (Some(shift_insert), "none", "draft café\nsecond line\n"),
-        (Some(ctrl_v), "native", "draft native"),
-        (Some(shift_insert), "edit", "replacement"),
-        (Some(ctrl_v), "click", "draft "),
+    for (key, change, expected) in [
+        (ctrl_v, "none", "draft café\nsecond line\n"),
+        (shift_insert, "none", "draft café\nsecond line\n"),
+        (ctrl_v, "native", "draft native"),
+        (shift_insert, "edit", "replacement"),
+        (ctrl_v, "click", "draft "),
+        (shift_insert, "focus_lost", "draft "),
+        (ctrl_v, "resume", "draft "),
         // Last, since parent-owned threads no longer allow editing the draft.
-        (Some(shift_insert), "readonly", "draft "),
+        (shift_insert, "readonly", "draft "),
     ] {
-        // Shortcuts remain eligible inline, with mouse paste disabled.
-        tui.set_owned_screen(shortcut.is_none()).unwrap();
-        app.local_settings.tui.right_click_paste = if shortcut.is_some() {
-            RightClickPaste::Off
-        } else {
-            RightClickPaste::On
-        };
         app.chat_widget.apply_external_edit("draft ".into());
         // Cover a read still running, and a completed read awaiting its Draw.
-        let read_completed = shortcut == Some(ctrl_v) && change == "none";
-        if shortcut.is_some() {
-            // Enter at the NoImage fallback, independently of the host clipboard.
-            app.start_clipboard_text_paste(&mut tui, PasteSource::Clipboard, shortcut);
-        } else {
-            app.handle_tui_event(&mut tui, &mut server, TuiEvent::Mouse(click))
-                .await
-                .unwrap();
-        }
+        let read_completed = key == ctrl_v && change == "none";
+        // Enter at the NoImage fallback, independently of the host clipboard.
+        app.start_clipboard_text_paste(&mut tui);
         start_rx.recv_timeout(SETUP_TIMEOUT).unwrap();
-        if let Some(key) = shortcut {
-            app.handle_tui_event(
-                &mut tui,
-                &mut server,
-                TuiEvent::Key(KeyEvent {
-                    kind: KeyEventKind::Release,
-                    ..KeyEvent::from(key)
-                }),
-            )
+        assert_eq!(
+            tui.clipboard
+                .copy("copy".into(), CopyFormat::PlainText, tui.frame_requester()),
+            Ok(CopyStatus::Busy)
+        );
+        app.handle_tui_event(
+            &mut tui,
+            &mut server,
+            TuiEvent::Key(KeyEvent {
+                kind: KeyEventKind::Release,
+                ..KeyEvent::from(key)
+            }),
+        )
+        .await
+        .unwrap();
+        if read_completed {
+            // The read may complete on a key event, before Draw delivers the paste.
+            release.send(()).unwrap();
+            tokio::time::timeout(SETUP_TIMEOUT, async {
+                while tui.clipboard.is_busy() {
+                    tui.clipboard.poll();
+                    tokio::task::yield_now().await;
+                }
+            })
             .await
             .unwrap();
-            if read_completed {
-                // The read may complete on a key event, before Draw delivers the paste.
-                release.send(()).unwrap();
-                tokio::time::timeout(SETUP_TIMEOUT, async {
-                    while tui.clipboard.is_busy() {
-                        tui.clipboard.poll();
-                        tokio::task::yield_now().await;
-                    }
-                })
+        }
+        if change == "none" {
+            // Shift+Insert is a native paste shortcut only on Windows.
+            let other = if cfg!(windows) && key == ctrl_v {
+                KeyEvent::new(shift_insert, KeyModifiers::SHIFT)
+            } else {
+                KeyEvent::new(ctrl_v, KeyModifiers::CONTROL)
+            };
+            app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(other))
                 .await
                 .unwrap();
-            }
-            if change == "none" {
-                // Shift+Insert is a native paste shortcut only on Windows.
-                let other = if cfg!(windows) && key == ctrl_v {
-                    KeyEvent::new(shift_insert, KeyModifiers::SHIFT)
-                } else {
-                    KeyEvent::new(ctrl_v, KeyModifiers::CONTROL)
-                };
-                app.handle_tui_event(&mut tui, &mut server, TuiEvent::Key(other))
-                    .await
-                    .unwrap();
-            }
-        } else if change == "none" {
-            app.handle_tui_event(&mut tui, &mut server, TuiEvent::Mouse(click))
-                .await
-                .unwrap();
-            assert!(start_rx.try_recv().is_err());
-            assert_eq!(
-                tui.clipboard
-                    .copy("copy".into(), CopyFormat::PlainText, tui.frame_requester()),
-                Ok(CopyStatus::Busy)
-            );
-            app.handle_tui_event(
-                &mut tui,
-                &mut server,
-                TuiEvent::Mouse(MouseEvent {
-                    kind: MouseEventKind::Up(MouseButton::Right),
-                    ..click
-                }),
-            )
-            .await
-            .unwrap();
         }
         if change == "native" {
             app.handle_tui_event(&mut tui, &mut server, TuiEvent::Paste("native".into()))
@@ -485,8 +451,14 @@ async fn right_click_paste_uses_normal_input_and_discards_stale_reads() {
                 .unwrap();
         } else if change == "edit" {
             app.chat_widget.apply_external_edit("replacement".into());
-        } else if change == "disable" {
-            app.local_settings.tui.right_click_paste = RightClickPaste::Off;
+        } else if change == "focus_lost" {
+            app.handle_tui_event(&mut tui, &mut server, TuiEvent::FocusLost)
+                .await
+                .unwrap();
+        } else if change == "resume" {
+            app.handle_tui_event(&mut tui, &mut server, TuiEvent::Resume)
+                .await
+                .unwrap();
         } else if change == "click" {
             app.handle_tui_event(&mut tui, &mut server, TuiEvent::Mouse(click))
                 .await
@@ -513,9 +485,9 @@ async fn right_click_paste_uses_normal_input_and_discards_stale_reads() {
         assert_eq!(
             app.chat_widget.composer_text_with_pending(),
             expected,
-            "{shortcut:?} {change}"
+            "{key:?} {change}"
         );
-        if shortcut.is_some() && change == "none" {
+        if change == "none" {
             insta::assert_snapshot!(
                 "shortcut_clipboard_paste",
                 crate::chatwidget::tests::helpers::normalize_snapshot_paths(
@@ -546,7 +518,7 @@ fn expired_text_read_rejects_backlog_and_discards_late_completion() {
         )
         .unwrap();
     let request = worker
-        .read_text(PasteSource::Clipboard, FrameRequester::test_dummy())
+        .read_text(FrameRequester::test_dummy())
         .unwrap()
         .unwrap();
     worker.pending_read.as_mut().unwrap().deadline = Instant::now();
@@ -557,7 +529,7 @@ fn expired_text_read_rejects_backlog_and_discards_late_completion() {
     );
     assert!(
         worker
-            .read_text(PasteSource::Clipboard, FrameRequester::test_dummy())
+            .read_text(FrameRequester::test_dummy())
             .unwrap()
             .is_none()
     );
@@ -582,7 +554,7 @@ fn expired_text_read_rejects_backlog_and_discards_late_completion() {
 }
 
 #[test]
-fn latest_primary_is_published_before_read_but_does_not_preempt_explicit_copy() {
+fn latest_primary_publication_does_not_preempt_explicit_copy() {
     let frames = FrameRequester::test_dummy();
     let (requests, incoming) = mpsc::channel();
     let (outgoing, responses) = mpsc::channel();
@@ -615,16 +587,8 @@ fn latest_primary_is_published_before_read_but_does_not_preempt_explicit_copy() 
         frames.clone(),
     );
     assert_eq!(result, Ok(CopyStatus::Busy));
-    let _read = worker
-        .read_text(PasteSource::Primary, frames.clone())
-        .unwrap()
-        .unwrap();
-    assert!(
-        worker
-            .read_text(PasteSource::Clipboard, frames.clone())
-            .unwrap()
-            .is_none()
-    );
+
+    assert!(worker.read_text(frames.clone()).unwrap().is_none());
     assert!(incoming.try_recv().is_err());
     complete();
     assert_eq!(worker.poll(), Some(&(1, Ok(CopyStatus::Confirmed))));
@@ -650,17 +614,6 @@ fn latest_primary_is_published_before_read_but_does_not_preempt_explicit_copy() 
     complete();
     worker.poll();
     worker.advance(frames);
-    let Ok(Request::Read {
-        source: PasteSource::Primary,
-        response,
-        ..
-    }) = incoming.try_recv()
-    else {
-        panic!("one PRIMARY read must follow the latest publication");
-    };
-    response.send(Ok("visit the café".into())).unwrap();
-    worker.poll();
-    assert_eq!(worker.take_text_result(), Some(Ok("visit the café".into())));
     assert!(incoming.try_recv().is_err());
     drop(outgoing);
 }
@@ -683,13 +636,8 @@ fn cancelling_owners_after_poll_drops_deferred_work_without_releasing_worker_ear
         CopyDestination::Primary,
         frames.clone(),
     );
-    let read = worker
-        .read_text(PasteSource::Primary, frames.clone())
-        .unwrap()
-        .unwrap();
     worker.poll();
     drop(selection);
-    drop(read);
     worker.advance(frames.clone());
     assert!(worker.is_busy());
     assert!(incoming.try_recv().is_err());
@@ -705,10 +653,7 @@ fn cancelling_owners_after_poll_drops_deferred_work_without_releasing_worker_ear
     assert!(worker.take_text_result().is_none());
     assert!(incoming.try_recv().is_err());
 
-    let read = worker
-        .read_text(PasteSource::Primary, frames.clone())
-        .unwrap()
-        .unwrap();
+    let read = worker.read_text(frames.clone()).unwrap().unwrap();
     let Ok(Request::Read { response, .. }) = incoming.try_recv() else {
         panic!("an available read must start immediately");
     };

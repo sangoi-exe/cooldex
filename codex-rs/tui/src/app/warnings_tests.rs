@@ -1,4 +1,4 @@
-//! Exercise the warnings panel through the real app, including composer and scroll restoration.
+//! Exercise the warnings panel through the real app, including composer restoration.
 
 use super::*;
 use pretty_assertions::assert_eq;
@@ -11,14 +11,7 @@ async fn warnings_hide_and_restore_draft_and_freeze_until_reopened() -> Result<(
     app.chat_widget = widget;
     app.app_event_tx = sender;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
     app.chat_widget.apply_external_edit("/m".into());
-    app.transcript_cells
-        .push(Arc::new(history_cell::PlainHistoryCell::new(
-            (0..50)
-                .map(|row| format!("Earlier transcript row {row}").into())
-                .collect(),
-        )));
     app.insert_history_cell(
         &mut tui,
         Box::new(history_cell::new_warning_event(
@@ -26,14 +19,10 @@ async fn warnings_hide_and_restore_draft_and_freeze_until_reopened() -> Result<(
         )),
     );
     let size = Size::new(/*width*/ 80, /*height*/ 24);
-    app.render_owned_transcript(&mut tui, size)?;
-    app.transcript_view
-        .scroll(&app.transcript_cells, /*rows*/ -20);
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let before = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal).clone();
-    let cursor = tui.terminal.last_known_cursor_pos;
     app.chat_widget.open_warnings(&app.transcript_cells);
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
     let screen = buffer
         .content
@@ -76,19 +65,18 @@ async fn warnings_hide_and_restore_draft_and_freeze_until_reopened() -> Result<(
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(repeat))
         .await?;
     assert_eq!(app.chat_widget.composer_text_with_pending(), "/m");
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     assert_eq!(
         crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal),
         &before
     );
-    assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
 
     app.chat_widget.open_warnings(&app.transcript_cells);
     app.insert_history_cell(
         &mut tui,
         Box::new(history_cell::new_warning_event("Later warning".into())),
     );
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let frozen = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal)
         .content
         .iter()
@@ -110,7 +98,7 @@ async fn warnings_hide_and_restore_draft_and_freeze_until_reopened() -> Result<(
         .await?;
     // The slash popup masks the passive footer; check the count with a plain draft.
     app.chat_widget.apply_external_edit("draft".into());
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let screen = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal)
         .content
         .chunks(usize::from(size.width))
@@ -129,7 +117,7 @@ async fn warnings_hide_and_restore_draft_and_freeze_until_reopened() -> Result<(
     );
     app.chat_widget.apply_external_edit("/m".into());
     app.chat_widget.open_warnings(&app.transcript_cells);
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let reopened = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal)
         .content
         .iter()
@@ -148,10 +136,9 @@ async fn warnings_hide_and_restore_draft_and_freeze_until_reopened() -> Result<(
         .expect("Ctrl+C dismisses the viewed warning");
     app.handle_event(&mut tui, &mut app_server, dismissal)
         .await?;
-    app.render_owned_transcript(&mut tui, size)?;
+    app.render_chat_widget_frame(&mut tui, size)?;
     let after = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
     assert!(!after.content.iter().any(|cell| cell.symbol() == "⚠"));
-    assert_eq!(tui.terminal.last_known_cursor_pos, cursor);
 
     // An empty composer must not steal Escape for transcript backtracking.
     app.chat_widget.apply_external_edit(String::new());
@@ -197,7 +184,6 @@ async fn warnings_hide_and_restore_draft_and_freeze_until_reopened() -> Result<(
 async fn warnings_badge_and_pages_work_with_terminal_scrollback() -> Result<()> {
     let mut app = crate::app::test_support::make_test_app().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ false)?;
     app.chat_widget.apply_external_edit("fallback draft".into());
     app.insert_history_cell(
         &mut tui,

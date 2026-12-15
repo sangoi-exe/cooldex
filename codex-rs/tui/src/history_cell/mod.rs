@@ -240,7 +240,7 @@ pub(crate) trait HistoryCell: std::fmt::Debug + Send + Sync + Any {
         plain_hyperlink_lines(self.display_lines(width))
     }
 
-    /// Compact presentation for the owned transcript, which can reveal details in place.
+    /// Compact presentation for the transcript pager, which can reveal details in place.
     #[allow(dead_code, reason = "Used by later layers of the TUI refresh stack.")]
     fn compact_hyperlink_lines(&self, width: u16) -> Vec<HyperlinkLine> {
         self.display_hyperlink_lines(width)

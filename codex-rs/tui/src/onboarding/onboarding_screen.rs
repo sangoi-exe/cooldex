@@ -599,7 +599,7 @@ async fn run_onboarding_screen(
     app_server: Option<&mut AppServerSession>,
     tui: &mut Tui,
 ) -> Result<OnboardingResult> {
-    // Let the terminal select and copy login URLs and device codes, even in fullscreen mode.
+    // Let the terminal select and copy login URLs and device codes.
     let previous_mouse_capture = tui.mouse_capture;
     let result = match tui.set_mouse_capture(MouseCapture::Disabled) {
         Ok(()) => {

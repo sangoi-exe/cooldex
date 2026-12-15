@@ -803,19 +803,6 @@ pub enum TuiPetAnchor {
     ScreenBottom,
 }
 
-/// Right-click text paste when the fullscreen TUI has no selection.
-#[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Default)]
-#[serde(rename_all = "lowercase")]
-pub enum RightClickPaste {
-    /// Enable on Windows/WSL/Linux, except recognized terminal-owned paste paths.
-    #[default]
-    Auto,
-    /// Enable on supported local platforms; selection and terminal-owned paste still win.
-    On,
-    /// Leave right-click paste to the terminal.
-    Off,
-}
-
 /// When mouse selections are copied on release.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
@@ -960,11 +947,7 @@ pub struct Tui {
     #[serde(default)]
     pub raw_output_mode: bool,
 
-    /// Own the fullscreen transcript, including scrolling, selection, and search.
-    /// Defaults to `true`; alternate-screen restrictions take precedence.
-    #[serde(default = "default_true")]
-    pub fullscreen_transcript: bool,
-
+    // Merge-safety anchor: terminal scrollback is the only main screen; the terminal owns right-click paste.
     /// Controls how an ordinary interactive TUI obtains its local app-server.
     /// Defaults to `upstream`.
     #[serde(default)]
@@ -988,12 +971,6 @@ pub struct Tui {
     /// Copy on select is off.
     #[serde(default)]
     pub copy_on_select_clear_selection: bool,
-
-    /// Right-click text paste fallback. Defaults to `auto` (Windows/WSL/Linux).
-    /// `on` also enables macOS; neither mode reads over SSH or in recognized VS Code terminals.
-    /// This controls the fullscreen fallback, not the terminal's own paste binding.
-    #[serde(default)]
-    pub right_click_paste: RightClickPaste,
 
     /// Controls whether the TUI uses the terminal's alternate screen buffer.
     ///

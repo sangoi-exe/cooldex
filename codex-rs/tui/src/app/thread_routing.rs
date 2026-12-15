@@ -128,9 +128,6 @@ impl App {
         if let Some(channel) = self.thread_event_channels.get_mut(&active_id) {
             let receiver = self.active_thread_rx.take();
             let mut store = channel.store.lock().await;
-            if store.active {
-                store.replay_may_have_output = false;
-            }
             store.active = false;
             store.input_state = input_state;
             store.merge_recap_progress(recap_progress);
@@ -1217,29 +1214,6 @@ impl App {
                 {
                     self.retain_inactive_realtime_transcript(thread_id, &notification);
                 }
-                // Status traffic alone does not change the displayed transcript.
-                guard.replay_may_have_output |= !matches!(
-                    &notification,
-                    ServerNotification::ThreadStarted(_)
-                        | ServerNotification::ThreadStatusChanged(_)
-                        | ServerNotification::ThreadReadStateChanged(_)
-                        | ServerNotification::ThreadTokenUsageUpdated(_)
-                        | ServerNotification::ThreadNameUpdated(_)
-                        | ServerNotification::ThreadProjectUpdated(_)
-                        | ServerNotification::ThreadQueueChanged(_)
-                        | ServerNotification::ThreadPredictionUpdated(_)
-                        | ServerNotification::ThreadAttachmentUpdated(_)
-                        | ServerNotification::ThreadSettingsUpdated(_)
-                        | ServerNotification::McpToolCallProgress(_)
-                        | ServerNotification::ContextCompactionProgress(_)
-                        | ServerNotification::FileChangePatchUpdated(_)
-                        | ServerNotification::ServerRequestResolved(_)
-                        | ServerNotification::ThreadRealtimeOutputAudioDelta(_)
-                        | ServerNotification::ThreadRealtimeSdp(_)
-                        | ServerNotification::ThreadRealtimeItemAdded(_)
-                        | ServerNotification::RawResponseItemCompleted(_)
-                        | ServerNotification::RawResponseCompleted(_)
-                );
                 if !confirmed_settings_folded {
                     guard.push_notification(notification);
                 }
@@ -1725,7 +1699,6 @@ impl App {
         let AppServerStartedThread { session, turns, .. } = started;
         if let Some(channel) = self.thread_event_channels.get(&thread_id) {
             let mut store = channel.store.lock().await;
-            store.replay_may_have_output |= snapshot.turns != turns;
             store.set_session(session.clone(), turns.clone());
             store.rebase_buffer_after_session_refresh();
             snapshot.active_reasoning_item = store.active_reasoning_item.clone();
@@ -2070,13 +2043,8 @@ impl App {
         match event {
             ThreadBufferedEvent::Notification(notification) => {
                 self.cache_collab_receiver_threads_for_notification(notification.as_ref());
-                let tip_ready = self.turn_tips.observe(&notification, Instant::now());
                 self.chat_widget
                     .handle_server_notification(*notification, /*replay_kind*/ None);
-                // History cells queued by completion must be applied before anchoring its tip.
-                if let Some(event) = tip_ready {
-                    self.app_event_tx.send(event);
-                }
             }
             ThreadBufferedEvent::Request(request) => {
                 if self
@@ -2108,7 +2076,6 @@ impl App {
     }
 
     pub(super) fn handle_thread_event_replay(&mut self, event: ThreadBufferedEvent) {
-        self.turn_tips.dismiss();
         match event {
             ThreadBufferedEvent::Notification(notification) => self
                 .chat_widget
@@ -2250,7 +2217,7 @@ mod tests {
     use codex_protocol::models::BUILT_IN_PERMISSION_PROFILE_WORKSPACE;
 
     #[tokio::test]
-    async fn inactive_compaction_progress_is_not_transcript_activity() {
+    async fn inactive_compaction_progress_is_not_buffered() {
         let (mut app, _events, _ops) = super::super::tests::make_test_app_with_channels().await;
         let thread_id = ThreadId::new();
         app.enqueue_thread_notification(
@@ -2273,7 +2240,6 @@ mod tests {
             .store
             .lock()
             .await;
-        assert!(!store.replay_may_have_output);
         assert!(store.buffer.is_empty());
     }
 

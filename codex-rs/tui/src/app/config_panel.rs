@@ -103,7 +103,6 @@ impl App {
             ConfigPreference::NotificationCondition(condition) => {
                 resolved.tui.notification_settings.condition == condition
             }
-            ConfigPreference::RightClickPaste(mode) => resolved.tui.right_click_paste == mode,
             ConfigPreference::SessionPickerLayout(mode) => {
                 resolved.tui.session_picker_view.unwrap_or_default() == mode
             }

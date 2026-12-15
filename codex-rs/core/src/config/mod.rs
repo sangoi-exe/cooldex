@@ -837,11 +837,9 @@ pub struct Config {
     pub tui_vim_mode_default: bool,
     pub tui_question_esc_back: bool,
 
+    // Merge-safety anchor: raw output changes scrollback formatting, not the screen or mouse-paste owner.
     /// Start the TUI in raw scrollback mode for copy-friendly transcript output.
     pub tui_raw_output_mode: bool,
-
-    /// Own the fullscreen transcript when the alternate screen is enabled.
-    pub tui_fullscreen_transcript: bool,
 
     // Merge-safety anchor: interactive TUI app-server ownership remains a distinct local runtime
     // setting.
@@ -856,9 +854,6 @@ pub struct Config {
 
     /// Whether to deselect read-only transcript or footer text after confirmed automatic copy.
     pub tui_copy_on_select_clear_selection: bool,
-
-    /// Right-click text paste fallback for the fullscreen TUI.
-    pub tui_right_click_paste: codex_config::types::RightClickPaste,
 
     /// Start the TUI in the specified collaboration mode (plan/default).
 
@@ -5076,10 +5071,6 @@ impl Config {
                 .as_ref()
                 .map(|t| t.raw_output_mode)
                 .unwrap_or(false),
-            tui_fullscreen_transcript: cfg
-                .tui
-                .as_ref()
-                .is_none_or(|tui| tui.fullscreen_transcript),
             tui_app_server_mode: cfg
                 .tui
                 .as_ref()
@@ -5095,11 +5086,6 @@ impl Config {
                 .tui
                 .as_ref()
                 .is_some_and(|tui| tui.copy_on_select_clear_selection),
-            tui_right_click_paste: cfg
-                .tui
-                .as_ref()
-                .map(|tui| tui.right_click_paste)
-                .unwrap_or_default(),
             tui_alternate_screen: cfg
                 .tui
                 .as_ref()

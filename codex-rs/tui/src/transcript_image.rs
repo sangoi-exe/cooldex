@@ -1,4 +1,4 @@
-//! Bounded local image previews for the transcript and composer.
+//! Bounded local image previews for the composer.
 //!
 //! Only decoded local image pixels reach the terminal encoders. Previews are never source text;
 //! their reserved rows belong to layout. The terminal retains visible placements and any local
@@ -33,18 +33,6 @@ pub(crate) struct ImagePlacement {
     pub(crate) file: Option<tempfile::NamedTempFile>,
 }
 
-impl ImagePlacement {
-    /// Register the same pixels for another frame. The terminal owns the transport file.
-    pub(crate) fn registration(&self) -> Self {
-        Self {
-            image: Arc::clone(&self.image),
-            area: self.area,
-            first_row: self.first_row,
-            file: None,
-        }
-    }
-}
-
 impl PartialEq for ImagePlacement {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.image, &other.image)
@@ -58,7 +46,6 @@ pub(crate) struct TranscriptImage {
     pub(crate) columns: u16,
     pub(crate) rows: u16,
     pub(crate) pixels: RgbaImage,
-    pub(crate) cell_width: u32,
     pub(crate) cell_height: u32,
 }
 
@@ -102,34 +89,6 @@ impl TranscriptImage {
                 .thumbnail(max_width.min(image.width()), max_height.min(image.height()))
                 .to_rgba8(),
         )
-    }
-
-    pub(crate) fn load(path: &Path, width: u16, protocol: ImageProtocol) -> Option<Self> {
-        let columns = width.saturating_sub(2).min(48);
-        // Sixel paints physical pixels. Guessing could paint outside the reserved rows.
-        let (cell_width, cell_height) = match protocol {
-            ImageProtocol::Sixel => terminal_cell_size()?,
-            ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => (8, 16),
-        };
-        // The sprite encoder scans each active color per Sixel band. Bound both its CPU
-        // work and worst-case output even with large terminal cells or high-entropy images.
-        let (max_width, max_height) = match protocol {
-            ImageProtocol::Sixel => (160, 80),
-            ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => (384, 160),
-        };
-        let pixels = Self::load_pixels(
-            path,
-            (u32::from(columns) * cell_width).min(max_width),
-            (6 * cell_height).min(max_height),
-        )?;
-        Some(Self {
-            protocol,
-            columns: pixels.width().div_ceil(cell_width) as u16,
-            rows: pixels.height().div_ceil(cell_height) as u16,
-            pixels,
-            cell_width,
-            cell_height,
-        })
     }
 
     /// Draw only the visible vertical slice, never covering the prompt header or composer.

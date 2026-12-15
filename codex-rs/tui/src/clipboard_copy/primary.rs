@@ -1,10 +1,9 @@
-//! Local X11 PRIMARY selection. Never forward PRIMARY over SSH or tmux, or
-//! accidentally target a Wayland compositor or WSL host clipboard.
+//! Merge-safety anchor: publish pager selections to local X11 PRIMARY without intercepting middle-click paste.
+//! Never forward PRIMARY over SSH or tmux, or accidentally target a Wayland compositor or WSL host clipboard.
 
 #[cfg(target_os = "linux")]
 use super::ClipboardLease;
 use super::CopyOutcome;
-use std::time::Instant;
 
 pub(crate) fn available() -> bool {
     cfg!(target_os = "linux")
@@ -39,24 +38,5 @@ pub(super) fn copy(
     _text: &str,
     _begin_delivery: impl FnOnce() -> Result<(), String>,
 ) -> Result<CopyOutcome, String> {
-    Err("X11 primary selection unavailable".into())
-}
-
-#[cfg(target_os = "linux")]
-pub(super) fn read(deadline: Instant) -> Result<String, String> {
-    use arboard::GetExtLinux;
-    crate::clipboard_paste::text::native_result(
-        arboard::Clipboard::new().and_then(|mut clipboard| {
-            clipboard
-                .get()
-                .clipboard(arboard::LinuxClipboardKind::Primary)
-                .text()
-        }),
-        deadline,
-    )
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn read(_deadline: Instant) -> Result<String, String> {
     Err("X11 primary selection unavailable".into())
 }

@@ -210,10 +210,8 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
     )
     .await?;
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    // Bound fixture hydration independently from the owned viewport exercised below.
     // Inline hydration's row cap leaves the oldest prompt on an unloaded page.
     let mut local_settings = crate::local_settings::LocalSettings::from(&config);
-    local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
     local_settings.tui.terminal_resize_reflow_max_rows = Some(3);
     let started = app_server
@@ -287,48 +285,6 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
         .await?
         .goal;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
-    let size = Size::new(/*width*/ 80, /*height*/ 24);
-    app.render_owned_transcript(&mut tui, size)?;
-    app.transcript_view
-        .scroll(&app.transcript_cells, /*rows*/ -1);
-    app.render_owned_transcript(&mut tui, size)?;
-    // Freeze a visible selection before the same thread's authoritative history changes.
-    let selected_row = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal)
-        .content()
-        .chunks(usize::from(size.width))
-        .position(|row| {
-            row.iter()
-                .map(ratatui::buffer::Cell::symbol)
-                .collect::<String>()
-                .contains("selected prompt")
-        })
-        .expect("selected prompt should be visible") as u16;
-    for (kind, column) in [
-        (
-            crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
-            2,
-        ),
-        (
-            crossterm::event::MouseEventKind::Drag(crossterm::event::MouseButton::Left),
-            8,
-        ),
-    ] {
-        app.transcript_view.handle_mouse(
-            crossterm::event::MouseEvent {
-                kind,
-                column,
-                row: selected_row,
-                modifiers: KeyModifiers::NONE,
-            },
-            &app.transcript_cells,
-        );
-    }
-    assert!(
-        app.transcript_view
-            .selected_text(&app.transcript_cells)
-            .is_some()
-    );
     let prompt = crate::chatwidget::UserMessage {
         text: "selected prompt [Image #1]".to_string(),
         local_images: vec![crate::bottom_pane::LocalImageAttachment {
@@ -423,28 +379,17 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
             _ => {}
         }
     }
-    assert_eq!(
-        (
-            app.transcript_view.is_following(),
-            app.transcript_view.selected_text(&app.transcript_cells)
-        ),
-        (true, None),
+    app.open_transcript_overlay(&mut tui);
+    let Some(Overlay::Transcript(overlay)) = &mut app.overlay else {
+        panic!("expected the reverted transcript");
+    };
+    let area = Rect::new(
+        /*x*/ 0, /*y*/ 0, /*width*/ 80, /*height*/ 24,
     );
-    let bottom = app.render_owned_transcript(&mut tui, size)?;
-    let buffer = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal);
-    let transcript = buffer
-        .content()
-        .chunks(usize::from(size.width))
-        .take(usize::from(bottom.y))
-        .map(|row| {
-            row.iter()
-                .map(ratatui::buffer::Cell::symbol)
-                .collect::<String>()
-                .trim_end()
-                .to_string()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let mut buffer = Buffer::empty(area);
+    overlay.render(area, &mut buffer);
+    let transcript = crate::app::test_support::buffer_text(&buffer);
+    app.close_transcript_overlay(&mut tui);
     let stable_cwd = "/tmp/project";
     let cwd = test_path_buf(stable_cwd).display().to_string();
     let transcript = transcript.replace(&cwd, &format!("{stable_cwd:<width$}", width = cwd.len()));
@@ -532,9 +477,6 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
             .iter()
             .any(|line| line.contains("Thread forked from"))
     );
-    // Editing the first visible prompt also discards search state from the removed window.
-    app.transcript_view.begin_search();
-    assert!(app.transcript_view.is_search_editing());
     app.chat_widget.restore_thread_input_state(
         /*input_state*/ None,
         crate::chatwidget::ThreadInputStateRestoreMode {
@@ -563,8 +505,6 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
             Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
         }
     }
-    assert!(!app.transcript_view.is_search_editing());
-    assert!(app.transcript_view.is_following());
     assert_eq!(app.chat_widget.thread_id(), Some(source_thread_id));
     assert_eq!(
         app.chat_widget.composer_text_with_pending(),
@@ -581,13 +521,7 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
             .collect::<Vec<_>>(),
         vec!["turn-0"]
     );
-    tui.set_owned_screen(/*owned*/ true)?;
-    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
-        .await?;
-    assert_eq!(
-        app.transcript_view.history,
-        crate::pager_overlay::TranscriptHistoryState::LoadingOlder
-    );
+    assert!(app.request_older_history_page(&mut app_server, source_thread_id));
     loop {
         let event = app_event_rx.recv().await.expect("older history page");
         if let AppEvent::OlderThreadHistoryLoaded { .. } = event {
@@ -595,7 +529,6 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
             break;
         }
     }
-    tui.set_owned_screen(/*owned*/ false)?;
     let prompts = app
         .transcript_cells
         .iter()
@@ -611,7 +544,6 @@ pub(super) async fn prompt_edit_reverts_earlier_and_first_visible_prompts_in_pla
         app_server.thread_goal_get(source_thread_id).await?.goal,
         Some(goal)
     );
-    tui.set_owned_screen(/*owned*/ false)?;
     app_server.shutdown().await?;
 
     Ok(transcript)
@@ -636,7 +568,6 @@ async fn prompt_edit_preserves_fixed_beginning_full_turn_seed() -> Result<()> {
     )
     .await?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
     app.local_settings.tui.resume_from_last_compaction = true;
     let started = server
@@ -893,7 +824,6 @@ async fn prompt_edit_reanchors_checkpoint_and_replays_retained_history_scenario(
     )
     .await?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
-    app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Terminal;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
     app.local_settings.tui.resume_from_last_compaction = true;
     let started = server
@@ -936,7 +866,6 @@ async fn prompt_edit_reanchors_checkpoint_and_replays_retained_history_scenario(
         .await?
         .goal;
     let mut tui = crate::tui::test_support::make_test_tui()?;
-    tui.set_owned_screen(/*owned*/ true)?;
     Box::pin(app.handle_event(
         &mut tui,
         &mut server,
@@ -1149,7 +1078,6 @@ async fn prompt_edit_reanchors_checkpoint_and_replays_retained_history_scenario(
             .iter()
             .any(|item| matches!(item, AppServerUserInput::Image { .. }))
     );
-    tui.set_owned_screen(/*owned*/ false)?;
     server.shutdown().await?;
     Ok(())
 }

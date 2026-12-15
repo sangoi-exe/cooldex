@@ -15,7 +15,6 @@ impl ChatComposer {
 
     pub(super) fn show_warning_notice(&self, options: ComposerRenderOptions<'_>) -> bool {
         options.warning_count > 0
-            && !options.footer.is_some_and(|footer| footer.is_interactive)
             && matches!(self.popups.active, ActivePopup::None)
             && super::super::footer::shows_passive_footer_line(&self.footer_props())
             && self.footer.hint_override.is_none()
@@ -35,13 +34,7 @@ impl ChatComposer {
         }
         // Leave space for ordinary hints, and one clear cell at the terminal's right edge.
         let available = hint_area.width.saturating_sub(/*rhs*/ 1);
-        let mut budget = (available / 2).max(/*other*/ 14).min(available);
-        if let Some(footer) = options.footer {
-            // Navigation and loading hints must remain readable before spending spare columns
-            // on warnings. A warning may shrink to its count, or wait until that hint closes.
-            let hint_width = footer.text.width().min(usize::from(available)) as u16;
-            budget = budget.min(available.saturating_sub(hint_width.saturating_add(/*rhs*/ 2)));
-        }
+        let budget = (available / 2).max(/*other*/ 14).min(available);
         if budget < Line::from(format!("⚠ {}", options.warning_count)).width() as u16 {
             return None;
         }

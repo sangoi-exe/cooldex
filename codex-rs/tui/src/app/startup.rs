@@ -2,7 +2,6 @@
 //!
 //! Owns the main app run loop from app-server bootstrap through terminal shutdown. Startup input
 //! remains isolated from protected interactive requests until the initialized composer owns it.
-//! Queued resume history replaces the provisional loading frame only when it is ready to render.
 //! Explicit local launch permissions remain runtime overrides across new sessions and reconnects.
 
 use super::backend_selection::NewBackendSession;
@@ -187,24 +186,7 @@ impl App {
         }
     }
 
-    pub(super) fn awaiting_side_replay(&self, tui: &tui::Tui) -> bool {
-        self.pending_thread_switch_resets != 0 && self.side_retention_enabled(tui)
-    }
-
-    /// Keep the provisional loading frame until queued history reaches the owned transcript.
-    /// Visible startup decisions and the agent overview must still render immediately.
-    pub(super) fn render_startup_frame(
-        &mut self,
-        tui: &mut tui::Tui,
-        app_event_rx: &mpsc::UnboundedReceiver<AppEvent>,
-    ) -> Result<()> {
-        if self.awaiting_side_replay(tui)
-            || (tui.is_owned_screen()
-                && !app_event_rx.is_empty()
-                && !self.chat_widget.has_active_view())
-        {
-            return Ok(());
-        }
+    pub(super) fn render_startup_frame(&mut self, tui: &mut tui::Tui) -> Result<()> {
         self.chat_widget.pre_draw_tick();
         self.render_chat_widget_frame(tui, tui.terminal.last_known_screen_size)?;
         if self.chat_widget.has_active_modal() && self.startup_protected_input_boundary {
@@ -344,8 +326,6 @@ impl App {
                 }
             };
         }
-        // Adopt actual launch ownership before constructing session-local preferences.
-        startup_try!(tui.prepare_owned_screen(config.tui_fullscreen_transcript));
         let mut local_settings = crate::local_settings::LocalSettings::for_tui(&config, tui);
         let startup_started_at = Instant::now();
         if let SessionSelection::Resume(target) | SessionSelection::Fork(target) =
@@ -978,12 +958,6 @@ impl App {
             start_in_agents_overview = true;
         }
         chat_widget.note_rendered_width(tui.terminal.last_known_screen_size.width);
-        if pending_startup_thread_start && !start_in_agents_overview {
-            chat_widget
-                .empty_state_animation
-                .borrow_mut()
-                .continue_from(&mut startup_draft.blossom.borrow_mut());
-        }
         chat_widget.remote_connection = remote_connection;
         chat_widget.snapshot_local_images = app_server_target.uses_remote_workspace();
         chat_widget.set_local_worktree_operations(!crate::uses_remote_workspace_or_environment(
@@ -1019,17 +993,14 @@ impl App {
             ));
         }
         let file_search = FileSearchManager::new(config.cwd.to_path_buf(), app_event_tx.clone());
-        let runtime_keymap = RuntimeKeymap::for_session(
-            &local_settings.tui.keymap,
-            local_settings.workspace_enabled(&config),
-        )
-        .map_err(|err| {
-            color_eyre::eyre::eyre!(
-                "Invalid `tui.keymap` configuration: {err}\n\
+        let runtime_keymap =
+            RuntimeKeymap::from_config(&local_settings.tui.keymap).map_err(|err| {
+                color_eyre::eyre::eyre!(
+                    "Invalid `tui.keymap` configuration: {err}\n\
 Fix the config and retry.\n\
 See the Codex keymap documentation for supported actions and examples."
-            )
-        });
+                )
+            });
         let runtime_keymap = startup_try!(runtime_keymap);
         #[cfg(not(debug_assertions))]
         let upgrade_version = crate::updates::get_upgrade_version(&config);
@@ -1067,9 +1038,6 @@ See the Codex keymap documentation for supported actions and examples."
             routed_key_activation: None,
             transcript_cells: Vec::new(),
             native_history: Default::default(),
-            turn_tips: Default::default(),
-            transcript_view: Default::default(),
-            conversation_frame: Default::default(),
             last_rendered_history_tail: None,
             last_thread_usage_status_cell: None,
             pending_thread_usage_history_refresh: false,
@@ -1091,8 +1059,7 @@ See the Codex keymap documentation for supported actions and examples."
             feedback_audience,
             environment_manager,
             app_server_target,
-            pending_right_click_paste: None,
-            right_click_paste_environment: super::right_click_paste::PasteEnvironment::detect(),
+            pending_clipboard_text_paste: None,
             reconnect: ReconnectState {
                 seen_version_notice: initial_server_version_notice
                     .as_ref()
@@ -1122,7 +1089,6 @@ See the Codex keymap documentation for supported actions and examples."
             agent_navigation: AgentNavigationState::default(),
             agents_overview,
             side_threads: HashMap::new(),
-            side_companions: HashMap::new(),
             abandoned_side_threads: HashSet::new(),
             active_thread_id: None,
             active_thread_rx: None,
@@ -1166,16 +1132,6 @@ See the Codex keymap documentation for supported actions and examples."
             #[cfg(test)]
             _test_codex_home: None,
         };
-        if tui.is_owned_screen()
-            && app.right_click_paste_environment.wsl
-            && app.right_click_paste_environment.allows(
-                app.local_settings.tui.right_click_paste,
-                app.local_settings.transcript_mode,
-            )
-        {
-            // Prewarm WSL interop off the UI thread, without accessing clipboard contents.
-            let _ = tui.clipboard.warm_text_reader(tui.frame_requester());
-        }
         app.remember_launch_permissions();
         if !tui.is_terminal_focused() {
             app.recap.note_focus_lost(Instant::now());
@@ -1315,7 +1271,7 @@ See the Codex keymap documentation for supported actions and examples."
 
         let event_stream_started_at = Instant::now();
         tui.schedule_screen_size_recheck(Duration::ZERO);
-        if let Err(err) = app.render_startup_frame(tui, &app_event_rx) {
+        if let Err(err) = app.render_startup_frame(tui) {
             return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
         }
         let tui_events = tui.event_stream();
@@ -1407,11 +1363,9 @@ See the Codex keymap documentation for supported actions and examples."
                 }
                 // Reconnect can dismiss an overlay from the server-event path.
                 if app.overlay.is_none() {
-                    if !tui.is_owned_screen() && tui.is_alt_screen_active() {
+                    if tui.is_alt_screen_active() {
                         app.close_transcript_overlay(tui);
-                    } else if let Err(err) =
-                        tui.set_mouse_capture(app.chat_widget.mouse_capture(tui.is_owned_screen()))
-                    {
+                    } else if let Err(err) = tui.set_mouse_capture(tui::MouseCapture::Inherit) {
                         break Err(err.into());
                     }
                 }
@@ -1508,7 +1462,6 @@ See the Codex keymap documentation for supported actions and examples."
                 // widgets before those app events have been applied.
                 let has_pending_app_events = !app_event_rx.is_empty();
                 let paused_backend = ((app.reconnect.offline && !app.pending_startup_thread_start)
-                    || (app.awaiting_side_replay(tui) && has_pending_app_events)
                     || (!matches!(app.app_server_target, AppServerTarget::Embedded)
                         && has_pending_app_events))
                     .then_some(displayed_owner);
@@ -1589,10 +1542,7 @@ See the Codex keymap documentation for supported actions and examples."
                             }
                             _ => displayed_session,
                         };
-                        // A modal deferred behind a snapshot reset still needs its first frame
-                        // and protected-input drain when replay completes.
-                        let had_visible_modal = app.chat_widget.has_active_modal()
-                            && !app.awaiting_side_replay(tui);
+                        let had_visible_modal = app.chat_widget.has_active_modal();
                         match Box::pin(app.handle_event(tui, backends.session_at_mut(event_session), event)).await {
                             Ok(AppRunControl::Continue) => {
                                 if is_initial_session_header {
@@ -1600,7 +1550,7 @@ See the Codex keymap documentation for supported actions and examples."
                                 }
                                 if !had_visible_modal
                                     && app.chat_widget.has_active_modal()
-                                    && let Err(err) = app.render_startup_frame(tui, &app_event_rx)
+                                    && let Err(err) = app.render_startup_frame(tui)
                                 {
                                     break Err(err);
                                 }
@@ -1630,9 +1580,7 @@ See the Codex keymap documentation for supported actions and examples."
                         }
                         AppRunControl::Continue
                     }
-                    // Dispatch the current composer's queued submission before a focus key can switch threads.
                     event = tui_events.next(), if app.pending_thread_switch_resets == 0
-                        && (!app.side_retention_enabled(tui) || app_event_rx.is_empty())
                         && (app.reconnect.offline || !block_terminal_input_for_pending_startup_events) => {
                         if let Some(event) = event {
                             // Merge-safety anchor: empty startup queues alone do not make a buffered key fresh.
@@ -1798,7 +1746,7 @@ See the Codex keymap documentation for supported actions and examples."
                     }
                     if !had_active_modal
                         && app.chat_widget.has_active_modal()
-                        && let Err(err) = app.render_startup_frame(tui, &app_event_rx)
+                        && let Err(err) = app.render_startup_frame(tui)
                     {
                         break Err(err);
                     }

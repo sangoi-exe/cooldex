@@ -1425,7 +1425,7 @@ Background Server
         );
         report.checks.push(
             DoctorCheck::new("config.load", "config", CheckStatus::Ok, "config loaded")
-                .detail("configured TUI mode: fullscreen"),
+                .detail("model provider: openai"),
         );
         report.checks.push(DoctorCheck::new(
             "system.disk",

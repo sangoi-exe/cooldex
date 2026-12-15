@@ -106,11 +106,8 @@ impl ChatWidget {
             .show_footer_flash(line, Duration::from_secs(/*secs*/ 3));
     }
 
-    pub(crate) fn finish_clipboard(
-        &mut self,
-        completion: &(u64, CopyResult),
-        composer_visible: bool,
-    ) -> Option<usize> {
+    // Merge-safety anchor: the widget owns message and warning feedback; the pager consumes its own selection completions.
+    pub(crate) fn finish_clipboard(&mut self, completion: &(u64, CopyResult)) {
         let pending_id = match &self.pending_clipboard {
             Some(PendingCopy::Message(id, _) | PendingCopy::Selection(id)) => Some(*id),
             None => None,
@@ -125,7 +122,5 @@ impl ChatWidget {
                 None => {}
             }
         }
-        self.bottom_pane
-            .finish_composer_copy(completion, composer_visible)
     }
 }

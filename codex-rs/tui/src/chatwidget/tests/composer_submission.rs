@@ -151,19 +151,11 @@ async fn alt_v_yields_to_active_composer_binding_but_not_inactive_pager_binding(
 }
 
 #[tokio::test]
-async fn composer_submission_sends_once_and_requests_latest() {
-    let (mut chat, mut events, mut operations) =
-        make_chatwidget_manual(/*model_override*/ None).await;
+async fn composer_submission_sends_once() {
+    let (mut chat, _events, mut operations) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
     chat.apply_external_edit("send once".to_string());
-    while events.try_recv().is_ok() {}
     chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
-    assert_eq!(
-        std::iter::from_fn(|| events.try_recv().ok())
-            .filter(|event| matches!(event, AppEvent::FollowTranscript))
-            .count(),
-        1
-    );
     let Op::UserTurn { items, .. } = next_submit_op(&mut operations) else {
         panic!("expected submitted user turn");
     };

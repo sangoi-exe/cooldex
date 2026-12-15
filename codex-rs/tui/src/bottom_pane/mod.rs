@@ -18,14 +18,9 @@
 //! hint. The pane schedules redraws so those hints can expire even when the UI is otherwise idle.
 //! Inline banners sit above the composer. Number shortcuts apply only to an empty, idle composer;
 //! drafts, paste bursts, and active dialogs keep their normal input routing.
-//! Owned transcripts separate activity from the transcript and reserve their shared hint row
-//! below activity and previews, above the composer.
-pub(crate) use chat_composer::CommandPopupPlacement;
 pub(crate) use chat_composer::ComposerRenderOptions;
 pub(crate) use chat_composer::TranscriptFooter;
-pub(crate) use composer_gap::ComposerGap;
 pub(crate) use footer::footer_hint_items_line;
-pub(crate) use footer::inset_footer_hint_area;
 use std::collections::VecDeque;
 use std::path::PathBuf;
 
@@ -79,7 +74,6 @@ mod apply_patch_header;
 mod approval_overlay;
 mod async_questions;
 mod config_panel;
-mod empty_state_policy;
 mod hook_status;
 mod mcp_server_elicitation;
 mod multi_select_picker;
@@ -127,7 +121,6 @@ pub(crate) use status_line_style::status_line_from_segments;
 pub(crate) use voice_strip::VoiceStripPhase;
 pub(crate) use voice_strip::VoiceStripState;
 mod bottom_pane_view;
-mod composer_gap;
 mod effort_ignition;
 mod view_stack;
 pub(crate) use view_stack::CenteredView;
@@ -756,13 +749,6 @@ impl BottomPane {
 
     fn active_view(&self) -> Option<&dyn BottomPaneView> {
         self.view_stack.last().map(std::convert::AsRef::as_ref)
-    }
-
-    pub(crate) fn current_patch_approval(&self) -> Option<&ApplyPatchApprovalRequest> {
-        self.view_stack
-            .iter()
-            .rev()
-            .find_map(|view| view.current_patch_approval())
     }
 
     fn push_view(&mut self, view: Box<dyn BottomPaneView>) {
@@ -1417,6 +1403,7 @@ impl BottomPane {
         self.status_widget().is_some()
     }
 
+    #[cfg(test)]
     pub(crate) fn status_line_content(&self) -> Option<&footer_content::FooterContent> {
         self.composer.status_line_content()
     }
@@ -2004,80 +1991,11 @@ impl BottomPane {
         self.can_launch_external_editor()
     }
 
-    pub(crate) fn clear_composer_selection(&mut self) {
-        self.composer.clear_mouse_selection();
-    }
-
-    pub(crate) fn end_composer_drag(&mut self) {
-        self.composer.end_mouse_drag();
-    }
-
-    pub(crate) fn cancel_composer_primary(&mut self) {
-        self.composer.cancel_primary();
-    }
-
-    pub(crate) fn finish_composer_copy(
-        &mut self,
-        completion: &(u64, crate::clipboard_copy::worker::CopyResult),
-        visible: bool,
-    ) -> Option<usize> {
-        let current = visible && !self.has_active_view();
-        self.composer.finish_copy(completion, current)
-    }
-
-    pub(crate) fn copy_composer_selection(
-        &mut self,
-        event: &crate::tui::TuiEvent,
-        copy: impl FnOnce(&str) -> Result<crate::clipboard_copy::CopyStatus, String>,
-    ) -> Option<(usize, Result<crate::clipboard_copy::CopyStatus, String>)> {
-        if self.has_active_view() || self.questions.as_ref().is_some_and(|q| q.expanded) {
+    pub(crate) fn clipboard_paste_target(&self) -> Option<ClipboardPasteTarget> {
+        if self.has_active_view() {
             return None;
         }
-        self.composer.copy_selection(event, copy)
-    }
-
-    pub(crate) fn copy_composer_selection_on_release(
-        &mut self,
-        event: crossterm::event::MouseEvent,
-        selection_copy: crate::tui::SelectionCopy,
-        copy: impl FnOnce(
-            &str,
-            crate::tui::SelectionCopy,
-        ) -> (
-            crate::clipboard_copy::worker::CopyResult,
-            Option<std::sync::Arc<()>>,
-        ),
-    ) -> Option<(usize, Option<crate::clipboard_copy::worker::CopyResult>)> {
-        if self.has_active_view() || self.questions.as_ref().is_some_and(|q| q.expanded) {
-            return None;
-        }
-        self.composer
-            .copy_selection_on_release(event, selection_copy, copy)
-    }
-
-    pub(crate) fn clipboard_paste_target(
-        &self,
-        shortcut: Option<KeyCode>,
-    ) -> Option<ClipboardPasteTarget> {
-        if self.has_active_view() || (shortcut.is_none() && !self.no_modal_or_popup_active()) {
-            return None;
-        }
-        self.composer.clipboard_paste_target(shortcut)
-    }
-
-    pub(crate) fn prepare_composer_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
-        if event.kind != crossterm::event::MouseEventKind::Moved {
-            self.view_transition_key_guard = None;
-        }
-        if self.has_active_view() || self.questions.as_ref().is_some_and(|q| q.expanded) {
-            self.composer.end_mouse_drag();
-            return false;
-        }
-        self.composer.prepare_mouse(event)
-    }
-
-    pub(crate) fn handle_composer_mouse(&mut self, event: crossterm::event::MouseEvent) -> bool {
-        self.composer.handle_mouse(event)
+        self.composer.clipboard_paste_target()
     }
 
     pub(crate) fn show_view(&mut self, view: Box<dyn BottomPaneView>) {
@@ -2490,14 +2408,7 @@ impl BottomPane {
     }
 
     fn as_renderable(&'_ self) -> RenderableItem<'_> {
-        self.as_renderable_with_options(ComposerRenderOptions::default())
-    }
-
-    pub(crate) fn as_renderable_with_options<'a>(
-        &'a self,
-        options: ComposerRenderOptions<'a>,
-    ) -> RenderableItem<'a> {
-        self.renderable_for_views(options, &self.view_stack)
+        self.renderable_for_views(ComposerRenderOptions::default(), &self.view_stack)
     }
 
     pub(crate) fn centered_dialog(&self) -> Option<CenteredView<'_>> {
@@ -2522,7 +2433,7 @@ impl BottomPane {
 
     fn renderable_for_views<'a>(
         &'a self,
-        mut options: ComposerRenderOptions<'a>,
+        options: ComposerRenderOptions<'a>,
         views: &'a [Box<dyn BottomPaneView>],
     ) -> RenderableItem<'a> {
         if self.warnings_active()
@@ -2588,12 +2499,6 @@ impl BottomPane {
                 || self.hook_status_message.is_some()
                 || !self.unified_exec_footer.is_empty();
             let has_inline_previews = has_pending_thread_approvals || has_pending_input;
-            if !has_inline_previews
-                && self.status_widget().is_some()
-                && let Some(tip) = options.working_tip
-            {
-                flex.push(/*flex*/ 1, RenderableItem::Borrowed(tip));
-            }
             if has_inline_previews && has_status_or_footer {
                 flex.push(/*flex*/ 0, RenderableItem::Owned("".into()));
             }
@@ -2617,59 +2522,31 @@ impl BottomPane {
                 },
             );
             let question_editor = self.questions.as_ref().filter(|q| q.expanded);
-            // An empty shared gap already separates activity from the composer.
             if !has_inline_previews
                 && has_status_or_footer
-                && options.composer_gap.is_none_or(|gap| gap.needs_separator)
                 && question_editor.is_none_or(|q| q.unanswered_count() > 1)
             {
                 flex.push(/*flex*/ 0, RenderableItem::Owned("".into()));
             }
-            let question_summary = self.question_summary(Instant::now());
-            // History overlays must not clear the status and previews above this composer.
-            if options.command_popup_placement == CommandPopupPlacement::Overlay
-                && (has_status_or_footer
-                    || has_inline_previews
-                    || self.inline_banner.is_some()
-                    || question_summary.is_some())
-            {
-                options.command_popup_placement = CommandPopupPlacement::AboveComposer;
-            }
-            if let Some(summary) = question_summary {
+            if let Some(summary) = self.question_summary(Instant::now()) {
                 flex.push(
                     /*flex*/ 0,
                     RenderableItem::Owned(Box::new(Paragraph::new(summary))),
                 );
             }
             let mut flex2 = FlexRenderable::new();
-            // Clip spacing and hints before activity and previews when the composer is tall.
-            let above_composer = if let Some(gap) = options.composer_gap {
-                let mut column = FlexRenderable::new();
-                if has_status_or_footer {
-                    column.push(/*flex*/ 1, RenderableItem::Owned("".into()));
-                }
-                column.push(/*flex*/ 0, RenderableItem::Owned(flex.into()));
-                column.push(/*flex*/ 1, RenderableItem::Borrowed(gap));
-                column.into()
-            } else {
-                flex.into()
-            };
-            flex2.push(/*flex*/ 1, RenderableItem::Owned(above_composer));
+            flex2.push(/*flex*/ 1, RenderableItem::Owned(flex.into()));
             let composer: RenderableItem<'_> = if let Some(questions) = question_editor {
                 RenderableItem::Borrowed(questions.as_ref())
-            } else if options.max_height.is_none()
-                && options.image_previews.is_none()
+            } else if options.image_previews.is_none()
                 && options.textarea_right_reserve == 0
                 && options.warning_count == 0
-                && options.footer.is_none()
-                && !options.separate_status_line
-                && options.command_popup_placement == CommandPopupPlacement::AboveComposer
             {
                 RenderableItem::Borrowed(&self.composer)
             } else {
                 RenderableItem::Owned(Box::new(ChatComposerPresentation {
                     composer: &self.composer,
-                    options: self.composer.resolve_render_options(options),
+                    options,
                 }))
             };
             flex2.push(/*flex*/ 0, composer);
@@ -2736,7 +2613,6 @@ impl Renderable for ChatComposerPresentation<'_> {
     fn desired_height(&self, width: u16) -> u16 {
         self.composer
             .desired_height_with_options(width, self.options)
-            .min(self.options.max_height.unwrap_or(u16::MAX))
     }
 
     fn cursor_pos(&self, area: Rect) -> Option<(u16, u16)> {
@@ -2744,15 +2620,7 @@ impl Renderable for ChatComposerPresentation<'_> {
     }
 
     fn cursor_style(&self, area: Rect) -> crossterm::cursor::SetCursorStyle {
-        if self
-            .options
-            .footer
-            .is_some_and(|footer| footer.is_interactive)
-        {
-            crossterm::cursor::SetCursorStyle::SteadyBar
-        } else {
-            self.composer.cursor_style(area)
-        }
+        self.composer.cursor_style(area)
     }
 }
 
@@ -4205,32 +4073,11 @@ mod tests {
 
         // Repro: a running task + slash-command popup + Esc should dismiss the popup without
         // interrupting the task.
-        pane.insert_str("/rev");
+        pane.insert_str("/sta");
         assert!(
             pane.composer.popup_active(),
-            "expected command popup after typing `/rev`"
+            "expected command popup after typing `/sta`"
         );
-
-        // Owned transcript mode must reserve the popup's rows while task status is visible.
-        let overlay = pane.as_renderable_with_options(ComposerRenderOptions {
-            command_popup_placement: CommandPopupPlacement::Overlay,
-            ..Default::default()
-        });
-        let inline = pane.as_renderable();
-        let area = Rect::new(
-            /*x*/ 0,
-            /*y*/ 0,
-            /*width*/ 60,
-            inline.desired_height(/*width*/ 60),
-        );
-        let mut expected = Buffer::empty(area);
-        let mut actual = Buffer::empty(area);
-        inline.render(area, &mut expected);
-        overlay.render(area, &mut actual);
-        assert_eq!(overlay.desired_height(/*width*/ 60), area.height);
-        assert_eq!(actual, expected);
-        assert_eq!(overlay.cursor_pos(area), inline.cursor_pos(area));
-        drop((overlay, inline));
 
         pane.handle_key_event(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
 
@@ -4241,16 +4088,15 @@ mod tests {
             );
         }
         assert!(!pane.composer.popup_active());
-        assert_eq!(pane.composer_text(), "/rev");
+        assert_eq!(pane.composer_text(), "/sta");
 
         let width = 60;
         let area = Rect::new(0, 0, width, pane.desired_height(width));
-        assert_snapshot!(
-            "slash_command_popup_dismissed",
-            render_snapshot(&pane, area)
-        );
+        let rendered = render_snapshot(&pane, area);
+        let lines = rendered.lines().map(str::trim_end).collect::<Vec<_>>();
+        assert_snapshot!("slash_command_popup_dismissed", lines.join("\n"));
 
-        pane.insert_str("i");
+        pane.insert_str("t");
         assert!(pane.composer.popup_active());
     }
 

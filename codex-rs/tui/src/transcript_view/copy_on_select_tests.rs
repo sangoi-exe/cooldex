@@ -99,20 +99,11 @@ fn copy_on_select_waits_for_release_and_confirmed_delivery() {
                     |_, _format| Ok(CopyStatus::Pending(1)),
                 )
                 .unwrap();
-                assert_eq!(
-                    view.finish_copy(&cells, &(1, result.clone()), /*current*/ true),
-                    Some(false)
-                );
+                assert_eq!(view.finish_copy(&cells, &(1, result.clone())), Some(false));
                 assert_eq!(
                     view.selected_text(&cells).as_deref(),
                     (!clear_selection || result != Ok(CopyStatus::Confirmed))
                         .then_some(copied.as_str())
-                );
-                assert_eq!(
-                    view.copy_feedback
-                        .as_ref()
-                        .map(|feedback| (feedback.result, feedback.characters)),
-                    Some((result.map_err(|_| ()), copied.chars().count()))
                 );
             }
             if clear_selection {

@@ -65,7 +65,7 @@ fn cell_content_layout(
     presentation: CellPresentation,
     shortcut: Option<ShortcutHint>,
 ) -> TextLayout {
-    let mut layout = if presentation.disclosure {
+    if presentation.disclosure {
         activity_layout(
             ActivityTranscriptLines {
                 activity: if presentation.expanded {
@@ -85,15 +85,7 @@ fn cell_content_layout(
             crate::history_cell::fullscreen_session_lines(cell, width, presentation.detailed, mode),
             width,
         )
-    };
-    if let Some(protocol) = presentation.image_protocol
-        && let Some(path) = cell.image_path()
-    {
-        layout.image =
-            crate::transcript_image::TranscriptImage::load(path.as_path(), width, protocol)
-                .map(Arc::new);
     }
-    layout
 }
 
 fn is_rich_user_prompt(cell: &dyn HistoryCell, mode: HistoryRenderMode) -> bool {
@@ -113,7 +105,6 @@ struct RenderState {
     foreground: Option<(u8, u8, u8)>,
     background: Option<(u8, u8, u8)>,
     color_level: crate::terminal_palette::StdoutColorLevel,
-    cell_size: Option<(u32, u32)>,
 }
 
 struct CachedLayout {
@@ -129,11 +120,9 @@ struct CachedLayout {
 pub(super) struct CellPresentation {
     separated: bool,
     shares_prompt_background: bool,
-    turn_tip_space: bool,
     expanded: bool,
     disclosure: bool,
     detailed: bool,
-    image_protocol: Option<crate::pets::ImageProtocol>,
 }
 
 impl TranscriptView {
@@ -146,20 +135,15 @@ impl TranscriptView {
         let ids = cell.activity_ids();
         let disclosure = !self.detailed && mode == HistoryRenderMode::Rich && !ids.is_empty();
         let manually_expanded = self.disclosure.is_expanded(&ids);
-        let reveal_image = ids.is_empty() || manually_expanded || self.detailed;
         if manually_expanded {
             self.disclosure.expanded.extend(ids);
         }
         CellPresentation {
             separated: false,
             shares_prompt_background: false,
-            turn_tip_space: false,
             expanded: disclosure && (full_content || manually_expanded),
             disclosure,
             detailed: full_content,
-            image_protocol: self
-                .image_protocol
-                .filter(|_| mode == HistoryRenderMode::Rich && reveal_image),
         }
     }
 
@@ -272,7 +256,6 @@ impl TranscriptView {
         presentation.separated =
             index > 0 && !cell.is_stream_continuation() && !shares_prompt_background;
         presentation.shares_prompt_background = shares_prompt_background;
-        presentation.turn_tip_space = self.turn_tip_key == Some(EntryKey::cell(cell));
         Some(self.cache.get(cell, width, presentation, || {
             let mut layout =
                 cell_content_layout(cell.as_ref(), width, mode, presentation, shortcut);
@@ -292,7 +275,6 @@ impl LayoutCache {
             foreground: crate::terminal_palette::default_fg(),
             background: crate::terminal_palette::default_bg(),
             color_level: crate::terminal_palette::stdout_color_level(),
-            cell_size: crate::transcript_image::terminal_cell_size(),
         };
         if self.render_state.as_ref() != Some(&state) {
             self.entries.clear();
@@ -330,11 +312,7 @@ impl LayoutCache {
         } else {
             layout
         };
-        let layout = Arc::new(if presentation.turn_tip_space {
-            layout.with_leading_spacer()
-        } else {
-            layout
-        });
+        let layout = Arc::new(layout);
         self.entries.retain(|entry| !entry.source.ptr_eq(&source));
         self.entries.push(CachedLayout {
             source,
@@ -362,7 +340,6 @@ impl LayoutCache {
                 && entry.presentation.expanded == presentation.expanded
                 && entry.presentation.disclosure == presentation.disclosure
                 && entry.presentation.detailed == presentation.detailed
-                && entry.presentation.image_protocol == presentation.image_protocol
                 && entry.source.ptr_eq(&source)
                 && (entry.rendered_frame == self.frame
                     || (cell.has_stable_transcript_height()
@@ -383,14 +360,7 @@ impl LayoutCache {
     }
 
     fn evict(&mut self) {
-        let retained_bytes = |entry: &CachedLayout| {
-            entry.layout.text().len()
-                + entry
-                    .layout
-                    .image
-                    .as_ref()
-                    .map_or(0, |image| image.pixels.len())
-        };
+        let retained_bytes = |entry: &CachedLayout| entry.layout.text().len();
         let mut bytes = self.entries.iter().map(retained_bytes).sum::<usize>();
         // Retain a single oversized entry rather than repeatedly laying it out while visible.
         while self.entries.len() > 1

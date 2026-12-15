@@ -1041,15 +1041,8 @@ fn config_check(config: &Config) -> DoctorCheck {
         "model: {}",
         config.model.as_deref().unwrap_or("<default>")
     ));
+    // Merge-safety anchor: the main TUI has no configurable screen mode to report.
     details.push(format!("model provider: {}", config.model_provider_id));
-    details.push(format!(
-        "configured TUI mode: {}",
-        if config.tui_fullscreen_transcript {
-            "fullscreen"
-        } else {
-            "scrollback"
-        }
-    ));
     details.push(format!("log dir: {}", config.log_dir.display()));
     details.push(format!(
         "sqlite home: {}",
