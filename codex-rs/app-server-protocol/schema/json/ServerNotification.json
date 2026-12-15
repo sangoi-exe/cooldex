@@ -4175,8 +4175,7 @@
               "$ref": "#/definitions/ThreadHistoryMode"
             }
           ],
-          "default": "legacy",
-          "description": "Persisted thread history contract selected when this thread was created."
+          "description": "Required discriminator for paginated thread history."
         },
         "id": {
           "description": "Identifier for this thread. Codex-generated thread IDs are UUIDv7.",
@@ -4321,6 +4320,7 @@
         "createdAt",
         "cwd",
         "ephemeral",
+        "historyMode",
         "id",
         "modelProvider",
         "preview",
@@ -4527,7 +4527,6 @@
     },
     "ThreadHistoryMode": {
       "enum": [
-        "legacy",
         "paginated"
       ],
       "type": "string"

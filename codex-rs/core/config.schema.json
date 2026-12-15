@@ -891,9 +891,6 @@
             "auth_elicitation": {
               "type": "boolean"
             },
-            "background_paginated_rollout_migration": {
-              "type": "boolean"
-            },
             "bedrock_setup_wizard": {
               "type": "boolean"
             },
@@ -7549,9 +7546,6 @@
           "$ref": "#/definitions/FeatureToml_for_AsyncCompactionConfigToml"
         },
         "auth_elicitation": {
-          "type": "boolean"
-        },
-        "background_paginated_rollout_migration": {
           "type": "boolean"
         },
         "bedrock_setup_wizard": {

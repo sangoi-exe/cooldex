@@ -39,7 +39,7 @@ sectionEnteredAt: number | null, /**
  * Canonical project assignment owned by app-server, if any.
  */
 projectId: string | null, /**
- * Persisted thread history contract selected when this thread was created.
+ * Required discriminator for paginated thread history.
  */
 historyMode: ThreadHistoryMode, /**
  * Model provider used for this thread (for example, 'openai').
