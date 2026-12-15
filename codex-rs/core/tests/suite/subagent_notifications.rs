@@ -1477,7 +1477,9 @@ async fn grandchild_full_fork_preserves_context_baseline(
                         .as_str()
                         .and_then(|text| serde_json::from_str::<Value>(text).ok())
                         .is_some_and(|metadata| metadata["agent_name"] == agent_name)
-                        && (!compact_parent || request.body_contains_text(COMPACT_SUMMARY))
+                        && (!compact_parent
+                            || (request.body_contains_text(COMPACT_SUMMARY)
+                                && request.has_function_call(RECOVERY_CALL)))
                 });
                 if let Some(request) = request {
                     break request;
@@ -1641,8 +1643,16 @@ async fn grandchild_full_fork_preserves_context_baseline(
     }
     let child_input = descendant_requests[0].input();
     if let Some(recovery_log) = recovery_log {
-        let recovered = recovery_log.single_request().input();
-        let [handoff, recovery] = recovered.last_chunk().expect("recovery carriers");
+        // ResponseMock also records requests rejected by the per-step matcher.
+        let mut recovered = recovery_log.requests().into_iter().filter(|request| {
+            request.body_contains_text(COMPACT_SUMMARY) && !request.has_function_call(RECOVERY_CALL)
+        });
+        let recovered_input = recovered
+            .next()
+            .expect("first post-compact request")
+            .input();
+        assert!(recovered.next().is_none());
+        let [handoff, recovery] = recovered_input.last_chunk().expect("recovery carriers");
         assert_eq!(handoff["role"], "assistant");
         assert_eq!(handoff["content"][0]["type"], "output_text");
         assert_eq!(
