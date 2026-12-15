@@ -1965,7 +1965,7 @@ impl RolloutWriterState {
             if Part::head(&anchor)? != part {
                 return Err(IoError::other("rollout append target changed"));
             }
-            let file = open_log_file(&part.path(&anchor), create)?;
+            let file = open_log_file(&part.append_path(&anchor)?, create)?;
             let position = part.end_position(&file)?;
             Ok((file, position))
         })
@@ -2171,7 +2171,8 @@ async fn open_rollout_for_append(
     let (part, file, position, ordinal_state) = tokio::task::spawn_blocking(move || {
         let _writer_lock = writer_lock;
         let part = Part::head(&anchor)?;
-        let mut file = open_log_file(&part.path(&anchor), /*create*/ false)?;
+        // Merge-safety anchor: a valid head alone does not authorize writing through a redirected numbered part.
+        let mut file = open_log_file(&part.append_path(&anchor)?, /*create*/ false)?;
         let ordinal_state = ordinal_state_for_rollout(&mut file, &anchor, subagent_start)?;
         let position = part.end_position(&file)?;
         Ok::<_, std::io::Error>((part, file, position, ordinal_state))

@@ -101,14 +101,18 @@ pub(super) async fn on_resume(
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(failure(err)),
         };
-        if managed_rollout_layout(&root.configured, &requested).is_some()
-            && !path.starts_with(&root.target)
-        {
+        // After conversion the catalog stores the physical spelling, even for a linked root.
+        // Only the collection root and the plain/compressed spelling may change on resolution.
+        let requested_here = managed_rollout_layout(&root.configured, &requested).is_some()
+            || root.layout(&requested).is_some();
+        if requested_here && root.rollout_key(&requested) != root.rollout_key(&path) {
             return Err(failure(invalid(&requested)));
         }
         if let Some(layout) = root.layout(&path) {
             managed = Some((root, layout));
-            break;
+            if requested_here {
+                break;
+            }
         }
     }
     let Some((root, layout)) = managed else {
@@ -463,23 +467,33 @@ fn existing_device(mut path: &Path) -> io::Result<u64> {
     Ok(path.metadata()?.dev())
 }
 
-/// Called only for a proven owner under its writer lock. A published operation
-/// belongs to resume, not deletion; only the unpublished scratch is disposable.
-pub(super) fn discard_unpublished(home: &Path, owner: ThreadId) -> ThreadStoreResult<()> {
+/// A published operation belongs to resume. Check the private directory before any
+/// deletion in the batch, even when the owner's original files are already missing.
+pub(super) fn unpublished_work(home: &Path, owner: ThreadId) -> ThreadStoreResult<Option<PathBuf>> {
     let home = home.canonicalize().map_err(failure)?;
     let marker = codex_rollout::layout_import_marker(&home, owner);
     let work = marker.parent().expect("private import directory");
-    if !work.try_exists().map_err(failure)? {
-        return Ok(());
+    match work.symlink_metadata() {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(failure(err)),
+        Ok(meta) if !meta.is_dir() => return Err(failure(invalid(work))),
+        Ok(_) => {}
     }
-    if work.canonicalize().map_err(failure)? != work || marker.try_exists().map_err(failure)? {
+    if work.canonicalize().map_err(failure)? != work {
         return Err(failure(invalid(work)));
     }
+    for entry in work.read_dir().map_err(failure)? {
+        let entry = entry.map_err(failure)?;
+        if entry.file_name() != "staging" || !entry.file_type().map_err(failure)?.is_dir() {
+            return Err(failure(invalid(&entry.path())));
+        }
+    }
+    Ok(Some(work.to_owned()))
+}
+
+pub(super) fn discard_unpublished(work: &Path) -> ThreadStoreResult<()> {
     let stage = work.join("staging");
     if stage.try_exists().map_err(failure)? {
-        if !stage.symlink_metadata().map_err(failure)?.is_dir() {
-            return Err(failure(invalid(&stage)));
-        }
         fs::remove_dir_all(&stage).map_err(failure)?;
     }
     fs::remove_dir(work).map_err(failure)?;

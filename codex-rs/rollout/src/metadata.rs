@@ -1,4 +1,5 @@
 use crate::ARCHIVED_SESSIONS_SUBDIR;
+use crate::RolloutCollection;
 use crate::RolloutItem;
 use crate::SESSIONS_SUBDIR;
 use crate::compression;
@@ -264,12 +265,22 @@ pub(crate) async fn backfill_sessions_with_lease(
 
     // Merge-safety anchor: count all branches in both stores before applying the watermark.
     // A retry must not mistake the last unprocessed edit for the only source of this thread.
+    let mut collections = Vec::new();
+    for (store, archived) in [(SESSIONS_SUBDIR, false), (ARCHIVED_SESSIONS_SUBDIR, true)] {
+        match RolloutCollection::resolve(codex_home, store) {
+            Ok(collection) => collections.push((collection, archived)),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                warn!(%store, %err, "failed to resolve backfill collection");
+                return;
+            }
+        }
+    }
     let mut rollout_paths = Vec::new();
     let mut branch_counts = HashMap::new();
-    for (store, archived) in [(SESSIONS_SUBDIR, false), (ARCHIVED_SESSIONS_SUBDIR, true)] {
-        let root = codex_home.join(store);
+    for (collection, archived) in &collections {
         if let Err(err) = visit_rollout_filenames::<()>(
-            &root,
+            &collection.configured,
             /*excluded_path*/ None,
             |_| true,
             |name, path| {
@@ -279,7 +290,8 @@ pub(crate) async fn backfill_sessions_with_lease(
                     thread_id,
                     watermark: backfill_watermark_for_path(codex_home, &path),
                     path,
-                    archived,
+                    archived: *archived,
+                    collection,
                 });
                 ControlFlow::Continue(())
             },
@@ -288,7 +300,7 @@ pub(crate) async fn backfill_sessions_with_lease(
         {
             warn!(
                 "failed to collect rollout paths under {}: {err}",
-                root.display()
+                collection.configured.display()
             );
             return;
         }
@@ -307,7 +319,8 @@ pub(crate) async fn backfill_sessions_with_lease(
     for batch in rollout_paths.chunks(BACKFILL_BATCH_SIZE) {
         for rollout in batch {
             stats.scanned = stats.scanned.saturating_add(1);
-            let existing_metadata = match runtime.get_thread_for_backfill(rollout.thread_id).await {
+            let existing_metadata = match runtime.get_thread_for_discovery(rollout.thread_id).await
+            {
                 Ok(ControlFlow::Continue(existing)) => existing,
                 Ok(ControlFlow::Break(())) => continue,
                 Err(err) => {
@@ -316,8 +329,9 @@ pub(crate) async fn backfill_sessions_with_lease(
                 }
             };
             if let Some(existing) = &existing_metadata {
-                if compression::plain_rollout_path(&existing.rollout_path)
-                    != compression::plain_rollout_path(&rollout.path)
+                // Merge-safety anchor: compare configured and physical roots, but retain the catalog's exact selected path on refresh.
+                if rollout.collection.rollout_key(&existing.rollout_path)
+                    != rollout.collection.rollout_key(&rollout.path)
                 {
                     continue;
                 }
@@ -442,8 +456,8 @@ pub(crate) async fn backfill_sessions_with_lease(
     }
 }
 
-#[derive(Debug, Clone)]
-struct BackfillRolloutPath {
+struct BackfillRolloutPath<'a> {
+    collection: &'a RolloutCollection,
     thread_id: ThreadId,
     watermark: String,
     path: PathBuf,

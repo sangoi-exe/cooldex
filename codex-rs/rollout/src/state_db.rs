@@ -16,6 +16,7 @@ use codex_state::SqliteConfig;
 use codex_state::ThreadMetadataBuilder;
 use codex_utils_path::normalize_for_path_comparison;
 use serde_json::Value;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -555,7 +556,10 @@ pub async fn reconcile_rollout(
     let mut metadata = outcome.metadata;
     let memory_mode = outcome.memory_mode.unwrap_or_else(|| "enabled".to_string());
     metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
-    let existing_metadata = ctx.get_thread(metadata.id).await.ok().flatten();
+    // Merge-safety anchor: a readable header cannot authorize repair of an unsupported or unreadable catalog row.
+    let ControlFlow::Continue(existing_metadata) = repair_selection(ctx, metadata.id).await else {
+        return;
+    };
     // Filesystem repair may seed a missing row, but it must not change an existing row's
     // selected rollout path. After `thread/revert`, a scan can find multiple immutable
     // rollouts for one thread and cannot know which one SQLite selected.
@@ -598,6 +602,19 @@ pub async fn reconcile_rollout(
     }
 }
 
+async fn repair_selection(
+    ctx: &codex_state::StateRuntime,
+    thread_id: ThreadId,
+) -> ControlFlow<(), Option<codex_state::ThreadMetadata>> {
+    match ctx.get_thread_for_discovery(thread_id).await {
+        Ok(selection) => selection,
+        Err(err) => {
+            warn!(%thread_id, %err, "failed to check rollout selection for repair");
+            ControlFlow::Break(())
+        }
+    }
+}
+
 /// Repair a thread's rollout path after filesystem fallback succeeds.
 pub async fn read_repair_rollout_path(
     context: Option<&codex_state::StateRuntime>,
@@ -611,19 +628,21 @@ pub async fn read_repair_rollout_path(
 
     // Fast path: update an existing metadata row in place, but avoid writes when
     // read-repair computes no effective change.
-    let mut saw_existing_metadata = false;
-    if let Some(thread_id) = thread_id
-        && let Ok(Some(metadata)) = ctx.get_thread(thread_id).await
-    {
+    let existing = match thread_id {
+        Some(id) => match repair_selection(ctx, id).await {
+            ControlFlow::Continue(existing) => existing,
+            ControlFlow::Break(()) => return,
+        },
+        None => None,
+    };
+    if let Some(metadata) = existing {
         // Filesystem repair may seed a missing row, but it must not change an existing row's
         // selected rollout path. After `thread/revert`, a scan can find multiple immutable
         // rollouts for one thread and cannot know which one SQLite selected.
         if metadata.rollout_path.as_path() != rollout_path {
             return;
         }
-        saw_existing_metadata = true;
         let mut repaired = metadata.clone();
-        repaired.rollout_path = rollout_path.to_path_buf();
         repaired.cwd = normalize_cwd_for_state_db(&repaired.cwd);
         match archived_only {
             Some(true) if repaired.archived_at.is_none() => {
@@ -643,16 +662,12 @@ pub async fn read_repair_rollout_path(
                 "state db read-repair upsert failed for {}: {err}",
                 rollout_path.display()
             );
-        } else {
-            return;
         }
+        return;
     }
 
-    // Slow path: when the row is missing/unreadable (or direct upsert failed),
-    // rebuild metadata from rollout contents and reconcile it into SQLite.
-    if !saw_existing_metadata {
-        warn!("state db discrepancy during read_repair_rollout_path: upsert_needed (slow path)");
-    }
+    // Reconciliation checks the extracted owner's eligibility again before seeding.
+    warn!("state db discrepancy during read_repair_rollout_path: upsert_needed (slow path)");
     let default_provider = crate::list::read_session_meta_line(rollout_path)
         .await
         .ok()

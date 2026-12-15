@@ -1296,7 +1296,11 @@ impl Session {
             }
 
             // A bounded model-context scan can start mid-turn. Only the leading checkpoint and its companion can supply that omitted start; later checkpoints must not reopen a finished turn.
-            let mut active_turn_id = match items.as_slice() {
+            let checkpoint_prefix = match items.as_slice() {
+                [RolloutItem::SessionMeta(_), rest @ ..] => rest,
+                items => items,
+            };
+            let mut active_turn_id = match checkpoint_prefix {
                 [
                     RolloutItem::Compacted(checkpoint),
                     RolloutItem::WorldState(_),

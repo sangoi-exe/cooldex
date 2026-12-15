@@ -581,6 +581,7 @@ fn maybe_wrap_shell_lc_with_snapshot_restores_permission_profile_from_env() {
 }
 
 #[test_case::test_case(CODEX_PERMISSION_PROFILE_ENV_VAR; "permission profile")]
+#[test_case::test_case(CODEX_STATE_DB_PATH_ENV_VAR; "state database")]
 #[test_case::test_case(CODEX_TOOL_CALL_ID_ENV_VAR; "tool call ID")]
 fn maybe_wrap_shell_lc_with_snapshot_unsets_absent_metadata(key: &str) -> anyhow::Result<()> {
     let dir = tempdir()?;

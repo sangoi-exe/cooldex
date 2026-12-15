@@ -6,6 +6,7 @@ small and focused and reuses the orchestrator for approvals + sandbox + retry.
 */
 use crate::exec_env::CODEX_PERMISSION_PROFILE_ENV_VAR;
 use crate::exec_env::CODEX_SESSION_ID_ENV_VAR;
+use crate::exec_env::CODEX_STATE_DB_PATH_ENV_VAR;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::CODEX_TOOL_CALL_ID_ENV_VAR;
 use crate::exec_env::CODEX_VERSION_ENV_VAR;
@@ -351,11 +352,12 @@ pub(crate) fn maybe_wrap_shell_lc_with_snapshot(
             override_env.insert(key.to_string(), value.clone());
         }
     }
-    // Do not let a snapshot resurrect stale runtime state when it is inactive.
+    // Merge-safety anchor: snapshot replay must preserve the current catalog or its absence, not the capturing session's selection.
     let (override_captures, override_exports) = build_override_exports(
         &override_env,
         &[
             CODEX_PERMISSION_PROFILE_ENV_VAR,
+            CODEX_STATE_DB_PATH_ENV_VAR,
             CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR,
             PLUGIN_METRICS_OUTPUT_ENV_VAR,
             CODEX_TOOL_CALL_ID_ENV_VAR,

@@ -1,6 +1,7 @@
 //! Exercises compression through local-store ownership, including detached recorder work.
 
 use std::fs;
+use std::io::Read;
 use std::path::Path;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -21,7 +22,9 @@ use super::test_support::checkpoint;
 use super::test_support::test_config;
 use super::test_support::user_message_item;
 use super::test_support::write_session_file;
+use crate::ForkBoundary;
 use crate::LoadThreadHistoryParams;
+use crate::PrepareForkParams;
 use crate::ResumeThreadParams;
 use crate::ThreadMetadataPatch;
 use crate::ThreadPersistenceMetadata;
@@ -157,6 +160,82 @@ async fn idle_recorder_retains_stable_thread_ownership_after_store_drop() -> Tes
     expected.push(offline);
     let (actual, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
     assert_eq!(json!(actual), json!(expected));
+    Ok(())
+}
+
+#[tokio::test]
+async fn live_reference_freezes_user_history_across_compressed_birth_and_plain_tail() -> TestResult
+{
+    let (home, thread_id, path) = fixture()?;
+    let config = test_config(home.path());
+    let db = codex_state::StateRuntime::init(
+        config.sqlite.clone(),
+        config.default_model_provider_id.clone(),
+    )
+    .await?;
+    let store = LocalThreadStore::new(config, Some(db));
+    let resume_source = || store.resume_thread(resume(thread_id, &path, home.path()));
+    resume_source().await?;
+    let recorder = store.live_recorders.lock().await[&thread_id]
+        .recorder
+        .clone();
+    recorder
+        .install_compaction(&checkpoint(home.path())?)
+        .await?;
+    drop(recorder);
+    store.shutdown_thread(thread_id).await?;
+    let birth = fs::read(&path)?;
+    let anchor = path.canonicalize()?;
+    let tail = codex_rollout::active_rollout_path(&path)?;
+    fs::write(
+        path.with_extension("jsonl.zst"),
+        zstd::encode_all(birth.as_slice(), 0)?,
+    )?;
+    fs::remove_file(&path)?;
+    assert!(tail.exists());
+    resume_source().await?;
+    assert!(!path.exists());
+    let recorder = store.live_recorders.lock().await[&thread_id]
+        .recorder
+        .clone();
+    assert_eq!(recorder.rollout_path(), anchor.as_path());
+    let input = user_message_item(thread_id, "live user input after checkpoint");
+    let append = recorder
+        .record_canonical_items_and_flush(std::slice::from_ref(&input))
+        .await?;
+    let expected = [birth, fs::read(&tail)?].concat();
+    let reference = store
+        .prepare_fork(PrepareForkParams {
+            thread_id,
+            boundary: ForkBoundary::Latest,
+        })
+        .await?;
+    let frozen = reference.history_base.expect("frozen reference");
+    assert_eq!(frozen.thread_id, thread_id);
+    assert_eq!(frozen.end_byte_offset, expected.len() as u64);
+    assert_eq!(
+        frozen.end_ordinal_exclusive,
+        append.records[0].ordinal.unwrap() + 1
+    );
+    assert!(path.exists());
+    recorder
+        .record_canonical_items_and_flush(&[user_message_item(thread_id, "later input")])
+        .await?;
+    let mut retained = Vec::new();
+    codex_rollout::open_rollout_seekable_reader(&path, || false)?
+        .take(frozen.end_byte_offset)
+        .read_to_end(&mut retained)?;
+    assert_eq!(retained, expected);
+    let last = retained
+        .split_inclusive(|byte| *byte == b'\n')
+        .next_back()
+        .unwrap();
+    assert_eq!(
+        json!(codex_rollout::parse_rollout_line_bytes(last)?.item),
+        json!(input)
+    );
+    drop(reference);
+    store.shutdown_thread(thread_id).await?;
     Ok(())
 }
 

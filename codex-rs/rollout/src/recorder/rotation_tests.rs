@@ -128,6 +128,62 @@ async fn only_installed_checkpoints_rotate_and_resume_at_global_positions() -> s
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn resume_and_writer_reopen_reject_redirected_active_parts() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let outside = TempDir::new()?;
+    let config = test_config(home.path());
+    let thread = ThreadId::new();
+    let branch = home.path().join(thread.to_string());
+    fs::create_dir(&branch)?;
+    let anchor = branch.join(format!("rollout-2025-01-03T12-00-00-{thread}.jsonl"));
+    write_paginated_rollout(&anchor, thread, &[])?;
+    let resume = || RolloutRecorder::new(&config, RolloutRecorderParams::resume(anchor.clone()));
+    let recorder = resume().await?;
+    recorder
+        .install_compaction(&checkpoint(home.path(), "first")?)
+        .await?;
+    recorder.shutdown().await?;
+    drop(recorder);
+    let (rollout_path, part, writer, ordinal_state) =
+        open_rollout_for_append(&anchor, None).await?;
+    drop(writer);
+    let active = part.path(&anchor);
+    let mut state = RolloutWriterState {
+        writer: None,
+        part,
+        deferred_creation: false,
+        pending_items: Vec::new(),
+        meta: None,
+        cwd: home.path().to_owned(),
+        rollout_path,
+        ordinal_state,
+        last_logged_error: None,
+    };
+    let mut bytes = fs::read(&active)?;
+    assert_eq!(bytes.pop(), Some(b'\n'));
+    fs::remove_file(&active)?;
+    for (path, contents) in [
+        (active.clone(), bytes.clone()),
+        (
+            active.with_extension("jsonl.zst"),
+            zstd::encode_all(bytes.as_slice(), 0)?,
+        ),
+    ] {
+        let target = outside.path().join("redirected");
+        fs::write(&target, &contents)?;
+        std::os::unix::fs::symlink(&target, &path)?;
+        assert!(resume().await.is_err());
+        assert!(state.ensure_writer_open().await.is_err());
+        assert_eq!(fs::read(&target)?, contents);
+        assert!(path.is_symlink());
+        fs::remove_file(&path)?;
+        assert!(!active.exists());
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn sealed_positions_use_local_raw_lines_and_decoded_bytes_without_copying_messages()
 -> std::io::Result<()> {

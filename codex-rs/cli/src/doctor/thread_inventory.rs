@@ -8,6 +8,7 @@ use codex_history::RolloutItem;
 use codex_protocol::protocol::InternalSessionSource;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
+use codex_rollout::RolloutCollection;
 use codex_state::ThreadStateAuditRow;
 use codex_utils_path::normalize_for_path_comparison;
 use std::collections::BTreeMap;
@@ -49,8 +50,9 @@ struct ManagedOwner {
 
 #[derive(Default)]
 struct RolloutScan {
+    collections: Vec<RolloutCollection>,
     files: Vec<RolloutAuditFile>,
-    existing_keys: HashSet<PathBuf>,
+    archived_by_key: HashMap<PathBuf, bool>,
     scan_errors: Vec<String>,
     malformed_names: Vec<PathBuf>,
     reached_scan_cap: bool,
@@ -69,6 +71,17 @@ struct RolloutLineType {
 }
 
 impl RolloutScan {
+    // Merge-safety anchor: a compressed birth can have no plain file to canonicalize. Join the configured scan and physical catalog spellings through the collection root.
+    fn catalog_key(&self, path: &Path) -> PathBuf {
+        self.collections
+            .iter()
+            .find(|root| path.starts_with(&root.configured))
+            .map_or_else(
+                || codex_rollout::rollout_search_path(path),
+                |root| root.rollout_key(path),
+            )
+    }
+
     fn candidate_count(&self) -> usize {
         self.files.len() + self.malformed_names.len() + self.scan_errors.len()
     }
@@ -238,55 +251,33 @@ fn parity_check_from_scan_and_rows(
     rows: Vec<ThreadStateAuditRow>,
     mut details: Vec<String>,
 ) -> DoctorCheck {
-    let rollout_by_key = scan
-        .files
-        .iter()
-        .map(|file| (file.key.clone(), file))
-        .collect::<HashMap<_, _>>();
     let mut rows_by_key: HashMap<PathBuf, Vec<&ThreadStateAuditRow>> = HashMap::new();
+    let scan_complete = !scan.reached_scan_cap;
+    let mut stale_rows = Vec::new();
+    let mut archive_mismatches = Vec::new();
     for row in &rows {
-        rows_by_key
-            .entry(rollout_path_key(&row.rollout_path))
-            .or_default()
-            .push(row);
+        let key = scan.catalog_key(&row.rollout_path);
+        if scan_complete {
+            let archived = match scan.archived_by_key.get(&key) {
+                Some(&archived) => Some(archived),
+                None if row.rollout_path.is_file() => {
+                    archived_from_rollout_path(codex_home, &row.rollout_path)
+                }
+                None => {
+                    stale_rows.push(row);
+                    None
+                }
+            };
+            if archived.is_some_and(|archived| archived != row.archived) {
+                archive_mismatches.push(row);
+            }
+        }
+        rows_by_key.entry(key).or_default().push(row);
     }
 
     let inventory = catalog_candidates(&scan.files, &rows_by_key);
     let missing_active = missing_rollout_paths(&inventory, &rows_by_key, /*archived*/ false);
     let missing_archived = missing_rollout_paths(&inventory, &rows_by_key, /*archived*/ true);
-    let scan_complete = !scan.reached_scan_cap;
-    let stale_rows = if scan_complete {
-        rows.iter()
-            .filter(|row| {
-                !scan
-                    .existing_keys
-                    .contains(&rollout_path_key(&row.rollout_path))
-                    && !row.rollout_path.is_file()
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let archive_mismatches = if scan_complete {
-        rows.iter()
-            .filter_map(|row| {
-                let expected_archived = rollout_by_key
-                    .get(&rollout_path_key(&row.rollout_path))
-                    .map(|file| file.archived)
-                    .or_else(|| {
-                        (scan
-                            .existing_keys
-                            .contains(&rollout_path_key(&row.rollout_path))
-                            || row.rollout_path.is_file())
-                        .then(|| archived_from_rollout_path(codex_home, &row.rollout_path))
-                        .flatten()
-                    })?;
-                (expected_archived != row.archived).then_some(row)
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
     let duplicate_rollout_thread_ids = duplicate_rollout_thread_ids(&inventory);
     let duplicate_db_paths = duplicate_db_paths(&rows_by_key);
     let archived_rows = rows.iter().filter(|row| row.archived).count();
@@ -453,23 +444,26 @@ fn parity_check_from_scan_and_rows(
 
 async fn scan_rollout_files(codex_home: &Path) -> RolloutScan {
     let mut scan = RolloutScan::default();
-    scan_rollout_root(
-        &codex_home.join("sessions"),
-        /*archived*/ false,
-        &mut scan,
-    )
-    .await;
-    scan_rollout_root(
-        &codex_home.join("archived_sessions"),
-        /*archived*/ true,
-        &mut scan,
-    )
-    .await;
+    for (name, archived) in [
+        (codex_rollout::SESSIONS_SUBDIR, false),
+        (codex_rollout::ARCHIVED_SESSIONS_SUBDIR, true),
+    ] {
+        match RolloutCollection::resolve(codex_home, name) {
+            Ok(root) => {
+                scan_rollout_root(&root, archived, &mut scan).await;
+                scan.collections.push(root);
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => {
+                scan.record_scan_error(format!("{} ({err})", codex_home.join(name).display()))
+            }
+        }
+    }
     scan
 }
 
-async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) {
-    let mut dirs = vec![root.to_path_buf()];
+async fn scan_rollout_root(root: &RolloutCollection, archived: bool, scan: &mut RolloutScan) {
+    let mut dirs = vec![root.configured.clone()];
     while let Some(dir) = dirs.pop() {
         if scan.reached_scan_cap {
             return;
@@ -516,8 +510,8 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
                 scan.reached_scan_cap = true;
                 return;
             }
-            let key = path_key(&logical_path);
-            scan.existing_keys.insert(key.clone());
+            let key = root.rollout_key(&path);
+            scan.archived_by_key.insert(key.clone(), archived);
             let (thread_id, session_id) = match thread_id_from_rollout(&path).await {
                 RolloutThreadId::Id(thread_id, session_id) => (thread_id, session_id),
                 RolloutThreadId::MalformedName => {
@@ -534,16 +528,17 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
                 if owner.to_string() != thread_id {
                     return None;
                 }
-                let family_dir = match codex_rollout::managed_rollout_layout(root, &logical_path)? {
-                    codex_rollout::ManagedRolloutLayout::Monolith => None,
-                    codex_rollout::ManagedRolloutLayout::Family => {
-                        let directory = logical_path.parent()?.parent()?;
-                        if directory.parent()?.file_name()?.to_str()? != session_id {
-                            return None;
+                let family_dir =
+                    match codex_rollout::managed_rollout_layout(&root.configured, &logical_path)? {
+                        codex_rollout::ManagedRolloutLayout::Monolith => None,
+                        codex_rollout::ManagedRolloutLayout::Family => {
+                            let directory = logical_path.parent()?.parent()?;
+                            if directory.parent()?.file_name()?.to_str()? != session_id {
+                                return None;
+                            }
+                            Some(directory.to_path_buf())
                         }
-                        Some(directory.to_path_buf())
-                    }
-                };
+                    };
                 Some(ManagedBranch {
                     owner: ManagedOwner {
                         archived,
@@ -637,10 +632,6 @@ fn count_or_skipped(count: usize, complete: bool) -> String {
 
 fn path_key(path: &Path) -> PathBuf {
     normalize_for_path_comparison(path).unwrap_or_else(|_| path.to_path_buf())
-}
-
-fn rollout_path_key(path: &Path) -> PathBuf {
-    path_key(&codex_rollout::plain_rollout_path(path))
 }
 
 fn archived_from_rollout_path(codex_home: &Path, path: &Path) -> Option<bool> {
@@ -894,6 +885,50 @@ mod tests {
             assert!(original.is_file());
             assert!(selected.is_file());
         }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn thread_inventory_joins_linked_compressed_edit_and_reports_real_duplicate() {
+        let fixture = Fixture::new().await;
+        let home = fixture.codex_home.path();
+        let external = TempDir::new().expect("external storage");
+        let target = external.path().join("archived_sessions/history");
+        std::fs::create_dir_all(&target).expect("collection target");
+        std::os::unix::fs::symlink(&target, home.join("sessions")).expect("linked collection");
+        let thread = "00000000-0000-0000-0000-000000000001";
+        let edit = "00000000-0000-0000-0000-000000000002";
+        let original =
+            fixture.write_rollout(/*archived*/ false, "2025-01-02T10-00-00", thread);
+        let branch = original
+            .parent()
+            .expect("date")
+            .join(thread)
+            .join(thread)
+            .join(edit);
+        std::fs::create_dir_all(&branch).expect("edit branch");
+        let selected = branch.join(format!("rollout-2025-01-02T11-00-00-{thread}_{edit}.jsonl"));
+        std::fs::copy(&original, &selected).expect("write edit");
+        let physical = selected.canonicalize().expect("physical selection");
+        compress_rollout(&selected);
+        fixture
+            .insert_thread_row(thread, &physical, /*archived*/ false)
+            .await;
+
+        let sqlite = fixture.sqlite();
+        let check = || thread_inventory_check_for_roots(home, &sqlite, "test-provider");
+        let valid = check().await;
+        assert_eq!(valid.status, CheckStatus::Ok);
+        assert_detail(&valid, "rollout DB active files", "2");
+        assert_detail(&valid, "rollout DB missing active rows", "0");
+        assert_detail(&valid, "rollout DB stale rows", "0");
+        assert_detail(&valid, "rollout DB duplicate rollout thread ids", "0");
+        assert!(!physical.exists());
+
+        fixture.write_rollout(/*archived*/ false, "2025-01-02T10-01-00", thread);
+        let repeated = check().await;
+        assert_eq!(repeated.status, CheckStatus::Warning);
+        assert_detail(&repeated, "rollout DB duplicate rollout thread ids", "1");
     }
 
     #[tokio::test]

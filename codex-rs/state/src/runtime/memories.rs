@@ -569,6 +569,7 @@ WHERE so.thread_id = ? AND so.source_updated_at = ?
         &self,
         thread_id: ThreadId,
     ) -> anyhow::Result<Option<ThreadMetadata>> {
+        // Merge-safety anchor: this independent memory lookup must exclude non-paginated owners before decoding, even when memory is enabled.
         let row = sqlx::query(
             r#"
 SELECT

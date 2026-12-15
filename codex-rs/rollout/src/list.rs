@@ -319,22 +319,23 @@ pub async fn get_threads_in_root(
             continue;
         }
         let id = ThreadId::from_u128(candidate.id.as_u128());
-        // Merge-safety anchor: a later edit is a different source, not evidence of catalog selection.
+        // Merge-safety anchor: neither an unsupported catalog owner nor a later edit authorizes filesystem selection or repair.
         let selected = match selections.entry(id) {
             std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
             std::collections::hash_map::Entry::Vacant(entry) => {
                 let selected = match config.state_db_ctx {
-                    Some(db) => match db.find_rollout_path_by_id(id, None).await {
-                        Ok(path) => path,
-                        Err(err) => {
-                            tracing::warn!(%id, %err, "could not verify rollout selection");
-                            None
-                        }
-                    },
-                    None => None,
+                    Some(db) => db
+                        .get_thread_for_discovery(id)
+                        .await
+                        .map_err(io::Error::other)?
+                        .map_continue(|metadata| metadata.map(|thread| thread.rollout_path)),
+                    None => ControlFlow::Continue(None),
                 };
                 entry.insert(selected)
             }
+        };
+        let ControlFlow::Continue(selected) = selected else {
+            continue;
         };
         if let Some(selected) = selected {
             if collection.rollout_key(selected) != collection.rollout_key(&candidate.path) {

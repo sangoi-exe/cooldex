@@ -120,6 +120,29 @@ impl Part {
         anchor.with_file_name("parts").join(self.file_name())
     }
 
+    /// Validate the representation that append will use before it can materialize or repair it.
+    pub(crate) fn append_path(&self, anchor: &Path) -> io::Result<PathBuf> {
+        let plain = self.path(anchor);
+        if self.number == 0 {
+            return Ok(plain);
+        }
+        let (selected, metadata) = match plain.symlink_metadata() {
+            Ok(metadata) => (plain.clone(), metadata),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                let compressed = plain.with_extension("jsonl.zst");
+                let metadata = compressed.symlink_metadata()?;
+                (compressed, metadata)
+            }
+            Err(err) => return Err(err),
+        };
+        let branch = branch(anchor).ok_or_else(|| invalid("expected a branch rollout anchor"))?;
+        let parts = branch.canonicalize()?.join("parts");
+        if !metadata.is_file() || selected.canonicalize()?.parent() != Some(parts.as_path()) {
+            return Err(invalid("invalid active rollout part"));
+        }
+        Ok(plain)
+    }
+
     fn file_name(&self) -> String {
         format!("{}.jsonl", self.number)
     }

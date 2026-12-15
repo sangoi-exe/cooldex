@@ -482,16 +482,24 @@ async fn seed_and_compact(codex: &codex_core::CodexThread) -> Result<()> {
     Ok(())
 }
 
+#[test_case(false; "native_v1")]
+#[test_case(true; "native_v2")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn full_history_child_inherits_same_turn_token_budget_recovery_application() -> Result<()> {
+async fn full_history_child_inherits_same_turn_token_budget_recovery_application(
+    multi_agent_v2: bool,
+) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let test = test_codex()
-        .with_config(|config| {
+        .with_config(move |config| {
             config.experimental_thread_store = ThreadStoreConfig::Local;
             config.update_plan_enabled = true;
             config.multi_agent_v2.preserve_fork_prefix = true;
-            for feature in [Feature::TokenBudget, Feature::Collab, Feature::MultiAgentV2] {
+            config
+                .features
+                .set_enabled(Feature::MultiAgentV2, multi_agent_v2)
+                .expect("select native agent version");
+            for feature in [Feature::TokenBudget, Feature::Collab] {
                 config
                     .features
                     .enable(feature)
@@ -500,6 +508,20 @@ async fn full_history_child_inherits_same_turn_token_budget_recovery_application
         })
         .build_with_auto_env(&server)
         .await?;
+    let (namespace, arguments) = if multi_agent_v2 {
+        (
+            "collaboration",
+            r#"{"task_name":"worker","message":"Inspect the project.","fork_turns":"all"}"#,
+        )
+    } else {
+        (
+            "multi_agent_v1",
+            r#"{"message":"Inspect the project.","fork_context":true}"#,
+        )
+    };
+    // V1 sanitizes tool calls and their outputs but retains partial answers.
+    let mut partial = ev_assistant_message("progress", "The project inventory is ready.");
+    partial["item"]["phase"] = json!("partial_answer");
     let responses = mount_sse_sequence(
         &server,
         vec![
@@ -509,6 +531,7 @@ async fn full_history_child_inherits_same_turn_token_budget_recovery_application
             ]),
             // A spawn tool can run before its own response is accepted. Consume recovery in a separate step of this turn.
             sse(vec![
+                partial,
                 ev_function_call(
                     "recovered",
                     "update_plan",
@@ -517,12 +540,7 @@ async fn full_history_child_inherits_same_turn_token_budget_recovery_application
                 ev_completed("recovered-response"),
             ]),
             sse(vec![
-                ev_function_call_with_namespace(
-                    "spawn",
-                    "collaboration",
-                    "spawn_agent",
-                    r#"{"task_name":"worker","message":"Inspect the project.","fork_turns":"all"}"#,
-                ),
+                ev_function_call_with_namespace("spawn", namespace, "spawn_agent", arguments),
                 ev_completed("spawn-response"),
             ]),
             sse(vec![ev_completed("done-1")]),
@@ -543,10 +561,18 @@ async fn full_history_child_inherits_same_turn_token_budget_recovery_application
         .iter()
         .find(|request| request.header("thread-id") == Some(child_id.to_string()))
         .expect("child sampled with inherited history");
-    assert_eq!(
-        child_request.function_call_output_text("recovered"),
-        Some("Plan updated".to_string())
-    );
+    assert!(child_request.body_contains_text("The project inventory is ready."));
+    if multi_agent_v2 {
+        assert_eq!(
+            child_request.function_call_output_text("recovered"),
+            Some("Plan updated".to_string())
+        );
+    } else {
+        assert_eq!(
+            child_request.header("x-openai-subagent").as_deref(),
+            Some("collab_spawn")
+        );
+    }
     assert_no_recovery_fragments(child_request);
     Ok(())
 }

@@ -253,6 +253,8 @@ async fn attached_history_start(path: &Path, start: u64) -> std::io::Result<u64>
 // Resume can retain either a logical or canonical path. Validate both against the same
 // canonical managed roots so a nested symlink cannot escape this home.
 async fn managed_rollout_path(store: &LocalThreadStore, rollout_path: &Path) -> Option<PathBuf> {
+    // Merge-safety anchor: a live recorder can name a plain anchor whose sealed birth exists only as compressed bytes.
+    let rollout_path = existing_regular_rollout_path(rollout_path).await?;
     let path = tokio::fs::canonicalize(rollout_path).await.ok()?;
     for subdir in [
         codex_rollout::SESSIONS_SUBDIR,
@@ -285,8 +287,7 @@ async fn managed_ancestor_path(
     if codex_rollout::rollout_id_from_path(path) != Some(rollout_id) {
         return None;
     }
-    let path = existing_regular_rollout_path(path).await?;
-    let path = managed_rollout_path(store, &path).await?;
+    let path = managed_rollout_path(store, path).await?;
     (codex_rollout::rollout_id_from_path(&path) == Some(rollout_id)).then_some(path)
 }
 

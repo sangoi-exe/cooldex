@@ -30,6 +30,7 @@ struct ThreadRollouts {
     thread_id: codex_protocol::ThreadId,
     rollout_ids: HashSet<codex_protocol::ThreadId>,
     paths: Vec<PathBuf>,
+    unpublished_work: Option<PathBuf>,
 }
 
 impl LocalThreadStore {
@@ -95,10 +96,19 @@ impl ThreadRollouts {
             rollout_ids.insert(id);
             paths.push(path.to_path_buf());
         }
+        let unpublished_work = super::layout_import::unpublished_work(home, thread_id)?;
+        if unpublished_work.is_some() && rollout_ids.is_empty() {
+            return Err(ThreadStoreError::InvalidRequest {
+                message: format!(
+                    "cannot establish ownership of unpublished history for {thread_id}"
+                ),
+            });
+        }
         Ok(Self {
             thread_id,
             rollout_ids,
             paths,
+            unpublished_work,
         })
     }
 }
@@ -256,11 +266,8 @@ async fn delete_thread_after_reference_check(
 ) -> ThreadStoreResult<()> {
     let thread_id = thread_rollouts.thread_id;
     let found_rollout = !thread_rollouts.rollout_ids.is_empty();
-    if found_rollout {
-        super::layout_import::discard_unpublished(&store.config.codex_home, thread_id)?;
-    }
-    for rollout_id in thread_rollouts.rollout_ids {
-        super::thread_history::delete_thread(store, rollout_id).await?;
+    if let Some(work) = thread_rollouts.unpublished_work {
+        super::layout_import::discard_unpublished(&work)?;
     }
 
     // Stop queued file work before removing files, retaining ownership until cleanup finishes.
@@ -277,6 +284,11 @@ async fn delete_thread_after_reference_check(
     }
     for rollout_path in thread_rollouts.paths {
         delete_rollout_file(store, thread_id, rollout_path.as_path())?;
+    }
+    // Merge-safety anchor: until physical removal succeeds, a damaged predecessor
+    // beside a readable edit may need its projection to prove ownership on retry.
+    for rollout_id in thread_rollouts.rollout_ids {
+        super::thread_history::delete_thread(store, rollout_id).await?;
     }
     remove_thread_name_entries(store.config.codex_home.as_path(), thread_id)
         .await
@@ -814,6 +826,34 @@ mod tests {
             .await
             .expect("project original");
         std::fs::write(&original, "{bad metadata}\n").expect("damage original again");
+
+        // Obstruct the first unlink after discovery, independent of branch enumeration order.
+        let blockers = [
+            original.with_extension("jsonl.zst"),
+            edit.with_extension("jsonl.zst"),
+        ];
+        let obstructions = blockers.clone();
+        let interrupted = store.clone().with_thread_data_cleanup(move |_| {
+            for path in &obstructions {
+                std::fs::create_dir(path).expect("block unlink");
+            }
+            Box::pin(async { Ok(()) })
+        });
+        let err = interrupted
+            .delete_thread(DeleteThreadParams { thread_id })
+            .await
+            .expect_err("cannot unlink a directory as a compressed file");
+        assert!(err.to_string().contains("failed to delete rollout"));
+        assert!(original.is_file() && edit.is_file());
+        assert!(
+            projection_state(&store, thread_id)
+                .await
+                .expect("projection")
+                .is_some()
+        );
+        for path in blockers {
+            std::fs::remove_dir(path).expect("unblock retry");
+        }
         store
             .delete_threads(DeleteThreadsParams {
                 thread_ids: vec![thread_id],

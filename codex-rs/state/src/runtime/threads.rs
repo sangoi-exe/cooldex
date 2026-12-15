@@ -73,8 +73,9 @@ WHERE threads.id = ?
             .transpose()
     }
 
-    /// Break skips an unsupported catalog owner; only Continue(None) permits a new selection.
-    pub async fn get_thread_for_backfill(
+    /// Merge-safety anchor: filesystem discovery must skip an unsupported owner, not treat it as missing.
+    /// Only Continue(None) permits a new selection. Direct reads remain strict.
+    pub async fn get_thread_for_discovery(
         &self,
         id: ThreadId,
     ) -> anyhow::Result<ControlFlow<(), Option<ThreadMetadata>>> {
@@ -1772,26 +1773,26 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn backfill_distinguishes_unsupported_history_from_an_absent_selection() -> Result<()> {
+    async fn discovery_distinguishes_unsupported_history_from_an_absent_selection() -> Result<()> {
         let home = unique_temp_dir();
         let config = crate::SqliteConfig::new_for_testing(home.as_path().abs());
         let runtime = StateRuntime::init(config, "test-provider".to_string()).await?;
         let id = ThreadId::new();
         assert!(matches!(
-            runtime.get_thread_for_backfill(id).await?,
+            runtime.get_thread_for_discovery(id).await?,
             ControlFlow::Continue(None)
         ));
         let metadata = test_thread_metadata(&home, id, home.clone());
         runtime.upsert_thread(&metadata).await?;
         assert!(matches!(
-            runtime.get_thread_for_backfill(id).await?,
+            runtime.get_thread_for_discovery(id).await?,
             ControlFlow::Continue(Some(saved)) if saved.rollout_path == metadata.rollout_path
         ));
         sqlx::query("UPDATE threads SET history_mode = 'legacy' WHERE id = ?")
             .bind(id.to_string())
             .execute(runtime.pool.as_ref())
             .await?;
-        assert!(runtime.get_thread_for_backfill(id).await?.is_break());
+        assert!(runtime.get_thread_for_discovery(id).await?.is_break());
         assert!(runtime.get_thread(id).await.is_err());
         Ok(())
     }

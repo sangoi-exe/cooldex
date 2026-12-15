@@ -22,6 +22,7 @@ use super::Operation;
 use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadsParams;
 use crate::DeleteThreadParams;
+use crate::DeleteThreadsParams;
 use crate::ForkBoundary;
 use crate::PrepareForkParams;
 use crate::ResumeThreadParams;
@@ -144,6 +145,20 @@ async fn first_resume_converts_through_a_symlinked_collection_root() -> TestResu
     assert_eq!(fs::read(&destination)?, original);
     assert!(!f.source.exists());
     f.store.shutdown_thread(f.owner).await?;
+
+    let year = target.join("2025");
+    let redirected = external.path().join("outside");
+    fs::rename(&year, &redirected)?;
+    std::os::unix::fs::symlink(&redirected, &year)?;
+    let outside = redirected.join(destination.strip_prefix(&year)?);
+    let before = fs::read(&outside)?;
+    let cold = LocalThreadStore::new(f.store.config.clone(), Some(db.clone()));
+    assert!(cold.resume_thread(f.resume()).await.is_err());
+    assert_eq!(fs::read(&outside)?, before);
+    assert_eq!(
+        db.get_thread(f.owner).await?.unwrap().rollout_path,
+        destination
+    );
     Ok(())
 }
 
@@ -352,6 +367,45 @@ async fn cold_fork_cannot_materialize_a_reserved_compressed_import() -> TestResu
         assert_eq!(fs::read(&anchor)?, original);
         assert!(!work.exists() && !f.source.exists());
         f.store.shutdown_thread(f.owner).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn deletion_refuses_unproven_staging_before_catalog_or_batch_cleanup() -> TestResult {
+    let f = Fixture::new().await?;
+    let (operation, work) = f.prepare()?;
+    let stage = work.join("staging");
+    fs::rename(work.join("operation.json"), stage.join("operation.tmp"))?;
+    let staged = operation.branches[0].destination(&stage)?;
+    let bytes = fs::read(&staged)?;
+    let moved = f.home.path().join("outside.jsonl");
+    fs::rename(&f.source, &moved)?;
+    let other = ThreadId::new();
+    let other_source = write_old(f.home.path(), f.source.parent().unwrap(), other)?;
+    let db = f.store.state_db.as_ref().unwrap();
+    for batch in [false, true] {
+        let result = if batch {
+            f.store
+                .delete_threads(DeleteThreadsParams {
+                    thread_ids: vec![other, f.owner],
+                })
+                .await
+        } else {
+            f.store
+                .delete_thread(DeleteThreadParams { thread_id: f.owner })
+                .await
+        };
+        assert!(matches!(
+            result,
+            Err(ThreadStoreError::InvalidRequest { .. })
+        ));
+        assert_eq!(
+            db.get_thread(f.owner).await?.unwrap().rollout_path,
+            f.source
+        );
+        assert_eq!(fs::read(&staged)?, bytes);
+        assert!(moved.is_file() && other_source.is_file());
     }
     Ok(())
 }

@@ -1,5 +1,6 @@
+use crate::session::session::Session;
+use crate::session::turn_context::TurnEnvironment;
 pub use codex_apply_patch::CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR;
-use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
 #[cfg(test)]
 use codex_protocol::config_types::EnvironmentVariablePattern;
@@ -13,6 +14,7 @@ pub use codex_protocol::shell_environment::CODEX_THREAD_ID_ENV_VAR;
 pub use codex_protocol::shell_environment::CODEX_TOOL_CALL_ID_ENV_VAR;
 pub(crate) use codex_protocol::shell_environment::set_tool_call_id_env_var;
 
+pub(crate) const CODEX_STATE_DB_PATH_ENV_VAR: &str = "CODEX_STATE_DB_PATH";
 pub(crate) const CODEX_VERSION_ENV_VAR: &str = "CODEX_VERSION";
 
 /// Informational name of the active permission profile. Child processes can
@@ -37,9 +39,27 @@ pub fn create_env(
     shell_environment::create_env(policy, thread_id.as_deref())
 }
 
-/// Exposes the shared root-session identity and harness version to shell commands.
-pub(crate) fn inject_session_env(env: &mut HashMap<String, String>, session_id: SessionId) {
-    env.insert(CODEX_SESSION_ID_ENV_VAR.to_string(), session_id.to_string());
+/// Exposes session metadata to shell commands after applying the shell policy.
+pub(crate) fn inject_session_env(
+    env: &mut HashMap<String, String>,
+    session: &Session,
+    environment: &TurnEnvironment,
+) {
+    env.insert(
+        CODEX_SESSION_ID_ENV_VAR.to_string(),
+        session.session_id().to_string(),
+    );
+    // Merge-safety anchor: only the local store knows which catalog won at startup.
+    // A shell reader cannot reconstruct session overrides or managed requirements from TOML.
+    env.remove(CODEX_STATE_DB_PATH_ENV_VAR);
+    if !environment.environment().is_remote()
+        && let Some(db) = &session.services.state_db
+    {
+        env.insert(
+            CODEX_STATE_DB_PATH_ENV_VAR.to_string(),
+            db.sqlite().state_db_path().display().to_string(),
+        );
+    }
     if cfg!(windows) {
         env.retain(|key, _| !key.eq_ignore_ascii_case(CODEX_VERSION_ENV_VAR));
     }
