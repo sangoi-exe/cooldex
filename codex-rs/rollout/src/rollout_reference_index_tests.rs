@@ -1,3 +1,4 @@
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use std::path::PathBuf;
@@ -94,6 +95,11 @@ async fn active_duplicate_wins_without_double_counting() -> anyhow::Result<()> {
     assert_eq!(index.history_base(child_id), Some(&active_base));
     assert_eq!(index.reference_count(active_source_id), 1);
     assert_eq!(index.reference_count(archived_source_id), 0);
+    assert!(
+        index
+            .deletion_candidates(child_id, &HashSet::new())
+            .is_err()
+    );
     Ok(())
 }
 
@@ -126,6 +132,10 @@ async fn indexes_multiple_rollouts_for_the_same_thread() -> anyhow::Result<()> {
         Some(&history_base)
     );
     assert_eq!(index.reference_count(source_rollout_id), 1);
+    assert_eq!(
+        index.deletion_candidates(thread_id, &HashSet::new())?.len(),
+        2
+    );
     Ok(())
 }
 

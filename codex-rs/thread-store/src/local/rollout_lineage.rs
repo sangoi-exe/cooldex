@@ -157,10 +157,23 @@ impl LocalThreadStore {
                     rollout_path
                 }
                 LineageResolutionMode::PlainForReference
-                    if end.is_none() && bounds.parent.is_none() =>
+                    if end.is_none()
+                        && bounds.parent.is_none()
+                        && rollout_path.extension().is_some_and(|ext| ext == "zst") =>
                 {
-                    // A newly shared standalone source must remain readable by older binaries.
-                    codex_rollout::materialize_rollout_for_reference(rollout_path.as_path())
+                    // Merge-safety anchor: publishing a plain copy removes the compressed
+                    // input. A pending import must keep that exact file even after restart.
+                    let live_lock = self
+                        .live_recorders
+                        .lock()
+                        .await
+                        .get(&bounds.owner)
+                        .map(|entry| entry.writer_lock.clone());
+                    let writer_lock = match live_lock {
+                        Some(lock) => lock,
+                        None => self.acquire_writer_lock(bounds.owner)?,
+                    };
+                    codex_rollout::materialize_rollout_for_reference(&rollout_path, writer_lock)
                         .await
                         .map_err(|err| ThreadStoreError::Internal {
                             message: format!(
@@ -174,9 +187,7 @@ impl LocalThreadStore {
                 // their owners may concurrently archive or unarchive those immutable files.
                 LineageResolutionMode::PlainForReference => rollout_path,
             };
-            if let Some(end) = end
-                && !matches!(mode, LineageResolutionMode::HistoryPage)
-            {
+            if let Some(end) = end {
                 ancestor_paths.insert(rollout_path.clone(), (end, bounds.owner));
             }
             segments.push(RolloutLineageSegment {
@@ -282,6 +293,7 @@ async fn managed_ancestor_path(
 struct RolloutBounds {
     owner: ThreadId,
     start_ordinal: u64,
+    subagent_history_start_ordinal: Option<u64>,
     parent: Option<HistoryPosition>,
     hides_parent: bool,
 }
@@ -457,6 +469,7 @@ impl RolloutBounds {
             return Ok(RolloutBounds {
                 owner: meta.meta.id,
                 start_ordinal: 1,
+                subagent_history_start_ordinal: meta.meta.subagent_history_start_ordinal,
                 parent: None,
                 hides_parent: false,
             });
@@ -472,6 +485,7 @@ impl RolloutBounds {
         Ok(RolloutBounds {
             owner: meta.meta.id,
             start_ordinal,
+            subagent_history_start_ordinal: meta.meta.subagent_history_start_ordinal,
             parent: Some(base),
             hides_parent,
         })
@@ -488,6 +502,10 @@ impl RolloutBounds {
                 .map_err(|err| malformed_lineage(requested_thread_id, &err.to_string()))?;
             self.parent = None;
             self.hides_parent = false;
+        }
+        // Copied model context remains available to replay and Recall, but not to pages or search.
+        if let Some(start) = self.subagent_history_start_ordinal {
+            self.start_ordinal = self.start_ordinal.max(start);
         }
         Ok(())
     }

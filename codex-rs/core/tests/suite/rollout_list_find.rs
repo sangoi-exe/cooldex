@@ -21,11 +21,8 @@ use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 use uuid::Uuid;
 
-/// Create <subdir>/YYYY/MM/DD and write a minimal rollout file containing the
-/// provided conversation id in the SessionMeta line. Returns the absolute path.
-fn write_minimal_rollout_with_id_in_subdir(codex_home: &Path, subdir: &str, id: Uuid) -> PathBuf {
-    let sessions = codex_home.join(subdir).join("2024/01/01");
-    std::fs::create_dir_all(&sessions).unwrap();
+fn write_minimal_rollout_in(sessions: &Path, id: Uuid) -> PathBuf {
+    std::fs::create_dir_all(sessions).unwrap();
 
     let file = sessions.join(format!("rollout-2024-01-01T00-00-00-{id}.jsonl"));
     write_minimal_rollout_with_id_at_path(&file, id);
@@ -41,8 +38,11 @@ fn write_minimal_rollout_with_id_at_path(file: &Path, id: Uuid) {
         "{}",
         serde_json::json!({
             "timestamp": "2024-01-01T00:00:00.000Z",
+            "ordinal": 0,
             "type": "session_meta",
             "payload": {
+                "history_mode": "paginated",
+                "source": "cli",
                 "session_id": id,
                 "id": id,
                 "timestamp": "2024-01-01T00:00:00Z",
@@ -59,7 +59,7 @@ fn write_minimal_rollout_with_id_at_path(file: &Path, id: Uuid) {
 /// Create sessions/YYYY/MM/DD and write a minimal rollout file containing the
 /// provided conversation id in the SessionMeta line. Returns the absolute path.
 fn write_minimal_rollout_with_id(codex_home: &Path, id: Uuid) -> PathBuf {
-    write_minimal_rollout_with_id_in_subdir(codex_home, "sessions", id)
+    write_minimal_rollout_in(&codex_home.join("sessions/2024/01/01"), id)
 }
 
 async fn upsert_thread_metadata(
@@ -230,7 +230,7 @@ async fn find_locates_rollout_file_written_by_recorder() -> std::io::Result<()> 
 async fn find_archived_locates_rollout_file_by_id() {
     let home = TempDir::new().unwrap();
     let id = Uuid::new_v4();
-    let expected = write_minimal_rollout_with_id_in_subdir(home.path(), "archived_sessions", id);
+    let expected = write_minimal_rollout_in(&home.path().join("archived_sessions"), id);
 
     let found = find_archived_thread_path_by_id_str(
         home.path(),

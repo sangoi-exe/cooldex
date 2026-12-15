@@ -5,14 +5,20 @@
 
 use codex_protocol::RolloutId;
 use codex_protocol::ThreadId;
+use std::cmp::Reverse;
+use std::collections::BinaryHeap;
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
+use std::path::PathBuf;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::AnchorState;
 use super::MAX_SCAN_FILES;
 use super::ThreadCandidate;
+use super::ThreadSortKey;
 use super::truncate_to_millis;
 use crate::compression;
 use crate::rollout_file_name::RolloutFileName;
@@ -55,7 +61,42 @@ impl Scan {
     }
 }
 
-const BRANCH_DEPTH: usize = 6;
+// Merge-safety anchor: the configured collection determines the layout grammar, even
+// when the physical directory selected by its symlink has an unrelated name.
+pub struct RolloutCollection {
+    pub configured: PathBuf,
+    pub target: PathBuf,
+}
+
+impl RolloutCollection {
+    pub fn resolve(home: &Path, name: &str) -> io::Result<Self> {
+        Self::from_root(home.join(name))
+    }
+
+    pub(super) fn from_root(configured: PathBuf) -> io::Result<Self> {
+        let target = configured.canonicalize()?;
+        Ok(Self { configured, target })
+    }
+
+    pub fn layout(&self, physical: &Path) -> Option<ManagedRolloutLayout> {
+        managed_rollout_layout(&self.configured, &self.configured_path(physical)?)
+    }
+
+    pub(super) fn configured_path(&self, physical: &Path) -> Option<PathBuf> {
+        Some(
+            self.configured
+                .join(physical.strip_prefix(&self.target).ok()?),
+        )
+    }
+
+    /// Compare configured scan paths with physical catalog paths without resolving nested links.
+    pub fn rollout_key(&self, path: &Path) -> PathBuf {
+        match path.strip_prefix(&self.configured) {
+            Ok(suffix) => crate::rollout_search_path(&self.target.join(suffix)),
+            Err(_) => crate::rollout_search_path(path),
+        }
+    }
+}
 
 /// Physical placement of a managed rollout, independent of its history mode.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -176,36 +217,70 @@ pub(super) async fn collect_sibling_rollout_ids(
     .await
 }
 
-pub(super) async fn collect_candidates(root: &Path) -> io::Result<Vec<ThreadCandidate>> {
+pub(super) async fn collect_candidates(
+    root: &Path,
+    sort_key: ThreadSortKey,
+    anchor: Option<AnchorState>,
+    limit: usize,
+) -> io::Result<(Vec<ThreadCandidate>, usize)> {
     let root = root.to_path_buf();
     run_scan(move |scan| {
-        let mut candidates = Vec::new();
-        if collect_managed_files(&root, &root, 0, &mut candidates, scan)? {
-            // Unlike a family, a monolith can have a later edit in a different day directory.
-            for candidate in &mut candidates {
-                scan.check_cancelled()?;
-                if managed_rollout_layout(&root, &candidate.path)
-                    == Some(ManagedRolloutLayout::Monolith)
-                {
-                    candidate.incomplete_thread = true;
+        let mut births = BinaryHeap::new();
+        let mut counts = HashMap::new();
+        let mut scanned = 0usize;
+        collect_managed_files(&root, &root, 0, scan, &mut |path, name| {
+            let id = Uuid::parse_str(&name.thread_id().to_string()).map_err(io::Error::other)?;
+            *counts.entry(id).or_insert(0usize) += 1;
+            scanned += 1;
+            // Creation order is known from filenames alone. Spend the metadata budget after
+            // the cursor, but retain every ownership claim, even an unreadable or older edit.
+            if sort_key == ThreadSortKey::CreatedAt {
+                if anchor.is_some_and(|anchor| anchor.should_skip(name.timestamp(), id)) {
+                    return Ok(());
                 }
+            } else if births.len() == limit {
+                return Ok(());
             }
+            births.push(Reverse((name.timestamp(), id, path)));
+            if births.len() > limit {
+                births.pop();
+            }
+            Ok(())
+        })?;
+        let mut candidates = Vec::with_capacity(births.len());
+        for Reverse((created_at, id, path)) in births {
+            scan.check_cancelled()?;
+            let updated_at = crate::active_rollout_path(&path)
+                .inspect_err(
+                    |err| tracing::warn!(%err, path = %path.display(), "invalid rollout head"),
+                )
+                .ok()
+                .and_then(|active| compression::existing_rollout_with_metadata_sync(&active))
+                .and_then(|(_, metadata)| metadata.modified().ok())
+                .map(OffsetDateTime::from)
+                .and_then(truncate_to_millis);
+            candidates.push(ThreadCandidate {
+                path,
+                id,
+                created_at,
+                updated_at,
+                unique: counts[&id] == 1,
+            });
         }
-        Ok(candidates)
+        Ok((candidates, scanned.min(limit)))
     })
     .await
 }
 
-/// Returns whether the budget left part of this subtree unvisited.
 fn collect_managed_files(
     root: &Path,
     directory: &Path,
     depth: usize,
-    candidates: &mut Vec<ThreadCandidate>,
     scan: &Scan,
-) -> io::Result<bool> {
+    visit: &mut impl FnMut(PathBuf, RolloutFileName) -> io::Result<()>,
+) -> io::Result<()> {
     let mut children = Vec::new();
-    let truncated = visit_entries(directory, scan, |entry| {
+    visit_entries(directory, scan, |entry| {
         let kind = entry.file_type()?;
         if kind.is_dir()
             && entry
@@ -215,71 +290,34 @@ fn collect_managed_files(
         {
             children.push(entry.path());
         }
-        if !kind.is_file() {
-            return Ok(false);
+        if kind.is_file() {
+            let path = entry.path();
+            if let Some((_, name)) = managed_rollout(root, &path)
+                && let Some(file) = compression::RolloutFile::from_path(path)
+            {
+                visit(file.into_path(), name)?;
+            }
         }
-        let path = entry.path();
-        let Some((_, name)) = managed_rollout(root, &path) else {
-            return Ok(false);
-        };
-        let Some(file) = compression::RolloutFile::from_path(path) else {
-            return Ok(false);
-        };
-        if candidates.len() == MAX_SCAN_FILES {
-            return Ok(true);
-        }
-        let path = file.into_path();
-        // Keep unreadable branches in the count: their absence must not elect a sibling.
-        let updated_at = crate::active_rollout_path(&path)
-            .inspect_err(|err| tracing::warn!(%err, path = %path.display(), "invalid rollout head"))
-            .ok()
-            .and_then(|active| compression::existing_rollout_with_metadata_sync(&active))
-            .and_then(|(_, metadata)| metadata.modified().ok())
-            .map(OffsetDateTime::from)
-            .and_then(truncate_to_millis);
-        candidates.push(ThreadCandidate {
-            path,
-            id: Uuid::parse_str(&name.thread_id().to_string()).map_err(io::Error::other)?,
-            created_at: name.timestamp(),
-            updated_at,
-            incomplete_thread: false,
-        });
-        Ok(false)
+        Ok(())
     })?;
-    if truncated {
-        return Ok(true);
-    }
     children.sort_unstable();
     while let Some(child) = children.pop() {
-        if candidates.len() == MAX_SCAN_FILES {
-            // A cap within one thread can hide another branch of the final candidate.
-            if depth == BRANCH_DEPTH - 1
-                && let Some(last) = candidates.last_mut()
-            {
-                last.incomplete_thread = true;
-            }
-            return Ok(true);
-        }
-        if collect_managed_files(root, &child, depth + 1, candidates, scan)? {
-            return Ok(true);
-        }
+        collect_managed_files(root, &child, depth + 1, scan, visit)?;
     }
-    Ok(false)
+    Ok(())
 }
 
 fn visit_entries(
     parent: &Path,
     scan: &Scan,
-    mut visit: impl FnMut(std::fs::DirEntry) -> io::Result<bool>,
-) -> io::Result<bool> {
+    mut visit: impl FnMut(std::fs::DirEntry) -> io::Result<()>,
+) -> io::Result<()> {
     scan.check_cancelled()?;
     for entry in std::fs::read_dir(parent)? {
         scan.check_cancelled()?;
-        if visit(entry?)? {
-            return Ok(true);
-        }
+        visit(entry?)?;
     }
-    Ok(false)
+    Ok(())
 }
 
 #[cfg(test)]

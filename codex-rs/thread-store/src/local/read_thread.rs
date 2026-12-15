@@ -200,6 +200,51 @@ pub(super) async fn read_thread_by_rollout_path(
     Ok(thread)
 }
 
+impl LocalThreadStore {
+    /// Compare the caller's path with the selected writer source, not just its filename.
+    pub async fn resume_paths_match(
+        &self,
+        requested: &std::path::Path,
+        selected: &std::path::Path,
+    ) -> bool {
+        let home = &self.config.codex_home;
+        let requested = home.join(requested);
+        let selected = home.join(selected);
+        let Ok(physical) = resolve_requested_rollout_path(self, selected.clone()).await else {
+            return false;
+        };
+        if requested != selected
+            && !resolve_requested_rollout_path(self, requested.clone())
+                .await
+                .is_ok_and(|path| path == physical)
+        {
+            return false;
+        }
+        // Merge-safety anchor: a linked collection is valid, but neither spelling may use a nested link to escape it.
+        for name in [
+            codex_rollout::SESSIONS_SUBDIR,
+            codex_rollout::ARCHIVED_SESSIONS_SUBDIR,
+        ] {
+            let root = home.join(name);
+            let configured = requested.starts_with(&root) || selected.starts_with(&root);
+            let Ok(collection) = codex_rollout::RolloutCollection::resolve(home, name) else {
+                if configured {
+                    return false;
+                }
+                continue;
+            };
+            if !physical.starts_with(&collection.target)
+                && (configured
+                    || collection.layout(&requested).is_some()
+                    || collection.layout(&selected).is_some())
+            {
+                return false;
+            }
+        }
+        true
+    }
+}
+
 pub(super) async fn resolve_requested_rollout_path(
     store: &LocalThreadStore,
     rollout_path: std::path::PathBuf,

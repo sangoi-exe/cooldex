@@ -13,6 +13,7 @@ use std::time::SystemTime;
 use codex_protocol::ThreadId;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
 use codex_rollout::ManagedRolloutLayout;
+use codex_rollout::RolloutCollection;
 use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::managed_rollout_layout;
 use codex_rollout::plain_rollout_path;
@@ -22,7 +23,6 @@ use serde::Serialize;
 use super::LocalThreadStore;
 use super::WriterLockGuard;
 use super::helpers;
-use super::helpers::Collection;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
@@ -96,7 +96,7 @@ pub(super) async fn on_resume(
     let requested = store.config.codex_home.join(requested);
     let mut managed = None;
     for name in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
-        let root = match Collection::resolve(&store.config.codex_home, name) {
+        let root = match RolloutCollection::resolve(&store.config.codex_home, name) {
             Ok(root) => root,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => return Err(failure(err)),
@@ -117,7 +117,24 @@ pub(super) async fn on_resume(
         }
         return Ok(path);
     };
-    if layout == ManagedRolloutLayout::Family && !recovery {
+    // An unloaded revert can select a family edit before the first writable resume.
+    // A primary family birth cannot be the result of that transition.
+    if layout == ManagedRolloutLayout::Family
+        && !recovery
+        && codex_rollout::rollout_id_from_path(&path) == Some(owner)
+    {
+        return Ok(path);
+    }
+    let mut paths = codex_rollout::managed_thread_rollouts(&root.configured, owner)
+        .await
+        .map_err(failure)?;
+    if layout == ManagedRolloutLayout::Family
+        && !recovery
+        && !paths.iter().any(|candidate| {
+            managed_rollout_layout(&root.configured, candidate)
+                == Some(ManagedRolloutLayout::Monolith)
+        })
+    {
         return Ok(path);
     }
     let work = marker.parent().expect("import work directory").to_owned();
@@ -148,9 +165,6 @@ pub(super) async fn on_resume(
         .join(day.format("%Y/%m/%d").to_string())
         .join(session.to_string())
         .join(owner.to_string());
-    let mut paths = codex_rollout::managed_thread_rollouts(&root.configured, owner)
-        .await
-        .map_err(failure)?;
     for candidate in &mut paths {
         let suffix = candidate.strip_prefix(&root.configured).map_err(failure)?;
         *candidate = root.target.join(suffix);
@@ -181,7 +195,7 @@ pub(super) async fn on_resume(
         // materializes. Keep the original SQL spelling solely for the compare-and-swap.
         let replacement = plain_rollout_path(&destination);
         let switched = layout == ManagedRolloutLayout::Family;
-        let expected = if switched {
+        let expected = if switched && !operation.original.starts_with(&directory) {
             &replacement
         } else {
             &operation.expected
@@ -231,7 +245,7 @@ async fn session_id(path: &Path, owner: ThreadId) -> ThreadStoreResult<ThreadId>
 
 impl Operation {
     fn prepare(
-        root: &Collection,
+        root: &RolloutCollection,
         owner: ThreadId,
         work: &Path,
         directory: &Path,
@@ -239,14 +253,22 @@ impl Operation {
         original: &Path,
         paths: &[PathBuf],
     ) -> io::Result<Self> {
-        if directory.try_exists()? {
+        let selected_edit = original.starts_with(directory);
+        if directory.try_exists()? != selected_edit {
             return Err(invalid(directory));
         }
         let mut branches = Vec::new();
         let mut ids = HashSet::new();
         for source in paths {
+            let id = codex_rollout::rollout_id_from_path(source).ok_or_else(|| invalid(source))?;
+            if !ids.insert(id) {
+                return Err(invalid(source));
+            }
+            if selected_edit && source.starts_with(directory) {
+                continue;
+            }
             if root.layout(source) != Some(ManagedRolloutLayout::Monolith)
-                || !ids.insert(codex_rollout::rollout_id_from_path(source))
+                || directory.join(id.to_string()).try_exists()?
             {
                 return Err(invalid(source));
             }
@@ -267,6 +289,15 @@ impl Operation {
             directory: directory.to_path_buf(),
             branches,
         };
+        // Both publication paths use rename. Refuse a separate volume before reserving
+        // the source or writing any private transcript bytes.
+        #[cfg(unix)]
+        if existing_device(work)? != existing_device(directory)? {
+            return Err(io::Error::new(
+                io::ErrorKind::CrossesDevices,
+                "rollout conversion requires the same filesystem as CODEX_HOME",
+            ));
+        }
         create_directories(work)?;
         let stage = work.join("staging");
         #[cfg(unix)]
@@ -309,7 +340,7 @@ impl Operation {
 
     fn validate(
         &self,
-        root: &Collection,
+        root: &RolloutCollection,
         owner: ThreadId,
         directory: &Path,
         path: &Path,
@@ -320,12 +351,14 @@ impl Operation {
         }
         let mut allowed = HashSet::new();
         let mut ids = HashSet::new();
-        let mut selected = None;
+        let selected_edit = self.original.starts_with(directory);
+        let mut selected = (selected_edit && self.original == path).then(|| path.to_owned());
         for branch in &self.branches {
             let source = &branch.source;
+            let id = codex_rollout::rollout_id_from_path(source).ok_or_else(|| invalid(source))?;
             if root.layout(source) != Some(ManagedRolloutLayout::Monolith)
                 || codex_rollout::thread_id_from_rollout_path(source) != Some(owner)
-                || !ids.insert(codex_rollout::rollout_id_from_path(source))
+                || !ids.insert(id)
             {
                 return Err(invalid(source));
             }
@@ -336,8 +369,17 @@ impl Operation {
             allowed.insert(source.clone());
             allowed.insert(destination);
         }
-        if paths.iter().any(|path| !allowed.contains(path)) {
-            return Err(invalid(path));
+        for candidate in paths {
+            if allowed.contains(candidate) {
+                continue;
+            }
+            let existing_edit = selected_edit
+                && candidate.starts_with(directory)
+                && codex_rollout::rollout_id_from_path(candidate)
+                    .is_some_and(|id| !ids.contains(&id));
+            if !existing_edit {
+                return Err(invalid(candidate));
+            }
         }
         selected.ok_or_else(|| invalid(path))
     }
@@ -345,21 +387,41 @@ impl Operation {
     fn publish(&self, work: &Path, switched: bool, recovery: bool) -> io::Result<()> {
         let stage = work.join("staging");
         let staged = stage.try_exists()?;
-        if staged && switched {
+        let selected_edit = self.original.starts_with(&self.directory);
+        if staged && switched && !selected_edit {
             return Err(invalid(&stage));
         }
-        let directory = if staged { &stage } else { &self.directory };
         for branch in &self.branches {
-            let destination = branch.destination(directory)?;
+            let staged_file = branch.destination(&stage)?;
+            let pending = staged && staged_file.try_exists()?;
+            let destination = if pending {
+                staged_file
+            } else {
+                branch.destination(&self.directory)?
+            };
             if !destination.symlink_metadata()?.is_file() {
                 return Err(invalid(&destination));
             }
-            if branch.check_source(switched)? && recovery {
+            if branch.check_source(switched && !pending)? && recovery {
                 codex_rollout::verify_staged_rollout(&branch.source, &destination)?;
+            }
+            if selected_edit && pending {
+                // The selected edit already lives here. Publish only missing immutable
+                // branch directories, never replace or retarget the existing selection.
+                let published = branch.destination(&self.directory)?;
+                helpers::rename_branch(
+                    destination.parent().expect("staged branch"),
+                    published.parent().expect("published branch"),
+                )?;
             }
         }
         let family = self.directory.parent().expect("session directory");
-        if staged {
+        if selected_edit {
+            sync_dir(&self.directory)?;
+            if staged {
+                fs::remove_dir(&stage)?;
+            }
+        } else if staged {
             create_directories(family)?;
             helpers::rename_branch(&stage, &self.directory)?;
         }
@@ -390,6 +452,38 @@ impl Operation {
         fs::remove_dir(work)?;
         sync_dir(work.parent().expect("private import root"))
     }
+}
+
+#[cfg(unix)]
+fn existing_device(mut path: &Path) -> io::Result<u64> {
+    use std::os::unix::fs::MetadataExt;
+    while !path.try_exists()? {
+        path = path.parent().ok_or_else(|| invalid(path))?;
+    }
+    Ok(path.metadata()?.dev())
+}
+
+/// Called only for a proven owner under its writer lock. A published operation
+/// belongs to resume, not deletion; only the unpublished scratch is disposable.
+pub(super) fn discard_unpublished(home: &Path, owner: ThreadId) -> ThreadStoreResult<()> {
+    let home = home.canonicalize().map_err(failure)?;
+    let marker = codex_rollout::layout_import_marker(&home, owner);
+    let work = marker.parent().expect("private import directory");
+    if !work.try_exists().map_err(failure)? {
+        return Ok(());
+    }
+    if work.canonicalize().map_err(failure)? != work || marker.try_exists().map_err(failure)? {
+        return Err(failure(invalid(work)));
+    }
+    let stage = work.join("staging");
+    if stage.try_exists().map_err(failure)? {
+        if !stage.symlink_metadata().map_err(failure)?.is_dir() {
+            return Err(failure(invalid(&stage)));
+        }
+        fs::remove_dir_all(&stage).map_err(failure)?;
+    }
+    fs::remove_dir(work).map_err(failure)?;
+    sync_dir(work.parent().expect("private import root")).map_err(failure)
 }
 
 impl Branch {

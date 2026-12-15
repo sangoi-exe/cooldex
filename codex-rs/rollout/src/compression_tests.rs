@@ -1184,7 +1184,7 @@ async fn compression_preserves_read_only_rollout_permissions() -> anyhow::Result
                 .kind(),
             io::ErrorKind::PermissionDenied
         );
-        crate::materialize_rollout_for_reference(&rollout_path).await?;
+        materialize_rollout_for_append(&rollout_path, /*writer_lock*/ None).await?;
         assert_eq!(fs::metadata(&rollout_path)?.modified()?, source_modified);
         assert_eq!(
             fs::OpenOptions::new()

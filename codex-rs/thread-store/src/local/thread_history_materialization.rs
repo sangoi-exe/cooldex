@@ -60,9 +60,29 @@ impl LocalThreadStore {
         &self,
         thread_id: ThreadId,
     ) -> ThreadStoreResult<RolloutLineage> {
-        let lineage = self
-            .resolve_rollout_lineage_for_history_page(thread_id)
-            .await?;
+        self.read_projected_history(thread_id, |lineage| async move { Ok(lineage) })
+            .await
+    }
+
+    pub(super) async fn read_projected_history<T, F>(
+        &self,
+        thread_id: ThreadId,
+        read: impl Fn(RolloutLineage) -> F + Sync,
+    ) -> ThreadStoreResult<T>
+    where
+        F: Future<Output = ThreadStoreResult<T>> + Send,
+    {
+        let read = &read;
+        self.resolve_rollout_lineage_for_history_page(thread_id)
+            .await?
+            .read_with_fallback(self, |lineage| async move {
+                self.ensure_history_coverage(&lineage).await?;
+                read(lineage).await
+            })
+            .await
+    }
+
+    async fn ensure_history_coverage(&self, lineage: &RolloutLineage) -> ThreadStoreResult<()> {
         for segment in lineage.segments() {
             let end = match segment.end {
                 Some(end) => end.end_byte_offset,
@@ -85,7 +105,7 @@ impl LocalThreadStore {
             )
             .await?;
         }
-        Ok(lineage)
+        Ok(())
     }
 }
 
@@ -306,6 +326,7 @@ fn read_projection_range(
         }
     })?;
     file.seek(SeekFrom::Start(start_offset))
+        .inspect_err(|_| rollout.reads.record_failure(rollout_path))
         .map_err(thread_store_io_error)?;
     // Freeze this pass at the captured end, without retaining the entire durable suffix.
     let mut reader = BufReader::new(file.take(byte_count));
@@ -332,6 +353,7 @@ fn read_projection_range(
         line_bytes.clear();
         if reader
             .read_until(b'\n', &mut line_bytes)
+            .inspect_err(|_| rollout.reads.record_failure(rollout_path))
             .map_err(thread_store_io_error)?
             == 0
         {

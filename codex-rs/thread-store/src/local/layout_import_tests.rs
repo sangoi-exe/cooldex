@@ -21,6 +21,9 @@ use super::super::test_support;
 use super::Operation;
 use crate::AppendThreadItemsParams;
 use crate::ArchiveThreadsParams;
+use crate::DeleteThreadParams;
+use crate::ForkBoundary;
+use crate::PrepareForkParams;
 use crate::ResumeThreadParams;
 use crate::ThreadPersistenceMetadata;
 use crate::ThreadStore;
@@ -93,7 +96,7 @@ impl Fixture {
         let root = &self.store.config.codex_home;
         let work = root.join(".rollout-import").join(self.owner.to_string());
         let operation = Operation::prepare(
-            &super::Collection::resolve(root, "sessions")?,
+            &super::RolloutCollection::resolve(root, "sessions")?,
             self.owner,
             &work,
             &self.directory,
@@ -306,6 +309,73 @@ async fn interrupted_publication_recovers_before_and_after_catalog_switch() -> T
         assert!(!work.exists() && !f.source.exists());
         f.store.shutdown_thread(f.owner).await?;
     }
+    Ok(())
+}
+
+#[tokio::test]
+async fn cold_fork_cannot_materialize_a_reserved_compressed_import() -> TestResult {
+    for switched in [false, true] {
+        let mut f = Fixture::new().await?;
+        let original = fs::read(&f.source)?;
+        let compressed = f.source.with_extension("jsonl.zst");
+        let bytes = zstd::stream::encode_all(original.as_slice(), 1)?;
+        fs::write(&compressed, &bytes)?;
+        fs::remove_file(&f.source)?;
+        let db = f.store.state_db.as_ref().unwrap();
+        assert!(
+            db.replace_rollout_path_if_current(f.owner, &f.source, &compressed)
+                .await?
+        );
+        f.source = compressed;
+        let (operation, work) = f.prepare()?;
+        operation.publish(&work, false, false)?;
+        let destination = f.destination();
+        let staged_bytes = fs::read(&destination)?;
+        let anchor = codex_rollout::plain_rollout_path(&destination);
+        if switched {
+            assert!(
+                db.replace_rollout_path_if_current(f.owner, &f.source, &anchor)
+                    .await?
+            );
+        }
+        let fork = f
+            .store
+            .prepare_fork(PrepareForkParams {
+                thread_id: f.owner,
+                boundary: ForkBoundary::Latest,
+            })
+            .await;
+        assert!(matches!(fork, Err(ThreadStoreError::Conflict { .. })));
+        assert_eq!(fs::read(&f.source)?, bytes);
+        assert_eq!(fs::read(&destination)?, staged_bytes);
+        f.store.resume_thread(f.resume()).await?;
+        assert_eq!(fs::read(&anchor)?, original);
+        assert!(!work.exists() && !f.source.exists());
+        f.store.shutdown_thread(f.owner).await?;
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_deletion_retires_only_its_own_unpublished_staging() -> TestResult {
+    let f = Fixture::new().await?;
+    let (_, work) = f.prepare()?;
+    fs::rename(
+        work.join("operation.json"),
+        work.join("staging/operation.tmp"),
+    )?;
+    let other = work
+        .parent()
+        .unwrap()
+        .join(ThreadId::new().to_string())
+        .join("staging");
+    fs::create_dir_all(&other)?;
+    fs::write(other.join("keep"), "other thread")?;
+    f.store
+        .delete_thread(DeleteThreadParams { thread_id: f.owner })
+        .await?;
+    assert!(!work.exists() && !f.source.exists());
+    assert_eq!(fs::read_to_string(other.join("keep"))?, "other thread");
     Ok(())
 }
 

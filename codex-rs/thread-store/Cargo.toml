@@ -15,7 +15,6 @@ workspace = true
 [dependencies]
 chrono = { workspace = true, features = ["serde"] }
 codex-app-server-protocol = { workspace = true }
-codex-extension-items = { workspace = true }
 codex-git-utils = { workspace = true }
 codex-history = { workspace = true }
 codex-install-context = { workspace = true }
@@ -25,7 +24,6 @@ codex-rollout = { workspace = true }
 codex-state = { workspace = true }
 codex-utils-absolute-path = { workspace = true }
 codex-utils-path = { workspace = true }
-codex-utils-path-uri = { workspace = true }
 futures = { workspace = true }
 pulldown-cmark = { workspace = true }
 serde = { workspace = true, features = ["derive"] }

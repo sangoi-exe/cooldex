@@ -4717,7 +4717,6 @@ version = "0.177.3"
 dependencies = [
  "chrono",
  "codex-app-server-protocol",
- "codex-extension-items",
  "codex-git-utils",
  "codex-history",
  "codex-install-context",
@@ -4727,7 +4726,6 @@ dependencies = [
  "codex-state",
  "codex-utils-absolute-path",
  "codex-utils-path",
- "codex-utils-path-uri",
  "futures",
  "pretty_assertions",
  "pulldown-cmark",

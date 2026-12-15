@@ -30,17 +30,21 @@ struct RolloutAuditFile {
     key: PathBuf,
     archived: bool,
     thread_id: String,
-    managed: Option<(ManagedOwner, codex_protocol::RolloutId)>,
+    managed: Option<ManagedBranch>,
+}
+
+#[derive(Clone, Debug)]
+struct ManagedBranch {
+    owner: ManagedOwner,
+    id: codex_protocol::RolloutId,
+    family_dir: Option<PathBuf>,
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-enum ManagedOwner {
-    Family(PathBuf),
-    Monolith {
-        archived: bool,
-        session_id: String,
-        thread_id: codex_protocol::ThreadId,
-    },
+struct ManagedOwner {
+    archived: bool,
+    session_id: String,
+    thread_id: codex_protocol::ThreadId,
 }
 
 #[derive(Default)]
@@ -530,21 +534,25 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
                 if owner.to_string() != thread_id {
                     return None;
                 }
-                let owner = match codex_rollout::managed_rollout_layout(root, &logical_path)? {
-                    codex_rollout::ManagedRolloutLayout::Monolith => ManagedOwner::Monolith {
-                        archived,
-                        session_id,
-                        thread_id: owner,
-                    },
+                let family_dir = match codex_rollout::managed_rollout_layout(root, &logical_path)? {
+                    codex_rollout::ManagedRolloutLayout::Monolith => None,
                     codex_rollout::ManagedRolloutLayout::Family => {
                         let directory = logical_path.parent()?.parent()?;
                         if directory.parent()?.file_name()?.to_str()? != session_id {
                             return None;
                         }
-                        ManagedOwner::Family(directory.to_path_buf())
+                        Some(directory.to_path_buf())
                     }
                 };
-                Some((owner, id))
+                Some(ManagedBranch {
+                    owner: ManagedOwner {
+                        archived,
+                        session_id,
+                        thread_id: owner,
+                    },
+                    id,
+                    family_dir,
+                })
             });
             scan.files.push(RolloutAuditFile {
                 key,
@@ -653,28 +661,34 @@ fn catalog_candidates<'a>(
     rows_by_key: &HashMap<PathBuf, Vec<&ThreadStateAuditRow>>,
 ) -> Vec<&'a RolloutAuditFile> {
     let mut copies = HashMap::new();
-    let mut selected = HashSet::new();
+    let mut selected = HashMap::new();
     for file in files {
-        let Some((owner, id)) = &file.managed else {
+        let Some(branch) = &file.managed else {
             continue;
         };
-        *copies.entry(id).or_insert(0_usize) += 1;
+        *copies.entry(branch.id).or_insert(0_usize) += 1;
         if let Some(rows) = rows_by_key.get(&file.key)
             && let [row] = rows.as_slice()
             && row.id == file.thread_id
             && row.archived == file.archived
         {
-            selected.insert(owner);
+            selected.insert(&branch.owner, branch.family_dir.as_ref());
         }
     }
     files
         .iter()
         .filter(|file| {
             rows_by_key.contains_key(&file.key)
-                || file
-                    .managed
-                    .as_ref()
-                    .is_none_or(|(owner, id)| copies[id] != 1 || !selected.contains(owner))
+                || file.managed.as_ref().is_none_or(|branch| {
+                    let Some(selected_dir) = selected.get(&branch.owner) else {
+                        return true;
+                    };
+                    copies[&branch.id] != 1
+                        || branch
+                            .family_dir
+                            .as_ref()
+                            .is_some_and(|dir| Some(dir) != *selected_dir)
+                })
         })
         .collect()
 }
@@ -895,7 +909,7 @@ mod tests {
             .join(format!("rollout-2025-01-02T11-00-00-{thread}_{edit}.jsonl"));
         std::fs::create_dir_all(owner.join(thread)).expect("original branch");
         std::fs::create_dir_all(owner.join(edit)).expect("edit branch");
-        std::fs::rename(raw, &original).expect("place original");
+        std::fs::rename(&raw, &original).expect("place original");
         std::fs::copy(&original, &selected).expect("write edit");
         let sqlite = fixture.sqlite();
         let check = || {
@@ -913,6 +927,21 @@ mod tests {
         assert_eq!(valid.status, CheckStatus::Ok);
         assert_detail(&valid, "rollout DB missing active rows", "0");
         assert_detail(&valid, "rollout DB duplicate rollout thread ids", "0");
+
+        std::fs::rename(&original, &raw).expect("restore monolith predecessor");
+        assert_eq!(check().await.status, CheckStatus::Ok);
+        let wrong_day = fixture
+            .codex_home
+            .path()
+            .join("sessions/2025/01/03")
+            .join(thread)
+            .join(thread)
+            .join(thread)
+            .join(raw.file_name().expect("anchor"));
+        std::fs::create_dir_all(wrong_day.parent().expect("branch")).expect("other day");
+        std::fs::rename(&raw, &wrong_day).expect("misplace predecessor");
+        assert_detail(&check().await, "rollout DB missing active rows", "1");
+        std::fs::rename(&wrong_day, &original).expect("restore original");
 
         let duplicate =
             original.with_file_name(format!("rollout-2025-01-02T10-01-00-{thread}.jsonl"));

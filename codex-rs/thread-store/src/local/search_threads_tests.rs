@@ -182,6 +182,70 @@ async fn search_matches_selected_rollout_across_path_spellings_and_compression()
 }
 
 #[tokio::test]
+async fn search_skips_copied_subagent_context_but_keeps_later_local_matches()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let config = test_config(home.path());
+    let db = codex_state::StateRuntime::init(
+        config.sqlite.clone(),
+        config.default_model_provider_id.clone(),
+    )
+    .await?;
+    let uuid = Uuid::new_v4();
+    let thread_id = ThreadId::from_string(&uuid.to_string())?;
+    let path = write_session_file_with(
+        home.path(),
+        home.path()
+            .join(format!("sessions/2025/01/03/{uuid}/{uuid}/{uuid}")),
+        "2025-01-03T12-00-00",
+        uuid,
+        "parent-only needle",
+        Some("test-provider"),
+    )?;
+    let contents = fs::read_to_string(&path)?;
+    let mut lines = contents.lines();
+    let mut header: serde_json::Value = serde_json::from_str(lines.next().expect("header"))?;
+    header["payload"]["subagent_history_start_ordinal"] = 3.into();
+    let copied = lines.next().expect("copied message");
+    let mut local: serde_json::Value = serde_json::from_str(copied)?;
+    local["ordinal"] = 3.into();
+    local["payload"]["content"][0]["text"] = "child needle".into();
+    let completion = lines.next().expect("copied completion");
+    fs::write(
+        &path,
+        format!("{header}\n{copied}\n{completion}\n{local}\n"),
+    )?;
+    let mut metadata =
+        codex_state::ThreadMetadataBuilder::new(thread_id, path, Utc::now(), SessionSource::Cli)
+            .build("test-provider");
+    metadata.first_user_message = Some("child needle".to_owned());
+    db.upsert_thread(&metadata).await?;
+    let store = LocalThreadStore::new(config, Some(db));
+    for (term, expected) in [("parent-only", vec![]), ("needle", vec!["child needle"])] {
+        let page = store
+            .search_threads(SearchThreadsParams {
+                account: None,
+                page_size: 10,
+                cursor: None,
+                sort_key: ThreadSortKey::CreatedAt,
+                sort_direction: SortDirection::Desc,
+                allowed_sources: vec![SessionSource::Cli],
+                archived: false,
+                search_term: term.to_owned(),
+            })
+            .await?;
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.snippet.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn search_uses_only_the_selected_edits_retained_prefix()
 -> Result<(), Box<dyn std::error::Error>> {
     let home = TempDir::new()?;

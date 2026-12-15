@@ -209,6 +209,42 @@ async fn find_thread_meta_by_name_str_ignores_historical_name_after_rename() -> 
 }
 
 #[tokio::test]
+async fn same_name_ranks_active_part_over_birth_mtime() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let day = home.path().join("sessions/2024/01/01");
+    let id = ThreadId::new();
+    let other = ThreadId::new();
+    let branch = day.join(format!("{id}/{id}/{id}"));
+    let parts = branch.join("parts");
+    std::fs::create_dir_all(&parts)?;
+    let birth = branch.join(format!("rollout-2024-01-01T00-00-00-{id}.jsonl"));
+    let monolith = day.join(format!("rollout-2024-01-01T00-00-01-{other}.jsonl"));
+    write_rollout_with_metadata(&birth, id)?;
+    write_rollout_with_metadata(&monolith, other)?;
+    let bytes = std::fs::metadata(&birth)?.len();
+    std::fs::write(
+        parts.join("head.json"),
+        format!(
+            r#"{{"number":1,"byte_start":{bytes},"line_start":1,"ordinal_start":1,"window_id":"w"}}"#
+        ),
+    )?;
+    let tail = parts.join("1.jsonl");
+    std::fs::File::create(&tail)?;
+    for (path, seconds) in [(&birth, 100), (&monolith, 200), (&tail, 300)] {
+        std::fs::OpenOptions::new()
+            .append(true)
+            .open(path)?
+            .set_modified(std::time::UNIX_EPOCH + Duration::from_secs(seconds))?;
+    }
+    for thread in [id, other] {
+        append_thread_name(home.path(), thread, "same").await?;
+    }
+    let found = find_thread_meta_by_name_str(home.path(), "same", None).await?;
+    assert_eq!(found.map(|(path, _)| path), Some(birth));
+    Ok(())
+}
+
+#[tokio::test]
 async fn find_thread_meta_candidates_filter_metadata_before_ranking() -> std::io::Result<()> {
     let temp = TempDir::new()?;
     let index_path = session_index_path(temp.path());

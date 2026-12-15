@@ -1,10 +1,12 @@
 use std::collections::HashMap;
 
 use codex_install_context::InstallContext;
+use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
+use codex_rollout::RolloutCollection;
 use codex_rollout::RolloutConfig;
+use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::first_rollout_range_match_snippet;
 use codex_rollout::parse_cursor;
-use codex_rollout::rollout_search_path;
 use codex_rollout::search_rollout_matches;
 use codex_rollout::thread_id_from_rollout_path;
 
@@ -108,13 +110,22 @@ pub(super) async fn search_threads(
         use_state_db_only: state_db.is_some(),
     };
     // Merge-safety anchor: an edit keeps the thread owner but selects a new rollout; old hits are candidates only for that owner's admitted prefixes.
+    let collection = RolloutCollection::resolve(
+        store.config.codex_home.as_path(),
+        if params.archived {
+            ARCHIVED_SESSIONS_SUBDIR
+        } else {
+            SESSIONS_SUBDIR
+        },
+    )
+    .map_err(search_read_error)?;
     let mut remaining_rollouts = HashMap::new();
     for (path, hits) in matching_rollouts {
         if let Some(owner) = thread_id_from_rollout_path(&path) {
             remaining_rollouts
                 .entry(owner)
                 .or_insert_with(HashMap::new)
-                .insert(rollout_search_path(&path), hits);
+                .insert(collection.rollout_key(&path), hits);
         }
     }
 
@@ -160,7 +171,8 @@ pub(super) async fn search_threads(
                 .await?;
             let mut snippet = None;
             for segment in lineage.segments() {
-                let Some(hits) = candidates.get(&rollout_search_path(&segment.rollout_path)) else {
+                let Some(hits) = candidates.get(&collection.rollout_key(&segment.rollout_path))
+                else {
                     continue;
                 };
                 snippet = first_rollout_range_match_snippet(

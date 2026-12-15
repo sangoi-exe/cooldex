@@ -18,6 +18,7 @@ use super::super::source_item_type;
 use super::super::thread_history_error;
 use super::stored_updated_at_ordinal;
 use crate::ThreadStoreResult;
+use crate::local::rollout_lineage::AncestorReads;
 use crate::local::rollout_lineage::RolloutLineageSegment;
 
 pub(in crate::local::thread_history) struct HydratedRow {
@@ -26,6 +27,7 @@ pub(in crate::local::thread_history) struct HydratedRow {
 }
 
 pub(in crate::local::thread_history) async fn hydrate(
+    reads: &AncestorReads,
     segment: &RolloutLineageSegment,
     rows: Vec<SqliteRow>,
     selected: usize,
@@ -48,14 +50,20 @@ pub(in crate::local::thread_history) async fn hydrate(
         return Ok(rows);
     }
     let segment = segment.clone();
+    let reads = reads.clone();
     let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
     let result = tokio::task::spawn_blocking(move || {
-        let mut source =
-            codex_rollout::open_rollout_seekable_reader(&segment.rollout_path, || stop.is_closed())
-                .map_err(thread_history_error)?;
+        let mut source = reads
+            .open(&segment.rollout_path, || stop.is_closed())
+            .map_err(thread_history_error)?;
         for index in pending {
             let entry = &mut rows[index];
-            entry.payload = Some(Box::new(read_payload(&mut source, &segment, &entry.row)?));
+            entry.payload = Some(Box::new(read_payload(
+                &mut source,
+                &reads,
+                &segment,
+                &entry.row,
+            )?));
         }
         Ok(rows)
     })
@@ -67,6 +75,7 @@ pub(in crate::local::thread_history) async fn hydrate(
 
 fn read_payload(
     source: &mut (impl Read + Seek),
+    reads: &AncestorReads,
     segment: &RolloutLineageSegment,
     row: &SqliteRow,
 ) -> ThreadStoreResult<ThreadItemPayload> {
@@ -83,11 +92,13 @@ fn read_payload(
     }
     source
         .seek(SeekFrom::Start(span.byte_start))
+        .inspect_err(|_| reads.record_failure(&segment.rollout_path))
         .map_err(thread_history_error)?;
     let length = span.byte_end - span.byte_start;
     let mut record = Vec::new();
     let read = BufReader::new(source.take(length))
         .read_until(b'\n', &mut record)
+        .inspect_err(|_| reads.record_failure(&segment.rollout_path))
         .map_err(thread_history_error)?;
     if read as u64 != length || !record.ends_with(b"\n") {
         return Err(thread_history_error(

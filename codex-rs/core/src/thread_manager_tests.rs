@@ -35,6 +35,8 @@ use codex_protocol::capabilities::CapabilityRootLocation;
 use codex_protocol::capabilities::SelectedCapabilityRoot;
 use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErrKind;
+use codex_protocol::items::TurnItem;
+use codex_protocol::items::UserMessageItem;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::mcp::MCP_APP_UI_EXTENSION_ID;
 use codex_protocol::mcp::OPENAI_FORM_EXTENSION_ID;
@@ -48,6 +50,7 @@ use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::InternalSessionSource;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
@@ -3156,10 +3159,17 @@ async fn metadata_update_without_result_reads_only_when_the_caller_needs_the_thr
 
     started
         .thread
-        .append_rollout_items(&[RolloutItem::EventMsg(EventMsg::UserMessage(
-            UserMessageEvent {
-                message: "completion-only metadata".to_string(),
-                ..Default::default()
+        .append_rollout_items(&[RolloutItem::EventMsg(EventMsg::ItemCompleted(
+            ItemCompletedEvent {
+                thread_id: started.thread_id,
+                turn_id: "metadata-turn".to_string(),
+                item: TurnItem::UserMessage(UserMessageItem::new(&[UserInput::Text {
+                    text: "completion-only metadata".to_string(),
+                    text_elements: Vec::new(),
+                }])),
+                content_token_count: None,
+                started_at_ms: None,
+                completed_at_ms: 0,
             },
         ))])
         .await

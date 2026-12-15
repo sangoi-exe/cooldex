@@ -241,6 +241,14 @@ async fn managed_shutdown_skips_nonpersistent_threads_and_tolerates_save_failure
         codex_protocol::protocol::SessionSource::Cli
     };
     let stored = if matches!(scenario, SnapshotScenario::Parented) {
+        let root_thread_id = app_test_support::create_fake_rollout(
+            home.path(),
+            "2026-09-01T11-00-00",
+            "2026-09-01T11:00:00Z",
+            "Root thread",
+            Some("mock_provider"),
+            /*git_info*/ None,
+        )?;
         app_test_support::create_fake_parented_rollout_with_source(
             home.path(),
             "2026-09-01T12-00-00",
@@ -249,7 +257,7 @@ async fn managed_shutdown_skips_nonpersistent_threads_and_tolerates_save_failure
             Some("mock_provider"),
             /*git_info*/ None,
             source,
-            codex_protocol::SessionId::new(),
+            codex_protocol::SessionId::from_string(&root_thread_id)?,
             codex_protocol::ThreadId::new(),
         )?
     } else {

@@ -45,6 +45,8 @@ use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
 use codex_app_server_protocol::ThreadSearchOccurrencesParams;
 use codex_app_server_protocol::ThreadSearchOccurrencesResponse;
+use codex_app_server_protocol::ThreadSetNameParams;
+use codex_app_server_protocol::ThreadSetNameResponse;
 use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
@@ -84,7 +86,6 @@ use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::append_rollout_item_to_path;
-use codex_rollout::append_thread_name;
 use codex_rollout::read_session_meta_line;
 use codex_state::StateRuntime;
 use codex_utils_absolute_path::test_support::PathExt;
@@ -1272,7 +1273,7 @@ async fn thread_fork_defers_inherited_active_goal_until_next_turn() -> Result<()
 }
 
 #[tokio::test]
-async fn thread_fork_inherits_explicit_source_name_from_session_index() -> Result<()> {
+async fn thread_fork_inherits_explicit_source_name() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
@@ -1285,15 +1286,22 @@ async fn thread_fork_inherits_explicit_source_name_from_session_index() -> Resul
         Some("mock_provider"),
         /*git_info*/ None,
     )?;
-    let source_thread_id = ThreadId::from_string(&conversation_id)?;
     let source_name = "Renamed parent thread";
-    append_thread_name(codex_home.path(), source_thread_id, source_name).await?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
         .build_initialized()
         .await?;
+
+    let name_id = mcp
+        .send_thread_set_name_request(ThreadSetNameParams {
+            thread_id: conversation_id.clone(),
+            name: source_name.to_string(),
+        })
+        .await?;
+    let _: ThreadSetNameResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(name_id)).await??;
 
     let fork_id = mcp
         .send_thread_fork_request(ThreadForkParams {

@@ -363,14 +363,14 @@ async fn duplicate_named_resume_renders_error_without_replacing_current_session(
         .await
         .map_err(std::io::Error::other)?;
     let mut thread_ids = Vec::new();
-    for _ in 0..2 {
+    for preview in ["first preview", "second preview"] {
         let filename_ts = "2025-02-01T10-00-00";
         let timestamp = "2025-02-01T10:00:00Z";
         let thread_id = app_test_support::create_fake_rollout(
             app.config.codex_home.as_path(),
             filename_ts,
             timestamp,
-            &label,
+            preview,
             Some(&app.config.model_provider_id),
             /*git_info*/ None,
         )
@@ -391,9 +391,9 @@ async fn duplicate_named_resume_renders_error_without_replacing_current_session(
             serde_json::from_value(serde_json::json!("cli"))?,
         )
         .build(&app.config.model_provider_id);
-        metadata.title = label.clone();
-        metadata.first_user_message = Some(label.clone());
-        metadata.preview = Some(label.clone());
+        metadata.name = Some(label.clone());
+        metadata.first_user_message = Some(preview.to_string());
+        metadata.preview = metadata.first_user_message.clone();
         runtime
             .upsert_thread(&metadata)
             .await
@@ -547,6 +547,33 @@ async fn handle_mcp_inventory_result_respects_origin_thread() {
     );
 
     assert_eq!(app.transcript_cells.len(), 1);
+}
+
+#[test]
+fn resume_hint_recognizes_compressed_birth_with_plain_tail() -> std::io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let id = ThreadId::new();
+    let branch = home
+        .path()
+        .join(format!("sessions/2026/02/01/{id}/{id}/{id}"));
+    let anchor = branch.join(format!("rollout-2026-02-01T10-00-00-{id}.jsonl"));
+    let parts = branch.join("parts");
+    std::fs::create_dir_all(&parts)?;
+    std::fs::write(parts.join("1.jsonl"), b"1\n")?;
+    std::fs::write(
+        parts.join("head.json"),
+        r#"{"number":1,"byte_start":2,"line_start":1,"ordinal_start":1,"window_id":"w"}"#,
+    )?;
+    assert!(!rollout_path_is_resumable(&anchor));
+    let compressed = anchor.with_extension("jsonl.zst");
+    // A single raw Zstandard block containing "0\n".
+    std::fs::write(&compressed, b"\x28\xb5\x2f\xfd\x20\x02\x11\x00\x000\n")?;
+    let hint = resumable_thread(Some(id), None, Some(&anchor));
+    assert_eq!(hint.map(|thread| thread.thread_id), Some(id));
+    assert!(!anchor.exists());
+    std::fs::write(&anchor, b"")?;
+    assert!(!rollout_path_is_resumable(&anchor));
+    Ok(())
 }
 
 #[test]

@@ -1315,6 +1315,7 @@ impl ThreadRequestProcessor {
             daybreak_enabled,
             environments,
         } = params;
+        // Merge-safety anchor: historyMode requests paging capability, not a storage mode.
         if history_mode.is_some() && !self.thread_store.supports_paginated_history_lists() {
             return Err(invalid_request(
                 "paginated threads require thread/turns/list and thread/items/list support",
@@ -4755,14 +4756,24 @@ impl ThreadRequestProcessor {
             let active_path = existing_thread_rollout_path
                 .as_ref()
                 .or(source_thread.rollout_path.as_ref());
-            if let (Some(requested_path), Some(active_path)) = (params.path.as_ref(), active_path)
-                && !path_utils::paths_match_after_normalization(requested_path, active_path)
-            {
-                return Err(invalid_request(format!(
-                    "cannot resume running thread {existing_thread_id} with stale path: requested `{}`, active `{}`",
-                    requested_path.display(),
-                    active_path.display()
-                )));
+            if let (Some(requested_path), Some(active_path)) = (params.path.as_ref(), active_path) {
+                let matches = match self
+                    .thread_store
+                    .as_any()
+                    .downcast_ref::<LocalThreadStore>()
+                {
+                    Some(store) => store.resume_paths_match(requested_path, active_path).await,
+                    None => {
+                        path_utils::paths_match_after_normalization(requested_path, active_path)
+                    }
+                };
+                if !matches {
+                    return Err(invalid_request(format!(
+                        "cannot resume running thread {existing_thread_id} with stale path: requested `{}`, active `{}`",
+                        requested_path.display(),
+                        active_path.display()
+                    )));
+                }
             }
             permit.check_id(existing_thread_id)?;
             permit.check_id(source_thread.thread_id)?;
@@ -5128,11 +5139,14 @@ impl ThreadRequestProcessor {
         {
             return None;
         }
-        let sessions = self.config.codex_home.join(codex_rollout::SESSIONS_SUBDIR);
-        let target = tokio::fs::canonicalize(&sessions).await.ok()?;
+        let sessions = codex_rollout::RolloutCollection::resolve(
+            &self.config.codex_home,
+            codex_rollout::SESSIONS_SUBDIR,
+        )
+        .ok()?;
         let layout = |path: &Path| {
-            let relative = path.strip_prefix(&target).ok()?;
-            codex_rollout::managed_rollout_layout(&sessions, &sessions.join(relative))
+            codex_rollout::managed_rollout_layout(&sessions.configured, path)
+                .or_else(|| sessions.layout(path))
         };
         (layout(previous) == Some(ManagedRolloutLayout::Monolith)
             && layout(&current) == Some(ManagedRolloutLayout::Family))
@@ -5167,7 +5181,7 @@ impl ThreadRequestProcessor {
             self.thread_store.read_thread(params).await
         };
 
-        let stored_thread = result.map_err(thread_store_resume_read_error)?;
+        let mut stored_thread = result.map_err(thread_store_resume_read_error)?;
         if let Some(requested_path) = path {
             let current_thread = self
                 .thread_store
@@ -5178,18 +5192,30 @@ impl ThreadRequestProcessor {
                 })
                 .await
                 .map_err(thread_store_resume_read_error)?;
-            if let Some(current_path) = current_thread.rollout_path.as_ref()
-                && !path_utils::paths_match_after_normalization(
-                    codex_rollout::plain_rollout_path(requested_path).as_path(),
-                    codex_rollout::plain_rollout_path(current_path).as_path(),
-                )
-            {
-                return Err(invalid_request(format!(
-                    "cannot resume paginated thread {} with stale path: requested {}, current {}; omit path and resume by thread id",
-                    stored_thread.thread_id,
-                    requested_path.display(),
-                    current_path.display()
-                )));
+            if let Some(current_path) = current_thread.rollout_path.as_ref() {
+                let local = self
+                    .thread_store
+                    .as_any()
+                    .downcast_ref::<LocalThreadStore>();
+                let matches = match local {
+                    Some(store) => store.resume_paths_match(requested_path, current_path).await,
+                    None => path_utils::paths_match_after_normalization(
+                        codex_rollout::plain_rollout_path(requested_path),
+                        codex_rollout::plain_rollout_path(current_path),
+                    ),
+                };
+                if !matches {
+                    return Err(invalid_request(format!(
+                        "cannot resume paginated thread {} with stale path: requested {}, current {}; omit path and resume by thread id",
+                        stored_thread.thread_id,
+                        requested_path.display(),
+                        current_path.display()
+                    )));
+                }
+                // Merge-safety anchor: keep the verified catalog spelling for the writer's managed-root checks.
+                if local.is_some() && stored_thread.archived_at.is_none() {
+                    stored_thread = current_thread;
+                }
             }
         }
         if stored_thread.archived_at.is_some() {

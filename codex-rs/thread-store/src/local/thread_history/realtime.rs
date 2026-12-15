@@ -7,6 +7,7 @@ use serde::Serialize;
 use sqlx::Row;
 
 use super::super::LocalThreadStore;
+use super::super::rollout_lineage::RolloutLineage;
 use super::read::hydration::hydrate;
 use super::read::validate_thread_for_paginated_reads;
 use super::segment_paging::validate_page_size;
@@ -54,7 +55,18 @@ pub(in crate::local) async fn list_timeline(
     .await?;
     validate_page_size(params.page_size)?;
 
-    let lineage = store.projected_history_lineage(params.thread_id).await?;
+    store
+        .read_projected_history(params.thread_id, |lineage| {
+            timeline_page(store, &params, lineage)
+        })
+        .await
+}
+
+async fn timeline_page(
+    store: &LocalThreadStore,
+    params: &ListTimelineParams,
+    lineage: RolloutLineage,
+) -> ThreadStoreResult<TimelinePage> {
     let pool = store.thread_history_db().await?;
     let cursor = params
         .cursor
@@ -158,7 +170,7 @@ LIMIT ?7
         // Merge-safety anchor: only ordinary timeline entries carry spans; pagination uses creation order, not the source update.
         has_more = segment_rows.len() == remaining;
         segment_rows.truncate(remaining - 1);
-        for entry in hydrate(segment, segment_rows, remaining - 1).await? {
+        for entry in hydrate(&lineage.reads, segment, segment_rows, remaining - 1).await? {
             let row = entry.row;
             let position = u64::try_from(row.try_get::<i64, _>("rollout_ordinal")?)
                 .map_err(thread_history_error)?;

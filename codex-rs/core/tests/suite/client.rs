@@ -60,6 +60,7 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use core_test_support::TestCodexResponsesRequestKind;
@@ -92,6 +93,7 @@ use pretty_assertions::assert_eq;
 use serde_json::json;
 use std::io::Write;
 use std::num::NonZeroU64;
+use std::path::PathBuf;
 use std::sync::Arc;
 use tempfile::TempDir;
 use uuid::Uuid;
@@ -256,8 +258,42 @@ async fn responses_request_uses_implicit_default_tier_for_bedrock() -> anyhow::R
     Ok(())
 }
 
-fn rollout_response_item(item: ResponseItem) -> RolloutItem {
-    RolloutItem::ResponseItem(item.into())
+fn write_resume_rollout(
+    home: &TempDir,
+    items: impl IntoIterator<Item = ResponseItem>,
+) -> anyhow::Result<PathBuf> {
+    let thread_id = ThreadId::default();
+    let sessions = home.path().join("sessions/2024/01/01");
+    std::fs::create_dir_all(&sessions)?;
+    let path = sessions.join(format!("rollout-2024-01-01T00-00-00-{thread_id}.jsonl"));
+    let mut file = std::fs::File::create(&path)?;
+    let meta = RolloutItem::SessionMeta(Box::new(SessionMetaLine {
+        meta: SessionMeta {
+            session_id: thread_id.into(),
+            id: thread_id,
+            timestamp: "2024-01-01T00:00:00Z".to_string(),
+            cwd: home.path().to_path_buf(),
+            originator: "test_originator".to_string(),
+            cli_version: "test_version".to_string(),
+            source: SessionSource::Cli,
+            model_provider: Some("test-provider".to_string()),
+            history_mode: ThreadHistoryMode::Paginated,
+            ..Default::default()
+        },
+        git: None,
+    }));
+    let responses = items
+        .into_iter()
+        .map(|item| RolloutItem::ResponseItem(item.into()));
+    for (ordinal, item) in (0_u64..).zip(std::iter::once(meta).chain(responses)) {
+        let line = RolloutLine {
+            timestamp: format!("2024-01-01T00:00:{ordinal:02}.000Z"),
+            ordinal: Some(ordinal),
+            item,
+        };
+        writeln!(file, "{}", serde_json::to_string(&line)?)?;
+    }
+    Ok(path)
 }
 
 fn test_turn_responses_metadata(
@@ -672,48 +708,21 @@ async fn response_item_ids_persist_across_resume_and_preserve_server_ids() -> an
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn synthetic_call_output_id_is_stable_across_resumes() -> anyhow::Result<()> {
     let function_call_id = "missing-output-call";
-    let thread_id = ThreadId::default();
-    let rollout = vec![
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:00.000Z".to_string(),
-            ordinal: None,
-            item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
-                meta: SessionMeta {
-                    session_id: thread_id.into(),
-                    id: thread_id,
-                    parent_thread_id: None,
-                    timestamp: "2024-01-01T00:00:00Z".to_string(),
-                    cwd: ".".into(),
-                    originator: "test_originator".to_string(),
-                    cli_version: "test_version".to_string(),
-                    model_provider: Some("test-provider".to_string()),
-                    ..Default::default()
-                },
-                git: None,
-            })),
-        },
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:01.000Z".to_string(),
-            ordinal: None,
-            item: rollout_response_item(ResponseItem::FunctionCall {
-                status: None,
-                encrypted_content: None,
-                id: Some(ResponseItemId::with_suffix("fc", "existing")),
-                name: "do_it".to_string(),
-                namespace: None,
-                arguments: "{}".to_string(),
-                call_id: function_call_id.to_string(),
-                encrypted_function_args: None,
-                internal_chat_message_metadata_passthrough: None,
-            }),
-        },
-    ];
-    let tmpdir = TempDir::new()?;
-    let session_path = tmpdir.path().join("normalized-call-output-item-id.jsonl");
-    let mut file = std::fs::File::create(&session_path)?;
-    for line in rollout {
-        writeln!(file, "{}", serde_json::to_string(&line)?)?;
-    }
+    let codex_home = Arc::new(TempDir::new()?);
+    let session_path = write_resume_rollout(
+        &codex_home,
+        [ResponseItem::FunctionCall {
+            status: None,
+            encrypted_content: None,
+            id: Some(ResponseItemId::with_suffix("fc", "existing")),
+            name: "do_it".to_string(),
+            namespace: None,
+            arguments: "{}".to_string(),
+            call_id: function_call_id.to_string(),
+            encrypted_function_args: None,
+            internal_chat_message_metadata_passthrough: None,
+        }],
+    )?;
 
     let server = MockServer::start().await;
     let response_mock = mount_sse_sequence(
@@ -724,12 +733,12 @@ async fn synthetic_call_output_id_is_stable_across_resumes() -> anyhow::Result<(
         ],
     )
     .await;
-    let codex_home = Arc::new(TempDir::new()?);
     let mut builder = test_codex();
     let first = builder
-        .resume(&server, Arc::clone(&codex_home), session_path.clone())
+        .resume(&server, Arc::clone(&codex_home), session_path)
         .await?;
 
+    let session_path = first.codex.rollout_path().expect("resumed rollout path");
     first.submit_turn("first resume").await?;
     first.codex.submit(Op::Shutdown).await?;
     wait_for_event(&first.codex, |event| {
@@ -1022,31 +1031,6 @@ fn non_zero_u64(value: u64) -> NonZeroU64 {
 async fn resume_sends_prior_items() {
     skip_if_no_network!();
 
-    // Create a fake rollout session file with prior user + system + assistant messages.
-    let tmpdir = TempDir::new().unwrap();
-    let session_path = tmpdir.path().join("resume-session.jsonl");
-    let mut f = std::fs::File::create(&session_path).unwrap();
-    let convo_id = Uuid::new_v4();
-    writeln!(
-        f,
-        "{}",
-        json!({
-            "timestamp": "2024-01-01T00:00:00.000Z",
-            "type": "session_meta",
-            "payload": {
-                "session_id": convo_id,
-                "id": convo_id,
-                "timestamp": "2024-01-01T00:00:00Z",
-                "instructions": "be nice",
-                "cwd": ".",
-                "originator": "test_originator",
-                "cli_version": "test_version",
-                "model_provider": "test-provider"
-            }
-        })
-    )
-    .unwrap();
-
     // Prior item: user message (should be delivered)
     let prior_user = codex_protocol::models::ResponseItem::Message {
         status: None,
@@ -1059,17 +1043,6 @@ async fn resume_sends_prior_items() {
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     };
-    let prior_user_json = serde_json::to_value(&prior_user).unwrap();
-    writeln!(
-        f,
-        "{}",
-        json!({
-            "timestamp": "2024-01-01T00:00:01.000Z",
-            "type": "response_item",
-            "payload": prior_user_json
-        })
-    )
-    .unwrap();
 
     // Prior item: system message (excluded from API history)
     let prior_system = codex_protocol::models::ResponseItem::Message {
@@ -1085,17 +1058,6 @@ async fn resume_sends_prior_items() {
         phase: None,
         internal_chat_message_metadata_passthrough: None,
     };
-    let prior_system_json = serde_json::to_value(&prior_system).unwrap();
-    writeln!(
-        f,
-        "{}",
-        json!({
-            "timestamp": "2024-01-01T00:00:02.000Z",
-            "type": "response_item",
-            "payload": prior_system_json
-        })
-    )
-    .unwrap();
 
     // Prior item: assistant message
     let prior_item = codex_protocol::models::ResponseItem::Message {
@@ -1111,18 +1073,6 @@ async fn resume_sends_prior_items() {
         phase: Some(MessagePhase::Commentary),
         internal_chat_message_metadata_passthrough: None,
     };
-    let prior_item_json = serde_json::to_value(&prior_item).unwrap();
-    writeln!(
-        f,
-        "{}",
-        json!({
-            "timestamp": "2024-01-01T00:00:03.000Z",
-            "type": "response_item",
-            "payload": prior_item_json
-        })
-    )
-    .unwrap();
-    drop(f);
 
     // Mock server that will receive the resumed request
     let server = MockServer::start().await;
@@ -1132,15 +1082,16 @@ async fn resume_sends_prior_items() {
     )
     .await;
 
-    // Configure Codex to resume from our file
     let codex_home = Arc::new(TempDir::new().unwrap());
+    let session_path =
+        write_resume_rollout(&codex_home, [prior_user, prior_system, prior_item]).unwrap();
     let mut builder = test_codex()
         .with_home(codex_home.clone())
         .with_pre_build_hook(|home| {
             std::fs::write(home.join("AGENTS.md"), "be nice").expect("write global instructions");
         });
     let test = builder
-        .resume(&server, codex_home, session_path.clone())
+        .resume(&server, codex_home, session_path)
         .await
         .expect("resume conversation");
     let codex = test.codex.clone();
@@ -1241,46 +1192,19 @@ async fn resume_replays_legacy_js_repl_image_rollout_shapes() {
         internal_chat_message_metadata_passthrough: None,
     };
     let legacy_image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
-    let thread_id = ThreadId::default();
-    let rollout = vec![
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:00.000Z".to_string(),
-            ordinal: None,
-            item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
-                meta: SessionMeta {
-                    session_id: thread_id.into(),
-                    id: thread_id,
-                    parent_thread_id: None,
-                    timestamp: "2024-01-01T00:00:00Z".to_string(),
-                    cwd: ".".into(),
-                    originator: "test_originator".to_string(),
-                    cli_version: "test_version".to_string(),
-                    model_provider: Some("test-provider".to_string()),
-                    ..Default::default()
-                },
-                git: None,
-            })),
-        },
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:01.000Z".to_string(),
-            ordinal: None,
-            item: rollout_response_item(legacy_custom_tool_call),
-        },
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:02.000Z".to_string(),
-            ordinal: None,
-            item: rollout_response_item(ResponseItem::CustomToolCallOutput {
+    let codex_home = Arc::new(TempDir::new().unwrap());
+    let session_path = write_resume_rollout(
+        &codex_home,
+        [
+            legacy_custom_tool_call,
+            ResponseItem::CustomToolCallOutput {
                 id: None,
                 call_id: "legacy-js-call".to_string(),
                 name: None,
                 output: FunctionCallOutputPayload::from_text("legacy js_repl stdout".to_string()),
                 internal_chat_message_metadata_passthrough: None,
-            }),
-        },
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:03.000Z".to_string(),
-            ordinal: None,
-            item: rollout_response_item(ResponseItem::Message {
+            },
+            ResponseItem::Message {
                 status: None,
                 encrypted_content: None,
                 id: None,
@@ -1293,18 +1217,10 @@ async fn resume_replays_legacy_js_repl_image_rollout_shapes() {
                 }],
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
-            }),
-        },
-    ];
-
-    let tmpdir = TempDir::new().unwrap();
-    let session_path = tmpdir
-        .path()
-        .join("resume-legacy-js-repl-image-rollout.jsonl");
-    let mut f = std::fs::File::create(&session_path).unwrap();
-    for line in rollout {
-        writeln!(f, "{}", serde_json::to_string(&line).unwrap()).unwrap();
-    }
+            },
+        ],
+    )
+    .unwrap();
 
     let server = MockServer::start().await;
     let resp_mock = mount_sse_once(
@@ -1312,11 +1228,9 @@ async fn resume_replays_legacy_js_repl_image_rollout_shapes() {
         sse(vec![ev_response_created("resp1"), ev_completed("resp1")]),
     )
     .await;
-
-    let codex_home = Arc::new(TempDir::new().unwrap());
     let mut builder = test_codex().with_model("gpt-5.4");
     let test = builder
-        .resume(&server, codex_home, session_path.clone())
+        .resume(&server, codex_home, session_path)
         .await
         .expect("resume conversation");
     test.submit_turn("after resume").await.unwrap();
@@ -1385,30 +1299,11 @@ async fn resume_replays_image_tool_outputs_with_detail() {
     let image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
     let function_call_id = "view-image-call";
     let custom_call_id = "js-repl-call";
-    let thread_id = ThreadId::default();
-    let rollout = vec![
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:00.000Z".to_string(),
-            ordinal: None,
-            item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
-                meta: SessionMeta {
-                    session_id: thread_id.into(),
-                    id: thread_id,
-                    parent_thread_id: None,
-                    timestamp: "2024-01-01T00:00:00Z".to_string(),
-                    cwd: ".".into(),
-                    originator: "test_originator".to_string(),
-                    cli_version: "test_version".to_string(),
-                    model_provider: Some("test-provider".to_string()),
-                    ..Default::default()
-                },
-                git: None,
-            })),
-        },
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:01.000Z".to_string(),
-            ordinal: None,
-            item: rollout_response_item(ResponseItem::FunctionCall {
+    let codex_home = Arc::new(TempDir::new().unwrap());
+    let session_path = write_resume_rollout(
+        &codex_home,
+        [
+            ResponseItem::FunctionCall {
                 status: None,
                 encrypted_content: None,
                 id: None,
@@ -1418,12 +1313,8 @@ async fn resume_replays_image_tool_outputs_with_detail() {
                 call_id: function_call_id.to_string(),
                 encrypted_function_args: None,
                 internal_chat_message_metadata_passthrough: None,
-            }),
-        },
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:01.500Z".to_string(),
-            ordinal: None,
-            item: rollout_response_item(ResponseItem::FunctionCallOutput {
+            },
+            ResponseItem::FunctionCallOutput {
                 id: None,
                 call_id: Some(function_call_id.to_string()),
                 name: None,
@@ -1437,12 +1328,8 @@ async fn resume_replays_image_tool_outputs_with_detail() {
                     },
                 ]),
                 internal_chat_message_metadata_passthrough: None,
-            }),
-        },
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:02.000Z".to_string(),
-            ordinal: None,
-            item: rollout_response_item(ResponseItem::CustomToolCall {
+            },
+            ResponseItem::CustomToolCall {
                 encrypted_content: None,
                 id: None,
                 status: Some("completed".to_string()),
@@ -1451,12 +1338,8 @@ async fn resume_replays_image_tool_outputs_with_detail() {
                 namespace: None,
                 input: "console.log('image flow')".to_string(),
                 internal_chat_message_metadata_passthrough: None,
-            }),
-        },
-        RolloutLine {
-            timestamp: "2024-01-01T00:00:02.500Z".to_string(),
-            ordinal: None,
-            item: rollout_response_item(ResponseItem::CustomToolCallOutput {
+            },
+            ResponseItem::CustomToolCallOutput {
                 id: None,
                 call_id: custom_call_id.to_string(),
                 name: None,
@@ -1469,18 +1352,10 @@ async fn resume_replays_image_tool_outputs_with_detail() {
                     },
                 ]),
                 internal_chat_message_metadata_passthrough: None,
-            }),
-        },
-    ];
-
-    let tmpdir = TempDir::new().unwrap();
-    let session_path = tmpdir
-        .path()
-        .join("resume-image-tool-outputs-with-detail.jsonl");
-    let mut file = std::fs::File::create(&session_path).unwrap();
-    for line in rollout {
-        writeln!(file, "{}", serde_json::to_string(&line).unwrap()).unwrap();
-    }
+            },
+        ],
+    )
+    .unwrap();
 
     let server = MockServer::start().await;
     let resp_mock = mount_sse_once(
@@ -1488,11 +1363,9 @@ async fn resume_replays_image_tool_outputs_with_detail() {
         sse(vec![ev_response_created("resp1"), ev_completed("resp1")]),
     )
     .await;
-
-    let codex_home = Arc::new(TempDir::new().unwrap());
     let mut builder = test_codex().with_model("gpt-5.5");
     let test = builder
-        .resume(&server, codex_home, session_path.clone())
+        .resume(&server, codex_home, session_path)
         .await
         .expect("resume conversation");
     test.submit_turn("after resume").await.unwrap();

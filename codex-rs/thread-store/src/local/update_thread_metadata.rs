@@ -366,10 +366,12 @@ async fn apply_metadata_update(
                     })?;
             }
             if let Some(name) = patch.name.as_ref() {
-let updated = state_db.update_thread_name(thread_id,name.as_deref()).await
-                .map_err(|err| ThreadStoreError::Internal {
-                    message: format!("failed to set thread name: {err}"),
-                })?;
+                let updated = state_db
+                    .update_thread_name(thread_id, name.as_deref())
+                    .await
+                    .map_err(|err| ThreadStoreError::Internal {
+                        message: format!("failed to set thread name: {err}"),
+                    })?;
                 if !updated {
                     return Err(ThreadStoreError::Internal {
                         message: format!(

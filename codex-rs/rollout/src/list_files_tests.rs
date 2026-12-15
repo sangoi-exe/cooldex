@@ -74,7 +74,12 @@ async fn monolith_discovery_ignores_symlinked_files_and_directories() -> io::Res
     File::create(&outside)?;
     std::os::unix::fs::symlink(&outside, day.join(&name))?;
     std::os::unix::fs::symlink(home.path(), sessions.join("2025/01/02"))?;
-    assert!(collect_candidates(&sessions).await?.is_empty());
+    assert!(
+        collect_candidates(&sessions, ThreadSortKey::CreatedAt, None, MAX_SCAN_FILES)
+            .await?
+            .0
+            .is_empty()
+    );
     assert_eq!(
         crate::find_rollout_path_by_rollout_id(home.path(), id).await?,
         None
@@ -161,7 +166,7 @@ async fn dropping_scan_stops_directory_enumeration() -> anyhow::Result<()> {
                 let _ = started_tx.send(());
                 resume_rx.recv().expect("resume scan");
             }
-            Ok(false)
+            Ok(())
         });
         let _ = finished_tx.send(result.as_ref().err().map(io::Error::kind));
         result
@@ -174,6 +179,42 @@ async fn dropping_scan_stops_directory_enumeration() -> anyhow::Result<()> {
         (finished_rx.await?, visited.load(Ordering::SeqCst)),
         (Some(io::ErrorKind::Interrupted), 1),
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn capped_scan_counts_edits_beyond_the_page_and_advances_by_birth() -> io::Result<()> {
+    let home = TempDir::new()?;
+    let root = home.path().join("sessions");
+    let owner = Uuid::from_u128(1);
+    let second = Uuid::from_u128(2);
+    let first = Uuid::from_u128(3);
+    for (day, id) in [(4, owner), (3, first), (2, second), (1, owner)] {
+        let directory = root.join(format!("2025/01/0{day}"));
+        std::fs::create_dir_all(&directory)?;
+        let suffix = if day == 1 {
+            format!("_{second}")
+        } else {
+            String::new()
+        };
+        File::create(directory.join(format!(
+            "rollout-2025-01-0{day}T12-00-00-{id}{suffix}.jsonl"
+        )))?;
+    }
+    for key in [ThreadSortKey::CreatedAt, ThreadSortKey::UpdatedAt] {
+        let (page, scanned) = collect_candidates(&root, key, None, 2).await?;
+        assert_eq!(scanned, 2);
+        assert_eq!(page.len(), 2);
+        assert!(page.iter().any(|birth| birth.id == owner && !birth.unique));
+        assert!(page.iter().any(|birth| birth.id == first && birth.unique));
+    }
+    let anchor = AnchorState {
+        ts: time::macros::datetime!(2025-01-03 12:00 UTC),
+        id: Some(first),
+    };
+    let (page, _) = collect_candidates(&root, ThreadSortKey::CreatedAt, Some(anchor), 2).await?;
+    assert!(page.iter().any(|birth| birth.id == second && birth.unique));
+    assert!(page.iter().any(|birth| birth.id == owner && !birth.unique));
     Ok(())
 }
 
@@ -201,7 +242,8 @@ async fn candidates_use_active_mtime_and_only_discover_managed_birth_files() -> 
     File::create(parts.join("1.jsonl.zst"))?.set_modified(UNIX_EPOCH + Duration::from_secs(300))?;
     File::create(parts.join("2.jsonl"))?.set_modified(UNIX_EPOCH + Duration::from_secs(400))?;
 
-    let candidates = collect_candidates(&sessions).await?;
+    let (candidates, _) =
+        collect_candidates(&sessions, ThreadSortKey::UpdatedAt, None, MAX_SCAN_FILES).await?;
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].id, id);
     assert_eq!(candidates[0].path, path);

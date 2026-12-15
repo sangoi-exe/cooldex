@@ -125,7 +125,11 @@ impl LocalThreadStore {
         .await?;
         self.resolve_rollout_lineage_for_history_page(thread_id)
             .await?
-            .latest_paginated_compacted_checkpoint(self, source_frontier)
+            .read_with_fallback(self, |lineage| async move {
+                lineage
+                    .latest_paginated_compacted_checkpoint(self, source_frontier)
+                    .await
+            })
             .await
     }
 }
@@ -225,9 +229,13 @@ pub(in crate::local) async fn list_items(
         params.sort_direction = crate::SortDirection::Asc;
     }
     validate_page_size(params.page_size)?;
-    let lineage = store.projected_history_lineage(params.thread_id).await?;
     let pool = store.thread_history_db().await?;
-    let page = page_item_rows(pool, &lineage, &params).await?;
+    let params = &params;
+    let page = store
+        .read_projected_history(params.thread_id, |lineage| async move {
+            page_item_rows(pool, &lineage, params).await
+        })
+        .await?;
 
     Ok(ItemPage {
         items: page.rows.into_iter().map(|row| row.item).collect(),

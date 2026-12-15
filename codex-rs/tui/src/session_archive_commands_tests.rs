@@ -129,7 +129,7 @@ fn thread_metadata(
     config: &Config,
     thread_id: ThreadId,
     rollout_path: PathBuf,
-    name: &str,
+    name: Option<&str>,
     archived: bool,
 ) -> codex_state::ThreadMetadata {
     let created_at = DateTime::parse_from_rfc3339("2025-02-01T10:00:00Z")
@@ -144,7 +144,7 @@ fn thread_metadata(
     );
     builder.cwd = config.codex_home.join("project").to_path_buf();
     let mut metadata = builder.build(config.model_provider_id.as_str());
-    metadata.title = name.to_string();
+    metadata.name = name.map(str::to_owned);
     metadata.first_user_message = Some("preview text".to_string());
     metadata.preview = metadata.first_user_message.clone();
     metadata.archived_at = archived.then_some(created_at);
@@ -170,7 +170,7 @@ async fn archives_by_sqlite_name() -> color_eyre::Result<()> {
             &config,
             thread_id,
             rollout_path,
-            "saved-session",
+            Some("saved-session"),
             /*archived*/ false,
         ))
         .await
@@ -222,7 +222,7 @@ async fn unarchives_by_sqlite_name() -> color_eyre::Result<()> {
             &config,
             thread_id,
             rollout_path,
-            "saved-session",
+            Some("saved-session"),
             /*archived*/ true,
         ))
         .await
@@ -278,7 +278,7 @@ async fn delete_refuses_same_label_in_active_and_archived_sessions() -> color_ey
                 &config,
                 thread_id,
                 path.clone(),
-                "preview text",
+                None,
                 archived,
             ))
             .await
@@ -334,7 +334,7 @@ async fn refuses_action_with_stale_sqlite_collection() -> color_eyre::Result<()>
                 &config,
                 stale_id,
                 stale_rollout_path.clone(),
-                &format!("stale-{listed_archived}"),
+                Some(&format!("stale-{listed_archived}")),
                 listed_archived,
             ))
             .await
@@ -391,7 +391,7 @@ async fn trusts_sqlite_name_over_legacy_index_for_delete() -> color_eyre::Result
             &config,
             thread_id,
             rollout_path.clone(),
-            "new-session",
+            Some("new-session"),
             /*archived*/ false,
         ))
         .await
@@ -458,7 +458,7 @@ async fn queues_non_interactive_and_custom_sessions_by_server_label() -> color_e
         &config,
         thread_id,
         rollout_path,
-        "saved-session",
+        Some("saved-session"),
         /*archived*/ false,
     );
     metadata.source = "exec".to_string();
@@ -503,7 +503,7 @@ async fn queues_non_interactive_and_custom_sessions_by_server_label() -> color_e
         &config,
         custom_thread_id,
         custom_rollout_path,
-        "atlas-session",
+        Some("atlas-session"),
         /*archived*/ false,
     );
     custom_metadata.source = serde_json::to_string(&custom_source)?;
@@ -523,7 +523,7 @@ async fn queues_non_interactive_and_custom_sessions_by_server_label() -> color_e
     .await?;
     assert_eq!(resolved_custom_thread_id, custom_thread_id);
     runtime
-        .update_thread_title(custom_thread_id, "saved-session")
+        .update_thread_name(custom_thread_id, Some("saved-session"))
         .await
         .map_err(std::io::Error::other)?;
 

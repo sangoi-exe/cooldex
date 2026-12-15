@@ -779,6 +779,145 @@ async fn unreadable_ancestor_recovers_from_another_copy_of_the_same_rollout() {
     assert_archive_projected(projected).await;
 }
 
+#[tokio::test]
+async fn child_pages_retry_unreadable_ancestor_for_projection_and_hydration()
+-> Result<(), Box<dyn std::error::Error>> {
+    let temp = TempDir::new()?;
+    let home = temp.path().canonicalize()?;
+    let store = store_with_state(&home).await;
+    let root = ThreadId::new();
+    let child = ThreadId::new();
+    let active = write_rollout(&home, root, None, 1);
+    let header = fs::read_to_string(&active)?;
+    let call = RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+        thread_id: root,
+        turn_id: "turn".to_owned(),
+        item: TurnItem::McpToolCall(serde_json::from_value(serde_json::json!({
+            "id": "call", "server": "fixture", "tool": "inherited",
+            "arguments": {}, "status": "completed",
+        }))?),
+        content_token_count: None,
+        started_at_ms: Some(0),
+        completed_at_ms: 1,
+    }));
+    append_rollout_lines(
+        &active,
+        [
+            (1, turn_started("turn")),
+            (2, call),
+            (3, compacted("inherited")),
+        ],
+    );
+    let end = history_position(&active, root, 4);
+    append_rollout_lines(&active, [(4, compacted("excluded"))]);
+    let child_path = write_rollout(&home, child, Some(end), 1);
+    let metadata = codex_state::ThreadMetadataBuilder::new(
+        child,
+        child_path,
+        chrono::Utc::now(),
+        codex_protocol::protocol::SessionSource::Cli,
+    );
+    store
+        .state_db()
+        .await
+        .expect("state")
+        .upsert_thread(&metadata.build("test-provider"))
+        .await?;
+    let archived = create_branch(home.join("archived_sessions"), root, root)
+        .join(active.file_name().expect("filename"));
+    let contents = fs::read_to_string(&active)?;
+    write_unfinished_frame(&active.with_extension("jsonl.zst"), &header);
+    fs::remove_file(active)?;
+    let page = || {
+        store.list_items(crate::ListItemsParams {
+            thread_id: child,
+            history_window: None,
+            item_ids: None,
+            turn_id: None,
+            include_archived: false,
+            position: None,
+            page_size: 10,
+            sort_direction: crate::SortDirection::Asc,
+            sort_key: crate::ItemSortKey::CreatedAtOrdinal,
+            after_updated_at_ordinal: None,
+        })
+    };
+    let original = page().await.expect_err("missing alternative");
+    assert!(
+        original.to_string().contains("incomplete frame"),
+        "{original}"
+    );
+    fs::write(
+        &archived,
+        contents.replace(&root.to_string(), &child.to_string()),
+    )?;
+    assert_eq!(
+        page().await.expect_err("wrong owner").to_string(),
+        original.to_string()
+    );
+    fs::write(&archived, &contents)?;
+    let cold = page().await?;
+    assert_eq!(cold.items.len(), 1);
+    assert_eq!(
+        serde_json::from_slice::<serde_json::Value>(&cold.items[0].item_json)?["tool"],
+        "inherited"
+    );
+    assert_eq!(
+        super::super::thread_history::projection_state(&store, root)
+            .await?
+            .expect("projection")
+            .next_byte_offset,
+        end.end_byte_offset
+    );
+    fs::remove_file(&archived)?;
+    let inline = store
+        .list_turns(crate::ListTurnsParams {
+            thread_id: child,
+            history_window: None,
+            include_archived: false,
+            cursor: None,
+            page_size: 10,
+            sort_direction: crate::SortDirection::Asc,
+            items_view: crate::StoredTurnItemsView::NotLoaded,
+        })
+        .await?;
+    assert_eq!(inline.turns.len(), 1);
+    assert_eq!(inline.turns[0].turn_id, "turn");
+    assert!(
+        page()
+            .await
+            .expect_err("warm page still needs payload")
+            .to_string()
+            .contains("incomplete frame")
+    );
+    fs::write(&archived, contents)?;
+    assert_eq!(page().await?.items, cold.items);
+    assert_eq!(
+        store
+            .resolve_paginated_compacted_checkpoint(
+                child,
+                RolloutBytePosition {
+                    rollout_id: root,
+                    byte_offset: end.end_byte_offset,
+                }
+            )
+            .await?,
+        Some(checkpoint(&archived, root, 3))
+    );
+    let timeline = store
+        .list_timeline(crate::ListTimelineParams {
+            thread_id: child,
+            cursor: None,
+            page_size: 10,
+        })
+        .await?;
+    assert!(timeline.items.iter().any(|entry| matches!(entry,
+        codex_app_server_protocol::ThreadTimelineEntry::Item { item, .. }
+        if matches!(&item.payload, codex_app_server_protocol::ThreadItemPayload::McpToolCall { tool, .. } if tool == "inherited")
+    )));
+    Ok(())
+}
+
 async fn store_with_state(home: &Path) -> LocalThreadStore {
     let config = test_config(home);
     let state = codex_state::StateRuntime::init(

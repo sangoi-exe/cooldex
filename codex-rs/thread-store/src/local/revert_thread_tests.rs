@@ -19,6 +19,7 @@ use crate::CreateThreadParams;
 use crate::DeleteThreadParams;
 use crate::ListTurnsParams;
 use crate::LocalHistoryAccount;
+use crate::ResumeThreadParams;
 use crate::RevertThreadParams;
 use crate::SortDirection;
 use crate::StoredTurnItemsView;
@@ -240,6 +241,45 @@ async fn repeated_reverts(layout: codex_rollout::ManagedRolloutLayout) {
             .iter()
             .all(|path| path.starts_with(home.path().join("sessions")))
     );
+
+    let original = std::fs::read(&original_path).expect("read intact original before resume");
+    let edit = std::fs::read(&stored.rollout_path).expect("read selected edit");
+    store
+        .resume_thread(ResumeThreadParams {
+            history_revision: None,
+            thread_id,
+            rollout_path: None,
+            history: None,
+            include_archived: false,
+            metadata: ThreadPersistenceMetadata {
+                cwd: Some(home.path().to_path_buf()),
+                model_provider: "test-provider".into(),
+                memory_mode: ThreadMemoryMode::Enabled,
+            },
+        })
+        .await
+        .expect("acquire first writer after unloaded revert");
+    assert_eq!(
+        store.live_rollout_path(thread_id).await.unwrap(),
+        stored.rollout_path
+    );
+    store.shutdown_thread(thread_id).await.expect("close edit");
+    let owned_rollout_paths = rollout_paths_for_thread(home.path(), thread_id).await;
+    assert_eq!(owned_rollout_paths.len(), 3);
+    assert!(
+        owned_rollout_paths
+            .iter()
+            .all(|path| path.starts_with(&family))
+    );
+    let relocated = family
+        .join(thread_id.to_string())
+        .join(thread_id.to_string())
+        .join(original_path.file_name().unwrap());
+    assert_eq!(std::fs::read(relocated).unwrap(), original);
+    assert_eq!(std::fs::read(&stored.rollout_path).unwrap(), edit);
+    if layout == codex_rollout::ManagedRolloutLayout::Monolith {
+        assert!(!original_path.exists());
+    }
 
     store
         .delete_thread(DeleteThreadParams { thread_id })

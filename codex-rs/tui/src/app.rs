@@ -482,7 +482,9 @@ fn resumable_thread(
 }
 
 fn rollout_path_is_resumable(rollout_path: &Path) -> bool {
-    std::fs::metadata(rollout_path).is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    // Merge-safety anchor: a writable tail can leave the birth file compressed.
+    codex_rollout::existing_rollout_with_metadata_sync(rollout_path)
+        .is_some_and(|(_, metadata)| metadata.len() > 0)
 }
 
 fn errors_for_cwd(cwd: &Path, response: &SkillsListResponse) -> Vec<SkillErrorInfo> {

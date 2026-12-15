@@ -10,7 +10,6 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::time::Duration;
 use std::time::Instant;
-use std::time::SystemTime;
 
 use crate::reverse_jsonl_scanner::ReverseJsonlScanner;
 use crate::reverse_jsonl_scanner::ScanOutcome;
@@ -268,10 +267,11 @@ pub async fn find_thread_meta_candidates_by_name_str(
                     allowed_model_providers.is_empty() || allowed_model_providers.contains(provider)
                 })
         {
-            let modified = tokio::fs::metadata(&path)
+            let modified = crate::compression::file_modified_time(&path)
                 .await
-                .and_then(|metadata| metadata.modified())
-                .unwrap_or(SystemTime::UNIX_EPOCH);
+                .ok()
+                .flatten()
+                .unwrap_or(time::OffsetDateTime::UNIX_EPOCH);
             candidates.push((modified, path, session_meta));
         }
     }

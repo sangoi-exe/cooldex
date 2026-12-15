@@ -115,6 +115,33 @@ fn segmented_fixture(home: &Path) -> io::Result<PathBuf> {
 }
 
 #[tokio::test]
+#[cfg(unix)]
+async fn linked_collection_joins_search_hits_only_to_the_physical_birth() -> io::Result<()> {
+    let home = TempDir::new()?;
+    let target = home.path().join("archived_sessions/history");
+    std::fs::create_dir_all(&target)?;
+    std::os::unix::fs::symlink(&target, home.path().join(SESSIONS_SUBDIR))?;
+    let birth = segmented_fixture(home.path())?;
+    let collection = crate::RolloutCollection::resolve(home.path(), SESSIONS_SUBDIR)?;
+    let physical = birth.canonicalize()?;
+    let unrelated = home
+        .path()
+        .join(ARCHIVED_SESSIONS_SUBDIR)
+        .join(birth.strip_prefix(&collection.configured).unwrap());
+    for rg in [Path::new("rg"), Path::new("missing-rg-for-test")] {
+        let matches = search_rollout_paths(rg, home.path(), false, "active").await?;
+        assert_eq!(matches, HashSet::from([birth.clone()]));
+        let key = collection.rollout_key(&birth);
+        assert_eq!(
+            key,
+            collection.rollout_key(&physical.with_extension("jsonl.zst"))
+        );
+        assert_ne!(key, collection.rollout_key(&unrelated));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn search_maps_only_published_plain_and_compressed_parts_to_birth() -> io::Result<()> {
     let home = TempDir::new()?;
     let anchor = segmented_fixture(home.path())?;

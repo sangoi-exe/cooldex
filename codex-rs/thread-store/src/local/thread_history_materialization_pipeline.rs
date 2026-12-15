@@ -22,6 +22,7 @@ pub(super) enum ProjectionMessage {
     Failed(ThreadStoreError),
 }
 
+// Merge-safety anchor: read.thread_id keys the immutable rollout; owner is the stable thread even after a revert.
 pub(super) async fn read_and_apply(
     store: &LocalThreadStore,
     owner: ThreadId,
@@ -92,6 +93,7 @@ pub(super) async fn apply_batches(
                 projections,
                 next_offset,
             } => {
+                // Merge-safety anchor: keep both identities on every batch so deletion can find all projections owned by the thread.
                 apply_projection(
                     store,
                     thread_id,

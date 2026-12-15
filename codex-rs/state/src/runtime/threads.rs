@@ -4,6 +4,8 @@ use crate::sqlite::SqlitePoolWriteExt;
 use crate::sqlite::SqliteWriteQueryExt;
 use codex_protocol::SanitizedGitUrl;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadHistoryMode;
+use std::ops::ControlFlow;
 use std::sync::atomic::AtomicI64;
 use std::sync::atomic::Ordering;
 
@@ -69,6 +71,26 @@ WHERE threads.id = ?
         .await?;
         row.map(|row| ThreadRow::try_from_row(&row).and_then(ThreadMetadata::try_from))
             .transpose()
+    }
+
+    /// Break skips an unsupported catalog owner; only Continue(None) permits a new selection.
+    pub async fn get_thread_for_backfill(
+        &self,
+        id: ThreadId,
+    ) -> anyhow::Result<ControlFlow<(), Option<ThreadMetadata>>> {
+        let mut builder = QueryBuilder::<Sqlite>::new("");
+        push_thread_select_columns(&mut builder);
+        builder
+            .push(" FROM threads WHERE threads.id = ")
+            .push_bind(id.to_string());
+        let Some(row) = builder.build().fetch_optional(self.pool.as_ref()).await? else {
+            return Ok(ControlFlow::Continue(None));
+        };
+        if row.try_get::<&str, _>("history_mode")? != ThreadHistoryMode::Paginated.as_str() {
+            return Ok(ControlFlow::Break(()));
+        }
+        let metadata = ThreadMetadata::try_from(ThreadRow::try_from_row(&row)?)?;
+        Ok(ControlFlow::Continue(Some(metadata)))
     }
 
     pub async fn get_thread_memory_mode(&self, id: ThreadId) -> anyhow::Result<Option<String>> {
@@ -402,14 +424,26 @@ ON CONFLICT(child_thread_id) DO NOTHING
         expected: &Path,
         replacement: &Path,
     ) -> anyhow::Result<bool> {
-        let result =
-            sqlx::query("UPDATE threads SET rollout_path = ? WHERE id = ? AND rollout_path = ?")
-                .bind(replacement.display().to_string())
-                .bind(id.to_string())
-                .bind(expected.display().to_string())
-                .execute_with_busy_retry(self.pool.as_ref())
+        // Merge-safety anchor: retirement can unlink the previous selection immediately.
+        // WAL/NORMAL does not sync each commit. Use a private checkout for the switch so
+        // even cancellation cannot return the stronger setting to ordinary writers.
+        crate::sqlite::retry_on_busy(|| async {
+            let mut connection = self.pool.acquire().await?;
+            connection.close_on_drop();
+            sqlx::query("PRAGMA synchronous = EXTRA")
+                .execute(&mut *connection)
                 .await?;
-        Ok(result.rows_affected() == 1)
+            let result = sqlx::query(
+                "UPDATE threads SET rollout_path = ? WHERE id = ? AND rollout_path = ?",
+            )
+            .bind(replacement.display().to_string())
+            .bind(id.to_string())
+            .bind(expected.display().to_string())
+            .execute(&mut *connection)
+            .await?;
+            Ok(result.rows_affected() == 1)
+        })
+        .await
     }
 
     /// Find the newest thread whose user-facing title exactly matches `title`.
@@ -1479,7 +1513,10 @@ fn push_thread_filters_with_preview<'a>(
         sort_direction,
         search_term,
     } = options;
-    builder.push(" WHERE 1 = 1");
+    // Merge-safety anchor: unsupported histories cannot occupy a page, lookahead or memory scan slot.
+    builder
+        .push(" WHERE threads.history_mode = ")
+        .push_bind(ThreadHistoryMode::Paginated.as_str());
     if archived_only {
         builder.push(" AND threads.archived = 1");
     } else {
@@ -1654,7 +1691,6 @@ mod tests {
     use codex_protocol::protocol::SessionMeta;
     use codex_protocol::protocol::SessionMetaLine;
     use codex_protocol::protocol::SessionSource;
-    use codex_protocol::protocol::ThreadHistoryMode;
     use codex_utils_absolute_path::test_support::PathExt;
     use pretty_assertions::assert_eq;
     use std::path::PathBuf;
@@ -1733,6 +1769,79 @@ mod tests {
             .expect("seed unsupported history");
         runtime.upsert_thread(&metadata).await.expect("reconcile");
         assert!(runtime.get_thread(thread_id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn backfill_distinguishes_unsupported_history_from_an_absent_selection() -> Result<()> {
+        let home = unique_temp_dir();
+        let config = crate::SqliteConfig::new_for_testing(home.as_path().abs());
+        let runtime = StateRuntime::init(config, "test-provider".to_string()).await?;
+        let id = ThreadId::new();
+        assert!(matches!(
+            runtime.get_thread_for_backfill(id).await?,
+            ControlFlow::Continue(None)
+        ));
+        let metadata = test_thread_metadata(&home, id, home.clone());
+        runtime.upsert_thread(&metadata).await?;
+        assert!(matches!(
+            runtime.get_thread_for_backfill(id).await?,
+            ControlFlow::Continue(Some(saved)) if saved.rollout_path == metadata.rollout_path
+        ));
+        sqlx::query("UPDATE threads SET history_mode = 'legacy' WHERE id = ?")
+            .bind(id.to_string())
+            .execute(runtime.pool.as_ref())
+            .await?;
+        assert!(runtime.get_thread_for_backfill(id).await?.is_break());
+        assert!(runtime.get_thread(id).await.is_err());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn list_threads_skips_unsupported_history_before_page_lookahead() -> Result<()> {
+        let home = unique_temp_dir();
+        let config = crate::SqliteConfig::new_for_testing(home.as_path().abs());
+        let runtime = StateRuntime::init(config, "test-provider".to_string()).await?;
+        let first = ThreadId::new();
+        let unsupported = ThreadId::new();
+        let last = ThreadId::new();
+        for (id, seconds) in [(first, 2), (unsupported, 1), (last, 0)] {
+            let mut metadata = test_thread_metadata(&home, id, home.clone());
+            metadata.created_at += chrono::Duration::seconds(seconds);
+            runtime.upsert_thread(&metadata).await?;
+        }
+        sqlx::query("UPDATE threads SET history_mode = 'legacy' WHERE id = ?")
+            .bind(unsupported.to_string())
+            .execute(runtime.pool.as_ref())
+            .await?;
+        let filters = ThreadFilterOptions {
+            archived_only: false,
+            allowed_sources: &[],
+            model_providers: None,
+            cwd_filters: None,
+            section: None,
+            project_id: None,
+            anchor: None,
+            sort_key: SortKey::CreatedAt,
+            sort_direction: SortDirection::Desc,
+            search_term: None,
+        };
+        let page = runtime.list_threads(/*page_size*/ 1, filters).await?;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, first);
+        let anchor = page.next_anchor.expect("second supported row");
+        let page = runtime
+            .list_threads(
+                /*page_size*/ 1,
+                ThreadFilterOptions {
+                    anchor: Some(&anchor),
+                    ..filters
+                },
+            )
+            .await?;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].id, last);
+        assert!(page.next_anchor.is_none());
+        Ok(())
     }
 
     #[tokio::test]
@@ -2963,7 +3072,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn apply_rollout_items_preserves_existing_git_branch_and_fills_missing_git_fields() {
+    async fn apply_rollout_items_preserves_catalog_git_branch_and_cleared_fields() {
         let codex_home = unique_temp_dir();
         let runtime = StateRuntime::init(
             crate::SqliteConfig::new_for_testing(codex_home.as_path().abs()),
@@ -3044,12 +3153,9 @@ mod tests {
             .await
             .expect("thread should load")
             .expect("thread should exist");
-        assert_eq!(persisted.git_sha.as_deref(), Some("rollout-sha"));
+        assert_eq!(persisted.git_sha, None);
         assert_eq!(persisted.git_branch.as_deref(), Some("sqlite-branch"));
-        assert_eq!(
-            persisted.git_origin_url.as_deref(),
-            Some("git@example.com:openai/codex.git")
-        );
+        assert_eq!(persisted.git_origin_url, None);
     }
 
     #[tokio::test]

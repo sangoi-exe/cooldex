@@ -172,12 +172,15 @@ async fn mcp_app_ui_survives_tool_events_and_resume(
             EventMsg::ItemStarted(ItemStartedEvent {
                 item: TurnItem::McpToolCall(item),
                 ..
-            })
-            | EventMsg::ItemCompleted(ItemCompletedEvent {
+            }) => {
+                observed.push((item.mcp_app_ui.clone(), item.mcp_app_resource_uri.clone()));
+            }
+            EventMsg::ItemCompleted(ItemCompletedEvent {
                 item: TurnItem::McpToolCall(item),
                 ..
             }) => {
                 observed.push((item.mcp_app_ui.clone(), item.mcp_app_resource_uri.clone()));
+                completed = Some(event.clone());
             }
             EventMsg::McpToolCallBegin(begin) => {
                 observed.push((begin.mcp_app_ui.clone(), begin.mcp_app_resource_uri.clone()));
@@ -185,7 +188,6 @@ async fn mcp_app_ui_survives_tool_events_and_resume(
             EventMsg::McpToolCallEnd(end) => {
                 assert!(end.result.is_ok());
                 observed.push((end.mcp_app_ui.clone(), end.mcp_app_resource_uri.clone()));
-                completed = Some(event.clone());
             }
             _ => {}
         }
@@ -203,8 +205,10 @@ async fn mcp_app_ui_survives_tool_events_and_resume(
         .items
         .into_iter()
         .filter_map(|item| match item {
-            RolloutItem::EventMsg(EventMsg::McpToolCallEnd(end)) if end.call_id == call_id => {
-                Some(EventMsg::McpToolCallEnd(end))
+            RolloutItem::EventMsg(EventMsg::ItemCompleted(event))
+                if matches!(&event.item, TurnItem::McpToolCall(call) if call.id == call_id) =>
+            {
+                Some(EventMsg::ItemCompleted(event))
             }
             _ => None,
         })
@@ -1398,10 +1402,11 @@ async fn apps_default_writes_prompts_for_writes_but_not_reads() -> Result<()> {
         .collect::<serde_json::Result<Vec<_>>>()?
         .into_iter()
         .filter_map(|line| match line.item {
-            RolloutItem::EventMsg(EventMsg::McpToolCallEnd(event))
-                if event.call_id == read_call_id || event.call_id == write_call_id =>
-            {
-                Some((event.call_id, event.read_only_hint))
+            RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+                item: TurnItem::McpToolCall(call),
+                ..
+            })) if call.id == read_call_id || call.id == write_call_id => {
+                Some((call.id, call.read_only_hint))
             }
             _ => None,
         })

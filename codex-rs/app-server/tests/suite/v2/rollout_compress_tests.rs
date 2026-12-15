@@ -93,6 +93,23 @@ async fn rollout_compress_runs_after_startup_with_compression_disabled() -> Resu
         .await?;
     assert_eq!(resumed.thread.id, thread_id);
     assert_eq!(resumed.thread.turns, before.thread.turns);
+    // Conversion retires the monolith. Reattach with the current branch's relative compressed spelling.
+    let active = resumed.thread.path.as_ref().expect("converted rollout");
+    let relative_compressed = active
+        .strip_prefix(codex_home.path().canonicalize()?)?
+        .with_extension("jsonl.zst");
+    let attached: ThreadResumeResponse = app_server
+        .request(|request_id| ClientRequest::ThreadResume {
+            request_id,
+            params: ThreadResumeParams {
+                thread_id: thread_id.clone(),
+                path: Some(relative_compressed),
+                ..Default::default()
+            },
+        })
+        .await?;
+    assert_eq!(attached.thread.id, thread_id);
+    assert_eq!(attached.thread.path, resumed.thread.path);
     Ok(())
 }
 

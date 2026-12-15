@@ -369,14 +369,9 @@ pub(super) async fn page_item_rows(
                 message: "update-ordinal item sorting requires an update watermark".to_string(),
             });
         };
-        let [segment] = lineage.segments() else {
-            return Err(ThreadStoreError::Internal {
-                message: "update-ordinal item paging requires one rollout segment".to_string(),
-            });
-        };
         return page_updated_item_rows(
             pool,
-            segment,
+            lineage,
             params,
             cursor,
             after_updated_at_ordinal,
@@ -491,11 +486,16 @@ FROM thread_items"#,
         let selected = query.build().fetch_all(pool).await?;
         // Merge-safety anchor: resolve spans within their selected source, excluding the cursor lookahead.
         rows.extend(
-            hydrate(segment, selected, params.page_size - rows.len())
-                .await?
-                .into_iter()
-                .map(stored_thread_item_row)
-                .collect::<ThreadStoreResult<Vec<_>>>()?,
+            hydrate(
+                &lineage.reads,
+                segment,
+                selected,
+                params.page_size - rows.len(),
+            )
+            .await?
+            .into_iter()
+            .map(stored_thread_item_row)
+            .collect::<ThreadStoreResult<Vec<_>>>()?,
         );
     }
     finish_page(
@@ -508,12 +508,17 @@ FROM thread_items"#,
 
 async fn page_updated_item_rows(
     pool: &sqlx::SqlitePool,
-    segment: &RolloutLineageSegment,
+    lineage: &RolloutLineage,
     params: &ListItemsParams,
     cursor: Option<&str>,
     after_updated_at_ordinal: u64,
     window: Option<&ResolvedHistoryWindow<'_>>,
 ) -> ThreadStoreResult<SegmentPage<StoredThreadItemRow>> {
+    let [segment] = lineage.segments() else {
+        return Err(ThreadStoreError::Internal {
+            message: "update-ordinal item paging requires one rollout segment".to_string(),
+        });
+    };
     let cursor = parse_cursor(
         cursor,
         params.thread_id,
@@ -560,7 +565,7 @@ WHERE thread_id =
         .push(" LIMIT ")
         .push_bind(remaining_limit(params.page_size, /*row_count*/ 0)?);
     let selected = query.build().fetch_all(pool).await?;
-    let rows = hydrate(segment, selected, params.page_size)
+    let rows = hydrate(&lineage.reads, segment, selected, params.page_size)
         .await?
         .into_iter()
         .map(stored_thread_item_row)

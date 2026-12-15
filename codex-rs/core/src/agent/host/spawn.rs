@@ -50,6 +50,7 @@ async fn prepare_spawn_inputs(
     let snapshot = options.environments.as_ref().ok_or_else(|| {
         CodexErr::InvalidRequest("prepared spawn requires captured environments".into())
     })?;
+    // Merge-safety anchor: full-history children use the catalog captured with their history; only fresh children inherit tools from the live parent.
     let (initial_history, dynamic_tools) = if options.fork_mode.is_some() {
         let prepared_history =
             prepare_forked_history(&state, &source, &options, &config, MultiAgentVersion::V2)

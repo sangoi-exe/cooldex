@@ -74,6 +74,7 @@ pub(in crate::local) async fn search_thread_occurrences(
         &params.search_term,
     )?;
     let matcher = LiteralMatcher::new(params.search_term.as_str());
+    // Merge-safety anchor: establish projection coverage before searching so an unindexed suffix cannot look like a miss.
     let lineage = store.projected_history_lineage(params.thread_id).await?;
     let cursor_segment = cursor
         .as_ref()

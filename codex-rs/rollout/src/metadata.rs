@@ -307,8 +307,9 @@ pub(crate) async fn backfill_sessions_with_lease(
     for batch in rollout_paths.chunks(BACKFILL_BATCH_SIZE) {
         for rollout in batch {
             stats.scanned = stats.scanned.saturating_add(1);
-            let existing_metadata = match runtime.get_thread(rollout.thread_id).await {
-                Ok(existing) => existing,
+            let existing_metadata = match runtime.get_thread_for_backfill(rollout.thread_id).await {
+                Ok(ControlFlow::Continue(existing)) => existing,
+                Ok(ControlFlow::Break(())) => continue,
                 Err(err) => {
                     warn!(thread_id = %rollout.thread_id, %err, "failed to check backfill selection");
                     return;

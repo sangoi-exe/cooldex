@@ -273,6 +273,52 @@ async fn resolves_name_and_preview_from_server_list() -> color_eyre::Result<()> 
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn resolves_linked_collection_label_but_rejects_nested_escape() -> color_eyre::Result<()> {
+    let home = TempDir::new()?;
+    let config = build_config(&home).await?;
+    let runtime = state_runtime(&config).await?;
+    let id = ThreadId::new();
+    let configured = write_rollout(
+        &config,
+        id,
+        "2025-02-01T10:00:00Z",
+        "preview text",
+        SessionSource::Cli,
+    )?;
+    let external = TempDir::new()?;
+    let target = external.path().join("archived_sessions/history");
+    std::fs::create_dir_all(target.parent().unwrap())?;
+    let sessions = home.path().join("sessions");
+    std::fs::rename(&sessions, &target)?;
+    std::os::unix::fs::symlink(&target, &sessions)?;
+    let physical = configured.canonicalize()?;
+    upsert_thread(
+        &runtime,
+        thread_metadata(&config, id, physical.clone(), Some("linked-session")),
+    )
+    .await?;
+    let found = lookup_name(
+        &config,
+        "linked-session",
+        &[SessionCollection::Active],
+        ThreadParamsMode::Embedded,
+        Some(vec![config.model_provider_id.clone()]),
+    )
+    .await?;
+    assert_eq!(found.map(|thread| thread.id), Some(id.to_string()));
+    let active = SessionCollection::Active;
+    assert!(active.contains(home.path(), &configured).await);
+    let year = target.join("2025");
+    let outside = external.path().join("outside");
+    std::fs::rename(&year, &outside)?;
+    std::os::unix::fs::symlink(&outside, &year)?;
+    assert!(!active.contains(home.path(), &configured).await);
+    assert!(!active.contains(home.path(), &physical).await);
+    Ok(())
+}
+
 #[tokio::test]
 async fn rejects_duplicate_labels_across_server_pages() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;

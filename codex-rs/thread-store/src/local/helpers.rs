@@ -21,6 +21,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
 use codex_rollout::ManagedRolloutLayout;
+use codex_rollout::RolloutCollection;
 use codex_rollout::RolloutReferenceIndex;
 use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::ThreadItem;
@@ -32,32 +33,12 @@ use crate::StoredThread;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
-// Merge-safety anchor: the configured collection determines the layout grammar, even
-// when the physical directory selected by its symlink has an unrelated name.
-pub(super) struct Collection {
-    pub(super) configured: PathBuf,
-    pub(super) target: PathBuf,
-}
-
-impl Collection {
-    pub(super) fn resolve(home: &Path, name: &str) -> std::io::Result<Self> {
-        let configured = home.join(name);
-        let target = configured.canonicalize()?;
-        Ok(Self { configured, target })
-    }
-
-    pub(super) fn layout(&self, physical: &Path) -> Option<ManagedRolloutLayout> {
-        let suffix = physical.strip_prefix(&self.target).ok()?;
-        managed_rollout_layout(&self.configured, &self.configured.join(suffix))
-    }
-}
-
 fn source_layout(home: &Path, anchor: &Path) -> Option<ManagedRolloutLayout> {
     [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR]
         .into_iter()
         .find_map(|name| {
             managed_rollout_layout(&home.join(name), anchor)
-                .or_else(|| Collection::resolve(home, name).ok()?.layout(anchor))
+                .or_else(|| RolloutCollection::resolve(home, name).ok()?.layout(anchor))
         })
 }
 
@@ -178,7 +159,8 @@ pub(super) async fn resolve_family_day(
 pub(super) fn rollout_path_is_archived(codex_home: &Path, path: &Path) -> bool {
     for name in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
         if path.starts_with(codex_home.join(name))
-            || Collection::resolve(codex_home, name).is_ok_and(|root| root.layout(path).is_some())
+            || RolloutCollection::resolve(codex_home, name)
+                .is_ok_and(|root| root.layout(path).is_some())
         {
             return name == ARCHIVED_SESSIONS_SUBDIR;
         }
@@ -216,7 +198,7 @@ pub(super) fn managed_source(
             anchor.display()
         ),
     };
-    let root = Collection::resolve(codex_home, root_name).map_err(|_| invalid())?;
+    let root = RolloutCollection::resolve(codex_home, root_name).map_err(|_| invalid())?;
     let canonical = anchor.canonicalize().map_err(|_| invalid())?;
     let layout = root.layout(&canonical).ok_or_else(invalid)?;
     if canonical.file_name() != anchor.file_name()

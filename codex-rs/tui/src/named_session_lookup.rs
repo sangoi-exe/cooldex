@@ -18,6 +18,33 @@ pub(super) enum SessionCollection {
     Archived,
 }
 
+impl SessionCollection {
+    async fn contains(self, home: &Path, path: &Path) -> bool {
+        let name = match self {
+            Self::Active => codex_rollout::SESSIONS_SUBDIR,
+            Self::Archived => codex_rollout::ARCHIVED_SESSIONS_SUBDIR,
+        };
+        let root = match codex_rollout::RolloutCollection::resolve(home, name) {
+            Ok(root) => root,
+            Err(err) => {
+                return err.kind() == std::io::ErrorKind::NotFound
+                    && path.starts_with(home.join(name));
+            }
+        };
+        if !path.starts_with(&root.configured) && !path.starts_with(&root.target) {
+            return false;
+        }
+        // Merge-safety anchor: thread/read owns missing rows, but a nested link cannot move an existing birth outside the selected collection.
+        let Some(existing) = codex_rollout::existing_rollout_path(path).await else {
+            return true;
+        };
+        match tokio::fs::canonicalize(existing).await {
+            Ok(physical) => root.layout(&physical).is_some(),
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+        }
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum AmbiguousSessionName {
     #[error(
@@ -94,15 +121,9 @@ pub(super) async fn lookup(
                     }
                     if !app_server.uses_remote_workspace()
                         && let Some(path) = thread.path.as_ref()
+                        && !collection.contains(codex_home, path).await
                     {
-                        let expected_root = codex_home.join(match collection {
-                            SessionCollection::Active => codex_rollout::SESSIONS_SUBDIR,
-                            SessionCollection::Archived => codex_rollout::ARCHIVED_SESSIONS_SUBDIR,
-                        });
-                        // Merge-safety anchor: Verify catalog membership here and let thread/read resolve the selected physical layout.
-                        if !path.starts_with(expected_root) {
-                            continue;
-                        }
+                        continue;
                     }
                     let thread_id = ThreadId::from_string(&thread.id).wrap_err_with(|| {
                         format!("app server returned invalid session id `{}`", thread.id)

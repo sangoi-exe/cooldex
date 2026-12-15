@@ -1295,7 +1295,20 @@ impl Session {
                 );
             }
 
-            let mut active_turn_id = None;
+            // A bounded model-context scan can start mid-turn. Only the leading checkpoint and its companion can supply that omitted start; later checkpoints must not reopen a finished turn.
+            let mut active_turn_id = match items.as_slice() {
+                [
+                    RolloutItem::Compacted(checkpoint),
+                    RolloutItem::WorldState(_),
+                    RolloutItem::TurnContext(context),
+                    ..,
+                ] => checkpoint
+                    .resume_metadata
+                    .as_ref()
+                    .filter(|metadata| metadata.last_started_turn_id == context.turn_id)
+                    .and_then(|metadata| metadata.last_started_turn_id.clone()),
+                _ => None,
+            };
             for (item_index, item) in items.iter_mut().enumerate() {
                 match item {
                     RolloutItem::EventMsg(EventMsg::TurnStarted(event)) => {

@@ -100,6 +100,7 @@ pub use codex_protocol::protocol::SessionMeta;
 pub use compression::RolloutCompressionTrigger;
 pub use compression::RolloutLineReader;
 pub use compression::existing_rollout_path;
+pub use compression::existing_rollout_with_metadata_sync;
 pub use compression::open_rollout_line_reader;
 // Merge-safety anchor: settings prefix scans use the same opened rollout stream for reading and verification.
 pub use compression::open_rollout_prefix_line_reader;
@@ -116,14 +117,16 @@ pub use segments::verify_staged_rollout;
 /// Materializes a compressed rollout as plain JSONL before another rollout references it.
 pub async fn materialize_rollout_for_reference(
     path: &std::path::Path,
+    writer_lock: std::sync::Arc<WriterLockGuard>,
 ) -> std::io::Result<std::path::PathBuf> {
-    compression::materialize_rollout_for_append(path, /*writer_lock*/ None).await
+    compression::materialize_rollout_for_append(path, Some(writer_lock)).await
 }
 pub use config::Config;
 pub use config::RolloutConfig;
 pub use config::RolloutConfigView;
 pub use list::Cursor;
 pub use list::ManagedRolloutLayout;
+pub use list::RolloutCollection;
 pub use list::SortDirection;
 pub use list::ThreadItem;
 pub use list::ThreadListConfig;

@@ -8,7 +8,7 @@ use tempfile::TempDir;
 #[tokio::test]
 async fn includes_nested_history_bases() -> anyhow::Result<()> {
     let home = TempDir::new()?;
-    let directory = home.path().join("sessions");
+    let directory = home.path().join("sessions/2026/09/22");
     std::fs::create_dir_all(&directory)?;
     let (grandparent, grandparent_end) = write_rollout(&directory, /*base*/ None)?;
     let (parent, parent_end) = write_rollout(&directory, Some(grandparent_end))?;

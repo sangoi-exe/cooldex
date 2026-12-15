@@ -22,7 +22,7 @@ pub(crate) use blocking_reader::read_physical_records;
 pub(crate) use blocking_reader::read_rollout_lines;
 pub(crate) use blocking_reader::read_rollout_records;
 use error_metrics::FailureMetric;
-pub(crate) use path_metadata::existing_rollout_with_metadata_sync;
+pub use path_metadata::existing_rollout_with_metadata_sync;
 use read_metrics::ReadFailureSource;
 use read_metrics::ReadMetrics;
 

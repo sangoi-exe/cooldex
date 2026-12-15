@@ -7210,6 +7210,79 @@ async fn thread_resume_rejects_conflicting_external_path_without_writing() -> Re
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn thread_resume_rejects_nested_session_link_without_writing() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    let external = TempDir::new()?;
+    mock_responses_config(&server.uri()).write(codex_home.path())?;
+    let RestartedThreadFixture {
+        mut mcp,
+        thread_id,
+        rollout_file_path,
+        ..
+    } = start_materialized_thread_and_restart(codex_home.path(), "nested link").await?;
+    let sessions = codex_home.path().join("sessions");
+    let relative = rollout_file_path.strip_prefix(&sessions)?;
+    let year = sessions.join(relative.iter().next().expect("session year"));
+    let moved = external.path().join("year");
+    std::fs::rename(&year, &moved)?;
+    std::os::unix::fs::symlink(&moved, &year)?;
+    let outside = moved.join(rollout_file_path.strip_prefix(&year)?);
+    let original = std::fs::read(&outside)?;
+    let resume_id = mcp
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id,
+            path: Some(rollout_file_path),
+            ..Default::default()
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(resume_id)),
+    )
+    .await??;
+    assert!(error.error.message.contains("stale path"), "{error:?}");
+    timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
+    assert_eq!(std::fs::read(outside)?, original);
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn thread_resume_accepts_linked_sessions_root() -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    let external = TempDir::new()?;
+    mock_responses_config(&server.uri()).write(codex_home.path())?;
+    let RestartedThreadFixture {
+        mut mcp,
+        thread_id,
+        rollout_file_path,
+        ..
+    } = start_materialized_thread_and_restart(codex_home.path(), "linked root").await?;
+    let sessions = codex_home.path().join("sessions");
+    let moved = external.path().join("collection");
+    std::fs::rename(&sessions, &moved)?;
+    std::os::unix::fs::symlink(&moved, &sessions)?;
+    let resume_id = mcp
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id: thread_id.clone(),
+            path: Some(rollout_file_path.clone()),
+            ..Default::default()
+        })
+        .await?;
+    let response: ThreadResumeResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+    assert_eq!(response.thread.id, thread_id);
+    assert_eq!(
+        response.thread.path.expect("resumed path").canonicalize()?,
+        rollout_file_path.canonicalize()?
+    );
+    Ok(())
+}
+
 #[tokio::test]
 async fn thread_resume_can_load_source_by_selected_path() -> Result<()> {
     assert_resume_from_selected_path(/*windowed*/ false).await

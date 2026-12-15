@@ -261,6 +261,12 @@ async fn filesystem_lookup_distinguishes_thread_ids_from_rollout_ids() {
 #[tokio::test]
 async fn listing_requires_catalog_selection_for_multiple_branches() -> Result<()> {
     let home = TempDir::new()?;
+    #[cfg(unix)]
+    {
+        let physical = home.path().join("archived_sessions/history");
+        fs::create_dir_all(&physical)?;
+        std::os::unix::fs::symlink(physical, home.path().join("sessions"))?;
+    }
     let owner = Uuid::from_u128(501);
     let edit = Uuid::from_u128(502);
     let other = Uuid::from_u128(503);
@@ -274,8 +280,13 @@ async fn listing_requires_catalog_selection_for_multiple_branches() -> Result<()
     ));
     fs::create_dir_all(newer.parent().unwrap())?;
     fs::copy(&original, &newer)?;
-    let db =
-        insert_state_db_thread(home.path(), thread_id_from_uuid(owner), &original, false).await;
+    let db = insert_state_db_thread(
+        home.path(),
+        thread_id_from_uuid(owner),
+        &original.canonicalize()?,
+        false,
+    )
+    .await;
     for (state_db_ctx, expected) in [
         (None, vec![unrelated.clone()]),
         (Some(db.as_ref()), vec![unrelated, original]),

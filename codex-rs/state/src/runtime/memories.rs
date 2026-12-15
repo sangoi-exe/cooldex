@@ -15,6 +15,7 @@ use crate::sqlite::SqlitePoolWriteExt;
 use crate::sqlite::SqliteWriteQueryExt;
 use chrono::DateTime;
 use chrono::Duration;
+use codex_protocol::protocol::ThreadHistoryMode;
 use sqlx::Executor;
 use sqlx::QueryBuilder;
 use sqlx::Sqlite;
@@ -618,10 +619,11 @@ SELECT
     threads.git_branch,
     threads.git_origin_url
 FROM threads
-WHERE threads.id = ? AND threads.memory_mode = 'enabled'
+WHERE threads.id = ? AND threads.memory_mode = 'enabled' AND threads.history_mode = ?
             "#,
         )
         .bind(thread_id.to_string())
+        .bind(ThreadHistoryMode::Paginated.as_str())
         .fetch_optional(self.state_pool.as_ref())
         .await?;
 
@@ -3410,11 +3412,13 @@ VALUES (?, ?, ?, ?, ?)
             ThreadId::from_string(&Uuid::new_v4().to_string()).expect("thread id");
         let thread_id_polluted =
             ThreadId::from_string(&Uuid::new_v4().to_string()).expect("thread id");
+        let unsupported = ThreadId::new();
         let owner = ThreadId::from_string(&Uuid::new_v4().to_string()).expect("owner id");
 
         for (thread_id, workspace) in [
             (thread_id_enabled, "workspace-enabled"),
             (thread_id_polluted, "workspace-polluted"),
+            (unsupported, "workspace-unsupported"),
         ] {
             let metadata = test_thread_metadata(&codex_home, thread_id, codex_home.join(workspace));
             runtime
@@ -3453,6 +3457,11 @@ VALUES (?, ?, ?, ?, ?)
             .set_thread_memory_mode(thread_id_polluted, "polluted")
             .await
             .expect("mark thread polluted");
+        sqlx::query("UPDATE threads SET history_mode = 'legacy' WHERE id = ?")
+            .bind(unsupported.to_string())
+            .execute(runtime.pool.as_ref())
+            .await
+            .expect("seed unsupported history");
 
         let outputs = runtime
             .list_stage1_outputs_for_global(/*n*/ 10)

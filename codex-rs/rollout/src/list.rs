@@ -19,6 +19,7 @@ use uuid::Uuid;
 #[path = "list_files.rs"]
 mod files;
 pub use files::ManagedRolloutLayout;
+pub use files::RolloutCollection;
 pub(crate) use files::managed_directory;
 pub(crate) use files::managed_rollout;
 pub use files::managed_rollout_layout;
@@ -134,7 +135,7 @@ struct HeadTailSummary {
     updated_at: Option<String>,
 }
 
-/// Hard cap to bound worst‑case work per request.
+/// Bound metadata and content reads; filename ownership must span the collection.
 const MAX_SCAN_FILES: usize = 10000;
 const HEAD_RECORD_LIMIT: usize = 10;
 const USER_EVENT_SCAN_LIMIT: usize = 200;
@@ -183,40 +184,24 @@ impl Cursor {
 
 /// Resume the descending file scan after the previous row. A legacy cursor
 /// without a thread ID skips every file at its timestamp.
+#[derive(Clone, Copy)]
 struct AnchorState {
     ts: OffsetDateTime,
     id: Option<Uuid>,
-    passed: bool,
 }
 
 impl AnchorState {
-    fn new(anchor: Option<Cursor>) -> Self {
-        match anchor {
-            Some(cursor) => Self {
-                ts: cursor.ts,
-                id: cursor
-                    .id
-                    .and_then(|id| Uuid::parse_str(&id.to_string()).ok()),
-                passed: false,
-            },
-            None => Self {
-                ts: OffsetDateTime::UNIX_EPOCH,
-                id: None,
-                passed: true,
-            },
+    fn new(cursor: &Cursor) -> Self {
+        Self {
+            ts: cursor.ts,
+            id: cursor
+                .id
+                .and_then(|id| Uuid::parse_str(&id.to_string()).ok()),
         }
     }
 
-    fn should_skip(&mut self, ts: OffsetDateTime, id: Uuid) -> bool {
-        if self.passed {
-            return false;
-        }
-        if ts < self.ts || (ts == self.ts && self.id.is_some_and(|anchor| id < anchor)) {
-            self.passed = true;
-            false
-        } else {
-            true
-        }
+    fn should_skip(&self, ts: OffsetDateTime, id: Uuid) -> bool {
+        ts > self.ts || (ts == self.ts && self.id.is_none_or(|anchor| id >= anchor))
     }
 }
 
@@ -304,7 +289,7 @@ pub async fn get_threads_in_root(
         });
     }
 
-    let anchor = cursor.cloned();
+    let anchor = cursor.map(AnchorState::new);
 
     let provider_matcher = config
         .model_providers
@@ -316,21 +301,21 @@ pub async fn get_threads_in_root(
     } else {
         PreviewFilter::RequirePreview
     };
-    let mut candidates = files::collect_candidates(&root).await?;
-    let scanned_files = candidates.len();
-    let reached_scan_cap = scanned_files == MAX_SCAN_FILES;
-    let mut counts = HashMap::new();
-    for candidate in &candidates {
-        *counts.entry(candidate.id).or_insert(0usize) += 1;
-    }
+    let collection = RolloutCollection::from_root(root)?;
+    let (mut candidates, scanned_files) =
+        files::collect_candidates(&collection.configured, sort_key, anchor, MAX_SCAN_FILES).await?;
+    let reached_scan_cap = candidates.len() == MAX_SCAN_FILES;
     candidates.sort_by_key(|candidate| Reverse((candidate.timestamp(sort_key), candidate.id)));
 
     let mut items = Vec::with_capacity(page_size);
-    let mut anchor_state = AnchorState::new(anchor);
     let mut more_matches_available = false;
     let mut selections = HashMap::new();
     for candidate in candidates {
-        if anchor_state.should_skip(candidate.timestamp(sort_key), candidate.id) {
+        if sort_key != ThreadSortKey::CreatedAt
+            && anchor.is_some_and(|anchor| {
+                anchor.should_skip(candidate.timestamp(sort_key), candidate.id)
+            })
+        {
             continue;
         }
         let id = ThreadId::from_u128(candidate.id.as_u128());
@@ -352,12 +337,10 @@ pub async fn get_threads_in_root(
             }
         };
         if let Some(selected) = selected {
-            if compression::plain_rollout_path(selected)
-                != compression::plain_rollout_path(&candidate.path)
-            {
+            if collection.rollout_key(selected) != collection.rollout_key(&candidate.path) {
                 continue;
             }
-        } else if counts[&candidate.id] != 1 || candidate.incomplete_thread {
+        } else if !candidate.unique {
             tracing::warn!(%id, "skipping thread without a unique rollout selection");
             continue;
         }
@@ -582,7 +565,7 @@ struct ThreadCandidate {
     id: Uuid,
     created_at: OffsetDateTime,
     updated_at: Option<OffsetDateTime>,
-    incomplete_thread: bool,
+    unique: bool,
 }
 
 impl ThreadCandidate {
@@ -1264,19 +1247,21 @@ pub async fn prefetch_sibling_rollout_paths(
     {
         return Ok(HashMap::new());
     }
-    let active_root = codex_home.join(SESSIONS_SUBDIR);
-    let canonical_root = tokio::fs::canonicalize(&active_root).await?;
+    let collection = RolloutCollection::resolve(codex_home, SESSIONS_SUBDIR)?;
     let canonical_child = tokio::fs::canonicalize(child_path).await?;
-    if managed_rollout_layout(&canonical_root, &canonical_child)
+    let Some(configured_child) = collection.configured_path(&canonical_child) else {
+        return Ok(HashMap::new());
+    };
+    if managed_rollout_layout(&collection.configured, &configured_child)
         != Some(ManagedRolloutLayout::Family)
     {
         return Ok(HashMap::new());
     }
-    let Some(directory) = canonical_child.parent().and_then(Path::parent) else {
+    let Some(directory) = configured_child.parent().and_then(Path::parent) else {
         return Ok(HashMap::new());
     };
     let ids = files::collect_sibling_rollout_ids(
-        &canonical_root,
+        &collection.configured,
         directory,
         child_name.thread_id(),
         child_name.rollout_id(),
@@ -1289,7 +1274,7 @@ pub async fn prefetch_sibling_rollout_paths(
 
     let mut paths = HashMap::new();
     visit_rollout_filenames(
-        &active_root,
+        &collection.configured,
         /*excluded_path*/ None,
         |file_name| ids.contains(&file_name.rollout_id()),
         |file_name, path| {

@@ -473,7 +473,7 @@ async fn backfill_sessions_resumes_from_watermark_and_marks_complete() {
 }
 
 #[tokio::test]
-async fn backfill_sessions_preserves_existing_git_branch_and_fills_missing_git_fields() {
+async fn backfill_sessions_preserves_catalog_git_branch_and_cleared_fields() {
     let dir = tempdir().expect("tempdir");
     let codex_home = dir.path().to_path_buf();
     let thread_uuid = Uuid::from_u128(10);
@@ -520,14 +520,11 @@ async fn backfill_sessions_preserves_existing_git_branch_and_fills_missing_git_f
         .await
         .expect("get thread")
         .expect("thread exists");
-    assert_eq!(persisted.git_sha.as_deref(), Some("rollout-sha"));
+    assert_eq!(persisted.git_sha, None);
     assert_eq!(persisted.rollout_path, rollout_path);
     assert_eq!(persisted.title, "catalog title");
     assert_eq!(persisted.git_branch.as_deref(), Some("sqlite-branch"));
-    assert_eq!(
-        persisted.git_origin_url.as_deref(),
-        Some("git@example.com:openai/codex.git")
-    );
+    assert_eq!(persisted.git_origin_url, None);
 }
 
 #[tokio::test]

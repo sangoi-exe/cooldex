@@ -10,6 +10,7 @@ use anyhow::Result;
 use codex_core::TurnInputSubmission;
 use codex_core::compact::SUMMARIZATION_PROMPT;
 use codex_core::config::Constrained;
+use codex_core::config::ThreadStoreConfig;
 use codex_features::Feature;
 use codex_history::HandoffPreparation;
 use codex_history::PostCompactRecoveryPayloadKind;
@@ -53,6 +54,7 @@ use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
 use core_test_support::responses::ev_function_call;
+use core_test_support::responses::ev_function_call_with_namespace;
 use core_test_support::responses::ev_reasoning_item;
 use core_test_support::responses::ev_reasoning_item_added;
 use core_test_support::responses::ev_response_created;
@@ -477,6 +479,75 @@ async fn seed_and_compact(codex: &codex_core::CodexThread) -> Result<()> {
     wait_for_successful_turn_complete(codex).await;
     codex.submit(Op::Compact).await?;
     wait_for_successful_turn_complete(codex).await;
+    Ok(())
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn full_history_child_inherits_same_turn_token_budget_recovery_application() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let test = test_codex()
+        .with_config(|config| {
+            config.experimental_thread_store = ThreadStoreConfig::Local;
+            config.update_plan_enabled = true;
+            config.multi_agent_v2.preserve_fork_prefix = true;
+            for feature in [Feature::TokenBudget, Feature::Collab, Feature::MultiAgentV2] {
+                config
+                    .features
+                    .enable(feature)
+                    .expect("enable test feature");
+            }
+        })
+        .build_with_auto_env(&server)
+        .await?;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_function_call("rollover", "new_context", "{}"),
+                ev_completed("rollover-response"),
+            ]),
+            // A spawn tool can run before its own response is accepted. Consume recovery in a separate step of this turn.
+            sse(vec![
+                ev_function_call(
+                    "recovered",
+                    "update_plan",
+                    r#"{"plan":[{"step":"Inspect the project","status":"in_progress"}]}"#,
+                ),
+                ev_completed("recovered-response"),
+            ]),
+            sse(vec![
+                ev_function_call_with_namespace(
+                    "spawn",
+                    "collaboration",
+                    "spawn_agent",
+                    r#"{"task_name":"worker","message":"Inspect the project.","fork_turns":"all"}"#,
+                ),
+                ev_completed("spawn-response"),
+            ]),
+            sse(vec![ev_completed("done-1")]),
+            sse(vec![ev_completed("done-2")]),
+        ],
+    )
+    .await;
+    let mut created = test.thread_manager.subscribe_thread_created();
+    test.submit_turn(FIRST_USER).await?;
+    let child_id = created.try_recv().expect("spawn created a child");
+    let child = test.thread_manager.get_thread(child_id).await?;
+    wait_for_successful_turn_complete(&child).await;
+
+    let requests = responses.requests();
+    let _ = recovery_fragments(&requests[1]);
+    assert_no_recovery_fragments(&requests[2]);
+    let child_request = requests
+        .iter()
+        .find(|request| request.header("thread-id") == Some(child_id.to_string()))
+        .expect("child sampled with inherited history");
+    assert_eq!(
+        child_request.function_call_output_text("recovered"),
+        Some("Plan updated".to_string())
+    );
+    assert_no_recovery_fragments(child_request);
     Ok(())
 }
 
