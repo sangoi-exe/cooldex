@@ -1154,7 +1154,7 @@ impl BottomPane {
         self.pre_draw_tick_at(Instant::now());
     }
 
-    fn pre_draw_tick_at(&mut self, now: Instant) {
+    pub(crate) fn pre_draw_tick_at(&mut self, now: Instant) {
         self.composer.sync_popups();
         self.tick_active_view(now);
         self.schedule_active_view_frame();

@@ -334,11 +334,7 @@ impl App {
                 {
                     self.chat_widget
                         .dismiss_app_server_request(&resolved.request);
-                    if self.startup_pending_protected_request {
-                        self.startup_pending_protected_request =
-                            self.chat_widget.has_active_modal()
-                                || self.chat_widget.has_pending_protected_request();
-                    }
+                    self.reconcile_pending_startup_request();
                 }
             }
             ServerNotification::McpServerStatusUpdated(_) => {

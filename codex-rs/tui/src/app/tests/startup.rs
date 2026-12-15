@@ -801,6 +801,111 @@ async fn later_thread_approval_preserves_input_after_startup_boundary_ends() -> 
 }
 
 #[cfg(unix)]
+async fn check_last_question_expiring_before_drain_retry(
+    tui: &mut crate::tui::Tui,
+    app_server: &mut AppServerSession,
+) -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    app.startup_protected_input_boundary = true;
+    let thread_id = ThreadId::new();
+    app.enqueue_primary_thread_session(
+        test_thread_session(thread_id, test_path_buf("/tmp/project")),
+        Vec::new(),
+    )
+    .await?;
+    let mut question = request_user_input_request(thread_id, "turn", "question");
+    let ServerRequest::ToolRequestUserInput { params, .. } = &mut question else {
+        unreachable!();
+    };
+    params.is_blocking = false;
+    params.questions.push(single_choice_question());
+    let _ = app
+        .pending_app_server_requests
+        .note_server_request(&question);
+    app.handle_thread_event_now(ThreadBufferedEvent::Request(Box::new(question)));
+    app.chat_widget
+        .push_approval_request(ApprovalRequest::Permissions(PermissionsApprovalRequest {
+            thread_id,
+            thread_label: None,
+            request_id: AppServerRequestId::Integer(3),
+            environment_id: None,
+            reason: None,
+            permissions: Default::default(),
+        }));
+    app.chat_widget.dismiss_app_server_request(
+        &crate::app::app_server_requests::ResolvedAppServerRequest::PermissionsApproval {
+            thread_id: thread_id.to_string(),
+            request_id: AppServerRequestId::Integer(3),
+        },
+    );
+    crossterm::event::buffer_input(b"\x1b]10;")?;
+    app.handle_tui_event(tui, app_server, TuiEvent::Draw)
+        .await?;
+    assert!(matches!(
+        app.chat_widget.prompt_handoff(),
+        Some(PromptHandoff::RetryOnInput(_))
+    ));
+    assert!(app.startup_pending_protected_request);
+
+    // Expire the actual question without giving the terminal a chance to finish the drain.
+    crate::chatwidget::tests::helpers::tick_bottom_pane_at(
+        &mut app.chat_widget,
+        Instant::now() + Duration::from_secs(/*secs*/ 120),
+    );
+    app.handle_tui_event(tui, app_server, TuiEvent::Draw)
+        .await?;
+    let answer = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            AppEvent::SubmitThreadOp {
+                thread_id: owner,
+                op: op @ Op::UserInputAnswer { .. },
+            } if owner == thread_id => Some(op),
+            _ => None,
+        })
+        .expect("the last question should submit its automatic answer");
+    let resolution = app
+        .pending_app_server_requests
+        .take_resolution(&thread_id.to_string(), answer)
+        .unwrap()
+        .expect("the local answer must consume the pending RPC");
+    assert_eq!(resolution.request_id, AppServerRequestId::Integer(2));
+    assert!(!app.chat_widget.has_active_modal());
+    assert!(!app.startup_pending_protected_request);
+    assert!(app.startup_protected_input_boundary);
+
+    crossterm::event::buffer_input(b"1\x1b\\\x1b[C")?;
+    let crossterm::event::Event::Key(key) = crossterm::event::read()? else {
+        panic!("expected a fresh composer key");
+    };
+    assert_eq!(key.code, KeyCode::Right);
+    app.dispatch_tui_event(
+        tui,
+        app_server,
+        TuiEvent::Key(key),
+        /*startup_ready*/ true,
+    )
+    .await?;
+    assert!(!app.startup_protected_input_boundary);
+
+    let approval = exec_approval_request(thread_id, "turn", "later", /*approval_id*/ None);
+    let _ = app
+        .pending_app_server_requests
+        .note_server_request(&approval);
+    app.enqueue_primary_thread_request(approval).await?;
+    let event = app.active_thread_rx.as_mut().unwrap().try_recv()?;
+    crossterm::event::buffer_input(b"x")?;
+    app.handle_active_thread_event(tui, app_server, event)
+        .await?;
+    assert!(app.chat_widget.has_active_modal());
+    assert!(crossterm::event::poll(Duration::ZERO)?);
+    assert_eq!(
+        crossterm::event::read()?,
+        crossterm::event::Event::Key(KeyCode::Char('x').into())
+    );
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     use std::os::fd::FromRawFd;
@@ -858,6 +963,11 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut app_server =
         crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
+    boxed_future!(check_last_question_expiring_before_drain_retry(
+        &mut tui,
+        &mut app_server
+    ))
+    .await?;
     crossterm::event::buffer_input(b"\x1b]10;")?;
     let request = exec_approval_request(thread_id, "turn-1", "call-1", /*approval_id*/ None);
     let _ = app

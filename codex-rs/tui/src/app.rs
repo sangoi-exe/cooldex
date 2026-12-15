@@ -1359,7 +1359,17 @@ impl App {
         Ok(())
     }
 
+    fn reconcile_pending_startup_request(&mut self) {
+        if self.startup_pending_protected_request {
+            self.startup_pending_protected_request = self.chat_widget.has_active_modal()
+                || self.chat_widget.has_pending_protected_request();
+        }
+    }
+
     fn render_chat_widget_frame(&mut self, tui: &mut tui::Tui, screen_size: Size) -> Result<Rect> {
+        // Merge-safety anchor: a timer can finish the last quarantined question before
+        // input retries its drain. Only an admitted input ends startup itself.
+        self.reconcile_pending_startup_request();
         self.chat_widget
             .set_sparkle_terminal_focus(tui.is_terminal_focused());
         let area = if tui.is_owned_screen() {

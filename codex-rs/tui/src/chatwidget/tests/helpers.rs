@@ -1240,6 +1240,11 @@ pub(super) fn active_blob(chat: &ChatWidget) -> String {
     lines_to_single_string(&lines)
 }
 
+#[cfg(unix)]
+pub(crate) fn tick_bottom_pane_at(chat: &mut ChatWidget, now: Instant) {
+    chat.bottom_pane.pre_draw_tick_at(now);
+}
+
 pub(super) fn expire_quiet_hook_linger(chat: &mut ChatWidget) {
     if let Some(cell) = chat.active_hook_cell.as_mut() {
         cell.expire_quiet_runs_now_for_test();
