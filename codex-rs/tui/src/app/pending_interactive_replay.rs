@@ -31,20 +31,14 @@ impl ElicitationRequestKey {
 // - outbound ops that resolve a prompt (`note_outbound_op`)
 // - buffer eviction (`note_evicted_event`)
 //
-// We keep both fast lookup sets (for snapshot filtering by call_id/request key) and
-// turn-indexed queues/vectors so turn completion or interruption can clear
-// stale prompts tied to a turn. `request_user_input` removal is FIFO because
-// the overlay answers queued prompts in FIFO order for a shared `turn_id`.
+// Merge-safety anchor: this store is per thread. Questions and permissions use the RPC ID
+// rather than an item index or queue; the turn is only needed for cleanup.
 pub(super) struct PendingInteractiveReplayState {
     exec_approval_call_ids: HashSet<String>,
     exec_approval_call_ids_by_turn_id: HashMap<String, Vec<String>>,
     patch_approval_call_ids: HashSet<String>,
     patch_approval_call_ids_by_turn_id: HashMap<String, Vec<String>>,
     elicitation_requests: HashSet<ElicitationRequestKey>,
-    request_permissions_call_ids: HashSet<String>,
-    request_permissions_call_ids_by_turn_id: HashMap<String, Vec<String>>,
-    request_user_input_call_ids: HashSet<String>,
-    request_user_input_call_ids_by_turn_id: HashMap<String, Vec<String>>,
     pending_requests_by_request_id: HashMap<AppServerRequestId, PendingInteractiveRequest>,
 }
 
@@ -61,11 +55,9 @@ enum PendingInteractiveRequest {
     Elicitation(ElicitationRequestKey),
     RequestPermissions {
         turn_id: String,
-        item_id: String,
     },
     RequestUserInput {
         turn_id: String,
-        item_id: String,
     },
 }
 
@@ -134,40 +126,9 @@ impl PendingInteractiveReplayState {
                     },
                 );
             }
-            AppCommand::RequestPermissionsResponse { id, .. } => {
-                self.request_permissions_call_ids.remove(id);
-                Self::remove_call_id_from_turn_map(
-                    &mut self.request_permissions_call_ids_by_turn_id,
-                    id,
-                );
-                self.pending_requests_by_request_id.retain(
-                    |_, pending| {
-                        !matches!(pending, PendingInteractiveRequest::RequestPermissions { item_id, .. } if item_id == id)
-                    },
-                );
-            }
-            // `Op::UserInputAnswer` identifies the turn, not the prompt call_id. The UI
-            // answers queued prompts for the same turn in FIFO order, so remove the oldest
-            // queued call_id for that turn.
-            AppCommand::UserInputAnswer { id, .. } => {
-                let mut remove_turn_entry = false;
-                if let Some(call_ids) = self.request_user_input_call_ids_by_turn_id.get_mut(id) {
-                    if !call_ids.is_empty() {
-                        let call_id = call_ids.remove(0);
-                        self.request_user_input_call_ids.remove(&call_id);
-                        self.pending_requests_by_request_id.retain(
-                            |_, pending| {
-                                !matches!(pending, PendingInteractiveRequest::RequestUserInput { item_id, .. } if *item_id == call_id)
-                            },
-                        );
-                    }
-                    if call_ids.is_empty() {
-                        remove_turn_entry = true;
-                    }
-                }
-                if remove_turn_entry {
-                    self.request_user_input_call_ids_by_turn_id.remove(id);
-                }
+            AppCommand::RequestPermissionsResponse { id, .. }
+            | AppCommand::UserInputAnswer { id, .. } => {
+                self.pending_requests_by_request_id.remove(id);
             }
             _ => {}
         }
@@ -220,32 +181,18 @@ impl PendingInteractiveReplayState {
                 );
             }
             ServerRequest::ToolRequestUserInput { request_id, params } => {
-                self.request_user_input_call_ids
-                    .insert(params.item_id.clone());
-                self.request_user_input_call_ids_by_turn_id
-                    .entry(params.turn_id.clone())
-                    .or_default()
-                    .push(params.item_id.clone());
                 self.pending_requests_by_request_id.insert(
                     request_id.clone(),
                     PendingInteractiveRequest::RequestUserInput {
                         turn_id: params.turn_id.clone(),
-                        item_id: params.item_id.clone(),
                     },
                 );
             }
             ServerRequest::PermissionsRequestApproval { request_id, params } => {
-                self.request_permissions_call_ids
-                    .insert(params.item_id.clone());
-                self.request_permissions_call_ids_by_turn_id
-                    .entry(params.turn_id.clone())
-                    .or_default()
-                    .push(params.item_id.clone());
                 self.pending_requests_by_request_id.insert(
                     request_id.clone(),
                     PendingInteractiveRequest::RequestPermissions {
                         turn_id: params.turn_id.clone(),
-                        item_id: params.item_id.clone(),
                     },
                 );
             }
@@ -275,8 +222,12 @@ impl PendingInteractiveReplayState {
             ServerNotification::TurnCompleted(notification) => {
                 self.clear_exec_approval_turn(&notification.turn.id);
                 self.clear_patch_approval_turn(&notification.turn.id);
-                self.clear_request_permissions_turn(&notification.turn.id);
-                self.clear_request_user_input_turn(&notification.turn.id);
+                self.pending_requests_by_request_id.retain(|_, pending| {
+                    !matches!(pending,
+                        PendingInteractiveRequest::RequestPermissions { turn_id }
+                        | PendingInteractiveRequest::RequestUserInput { turn_id }
+                        if turn_id == &notification.turn.id)
+                });
             }
             ServerNotification::ServerRequestResolved(notification) => {
                 self.remove_request(&notification.request_id);
@@ -315,39 +266,10 @@ impl PendingInteractiveReplayState {
                         request_id.clone(),
                     ));
             }
-            ServerRequest::ToolRequestUserInput { params, .. } => {
-                self.request_user_input_call_ids.remove(&params.item_id);
-                let mut remove_turn_entry = false;
-                if let Some(call_ids) = self
-                    .request_user_input_call_ids_by_turn_id
-                    .get_mut(&params.turn_id)
-                {
-                    call_ids.retain(|call_id| call_id != &params.item_id);
-                    if call_ids.is_empty() {
-                        remove_turn_entry = true;
-                    }
-                }
-                if remove_turn_entry {
-                    self.request_user_input_call_ids_by_turn_id
-                        .remove(&params.turn_id);
-                }
-            }
-            ServerRequest::PermissionsRequestApproval { params, .. } => {
-                self.request_permissions_call_ids.remove(&params.item_id);
-                let mut remove_turn_entry = false;
-                if let Some(call_ids) = self
-                    .request_permissions_call_ids_by_turn_id
-                    .get_mut(&params.turn_id)
-                {
-                    call_ids.retain(|call_id| call_id != &params.item_id);
-                    if call_ids.is_empty() {
-                        remove_turn_entry = true;
-                    }
-                }
-                if remove_turn_entry {
-                    self.request_permissions_call_ids_by_turn_id
-                        .remove(&params.turn_id);
-                }
+            ServerRequest::ToolRequestUserInput { request_id, .. }
+            | ServerRequest::PermissionsRequestApproval { request_id, .. } => {
+                self.pending_requests_by_request_id.remove(request_id);
+                return;
             }
             _ => {}
         }
@@ -369,11 +291,9 @@ impl PendingInteractiveReplayState {
                     params.server_name.clone(),
                     request_id.clone(),
                 )),
-            ServerRequest::ToolRequestUserInput { params, .. } => {
-                self.request_user_input_call_ids.contains(&params.item_id)
-            }
-            ServerRequest::PermissionsRequestApproval { params, .. } => {
-                self.request_permissions_call_ids.contains(&params.item_id)
+            ServerRequest::ToolRequestUserInput { request_id, .. }
+            | ServerRequest::PermissionsRequestApproval { request_id, .. } => {
+                self.pending_requests_by_request_id.contains_key(request_id)
             }
             _ => true,
         }
@@ -383,37 +303,18 @@ impl PendingInteractiveReplayState {
         !self.exec_approval_call_ids.is_empty()
             || !self.patch_approval_call_ids.is_empty()
             || !self.elicitation_requests.is_empty()
-            || !self.request_permissions_call_ids.is_empty()
+            || self.pending_requests_by_request_id.values().any(|pending| {
+                matches!(
+                    pending,
+                    PendingInteractiveRequest::RequestPermissions { .. }
+                )
+            })
     }
 
     pub(super) fn has_pending_thread_user_input(&self) -> bool {
-        !self.request_user_input_call_ids.is_empty()
-    }
-
-    fn clear_request_user_input_turn(&mut self, turn_id: &str) {
-        if let Some(call_ids) = self.request_user_input_call_ids_by_turn_id.remove(turn_id) {
-            for call_id in call_ids {
-                self.request_user_input_call_ids.remove(&call_id);
-            }
-        }
-        self.pending_requests_by_request_id.retain(
-            |_, pending| {
-                !matches!(pending, PendingInteractiveRequest::RequestUserInput { turn_id: pending_turn_id, .. } if pending_turn_id == turn_id)
-            },
-        );
-    }
-
-    fn clear_request_permissions_turn(&mut self, turn_id: &str) {
-        if let Some(call_ids) = self.request_permissions_call_ids_by_turn_id.remove(turn_id) {
-            for call_id in call_ids {
-                self.request_permissions_call_ids.remove(&call_id);
-            }
-        }
-        self.pending_requests_by_request_id.retain(
-            |_, pending| {
-                !matches!(pending, PendingInteractiveRequest::RequestPermissions { turn_id: pending_turn_id, .. } if pending_turn_id == turn_id)
-            },
-        );
+        self.pending_requests_by_request_id
+            .values()
+            .any(|pending| matches!(pending, PendingInteractiveRequest::RequestUserInput { .. }))
     }
 
     fn clear_exec_approval_turn(&mut self, turn_id: &str) {
@@ -475,10 +376,6 @@ impl PendingInteractiveReplayState {
         self.patch_approval_call_ids.clear();
         self.patch_approval_call_ids_by_turn_id.clear();
         self.elicitation_requests.clear();
-        self.request_permissions_call_ids.clear();
-        self.request_permissions_call_ids_by_turn_id.clear();
-        self.request_user_input_call_ids.clear();
-        self.request_user_input_call_ids_by_turn_id.clear();
         self.pending_requests_by_request_id.clear();
     }
 
@@ -509,22 +406,8 @@ impl PendingInteractiveReplayState {
             PendingInteractiveRequest::Elicitation(key) => {
                 self.elicitation_requests.remove(&key);
             }
-            PendingInteractiveRequest::RequestPermissions { turn_id, item_id } => {
-                self.request_permissions_call_ids.remove(&item_id);
-                Self::remove_call_id_from_turn_map_entry(
-                    &mut self.request_permissions_call_ids_by_turn_id,
-                    &turn_id,
-                    &item_id,
-                );
-            }
-            PendingInteractiveRequest::RequestUserInput { turn_id, item_id } => {
-                self.request_user_input_call_ids.remove(&item_id);
-                Self::remove_call_id_from_turn_map_entry(
-                    &mut self.request_user_input_call_ids_by_turn_id,
-                    &turn_id,
-                    &item_id,
-                );
-            }
+            PendingInteractiveRequest::RequestPermissions { .. }
+            | PendingInteractiveRequest::RequestUserInput { .. } => {}
         }
     }
 
@@ -551,14 +434,6 @@ impl PendingInteractiveReplayState {
                 PendingInteractiveRequest::Elicitation(key),
                 ServerRequest::McpServerElicitationRequest { request_id, params },
             ) => key.server_name == params.server_name && key.request_id == *request_id,
-            (
-                PendingInteractiveRequest::RequestPermissions { turn_id, item_id },
-                ServerRequest::PermissionsRequestApproval { params, .. },
-            ) => turn_id == &params.turn_id && item_id == &params.item_id,
-            (
-                PendingInteractiveRequest::RequestUserInput { turn_id, item_id },
-                ServerRequest::ToolRequestUserInput { params, .. },
-            ) => turn_id == &params.turn_id && item_id == &params.item_id,
             _ => false,
         }
     }
@@ -593,13 +468,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::collections::HashMap;
 
-    fn request_user_input_request(call_id: &str, turn_id: &str) -> ServerRequest {
+    fn request_user_input_request(request_id: AppServerRequestId) -> ServerRequest {
         ServerRequest::ToolRequestUserInput {
-            request_id: AppServerRequestId::Integer(1),
+            request_id,
             params: ToolRequestUserInputParams {
                 thread_id: "thread-1".to_string(),
-                turn_id: turn_id.to_string(),
-                item_id: call_id.to_string(),
+                turn_id: "turn-1".to_string(),
+                item_id: "call-1".to_string(),
                 questions: Vec::new(),
                 is_blocking: true,
                 auto_resolution_ms: None,
@@ -703,7 +578,7 @@ mod tests {
     #[test]
     fn thread_event_snapshot_keeps_pending_request_user_input() {
         let mut store = ThreadEventStore::new(/*capacity*/ 8);
-        let request = request_user_input_request("call-1", "turn-1");
+        let request = request_user_input_request(AppServerRequestId::Integer(1));
 
         store.push_request(request);
 
@@ -723,10 +598,10 @@ mod tests {
     #[test]
     fn thread_event_snapshot_drops_resolved_request_user_input_after_user_answer() {
         let mut store = ThreadEventStore::new(/*capacity*/ 8);
-        store.push_request(request_user_input_request("call-1", "turn-1"));
+        store.push_request(request_user_input_request(AppServerRequestId::Integer(1)));
 
         store.note_outbound_op(&Op::UserInputAnswer {
-            id: "turn-1".to_string(),
+            id: AppServerRequestId::Integer(1),
             response: ToolRequestUserInputResponse {
                 answers: HashMap::new(),
             },
@@ -742,7 +617,7 @@ mod tests {
     #[test]
     fn thread_event_snapshot_drops_resolved_request_user_input_after_server_resolution() {
         let mut store = ThreadEventStore::new(/*capacity*/ 8);
-        store.push_request(request_user_input_request("call-1", "turn-1"));
+        store.push_request(request_user_input_request(AppServerRequestId::Integer(1)));
 
         store.push_notification(request_resolved(AppServerRequestId::Integer(1)));
 
@@ -812,56 +687,70 @@ mod tests {
     }
 
     #[test]
-    fn thread_event_snapshot_drops_answered_request_user_input_for_multi_prompt_turn() {
+    fn thread_event_snapshot_keeps_first_question_when_second_is_answered() {
         let mut store = ThreadEventStore::new(/*capacity*/ 8);
-        store.push_request(request_user_input_request("call-1", "turn-1"));
+        let first = request_user_input_request(AppServerRequestId::Integer(1));
+        let second = request_user_input_request(AppServerRequestId::String("1".into()));
+        store.push_request(first.clone());
+        store.push_request(second);
 
         store.note_outbound_op(&Op::UserInputAnswer {
-            id: "turn-1".to_string(),
+            id: AppServerRequestId::String("1".into()),
             response: ToolRequestUserInputResponse {
                 answers: HashMap::new(),
             },
         });
 
-        store.push_request(request_user_input_request("call-2", "turn-1"));
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.events.len(), 1);
-        assert!(matches!(
-            snapshot.events.first(),
-            Some(ThreadBufferedEvent::Request(request))
-                if matches!(
-                    request.as_ref(),
-                    ServerRequest::ToolRequestUserInput { params, .. }
-                        if params.item_id == "call-2"
-                )
-        ));
+        assert_eq!(store.pending_replay_requests(), vec![first]);
+        store.push_notification(turn_completed("turn-1"));
+        assert!(store.pending_replay_requests().is_empty());
     }
 
     #[test]
-    fn thread_event_snapshot_keeps_newer_request_user_input_pending_when_same_turn_has_queue() {
-        let mut store = ThreadEventStore::new(/*capacity*/ 8);
-        store.push_request(request_user_input_request("call-1", "turn-1"));
-        store.push_request(request_user_input_request("call-2", "turn-1"));
+    fn evicting_a_question_keeps_the_next_request_for_the_same_item() {
+        let mut store = ThreadEventStore::new(/*capacity*/ 1);
+        let second = request_user_input_request(AppServerRequestId::Integer(2));
+        store.push_request(request_user_input_request(AppServerRequestId::Integer(1)));
+        store.push_request(second.clone());
 
-        store.note_outbound_op(&Op::UserInputAnswer {
-            id: "turn-1".to_string(),
-            response: ToolRequestUserInputResponse {
-                answers: HashMap::new(),
+        assert_eq!(store.pending_replay_requests(), vec![second]);
+    }
+
+    #[test]
+    fn same_item_permissions_replay_until_each_rpc_resolves() {
+        let mut store = ThreadEventStore::new(/*capacity*/ 8);
+        let permission = |id| ServerRequest::PermissionsRequestApproval {
+            request_id: AppServerRequestId::Integer(id),
+            params: codex_app_server_protocol::PermissionsRequestApprovalParams {
+                thread_id: "thread-1".into(),
+                turn_id: "turn-1".into(),
+                item_id: "same-item".into(),
+                environment_id: None,
+                started_at_ms: 0,
+                cwd: test_path_buf("/tmp").abs().into(),
+                reason: None,
+                permissions: codex_app_server_protocol::RequestPermissionProfile {
+                    network: None,
+                    file_system: None,
+                },
+            },
+        };
+        store.push_request(permission(/*id*/ 1));
+        store.push_request(permission(/*id*/ 2));
+        store.push_notification(request_resolved(AppServerRequestId::Integer(1)));
+
+        assert_eq!(store.pending_replay_requests(), vec![permission(/*id*/ 2)]);
+        assert!(store.has_pending_thread_approvals());
+        store.note_outbound_op(&Op::RequestPermissionsResponse {
+            id: AppServerRequestId::Integer(2),
+            response: codex_protocol::request_permissions::RequestPermissionsResponse {
+                permissions: Default::default(),
+                scope: codex_protocol::request_permissions::PermissionGrantScope::Turn,
+                strict_auto_review: false,
             },
         });
-
-        let snapshot = store.snapshot();
-        assert_eq!(snapshot.events.len(), 1);
-        assert!(matches!(
-            snapshot.events.first(),
-            Some(ThreadBufferedEvent::Request(request))
-                if matches!(
-                    request.as_ref(),
-                    ServerRequest::ToolRequestUserInput { params, .. }
-                        if params.item_id == "call-2"
-                )
-        ));
+        assert!(!store.has_pending_thread_approvals());
+        assert!(store.pending_replay_requests().is_empty());
     }
 
     #[test]
@@ -968,7 +857,7 @@ mod tests {
     #[test]
     fn request_user_input_does_not_count_as_pending_thread_approval() {
         let mut store = ThreadEventStore::new(/*capacity*/ 8);
-        store.push_request(request_user_input_request("call-1", "turn-1"));
+        store.push_request(request_user_input_request(AppServerRequestId::Integer(1)));
 
         assert_eq!(store.has_pending_thread_approvals(), false);
     }

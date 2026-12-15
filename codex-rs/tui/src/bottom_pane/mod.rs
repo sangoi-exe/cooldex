@@ -53,7 +53,6 @@ pub(crate) use bottom_pane_view::BottomPaneView;
 pub(crate) use bottom_pane_view::ViewCompletion;
 pub(crate) use bottom_pane_view::ViewPresentation;
 use codex_app_server_protocol::SkillMetadata;
-use codex_app_server_protocol::ToolRequestUserInputParams;
 use codex_features::Features;
 use codex_file_search::FileMatch;
 use codex_plugin::PluginCapabilitySummary;
@@ -121,6 +120,7 @@ pub(crate) use footer::footer_content;
 pub(crate) use mcp_server_elicitation::McpServerElicitationFormRequest;
 pub(crate) use mcp_server_elicitation::McpServerElicitationOverlay;
 pub(crate) use request_user_input::RequestUserInputOverlay;
+pub(crate) use request_user_input::UserInputRequest;
 pub(crate) use status_line_style::STATUS_LINE_SEPARATOR;
 pub(crate) use status_line_style::status_line_from_segments;
 pub(crate) use voice_strip::VoiceStripPhase;
@@ -964,6 +964,9 @@ impl BottomPane {
                 )
             };
 
+            if self.queued_prompt_needs_draw() {
+                self.suppress_current_view_key_until_release(routed_key, Instant::now());
+            }
             if ctrl_c_completed {
                 self.pop_active_view_with_completion(completion);
                 if let Some(next_view) = self.view_stack.last()
@@ -1068,6 +1071,12 @@ impl BottomPane {
             let view_complete = view.is_complete();
             let completion = view.completion();
             if matches!(event, CancellationEvent::Handled) {
+                if self.queued_prompt_needs_draw() {
+                    self.suppress_current_view_key_until_release(
+                        key_hint::ctrl(KeyCode::Char('c')),
+                        Instant::now(),
+                    );
+                }
                 if view_complete {
                     self.pop_active_view_with_completion(completion);
                 }
@@ -1931,6 +1940,17 @@ impl BottomPane {
                 .inline_popup_owns_physical_key_event(key_event)
     }
 
+    pub(crate) fn queued_prompt_needs_draw(&self) -> bool {
+        self.active_view()
+            .is_some_and(BottomPaneView::queued_prompt_needs_draw)
+    }
+
+    pub(crate) fn finish_queued_prompt_draw(&mut self) {
+        if let Some(view) = self.view_stack.last_mut() {
+            view.finish_queued_prompt_draw();
+        }
+    }
+
     pub(crate) fn active_view_accepts_input_when_disconnected(&self) -> bool {
         self.active_view()
             .is_some_and(BottomPaneView::accepts_input_when_disconnected)
@@ -2133,7 +2153,7 @@ impl BottomPane {
     }
 
     /// Called when the agent requests user input.
-    pub fn push_user_input_request(&mut self, request: ToolRequestUserInputParams) {
+    pub fn push_user_input_request(&mut self, request: UserInputRequest) {
         let request = if let Some(view) = self.view_stack.last_mut() {
             match view.try_consume_user_input_request(request) {
                 Some(request) => request,
@@ -2833,12 +2853,10 @@ mod tests {
             pane.handle_key_event(KeyEvent::from(KeyCode::Char(ch)));
         }
         assert!(pane.composer.is_in_paste_burst());
-        let request = ToolRequestUserInputParams {
-            thread_id: "thread".into(),
-            turn_id: "turn".into(),
-            item_id: "call".into(),
+        let request = UserInputRequest {
+            request_id: codex_app_server_protocol::RequestId::String("call".into()),
+            thread_id: codex_protocol::ThreadId::new(),
             is_blocking: true,
-            auto_resolution_ms: None,
             questions: vec![codex_app_server_protocol::ToolRequestUserInputQuestion {
                 id: "question".into(),
                 header: String::new(),

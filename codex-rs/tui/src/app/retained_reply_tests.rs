@@ -1,9 +1,11 @@
-//! Exercises origin-bound approval replies through real WebSocket workers.
+//! Exercises origin-bound approval and question replies through real WebSocket workers.
 
 use super::*;
 use crate::app::app_server_requests::BufferedServerRequest;
+use crate::app_event::AppEvent;
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::ThreadParamsMode;
+use crate::chatwidget::tests::helpers::set_active_cell;
 use codex_app_server_client::AppServerEvent;
 use codex_app_server_protocol::CommandExecutionApprovalDecision;
 use codex_app_server_protocol::CommandExecutionRequestApprovalParams;
@@ -11,6 +13,9 @@ use codex_app_server_protocol::FileChangeApprovalDecision;
 use codex_app_server_protocol::FileChangeRequestApprovalParams;
 use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::JSONRPCResponse;
+use codex_app_server_protocol::ToolRequestUserInputAnswer;
+use codex_app_server_protocol::ToolRequestUserInputParams;
+use codex_app_server_protocol::ToolRequestUserInputResponse;
 use codex_protocol::ThreadId;
 use futures::SinkExt;
 use futures::StreamExt;
@@ -180,15 +185,53 @@ async fn direct_and_buffered_colliding_ids_reply_on_their_origin() -> color_eyre
     Ok(())
 }
 
+fn question(thread: ThreadId, id: i64) -> ServerRequest {
+    ServerRequest::ToolRequestUserInput {
+        request_id: AppServerRequestId::Integer(id),
+        params: ToolRequestUserInputParams {
+            thread_id: thread.to_string(),
+            turn_id: "turn".into(),
+            item_id: "same-item".into(),
+            questions: vec![ToolRequestUserInputQuestion {
+                id: "q".into(),
+                header: "Proceed".into(),
+                question: format!("Proceed with request {id}?"),
+                is_other: false,
+                is_secret: false,
+                options: None,
+            }],
+            is_blocking: true,
+            auto_resolution_ms: None,
+        },
+    }
+}
+
+fn answer(id: i64) -> AppCommand {
+    AppCommand::UserInputAnswer {
+        id: AppServerRequestId::Integer(id),
+        response: ToolRequestUserInputResponse {
+            answers: HashMap::from([(
+                "q".into(),
+                ToolRequestUserInputAnswer {
+                    answers: vec!["yes".into()],
+                },
+            )]),
+        },
+    }
+}
+
 #[tokio::test]
 async fn closed_origin_consumes_reply_without_falling_through() -> color_eyre::Result<()> {
-    let (mut app, _events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
     let (original, _replies, task) = connection().await?;
     let thread = ThreadId::new();
-    let request = BufferedServerRequest::new(patch_request(thread), &original.request_handle());
-    app.pending_app_server_requests
-        .note_buffered_request(&request);
-    app.enqueue_thread_request(thread, request.request).await?;
+    app.active_thread_id = Some(thread);
+    for request in [patch_request(thread), question(thread, /*id*/ 8)] {
+        let request = BufferedServerRequest::new(request, &original.request_handle());
+        app.pending_app_server_requests
+            .note_buffered_request(&request);
+        app.enqueue_thread_request(thread, request.request).await?;
+    }
     original.shutdown().await?;
     task.await??;
 
@@ -203,6 +246,23 @@ async fn closed_origin_consumes_reply_without_falling_through() -> color_eyre::R
         .await?
     );
     assert!(
+        app.try_resolve_app_server_request(thread, &answer(/*id*/ 8))
+            .await?
+    );
+    assert!(
+        !app.pending_app_server_requests
+            .contains_server_request(&question(thread, /*id*/ 8))
+    );
+    while let Ok(event) = events.try_recv() {
+        if let AppEvent::InsertHistoryCell(cell) = event {
+            assert!(
+                !cell
+                    .as_any()
+                    .is::<history_cell::RequestUserInputResultCell>()
+            );
+        }
+    }
+    assert!(
         app.thread_event_channels[&thread]
             .store
             .lock()
@@ -210,5 +270,127 @@ async fn closed_origin_consumes_reply_without_falling_through() -> color_eyre::R
             .pending_replay_requests()
             .is_empty()
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn only_the_live_question_gets_a_reply_and_history() -> color_eyre::Result<()> {
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    let (server, mut replies, task) = connection().await?;
+    let thread = ThreadId::new();
+    app.active_thread_id = Some(thread);
+    // An MCP call can ask for approval after its activity has started.
+    let call = history_cell::new_active_mcp_tool_call(
+        "same-item".into(),
+        history_cell::McpInvocation {
+            server: "search".into(),
+            tool: "find".into(),
+            arguments: None,
+        },
+        /*animations_enabled*/ false,
+    );
+    set_active_cell(&mut app.chat_widget, Box::new(call));
+    let pending = &mut app.pending_app_server_requests;
+    for id in [8, 9] {
+        pending.note_buffered_request(&BufferedServerRequest::new(
+            question(thread, id),
+            &server.request_handle(),
+        ));
+    }
+    pending
+        .resolve_notification(&thread.to_string(), &AppServerRequestId::Integer(8))
+        .unwrap();
+    assert!(
+        app.try_resolve_app_server_request(thread, &answer(/*id*/ 8))
+            .await?
+    );
+    assert!(events.try_recv().is_err());
+    assert!(
+        app.try_resolve_app_server_request(thread, &answer(/*id*/ 9))
+            .await?
+    );
+    let AppEvent::InsertHistoryCell(cell) = events.try_recv()? else {
+        panic!("expected the accepted answer in history");
+    };
+    let result = cell
+        .as_any()
+        .downcast_ref::<history_cell::RequestUserInputResultCell>()
+        .unwrap();
+    assert_eq!(result.questions[0].question, "Proceed with request 9?");
+    assert_eq!(result.answers["q"].answers, vec!["yes"]);
+    assert!(
+        app.chat_widget
+            .active_cell_transcript_lines(/*width*/ 80)
+            .is_some()
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(/*secs*/ 5), replies.recv()).await?,
+        Some(JSONRPCMessage::Response(JSONRPCResponse {
+            id: AppServerRequestId::Integer(9),
+            result: json!({"answers": {"q": {"answers": ["yes"]}}})
+        }))
+    );
+    server.shutdown().await?;
+    task.await??;
+    assert_eq!(replies.recv().await, None);
+    Ok(())
+}
+
+#[tokio::test]
+async fn permission_denials_only_enter_the_displayed_owners_history() -> color_eyre::Result<()> {
+    let (mut app, mut events, _ops) = crate::app::tests::make_test_app_with_channels().await;
+    let (server, mut replies, task) = connection().await?;
+    let owner = ThreadId::new();
+    app.active_thread_id = Some(ThreadId::new());
+    for id in [1, 2] {
+        let request = serde_json::from_value(json!({
+            "method": "item/permissions/requestApproval",
+            "id": id,
+            "params": {
+                "threadId": owner.to_string(),
+                "turnId": "turn",
+                "itemId": "same-item",
+                "startedAtMs": 0,
+                "cwd": if cfg!(windows) { r"C:\tmp" } else { "/tmp" },
+                "permissions": {"network": {"enabled": true}},
+            },
+        }))?;
+        app.pending_app_server_requests
+            .note_buffered_request(&BufferedServerRequest::new(
+                request,
+                &server.request_handle(),
+            ));
+    }
+    for id in [2, 1] {
+        let op = AppCommand::RequestPermissionsResponse {
+            id: AppServerRequestId::Integer(id),
+            response: codex_protocol::request_permissions::RequestPermissionsResponse {
+                permissions: Default::default(),
+                scope: PermissionGrantScope::Turn,
+                strict_auto_review: false,
+            },
+        };
+        assert!(app.try_resolve_app_server_request(owner, &op).await?);
+        assert_eq!(
+            timeout(Duration::from_secs(/*secs*/ 5), replies.recv()).await?,
+            Some(JSONRPCMessage::Response(JSONRPCResponse {
+                id: AppServerRequestId::Integer(id),
+                result: json!({"permissions": {}, "scope": "turn"})
+            }))
+        );
+        if id == 2 {
+            assert!(events.try_recv().is_err());
+            app.active_thread_id = Some(owner);
+        }
+    }
+    let AppEvent::InsertHistoryCell(cell) = events.try_recv()? else {
+        panic!("expected the accepted permission denial in history");
+    };
+    assert_eq!(
+        cell.display_lines(/*width*/ 80)[0].to_string(),
+        "You did not grant additional permissions"
+    );
+    server.shutdown().await?;
+    task.await??;
     Ok(())
 }

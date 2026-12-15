@@ -7,6 +7,7 @@ use super::app_server_event_targets::ServerNotificationThreadTarget;
 use super::app_server_event_targets::server_notification_thread_target;
 use super::app_server_event_targets::server_request_thread_id;
 use super::app_server_requests::BufferedServerRequest;
+use super::app_server_requests::ResolvedAppServerRequest;
 use crate::app_event::AppEvent;
 use crate::app_event::RateLimitRefreshOrigin;
 #[cfg(any(target_os = "windows", test))]
@@ -324,8 +325,10 @@ impl App {
                 if let Some(resolved) = self
                     .pending_app_server_requests
                     .resolve_notification(&notification.thread_id, &notification.request_id)
-                    && self.chat_widget.thread_id().map(|id| id.to_string())
-                        == Some(resolved.thread_id)
+                    // A background permission prompt can be visible in the foreground.
+                    // Its overlay checks both the owning thread and the RPC ID.
+                    && (matches!(resolved.request, ResolvedAppServerRequest::PermissionsApproval { .. })
+                        || self.chat_widget.thread_id().map(|id| id.to_string()) == Some(resolved.thread_id))
                 {
                     self.chat_widget
                         .dismiss_app_server_request(&resolved.request);

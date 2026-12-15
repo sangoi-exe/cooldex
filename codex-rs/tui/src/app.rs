@@ -855,6 +855,16 @@ impl App {
         self.invalidate_right_click_paste(&event);
         self.finish_clipboard(tui, &event);
         let event = self.finish_right_click_paste(tui, event);
+        if self.overlay.is_none()
+            && self.chat_widget.queued_prompt_needs_draw()
+            && matches!(
+                &event,
+                TuiEvent::Key(_) | TuiEvent::Paste(_) | TuiEvent::Mouse(_)
+            )
+        {
+            tui.frame_requester().schedule_frame();
+            return Ok(AppRunControl::Continue);
+        }
         if self.startup_protected_input_boundary
             && self.startup_pending_protected_request
             && self.chat_widget.has_active_modal()
@@ -1293,9 +1303,30 @@ impl App {
     fn render_chat_widget_frame(&mut self, tui: &mut tui::Tui, screen_size: Size) -> Result<Rect> {
         self.chat_widget
             .set_sparkle_terminal_focus(tui.is_terminal_focused());
-        if tui.is_owned_screen() {
-            return self.render_owned_transcript(tui, screen_size);
+        let area = if tui.is_owned_screen() {
+            self.render_owned_transcript(tui, screen_size)?
+        } else {
+            self.render_inline_chat_widget_frame(tui, screen_size)?
+        };
+        // Merge-safety anchor: a queued prompt stays quarantined independently of startup, including when a redraw beats buffered input or a timer advances the queue during pre_draw_tick.
+        if !area.is_empty() && self.overlay.is_none() && self.chat_widget.queued_prompt_needs_draw()
+        {
+            match tui.discard_pending_input_before_interactive_screen() {
+                Ok(()) => self.chat_widget.finish_queued_prompt_draw(),
+                Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
+                    tui.frame_requester().schedule_frame();
+                }
+                Err(err) => return Err(err.into()),
+            }
         }
+        Ok(area)
+    }
+
+    fn render_inline_chat_widget_frame(
+        &mut self,
+        tui: &mut tui::Tui,
+        screen_size: Size,
+    ) -> Result<Rect> {
         self.prepare_frame_images();
         self.chat_widget
             .empty_state_animation

@@ -923,9 +923,92 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     .await?;
     assert!(!app.chat_widget.has_active_modal());
 
+    app.startup_protected_input_boundary = false;
+    // Denying permissions can expose another approval. The old prompt's input
+    // must not approve that command, even if the next draw wins the race.
+    app.chat_widget
+        .push_approval_request(ApprovalRequest::Permissions(PermissionsApprovalRequest {
+            thread_id,
+            thread_label: None,
+            request_id: AppServerRequestId::Integer(3),
+            environment_id: None,
+            reason: None,
+            permissions: Default::default(),
+        }));
+    app.chat_widget.handle_server_request(
+        exec_approval_request(thread_id, "turn-1", "next", /*approval_id*/ None),
+        /*replay_kind*/ None,
+    );
+    let esc = TuiEvent::Key(KeyCode::Esc.into());
+    app.handle_tui_event(&mut tui, &mut app_server, esc).await?;
+    assert!(app.chat_widget.queued_prompt_needs_draw());
+    crossterm::event::buffer_input(b"y")?;
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+        .await?;
+    assert!(buffer_text(tui.terminal.previous_buffer()).contains("echo hello"));
+    assert!(!crossterm::event::poll(std::time::Duration::ZERO)?);
+    let repeat = KeyEvent::new_with_kind(KeyCode::Esc, KeyModifiers::NONE, KeyEventKind::Repeat);
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(repeat))
+        .await?;
+    assert!(app.chat_widget.has_active_modal());
+    let accept = TuiEvent::Key(KeyCode::Char('y').into());
+    app.handle_tui_event(&mut tui, &mut app_server, accept)
+        .await?;
+    assert!(!app.chat_widget.has_active_modal());
+
+    // A remote resolution can advance a question without an activation key.
+    // Both questions share an item; the RPC IDs differ only in type.
+    for request_id in [
+        AppServerRequestId::Integer(4),
+        AppServerRequestId::String("4".into()),
+    ] {
+        let mut request = request_user_input_request(thread_id, "turn-1", "question");
+        let ServerRequest::ToolRequestUserInput {
+            request_id: id,
+            params,
+        } = &mut request
+        else {
+            unreachable!();
+        };
+        *id = request_id;
+        params.questions.push(single_choice_question());
+        app.chat_widget
+            .handle_server_request(request, /*replay_kind*/ None);
+    }
+    app.chat_widget.dismiss_app_server_request(
+        &crate::app::app_server_requests::ResolvedAppServerRequest::UserInput {
+            request_id: AppServerRequestId::Integer(4),
+        },
+    );
+    let enter = || TuiEvent::Key(KeyCode::Enter.into());
+    app.handle_tui_event(&mut tui, &mut app_server, enter())
+        .await?;
+    assert!(app.chat_widget.has_active_modal());
+    crossterm::event::buffer_input(b"\x1b]10;")?;
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+        .await?;
+    app.handle_tui_event(&mut tui, &mut app_server, enter())
+        .await?;
+    assert!(app.chat_widget.has_active_modal());
+    crossterm::event::buffer_input(b"1\x1b\\\r")?;
+    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+        .await?;
+    assert!(!crossterm::event::poll(std::time::Duration::ZERO)?);
+    app.handle_tui_event(&mut tui, &mut app_server, enter())
+        .await?;
+    assert!(!app.chat_widget.has_active_modal());
+    assert!(
+        std::iter::from_fn(|| app_event_rx.try_recv().ok()).any(|event| matches!(
+            event,
+            AppEvent::SubmitThreadOp {
+                thread_id: owner,
+                op: Op::UserInputAnswer { id: AppServerRequestId::String(id), .. },
+            } if owner == thread_id && id == "4"
+        ))
+    );
+
     // Replay the cached request with the startup boundary already ended.
     while app_event_rx.try_recv().is_ok() {}
-    app.startup_protected_input_boundary = false;
     app.config.features.enable(Feature::TuiWorkspace)?;
     app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;
     tui.set_owned_screen(/*owned*/ true)?;
@@ -1089,6 +1172,20 @@ async fn auto_declined_mcp_elicitations_do_not_leave_startup_quarantine_armed() 
     }
 }
 
+fn single_choice_question() -> ToolRequestUserInputQuestion {
+    ToolRequestUserInputQuestion {
+        id: "choice".to_string(),
+        header: "Pick one".to_string(),
+        question: "Choose an option.".to_string(),
+        is_other: false,
+        is_secret: false,
+        options: Some(vec![ToolRequestUserInputOption {
+            label: "First".to_string(),
+            description: "First option".to_string(),
+        }]),
+    }
+}
+
 #[tokio::test]
 async fn startup_draft_handoff_recognizes_late_user_input_as_new_protected_view() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
@@ -1109,17 +1206,7 @@ async fn startup_draft_handoff_recognizes_late_user_input_as_new_protected_view(
     let ServerRequest::ToolRequestUserInput { params, .. } = &mut request else {
         panic!("expected a user input request");
     };
-    params.questions.push(ToolRequestUserInputQuestion {
-        id: "choice".to_string(),
-        header: "Pick one".to_string(),
-        question: "Choose an option.".to_string(),
-        is_other: false,
-        is_secret: false,
-        options: Some(vec![ToolRequestUserInputOption {
-            label: "First".to_string(),
-            description: "First option".to_string(),
-        }]),
-    });
+    params.questions.push(single_choice_question());
     let _ = app
         .pending_app_server_requests
         .note_server_request(&request);
@@ -1138,7 +1225,13 @@ async fn startup_draft_handoff_recognizes_late_user_input_as_new_protected_view(
     assert_eq!(app.chat_widget.composer_text_with_pending(), "x");
     while let Ok(event) = app_event_rx.try_recv() {
         assert!(
-            !matches!(event, AppEvent::CodexOp(Op::UserInputAnswer { .. })),
+            !matches!(
+                event,
+                AppEvent::SubmitThreadOp {
+                    op: Op::UserInputAnswer { .. },
+                    ..
+                }
+            ),
             "showing the protected user input request must not submit an answer: {event:?}"
         );
     }

@@ -170,10 +170,9 @@ async fn request_user_input_notification_overrides_pending_agent_turn_complete_n
     chat.notify(Notification::AgentTurnComplete {
         response: "done".to_string(),
     });
-    chat.handle_request_user_input_now(ToolRequestUserInputParams {
-        thread_id: "thread-1".to_string(),
-        item_id: "call-1".to_string(),
-        turn_id: "turn-1".to_string(),
+    chat.handle_request_user_input_now(crate::bottom_pane::UserInputRequest {
+        thread_id: codex_protocol::ThreadId::new(),
+        request_id: codex_app_server_protocol::RequestId::Integer(1),
         questions: vec![ToolRequestUserInputQuestion {
             id: "language".to_string(),
             header: "Language".to_string(),
@@ -186,7 +185,6 @@ async fn request_user_input_notification_overrides_pending_agent_turn_complete_n
             }]),
         }],
         is_blocking: true,
-        auto_resolution_ms: None,
     });
 
     assert_matches!(
@@ -209,10 +207,9 @@ async fn handle_request_user_input_sets_pending_notification() {
     chat.local_settings.tui.notification_settings.notifications =
         Notifications::Custom(vec!["plan-mode-prompt".to_string()]);
 
-    chat.handle_request_user_input_now(ToolRequestUserInputParams {
-        thread_id: "thread-1".to_string(),
-        item_id: "call-1".to_string(),
-        turn_id: "turn-1".to_string(),
+    chat.handle_request_user_input_now(crate::bottom_pane::UserInputRequest {
+        thread_id: codex_protocol::ThreadId::new(),
+        request_id: codex_app_server_protocol::RequestId::Integer(1),
         questions: vec![ToolRequestUserInputQuestion {
             id: "language".to_string(),
             header: "Language".to_string(),
@@ -225,7 +222,6 @@ async fn handle_request_user_input_sets_pending_notification() {
             }]),
         }],
         is_blocking: true,
-        auto_resolution_ms: None,
     });
 
     assert_matches!(

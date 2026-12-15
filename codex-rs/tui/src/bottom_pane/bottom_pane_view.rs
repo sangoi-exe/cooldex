@@ -1,3 +1,4 @@
+use super::UserInputRequest;
 use crate::app::app_server_requests::ResolvedAppServerRequest;
 use crate::bottom_pane::ApprovalRequest;
 use crate::bottom_pane::McpServerElicitationFormRequest;
@@ -5,7 +6,6 @@ use crate::key_hint::KeyBinding;
 use crate::keymap::KeymapContextSet;
 use crate::render::renderable::Renderable;
 use crate::terminal_program_status::ProgramStatusKind;
-use codex_app_server_protocol::ToolRequestUserInputParams;
 use crossterm::event::KeyEvent;
 use std::time::Instant;
 
@@ -188,6 +188,13 @@ pub(crate) trait BottomPaneView: Renderable {
         false
     }
 
+    /// Ignore old input until the replacement prompt is painted and typeahead is drained.
+    fn queued_prompt_needs_draw(&self) -> bool {
+        false
+    }
+
+    fn finish_queued_prompt_draw(&mut self) {}
+
     /// The patch whose inline review should end when this prompt is answered.
     fn current_patch_approval(&self) -> Option<&super::ApplyPatchApprovalRequest> {
         None
@@ -206,8 +213,8 @@ pub(crate) trait BottomPaneView: Renderable {
     /// consumed.
     fn try_consume_user_input_request(
         &mut self,
-        request: ToolRequestUserInputParams,
-    ) -> Option<ToolRequestUserInputParams> {
+        request: UserInputRequest,
+    ) -> Option<UserInputRequest> {
         Some(request)
     }
 
