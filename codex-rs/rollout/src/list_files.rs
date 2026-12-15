@@ -1,22 +1,18 @@
 //! Filesystem candidate collection for rollout listing.
 //!
-//! Keep directory scans and metadata lookups on blocking workers. Updated-time listings need
-//! all candidates before sorting; creation-time listings retain directory-level early stopping.
+//! Both sort orders need a global view: family placement dates can precede a child's creation.
 //! Scans check cancellation between directory entries and candidate metadata lookups.
 
 use codex_protocol::RolloutId;
 use codex_protocol::ThreadId;
-use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::io;
 use std::path::Path;
-use std::path::PathBuf;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::MAX_SCAN_FILES;
 use super::ThreadCandidate;
-use super::parse_timestamp_uuid_from_filename;
 use super::truncate_to_millis;
 use crate::compression;
 use crate::rollout_file_name::RolloutFileName;
@@ -59,23 +55,24 @@ impl Scan {
     }
 }
 
-pub(super) async fn collect_dirs_desc<T, F>(
-    parent: &Path,
-    parse: F,
-) -> io::Result<Vec<(T, PathBuf)>>
-where
-    T: Ord + Copy + Send + 'static,
-    F: Fn(&str) -> Option<T> + Send + 'static,
-{
-    let parent = parent.to_path_buf();
-    run_scan(move |scan| collect_dirs_desc_sync(&parent, parse, scan)).await
+// Merge-safety anchor: only birth files at YYYY/MM/DD/session/thread/rollout are discovery roots.
+pub(crate) const BRANCH_DEPTH: usize = 6;
+
+pub(crate) fn managed_directory(depth: usize, name: &str) -> bool {
+    match depth {
+        0 => name.len() == 4 && name.bytes().all(|b| b.is_ascii_digit()),
+        1 | 2 => name.len() == 2 && name.bytes().all(|b| b.is_ascii_digit()),
+        3..=5 => Uuid::parse_str(name).is_ok_and(|id| id.to_string() == name),
+        _ => false,
+    }
 }
 
-pub(super) async fn collect_rollout_day_files(
-    day_path: &Path,
-) -> io::Result<Vec<(OffsetDateTime, Uuid, PathBuf)>> {
-    let day_path = day_path.to_path_buf();
-    run_scan(move |scan| collect_rollout_day_files_sync(&day_path, scan)).await
+pub(crate) fn birth_name(path: &Path) -> Option<RolloutFileName> {
+    let name = RolloutFileName::parse(path.file_name()?.to_str()?)?;
+    let branch = path.parent()?;
+    (branch.file_name()?.to_str()? == name.rollout_id().to_string()
+        && branch.parent()?.file_name()?.to_str()? == name.thread_id().to_string())
+    .then_some(name)
 }
 
 pub(super) async fn collect_sibling_rollout_ids(
@@ -90,22 +87,38 @@ pub(super) async fn collect_sibling_rollout_ids(
         for entry in std::fs::read_dir(directory)?.take(MAX_SCAN_FILES) {
             scan.check_cancelled()?;
             let entry = entry?;
-            if entry.file_type()?.is_file()
-                && let Some(file_name) = entry.file_name().to_str().and_then(RolloutFileName::parse)
-                && file_name.thread_id() == thread_id
-                && file_name.rollout_id() != child_rollout_id
+            if !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let Some(id) = entry
+                .file_name()
+                .to_str()
+                .and_then(|name| RolloutId::from_string(name).ok())
+            else {
+                continue;
+            };
+            if id == child_rollout_id {
+                continue;
+            }
+            // Reserve the last slot for the first ancestor until it is found.
+            if ids.len() == MAX_SIBLING_ROLLOUT_IDS - 1
+                && id != first_ancestor_id
+                && !ids.contains(&first_ancestor_id)
             {
-                // Reserve the last slot for the first ancestor until it is found.
-                if ids.len() == MAX_SIBLING_ROLLOUT_IDS - 1
-                    && file_name.rollout_id() != first_ancestor_id
-                    && !ids.contains(&first_ancestor_id)
+                continue;
+            }
+            for file in std::fs::read_dir(entry.path())? {
+                scan.check_cancelled()?;
+                let file = file?;
+                if file.file_type()?.is_file()
+                    && birth_name(&file.path()).is_some_and(|name| name.thread_id() == thread_id)
                 {
-                    continue;
-                }
-                ids.insert(file_name.rollout_id());
-                if ids.len() >= MAX_SIBLING_ROLLOUT_IDS {
+                    ids.insert(id);
                     break;
                 }
+            }
+            if ids.len() == MAX_SIBLING_ROLLOUT_IDS {
+                break;
             }
         }
         Ok(ids)
@@ -113,137 +126,86 @@ pub(super) async fn collect_sibling_rollout_ids(
     .await
 }
 
-pub(super) async fn collect_flat_rollout_files(
-    root: &Path,
-    scanned_files: &mut usize,
-) -> io::Result<Vec<(OffsetDateTime, Uuid, PathBuf)>> {
+pub(super) async fn collect_candidates(root: &Path) -> io::Result<Vec<ThreadCandidate>> {
     let root = root.to_path_buf();
-    let mut scanned = *scanned_files;
-    let (result, scanned) = run_scan(move |scan| {
-        let result = collect_flat_rollout_files_sync(&root, &mut scanned, scan);
-        let result = result.and_then(|mut files| {
-            scan.check_cancelled()?;
-            files.sort_by_key(|(ts, sid, _path)| (Reverse(*ts), Reverse(*sid)));
-            Ok(files)
-        });
-        Ok((result, scanned))
+    run_scan(move |scan| {
+        let mut candidates = Vec::new();
+        collect_managed_files(&root, 0, &mut candidates, scan)?;
+        Ok(candidates)
     })
-    .await?;
-    *scanned_files = scanned;
-    result
+    .await
 }
 
-pub(super) async fn collect_files_by_updated_at(
-    root: &Path,
-    scanned_files: &mut usize,
-) -> io::Result<Vec<ThreadCandidate>> {
-    let root = root.to_path_buf();
-    let mut scanned = *scanned_files;
-    let (result, scanned) = run_scan(move |scan| {
-        let result = (|| {
-            let mut candidates = Vec::new();
-            'outer: for (_, year_path) in
-                collect_dirs_desc_sync(&root, |s| s.parse::<u16>().ok(), scan)?
-            {
-                if scanned >= MAX_SCAN_FILES {
-                    break;
-                }
-                for (_, month_path) in
-                    collect_dirs_desc_sync(&year_path, |s| s.parse::<u8>().ok(), scan)?
-                {
-                    if scanned >= MAX_SCAN_FILES {
-                        break 'outer;
-                    }
-                    for (_, day_path) in
-                        collect_dirs_desc_sync(&month_path, |s| s.parse::<u8>().ok(), scan)?
-                    {
-                        if scanned >= MAX_SCAN_FILES {
-                            break 'outer;
-                        }
-                        for (_, id, path) in collect_rollout_day_files_sync(&day_path, scan)? {
-                            scan.check_cancelled()?;
-                            scanned += 1;
-                            if scanned > MAX_SCAN_FILES {
-                                break 'outer;
-                            }
-                            candidates.push(thread_candidate(path, id));
-                        }
-                    }
-                }
-            }
-            Ok(candidates)
-        })();
-        Ok((result, scanned))
-    })
-    .await?;
-    *scanned_files = scanned;
-    result
-}
-
-pub(super) async fn collect_flat_files_by_updated_at(
-    root: &Path,
-    scanned_files: &mut usize,
-) -> io::Result<Vec<ThreadCandidate>> {
-    let root = root.to_path_buf();
-    let mut scanned = *scanned_files;
-    let (result, scanned) = run_scan(move |scan| {
-        let result = collect_flat_rollout_files_sync(&root, &mut scanned, scan).and_then(|files| {
-            files
-                .into_iter()
-                .map(|(_, id, path)| {
-                    scan.check_cancelled()?;
-                    Ok(thread_candidate(path, id))
-                })
-                .collect()
-        });
-        Ok((result, scanned))
-    })
-    .await?;
-    *scanned_files = scanned;
-    result
-}
-
-/// Resolves metadata in the same plain-before-compressed order as rollout readers.
-fn thread_candidate(path: PathBuf, id: Uuid) -> ThreadCandidate {
-    let updated_at = compression::existing_rollout_with_metadata_sync(&path)
-        .map(|(_, metadata)| metadata)
-        .and_then(|metadata| metadata.modified().ok())
-        .map(OffsetDateTime::from)
-        .and_then(truncate_to_millis);
-    ThreadCandidate {
-        path,
-        id,
-        updated_at,
-    }
-}
-
-/// Collects immediate subdirectories of `parent`, parses their (string) names with `parse`,
-/// and returns them sorted descending by the parsed key.
-fn collect_dirs_desc_sync<T, F>(
-    parent: &Path,
-    parse: F,
+fn collect_managed_files(
+    directory: &Path,
+    depth: usize,
+    candidates: &mut Vec<ThreadCandidate>,
     scan: &Scan,
-) -> io::Result<Vec<(T, PathBuf)>>
-where
-    T: Ord + Copy,
-    F: Fn(&str) -> Option<T>,
-{
+) -> io::Result<()> {
     scan.check_cancelled()?;
-    let dir = std::fs::read_dir(parent)?;
-    let mut vec: Vec<(T, PathBuf)> = Vec::new();
-    for entry in dir {
+    if depth == BRANCH_DEPTH {
+        for (name, path) in collect_files(
+            directory,
+            |_, path| {
+                let name = birth_name(path)?;
+                let file = compression::RolloutFile::from_path(path.to_path_buf())?;
+                Some((name, file.into_path()))
+            },
+            scan,
+        )? {
+            scan.check_cancelled()?;
+            // Keep unreadable branches in the count: their absence must not elect a sibling.
+            let updated_at = crate::active_rollout_path(&path)
+                .inspect_err(
+                    |err| tracing::warn!(%err, path = %path.display(), "invalid rollout head"),
+                )
+                .ok()
+                .and_then(|active| compression::existing_rollout_with_metadata_sync(&active))
+                .and_then(|(_, metadata)| metadata.modified().ok())
+                .map(OffsetDateTime::from)
+                .and_then(truncate_to_millis);
+            candidates.push(ThreadCandidate {
+                path,
+                id: Uuid::parse_str(&name.thread_id().to_string()).map_err(io::Error::other)?,
+                created_at: name.timestamp(),
+                updated_at,
+                incomplete_thread: false,
+            });
+            if candidates.len() == MAX_SCAN_FILES {
+                break;
+            }
+        }
+        return Ok(());
+    }
+
+    let mut children = Vec::new();
+    for entry in std::fs::read_dir(directory)? {
         scan.check_cancelled()?;
         let entry = entry?;
-        if entry.file_type().map(|ft| ft.is_dir()).unwrap_or(false)
-            && let Some(s) = entry.file_name().to_str()
-            && let Some(v) = parse(s)
+        if entry.file_type()?.is_dir()
+            && entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| managed_directory(depth, name))
         {
-            vec.push((v, entry.path()));
+            children.push(entry.path());
         }
     }
-    scan.check_cancelled()?;
-    vec.sort_by_key(|(v, _)| Reverse(*v));
-    Ok(vec)
+    children.sort_unstable();
+    while let Some(child) = children.pop() {
+        collect_managed_files(&child, depth + 1, candidates, scan)?;
+        if candidates.len() == MAX_SCAN_FILES {
+            // A cap within one thread can hide another branch of the final candidate.
+            if depth == BRANCH_DEPTH - 1
+                && !children.is_empty()
+                && let Some(last) = candidates.last_mut()
+            {
+                last.incomplete_thread = true;
+            }
+            break;
+        }
+    }
+    Ok(())
 }
 
 /// Collects files in a directory and parses them with `parse`.
@@ -265,58 +227,6 @@ where
         }
     }
     Ok(collected)
-}
-
-fn collect_flat_rollout_files_sync(
-    root: &Path,
-    scanned_files: &mut usize,
-    scan: &Scan,
-) -> io::Result<Vec<(OffsetDateTime, Uuid, PathBuf)>> {
-    scan.check_cancelled()?;
-    let dir = std::fs::read_dir(root)?;
-    let mut collected = Vec::new();
-    for entry in dir {
-        scan.check_cancelled()?;
-        let entry = entry?;
-        if *scanned_files >= MAX_SCAN_FILES {
-            break;
-        }
-        if !entry.file_type().map(|ft| ft.is_file()).unwrap_or(false) {
-            continue;
-        }
-        let Some(rollout_file) = compression::RolloutFile::from_path(entry.path()) else {
-            continue;
-        };
-        let Some((ts, id)) = parse_timestamp_uuid_from_filename(rollout_file.plain_file_name())
-        else {
-            continue;
-        };
-        *scanned_files += 1;
-        if *scanned_files > MAX_SCAN_FILES {
-            break;
-        }
-        collected.push((ts, id, rollout_file.into_path()));
-    }
-    Ok(collected)
-}
-
-fn collect_rollout_day_files_sync(
-    day_path: &Path,
-    scan: &Scan,
-) -> io::Result<Vec<(OffsetDateTime, Uuid, PathBuf)>> {
-    let mut day_files = collect_files(
-        day_path,
-        |_name_str, path| {
-            let rollout_file = compression::RolloutFile::from_path(path.to_path_buf())?;
-            parse_timestamp_uuid_from_filename(rollout_file.plain_file_name())
-                .map(|(ts, id)| (ts, id, rollout_file.into_path()))
-        },
-        scan,
-    )?;
-    // Stable ordering within the same second: (timestamp desc, uuid desc)
-    scan.check_cancelled()?;
-    day_files.sort_by_key(|(ts, sid, _path)| (Reverse(*ts), Reverse(*sid)));
-    Ok(day_files)
 }
 
 #[cfg(test)]

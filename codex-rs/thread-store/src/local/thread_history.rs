@@ -5,6 +5,8 @@ use codex_protocol::ThreadId;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::realtime::RealtimeItem;
 use codex_state::SqlitePoolWriteExt;
+use serde::Deserialize;
+use serde::Serialize;
 use tracing::warn;
 
 use super::LocalThreadStore;
@@ -47,6 +49,21 @@ pub(super) enum RolloutProjectionStep {
         start_ordinal: u64,
         end_ordinal_exclusive: u64,
     },
+}
+
+/// Absolute decoded range of a completed item, including the record's newline.
+#[derive(Serialize, Deserialize)]
+pub(super) struct ItemSpan {
+    pub(super) byte_start: u64,
+    pub(super) byte_end: u64,
+}
+
+fn source_item_type(payload: &ThreadItemPayload) -> Option<&'static str> {
+    match payload {
+        ThreadItemPayload::CommandExecution { .. } => Some("commandExecution"),
+        ThreadItemPayload::McpToolCall { .. } => Some("mcpToolCall"),
+        _ => None,
+    }
 }
 
 pub(super) struct RolloutProjectionState {
@@ -253,7 +270,8 @@ WHERE thread_id = ?
 
 pub(super) async fn apply_projection(
     store: &LocalThreadStore,
-    thread_id: ThreadId,
+    rollout_id: ThreadId,
+    owner: ThreadId,
     start_offset: u64,
     next_offset: u64,
     initial_ordinal: u64,
@@ -264,7 +282,7 @@ pub(super) async fn apply_projection(
     // SQLite fails, it stays behind the durable rollout instead of claiming data it did not
     // materialize.
     let mut transaction = pool.begin_immediate().await.map_err(thread_history_error)?;
-    let thread_id = thread_id.to_string();
+    let thread_id = rollout_id.to_string();
     let projection_state =
         sqlx::query_as::<_, (i64, i64, Option<i64>, Option<i64>, Option<i64>, Option<i64>)>(
             r#"
@@ -327,8 +345,10 @@ WHERE thread_id = ?
                     &mut transaction,
                     thread_id.as_str(),
                     ordinal,
-                    sqlite_integer(projection.start_byte_offset, "rollout byte offset")?,
-                    sqlite_integer(projection.end_byte_offset, "rollout byte offset")?,
+                    ItemSpan {
+                        byte_start: projection.start_byte_offset,
+                        byte_end: projection.end_byte_offset,
+                    },
                     projection.fallback_created_at_ms,
                     projection.changes,
                 )
@@ -437,27 +457,33 @@ ON CONFLICT(thread_id, item_id) DO NOTHING
         None => (None, None, None, None),
     };
 
-    sqlx::query(
+    // Merge-safety anchor: the logical owner authorizes deletion, even if a replacement rollout's file disappears. Never transfer that authority to another thread.
+    let result = sqlx::query(
         r#"
 INSERT INTO thread_history_projection_state (
     thread_id,
+    owner_thread_id,
     next_rollout_byte_offset,
     next_rollout_ordinal,
     latest_compaction_ordinal,
     latest_compaction_end_byte_offset,
     compaction_checked_through_byte_offset,
     compaction_next_ordinal
-) VALUES (?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(thread_id) DO UPDATE SET
+    owner_thread_id = excluded.owner_thread_id,
     next_rollout_byte_offset = excluded.next_rollout_byte_offset,
     next_rollout_ordinal = excluded.next_rollout_ordinal,
     latest_compaction_ordinal = excluded.latest_compaction_ordinal,
     latest_compaction_end_byte_offset = excluded.latest_compaction_end_byte_offset,
     compaction_checked_through_byte_offset = excluded.compaction_checked_through_byte_offset,
     compaction_next_ordinal = excluded.compaction_next_ordinal
+WHERE thread_history_projection_state.owner_thread_id IS NULL
+   OR thread_history_projection_state.owner_thread_id = excluded.owner_thread_id
         "#,
     )
     .bind(thread_id.as_str())
+    .bind(owner.to_string())
     .bind(next_offset_i64)
     .bind(next_ordinal)
     .bind(latest_ordinal)
@@ -467,7 +493,34 @@ ON CONFLICT(thread_id) DO UPDATE SET
     .execute(&mut *transaction)
     .await
     .map_err(thread_history_error)?;
+    if result.rows_affected() != 1 {
+        return Err(ThreadStoreError::Internal {
+            message: format!("rollout {thread_id} already belongs to another thread"),
+        });
+    }
     transaction.commit().await.map_err(thread_history_error)
+}
+
+pub(super) async fn owned_rollout_ids(
+    store: &LocalThreadStore,
+    owner: ThreadId,
+) -> ThreadStoreResult<Vec<ThreadId>> {
+    if !tokio::fs::try_exists(store.config.sqlite.thread_history_db_path())
+        .await
+        .map_err(thread_history_delete_error)?
+    {
+        return Ok(Vec::new());
+    }
+    sqlx::query_scalar::<_, String>(
+        "SELECT thread_id FROM thread_history_projection_state WHERE owner_thread_id = ?",
+    )
+    .bind(owner.to_string())
+    .fetch_all(store.thread_history_db().await?)
+    .await
+    .map_err(thread_history_delete_error)?
+    .into_iter()
+    .map(|id| ThreadId::from_string(&id).map_err(thread_history_delete_error))
+    .collect()
 }
 
 pub(super) async fn delete_thread(
@@ -518,11 +571,12 @@ async fn apply_change_set(
     transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
     thread_id: &str,
     rollout_ordinal: i64,
-    rollout_byte_offset: i64,
-    rollout_end_byte_offset: i64,
+    span: ItemSpan,
     fallback_created_at_ms: Option<i64>,
     changes: ThreadHistoryChangeSet,
 ) -> ThreadStoreResult<()> {
+    let rollout_byte_offset = sqlite_integer(span.byte_start, "rollout byte offset")?;
+    let rollout_end_byte_offset = sqlite_integer(span.byte_end, "rollout byte offset")?;
     for turn in changes.changed_turns {
         let turn_id = turn.turn_id;
         let error_json = turn
@@ -668,7 +722,14 @@ WHERE thread_id = ?
                     ),
                 })?;
         let item_id = item.id().to_string();
-        let item_json = serde_json::to_string(&item.payload).map_err(thread_history_error)?;
+        // Merge-safety anchor: large completions retain only their source span. Duplicate completions move the span, not the creation ordinal.
+        let source_type = source_item_type(&item.payload);
+        let item_json = if source_type.is_some() {
+            serde_json::to_string(&span)
+        } else {
+            serde_json::to_string(&item.payload)
+        }
+        .map_err(thread_history_error)?;
         // Completed items are immutable: local producers emit ItemCompleted exactly once per
         // item. Tolerate an unexpected duplicate defensively so it cannot poison materialization,
         // preserving the original creation ordinal and timestamp while updating its snapshot.
@@ -685,7 +746,7 @@ INSERT INTO thread_items (
     completed_at_ms,
     item_type,
     item_json
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, json_extract(?, '$.type'), ?)
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, COALESCE(?, json_extract(?, '$.type')), ?)
 ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
     updated_at_ordinal = excluded.updated_at_ordinal,
     started_at_ms = COALESCE(thread_items.started_at_ms, excluded.started_at_ms),
@@ -702,6 +763,7 @@ ON CONFLICT(thread_id, turn_id, item_id) DO UPDATE SET
         .bind(created_at_ms)
         .bind(item.started_at_ms)
         .bind(item.completed_at_ms)
+        .bind(source_type)
         .bind(item_json.as_str())
         .bind(item_json)
         .execute(&mut **transaction)

@@ -5919,7 +5919,31 @@ impl Session {
         };
         self.ensure_rollout_materialized(PersistContext::Standard)
             .await;
-        Some(rollout_path)
+        Self::resolve_hook_transcript_path(rollout_path).await
+    }
+
+    // Merge-safety anchor: hooks receive the active physical part, not the stable branch anchor used by history readers.
+    pub(crate) async fn resolve_hook_transcript_path(rollout_path: PathBuf) -> Option<PathBuf> {
+        let active = match tokio::task::spawn_blocking(move || {
+            codex_rollout::active_rollout_path(&rollout_path)
+        })
+        .await
+        {
+            Ok(Ok(path)) => path,
+            Ok(Err(err)) => {
+                warn!("failed to resolve active hook transcript: {err}");
+                return None;
+            }
+            Err(err) => {
+                warn!("hook transcript lookup task failed: {err}");
+                return None;
+            }
+        };
+        let path = codex_rollout::existing_rollout_path(&active).await;
+        if path.is_none() {
+            warn!(path = %active.display(), "active hook transcript is unavailable");
+        }
+        path
     }
 
     pub(crate) async fn take_pending_session_start_source(

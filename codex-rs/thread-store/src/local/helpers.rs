@@ -54,37 +54,6 @@ pub(super) fn family_day(anchor: &Path, root_id: ThreadId) -> ThreadStoreResult<
         .map_err(|_| invalid())
 }
 
-pub(super) fn scoped_rollout_path(
-    root: PathBuf,
-    rollout_path: &Path,
-    root_name: &str,
-) -> ThreadStoreResult<PathBuf> {
-    let canonical_root =
-        std::fs::canonicalize(&root).map_err(|err| ThreadStoreError::Internal {
-            message: format!(
-                "failed to resolve {root_name} directory `{}`: {err}",
-                root.display()
-            ),
-        })?;
-    let canonical_rollout_path =
-        std::fs::canonicalize(rollout_path).map_err(|_| ThreadStoreError::InvalidRequest {
-            message: format!(
-                "rollout path `{}` must be in {root_name} directory",
-                rollout_path.display()
-            ),
-        })?;
-    if canonical_rollout_path.starts_with(&canonical_root) {
-        Ok(canonical_rollout_path)
-    } else {
-        Err(ThreadStoreError::InvalidRequest {
-            message: format!(
-                "rollout path `{}` must be in {root_name} directory",
-                rollout_path.display()
-            ),
-        })
-    }
-}
-
 pub(super) fn rollout_path_is_archived(codex_home: &Path, path: &Path) -> bool {
     path.starts_with(codex_home.join(ARCHIVED_SESSIONS_SUBDIR))
         || path
@@ -102,40 +71,152 @@ pub(super) fn owned_rollout_paths_from_index(
         .collect()
 }
 
-pub(super) fn validated_rollout_file_name(
-    rollout_path: &Path,
-    display_path: &Path,
-) -> ThreadStoreResult<std::ffi::OsString> {
-    let Some(file_name) = rollout_path.file_name().map(OsStr::to_owned) else {
-        return Err(ThreadStoreError::InvalidRequest {
-            message: format!(
-                "rollout path `{}` missing file name",
-                display_path.display()
-            ),
-        });
+// Merge-safety anchor: the immutable birth filename selects a branch, not a standalone file.
+// Validate the whole managed suffix before moving the branch and all of its physical parts.
+pub(super) fn managed_rollout_branch(
+    codex_home: &Path,
+    root_name: &str,
+    thread_id: ThreadId,
+    anchor: &Path,
+) -> ThreadStoreResult<PathBuf> {
+    let invalid = || ThreadStoreError::InvalidRequest {
+        message: format!(
+            "invalid managed rollout for thread {thread_id}: {}",
+            anchor.display()
+        ),
     };
-    if codex_rollout::rollout_id_from_path(rollout_path).is_some() {
-        Ok(file_name)
-    } else {
-        Err(ThreadStoreError::InvalidRequest {
-            message: format!(
-                "rollout path `{}` has an invalid filename",
-                display_path.display()
-            ),
-        })
+    let root = codex_home
+        .join(root_name)
+        .canonicalize()
+        .map_err(|_| invalid())?;
+    let canonical = anchor.canonicalize().map_err(|_| invalid())?;
+    let branch = canonical.parent().ok_or_else(invalid)?;
+    let thread = branch.parent().ok_or_else(invalid)?;
+    let session = thread.parent().ok_or_else(invalid)?;
+    let session_id = session
+        .file_name()
+        .and_then(OsStr::to_str)
+        .and_then(|id| ThreadId::from_string(id).ok())
+        .ok_or_else(invalid)?;
+    let rollout_id = codex_rollout::rollout_id_from_path(&canonical).ok_or_else(invalid)?;
+    if canonical.ancestors().nth(7) != Some(root.as_path())
+        || canonical.file_name() != anchor.file_name()
+        || codex_rollout::thread_id_from_rollout_path(&canonical) != Some(thread_id)
+        || thread.file_name() != Some(OsStr::new(&thread_id.to_string()))
+        || branch.file_name() != Some(OsStr::new(&rollout_id.to_string()))
+        || !canonical.is_file()
+    {
+        return Err(invalid());
+    }
+    family_day(&canonical, session_id)?;
+    let birth = codex_rollout::plain_rollout_path(&canonical);
+    for entry in branch.read_dir().map_err(|_| invalid())? {
+        let path = entry.map_err(|_| invalid())?.path();
+        if codex_rollout::rollout_id_from_path(&path).is_some()
+            && codex_rollout::plain_rollout_path(&path) != birth
+        {
+            return Err(invalid());
+        }
+    }
+    Ok(branch.to_path_buf())
+}
+
+pub(super) struct RolloutMoves {
+    pub(super) selected: PathBuf,
+    branches: Vec<(PathBuf, PathBuf)>,
+}
+
+impl RolloutMoves {
+    pub(super) fn restore(&self, mut message: String) -> ThreadStoreError {
+        for (source, destination) in self.branches.iter().rev() {
+            if let Err(err) = rename_branch(destination, source) {
+                message.push_str(&format!("; failed to restore {}: {err}", source.display()));
+            }
+        }
+        ThreadStoreError::Internal { message }
     }
 }
 
-pub(super) fn touch_modified_time(path: &Path) -> std::io::Result<()> {
+fn rename_branch(source: &Path, destination: &Path) -> std::io::Result<()> {
+    match destination.symlink_metadata() {
+        Ok(_) => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::AlreadyExists,
+                destination.display().to_string(),
+            ));
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    std::fs::rename(source, destination)
+}
+
+pub(super) fn move_rollout_branches(
+    home: &Path,
+    thread_id: ThreadId,
+    selected: &Path,
+    mut paths: Vec<PathBuf>,
+    source: super::thread_rollout_resolver::RolloutLocation,
+) -> ThreadStoreResult<RolloutMoves> {
+    use super::thread_rollout_resolver::RolloutLocation;
+    let (from, to) = match source {
+        RolloutLocation::Unarchived => (SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR),
+        RolloutLocation::Archived => (ARCHIVED_SESSIONS_SUBDIR, SESSIONS_SUBDIR),
+    };
+    let io_error = |err: std::io::Error| ThreadStoreError::Internal {
+        message: format!("failed to prepare rollout move for {thread_id}: {err}"),
+    };
+    let root = home.join(from).canonicalize().map_err(io_error)?;
+    let destination_root = home.join(to);
+    std::fs::create_dir_all(&destination_root).map_err(io_error)?;
+    let canonical_destination = destination_root.canonicalize().map_err(io_error)?;
+    let mut branches = Vec::new();
+    let mut selected_destination = None;
+    if !paths.iter().any(|path| path == selected) {
+        paths.push(selected.to_path_buf());
+    }
+    for path in paths {
+        let branch = managed_rollout_branch(home, from, thread_id, &path)?;
+        let suffix = branch
+            .strip_prefix(&root)
+            .expect("validated managed branch");
+        let destination = destination_root.join(suffix);
+        if path == selected {
+            selected_destination =
+                Some(destination.join(path.file_name().expect("validated anchor name")));
+        }
+        if branches.iter().any(|(source, _)| source == &branch) {
+            continue;
+        }
+        let parent = destination.parent().expect("managed thread directory");
+        std::fs::create_dir_all(parent).map_err(io_error)?;
+        if parent.canonicalize().map_err(io_error)?
+            != canonical_destination.join(suffix.parent().expect("thread suffix"))
+        {
+            return Err(ThreadStoreError::InvalidRequest {
+                message: format!("invalid rollout destination: {}", destination.display()),
+            });
+        }
+        branches.push((branch, destination));
+    }
+    let selected = selected_destination.expect("selected branch included");
+    let mut moves = RolloutMoves { selected, branches };
+    for (index, (source, destination)) in moves.branches.iter().enumerate() {
+        if let Err(err) = rename_branch(source, destination) {
+            moves.branches.truncate(index);
+            return Err(moves.restore(format!("failed to move rollout for {thread_id}: {err}")));
+        }
+    }
+    Ok(moves)
+}
+
+pub(super) async fn touch_active_part(path: &Path) -> std::io::Result<()> {
+    let active = codex_rollout::active_rollout_path(path)?;
+    let path = codex_rollout::existing_rollout_path(&active)
+        .await
+        .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))?;
     let times = FileTimes::new().set_modified(SystemTime::now());
     OpenOptions::new().append(true).open(path)?.set_times(times)
-}
-
-pub(super) fn restore_rollout_moves(moves: &[(PathBuf, PathBuf)]) -> std::io::Result<()> {
-    for (source, destination) in moves.iter().rev() {
-        std::fs::rename(destination, source)?;
-    }
-    Ok(())
 }
 
 pub(super) fn stored_thread_from_rollout_item(

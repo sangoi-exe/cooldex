@@ -78,15 +78,16 @@ impl Session {
         if let Some(live_thread) = self.live_thread() {
             live_thread.flush_history().await?;
         }
-        let history = self
-            .services
-            .thread_store
-            .load_history(LoadThreadHistoryParams {
-                thread_id: self.thread_id,
-                include_archived: true,
-            })
-            .await?;
-        Ok(build_recall_context(&history.items, intervals)?)
+        let params = LoadThreadHistoryParams {
+            thread_id: self.thread_id,
+            include_archived: true,
+        };
+        let store = &self.services.thread_store;
+        let items = match intervals {
+            RecallIntervals::Count(count) => store.load_recall_items(params, count).await?,
+            RecallIntervals::All(_) => store.load_history(params).await?.items,
+        };
+        Ok(build_recall_context(&items, intervals)?)
     }
 }
 

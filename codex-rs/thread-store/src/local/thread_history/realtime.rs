@@ -4,8 +4,10 @@ use codex_protocol::ThreadId;
 use codex_protocol::realtime::RealtimeItem;
 use serde::Deserialize;
 use serde::Serialize;
+use sqlx::Row;
 
 use super::super::LocalThreadStore;
+use super::read::hydration::hydrate;
 use super::read::validate_thread_for_paginated_reads;
 use super::segment_paging::validate_page_size;
 use super::sqlite_integer;
@@ -52,9 +54,7 @@ pub(in crate::local) async fn list_timeline(
     .await?;
     validate_page_size(params.page_size)?;
 
-    let lineage = store
-        .resolve_rollout_lineage_for_history_page(params.thread_id)
-        .await?;
+    let lineage = store.projected_history_lineage(params.thread_id).await?;
     let pool = store.thread_history_db().await?;
     let cursor = params
         .cursor
@@ -83,6 +83,7 @@ pub(in crate::local) async fn list_timeline(
     let cursor_id = cursor.as_ref().map_or("", |cursor| cursor.id.as_str());
 
     let mut rows = Vec::new();
+    let mut has_more = false;
     let max_rows = params.page_size + 1;
     for segment in lineage.segments().iter().rev() {
         let remaining = max_rows.saturating_sub(rows.len());
@@ -97,18 +98,7 @@ pub(in crate::local) async fn list_timeline(
             .map(|value| sqlite_integer(value, "rollout ordinal"))
             .transpose()?
             .unwrap_or(i64::MAX);
-        let segment_rows = sqlx::query_as::<
-            _,
-            (
-                i64,
-                i64,
-                String,
-                Option<String>,
-                String,
-                Option<i64>,
-                Option<i64>,
-            ),
-        >(
+        let mut segment_rows = sqlx::query(
             r#"
 WITH starts AS (
 SELECT rollout_ordinal, 0 AS kind, turn_id AS id, turn_id,
@@ -120,7 +110,7 @@ WHERE thread_id = ?1 AND rollout_ordinal >= ?2
   AND (rollout_ordinal, 0, turn_id) < (?4, ?5, ?6)
 ORDER BY rollout_ordinal DESC, turn_id DESC LIMIT ?7
 ), items AS (
-SELECT rollout_ordinal, 1 AS kind, item_id AS id, turn_id, item_json, started_at_ms, completed_at_ms
+SELECT rollout_ordinal, 1 AS kind, item_id AS id, turn_id, item_json, started_at_ms, completed_at_ms, item_type, updated_at_ordinal
 FROM thread_items
 WHERE thread_id = ?1 AND rollout_ordinal >= ?2
   AND rollout_ordinal < ?3 AND rollout_ordinal <= ?4
@@ -145,11 +135,12 @@ WHERE thread_id = ?1 AND rollout_end_ordinal >= ?2
   AND (rollout_end_ordinal, 3, turn_id) < (?4, ?5, ?6)
 ORDER BY rollout_end_ordinal DESC, turn_id DESC LIMIT ?7
 )
-SELECT *, NULL, NULL FROM starts
+SELECT rollout_ordinal, kind, id AS item_id, turn_id, item_json,
+       NULL AS started_at_ms, NULL AS completed_at_ms, NULL AS item_type, NULL AS updated_at_ordinal FROM starts
 UNION ALL SELECT * FROM items
-UNION ALL SELECT *, NULL, NULL FROM realtime
-UNION ALL SELECT *, NULL, NULL FROM ends
-ORDER BY rollout_ordinal DESC, kind DESC, id DESC
+UNION ALL SELECT *, NULL, NULL, NULL, NULL FROM realtime
+UNION ALL SELECT *, NULL, NULL, NULL, NULL FROM ends
+ORDER BY rollout_ordinal DESC, kind DESC, item_id DESC
 LIMIT ?7
             "#,
         )
@@ -164,35 +155,45 @@ LIMIT ?7
         .await
         .map_err(thread_history_error)?;
 
-        for (position, kind, _id, turn_id, item_json, started_at_ms, completed_at_ms) in
-            segment_rows
-        {
-            let position = u64::try_from(position).map_err(thread_history_error)?;
-            rows.push(match kind {
-                0 | 3 => serde_json::from_str::<ThreadTimelineEntry>(&item_json)
+        // Merge-safety anchor: only ordinary timeline entries carry spans; pagination uses creation order, not the source update.
+        has_more = segment_rows.len() == remaining;
+        segment_rows.truncate(remaining - 1);
+        for entry in hydrate(segment, segment_rows, remaining - 1).await? {
+            let row = entry.row;
+            let position = u64::try_from(row.try_get::<i64, _>("rollout_ordinal")?)
+                .map_err(thread_history_error)?;
+            let item_json = row.try_get::<&str, _>("item_json")?;
+            rows.push(match row.try_get::<i64, _>("kind")? {
+                0 | 3 => serde_json::from_str::<ThreadTimelineEntry>(item_json)
                     .map_err(thread_history_error)?,
                 1 => ThreadTimelineEntry::Item {
                     position,
-                    turn_id: turn_id.ok_or_else(|| thread_history_error("missing turn ID"))?,
+                    turn_id: row.try_get("turn_id")?,
                     item: Box::new(ThreadItem {
-                        payload: serde_json::from_str(&item_json).map_err(thread_history_error)?,
-                        started_at_ms,
-                        completed_at_ms,
+                        payload: match entry.payload {
+                            Some(payload) => *payload,
+                            None => {
+                                serde_json::from_str(item_json).map_err(thread_history_error)?
+                            }
+                        },
+                        started_at_ms: row.try_get("started_at_ms")?,
+                        completed_at_ms: row.try_get("completed_at_ms")?,
                     }),
                 },
                 2 => ThreadTimelineEntry::Realtime {
                     position,
-                    item: serde_json::from_str::<RealtimeItem>(&item_json)
+                    item: serde_json::from_str::<RealtimeItem>(item_json)
                         .map_err(thread_history_error)?
                         .into(),
                 },
                 _ => return Err(thread_history_error("invalid timeline entry kind")),
             });
         }
+        if has_more {
+            break;
+        }
     }
 
-    let has_more = rows.len() > params.page_size;
-    rows.truncate(params.page_size);
     let next_cursor = if has_more {
         rows.last()
             .map(|entry| {

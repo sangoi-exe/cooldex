@@ -3,13 +3,16 @@ use std::time::Duration;
 
 use chrono::Utc;
 use codex_app_server_protocol::CodexErrorInfo;
+use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadTimelineEntry;
 use codex_protocol::ThreadId;
 use codex_protocol::history_window::ThreadHistoryCheckpoint;
 use codex_protocol::history_window::ThreadHistoryExcludedItem;
 use codex_protocol::history_window::ThreadHistoryWindow;
+use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HistoryPosition;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
@@ -487,6 +490,89 @@ async fn item_anchors_reject_items_outside_the_requested_scope() {
             matches!(error, ThreadStoreError::InvalidRequest { message } if message == "cursor.itemId does not identify an item in the requested history scope")
         );
     }
+}
+
+#[tokio::test]
+async fn timeline_and_item_lookups_hydrate_only_the_selected_completion()
+-> Result<(), Box<dyn std::error::Error>> {
+    let (home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let path = rollout_path(home.path(), thread_id);
+    let mut bytes = fs::read(&path)?;
+    for (ordinal, id, tool) in [
+        (1, "older", "skip"),
+        (2, "call", "first"),
+        (3, "call", "latest"),
+    ] {
+        let line = RolloutLine {
+            timestamp: "2026-07-16T00:00:00.000Z".to_string(),
+            ordinal: Some(ordinal),
+            item: RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+                thread_id,
+                turn_id: "turn".to_owned(),
+                item: TurnItem::McpToolCall(serde_json::from_value(serde_json::json!({
+                    "id": id,
+                    "server": "fixture",
+                    "tool": tool,
+                    "arguments": {},
+                    "status": "completed",
+                }))?),
+                content_token_count: None,
+                started_at_ms: Some(ordinal as i64 * 100),
+                completed_at_ms: ordinal as i64 * 100 + 10,
+            })),
+        };
+        serde_json::to_writer(&mut bytes, &line)?;
+        bytes.push(b'\n');
+    }
+    fs::write(&path, bytes)?;
+    store.projected_history_lineage(thread_id).await?;
+    let db = history_db(&store).await;
+    // Give the lookahead another item's valid span: selecting it must fail the identity check.
+    sqlx::query(
+        "UPDATE thread_items SET item_json = (SELECT item_json FROM thread_items WHERE item_id = 'call') WHERE item_id = 'older'",
+    )
+    .execute(db)
+    .await?;
+    let page = store
+        .list_timeline(ListTimelineParams {
+            thread_id,
+            cursor: None,
+            page_size: 1,
+        })
+        .await?;
+    let [ThreadTimelineEntry::Item { position, item, .. }] = page.items.as_slice() else {
+        panic!("expected one timeline item");
+    };
+    assert_eq!(*position, 2);
+    assert_eq!(
+        (item.started_at_ms, item.completed_at_ms),
+        (Some(200), Some(210))
+    );
+    assert!(
+        matches!(&item.payload, ThreadItemPayload::McpToolCall { tool, .. } if tool == "latest")
+    );
+    let selected = store
+        .list_items(item_lookup_params(thread_id, "turn", &["call"]))
+        .await?;
+    assert_eq!(selected.items[0].updated_at_ordinal, 3);
+    assert_eq!(
+        selected.items[0].item_json,
+        serde_json::to_vec(&item.payload)?
+    );
+    let updates = store.list_items(updated_item_params(thread_id, 2)).await?;
+    assert_eq!(updates.items, selected.items);
+    assert!(page.next_cursor.is_some());
+    assert!(
+        store
+            .list_timeline(ListTimelineParams {
+                thread_id,
+                cursor: page.next_cursor,
+                page_size: 1,
+            })
+            .await
+            .is_err()
+    );
+    Ok(())
 }
 
 #[tokio::test]

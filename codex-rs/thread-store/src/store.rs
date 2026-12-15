@@ -7,6 +7,7 @@ use codex_rollout::RolloutItem;
 use std::any::Any;
 use std::fmt;
 use std::future::Future;
+use std::num::NonZeroUsize;
 use std::pin::Pin;
 use std::sync::Arc;
 
@@ -275,6 +276,17 @@ pub trait ThreadStore: Any + Send + Sync {
         &self,
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredThreadHistory>;
+
+    // Merge-safety anchor: finite Recall can stop at a persisted interval boundary without changing complete replay.
+    /// Loads replay-ordered items covering the newest requested closed compaction intervals.
+    /// Stores with complete in-memory history may leave interval selection to the caller.
+    fn load_recall_items(
+        &self,
+        params: LoadThreadHistoryParams,
+        _count: NonZeroUsize,
+    ) -> ThreadStoreFuture<'_, Vec<RolloutItem>> {
+        Box::pin(async move { Ok(self.load_history(params).await?.items) })
+    }
 
     /// Loads the persisted rollout items needed to reconstruct the latest model-visible context.
     ///

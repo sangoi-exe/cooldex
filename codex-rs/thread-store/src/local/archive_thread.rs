@@ -1,9 +1,6 @@
 use super::LocalThreadStore;
+use super::helpers::move_rollout_branches;
 use super::helpers::owned_rollout_paths_from_index;
-use super::helpers::restore_rollout_moves;
-use super::helpers::rollout_path_is_archived;
-use super::helpers::scoped_rollout_path;
-use super::helpers::validated_rollout_file_name;
 use crate::ArchiveThreadsParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
@@ -67,7 +64,7 @@ pub(super) async fn archive_threads(
 async fn archive_thread_with_paths(
     store: &LocalThreadStore,
     thread_id: codex_protocol::ThreadId,
-    mut rollout_paths: Vec<std::path::PathBuf>,
+    rollout_paths: Vec<std::path::PathBuf>,
 ) -> ThreadStoreResult<()> {
     let state_db_ctx = store.state_db().await;
     let selected_rollout_path = thread_rollout_resolver::resolve_current(store, thread_id)
@@ -77,87 +74,39 @@ async fn archive_thread_with_paths(
             message: format!("no rollout found for thread id {thread_id}"),
         })?;
 
-    let archive_folder = store
-        .config
-        .codex_home
-        .join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR);
-    std::fs::create_dir_all(&archive_folder).map_err(|err| ThreadStoreError::Internal {
-        message: format!("failed to archive thread: {err}"),
-    })?;
-    if !rollout_paths.contains(&selected_rollout_path) {
-        rollout_paths.push(selected_rollout_path.clone());
-    }
-    let mut archived_path = None;
-    let mut rollout_moves = Vec::new();
-    for rollout_path in rollout_paths {
-        if rollout_path_is_archived(store.config.codex_home.as_path(), rollout_path.as_path()) {
-            continue;
-        }
-        let canonical_rollout_path = scoped_rollout_path(
-            store.config.codex_home.join(codex_rollout::SESSIONS_SUBDIR),
-            rollout_path.as_path(),
-            "sessions",
-        )?;
-        let file_name =
-            validated_rollout_file_name(canonical_rollout_path.as_path(), rollout_path.as_path())?;
-        let destination = archive_folder.join(&file_name);
-        if rollout_path == selected_rollout_path {
-            archived_path = Some(destination.clone());
-        }
-        if !rollout_moves
-            .iter()
-            .any(|(source, _)| source == &canonical_rollout_path)
-        {
-            rollout_moves.push((canonical_rollout_path, destination));
-        }
-    }
-    let archived_path = archived_path.ok_or_else(|| ThreadStoreError::Internal {
-        message: format!("failed to archive selected rollout for thread {thread_id}"),
-    })?;
-
-    for (index, (source, destination)) in rollout_moves.iter().enumerate() {
-        if let Err(err) = std::fs::rename(source, destination) {
-            if let Err(restore_err) = restore_rollout_moves(&rollout_moves[..index]) {
-                return Err(ThreadStoreError::Internal {
-                    message: format!(
-                        "failed to archive thread: {err}; failed to restore moved rollouts: {restore_err}"
-                    ),
-                });
-            }
-            return Err(ThreadStoreError::Internal {
-                message: format!("failed to archive thread: {err}"),
-            });
-        }
-    }
-
+    // Merge-safety anchor: archive whole owned branches and keep the selected birth anchor.
+    let moves = move_rollout_branches(
+        &store.config.codex_home,
+        thread_id,
+        &selected_rollout_path,
+        rollout_paths,
+        thread_rollout_resolver::RolloutLocation::Unarchived,
+    )?;
     if let Some(ctx) = state_db_ctx
         && let Err(err) = ctx
-            .mark_archived(thread_id, archived_path.as_path(), Utc::now())
+            .mark_archived(thread_id, &moves.selected, Utc::now())
             .await
     {
-        if let Err(restore_err) = restore_rollout_moves(&rollout_moves) {
-            return Err(ThreadStoreError::Internal {
-                message: format!(
-                    "failed to update archived thread metadata: {err}; failed to restore moved rollouts: {restore_err}"
-                ),
-            });
-        }
-        return Err(ThreadStoreError::Internal {
-            message: format!("failed to update archived thread metadata: {err}"),
-        });
+        return Err(moves.restore(format!("failed to update archived thread metadata: {err}")));
     }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
     use std::time::Duration;
+    use std::time::SystemTime;
 
     use chrono::Utc;
     use codex_protocol::ThreadId;
+    use codex_protocol::models::BaseInstructions;
     use codex_protocol::protocol::SessionSource;
     use codex_protocol::protocol::ThreadHistoryMode;
     use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
+    use codex_rollout::RolloutConfig;
+    use codex_rollout::RolloutRecorder;
+    use codex_rollout::RolloutRecorderParams;
     use codex_utils_absolute_path::test_support::PathExt;
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
@@ -169,9 +118,106 @@ mod tests {
     use crate::ThreadSortKey;
     use crate::ThreadStore;
     use crate::local::LocalThreadStore;
+    use crate::local::test_support::checkpoint;
     use crate::local::test_support::test_config;
     use crate::local::test_support::write_session_file;
     use crate::local::test_support::write_session_file_with_history_mode;
+
+    #[tokio::test]
+    async fn archive_round_trip_preserves_cut_and_touches_only_active_part() -> std::io::Result<()>
+    {
+        let home = TempDir::new()?;
+        let config = test_config(home.path());
+        let thread_id = ThreadId::new();
+        let recorder = RolloutRecorder::new(
+            &RolloutConfig {
+                codex_home: config.codex_home.clone(),
+                sqlite: config.sqlite.clone(),
+                cwd: home.path().to_path_buf(),
+                model_provider_id: config.default_model_provider_id.clone(),
+                generate_memories: false,
+            },
+            RolloutRecorderParams::new(
+                thread_id,
+                None,
+                None,
+                SessionSource::Cli,
+                None,
+                "test".into(),
+                BaseInstructions::default(),
+                Vec::new(),
+            )
+            .with_family_day(chrono::NaiveDate::from_ymd_opt(2024, 2, 29).expect("opening day"))
+            .with_history_mode(ThreadHistoryMode::Paginated),
+        )
+        .await?;
+        let anchor = recorder.rollout_path().to_path_buf();
+        recorder.persist().await?;
+        recorder
+            .install_compaction(&checkpoint(home.path())?)
+            .await?;
+        recorder.shutdown().await?;
+        drop(recorder);
+        let active = codex_rollout::active_rollout_path(&anchor)?;
+        assert_ne!(active, anchor);
+        let expected = [fs::read(&anchor)?, fs::read(&active)?].concat();
+        let old = SystemTime::now() - Duration::from_secs(86_400);
+        for path in [&anchor, &active] {
+            fs::OpenOptions::new()
+                .write(true)
+                .open(path)?
+                .set_modified(old)?;
+        }
+        let birth_time = anchor.metadata()?.modified()?;
+        let active_time = active.metadata()?.modified()?;
+        let store = LocalThreadStore::new(config, None);
+        store
+            .archive_thread(ArchiveThreadParams { thread_id })
+            .await
+            .expect("archive branch");
+        assert!(!anchor.parent().expect("branch").exists());
+        let archived = home.path().join(ARCHIVED_SESSIONS_SUBDIR).join(
+            anchor
+                .strip_prefix(home.path().join("sessions"))
+                .expect("branch"),
+        );
+        assert_eq!(
+            codex_rollout::read_rollout_prefix(&archived, expected.len() + 1)?.as_ref(),
+            Some(&expected)
+        );
+        store
+            .unarchive_thread(ArchiveThreadParams { thread_id })
+            .await
+            .expect("restore branch");
+        assert!(!archived.parent().expect("branch").exists());
+        assert_eq!(
+            codex_rollout::read_rollout_prefix(&anchor, expected.len() + 1)?,
+            Some(expected)
+        );
+        assert_eq!(anchor.metadata()?.modified()?, birth_time);
+        assert!(active.metadata()?.modified()? > active_time);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn archive_rejects_existing_empty_branch_without_replacing_it() -> std::io::Result<()> {
+        let home = TempDir::new()?;
+        let store = LocalThreadStore::new(test_config(home.path()), None);
+        let uuid = Uuid::from_u128(210);
+        let thread_id = ThreadId::from_u128(uuid.as_u128());
+        let active = write_session_file(home.path(), "2025-01-03T12-00-00", uuid)?;
+        let destination = home
+            .path()
+            .join(format!("archived_sessions/2025/01/03/{uuid}/{uuid}/{uuid}"));
+        fs::create_dir_all(&destination)?;
+        store
+            .archive_thread(ArchiveThreadParams { thread_id })
+            .await
+            .expect_err("existing branch");
+        assert!(active.is_file());
+        assert!(destination.read_dir()?.next().is_none());
+        Ok(())
+    }
 
     #[tokio::test]
     async fn archive_waits_for_fork_reservation_without_holding_writer_lock() {
@@ -275,10 +321,11 @@ mod tests {
             .expect("archive thread");
 
         assert!(!active_path.exists());
-        let archived_path = home
-            .path()
-            .join(ARCHIVED_SESSIONS_SUBDIR)
-            .join(active_path.file_name().expect("file name"));
+        let archived_path = home.path().join(ARCHIVED_SESSIONS_SUBDIR).join(
+            active_path
+                .strip_prefix(home.path().join("sessions"))
+                .expect("branch"),
+        );
         assert!(archived_path.exists());
 
         let archived = store
@@ -321,9 +368,11 @@ mod tests {
             .expect("session directory")
             .join("alternate");
         std::fs::create_dir(&alternate_directory).expect("alternate session directory");
-        let selected_rollout_path = alternate_directory
-            .join("..")
-            .join(active_path.file_name().expect("file name"));
+        let selected_rollout_path = alternate_directory.join("..").join(
+            active_path
+                .strip_prefix(home.path().join("sessions"))
+                .expect("branch"),
+        );
         let runtime = codex_state::StateRuntime::init(
             codex_state::SqliteConfig::new_for_testing(home.path().abs()),
             config.default_model_provider_id.clone(),
@@ -355,10 +404,11 @@ mod tests {
             .await
             .expect("archive thread");
 
-        let archived_path = home
-            .path()
-            .join(ARCHIVED_SESSIONS_SUBDIR)
-            .join(active_path.file_name().expect("file name"));
+        let archived_path = home.path().join(ARCHIVED_SESSIONS_SUBDIR).join(
+            active_path
+                .strip_prefix(home.path().join("sessions"))
+                .expect("branch"),
+        );
         let updated = runtime
             .get_thread(thread_id)
             .await

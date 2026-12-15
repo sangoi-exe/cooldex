@@ -54,12 +54,17 @@ pub fn spawn_rollout_compression_worker(codex_home: PathBuf, trigger: RolloutCom
     worker::spawn(codex_home, trigger)
 }
 
-/// Returns the modified time for the existing plain or compressed rollout file.
+/// Merge-safety anchor: the active representation supplies rollout freshness; the birth path remains its identity.
 pub(crate) async fn file_modified_time(path: &Path) -> io::Result<Option<time::OffsetDateTime>> {
-    Ok(path::existing_rollout_with_metadata(path)
-        .await
-        .and_then(|(_, metadata)| metadata.modified().ok())
-        .map(time::OffsetDateTime::from))
+    let anchor = path.to_path_buf();
+    tokio::task::spawn_blocking(move || {
+        let active = crate::active_rollout_path(&anchor)?;
+        Ok(existing_rollout_with_metadata_sync(&active)
+            .and_then(|(_, metadata)| metadata.modified().ok())
+            .map(time::OffsetDateTime::from))
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 /// Opens a rollout line reader that transparently handles plain `.jsonl` and `.jsonl.zst` files.
@@ -454,6 +459,10 @@ mod worker {
 
     use crate::ARCHIVED_SESSIONS_SUBDIR;
     use crate::SESSIONS_SUBDIR;
+    use crate::list::BRANCH_DEPTH;
+    use crate::list::birth_name;
+    use crate::list::managed_directory;
+    use crate::segments::Part;
 
     use super::RolloutCompressionTrigger;
     use super::RolloutFile;
@@ -701,9 +710,9 @@ mod worker {
         {
             return Ok(());
         }
-        let mut stack = vec![root.to_path_buf()];
+        let mut stack = vec![(root.to_path_buf(), 0)];
         let mut jobs = JoinSet::new();
-        while let Some(dir) = stack.pop() {
+        while let Some((dir, depth)) = stack.pop() {
             if started_at.elapsed() >= WORKER_MAX_RUNTIME {
                 stats.time_budget_exhausted = true;
                 break;
@@ -747,24 +756,44 @@ mod worker {
                     }
                 };
                 if file_type.is_dir() {
-                    stack.push(path);
+                    if entry
+                        .file_name()
+                        .to_str()
+                        .is_some_and(|name| managed_directory(depth, name))
+                    {
+                        stack.push((path, depth + 1));
+                    }
                     continue;
                 }
-                if !file_type.is_file() {
+                if depth != BRANCH_DEPTH || !file_type.is_file() {
                     continue;
                 }
+                let Some(name) = birth_name(&path) else {
+                    continue;
+                };
                 let Some(rollout_file) = RolloutFile::from_path(path) else {
                     continue;
                 };
-                if rollout_file.is_compressed() {
-                    continue;
+                let rollout_id = name.rollout_id();
+                let path = rollout_file.path().to_path_buf();
+                let candidates = tokio::task::spawn_blocking(move || {
+                    published_plain_parts(rollout_file, started_at)
+                })
+                .await
+                .map_err(io::Error::other)
+                .flatten();
+                if started_at.elapsed() >= WORKER_MAX_RUNTIME {
+                    stats.time_budget_exhausted = true;
+                    break;
                 }
-                let path = rollout_file.into_path();
-                let Some(rollout_id) = crate::rollout_id_from_path(path.as_path()) else {
-                    stats.scan_errors = true;
-                    stats.skipped = stats.skipped.saturating_add(1);
-                    metrics::file(trigger, "skipped_unreadable_meta");
-                    continue;
+                let candidates = match candidates {
+                    Ok(paths) if paths.is_empty() => continue,
+                    Ok(paths) => paths,
+                    Err(err) => {
+                        stats.scan_errors = true;
+                        FailureMetric::Scan(trigger).record("read_parts", &err);
+                        continue;
+                    }
                 };
                 let thread_id = match crate::read_session_meta_line(path.as_path()).await {
                     Ok(metadata) => metadata.meta.id,
@@ -812,23 +841,29 @@ mod worker {
                         continue;
                     }
                 };
-                stats.scanned = stats.scanned.saturating_add(1);
-                metrics::file(trigger, "scanned");
-                while jobs.len() >= MAX_CONCURRENT_COMPRESSION_JOBS {
-                    collect_next_compression_job(&mut jobs, stats, trigger).await;
+                for path in candidates {
+                    while jobs.len() >= MAX_CONCURRENT_COMPRESSION_JOBS {
+                        collect_next_compression_job(&mut jobs, stats, trigger).await;
+                    }
+                    if started_at.elapsed() >= WORKER_MAX_RUNTIME {
+                        stats.time_budget_exhausted = true;
+                        break;
+                    }
+                    stats.scanned = stats.scanned.saturating_add(1);
+                    metrics::file(trigger, "scanned");
+                    let writer_locks = Arc::clone(writer_locks);
+                    jobs.spawn_blocking(move || {
+                        let started_at = Instant::now();
+                        let result = compress_rollout_if_cold_blocking(
+                            path.as_path(),
+                            &writer_locks,
+                            thread_id,
+                            trigger,
+                        );
+                        let duration = started_at.elapsed();
+                        (path, duration, result)
+                    });
                 }
-                let writer_locks = Arc::clone(writer_locks);
-                jobs.spawn_blocking(move || {
-                    let started_at = Instant::now();
-                    let result = compress_rollout_if_cold_blocking(
-                        path.as_path(),
-                        &writer_locks,
-                        thread_id,
-                        trigger,
-                    );
-                    let duration = started_at.elapsed();
-                    (path, duration, result)
-                });
             }
         }
         drain_compression_jobs(&mut jobs, stats, trigger).await;
@@ -836,6 +871,29 @@ mod worker {
     }
 
     type CompressionJobResult = (PathBuf, Duration, io::Result<CompressionMeasurement>);
+
+    // Merge-safety anchor: discover through the birth file even when compressed. Only the published head admits parts.
+    fn published_plain_parts(birth: RolloutFile, started_at: Instant) -> io::Result<Vec<PathBuf>> {
+        let anchor = birth.path();
+        let head = Part::head(anchor)?;
+        let mut paths = Vec::new();
+        if !birth.is_compressed() {
+            paths.push(anchor.to_path_buf());
+        }
+        for number in 1..=head.number {
+            if started_at.elapsed() >= WORKER_MAX_RUNTIME {
+                break;
+            }
+            let path = head.at(anchor, number)?.path(anchor);
+            match path.symlink_metadata() {
+                Ok(metadata) if metadata.is_file() => paths.push(path),
+                Ok(_) => {}
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Ok(paths)
+    }
 
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     enum CompressionOutcome {

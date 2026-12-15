@@ -40,10 +40,8 @@ use super::list::Cursor;
 use super::list::SortDirection;
 use super::list::ThreadItem;
 use super::list::ThreadListConfig;
-use super::list::ThreadListLayout;
 use super::list::ThreadSortKey;
 use super::list::ThreadsPage;
-use super::list::get_threads;
 use super::list::get_threads_in_root;
 use super::metadata;
 use super::ordinal::RolloutOrdinalState;
@@ -648,10 +646,12 @@ impl RolloutRecorder {
         // Filesystem-first listing intentionally overfetches so we can repair stale/missing
         // SQLite rows before returning the scan page for filtered listings or the DB page for
         // unfiltered listings.
+        // Merge-safety anchor: resolve the selected branch before filesystem matches can drive catalog repair.
         let fs_page = match sort_direction {
             SortDirection::Asc => {
                 list_threads_from_files_asc(
                     codex_home,
+                    state_db_ctx.as_deref(),
                     page_size,
                     cursor,
                     sort_key,
@@ -667,6 +667,7 @@ impl RolloutRecorder {
             SortDirection::Desc => {
                 list_threads_from_files_desc(
                     codex_home,
+                    state_db_ctx.as_deref(),
                     page_size.saturating_mul(2),
                     cursor,
                     sort_key,
@@ -928,8 +929,9 @@ impl RolloutRecorder {
 
         let mut cursor = cursor.cloned();
         loop {
-            let page = get_threads(
+            let page = list_threads_from_files_desc_unfiltered(
                 codex_home,
+                state_db_ctx.as_deref(),
                 page_size,
                 cursor.as_ref(),
                 sort_key,
@@ -937,6 +939,7 @@ impl RolloutRecorder {
                 model_providers,
                 cwd_filter.as_ref().map(std::slice::from_ref),
                 default_provider,
+                /*archived*/ false,
             )
             .await?;
             if let Some(path) = select_resume_path(&page, filter_cwd, default_provider).await {
@@ -1537,6 +1540,7 @@ fn fill_missing_thread_item_metadata(item: &mut ThreadItem, state_item: ThreadIt
 #[allow(clippy::too_many_arguments)]
 async fn list_threads_from_files_desc(
     codex_home: &Path,
+    state_db_ctx: Option<&StateRuntime>,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
@@ -1557,6 +1561,7 @@ async fn list_threads_from_files_desc(
         loop {
             let mut page = list_threads_from_files_desc_unfiltered(
                 codex_home,
+                state_db_ctx,
                 scan_page_size,
                 page_cursor.as_ref(),
                 sort_key,
@@ -1599,6 +1604,7 @@ async fn list_threads_from_files_desc(
 
     list_threads_from_files_desc_unfiltered(
         codex_home,
+        state_db_ctx,
         page_size,
         cursor,
         sort_key,
@@ -1614,6 +1620,7 @@ async fn list_threads_from_files_desc(
 #[allow(clippy::too_many_arguments)]
 async fn list_threads_from_files_desc_unfiltered(
     codex_home: &Path,
+    state_db_ctx: Option<&StateRuntime>,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
@@ -1623,40 +1630,31 @@ async fn list_threads_from_files_desc_unfiltered(
     default_provider: &str,
     archived: bool,
 ) -> std::io::Result<ThreadsPage> {
-    if archived {
-        let root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
-        get_threads_in_root(
-            root,
-            page_size,
-            cursor,
-            sort_key,
-            ThreadListConfig {
-                allowed_sources,
-                model_providers,
-                cwd_filters,
-                default_provider,
-                layout: ThreadListLayout::Flat,
-            },
-        )
-        .await
+    let root = codex_home.join(if archived {
+        ARCHIVED_SESSIONS_SUBDIR
     } else {
-        get_threads(
-            codex_home,
-            page_size,
-            cursor,
-            sort_key,
+        SESSIONS_SUBDIR
+    });
+    get_threads_in_root(
+        root,
+        page_size,
+        cursor,
+        sort_key,
+        ThreadListConfig {
             allowed_sources,
             model_providers,
             cwd_filters,
             default_provider,
-        )
-        .await
-    }
+            state_db_ctx,
+        },
+    )
+    .await
 }
 
 #[allow(clippy::too_many_arguments)]
 async fn list_threads_from_files_asc(
     codex_home: &Path,
+    state_db_ctx: Option<&StateRuntime>,
     page_size: usize,
     cursor: Option<&Cursor>,
     sort_key: ThreadSortKey,
@@ -1675,6 +1673,7 @@ async fn list_threads_from_files_asc(
     loop {
         let page = list_threads_from_files_desc(
             codex_home,
+            state_db_ctx,
             scan_page_size,
             page_cursor.as_ref(),
             sort_key,

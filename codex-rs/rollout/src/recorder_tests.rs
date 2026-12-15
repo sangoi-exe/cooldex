@@ -138,7 +138,7 @@ fn assert_record_spans(
 }
 
 fn write_session_file(root: &Path, ts: &str, uuid: Uuid) -> std::io::Result<PathBuf> {
-    let day_dir = root.join("sessions/2025/01/03");
+    let day_dir = root.join(format!("sessions/2025/01/03/{uuid}/{uuid}/{uuid}"));
     fs::create_dir_all(&day_dir)?;
     let path = day_dir.join(format!("rollout-{ts}-{uuid}.jsonl"));
     let mut file = File::create(&path)?;
@@ -232,7 +232,7 @@ async fn state_db_init_backfills_before_returning() -> anyhow::Result<()> {
     let uuid = Uuid::new_v4();
     let thread_id = ThreadId::from_string(&uuid.to_string())?;
     let rollout_path = home.path().join(format!(
-        "sessions/2026/01/27/rollout-2026-01-27T12-34-56-{uuid}.jsonl"
+        "sessions/2026/01/27/{uuid}/{uuid}/{uuid}/rollout-2026-01-27T12-34-56-{uuid}.jsonl"
     ));
     let parent = rollout_path
         .parent()
@@ -1770,7 +1770,9 @@ async fn list_archived_threads_without_db_keeps_threads_without_previews() -> st
         ("2026-07-09T00-00-00", older),
         ("2026-07-09T00-01-00", newer),
     ] {
-        let path = archive_dir.join(format!("rollout-{timestamp}-{thread_id}.jsonl"));
+        let branch = archive_dir.join(format!("2026/07/09/{thread_id}/{thread_id}/{thread_id}"));
+        fs::create_dir_all(&branch)?;
+        let path = branch.join(format!("rollout-{timestamp}-{thread_id}.jsonl"));
         write_paginated_rollout(&path, thread_id, &[])?;
     }
 
@@ -1938,7 +1940,9 @@ async fn list_threads_state_db_only_skips_jsonl_repair_scan() -> std::io::Result
 
     let uuid = Uuid::from_u128(9012);
     let ts = "2025-01-03T14-00-00";
-    let day_dir = home.path().join("sessions/2025/01/03");
+    let day_dir = home
+        .path()
+        .join(format!("sessions/2025/01/03/{uuid}/{uuid}/{uuid}"));
     fs::create_dir_all(&day_dir)?;
     let path = day_dir.join(format!("rollout-{ts}-{uuid}.jsonl"));
     let mut file = File::create(&path)?;

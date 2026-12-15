@@ -20,6 +20,7 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 use super::LocalThreadStore;
+use super::test_support::checkpoint;
 use super::test_support::test_config;
 use super::test_support::write_session_file;
 use crate::LoadThreadHistoryParams;
@@ -101,9 +102,15 @@ async fn compress(home: &Path) -> TestResult<()> {
 async fn idle_recorder_retains_stable_thread_ownership_after_store_drop() -> TestResult<()> {
     let (home, thread_id, old_path) = fixture()?;
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-    let path = old_path.with_file_name(format!(
-        "rollout-2025-01-03T12-00-00-{thread_id}_{}.jsonl",
-        Uuid::new_v4()
+    // Merge-safety anchor: a replacement has a distinct branch, but every part shares the original thread lock.
+    let branch_id = Uuid::new_v4();
+    let branch = old_path
+        .parent()
+        .unwrap()
+        .with_file_name(branch_id.to_string());
+    fs::create_dir(&branch)?;
+    let path = branch.join(format!(
+        "rollout-2025-01-03T12-00-00-{thread_id}_{branch_id}.jsonl"
     ));
     fs::rename(old_path, &path)?;
     let cold = write_session_file(home.path(), "2025-01-03T12-00-01", Uuid::new_v4())?;
@@ -120,10 +127,16 @@ async fn idle_recorder_retains_stable_thread_ownership_after_store_drop() -> Tes
         .recorder
         .clone();
     drop(store);
+    recorder
+        .install_compaction(&checkpoint(home.path())?)
+        .await?;
+    let active = codex_rollout::active_rollout_path(&path)?;
     age(&path)?;
+    age(&active)?;
     let (mut expected, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
     compress(home.path()).await?;
     assert!(path.exists());
+    assert!(active.exists());
     assert!(!path.with_extension("jsonl.zst").exists());
     assert!(cold.with_extension("jsonl.zst").exists());
 
@@ -135,10 +148,22 @@ async fn idle_recorder_retains_stable_thread_ownership_after_store_drop() -> Tes
         matches!(locks.acquire(thread_id), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
     );
     wait_until(|| locks.acquire(thread_id).is_ok()).await;
-    age(&path)?;
+    expected.push(message());
     compress(home.path()).await?;
     assert!(!path.exists());
-    expected.push(message());
+    assert!(active.exists(), "the appended tail is still fresh");
+    age(&active)?;
+    compress(home.path()).await?;
+    assert!(!active.exists());
+    assert!(active.with_extension("jsonl.zst").exists());
+    let offline = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+        message: "offline append".into(),
+        ..Default::default()
+    }));
+    codex_rollout::append_rollout_item_to_path(&path, &offline).await?;
+    assert!(!path.exists(), "append must not materialize the birth file");
+    assert!(active.exists());
+    expected.push(offline);
     let (actual, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
     assert_eq!(json!(actual), json!(expected));
     Ok(())

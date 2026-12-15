@@ -1,13 +1,14 @@
 use std::collections::HashMap;
-use std::path::Path;
-use std::path::PathBuf;
 
 use codex_install_context::InstallContext;
+use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutConfig;
 use codex_rollout::first_rollout_content_match_snippet;
+use codex_rollout::first_rollout_range_match_snippet;
 use codex_rollout::parse_cursor;
+use codex_rollout::rollout_search_path;
 use codex_rollout::search_rollout_matches;
-use codex_utils_absolute_path::normalize_windows_device_path;
+use codex_rollout::thread_id_from_rollout_path;
 
 use super::LocalThreadStore;
 use super::helpers::resolve_thread_names;
@@ -109,10 +110,16 @@ pub(super) async fn search_threads(
         relation_filter: None,
         use_state_db_only: state_db.is_some(),
     };
-    let mut remaining_rollouts = matching_rollouts
-        .into_iter()
-        .map(|(path, snippet)| (rollout_search_path(&path), snippet))
-        .collect::<HashMap<_, _>>();
+    // Merge-safety anchor: an edit keeps the thread owner but selects a new rollout; old hits are candidates only for that owner's admitted prefixes.
+    let mut remaining_rollouts = HashMap::new();
+    for (path, snippet) in matching_rollouts {
+        if let Some(owner) = thread_id_from_rollout_path(&path) {
+            remaining_rollouts
+                .entry(owner)
+                .or_insert_with(HashMap::new)
+                .insert(rollout_search_path(&path), snippet);
+        }
+    }
 
     loop {
         let page = list_rollout_threads(
@@ -132,15 +139,14 @@ pub(super) async fn search_threads(
             .collect();
         let mut original_paths = None;
         for item in page.items {
-            let logical_path = rollout_search_path(item.path.as_path());
-            let Some(mut snippet) = remaining_rollouts.remove(logical_path.as_path()) else {
+            let Some(thread_id) = item.thread_id else {
                 continue;
             };
-            if let Some(account) = &params.account {
-                let Some(thread_id) = item.thread_id else {
-                    continue;
-                };
-                if !account
+            let Some(mut candidates) = remaining_rollouts.remove(&thread_id) else {
+                continue;
+            };
+            if let Some(account) = &params.account
+                && !account
                     .includes(
                         &store.config.codex_home,
                         thread_id,
@@ -149,17 +155,43 @@ pub(super) async fn search_threads(
                         &mut original_paths,
                     )
                     .await
-                {
-                    continue;
+            {
+                continue;
+            }
+            let snippet = match item.history_mode {
+                ThreadHistoryMode::Legacy => {
+                    match candidates.remove(&rollout_search_path(&item.path)) {
+                        Some(Some(snippet)) => Some(snippet),
+                        Some(None) => first_rollout_content_match_snippet(&item.path, search_term)
+                            .await
+                            .map_err(search_read_error)?,
+                        None => None,
+                    }
                 }
-            }
-            if snippet.is_none() {
-                snippet = first_rollout_content_match_snippet(item.path.as_path(), search_term)
-                    .await
-                    .map_err(|err| ThreadStoreError::Internal {
-                        message: format!("failed to read rollout search match: {err}"),
-                    })?;
-            }
+                ThreadHistoryMode::Paginated => {
+                    let lineage = store
+                        .resolve_rollout_lineage_for_history_page(thread_id)
+                        .await?;
+                    let mut snippet = None;
+                    for segment in lineage.segments() {
+                        if !candidates.contains_key(&rollout_search_path(&segment.rollout_path)) {
+                            continue;
+                        }
+                        snippet = first_rollout_range_match_snippet(
+                            &segment.rollout_path,
+                            search_term,
+                            segment.start_ordinal(),
+                            segment.end,
+                        )
+                        .await
+                        .map_err(search_read_error)?;
+                        if snippet.is_some() {
+                            break;
+                        }
+                    }
+                    snippet
+                }
+            };
             let Some(snippet) = snippet else { continue };
             matching_items.push(ThreadSearchItem { item, snippet });
             if matching_items.len() > params.page_size {
@@ -228,17 +260,10 @@ pub(super) async fn search_threads(
     Ok(ThreadSearchPage { items, next_cursor })
 }
 
-fn rollout_search_path(path: &Path) -> PathBuf {
-    let path = codex_rollout::plain_rollout_path(path);
-    // Resume can persist a Windows namespace prefix while filesystem search returns the
-    // ordinary spelling. Normalize both join keys without requiring the uncompressed file
-    // to exist, and retain the filename identifying the selected rollout after a revert.
-    if cfg!(windows)
-        && let Some(normalized) = path.to_str().and_then(normalize_windows_device_path)
-    {
-        return PathBuf::from(normalized);
+fn search_read_error(err: std::io::Error) -> ThreadStoreError {
+    ThreadStoreError::Internal {
+        message: format!("failed to read rollout search match: {err}"),
     }
-    path
 }
 
 fn cursor_from_thread_search_item(

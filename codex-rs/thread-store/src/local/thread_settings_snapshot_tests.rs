@@ -69,6 +69,49 @@ async fn loads_latest_snapshot_from_leaf_segment() {
 }
 
 #[tokio::test]
+async fn loads_latest_owned_settings_without_reading_a_short_sealed_body() {
+    let home = TempDir::new().expect("temp dir");
+    let thread_id = ThreadId::new();
+    let anchor = write_paginated_rollout(home.path(), thread_id, None, Vec::new());
+    let parts = anchor.with_file_name("parts");
+    fs::create_dir(&parts).expect("create parts");
+    // The header survives, but the published sealed range extends beyond its physical EOF.
+    let head = serde_json::json!({
+        "number": 1,
+        "byte_start": anchor.metadata().expect("anchor metadata").len() + 2,
+        "line_start": 2,
+        "ordinal_start": 2,
+        "window_id": "next"
+    });
+    let settings = |ordinal, owner, model: &str| {
+        rollout_line(
+            ordinal,
+            thread_settings_applied_item(owner, settings_snapshot(home.path(), model, None)),
+        )
+    };
+    // Keep the newest owned event and its delimiter within one reverse scan chunk.
+    let older = settings(2, thread_id, &"x".repeat(128 * 1024));
+    let latest = settings(3, thread_id, "latest");
+    let foreign = settings(4, ThreadId::new(), "foreign");
+    fs::write(
+        parts.join("1.jsonl"),
+        format!("{older}\n{latest}\n{foreign}\n"),
+    )
+    .expect("write active part");
+    fs::write(parts.join("head.json"), head.to_string()).expect("publish head");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let snapshot = store
+        .load_latest_thread_settings_snapshot(LoadThreadHistoryParams {
+            thread_id,
+            include_archived: false,
+        })
+        .await
+        .expect("scan active suffix")
+        .expect("owned snapshot");
+    assert_eq!(snapshot.model, "latest");
+}
+
+#[tokio::test]
 async fn returns_none_when_only_an_ancestor_owns_a_snapshot() {
     let home = TempDir::new().expect("temp dir");
     let root_id = ThreadId::new();
@@ -429,9 +472,13 @@ async fn missing_ancestor_ordinal_is_not_retried_as_an_io_failure() {
 }
 
 fn archive_path(home: &Path, path: &Path) -> PathBuf {
-    let directory = home.join("archived_sessions");
-    fs::create_dir_all(&directory).expect("create archive directory");
-    directory.join(path.file_name().expect("rollout filename"))
+    let archive = home.join("archived_sessions").join(
+        path.strip_prefix(home.join("sessions"))
+            .expect("managed rollout"),
+    );
+    fs::create_dir_all(archive.parent().expect("archive parent"))
+        .expect("create archive directory");
+    archive
 }
 
 fn write_paginated_rollout(
@@ -440,7 +487,9 @@ fn write_paginated_rollout(
     history_base: Option<HistoryPosition>,
     items: Vec<RolloutItem>,
 ) -> PathBuf {
-    let directory = home.join("sessions/2026/08/26");
+    let directory = home.join(format!(
+        "sessions/2026/08/26/{thread_id}/{thread_id}/{thread_id}"
+    ));
     fs::create_dir_all(directory.as_path()).expect("create rollout directory");
     let path = directory.join(format!("rollout-2026-08-26T00-00-00-{thread_id}.jsonl"));
     let initial_ordinal = history_base.map_or(0, |base| base.end_ordinal_exclusive);

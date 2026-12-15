@@ -6,7 +6,6 @@ use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::fmt;
 use std::io;
-use std::num::NonZero;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
@@ -19,11 +18,9 @@ use uuid::Uuid;
 
 #[path = "list_files.rs"]
 mod files;
-use files::collect_dirs_desc;
-use files::collect_files_by_updated_at;
-use files::collect_flat_files_by_updated_at;
-use files::collect_flat_rollout_files;
-use files::collect_rollout_day_files;
+pub(crate) use files::BRANCH_DEPTH;
+pub(crate) use files::birth_name;
+pub(crate) use files::managed_directory;
 
 use super::ARCHIVED_SESSIONS_SUBDIR;
 use super::SESSIONS_SUBDIR;
@@ -32,7 +29,6 @@ use super::rollout_file_name::RolloutFileName;
 use crate::RolloutItem;
 use crate::protocol::EventMsg;
 use crate::state_db;
-use codex_file_search as file_search;
 use codex_protocol::RolloutId;
 use codex_protocol::SanitizedGitUrl;
 use codex_protocol::ThreadId;
@@ -159,18 +155,12 @@ pub enum SortDirection {
     Desc,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ThreadListLayout {
-    NestedByDate,
-    Flat,
-}
-
 pub struct ThreadListConfig<'a> {
     pub allowed_sources: &'a [SessionSource],
     pub model_providers: Option<&'a [String]>,
     pub cwd_filters: Option<&'a [PathBuf]>,
     pub default_provider: &'a str,
-    pub layout: ThreadListLayout,
+    pub state_db_ctx: Option<&'a codex_state::StateRuntime>,
 }
 
 /// Pagination cursor identifying the last item in a page.
@@ -230,73 +220,6 @@ impl AnchorState {
         } else {
             true
         }
-    }
-}
-
-/// Visitor interface to customize behavior when visiting each rollout file
-/// in `walk_rollout_files`.
-///
-/// We need to apply different logic if we're ultimately going to be returning
-/// threads ordered by created_at or updated_at.
-trait RolloutFileVisitor {
-    fn visit(
-        &mut self,
-        ts: OffsetDateTime,
-        id: Uuid,
-        path: PathBuf,
-        scanned: usize,
-    ) -> impl std::future::Future<Output = ControlFlow<()>> + Send;
-}
-
-/// Collects thread items during directory traversal in created_at order,
-/// applying pagination and filters inline.
-struct FilesByCreatedAtVisitor<'a> {
-    items: &'a mut Vec<ThreadItem>,
-    page_size: usize,
-    anchor_state: AnchorState,
-    more_matches_available: bool,
-    allowed_sources: &'a [SessionSource],
-    provider_matcher: Option<&'a ProviderMatcher<'a>>,
-    cwd_filters: Option<&'a [PathBuf]>,
-}
-
-impl<'a> RolloutFileVisitor for FilesByCreatedAtVisitor<'a> {
-    async fn visit(
-        &mut self,
-        ts: OffsetDateTime,
-        id: Uuid,
-        path: PathBuf,
-        scanned: usize,
-    ) -> ControlFlow<()> {
-        if scanned >= MAX_SCAN_FILES && self.items.len() >= self.page_size {
-            self.more_matches_available = true;
-            return ControlFlow::Break(());
-        }
-        if self.anchor_state.should_skip(ts, id) {
-            return ControlFlow::Continue(());
-        }
-        if self.items.len() == self.page_size {
-            self.more_matches_available = true;
-            return ControlFlow::Break(());
-        }
-        let updated_at = file_modified_time(&path)
-            .await
-            .unwrap_or(None)
-            .and_then(format_rfc3339);
-        if let Some(item) = build_thread_item(
-            path,
-            self.allowed_sources,
-            self.provider_matcher,
-            self.cwd_filters,
-            updated_at,
-            PreviewFilter::RequirePreview,
-            /*include_attached_threads*/ false,
-        )
-        .await
-        {
-            self.items.push(item);
-        }
-        ControlFlow::Continue(())
     }
 }
 
@@ -362,7 +285,7 @@ pub async fn get_threads(
             model_providers,
             cwd_filters,
             default_provider,
-            layout: ThreadListLayout::NestedByDate,
+            state_db_ctx: None,
         },
     )
     .await
@@ -390,352 +313,90 @@ pub async fn get_threads_in_root(
         .model_providers
         .and_then(|filters| ProviderMatcher::new(filters, config.default_provider));
 
-    let result = match config.layout {
-        ThreadListLayout::NestedByDate => {
-            traverse_directories_for_paths(
-                root.clone(),
-                page_size,
-                anchor,
-                sort_key,
-                config.allowed_sources,
-                provider_matcher.as_ref(),
-                config.cwd_filters,
-            )
-            .await?
-        }
-        ThreadListLayout::Flat => {
-            traverse_flat_paths(
-                root.clone(),
-                page_size,
-                anchor,
-                sort_key,
-                config.allowed_sources,
-                provider_matcher.as_ref(),
-                config.cwd_filters,
-            )
-            .await?
-        }
-    };
-    Ok(result)
-}
-
-/// Load thread file paths from disk using directory traversal.
-///
-/// Directory layout: `~/.codex/sessions/YYYY/MM/DD/rollout-YYYY-MM-DDThh-mm-ss-<uuid>.jsonl`
-/// Returned newest (based on sort key) first.
-async fn traverse_directories_for_paths(
-    root: PathBuf,
-    page_size: usize,
-    anchor: Option<Cursor>,
-    sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    provider_matcher: Option<&ProviderMatcher<'_>>,
-    cwd_filters: Option<&[PathBuf]>,
-) -> io::Result<ThreadsPage> {
-    match sort_key {
-        ThreadSortKey::CreatedAt => {
-            traverse_directories_for_paths_created(
-                root,
-                page_size,
-                anchor,
-                allowed_sources,
-                provider_matcher,
-                cwd_filters,
-            )
-            .await
-        }
-        ThreadSortKey::UpdatedAt | ThreadSortKey::RecencyAt => {
-            traverse_directories_for_paths_updated(
-                root,
-                page_size,
-                anchor,
-                allowed_sources,
-                provider_matcher,
-                cwd_filters,
-            )
-            .await
-        }
-    }
-}
-
-async fn traverse_flat_paths(
-    root: PathBuf,
-    page_size: usize,
-    anchor: Option<Cursor>,
-    sort_key: ThreadSortKey,
-    allowed_sources: &[SessionSource],
-    provider_matcher: Option<&ProviderMatcher<'_>>,
-    cwd_filters: Option<&[PathBuf]>,
-) -> io::Result<ThreadsPage> {
-    match sort_key {
-        ThreadSortKey::CreatedAt => {
-            traverse_flat_paths_created(
-                root,
-                page_size,
-                anchor,
-                allowed_sources,
-                provider_matcher,
-                cwd_filters,
-            )
-            .await
-        }
-        ThreadSortKey::UpdatedAt | ThreadSortKey::RecencyAt => {
-            traverse_flat_paths_updated(
-                root,
-                page_size,
-                anchor,
-                allowed_sources,
-                provider_matcher,
-                cwd_filters,
-            )
-            .await
-        }
-    }
-}
-
-/// Walk the rollout directory tree in reverse chronological order and
-/// collect items until the page fills or the scan cap is hit.
-///
-/// Ordering comes from directory/filename sorting, so created_at is derived
-/// from the filename timestamp. Pagination is handled by the anchor cursor
-/// so we resume strictly after the last returned `(ts, id)` pair.
-async fn traverse_directories_for_paths_created(
-    root: PathBuf,
-    page_size: usize,
-    anchor: Option<Cursor>,
-    allowed_sources: &[SessionSource],
-    provider_matcher: Option<&ProviderMatcher<'_>>,
-    cwd_filters: Option<&[PathBuf]>,
-) -> io::Result<ThreadsPage> {
-    let mut items: Vec<ThreadItem> = Vec::with_capacity(page_size);
-    let mut scanned_files = 0usize;
-    let mut more_matches_available = false;
-    let mut visitor = FilesByCreatedAtVisitor {
-        items: &mut items,
-        page_size,
-        anchor_state: AnchorState::new(anchor),
-        more_matches_available,
-        allowed_sources,
-        provider_matcher,
-        cwd_filters,
-    };
-    walk_rollout_files(&root, &mut scanned_files, &mut visitor).await?;
-    more_matches_available = visitor.more_matches_available;
-
-    let reached_scan_cap = scanned_files >= MAX_SCAN_FILES;
-    if reached_scan_cap && !items.is_empty() {
-        more_matches_available = true;
-    }
-
-    let next = if more_matches_available {
-        items
-            .last()
-            .and_then(|item| item.filesystem_cursor(ThreadSortKey::CreatedAt))
+    let archived = root.file_name() == Some(OsStr::new(ARCHIVED_SESSIONS_SUBDIR));
+    let preview_filter = if archived {
+        PreviewFilter::IncludeEmpty
     } else {
-        None
+        PreviewFilter::RequirePreview
     };
-    Ok(ThreadsPage {
-        items,
-        next_cursor: next,
-        num_scanned_files: scanned_files,
-        reached_scan_cap,
-    })
-}
+    let mut candidates = files::collect_candidates(&root).await?;
+    let scanned_files = candidates.len();
+    let reached_scan_cap = scanned_files == MAX_SCAN_FILES;
+    let mut counts = HashMap::new();
+    for candidate in &candidates {
+        *counts.entry(candidate.id).or_insert(0usize) += 1;
+    }
+    candidates.sort_by_key(|candidate| Reverse((candidate.timestamp(sort_key), candidate.id)));
 
-/// Walk the rollout directory tree to collect files by updated_at, then sort by
-/// file mtime (updated_at) and apply pagination/filtering in that order.
-///
-/// Because updated_at is not encoded in filenames, this path must scan all
-/// files up to the scan cap, then sort and filter by the anchor cursor.
-///
-/// NOTE: This can be optimized in the future if we store additional state on disk
-/// to cache updated_at timestamps.
-async fn traverse_directories_for_paths_updated(
-    root: PathBuf,
-    page_size: usize,
-    anchor: Option<Cursor>,
-    allowed_sources: &[SessionSource],
-    provider_matcher: Option<&ProviderMatcher<'_>>,
-    cwd_filters: Option<&[PathBuf]>,
-) -> io::Result<ThreadsPage> {
-    let mut items: Vec<ThreadItem> = Vec::with_capacity(page_size);
-    let mut scanned_files = 0usize;
+    let mut items = Vec::with_capacity(page_size);
     let mut anchor_state = AnchorState::new(anchor);
     let mut more_matches_available = false;
-
-    let mut candidates = collect_files_by_updated_at(&root, &mut scanned_files).await?;
-    candidates.sort_by_key(|candidate| {
-        let ts = candidate.updated_at.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        (Reverse(ts), Reverse(candidate.id))
-    });
-
-    for candidate in candidates.into_iter() {
-        let ts = candidate.updated_at.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        if anchor_state.should_skip(ts, candidate.id) {
+    let mut selections = HashMap::new();
+    for candidate in candidates {
+        if anchor_state.should_skip(candidate.timestamp(sort_key), candidate.id) {
             continue;
         }
+        let id = ThreadId::from_u128(candidate.id.as_u128());
+        // Merge-safety anchor: a later edit is a different source, not evidence of catalog selection.
+        let selected = match selections.entry(id) {
+            std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+            std::collections::hash_map::Entry::Vacant(entry) => {
+                let selected = match config.state_db_ctx {
+                    Some(db) => match db.find_rollout_path_by_id(id, None).await {
+                        Ok(path) => path,
+                        Err(err) => {
+                            tracing::warn!(%id, %err, "could not verify rollout selection");
+                            None
+                        }
+                    },
+                    None => None,
+                };
+                entry.insert(selected)
+            }
+        };
+        if let Some(selected) = selected {
+            if compression::plain_rollout_path(selected)
+                != compression::plain_rollout_path(&candidate.path)
+            {
+                continue;
+            }
+        } else if counts[&candidate.id] != 1 || candidate.incomplete_thread {
+            tracing::warn!(%id, "skipping thread without a unique rollout selection");
+            continue;
+        }
+        let Some(updated_at) = candidate.updated_at else {
+            tracing::warn!(%id, "skipping thread without readable active rollout metadata");
+            continue;
+        };
         if items.len() == page_size {
             more_matches_available = true;
             break;
         }
-
-        let updated_at_fallback = format_rfc3339(ts);
         if let Some(item) = build_thread_item(
             candidate.path,
-            allowed_sources,
-            provider_matcher,
-            cwd_filters,
-            updated_at_fallback,
-            PreviewFilter::RequirePreview,
+            config.allowed_sources,
+            provider_matcher.as_ref(),
+            config.cwd_filters,
+            format_rfc3339(updated_at),
+            preview_filter,
             /*include_attached_threads*/ false,
         )
         .await
+            && item.thread_id == Some(id)
         {
             items.push(item);
         }
     }
-
-    let reached_scan_cap = scanned_files >= MAX_SCAN_FILES;
-    if reached_scan_cap && !items.is_empty() {
-        more_matches_available = true;
-    }
-
-    let next = if more_matches_available {
+    let next_cursor = if more_matches_available || reached_scan_cap {
         items
             .last()
-            .and_then(|item| item.filesystem_cursor(ThreadSortKey::UpdatedAt))
+            .and_then(|item| item.filesystem_cursor(sort_key))
     } else {
         None
     };
     Ok(ThreadsPage {
         items,
-        next_cursor: next,
-        num_scanned_files: scanned_files,
-        reached_scan_cap,
-    })
-}
-
-async fn traverse_flat_paths_created(
-    root: PathBuf,
-    page_size: usize,
-    anchor: Option<Cursor>,
-    allowed_sources: &[SessionSource],
-    provider_matcher: Option<&ProviderMatcher<'_>>,
-    cwd_filters: Option<&[PathBuf]>,
-) -> io::Result<ThreadsPage> {
-    let mut items: Vec<ThreadItem> = Vec::with_capacity(page_size);
-    let mut scanned_files = 0usize;
-    let mut anchor_state = AnchorState::new(anchor);
-    let mut more_matches_available = false;
-
-    let files = collect_flat_rollout_files(&root, &mut scanned_files).await?;
-    for (ts, id, path) in files.into_iter() {
-        if anchor_state.should_skip(ts, id) {
-            continue;
-        }
-        if items.len() == page_size {
-            more_matches_available = true;
-            break;
-        }
-        let updated_at = file_modified_time(&path)
-            .await
-            .unwrap_or(None)
-            .and_then(format_rfc3339);
-        if let Some(item) = build_thread_item(
-            path,
-            allowed_sources,
-            provider_matcher,
-            cwd_filters,
-            updated_at,
-            PreviewFilter::IncludeEmpty,
-            /*include_attached_threads*/ false,
-        )
-        .await
-        {
-            items.push(item);
-        }
-    }
-
-    let reached_scan_cap = scanned_files >= MAX_SCAN_FILES;
-    if reached_scan_cap && !items.is_empty() {
-        more_matches_available = true;
-    }
-
-    let next = if more_matches_available {
-        items
-            .last()
-            .and_then(|item| item.filesystem_cursor(ThreadSortKey::CreatedAt))
-    } else {
-        None
-    };
-    Ok(ThreadsPage {
-        items,
-        next_cursor: next,
-        num_scanned_files: scanned_files,
-        reached_scan_cap,
-    })
-}
-
-async fn traverse_flat_paths_updated(
-    root: PathBuf,
-    page_size: usize,
-    anchor: Option<Cursor>,
-    allowed_sources: &[SessionSource],
-    provider_matcher: Option<&ProviderMatcher<'_>>,
-    cwd_filters: Option<&[PathBuf]>,
-) -> io::Result<ThreadsPage> {
-    let mut items: Vec<ThreadItem> = Vec::with_capacity(page_size);
-    let mut scanned_files = 0usize;
-    let mut anchor_state = AnchorState::new(anchor);
-    let mut more_matches_available = false;
-
-    let mut candidates = collect_flat_files_by_updated_at(&root, &mut scanned_files).await?;
-    candidates.sort_by_key(|candidate| {
-        let ts = candidate.updated_at.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        (Reverse(ts), Reverse(candidate.id))
-    });
-
-    for candidate in candidates.into_iter() {
-        let ts = candidate.updated_at.unwrap_or(OffsetDateTime::UNIX_EPOCH);
-        if anchor_state.should_skip(ts, candidate.id) {
-            continue;
-        }
-        if items.len() == page_size {
-            more_matches_available = true;
-            break;
-        }
-
-        let updated_at_fallback = format_rfc3339(ts);
-        if let Some(item) = build_thread_item(
-            candidate.path,
-            allowed_sources,
-            provider_matcher,
-            cwd_filters,
-            updated_at_fallback,
-            PreviewFilter::IncludeEmpty,
-            /*include_attached_threads*/ false,
-        )
-        .await
-        {
-            items.push(item);
-        }
-    }
-
-    let reached_scan_cap = scanned_files >= MAX_SCAN_FILES;
-    if reached_scan_cap && !items.is_empty() {
-        more_matches_available = true;
-    }
-
-    let next = if more_matches_available {
-        items
-            .last()
-            .and_then(|item| item.filesystem_cursor(ThreadSortKey::UpdatedAt))
-    } else {
-        None
-    };
-    Ok(ThreadsPage {
-        items,
-        next_cursor: next,
+        next_cursor,
         num_scanned_files: scanned_files,
         reached_scan_cap,
     })
@@ -796,6 +457,7 @@ impl ThreadItem {
     }
 }
 
+#[derive(Clone, Copy)]
 enum PreviewFilter {
     RequirePreview,
     IncludeEmpty,
@@ -923,47 +585,20 @@ pub(crate) fn parse_timestamp_uuid_from_filename(name: &str) -> Option<(OffsetDa
 struct ThreadCandidate {
     path: PathBuf,
     id: Uuid,
+    created_at: OffsetDateTime,
     updated_at: Option<OffsetDateTime>,
+    incomplete_thread: bool,
 }
 
-async fn walk_rollout_files(
-    root: &Path,
-    scanned_files: &mut usize,
-    visitor: &mut impl RolloutFileVisitor,
-) -> io::Result<()> {
-    let year_dirs = collect_dirs_desc(root, |s| s.parse::<u16>().ok()).await?;
-
-    'outer: for (_year, year_path) in year_dirs.iter() {
-        if *scanned_files >= MAX_SCAN_FILES {
-            break;
-        }
-        let month_dirs = collect_dirs_desc(year_path, |s| s.parse::<u8>().ok()).await?;
-        for (_month, month_path) in month_dirs.iter() {
-            if *scanned_files >= MAX_SCAN_FILES {
-                break 'outer;
-            }
-            let day_dirs = collect_dirs_desc(month_path, |s| s.parse::<u8>().ok()).await?;
-            for (_day, day_path) in day_dirs.iter() {
-                if *scanned_files >= MAX_SCAN_FILES {
-                    break 'outer;
-                }
-                let day_files = collect_rollout_day_files(day_path).await?;
-                for (ts, id, path) in day_files.into_iter() {
-                    *scanned_files += 1;
-                    if *scanned_files > MAX_SCAN_FILES {
-                        break 'outer;
-                    }
-                    if let ControlFlow::Break(()) =
-                        visitor.visit(ts, id, path, *scanned_files).await
-                    {
-                        break 'outer;
-                    }
-                }
+impl ThreadCandidate {
+    fn timestamp(&self, sort_key: ThreadSortKey) -> OffsetDateTime {
+        match sort_key {
+            ThreadSortKey::CreatedAt => self.created_at,
+            ThreadSortKey::UpdatedAt | ThreadSortKey::RecencyAt => {
+                self.updated_at.unwrap_or(self.created_at)
             }
         }
     }
-
-    Ok(())
 }
 
 struct ProviderMatcher<'a> {
@@ -1269,12 +904,6 @@ pub async fn read_session_meta_line(path: &Path) -> io::Result<SessionMetaLine> 
     }))
 }
 
-async fn file_modified_time(path: &Path) -> io::Result<Option<OffsetDateTime>> {
-    Ok(compression::file_modified_time(path)
-        .await?
-        .and_then(truncate_to_millis))
-}
-
 fn format_rfc3339(dt: OffsetDateTime) -> Option<String> {
     dt.format(&Rfc3339).ok()
 }
@@ -1303,7 +932,7 @@ async fn find_thread_path_by_id_str_in_subdir(
         _ => None,
     };
     let thread_id = ThreadId::from_string(id_str).ok();
-    let mut unverified_db_path = None;
+    let mut selected_source = None;
     let mut fallback_reason = state_db_ctx.is_none().then_some("db_unavailable");
     if let Some(state_db_ctx) = state_db_ctx
         && let Some(thread_id) = thread_id
@@ -1340,10 +969,14 @@ async fn find_thread_path_by_id_str_in_subdir(
                                 "state db returned rollout path for thread {id_str} that could not be verified: {}: {err}",
                                 existing_db_path.display()
                             );
-                            unverified_db_path = Some(existing_db_path);
+                            return Ok(Some(existing_db_path));
                         }
                     }
                 } else {
+                    let Some(source) = crate::rollout_id_from_path(&db_path) else {
+                        return Ok(None);
+                    };
+                    selected_source = Some(source);
                     tracing::error!(
                         "state db returned stale rollout path for thread {id_str}: {}",
                         db_path.display()
@@ -1358,7 +991,13 @@ async fn find_thread_path_by_id_str_in_subdir(
                     );
                 }
             }
-            Ok(None) => fallback_reason = Some("missing_row"),
+            Ok(None) => {
+                // A selected branch in the other store is not a missing catalog row.
+                if let Ok(Some(_)) = state_db_ctx.find_rollout_path_by_id(thread_id, None).await {
+                    return Ok(None);
+                }
+                fallback_reason = Some("missing_row");
+            }
             Err(err) => {
                 tracing::warn!(
                     "state db find_rollout_path_by_id failed during find_path_query: {err}"
@@ -1368,62 +1007,8 @@ async fn find_thread_path_by_id_str_in_subdir(
         }
     }
 
-    let mut root = codex_home.to_path_buf();
-    root.push(subdir);
-    if !root.exists() {
-        return Ok(unverified_db_path);
-    }
-    let (filename_match, filename_scan_error) = match find_thread_path_by_id_from_filenames(
-        root.as_path(),
-        id_str,
-    )
-    .await
-    {
-        Ok(path) => (path, None),
-        Err(err) => {
-            tracing::warn!(
-                "rollout filename lookup failed during find_thread_path_by_id_str_in_subdir: {err}"
-            );
-            (None, Some(err))
-        }
-    };
-
-    let found = match filename_match {
-        Some(path) => Some(path),
-        None => {
-            // This is safe because we know the values are valid.
-            #[allow(clippy::unwrap_used)]
-            let limit = NonZero::new(1).unwrap();
-            let options = file_search::FileSearchOptions {
-                limit,
-                compute_indices: false,
-                respect_gitignore: false,
-                ..Default::default()
-            };
-
-            let results = file_search::run(
-                id_str,
-                vec![root.clone()],
-                options,
-                /*cancel_flag*/ None,
-            )
-            .map_err(|e| io::Error::other(format!("file search failed: {e}")))?;
-
-            let found = results
-                .matches
-                .into_iter()
-                .map(|m| m.full_path())
-                .find_map(compression::RolloutFile::from_path)
-                .map(compression::RolloutFile::into_path);
-
-            if found.is_none()
-                && let Some(err) = filename_scan_error
-            {
-                return Err(err);
-            }
-            found
-        }
-    };
+    let root = codex_home.join(subdir);
+    let found = find_thread_path_by_id_from_filenames(&root, id_str, selected_source).await?;
     if let Some(found_path) = found.as_ref() {
         tracing::debug!("state db missing rollout path for thread {id_str}");
         tracing::warn!(
@@ -1445,50 +1030,49 @@ async fn find_thread_path_by_id_str_in_subdir(
         .await;
     }
 
-    Ok(found.or(unverified_db_path))
+    Ok(found)
 }
 
 async fn find_thread_path_by_id_from_filenames(
     root: &Path,
     id_str: &str,
+    selected_source: Option<RolloutId>,
 ) -> io::Result<Option<PathBuf>> {
     let Ok(target) = ThreadId::from_string(id_str) else {
         return Ok(None);
     };
-    let mut newest = None;
-    visit_rollout_filenames::<()>(
+    let mut found = None;
+    let duplicate = visit_rollout_filenames(
         root,
         /*excluded_path*/ None,
-        |file_name| file_name.thread_id() == target,
-        |file_name, path| {
-            let rollout_id = Uuid::parse_str(&file_name.rollout_id().to_string()).ok();
-            let Some(rollout_id) = rollout_id else {
-                return ControlFlow::Continue(());
-            };
-            // Rollout filenames only encode timestamps to second precision, so use the UUIDv7
-            // rollout ID as a deterministic tie-breaker when multiple files are created in the same
-            // second.
-            let candidate = (file_name.timestamp(), rollout_id, path);
-            if newest.as_ref().is_none_or(|(timestamp, id, _)| {
-                candidate.0 > *timestamp || (candidate.0 == *timestamp && candidate.1 > *id)
-            }) {
-                newest = Some(candidate);
+        |name| {
+            name.thread_id() == target && selected_source.is_none_or(|id| name.rollout_id() == id)
+        },
+        |_, path| {
+            if found.replace(path).is_some() {
+                return ControlFlow::Break(());
             }
             ControlFlow::Continue(())
         },
     )
     .await?;
-    Ok(newest.map(|(_timestamp, _id, path)| path))
+    if duplicate.is_some() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("ambiguous rollout selection for thread {target}"),
+        ));
+    }
+    Ok(found)
 }
 
-async fn visit_rollout_filenames<T>(
+pub(crate) async fn visit_rollout_filenames<T>(
     root: &Path,
     excluded_path: Option<&Path>,
     matches: impl Fn(&RolloutFileName) -> bool,
     mut visitor: impl FnMut(RolloutFileName, PathBuf) -> ControlFlow<T>,
 ) -> io::Result<Option<T>> {
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), 0)];
+    while let Some((dir, depth)) = stack.pop() {
         let mut read_dir = match tokio::fs::read_dir(dir.as_path()).await {
             Ok(read_dir) => read_dir,
             Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
@@ -1497,20 +1081,21 @@ async fn visit_rollout_filenames<T>(
         while let Some(entry) = read_dir.next_entry().await? {
             let path = entry.path();
             let file_type = entry.file_type().await?;
-            if file_type.is_dir() {
-                stack.push(path);
+            if file_type.is_dir()
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| managed_directory(depth, name))
+            {
+                stack.push((path, depth + 1));
                 continue;
             }
-            if !file_type.is_file() {
+            if depth != BRANCH_DEPTH || !file_type.is_file() {
                 continue;
             }
             // Check filename matches before RolloutFile::from_path(), which calls
             // Path::exists() to check for a compressed rollout's plain sibling.
-            let Some(file_name) = path
-                .file_name()
-                .and_then(OsStr::to_str)
-                .and_then(RolloutFileName::parse)
-            else {
+            let Some(file_name) = birth_name(&path) else {
                 continue;
             };
             if !matches(&file_name) {
@@ -1550,15 +1135,8 @@ async fn find_rollout_path_by_rollout_id_from_filenames(
     .await
 }
 
-/// Locate the newest rollout file owned by a thread ID.
-///
-/// A thread normally has one rollout file. `thread/revert` keeps the thread ID stable while
-/// creating a new rollout file and switching the thread to it, so filesystem fallback matches the
-/// stable thread ID encoded before any `_rollout-id` suffix and chooses the newest matching
-/// filename.
-///
-/// SQLite can return its selected path directly. Returns `Ok(Some(path))` if found, `Ok(None)`
-/// if not present or the ID is invalid.
+/// Locate the catalog-selected branch, or the sole managed source when no selection is known.
+/// A thread with multiple branches has no filesystem ordering that proves its current source.
 pub async fn find_thread_path_by_id_str(
     codex_home: &Path,
     id_str: &str,
@@ -1567,7 +1145,7 @@ pub async fn find_thread_path_by_id_str(
     find_thread_path_by_id_str_in_subdir(codex_home, SESSIONS_SUBDIR, id_str, state_db_ctx).await
 }
 
-/// Locate the newest archived rollout file owned by a thread ID.
+/// Resolve an archived thread under the same selection rules as active storage.
 pub async fn find_archived_thread_path_by_id_str(
     codex_home: &Path,
     id_str: &str,
@@ -1675,6 +1253,7 @@ pub async fn prefetch_sibling_rollout_paths(
     let canonical_child = tokio::fs::canonicalize(child_path).await?;
     let Some(directory) = canonical_child
         .parent()
+        .and_then(Path::parent)
         .filter(|directory| directory.starts_with(&canonical_root))
     else {
         return Ok(HashMap::new());

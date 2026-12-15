@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -8,7 +9,9 @@ use std::process::Stdio;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::strip_user_message_prefix;
+use codex_utils_absolute_path::normalize_windows_device_path;
 use futures::future::join_all;
 use regex::Regex;
 use regex::RegexBuilder;
@@ -19,6 +22,8 @@ use super::SESSIONS_SUBDIR;
 use super::compression;
 use crate::ResponseItemEnvelope;
 use crate::RolloutItem;
+use crate::list::visit_rollout_filenames;
+use crate::segments::Part;
 
 const MATCH_CONTEXT_BEFORE_CHARS: usize = 48;
 const MATCH_CONTEXT_AFTER_CHARS: usize = 96;
@@ -52,14 +57,32 @@ pub async fn search_rollout_matches(
         SESSIONS_SUBDIR
     });
     let json_search_term = json_escaped_search_term(search_term)?;
-    let Some(plain_matches) =
-        ripgrep_rollout_paths(rg_command, root.as_path(), json_search_term.as_str()).await?
-    else {
-        return scan_rollout_matches(root.as_path(), json_search_term.as_str(), search_term).await;
-    };
-    let mut matches: RolloutSearchMatches =
-        plain_matches.into_iter().map(|path| (path, None)).collect();
-    matches.extend(scan_compressed_rollout_matches(root.as_path(), search_term).await?);
+    let plain_matches = ripgrep_rollout_paths(rg_command, &root, &json_search_term).await?;
+    let fallback = plain_matches
+        .is_none()
+        .then(|| case_insensitive_literal_regex(&json_search_term))
+        .transpose()?;
+    let mut matches = RolloutSearchMatches::new();
+    let mut compressed = Vec::new();
+    for file in search_files(&root).await? {
+        if file.path.extension().is_some_and(|ext| ext == "zst") {
+            compressed.push(file);
+        } else if let Some(pattern) = &fallback {
+            let mut lines = file.open().await?;
+            while let Some(line) = lines.next_line().await? {
+                if pattern.is_match(&line) {
+                    matches.insert(file.anchor, None);
+                    break;
+                }
+            }
+        } else if plain_matches
+            .as_ref()
+            .is_some_and(|hits| hits.contains(&rollout_search_path(&file.path)))
+        {
+            matches.insert(file.anchor, None);
+        }
+    }
+    matches.extend(scan_compressed_rollout_matches(&compressed, search_term).await);
     Ok(matches)
 }
 
@@ -111,93 +134,113 @@ async fn ripgrep_rollout_paths(
         } else {
             root.join(path)
         };
-        matches.insert(path);
+        matches.insert(rollout_search_path(&path));
     }
 
     Ok(Some(matches))
 }
 
-async fn scan_rollout_matches(
-    root: &Path,
-    json_search_term: &str,
-    search_term: &str,
-) -> io::Result<RolloutSearchMatches> {
-    let mut matches = HashMap::new();
-    let mut dirs = vec![root.to_path_buf()];
-    let json_search_term = case_insensitive_literal_regex(json_search_term)?;
-    let mut patterns = None;
-
-    while let Some(dir) = dirs.pop() {
-        let mut entries = match tokio::fs::read_dir(dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            let file_type = entry.file_type().await?;
-            if file_type.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            let Some(rollout_file) = compression::RolloutFile::from_path(path) else {
-                continue;
-            };
-            if rollout_file.is_compressed() {
-                if let Some(snippet) =
-                    first_content_match_snippet(rollout_file.path(), search_term, &mut patterns)
-                        .await
-                        .unwrap_or_else(|err| {
-                            tracing::warn!(
-                                path = %rollout_file.path().display(),
-                                %err,
-                                "Failed to search compressed rollout"
-                            );
-                            None
-                        })
-                {
-                    matches.insert(
-                        compression::plain_rollout_path(rollout_file.path()),
-                        Some(snippet),
-                    );
-                }
-                continue;
-            }
-            if rollout_contains(rollout_file.path(), &json_search_term).await? {
-                matches.insert(rollout_file.into_path(), None);
-            }
-        }
+/// Normalize both candidate and selection keys without requiring the plain file to exist.
+pub fn rollout_search_path(path: &Path) -> PathBuf {
+    let path = compression::plain_rollout_path(path);
+    if cfg!(windows)
+        && let Some(normalized) = path.to_str().and_then(normalize_windows_device_path)
+    {
+        return PathBuf::from(normalized);
     }
-
-    Ok(matches)
+    path
 }
 
-async fn rollout_contains(path: &Path, search_term: &Regex) -> io::Result<bool> {
-    let mut lines = compression::open_rollout_line_reader(path).await?;
-    while let Some(line) = lines.next_line().await? {
-        if search_term.is_match(line.as_str()) {
-            return Ok(true);
+struct SearchFile {
+    anchor: PathBuf,
+    path: PathBuf,
+    birth_limit: Option<u64>,
+}
+
+impl SearchFile {
+    async fn open(&self) -> io::Result<compression::RolloutLineReader> {
+        match self.birth_limit {
+            Some(limit) => compression::open_rollout_prefix_line_reader(&self.path, limit).await,
+            None => compression::open_rollout_line_reader(&self.path).await,
         }
     }
-    Ok(false)
+}
+
+// Merge-safety anchor: ripgrep hits and compressed scans are physical evidence only. Admit numbered files through the published branch head, never through directory order.
+async fn search_files(root: &Path) -> io::Result<Vec<SearchFile>> {
+    let mut births = Vec::new();
+    visit_rollout_filenames(
+        root,
+        None,
+        |_| true,
+        |_, path| {
+            births.push(path);
+            ControlFlow::<()>::Continue(())
+        },
+    )
+    .await?;
+    tokio::task::spawn_blocking(move || {
+        let mut files = Vec::new();
+        for path in births {
+            let anchor = compression::plain_rollout_path(&path);
+            let head = Part::head(&anchor)?;
+            let mut birth_limit = None;
+            for number in 1..=head.number {
+                let part = head.at(&anchor, number)?;
+                birth_limit.get_or_insert(part.byte_start);
+                if let Some((path, _)) =
+                    compression::existing_rollout_with_metadata_sync(&part.path(&anchor))
+                {
+                    files.push(SearchFile {
+                        anchor: anchor.clone(),
+                        path,
+                        birth_limit: None,
+                    });
+                }
+            }
+            files.push(SearchFile {
+                anchor,
+                path,
+                birth_limit,
+            });
+        }
+        Ok(files)
+    })
+    .await
+    .map_err(io::Error::other)?
 }
 
 pub async fn first_rollout_content_match_snippet(
     path: &Path,
     search_term: &str,
 ) -> io::Result<Option<String>> {
-    first_content_match_snippet(path, search_term, &mut None).await
+    let lines = compression::open_rollout_line_reader(path).await?;
+    first_content_match_snippet(lines, search_term, &mut None, None).await
+}
+
+/// Search only the admitted, ordinal-bearing portion of a paginated source.
+pub async fn first_rollout_range_match_snippet(
+    path: &Path,
+    search_term: &str,
+    start_ordinal: u64,
+    end: Option<HistoryPosition>,
+) -> io::Result<Option<String>> {
+    let lines = match end {
+        Some(end) => {
+            compression::open_rollout_prefix_line_reader(path, end.end_byte_offset).await?
+        }
+        None => compression::open_rollout_line_reader(path).await?,
+    };
+    let ordinals = start_ordinal..end.map_or(u64::MAX, |end| end.end_ordinal_exclusive);
+    first_content_match_snippet(lines, search_term, &mut None, Some(ordinals)).await
 }
 
 async fn first_content_match_snippet(
-    path: &Path,
+    lines: compression::RolloutLineReader,
     search_term: &str,
     patterns: &mut Option<(Regex, Regex)>,
+    ordinals: Option<std::ops::Range<u64>>,
 ) -> io::Result<Option<String>> {
-    let lines = compression::open_rollout_line_reader(path).await?;
     // Keep compilation errors inside the caller's per-file error handler.
     let (json_search_term, search_term) = match patterns {
         Some(patterns) => patterns,
@@ -211,7 +254,7 @@ async fn first_content_match_snippet(
     lines
         .find_map(move |line| {
             if json_search_term.is_match(line) {
-                content_match_snippet(line, &search_term)
+                content_match_snippet(line, &search_term, ordinals.as_ref())
             } else {
                 None
             }
@@ -220,69 +263,40 @@ async fn first_content_match_snippet(
 }
 
 async fn scan_compressed_rollout_matches(
-    root: &Path,
+    files: &[SearchFile],
     search_term: &str,
-) -> io::Result<RolloutSearchMatches> {
-    let mut matches = HashMap::new();
-    let mut paths = Vec::new();
-    let mut dirs = vec![root.to_path_buf()];
-
-    while let Some(dir) = dirs.pop() {
-        let mut entries = match tokio::fs::read_dir(dir).await {
-            Ok(entries) => entries,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-            Err(err) => return Err(err),
-        };
-        while let Some(entry) = entries.next_entry().await? {
-            let path = entry.path();
-            let file_type = entry.file_type().await?;
-            if file_type.is_dir() {
-                dirs.push(path);
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            let Some(rollout_file) = compression::RolloutFile::from_path(path) else {
-                continue;
-            };
-            if !rollout_file.is_compressed() {
-                continue;
-            }
-            paths.push(rollout_file.into_path());
-        }
-    }
-
+) -> RolloutSearchMatches {
     const COMPRESSED_SEARCH_WORKERS: usize = 4;
-    let scan = async |paths: &[PathBuf]| {
+    let scan = async |files: &[SearchFile]| {
         let mut matches = HashMap::new();
         let mut patterns = None;
-        for path in paths {
-            if let Some(snippet) =
-                first_content_match_snippet(path.as_path(), search_term, &mut patterns)
+        for file in files {
+            let result = async {
+                first_content_match_snippet(file.open().await?, search_term, &mut patterns, None)
                     .await
-                    .unwrap_or_else(|err| {
-                        tracing::warn!(
-                            path = %path.as_path().display(),
-                            %err,
-                            "Failed to search compressed rollout"
-                        );
-                        None
-                    })
-            {
-                matches.insert(
-                    compression::plain_rollout_path(path.as_path()),
-                    Some(snippet),
-                );
+            }
+            .await;
+            match result {
+                Ok(Some(snippet)) => {
+                    // Only an uncut compressed birth can supply the first snippet for an entire branch.
+                    let complete = file.birth_limit.is_none()
+                        && compression::plain_rollout_path(&file.path) == file.anchor;
+                    matches.insert(file.anchor.clone(), complete.then_some(snippet));
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    tracing::warn!(path = %file.path.display(), %err, "Failed to search compressed rollout")
+                }
             }
         }
         matches
     };
-    let chunk_size = paths.len().div_ceil(COMPRESSED_SEARCH_WORKERS).max(1);
-    for batch in join_all(paths.chunks(chunk_size).map(scan)).await {
+    let mut matches = HashMap::new();
+    let chunk_size = files.len().div_ceil(COMPRESSED_SEARCH_WORKERS).max(1);
+    for batch in join_all(files.chunks(chunk_size).map(scan)).await {
         matches.extend(batch);
     }
-    Ok(matches)
+    matches
 }
 
 fn json_escaped_search_term(search_term: &str) -> io::Result<String> {
@@ -297,8 +311,17 @@ fn case_insensitive_literal_regex(search_term: impl AsRef<str>) -> io::Result<Re
         .map_err(io::Error::other)
 }
 
-fn content_match_snippet(jsonl_line: &str, search_term: &Regex) -> Option<String> {
+fn content_match_snippet(
+    jsonl_line: &str,
+    search_term: &Regex,
+    ordinals: Option<&std::ops::Range<u64>>,
+) -> Option<String> {
     let rollout_line = crate::parse_rollout_line(jsonl_line.trim()).ok()?;
+    if let Some(ordinals) = ordinals
+        && !ordinals.contains(&rollout_line.ordinal?)
+    {
+        return None;
+    }
     let text = conversation_text_from_item(&rollout_line.item)?;
     excerpt_around_match(text.as_str(), search_term)
 }

@@ -1,0 +1,2 @@
+ALTER TABLE thread_history_projection_state ADD COLUMN owner_thread_id TEXT;
+CREATE INDEX thread_history_projection_state_owner ON thread_history_projection_state (owner_thread_id);

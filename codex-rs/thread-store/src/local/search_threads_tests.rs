@@ -1,3 +1,6 @@
+use std::fs;
+use std::io::Write;
+
 use chrono::Utc;
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionSource;
@@ -58,9 +61,12 @@ async fn search_matches_selected_rollout_across_path_spellings_and_compression()
         .expect("initialize state database");
         let uuid = Uuid::new_v4();
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("thread ID should parse");
+        let owner = home
+            .path()
+            .join(format!("sessions/2025/01/03/{uuid}/{uuid}"));
         let selected_path = write_session_file_with(
             home.path(),
-            home.path().join("sessions/2025/01/03"),
+            owner.join(uuid.to_string()),
             "2025-01-03T12-00-00",
             uuid,
             "needle in selected rollout",
@@ -69,9 +75,10 @@ async fn search_matches_selected_rollout_across_path_spellings_and_compression()
         )
         .expect("write selected rollout");
         // Reverting a thread leaves its previous rollout on disk with the same thread ID.
-        write_session_file_with(
+        let previous_id = Uuid::new_v4();
+        let previous = write_session_file_with(
             home.path(),
-            home.path().join("sessions/2025/01/03"),
+            owner.join(previous_id.to_string()),
             "2025-01-03T11-00-00",
             uuid,
             "obsolete needle in previous rollout",
@@ -79,6 +86,13 @@ async fn search_matches_selected_rollout_across_path_spellings_and_compression()
             ThreadHistoryMode::Legacy,
         )
         .expect("write unselected rollout");
+        fs::rename(
+            &previous,
+            previous.with_file_name(format!(
+                "rollout-2025-01-03T11-00-00-{uuid}_{previous_id}.jsonl"
+            )),
+        )
+        .expect("give unselected branch its own rollout identity");
 
         let home_paths = [home.path().to_path_buf()];
         #[cfg(windows)]
@@ -167,4 +181,95 @@ async fn search_matches_selected_rollout_across_path_spellings_and_compression()
             }
         }
     }
+}
+
+#[tokio::test]
+async fn search_uses_only_the_selected_edits_retained_prefix()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = TempDir::new()?;
+    let config = test_config(home.path());
+    let db = codex_state::StateRuntime::init(
+        config.sqlite.clone(),
+        config.default_model_provider_id.clone(),
+    )
+    .await?;
+    let uuid = Uuid::new_v4();
+    let thread_id = ThreadId::from_string(&uuid.to_string())?;
+    let owner = home
+        .path()
+        .join(format!("sessions/2025/01/03/{uuid}/{uuid}"));
+    let original = write_session_file_with(
+        home.path(),
+        owner.join(uuid.to_string()),
+        "2025-01-03T12-00-00",
+        uuid,
+        "",
+        Some("test-provider"),
+        ThreadHistoryMode::Paginated,
+    )?;
+    let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&original)?)?;
+    let message = |ordinal: u64, text: &str| {
+        serde_json::json!({
+            "timestamp": "2025-01-03T12:00:00Z",
+            "ordinal": ordinal,
+            "type": "event_msg",
+            "payload": { "type": "user_message", "message": text, "kind": "plain" }
+        })
+    };
+    let mut file = fs::OpenOptions::new().append(true).open(&original)?;
+    writeln!(file, "{}", message(1, "retained needle"))?;
+    let cutoff = file.metadata()?.len();
+    writeln!(file, "{}", message(2, "discarded needle"))?;
+    drop(file);
+    let edit = Uuid::new_v4();
+    let branch = owner.join(edit.to_string());
+    fs::create_dir(&branch)?;
+    let selected = branch.join(format!("rollout-2025-01-03T13-00-00-{uuid}_{edit}.jsonl"));
+    meta["ordinal"] = 2.into();
+    meta["payload"]["history_base"] = serde_json::json!({
+        "thread_id": thread_id,
+        "end_ordinal_exclusive": 2,
+        "end_byte_offset": cutoff,
+    });
+    fs::write(
+        &selected,
+        format!("{meta}\n{}\n", message(3, "replacement")),
+    )?;
+    let mut builder = codex_state::ThreadMetadataBuilder::new(
+        thread_id,
+        selected,
+        Utc::now(),
+        SessionSource::Cli,
+    );
+    builder.history_mode = ThreadHistoryMode::Paginated;
+    let mut metadata = builder.build("test-provider");
+    metadata.first_user_message = Some("retained needle".to_string());
+    db.upsert_thread(&metadata).await?;
+    let store = LocalThreadStore::new(config, Some(db));
+    for (term, expected) in [
+        ("retained", vec!["retained needle"]),
+        ("discarded", vec![]),
+        ("replacement", vec!["replacement"]),
+    ] {
+        let page = store
+            .search_threads(SearchThreadsParams {
+                account: None,
+                page_size: 10,
+                cursor: None,
+                sort_key: ThreadSortKey::CreatedAt,
+                sort_direction: SortDirection::Desc,
+                allowed_sources: vec![SessionSource::Cli],
+                archived: false,
+                search_term: term.to_owned(),
+            })
+            .await?;
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item.snippet.as_str())
+                .collect::<Vec<_>>(),
+            expected
+        );
+    }
+    Ok(())
 }

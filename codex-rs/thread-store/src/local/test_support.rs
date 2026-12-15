@@ -3,9 +3,14 @@ use std::io::Write;
 use std::path::Path;
 use std::path::PathBuf;
 
+use codex_protocol::models::PermissionProfile;
+use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ThreadHistoryMode;
+use codex_protocol::protocol::WorldStateItem;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
+use codex_rollout::RolloutItem;
 use codex_utils_absolute_path::test_support::PathExt;
+use serde_json::json;
 use uuid::Uuid;
 
 use super::LocalThreadStoreConfig;
@@ -30,7 +35,7 @@ pub(super) fn write_session_file_with_history_mode(
 ) -> std::io::Result<PathBuf> {
     write_session_file_with(
         root,
-        root.join("sessions/2025/01/03"),
+        managed_branch(root, codex_rollout::SESSIONS_SUBDIR, uuid),
         ts,
         uuid,
         "Hello from user",
@@ -46,13 +51,48 @@ pub(super) fn write_archived_session_file(
 ) -> std::io::Result<PathBuf> {
     write_session_file_with(
         root,
-        root.join(ARCHIVED_SESSIONS_SUBDIR),
+        managed_branch(root, ARCHIVED_SESSIONS_SUBDIR, uuid),
         ts,
         uuid,
         "Archived user message",
         Some("test-provider"),
         ThreadHistoryMode::Legacy,
     )
+}
+
+fn managed_branch(home: &Path, collection: &str, id: Uuid) -> PathBuf {
+    home.join(collection)
+        .join(format!("2025/01/03/{id}/{id}/{id}"))
+}
+
+pub(super) fn checkpoint(cwd: &Path) -> std::io::Result<[RolloutItem; 4]> {
+    Ok([
+        serde_json::from_value(json!({
+            "type": "compacted",
+            "payload": {"message": "summary", "window_id": "window-2", "replacement_history": []}
+        }))?,
+        RolloutItem::WorldState(WorldStateItem::full(Default::default())),
+        RolloutItem::TurnContext(serde_json::from_value(json!({
+            "turn_id": "turn",
+            "cwd": cwd,
+            "approval_policy": "never",
+            "sandbox_policy": {"type": "danger-full-access"},
+            "model": "test"
+        }))?),
+        RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(serde_json::from_value(
+            json!({
+                "thread_settings": {
+                    "model": "test",
+                    "model_provider_id": "test-provider",
+                    "approval_policy": "never",
+                    "approvals_reviewer": "user",
+                    "permission_profile": PermissionProfile::read_only(),
+                    "cwd": cwd,
+                    "collaboration_mode": {"mode": "default", "settings": {"model": "test"}}
+                }
+            }),
+        )?)),
+    ])
 }
 
 pub(super) fn write_session_file_with(

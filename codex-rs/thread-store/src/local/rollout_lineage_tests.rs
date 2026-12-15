@@ -1,5 +1,6 @@
 use std::fs;
 use std::io::Write;
+use std::num::NonZeroUsize;
 use std::path::Path;
 
 use codex_protocol::ThreadId;
@@ -318,6 +319,69 @@ async fn latest_checkpoint_uses_projection_line_and_ordinal_admission() {
     );
 }
 
+// Merge-safety anchor: finite Recall can cross a frozen fork boundary without decoding an older closed interval.
+#[tokio::test]
+async fn finite_recall_stops_at_the_opening_checkpoint_across_a_frozen_parent_prefix() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let parent = ThreadId::new();
+    let child = ThreadId::new();
+    let branch = |id: ThreadId| {
+        home.path()
+            .join("sessions/2026/07/16")
+            .join(id.to_string())
+            .join(id.to_string())
+            .join(id.to_string())
+    };
+    let parent_path = write_rollout_under(branch(parent), parent, None, 1);
+    // An invalid earlier record distinguishes a bounded read from full replay followed by slicing.
+    let mut file = fs::OpenOptions::new()
+        .append(true)
+        .open(&parent_path)
+        .expect("open parent");
+    writeln!(file, "invalid record").expect("write older corruption");
+    drop(file);
+    append_rollout_lines(
+        &parent_path,
+        [(2, compacted("opening")), (3, turn_started("parent"))],
+    );
+    let cutoff = HistoryPosition {
+        thread_id: parent,
+        end_ordinal_exclusive: 4,
+        end_byte_offset: fs::metadata(&parent_path).expect("parent prefix").len(),
+    };
+    append_rollout_lines(&parent_path, [(4, compacted("outside fork"))]);
+    let child_path = write_rollout_under(branch(child), child, Some(cutoff), 1);
+    append_rollout_lines(
+        &child_path,
+        [
+            (5, turn_started("child")),
+            (6, compacted("closing")),
+            (7, turn_started("open tail")),
+        ],
+    );
+    let params = LoadThreadHistoryParams {
+        thread_id: child,
+        include_archived: true,
+    };
+    let items = store
+        .load_recall_items(params.clone(), NonZeroUsize::MIN)
+        .await
+        .expect("read newest closed interval");
+    assert_eq!(
+        serde_json::to_value(items).expect("serialize interval"),
+        serde_json::json!([
+            turn_started("parent"),
+            turn_started("child"),
+            compacted("closing")
+        ])
+    );
+    store
+        .load_recall_items(params, NonZeroUsize::MAX)
+        .await
+        .expect_err("the older interval must reject its invalid record when requested");
+}
+
 // Merge-safety anchor: complete-history fixtures preserve frozen ancestry ordinals across archived and compressed rollouts without replaying excluded suffixes.
 #[tokio::test]
 async fn load_history_replays_nested_archived_lineage_with_frozen_ordinals() {
@@ -506,6 +570,7 @@ async fn resolves_nested_lineage_with_empty_intermediate_segments() {
         lineage.segments,
         vec![
             RolloutLineageSegment {
+                owner: root,
                 rollout_id: root,
                 rollout_path: root_path.clone(),
                 start_ordinal: 1,
@@ -513,6 +578,7 @@ async fn resolves_nested_lineage_with_empty_intermediate_segments() {
                 hides_parent: false,
             },
             RolloutLineageSegment {
+                owner: middle,
                 rollout_id: middle,
                 rollout_path: middle_path.clone(),
                 start_ordinal: 5,
@@ -520,6 +586,7 @@ async fn resolves_nested_lineage_with_empty_intermediate_segments() {
                 hides_parent: false,
             },
             RolloutLineageSegment {
+                owner: child,
                 rollout_id: child,
                 rollout_path: child_path,
                 start_ordinal: 6,
@@ -900,6 +967,7 @@ async fn resolves_lineage_at_explicit_history_position() {
         lineage.segments,
         vec![
             RolloutLineageSegment {
+                owner: root,
                 rollout_id: root,
                 rollout_path: root_path.clone(),
                 start_ordinal: 1,
@@ -907,6 +975,7 @@ async fn resolves_lineage_at_explicit_history_position() {
                 hides_parent: false,
             },
             RolloutLineageSegment {
+                owner: child,
                 rollout_id: child,
                 rollout_path: child_path.clone(),
                 start_ordinal: 5,

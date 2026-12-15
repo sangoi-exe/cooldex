@@ -639,6 +639,65 @@ async fn worker_compresses_old_active_and_archived_rollouts() -> anyhow::Result<
 }
 
 #[tokio::test]
+async fn compressed_birth_discovers_only_published_parts_and_uses_tail_mtime() -> anyhow::Result<()>
+{
+    use crate::segments::Part;
+    use crate::segments::publish_part;
+
+    let home = TempDir::new()?;
+    let id = Uuid::from_u128(70);
+    let anchor = archived_rollout_path(home.path(), "2025-01-03T12-00-00", id);
+    write_rollout(&anchor, ThreadId::from_string(&id.to_string())?, "birth")?;
+    let mut expected = fs::read(&anchor)?;
+    let mut previous = Part::first();
+    for number in 1..=2 {
+        let next = Part {
+            number,
+            byte_start: expected.len() as u64,
+            line_start: number + 1,
+            ordinal_start: None,
+            window_id: Some(format!("window-{number}")),
+        };
+        let record = serde_json::json!({
+            "timestamp": "2025-01-03T12:00:00Z",
+            "type": "compacted",
+            "payload": {"message": format!("summary-{number}"), "window_id": next.window_id},
+        });
+        let line = format!("{record}\n");
+        let mut staged = tempfile::NamedTempFile::new_in(anchor.parent().unwrap())?;
+        staged.write_all(line.as_bytes())?;
+        drop(publish_part(&anchor, &previous, &next, staged)?);
+        expected.extend_from_slice(line.as_bytes());
+        set_old_mtime(&next.path(&anchor))?;
+        previous = next;
+    }
+    compress_now(&anchor)?;
+    let active = previous.path(&anchor);
+    let modified = time::OffsetDateTime::from(fs::metadata(&active)?.modified()?);
+    let speculative = active.with_file_name("3.jsonl");
+    fs::write(&speculative, b"unpublished\n")?;
+    set_old_mtime(&speculative)?;
+    assert_eq!(file_modified_time(&anchor).await?, Some(modified));
+    worker::run(home.path().to_owned(), Startup).await?;
+    assert_eq!(file_modified_time(&anchor).await?, Some(modified));
+    assert_eq!(
+        existing_rollout_path(&anchor).await,
+        Some(compressed_rollout_path(&anchor))
+    );
+    for number in 1..=2 {
+        let path = previous.at(&anchor, number)?.path(&anchor);
+        assert!(!path.exists());
+        assert!(compressed_rollout_path(&path).exists());
+    }
+    assert!(speculative.exists());
+    assert!(!compressed_rollout_path(&speculative).exists());
+    let mut restored = Vec::new();
+    crate::open_rollout_seekable_reader(&anchor, || false)?.read_to_end(&mut restored)?;
+    assert_eq!(restored, expected);
+    Ok(())
+}
+
+#[tokio::test]
 async fn worker_waits_for_rollout_maintenance_before_compressing() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let uuid = Uuid::from_u128(26);
@@ -710,6 +769,7 @@ async fn worker_skips_unreadable_metadata_without_blocking_other_compression() -
     set_old_mtime(&source_path)?;
 
     let unreadable_path = rollout_path(home.path(), "2025-01-03T12-00-01", Uuid::from_u128(21));
+    fs::create_dir_all(unreadable_path.parent().unwrap())?;
     fs::write(unreadable_path.as_path(), "{not json}\n")?;
 
     worker::run(home.path().to_path_buf(), Startup).await?;
@@ -1192,10 +1252,11 @@ async fn find_thread_path_by_id_handles_compressed_rollout_filenames() -> anyhow
     let compressed_path = compressed_rollout_path(&rollout_path);
 
     for id in 1000..1064 {
-        let unrelated_path = compressed_rollout_path(&rollout_path.with_file_name(format!(
-            "rollout-2025-01-03T12-00-00-{}.jsonl",
-            Uuid::from_u128(id)
-        )));
+        let id = Uuid::from_u128(id);
+        let unrelated_path = home.path().join(format!(
+            "sessions/2025/01/03/{id}/{id}/{id}/rollout-2025-01-03T12-00-00-{id}.jsonl.zst"
+        ));
+        fs::create_dir_all(unrelated_path.parent().unwrap())?;
         fs::write(unrelated_path, zstd::stream::encode_all(&b""[..], 0)?)?;
     }
 
@@ -1232,11 +1293,9 @@ async fn find_thread_path_by_id_handles_compressed_rollout_filenames() -> anyhow
         crate::find_rollout_path_by_rollout_id(home.path(), missing_rollout_id).await?,
         None
     );
-    let archived_id = ThreadId::new();
-    let archived_path = home
-        .path()
-        .join(crate::ARCHIVED_SESSIONS_SUBDIR)
-        .join(format!("rollout-2025-01-03T12-00-00-{archived_id}.jsonl"));
+    let archived_uuid = Uuid::from_u128(2001);
+    let archived_id = ThreadId::from_string(&archived_uuid.to_string())?;
+    let archived_path = archived_rollout_path(home.path(), "2025-01-03T12-00-00", archived_uuid);
     write_rollout(&archived_path, archived_id, "archived original")?;
     compress_now(&archived_path)?;
     assert_eq!(
@@ -1280,12 +1339,13 @@ async fn find_thread_path_by_id_ignores_compression_temp_matches() -> anyhow::Re
 }
 
 fn rollout_path(home: &std::path::Path, ts: &str, uuid: Uuid) -> std::path::PathBuf {
-    home.join("sessions/2025/01/03")
+    // Merge-safety anchor: active and archived discovery fixtures mirror the managed birth hierarchy.
+    home.join(format!("sessions/2025/01/03/{uuid}/{uuid}/{uuid}"))
         .join(format!("rollout-{ts}-{uuid}.jsonl"))
 }
 
 fn archived_rollout_path(home: &std::path::Path, ts: &str, uuid: Uuid) -> std::path::PathBuf {
-    home.join("archived_sessions")
+    home.join(format!("archived_sessions/2025/01/03/{uuid}/{uuid}/{uuid}"))
         .join(format!("rollout-{ts}-{uuid}.jsonl"))
 }
 

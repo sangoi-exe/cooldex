@@ -6,7 +6,6 @@ use codex_protocol::items::CommandExecutionItem;
 use codex_protocol::items::CommandExecutionStatus;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::BaseInstructions;
-use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::parse_command::ParsedCommand;
 use codex_protocol::protocol::AgentUsageHintBinding;
@@ -19,17 +18,16 @@ use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::protocol::UserMessageEvent;
-use codex_protocol::protocol::WorldStateItem;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecordSpan;
 use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
-use serde_json::json;
 use tempfile::TempDir;
 
 use super::LocalThreadStore;
 use super::history_revision;
 use super::live_writer::live_writer_parts;
+use super::test_support::checkpoint;
 use super::test_support::test_config;
 use crate::AppendThreadItemPosition;
 use crate::AppendThreadItemsParams;
@@ -60,35 +58,9 @@ async fn revision_tracks_published_cut_and_active_append() -> std::io::Result<()
     let birth = history_revision::read(&anchor)
         .await
         .expect("birth revision");
-    live.install_compaction(&[
-        serde_json::from_value(json!({
-            "type": "compacted",
-            "payload": {"message": "summary", "window_id": "window-2", "replacement_history": []}
-        }))?,
-        RolloutItem::WorldState(WorldStateItem::full(Default::default())),
-        RolloutItem::TurnContext(serde_json::from_value(json!({
-            "turn_id": "turn",
-            "cwd": home.path(),
-            "approval_policy": "never",
-            "sandbox_policy": {"type": "danger-full-access"},
-            "model": "test"
-        }))?),
-        RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(serde_json::from_value(
-            json!({
-                "thread_settings": {
-                    "model": "test",
-                    "model_provider_id": "test-provider",
-                    "approval_policy": "never",
-                    "approvals_reviewer": "user",
-                    "permission_profile": PermissionProfile::read_only(),
-                    "cwd": home.path(),
-                    "collaboration_mode": {"mode": "default", "settings": {"model": "test"}}
-                }
-            }),
-        )?)),
-    ])
-    .await
-    .expect("install checkpoint");
+    live.install_compaction(&checkpoint(home.path())?)
+        .await
+        .expect("install checkpoint");
     let cut = history_revision::read(&anchor).await.expect("cut revision");
     assert_ne!(birth, cut);
     let active = codex_rollout::active_rollout_path(&anchor)?;

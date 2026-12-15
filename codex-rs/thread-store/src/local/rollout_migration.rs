@@ -1180,11 +1180,11 @@ impl LocalThreadStore {
         rollout_path: &Path,
         limiter: &mut RolloutMigrationRateLimiter,
     ) -> ThreadStoreResult<()> {
-        let subagent_history_start_ordinal = codex_rollout::read_session_meta_line(rollout_path)
+        let meta = codex_rollout::read_session_meta_line(rollout_path)
             .await
             .map_err(migration_error)?
-            .meta
-            .subagent_history_start_ordinal;
+            .meta;
+        let subagent_history_start_ordinal = meta.subagent_history_start_ordinal;
         let file = File::open(rollout_path).await.map_err(migration_error)?;
         let mut reader = BufReader::with_capacity(PROJECTION_BATCH_BYTES as usize, file);
         let mut line_bytes = Vec::new();
@@ -1237,6 +1237,7 @@ impl LocalThreadStore {
                 thread_history::apply_projection(
                     self,
                     thread_id,
+                    meta.id,
                     batch_start,
                     offset,
                     /*initial_ordinal*/ 0,
@@ -1251,6 +1252,7 @@ impl LocalThreadStore {
             thread_history::apply_projection(
                 self,
                 thread_id,
+                meta.id,
                 batch_start,
                 offset,
                 /*initial_ordinal*/ 0,
@@ -1521,6 +1523,12 @@ mod checkpoint_tests {
             .project_rollout_in_batches(thread_id, &path, &mut limiter)
             .await
             .expect("project staged rollout");
+        assert_eq!(
+            thread_history::owned_rollout_ids(&store, thread_id)
+                .await
+                .expect("staged projection owner"),
+            vec![thread_id]
+        );
         let proof = thread_history::compaction_snapshot(&store, thread_id)
             .await
             .expect("snapshot")

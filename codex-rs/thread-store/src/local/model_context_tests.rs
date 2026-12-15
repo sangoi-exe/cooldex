@@ -430,10 +430,11 @@ async fn replays_nested_archived_lineage_from_frozen_prefix() {
             user_message("root after cutoff"),
         ],
     );
-    let archived_root = home
-        .path()
-        .join("archived_sessions")
-        .join(root_path.file_name().expect("root filename"));
+    let archived_root = home.path().join("archived_sessions").join(
+        root_path
+            .strip_prefix(home.path().join("sessions"))
+            .expect("managed rollout"),
+    );
     std::fs::create_dir_all(archived_root.parent().expect("archive parent"))
         .expect("create archive directory");
     std::fs::rename(root_path, &archived_root).expect("archive root rollout");

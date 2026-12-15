@@ -2,6 +2,7 @@ use crate::ARCHIVED_SESSIONS_SUBDIR;
 use crate::RolloutItem;
 use crate::SESSIONS_SUBDIR;
 use crate::compression;
+use crate::list::visit_rollout_filenames;
 use crate::recorder::RolloutRecorder;
 use crate::rollout_file_name::RolloutFileName;
 use crate::state_db::normalize_cwd_for_state_db;
@@ -26,6 +27,8 @@ use codex_state::DB_METRIC_BACKFILL_DURATION_MS;
 use codex_state::ExtractionOutcome;
 use codex_state::ThreadMetadataBuilder;
 use codex_state::apply_rollout_item;
+use std::collections::HashMap;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 use tracing::info;
@@ -274,27 +277,35 @@ pub(crate) async fn backfill_sessions_with_lease(
         }
     }
 
-    let sessions_root = codex_home.join(SESSIONS_SUBDIR);
-    let archived_root = codex_home.join(ARCHIVED_SESSIONS_SUBDIR);
-    let mut rollout_paths: Vec<BackfillRolloutPath> = Vec::new();
-    for (root, archived) in [(sessions_root, false), (archived_root, true)] {
-        if !tokio::fs::try_exists(&root).await.unwrap_or(false) {
-            continue;
-        }
-        match collect_rollout_paths(&root).await {
-            Ok(paths) => {
-                rollout_paths.extend(paths.into_iter().map(|path| BackfillRolloutPath {
+    // Merge-safety anchor: count all branches in both stores before applying the watermark.
+    // A retry must not mistake the last unprocessed edit for the only source of this thread.
+    let mut rollout_paths = Vec::new();
+    let mut branch_counts = HashMap::new();
+    for (store, archived) in [(SESSIONS_SUBDIR, false), (ARCHIVED_SESSIONS_SUBDIR, true)] {
+        let root = codex_home.join(store);
+        if let Err(err) = visit_rollout_filenames::<()>(
+            &root,
+            /*excluded_path*/ None,
+            |_| true,
+            |name, path| {
+                let thread_id = name.thread_id();
+                *branch_counts.entry(thread_id).or_insert(0usize) += 1;
+                rollout_paths.push(BackfillRolloutPath {
+                    thread_id,
                     watermark: backfill_watermark_for_path(codex_home, &path),
                     path,
                     archived,
-                }));
-            }
-            Err(err) => {
-                warn!(
-                    "failed to collect rollout paths under {}: {err}",
-                    root.display()
-                );
-            }
+                });
+                ControlFlow::Continue(())
+            },
+        )
+        .await
+        {
+            warn!(
+                "failed to collect rollout paths under {}: {err}",
+                root.display()
+            );
+            return;
         }
     }
     rollout_paths.sort_by(|a, b| a.watermark.cmp(&b.watermark));
@@ -311,6 +322,24 @@ pub(crate) async fn backfill_sessions_with_lease(
     for batch in rollout_paths.chunks(BACKFILL_BATCH_SIZE) {
         for rollout in batch {
             stats.scanned = stats.scanned.saturating_add(1);
+            let existing_metadata = match runtime.get_thread(rollout.thread_id).await {
+                Ok(existing) => existing,
+                Err(err) => {
+                    warn!(thread_id = %rollout.thread_id, %err, "failed to check backfill selection");
+                    return;
+                }
+            };
+            if let Some(existing) = &existing_metadata {
+                if compression::plain_rollout_path(&existing.rollout_path)
+                    != compression::plain_rollout_path(&rollout.path)
+                {
+                    continue;
+                }
+            } else if branch_counts[&rollout.thread_id] != 1 {
+                stats.failed = stats.failed.saturating_add(1);
+                warn!(thread_id = %rollout.thread_id, "skipping ambiguous rollout during backfill");
+                continue;
+            }
             match extract_metadata_from_rollout(&rollout.path, default_provider).await {
                 Ok(outcome) => {
                     if outcome.parse_errors > 0
@@ -323,14 +352,23 @@ pub(crate) async fn backfill_sessions_with_lease(
                         );
                     }
                     let mut metadata = outcome.metadata;
+                    if metadata.id != rollout.thread_id {
+                        stats.failed = stats.failed.saturating_add(1);
+                        warn!(path = %rollout.path.display(), "rollout metadata does not match its thread directory");
+                        continue;
+                    }
                     metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
                     let memory_mode = outcome.memory_mode.unwrap_or_else(|| "enabled".to_string());
-                    let existing_metadata = runtime.get_thread(metadata.id).await.ok().flatten();
                     // Paginated metadata updates are SQLite-only. Use the rollout mode to seed a
                     // missing row, then keep the value from SQLite.
                     let restore_memory_mode_from_rollout = existing_metadata.is_none()
                         || matches!(metadata.history_mode, ThreadHistoryMode::Legacy);
                     if let Some(existing_metadata) = existing_metadata.as_ref() {
+                        metadata
+                            .rollout_path
+                            .clone_from(&existing_metadata.rollout_path);
+                        metadata.created_at = existing_metadata.created_at;
+                        metadata.archived_at = existing_metadata.archived_at;
                         metadata.prefer_existing_git_info(existing_metadata);
                         metadata.prefer_existing_explicit_title(existing_metadata);
                     }
@@ -423,6 +461,7 @@ pub(crate) async fn backfill_sessions_with_lease(
 
 #[derive(Debug, Clone)]
 struct BackfillRolloutPath {
+    thread_id: ThreadId,
     watermark: String,
     path: PathBuf,
     archived: bool,
@@ -450,54 +489,6 @@ fn parse_timestamp_to_utc(ts: &str) -> Option<DateTime<Utc>> {
         return Some(dt.with_timezone(&Utc));
     }
     None
-}
-
-async fn collect_rollout_paths(root: &Path) -> std::io::Result<Vec<PathBuf>> {
-    let mut stack = vec![root.to_path_buf()];
-    let mut paths = Vec::new();
-    while let Some(dir) = stack.pop() {
-        let mut read_dir = match tokio::fs::read_dir(&dir).await {
-            Ok(read_dir) => read_dir,
-            Err(err) => {
-                warn!("failed to read directory {}: {err}", dir.display());
-                continue;
-            }
-        };
-        loop {
-            let next_entry = match read_dir.next_entry().await {
-                Ok(next_entry) => next_entry,
-                Err(err) => {
-                    warn!(
-                        "failed to read directory entry under {}: {err}",
-                        dir.display()
-                    );
-                    continue;
-                }
-            };
-            let Some(entry) = next_entry else {
-                break;
-            };
-            let path = entry.path();
-            let file_type = match entry.file_type().await {
-                Ok(file_type) => file_type,
-                Err(err) => {
-                    warn!("failed to read file type for {}: {err}", path.display());
-                    continue;
-                }
-            };
-            if file_type.is_dir() {
-                stack.push(path);
-                continue;
-            }
-            if !file_type.is_file() {
-                continue;
-            }
-            if let Some(rollout_file) = compression::RolloutFile::from_path(path) {
-                paths.push(rollout_file.into_path());
-            }
-        }
-    }
-    Ok(paths)
 }
 
 #[cfg(test)]

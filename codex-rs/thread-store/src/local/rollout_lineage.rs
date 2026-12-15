@@ -17,6 +17,7 @@ use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutItem;
 
 mod ancestor_reads;
+mod recall;
 pub(super) use ancestor_reads::AncestorReads;
 use ancestor_reads::FailedAncestor;
 
@@ -28,6 +29,7 @@ use crate::ThreadStoreResult;
 /// One immutable rollout range contributing to a paginated thread's history.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct RolloutLineageSegment {
+    pub(super) owner: ThreadId,
     pub(super) rollout_id: ThreadId,
     pub(super) rollout_path: PathBuf,
     pub(super) start_ordinal: u64,
@@ -183,6 +185,7 @@ impl LocalThreadStore {
                 ancestor_paths.insert(rollout_path.clone(), (end, bounds.owner));
             }
             segments.push(RolloutLineageSegment {
+                owner: bounds.owner,
                 rollout_id,
                 rollout_path,
                 start_ordinal: bounds.start_ordinal,
@@ -617,15 +620,9 @@ impl RolloutLineage {
                     }
                     let line =
                         codex_rollout::parse_rollout_line(&line).map_err(io::Error::other)?;
-                    if matches!(line.item, RolloutItem::SessionMeta(_)) {
+                    let Some(ordinal) = segment.history_ordinal(&line)? else {
                         continue;
-                    }
-                    let ordinal = line.ordinal.ok_or_else(|| {
-                        io::Error::other(format!(
-                            "paginated rollout record at {} is missing an ordinal",
-                            segment.rollout_path.display()
-                        ))
-                    })?;
+                    };
                     if segment.end_ordinal().is_some_and(|end| ordinal >= end) {
                         break;
                     }
@@ -690,6 +687,19 @@ impl RolloutLineage {
 }
 
 impl RolloutLineageSegment {
+    fn history_ordinal(&self, line: &codex_rollout::RolloutLine) -> io::Result<Option<u64>> {
+        if matches!(line.item, RolloutItem::SessionMeta(_)) {
+            return Ok(None);
+        }
+        let ordinal = line.ordinal.ok_or_else(|| {
+            io::Error::other(format!(
+                "paginated rollout record at {} is missing an ordinal",
+                self.rollout_path.display()
+            ))
+        })?;
+        Ok(Some(ordinal))
+    }
+
     pub(super) fn rollout_id(&self) -> ThreadId {
         self.rollout_id
     }

@@ -30,6 +30,8 @@ use history_window::ResolvedHistoryWindow;
 #[path = "history_window.rs"]
 pub(super) mod history_window;
 
+pub(super) mod hydration;
+
 #[cfg(test)]
 #[path = "read_tests.rs"]
 mod tests;
@@ -141,9 +143,7 @@ pub(in crate::local) async fn list_turns(
     )
     .await?;
     validate_page_size(params.page_size)?;
-    let lineage = store
-        .resolve_rollout_lineage_for_history_page(params.thread_id)
-        .await?;
+    let lineage = store.projected_history_lineage(params.thread_id).await?;
     // Merge-safety anchor: the fixed history window is resolved before any page or summary is selected.
     let window = ResolvedHistoryWindow::resolve(&lineage, params.history_window.as_ref())?;
     let pool = store.thread_history_db().await?;
@@ -226,9 +226,7 @@ pub(in crate::local) async fn list_items(
         params.sort_direction = crate::SortDirection::Asc;
     }
     validate_page_size(params.page_size)?;
-    let lineage = store
-        .resolve_rollout_lineage_for_history_page(params.thread_id)
-        .await?;
+    let lineage = store.projected_history_lineage(params.thread_id).await?;
     let pool = store.thread_history_db().await?;
     let page = page_item_rows(pool, &lineage, &params).await?;
 
@@ -452,8 +450,9 @@ impl StoredSummaryItemColumns {
     }
 }
 
+// Merge-safety anchor: item pages expose typed payloads, never internal source spans.
 pub(super) fn stored_thread_item_row(
-    row: sqlx::sqlite::SqliteRow,
+    hydration::HydratedRow { row, payload }: hydration::HydratedRow,
 ) -> ThreadStoreResult<StoredThreadItemRow> {
     let rollout_ordinal = row.try_get::<i64, _>("rollout_ordinal")?;
     if rollout_ordinal < 0 {
@@ -461,9 +460,13 @@ pub(super) fn stored_thread_item_row(
             message: format!("invalid stored item rollout ordinal: {rollout_ordinal}"),
         });
     }
+    let mut item = stored_thread_item(row)?;
+    if let Some(payload) = payload {
+        item.item_json = serde_json::to_vec(&payload).map_err(super::thread_history_error)?;
+    }
     Ok(StoredThreadItemRow {
         position: RolloutHistoryPosition { rollout_ordinal },
-        item: stored_thread_item(row)?,
+        item,
     })
 }
 

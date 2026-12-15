@@ -24,6 +24,7 @@ pub(super) enum ProjectionMessage {
 
 pub(super) async fn read_and_apply(
     store: &LocalThreadStore,
+    owner: ThreadId,
     rollout: ProjectionRollout,
     read: ProjectionRead,
     initial_ordinal: u64,
@@ -59,7 +60,15 @@ pub(super) async fn read_and_apply(
         };
         let _ = sender.blocking_send(completion);
     });
-    let result = apply_batches(store, thread_id, start_offset, initial_ordinal, receiver).await;
+    let result = apply_batches(
+        store,
+        thread_id,
+        owner,
+        start_offset,
+        initial_ordinal,
+        receiver,
+    )
+    .await;
     // apply_batches drops the receiver on error, unblocking any pending producer send.
     drop(keep_running);
     worker.await.map_err(|err| ThreadStoreError::Internal {
@@ -71,6 +80,7 @@ pub(super) async fn read_and_apply(
 pub(super) async fn apply_batches(
     store: &LocalThreadStore,
     thread_id: ThreadId,
+    owner: ThreadId,
     mut start_offset: u64,
     initial_ordinal: u64,
     mut receiver: tokio::sync::mpsc::Receiver<ProjectionMessage>,
@@ -85,6 +95,7 @@ pub(super) async fn apply_batches(
                 apply_projection(
                     store,
                     thread_id,
+                    owner,
                     start_offset,
                     next_offset,
                     initial_ordinal,

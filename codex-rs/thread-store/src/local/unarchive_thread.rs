@@ -1,10 +1,7 @@
 use super::LocalThreadStore;
+use super::helpers::move_rollout_branches;
 use super::helpers::owned_rollout_paths_from_index;
-use super::helpers::restore_rollout_moves;
-use super::helpers::rollout_path_is_archived;
-use super::helpers::scoped_rollout_path;
-use super::helpers::touch_modified_time;
-use super::helpers::validated_rollout_file_name;
+use super::helpers::touch_active_part;
 use crate::ArchiveThreadParams;
 use crate::ReadThreadParams;
 use crate::StoredThread;
@@ -12,7 +9,6 @@ use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use codex_protocol::ThreadId;
 use codex_rollout::RolloutReferenceIndex;
-use codex_rollout::rollout_date_parts;
 use tracing::warn;
 
 use super::thread_rollout_resolver;
@@ -98,101 +94,25 @@ async fn unarchive_thread_with_index(
         return Ok(None);
     };
 
-    let mut rollout_paths = owned_rollout_paths_from_index(reference_index, thread_id);
-    if !rollout_paths.contains(&selected_archived_path) {
-        rollout_paths.push(selected_archived_path.clone());
+    // Merge-safety anchor: restore the original family day; only the active part gets a new mtime.
+    let moves = move_rollout_branches(
+        &store.config.codex_home,
+        thread_id,
+        &selected_archived_path,
+        owned_rollout_paths_from_index(reference_index, thread_id),
+        RolloutLocation::Archived,
+    )?;
+    if let Err(err) = touch_active_part(&moves.selected).await {
+        return Err(moves.restore(format!(
+            "failed to update unarchived thread timestamp: {err}"
+        )));
     }
-    let mut restored_path = None;
-    let mut rollout_moves = Vec::new();
-    for rollout_path in rollout_paths {
-        if !rollout_path_is_archived(store.config.codex_home.as_path(), rollout_path.as_path()) {
-            continue;
-        }
-        let canonical_archived_path = scoped_rollout_path(
-            store
-                .config
-                .codex_home
-                .join(codex_rollout::ARCHIVED_SESSIONS_SUBDIR),
-            rollout_path.as_path(),
-            "archived",
-        )?;
-        let file_name =
-            validated_rollout_file_name(canonical_archived_path.as_path(), rollout_path.as_path())?;
-        let Some((year, month, day)) = rollout_date_parts(&file_name) else {
-            return Err(ThreadStoreError::InvalidRequest {
-                message: format!(
-                    "rollout path `{}` missing filename timestamp",
-                    rollout_path.display()
-                ),
-            });
-        };
-        let dest_dir = store
-            .config
-            .codex_home
-            .join(codex_rollout::SESSIONS_SUBDIR)
-            .join(year)
-            .join(month)
-            .join(day);
-        std::fs::create_dir_all(&dest_dir).map_err(|err| ThreadStoreError::Internal {
-            message: format!("failed to unarchive thread: {err}"),
-        })?;
-        let destination = dest_dir.join(&file_name);
-        if rollout_path == selected_archived_path {
-            restored_path = Some(destination.clone());
-        }
-        if !rollout_moves
-            .iter()
-            .any(|(source, _)| source == &canonical_archived_path)
-        {
-            rollout_moves.push((canonical_archived_path, destination));
-        }
-    }
-    let restored_path = restored_path.ok_or_else(|| ThreadStoreError::Internal {
-        message: format!("failed to unarchive selected rollout for thread {thread_id}"),
-    })?;
-
-    for (index, (source, destination)) in rollout_moves.iter().enumerate() {
-        if let Err(err) = std::fs::rename(source, destination) {
-            if let Err(restore_err) = restore_rollout_moves(&rollout_moves[..index]) {
-                return Err(ThreadStoreError::Internal {
-                    message: format!(
-                        "failed to unarchive thread: {err}; failed to restore moved rollouts: {restore_err}"
-                    ),
-                });
-            }
-            return Err(ThreadStoreError::Internal {
-                message: format!("failed to unarchive thread: {err}"),
-            });
-        }
-    }
-    if let Err(err) = touch_modified_time(restored_path.as_path()) {
-        if let Err(restore_err) = restore_rollout_moves(&rollout_moves) {
-            return Err(ThreadStoreError::Internal {
-                message: format!(
-                    "failed to update unarchived thread timestamp: {err}; failed to restore moved rollouts: {restore_err}"
-                ),
-            });
-        }
-        return Err(ThreadStoreError::Internal {
-            message: format!("failed to update unarchived thread timestamp: {err}"),
-        });
-    }
-
     if let Some(ctx) = state_db_ctx
-        && let Err(err) = ctx
-            .mark_unarchived(thread_id, restored_path.as_path())
-            .await
+        && let Err(err) = ctx.mark_unarchived(thread_id, &moves.selected).await
     {
-        if let Err(restore_err) = restore_rollout_moves(&rollout_moves) {
-            return Err(ThreadStoreError::Internal {
-                message: format!(
-                    "failed to update unarchived thread metadata: {err}; failed to restore moved rollouts: {restore_err}"
-                ),
-            });
-        }
-        return Err(ThreadStoreError::Internal {
-            message: format!("failed to update unarchived thread metadata: {err}"),
-        });
+        return Err(moves.restore(format!(
+            "failed to update unarchived thread metadata: {err}"
+        )));
     }
 
     // Descendants need only their restored id for notifications, not metadata hydration.
@@ -231,10 +151,11 @@ mod tests {
             .expect("unarchive thread");
 
         assert!(!archived_path.exists());
-        let restored_path = home
-            .path()
-            .join("sessions/2025/01/03")
-            .join(archived_path.file_name().expect("file name"));
+        let restored_path = home.path().join("sessions").join(
+            archived_path
+                .strip_prefix(home.path().join("archived_sessions"))
+                .expect("branch"),
+        );
         assert!(restored_path.exists());
         assert_eq!(thread.thread_id, thread_id);
         assert_eq!(thread.rollout_path, Some(restored_path));
@@ -348,10 +269,11 @@ mod tests {
         assert!(!child_path.exists());
         assert_eq!(unarchived.section, metadata.section);
 
-        let restored_path = home
-            .path()
-            .join("sessions/2025/01/03")
-            .join(archived_path.file_name().expect("file name"));
+        let restored_path = home.path().join("sessions").join(
+            archived_path
+                .strip_prefix(home.path().join("archived_sessions"))
+                .expect("branch"),
+        );
         let updated = runtime
             .get_thread(thread_id)
             .await
@@ -366,7 +288,11 @@ mod tests {
         assert_eq!(child.archived_at, None);
         assert_eq!(
             child.rollout_path,
-            restored_path.with_file_name(child_path.file_name().unwrap())
+            home.path().join("sessions").join(
+                child_path
+                    .strip_prefix(home.path().join("archived_sessions"))
+                    .expect("child branch")
+            )
         );
         assert!(child.rollout_path.is_file());
     }

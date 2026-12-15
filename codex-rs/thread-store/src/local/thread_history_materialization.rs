@@ -19,6 +19,7 @@ use tracing::warn;
 
 use super::LocalThreadStore;
 use super::rollout_lineage::AncestorReads;
+use super::rollout_lineage::RolloutLineage;
 use super::thread_history::ProjectedRolloutLine;
 use super::thread_history::RolloutProjectionStep;
 use crate::ThreadStoreError;
@@ -51,6 +52,56 @@ struct ProjectionRead {
     subagent_history_start_ordinal: Option<u64>,
     end_byte_offset: Option<u64>,
     purpose: ProjectionReadPurpose,
+}
+
+impl LocalThreadStore {
+    // Merge-safety anchor: ordinary pages need the admitted suffix even before resume. Checkpoint queries use their own frozen frontier instead.
+    pub(super) async fn projected_history_lineage(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreResult<RolloutLineage> {
+        let lineage = self
+            .resolve_rollout_lineage_for_history_page(thread_id)
+            .await?;
+        for segment in lineage.segments() {
+            let end = match segment.end {
+                Some(end) => end.end_byte_offset,
+                None => logical_rollout_end(&segment.rollout_path).await?,
+            };
+            if super::thread_history::projection_state(self, segment.rollout_id)
+                .await?
+                .is_some_and(|state| state.next_byte_offset >= end)
+            {
+                continue;
+            }
+            // A revert changes the projection key but not the writer. Materialization rechecks progress under the owner lock.
+            let _writer_guard = self.live_writer_locks.lock(segment.owner).await;
+            materialize_to_sqlite_with_cap(
+                self,
+                segment.rollout_id,
+                &segment.rollout_path,
+                &lineage.reads,
+                Some(end),
+            )
+            .await?;
+        }
+        Ok(lineage)
+    }
+}
+
+async fn logical_rollout_end(path: &Path) -> ThreadStoreResult<u64> {
+    let path = path.to_owned();
+    let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
+    let result = tokio::task::spawn_blocking(move || {
+        let mut reader = codex_rollout::open_rollout_seekable_reader(&path, || stop.is_closed())?;
+        reader.seek(SeekFrom::End(0))
+    })
+    .await
+    .map_err(|err| ThreadStoreError::Internal {
+        message: format!("failed to join rollout length read: {err}"),
+    })?;
+    drop(keep_running);
+    result.map_err(thread_store_io_error)
 }
 
 pub(super) async fn materialize_to_sqlite(
@@ -110,6 +161,7 @@ async fn materialize_to_sqlite_with_state_db(
         return Ok(());
     }
     if projection_state.is_none()
+        && byte_cap.is_none()
         && !rollout.reads.tracks(&rollout.path)
         && codex_rollout::existing_rollout_path(&rollout.path)
             .await
@@ -138,13 +190,14 @@ async fn materialize_to_sqlite_with_state_db(
         .map_or(initial_ordinal, |state| state.next_ordinal);
     pipeline::read_and_apply(
         store,
+        session_meta.id,
         rollout,
         ProjectionRead {
             start_offset,
             expected_ordinal,
             thread_id,
             subagent_history_start_ordinal,
-            // Merge-safety anchor: cold checkpoint projection stays within its frozen source cap while ordinary materialization remains uncapped.
+            // Merge-safety anchor: page and checkpoint catch-up stop at their respective captured source caps.
             end_byte_offset: byte_cap,
             // Merge-safety anchor: SQLite materialization retains anomaly telemetry while read-only checkpoint scans do not emit it.
             purpose: ProjectionReadPurpose::Materialization,
@@ -192,6 +245,7 @@ fn read_projection_batches(
         Err(err)
             if err.kind() == std::io::ErrorKind::NotFound
                 && start_offset == 0
+                && read.end_byte_offset.is_none()
                 && !rollout.reads.tracks(rollout_path)
                 && matches!(purpose, ProjectionReadPurpose::Materialization) =>
         {

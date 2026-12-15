@@ -400,7 +400,11 @@ pub(crate) async fn run_turn_stop_hooks(
                 })
                 .await
             {
-                Ok(thread) => thread.rollout_path,
+                // Merge-safety anchor: SubagentStop resolves the parent's own active part independently of the agent's.
+                Ok(thread) => match thread.rollout_path {
+                    Some(path) => Session::resolve_hook_transcript_path(path).await,
+                    None => None,
+                },
                 Err(error) => {
                     tracing::warn!(
                         parent_thread_id = %parent_thread_id,

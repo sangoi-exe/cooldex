@@ -11,6 +11,7 @@ use codex_rollout::find_thread_name_by_id;
 use codex_rollout::read_session_meta_line;
 use codex_rollout::read_thread_item_from_rollout;
 use codex_state::ThreadMetadata;
+use std::num::NonZeroUsize;
 
 use super::LocalThreadStore;
 use super::helpers::distinct_thread_metadata_title;
@@ -35,12 +36,30 @@ use crate::error::reject_paginated_history_mode;
 enum HistoryScope {
     LegacyOnly,
     Complete,
+    Recall(NonZeroUsize),
 }
 
 // Merge-safety anchor: complete replay preserves legacy selection and loading while paginated replay uses the shared lineage owner; the direct read APIs remain legacy-history-only.
 pub(super) async fn load_history(
     store: &LocalThreadStore,
     params: LoadThreadHistoryParams,
+) -> ThreadStoreResult<StoredThreadHistory> {
+    load_scoped_history(store, params, HistoryScope::Complete).await
+}
+
+pub(super) async fn load_recall_items(
+    store: &LocalThreadStore,
+    params: LoadThreadHistoryParams,
+    count: NonZeroUsize,
+) -> ThreadStoreResult<Vec<codex_rollout::RolloutItem>> {
+    let history = load_scoped_history(store, params, HistoryScope::Recall(count)).await?;
+    Ok(history.items)
+}
+
+async fn load_scoped_history(
+    store: &LocalThreadStore,
+    params: LoadThreadHistoryParams,
+    scope: HistoryScope,
 ) -> ThreadStoreResult<StoredThreadHistory> {
     let thread = if let Ok(rollout_path) = live_writer::rollout_path(store, params.thread_id).await
     {
@@ -56,7 +75,7 @@ pub(super) async fn load_history(
             rollout_path,
             /*include_archived*/ true,
             /*include_history*/ true,
-            HistoryScope::Complete,
+            scope,
         )
         .await?
     } else {
@@ -67,7 +86,7 @@ pub(super) async fn load_history(
                 include_archived: params.include_archived,
                 include_history: true,
             },
-            HistoryScope::Complete,
+            scope,
         )
         .await?
     };
@@ -158,8 +177,8 @@ async fn read_thread_with_history_scope(
             );
             thread = rollout_thread;
         }
-        reject_paginated_history(&thread, params.include_history, history_scope)?;
-        attach_history_if_requested(store, &mut thread, params.include_history).await?;
+        attach_history_if_requested(store, &mut thread, params.include_history, history_scope)
+            .await?;
         return Ok(thread);
     }
 
@@ -186,8 +205,7 @@ async fn read_thread_with_history_scope(
             message: format!("thread {} is archived", thread.thread_id),
         });
     }
-    reject_paginated_history(&thread, params.include_history, history_scope)?;
-    attach_history_if_requested(store, &mut thread, params.include_history).await?;
+    attach_history_if_requested(store, &mut thread, params.include_history, history_scope).await?;
     Ok(thread)
 }
 
@@ -278,20 +296,8 @@ async fn read_thread_by_rollout_path_with_history_scope(
             );
         }
     }
-    reject_paginated_history(&thread, include_history, history_scope)?;
-    attach_history_if_requested(store, &mut thread, include_history).await?;
+    attach_history_if_requested(store, &mut thread, include_history, history_scope).await?;
     Ok(thread)
-}
-
-fn reject_paginated_history(
-    thread: &StoredThread,
-    include_history: bool,
-    history_scope: HistoryScope,
-) -> ThreadStoreResult<()> {
-    if include_history && matches!(history_scope, HistoryScope::LegacyOnly) {
-        reject_paginated_history_mode(thread.history_mode)?;
-    }
-    Ok(())
 }
 
 pub(super) async fn resolve_requested_rollout_path(
@@ -361,9 +367,13 @@ async fn attach_history_if_requested(
     store: &LocalThreadStore,
     thread: &mut StoredThread,
     include_history: bool,
+    scope: HistoryScope,
 ) -> ThreadStoreResult<()> {
     if !include_history {
         return Ok(());
+    }
+    if matches!(scope, HistoryScope::LegacyOnly) {
+        reject_paginated_history_mode(thread.history_mode)?;
     }
     let thread_id = thread.thread_id;
     let Some(path) = thread.rollout_path.clone() else {
@@ -371,7 +381,11 @@ async fn attach_history_if_requested(
             message: format!("failed to load thread history for thread {thread_id}"),
         });
     };
-    let before = super::history_revision::read(&path).await;
+    // A partial Recall result is never a reusable resume snapshot.
+    let before = match scope {
+        HistoryScope::Recall(_) => None,
+        _ => super::history_revision::read(&path).await,
+    };
     // Merge-safety anchor: complete paginated replay uses the selected leaf path and its frozen lineage, paired with the same source revision used for writer-owned resume validation.
     let items = match thread.history_mode {
         ThreadHistoryMode::Legacy => load_history_items(&path).await?,
@@ -379,13 +393,23 @@ async fn attach_history_if_requested(
             store
                 .resolve_rollout_lineage(thread_id, Some(path.clone()))
                 .await?
-                .read_with_fallback(store, |lineage| lineage.load_history())
+                .read_with_fallback(store, |lineage| async move {
+                    match scope {
+                        HistoryScope::Recall(count) => lineage.load_recall_items(count).await,
+                        _ => lineage.load_history().await,
+                    }
+                })
                 .await?
         }
     };
-    let after = super::history_revision::read(&path).await;
+    let revision = match before {
+        Some(before) if super::history_revision::read(&path).await.as_ref() == Some(&before) => {
+            Some(before)
+        }
+        _ => None,
+    };
     thread.history = Some(StoredThreadHistory {
-        revision: before.filter(|revision| Some(revision) == after.as_ref()),
+        revision,
         thread_id,
         items,
     });

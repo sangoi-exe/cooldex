@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
 use std::io;
+use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -13,8 +14,7 @@ use codex_protocol::protocol::HistoryPosition;
 
 use crate::ARCHIVED_SESSIONS_SUBDIR;
 use crate::SESSIONS_SUBDIR;
-use crate::compression::RolloutFile;
-use crate::rollout_file_name::RolloutFileName;
+use crate::list::visit_rollout_filenames;
 
 /// Fork relationships discovered from local rollout metadata.
 ///
@@ -39,8 +39,8 @@ impl RolloutReferenceIndex {
     pub async fn scan(codex_home: &Path) -> io::Result<Self> {
         Self::scan_paths(
             vec![
-                codex_home.join(ARCHIVED_SESSIONS_SUBDIR),
                 codex_home.join(SESSIONS_SUBDIR),
+                codex_home.join(ARCHIVED_SESSIONS_SUBDIR),
             ],
             /*thread_ids*/ None,
         )
@@ -89,46 +89,31 @@ impl RolloutReferenceIndex {
     }
 
     async fn scan_paths(
-        mut stack: Vec<PathBuf>,
+        roots: Vec<PathBuf>,
         thread_ids: Option<&HashSet<ThreadId>>,
     ) -> io::Result<Self> {
         let mut rollouts_by_id = HashMap::new();
-        while let Some(directory) = stack.pop() {
-            let mut entries = match tokio::fs::read_dir(directory.as_path()).await {
-                Ok(entries) => entries,
-                Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
-                Err(err) => return Err(err),
-            };
-            loop {
-                let Some(entry) = entries.next_entry().await? else {
-                    break;
-                };
-                let path = entry.path();
-                let file_type = entry.file_type().await?;
-                if file_type.is_dir() {
-                    stack.push(path);
-                    continue;
-                }
-                if !file_type.is_file() {
-                    continue;
-                }
-                let Some(rollout_file) = RolloutFile::from_path(path) else {
-                    continue;
-                };
-                let Some(file_name) = RolloutFileName::parse(rollout_file.plain_file_name()) else {
-                    continue;
-                };
-                if thread_ids.is_some_and(|ids| !ids.contains(&file_name.thread_id())) {
-                    continue;
-                }
-                let rollout_id = file_name.rollout_id();
-                let Ok(meta) = crate::read_session_meta_line(rollout_file.path()).await else {
+        // Merge-safety anchor: deletion needs every managed branch, not just the catalog selection.
+        for root in roots {
+            let mut branches = Vec::new();
+            visit_rollout_filenames::<()>(
+                &root,
+                /*excluded_path*/ None,
+                |name| thread_ids.is_none_or(|ids| ids.contains(&name.thread_id())),
+                |name, path| {
+                    branches.push((name.rollout_id(), path));
+                    ControlFlow::Continue(())
+                },
+            )
+            .await?;
+            for (rollout_id, path) in branches {
+                let Ok(meta) = crate::read_session_meta_line(&path).await else {
                     continue;
                 };
                 if let Entry::Vacant(entry) = rollouts_by_id.entry(rollout_id) {
                     entry.insert(IndexedRollout {
                         thread_id: meta.meta.id,
-                        path: rollout_file.into_path(),
+                        path,
                         history_base: meta.meta.history_base,
                         attached_to_thread_id: meta
                             .meta

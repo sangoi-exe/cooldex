@@ -117,6 +117,38 @@ fn legacy_transcript_preview_scans_tail_across_compaction() {
 }
 
 #[test]
+fn legacy_transcript_preview_scans_across_published_parts() -> std::io::Result<()> {
+    let home = tempdir()?;
+    let id = "019ff1a2-b3c4-7d5e-8f60-112233445566";
+    let branch = home.path().join(id);
+    let parts = branch.join("parts");
+    std::fs::create_dir_all(&parts)?;
+    let anchor = branch.join(format!("rollout-2026-08-11T18-42-07-{id}.jsonl"));
+    write_preview_rollout(&anchor, vec![rollout_user_message("before cut")]);
+    write_preview_rollout(
+        &parts.join("1.jsonl"),
+        vec![rollout_agent_message("after cut")],
+    );
+    let head = serde_json::json!({
+        "number": 1,
+        "byte_start": anchor.metadata()?.len(),
+        "line_start": 1,
+        "ordinal_start": null,
+        "window_id": "first"
+    });
+    std::fs::write(parts.join("head.json"), head.to_string())?;
+
+    assert_eq!(
+        scan_legacy_transcript_preview(&anchor, home.path(), None)?,
+        Some(vec![
+            preview_line(TranscriptPreviewSpeaker::Assistant, "after cut"),
+            preview_line(TranscriptPreviewSpeaker::User, "before cut"),
+        ])
+    );
+    Ok(())
+}
+
+#[test]
 fn legacy_transcript_preview_falls_back_when_rollback_is_in_the_tail() {
     let temp_dir = tempdir().expect("tempdir");
     let path = temp_dir.path().join("rollout.jsonl");

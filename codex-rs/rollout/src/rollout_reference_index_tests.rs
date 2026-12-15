@@ -39,6 +39,17 @@ async fn scans_active_archived_and_compressed_history_bases() -> anyhow::Result<
     )?;
     compress_now(compressed_path.as_path())?;
 
+    for nested in ["parts", ".pending"] {
+        let candidate = active_rollout_path(home.path(), Uuid::from_u128(2))
+            .parent()
+            .unwrap()
+            .join(nested)
+            .join(format!(
+                "rollout-2025-01-03T12-00-00-{}.jsonl",
+                ThreadId::new()
+            ));
+        write_rollout(candidate, active_child_id, Some(active_base))?;
+    }
     let index = RolloutReferenceIndex::scan(home.path()).await?;
 
     assert_eq!(index.reference_count(source_id), 3);
@@ -86,12 +97,16 @@ async fn indexes_multiple_rollouts_for_the_same_thread() -> anyhow::Result<()> {
     let thread_id = thread_id(Uuid::from_u128(20))?;
     let history_base = history_position(source_rollout_id);
     write_rollout(
-        active_rollout_path(home.path(), Uuid::from_u128(21)),
+        branch_path(&home.path().join("sessions"), thread_id, source_rollout_id),
         thread_id,
         Some(history_base),
     )?;
     write_rollout(
-        active_rollout_path(home.path(), Uuid::from_u128(22)),
+        branch_path(
+            &home.path().join("sessions"),
+            thread_id,
+            replacement_rollout_id,
+        ),
         thread_id,
         Some(history_base),
     )?;
@@ -112,8 +127,16 @@ async fn unarchived_scan_finds_all_active_rollouts_owned_by_a_thread() -> anyhow
     let owner_id = thread_id(Uuid::from_u128(30))?;
     let original_uuid = Uuid::from_u128(31);
     let replacement_uuid = Uuid::from_u128(32);
-    let original_path = active_rollout_path(home.path(), original_uuid);
-    let replacement_path = active_rollout_path(home.path(), replacement_uuid);
+    let original_path = branch_path(
+        &home.path().join("sessions"),
+        owner_id,
+        thread_id(original_uuid)?,
+    );
+    let replacement_path = branch_path(
+        &home.path().join("sessions"),
+        owner_id,
+        thread_id(replacement_uuid)?,
+    );
     write_rollout(original_path.clone(), owner_id, /*history_base*/ None)?;
     compress_now(&original_path)?;
     write_rollout(
@@ -122,7 +145,11 @@ async fn unarchived_scan_finds_all_active_rollouts_owned_by_a_thread() -> anyhow
         /*history_base*/ None,
     )?;
     write_rollout(
-        archived_rollout_path(home.path(), Uuid::from_u128(33)),
+        branch_path(
+            &home.path().join("archived_sessions"),
+            owner_id,
+            thread_id(Uuid::from_u128(33))?,
+        ),
         owner_id,
         /*history_base*/ None,
     )?;
@@ -163,9 +190,7 @@ async fn filtered_unarchived_scan_includes_reverts_and_requested_descendants() -
     let unrelated_uuid = Uuid::from_u128(43);
     let unrelated_id = thread_id(unrelated_uuid)?;
     let original_path = active_rollout_path(home.path(), owner_uuid);
-    let replacement_path = original_path.with_file_name(format!(
-        "rollout-2025-01-03T12-00-00-{owner_id}_{replacement_id}.jsonl"
-    ));
+    let replacement_path = branch_path(&home.path().join("sessions"), owner_id, replacement_id);
     let descendant_path = active_rollout_path(home.path(), descendant_uuid);
 
     write_rollout(original_path.clone(), owner_id, /*history_base*/ None)?;
@@ -258,9 +283,11 @@ async fn filtered_archived_scan_includes_only_owned_archived_candidates() -> any
     let other_id = thread_id(other_uuid)?;
     let mismatched_id = thread_id(Uuid::from_u128(63))?;
     let original_path = archived_rollout_path(home.path(), owner_uuid);
-    let replacement_path = original_path.with_file_name(format!(
-        "rollout-2025-01-03T12-00-00-{owner_id}_{replacement_id}.jsonl"
-    ));
+    let replacement_path = branch_path(
+        &home.path().join("archived_sessions"),
+        owner_id,
+        replacement_id,
+    );
     write_rollout(original_path.clone(), owner_id, /*history_base*/ None)?;
     compress_now(&original_path)?;
     write_rollout(
@@ -270,9 +297,11 @@ async fn filtered_archived_scan_includes_only_owned_archived_candidates() -> any
     )?;
 
     // A matching filename is only a candidate: metadata must confirm ownership.
-    let mismatched_path = original_path.with_file_name(format!(
-        "rollout-2025-01-03T12-00-00-{owner_id}_{mismatched_id}.jsonl"
-    ));
+    let mismatched_path = branch_path(
+        &home.path().join("archived_sessions"),
+        owner_id,
+        mismatched_id,
+    );
     write_rollout(mismatched_path, other_id, /*history_base*/ None)?;
     // Unrelated filenames are excluded before reading their metadata.
     write_rollout(
@@ -321,13 +350,19 @@ async fn self_history_base_does_not_count_as_reference() -> anyhow::Result<()> {
 }
 
 fn active_rollout_path(home: &Path, uuid: Uuid) -> PathBuf {
-    home.join("sessions/2025/01/03")
+    home.join(format!("sessions/2025/01/03/{uuid}/{uuid}/{uuid}"))
         .join(format!("rollout-2025-01-03T12-00-00-{uuid}.jsonl"))
 }
 
 fn archived_rollout_path(home: &Path, uuid: Uuid) -> PathBuf {
-    home.join("archived_sessions")
+    home.join(format!("archived_sessions/2025/01/03/{uuid}/{uuid}/{uuid}"))
         .join(format!("rollout-2025-01-03T12-00-00-{uuid}.jsonl"))
+}
+
+fn branch_path(root: &Path, owner: ThreadId, branch: ThreadId) -> PathBuf {
+    root.join(format!(
+        "2025/01/03/{owner}/{owner}/{branch}/rollout-2025-01-03T12-00-00-{owner}_{branch}.jsonl"
+    ))
 }
 
 fn write_rollout(

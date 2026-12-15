@@ -404,15 +404,26 @@ fn post_compact_recovery_current_projections_ignore_internal_metadata() {
 async fn backfill_sessions_resumes_from_watermark_and_marks_complete() {
     let dir = tempdir().expect("tempdir");
     let codex_home = dir.path().to_path_buf();
-    let first_uuid = Uuid::new_v4();
-    let second_uuid = Uuid::new_v4();
-    let first_path = write_rollout_in_sessions(
+    let first_uuid = Uuid::from_u128(1);
+    let ambiguous_uuid = Uuid::from_u128(2);
+    let second_uuid = Uuid::from_u128(3);
+    write_rollout_in_sessions(
         codex_home.as_path(),
         "2026-01-27T12-34-56",
         "2026-01-27T12:34:56Z",
         first_uuid,
         /*git*/ None,
     );
+    let ambiguous_path = write_rollout_in_sessions(
+        codex_home.as_path(),
+        "2026-01-27T12-35-00",
+        "2026-01-27T12:35:00Z",
+        ambiguous_uuid,
+        /*git*/ None,
+    );
+    // The original is at the retry watermark and its unselected edit above it.
+    // Counting only the remaining files would make the edit look authoritative.
+    copy_edit(&ambiguous_path, ambiguous_uuid, Uuid::from_u128(4));
     let second_path = write_rollout_in_sessions(
         codex_home.as_path(),
         "2026-01-27T12-35-56",
@@ -427,7 +438,7 @@ async fn backfill_sessions_resumes_from_watermark_and_marks_complete() {
     )
     .await
     .expect("initialize runtime");
-    let first_watermark = backfill_watermark_for_path(codex_home.as_path(), first_path.as_path());
+    let first_watermark = backfill_watermark_for_path(codex_home.as_path(), &ambiguous_path);
     runtime.mark_backfill_running().await.expect("mark running");
     runtime
         .checkpoint_backfill(first_watermark.as_str())
@@ -442,6 +453,13 @@ async fn backfill_sessions_resumes_from_watermark_and_marks_complete() {
 
     let first_id = ThreadId::from_string(&first_uuid.to_string()).expect("first thread id");
     let second_id = ThreadId::from_string(&second_uuid.to_string()).expect("second thread id");
+    assert_eq!(
+        runtime
+            .get_thread(ThreadId::from_u128(ambiguous_uuid.as_u128()))
+            .await
+            .expect("get ambiguous thread"),
+        None
+    );
     assert_eq!(
         runtime
             .get_thread(first_id)
@@ -476,7 +494,7 @@ async fn backfill_sessions_resumes_from_watermark_and_marks_complete() {
 async fn backfill_sessions_preserves_existing_git_branch_and_fills_missing_git_fields() {
     let dir = tempdir().expect("tempdir");
     let codex_home = dir.path().to_path_buf();
-    let thread_uuid = Uuid::new_v4();
+    let thread_uuid = Uuid::from_u128(10);
     let rollout_path = write_rollout_in_sessions(
         codex_home.as_path(),
         "2026-01-27T12-34-56",
@@ -499,6 +517,7 @@ async fn backfill_sessions_preserves_existing_git_branch_and_fills_missing_git_f
     .await
     .expect("initialize runtime");
     let thread_id = ThreadId::from_string(&thread_uuid.to_string()).expect("thread id");
+    copy_edit(&rollout_path, thread_uuid, Uuid::from_u128(11));
     let mut existing = extract_metadata_from_rollout(&rollout_path, "test-provider")
         .await
         .expect("extract")
@@ -506,6 +525,7 @@ async fn backfill_sessions_preserves_existing_git_branch_and_fills_missing_git_f
     existing.git_sha = None;
     existing.git_branch = Some("sqlite-branch".to_string());
     existing.git_origin_url = None;
+    existing.title = "catalog title".to_string();
     runtime
         .upsert_thread(&existing)
         .await
@@ -519,11 +539,45 @@ async fn backfill_sessions_preserves_existing_git_branch_and_fills_missing_git_f
         .expect("get thread")
         .expect("thread exists");
     assert_eq!(persisted.git_sha.as_deref(), Some("rollout-sha"));
+    assert_eq!(persisted.rollout_path, rollout_path);
+    assert_eq!(persisted.title, "catalog title");
     assert_eq!(persisted.git_branch.as_deref(), Some("sqlite-branch"));
     assert_eq!(
         persisted.git_origin_url.as_deref(),
         Some("git@example.com:openai/codex.git")
     );
+}
+
+#[tokio::test]
+async fn backfill_does_not_replace_a_missing_selected_branch_with_a_survivor() -> anyhow::Result<()>
+{
+    let home = tempdir()?;
+    let owner = Uuid::from_u128(12);
+    let selected = write_rollout_in_sessions(
+        home.path(),
+        "2026-01-27T12-34-56",
+        "2026-01-27T12:34:56Z",
+        owner,
+        None,
+    );
+    let runtime = codex_state::StateRuntime::init(
+        codex_state::SqliteConfig::new_for_testing(home.path().abs()),
+        "test-provider".to_string(),
+    )
+    .await?;
+    let metadata = extract_metadata_from_rollout(&selected, "test-provider")
+        .await?
+        .metadata;
+    runtime.upsert_thread(&metadata).await?;
+    copy_edit(&selected, owner, Uuid::from_u128(13));
+    std::fs::remove_file(&selected)?;
+
+    backfill_sessions(&runtime, home.path(), "test-provider").await;
+    assert_eq!(
+        runtime.find_rollout_path_by_id(metadata.id, None).await?,
+        Some(selected)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -611,6 +665,14 @@ async fn backfill_sessions_normalizes_cwd_before_upsert() {
     assert_eq!(stored.cwd, normalize_cwd_for_state_db(&session_cwd));
 }
 
+fn copy_edit(original: &Path, owner: Uuid, edit: Uuid) {
+    let thread = original.parent().unwrap().parent().unwrap();
+    let branch = thread.join(edit.to_string());
+    std::fs::create_dir_all(&branch).unwrap();
+    let path = branch.join(format!("rollout-2026-01-27T12-36-56-{owner}_{edit}.jsonl"));
+    std::fs::copy(original, path).unwrap();
+}
+
 fn write_rollout_in_sessions(
     codex_home: &Path,
     filename_ts: &str,
@@ -639,7 +701,9 @@ fn write_rollout_in_sessions_with_cwd(
     history_mode: ThreadHistoryMode,
 ) -> PathBuf {
     let id = ThreadId::from_string(&thread_uuid.to_string()).expect("thread id");
-    let sessions_dir = codex_home.join("sessions");
+    let sessions_dir = codex_home.join(format!(
+        "sessions/2026/01/27/{thread_uuid}/{thread_uuid}/{thread_uuid}"
+    ));
     std::fs::create_dir_all(sessions_dir.as_path()).expect("create sessions dir");
     let path = sessions_dir.join(format!("rollout-{filename_ts}-{thread_uuid}.jsonl"));
     let session_meta = SessionMeta {

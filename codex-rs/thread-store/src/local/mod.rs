@@ -58,6 +58,7 @@ use codex_rollout::WriterLockCoordinator;
 use codex_state::SqliteConfig;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::num::NonZeroUsize;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -440,7 +441,7 @@ impl LocalThreadStore {
         &self,
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreResult<StoredThreadHistory> {
-        // Merge-safety anchor: only the complete-history facade enables lineage replay; direct legacy history reads retain their paginated-mode rejection.
+        // Merge-safety anchor: complete replay and finite Recall share lineage selection; direct legacy history reads retain their paginated-mode rejection.
         read_thread::load_history(self, params).await
     }
 
@@ -601,6 +602,14 @@ impl ThreadStore for LocalThreadStore {
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreFuture<'_, StoredThreadHistory> {
         Box::pin(LocalThreadStore::load_history(self, params))
+    }
+
+    fn load_recall_items(
+        &self,
+        params: LoadThreadHistoryParams,
+        count: NonZeroUsize,
+    ) -> ThreadStoreFuture<'_, Vec<RolloutItem>> {
+        Box::pin(read_thread::load_recall_items(self, params, count))
     }
 
     fn load_latest_model_context(

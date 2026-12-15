@@ -66,7 +66,7 @@ pub(super) async fn create_thread(
         recorder.persist().await.map_err(thread_store_io_error)?;
         if let Err(error) = index_attached_thread(store, state, recorder.rollout_path()).await {
             recorder.discard().await.map_err(thread_store_io_error)?;
-            super::delete_thread::delete_rollout_file(store, recorder.rollout_path())?;
+            super::delete_thread::delete_rollout_file(store, thread_id, recorder.rollout_path())?;
             super::delete_thread::delete_state_rows(store, &[thread_id]).await?;
             return Err(error);
         }

@@ -4,7 +4,9 @@ use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
+use codex_rollout::ReverseJsonlScanner;
 use codex_rollout::RolloutItem;
+use codex_rollout::ScanOutcome;
 
 use super::LocalThreadStore;
 use super::rollout_lineage::AncestorReads;
@@ -90,6 +92,10 @@ async fn scan_segment_for_latest_thread_settings(
     end_ordinal_exclusive: Option<u64>,
     reads: &AncestorReads,
 ) -> ThreadStoreResult<Option<ThreadSettingsSnapshot>> {
+    // Only the leaf is unbounded. Frozen ancestors must validate their entire inherited prefix.
+    let Some(end_ordinal_exclusive) = end_ordinal_exclusive else {
+        return scan_leaf_for_latest_thread_settings(thread_id, rollout_path, reads).await;
+    };
     let mut reader =
         reads
             .open_line_reader(rollout_path)
@@ -118,27 +124,24 @@ async fn scan_segment_for_latest_thread_settings(
         let Ok(value) = serde_json::from_str::<serde_json::Value>(raw_line) else {
             continue;
         };
-        if let Some(end_ordinal_exclusive) = end_ordinal_exclusive
-            && value
-                .get("ordinal")
-                .and_then(serde_json::Value::as_u64)
-                .is_some_and(|ordinal| ordinal >= end_ordinal_exclusive)
+        if value
+            .get("ordinal")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|ordinal| ordinal >= end_ordinal_exclusive)
         {
             break;
         }
         let Ok(line) = codex_rollout::decode_rollout_line(value) else {
             continue;
         };
-        if let Some(end_ordinal_exclusive) = end_ordinal_exclusive {
-            let ordinal = line.ordinal.ok_or_else(|| ThreadStoreError::InvalidRequest {
-                message: format!(
-                    "invalid paginated history lineage for {thread_id}: source rollout {} is missing an ordinal",
-                    rollout_path.display(),
-                ),
-            })?;
-            if ordinal >= end_ordinal_exclusive {
-                break;
-            }
+        let ordinal = line.ordinal.ok_or_else(|| ThreadStoreError::InvalidRequest {
+            message: format!(
+                "invalid paginated history lineage for {thread_id}: source rollout {} is missing an ordinal",
+                rollout_path.display(),
+            ),
+        })?;
+        if ordinal >= end_ordinal_exclusive {
+            break;
         }
         if let RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) = line.item
             && event.thread_id == Some(thread_id)
@@ -161,4 +164,38 @@ async fn scan_segment_for_latest_thread_settings(
     }
 
     Ok(latest_snapshot)
+}
+
+async fn scan_leaf_for_latest_thread_settings(
+    thread_id: ThreadId,
+    rollout_path: &Path,
+    reads: &AncestorReads,
+) -> ThreadStoreResult<Option<ThreadSettingsSnapshot>> {
+    let path = rollout_path.to_path_buf();
+    let reads = reads.clone();
+    let (stop, keep_running) = tokio::sync::oneshot::channel::<()>();
+    let scan = tokio::task::spawn_blocking(move || {
+        let reader = reads.open(&path, || stop.is_closed())?;
+        let mut scanner = ReverseJsonlScanner::new(reader)?;
+        while let Some(outcome) = scanner.scan_next_rollout_line()? {
+            if let ScanOutcome::Parsed(line) = outcome
+                && let RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) = line.item
+                && event.thread_id == Some(thread_id)
+            {
+                return Ok(Some(event.thread_settings));
+            }
+        }
+        Ok::<_, std::io::Error>(None)
+    })
+    .await
+    .map_err(|err| ThreadStoreError::Internal {
+        message: format!("failed to join thread settings scan: {err}"),
+    })?;
+    drop(keep_running);
+    scan.map_err(|err| ThreadStoreError::Internal {
+        message: format!(
+            "failed to read thread settings lineage segment {}: {err}",
+            rollout_path.display()
+        ),
+    })
 }

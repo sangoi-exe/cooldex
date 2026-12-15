@@ -936,6 +936,10 @@ async fn manual_pre_compact_block_decision_does_not_block_compaction() {
     assert_eq!(hook_inputs.len(), 1);
     let input = &hook_inputs[0];
     assert_eq!(input["hook_event_name"], "PreCompact");
+    assert_eq!(
+        input["transcript_path"],
+        json!(codex.rollout_path().expect("birth path"))
+    );
     assert_eq!(input["trigger"], "manual");
     assert!(input.get("reason").is_none());
     assert!(input.get("phase").is_none());
@@ -994,6 +998,13 @@ async fn compact_hooks_respect_matchers_and_post_runs_after_compaction() {
     assert_eq!(hook_inputs.len(), 1);
     let input = &hook_inputs[0];
     assert_eq!(input["hook_event_name"], "PostCompact");
+    // Merge-safety anchor: the hook opens a physical file whose first record is the installed checkpoint.
+    let transcript = Path::new(input["transcript_path"].as_str().expect("hook transcript"));
+    assert_ne!(transcript, codex.rollout_path().expect("birth path"));
+    let text = fs::read_to_string(transcript).expect("read active transcript");
+    let first = codex_rollout::parse_rollout_line(text.lines().next().expect("checkpoint line"))
+        .expect("parse checkpoint");
+    assert!(matches!(first.item, RolloutItem::Compacted(_)));
     assert_eq!(input["trigger"], "manual");
     assert!(input.get("compact_summary").is_none());
     assert!(input.get("status").is_none());

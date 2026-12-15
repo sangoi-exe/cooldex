@@ -12,6 +12,7 @@ use super::read::StoredSummaryColumns;
 use super::read::StoredThreadItemRow;
 use super::read::StoredTurnRow;
 use super::read::history_window::ResolvedHistoryWindow;
+use super::read::hydration::hydrate;
 use super::read::invalid_cursor;
 use super::read::parse_cursor;
 use super::read::serialize_cursor;
@@ -452,7 +453,7 @@ pub(super) async fn page_item_rows(
         }
         let mut query = QueryBuilder::<Sqlite>::new(
             r#"
-SELECT turn_id, item_id, rollout_ordinal, updated_at_ordinal, created_at_ms, started_at_ms, completed_at_ms, item_json
+SELECT turn_id, item_id, rollout_ordinal, updated_at_ordinal, created_at_ms, started_at_ms, completed_at_ms, item_type, item_json
 FROM thread_items"#,
         );
         if params.item_ids.is_some() {
@@ -487,12 +488,11 @@ FROM thread_items"#,
         }
         push_cursor_clause(&mut query, params.sort_direction, segment_cursor)?;
         push_order_and_limit(&mut query, params.sort_direction, remaining);
+        let selected = query.build().fetch_all(pool).await?;
+        // Merge-safety anchor: resolve spans within their selected source, excluding the cursor lookahead.
         rows.extend(
-            query
-                .build()
-                .fetch_all(pool)
-                .await
-                .map_err(thread_history_error)?
+            hydrate(segment, selected, params.page_size - rows.len())
+                .await?
                 .into_iter()
                 .map(stored_thread_item_row)
                 .collect::<ThreadStoreResult<Vec<_>>>()?,
@@ -521,7 +521,7 @@ async fn page_updated_item_rows(
     )?;
     let mut query = QueryBuilder::<Sqlite>::new(
         r#"
-SELECT turn_id, item_id, updated_at_ordinal AS rollout_ordinal, updated_at_ordinal, created_at_ms, started_at_ms, completed_at_ms, item_json
+SELECT turn_id, item_id, updated_at_ordinal AS rollout_ordinal, updated_at_ordinal, created_at_ms, started_at_ms, completed_at_ms, item_type, item_json
 FROM thread_items
 WHERE thread_id =
         "#,
@@ -559,11 +559,9 @@ WHERE thread_id =
         .push(order)
         .push(" LIMIT ")
         .push_bind(remaining_limit(params.page_size, /*row_count*/ 0)?);
-    let rows = query
-        .build()
-        .fetch_all(pool)
-        .await
-        .map_err(thread_history_error)?
+    let selected = query.build().fetch_all(pool).await?;
+    let rows = hydrate(segment, selected, params.page_size)
+        .await?
         .into_iter()
         .map(stored_thread_item_row)
         .collect::<ThreadStoreResult<Vec<_>>>()?;

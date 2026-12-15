@@ -8,6 +8,7 @@ use std::fs::File;
 use std::fs::FileTimes;
 use std::io::Write;
 use std::path::Path;
+use std::path::PathBuf;
 
 use chrono::TimeZone;
 use pretty_assertions::assert_eq;
@@ -176,7 +177,7 @@ async fn find_thread_path_falls_back_when_db_path_is_stale() {
         Some(SessionSource::Cli),
     )
     .unwrap();
-    let fs_rollout_path = home.join(format!("sessions/2025/01/03/rollout-{ts}-{uuid}.jsonl"));
+    let fs_rollout_path = session_path(home, ts, uuid);
 
     let stale_db_path = home.join(format!(
         "sessions/2099/01/01/rollout-2099-01-01T00-00-00-{uuid}.jsonl"
@@ -212,32 +213,31 @@ async fn filesystem_lookup_distinguishes_thread_ids_from_rollout_ids() {
         Some(SessionSource::Cli),
     )
     .unwrap();
-    write_session_file(
-        home,
-        reverted_ts,
-        thread_uuid,
-        /*num_records*/ 1,
-        Some(SessionSource::Cli),
-    )
-    .unwrap();
-    let reverted_source = home.join(format!(
-        "sessions/2025/01/04/rollout-{reverted_ts}-{thread_uuid}.jsonl"
+    let original = session_path(home, original_ts, thread_uuid);
+    let thread = original.parent().unwrap().parent().unwrap();
+    let reverted_path = thread.join(format!(
+        "{rollout_uuid}/rollout-{reverted_ts}-{thread_uuid}_{rollout_uuid}.jsonl"
     ));
-    let reverted_path = home.join(format!(
-        "sessions/2025/01/04/rollout-{reverted_ts}-{thread_uuid}_{rollout_uuid}.jsonl"
-    ));
-    fs::rename(reverted_source, reverted_path.as_path()).unwrap();
-    let subsequent_rollout_uuid = Uuid::from_u128(403);
-    let subsequent_path = home.join(format!(
-        "sessions/2025/01/04/rollout-{reverted_ts}-{thread_uuid}_{subsequent_rollout_uuid}.jsonl"
-    ));
-    fs::copy(&reverted_path, &subsequent_path).unwrap();
+    fs::create_dir_all(reverted_path.parent().unwrap()).unwrap();
+    fs::copy(&original, &reverted_path).unwrap();
 
+    let ambiguous = find_thread_path_by_id_str(home, &thread_uuid.to_string(), None)
+        .await
+        .unwrap_err();
+    assert_eq!(ambiguous.kind(), std::io::ErrorKind::InvalidData);
     assert_eq!(
-        find_thread_path_by_id_str(home, &thread_uuid.to_string(), /*state_db_ctx*/ None)
+        find_thread_path_by_id_str(home, &rollout_uuid.to_string(), None)
             .await
             .unwrap(),
-        Some(subsequent_path)
+        None
+    );
+    let runtime =
+        insert_state_db_thread(home, thread_id_from_uuid(thread_uuid), &original, false).await;
+    assert_eq!(
+        find_thread_path_by_id_str(home, &thread_uuid.to_string(), Some(&runtime))
+            .await
+            .unwrap(),
+        Some(original.clone())
     );
     assert_eq!(
         find_rollout_path_by_rollout_id(home, thread_id_from_uuid(rollout_uuid))
@@ -245,37 +245,89 @@ async fn filesystem_lookup_distinguishes_thread_ids_from_rollout_ids() {
             .unwrap(),
         Some(reverted_path)
     );
+    fs::remove_file(original).unwrap();
+    assert_eq!(
+        find_thread_path_by_id_str(home, &thread_uuid.to_string(), Some(&runtime))
+            .await
+            .unwrap(),
+        None
+    );
+}
+
+#[tokio::test]
+async fn listing_requires_catalog_selection_for_multiple_branches() -> Result<()> {
+    let home = TempDir::new()?;
+    let owner = Uuid::from_u128(501);
+    let edit = Uuid::from_u128(502);
+    let other = Uuid::from_u128(503);
+    let ts = "2025-01-03T12-00-00";
+    write_session_file(home.path(), ts, owner, 0, Some(SessionSource::Cli))?;
+    write_session_file(home.path(), ts, other, 0, Some(SessionSource::Cli))?;
+    let original = session_path(home.path(), ts, owner);
+    let unrelated = session_path(home.path(), ts, other);
+    let newer = home.path().join(format!(
+        "sessions/2025/01/03/{owner}/{owner}/{edit}/rollout-2025-01-04T12-00-00-{owner}_{edit}.jsonl"
+    ));
+    fs::create_dir_all(newer.parent().unwrap())?;
+    fs::copy(&original, &newer)?;
+    let db =
+        insert_state_db_thread(home.path(), thread_id_from_uuid(owner), &original, false).await;
+    for (state_db_ctx, expected) in [
+        (None, vec![unrelated.clone()]),
+        (Some(db.as_ref()), vec![unrelated, original]),
+    ] {
+        let page = crate::get_threads_in_root(
+            home.path().join("sessions"),
+            10,
+            None,
+            ThreadSortKey::CreatedAt,
+            crate::ThreadListConfig {
+                allowed_sources: &[SessionSource::Cli],
+                model_providers: None,
+                cwd_filters: None,
+                default_provider: TEST_PROVIDER,
+                state_db_ctx,
+            },
+        )
+        .await?;
+        assert_eq!(
+            page.items.into_iter().map(|i| i.path).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    Ok(())
 }
 
 #[tokio::test]
 async fn sibling_rollout_prefetch_preserves_first_match_for_duplicate_ids() -> Result<()> {
     let home = TempDir::new()?;
     let sessions = home.path().join("sessions");
-    let directory = sessions.join("2025/01/03");
-    fs::create_dir_all(&directory)?;
     let owner = ThreadId::new();
+    let directory = sessions.join(format!("2025/01/03/{owner}/{owner}"));
     let child = ThreadId::new();
     let first = ThreadId::new();
     let second = ThreadId::new();
-    let child_path = directory.join(format!("rollout-2025-01-03T12-00-00-{owner}_{child}.jsonl"));
-    let first_sibling =
-        directory.join(format!("rollout-2025-01-03T12-00-00-{owner}_{first}.jsonl"));
-    let second_sibling = directory.join(format!(
-        "rollout-2025-01-03T12-00-00-{owner}_{second}.jsonl"
+    let child_path = directory.join(format!(
+        "{child}/rollout-2025-01-03T12-00-00-{owner}_{child}.jsonl"
     ));
-    let earlier_duplicate = sessions.join(format!("rollout-2025-01-02T12-00-00-{first}.jsonl"));
-    for path in [
-        &child_path,
-        &first_sibling,
-        &second_sibling,
-        &earlier_duplicate,
-    ] {
+    let first_sibling = directory.join(format!(
+        "{first}/rollout-2025-01-03T12-00-00-{owner}_{first}.jsonl"
+    ));
+    let second_sibling = directory.join(format!(
+        "{second}/rollout-2025-01-03T12-00-00-{owner}_{second}.jsonl"
+    ));
+    let duplicate = sessions.join(format!(
+        "2025/01/02/{first}/{first}/{first}/rollout-2025-01-02T12-00-00-{first}.jsonl"
+    ));
+    for path in [&child_path, &first_sibling, &second_sibling, &duplicate] {
+        fs::create_dir_all(path.parent().unwrap())?;
         fs::write(path, b"")?;
     }
 
     let paths = crate::prefetch_sibling_rollout_paths(home.path(), &child_path, first).await?;
 
-    assert_eq!(paths.get(&first), Some(&earlier_duplicate));
+    let selected = find_rollout_path_by_rollout_id(home.path(), first).await?;
+    assert_eq!(paths.get(&first), selected.as_ref());
     assert_eq!(paths.get(&second), Some(&second_sibling));
     Ok(())
 }
@@ -294,7 +346,7 @@ async fn read_thread_item_from_rollout_rejects_unknown_canonical_history_mode() 
         Some(SessionSource::Cli),
     )
     .unwrap();
-    let path = home.join(format!("sessions/2025/01/03/rollout-{ts}-{uuid}.jsonl"));
+    let path = session_path(home, ts, uuid);
     let contents = fs::read_to_string(&path).unwrap();
     let mut lines = contents.lines();
     let mut canonical_meta: serde_json::Value =
@@ -330,7 +382,7 @@ async fn find_thread_path_falls_back_when_db_path_points_to_another_thread() {
         Some(SessionSource::Cli),
     )
     .unwrap();
-    let fs_rollout_path = home.join(format!("sessions/2025/01/03/rollout-{ts}-{uuid}.jsonl"));
+    let fs_rollout_path = session_path(home, ts, uuid);
 
     let other_uuid = Uuid::from_u128(1304);
     let other_ts = "2025-01-04T13-00-00";
@@ -342,9 +394,7 @@ async fn find_thread_path_falls_back_when_db_path_points_to_another_thread() {
         Some(SessionSource::Cli),
     )
     .unwrap();
-    let stale_db_path = home.join(format!(
-        "sessions/2025/01/04/rollout-{other_ts}-{other_uuid}.jsonl"
-    ));
+    let stale_db_path = session_path(home, other_ts, other_uuid);
     let runtime = insert_state_db_thread(
         home,
         thread_id,
@@ -375,7 +425,7 @@ async fn find_thread_path_repairs_missing_db_row_after_filesystem_fallback() {
         Some(SessionSource::Cli),
     )
     .unwrap();
-    let fs_rollout_path = home.join(format!("sessions/2025/01/03/rollout-{ts}-{uuid}.jsonl"));
+    let fs_rollout_path = session_path(home, ts, uuid);
 
     // Create an empty state DB so lookup takes the DB-first path and then falls back to files.
     let runtime = codex_state::StateRuntime::init(
@@ -447,6 +497,13 @@ async fn assert_state_db_rollout_path(
     assert_eq!(path.as_deref(), expected_path);
 }
 
+fn session_path(home: &Path, ts: &str, id: Uuid) -> PathBuf {
+    let day = ts[..10].replace('-', "/");
+    home.join(format!(
+        "sessions/{day}/{id}/{id}/{id}/rollout-{ts}-{id}.jsonl"
+    ))
+}
+
 fn write_session_file(
     root: &Path,
     ts_str: &str,
@@ -477,15 +534,8 @@ fn write_session_file_with_provider(
     let dt = PrimitiveDateTime::parse(ts_str, format)
         .unwrap()
         .assume_utc();
-    let dir = root
-        .join("sessions")
-        .join(format!("{:04}", dt.year()))
-        .join(format!("{:02}", u8::from(dt.month())))
-        .join(format!("{:02}", dt.day()));
-    fs::create_dir_all(&dir)?;
-
-    let filename = format!("rollout-{ts_str}-{uuid}.jsonl");
-    let file_path = dir.join(filename);
+    let file_path = session_path(root, ts_str, uuid);
+    fs::create_dir_all(file_path.parent().unwrap())?;
     let mut file = File::create(file_path)?;
 
     let mut payload = serde_json::json!({
@@ -548,15 +598,8 @@ fn write_goal_started_session_file(
     let dt = PrimitiveDateTime::parse(ts_str, format)
         .unwrap()
         .assume_utc();
-    let dir = root
-        .join("sessions")
-        .join(format!("{:04}", dt.year()))
-        .join(format!("{:02}", u8::from(dt.month())))
-        .join(format!("{:02}", dt.day()));
-    fs::create_dir_all(&dir)?;
-
-    let filename = format!("rollout-{ts_str}-{uuid}.jsonl");
-    let file_path = dir.join(filename);
+    let file_path = session_path(root, ts_str, uuid);
+    fs::create_dir_all(file_path.parent().unwrap())?;
     let mut file = File::create(file_path)?;
 
     let meta = serde_json::json!({
@@ -627,15 +670,8 @@ fn write_session_file_with_delayed_user_event(
     let dt = PrimitiveDateTime::parse(ts_str, format)
         .unwrap()
         .assume_utc();
-    let dir = root
-        .join("sessions")
-        .join(format!("{:04}", dt.year()))
-        .join(format!("{:02}", u8::from(dt.month())))
-        .join(format!("{:02}", dt.day()));
-    fs::create_dir_all(&dir)?;
-
-    let filename = format!("rollout-{ts_str}-{uuid}.jsonl");
-    let file_path = dir.join(filename);
+    let file_path = session_path(root, ts_str, uuid);
+    fs::create_dir_all(file_path.parent().unwrap())?;
     let mut file = File::create(file_path)?;
 
     for i in 0..meta_lines_before_user {
@@ -686,15 +722,8 @@ fn write_session_file_with_meta_payload(
     let dt = PrimitiveDateTime::parse(ts_str, format)
         .unwrap()
         .assume_utc();
-    let dir = root
-        .join("sessions")
-        .join(format!("{:04}", dt.year()))
-        .join(format!("{:02}", u8::from(dt.month())))
-        .join(format!("{:02}", dt.day()));
-    fs::create_dir_all(&dir)?;
-
-    let filename = format!("rollout-{ts_str}-{uuid}.jsonl");
-    let file_path = dir.join(filename);
+    let file_path = session_path(root, ts_str, uuid);
+    fs::create_dir_all(file_path.parent().unwrap())?;
     let mut file = File::create(file_path)?;
 
     let meta = serde_json::json!({
@@ -714,6 +743,60 @@ fn write_session_file_with_meta_payload(
     let times = FileTimes::new().set_modified(dt.into());
     file.set_times(times)?;
 
+    Ok(())
+}
+
+#[tokio::test]
+async fn family_date_does_not_order_child_creation_or_its_cursor() -> Result<()> {
+    let home = TempDir::new()?;
+    let parent = Uuid::from_u128(101);
+    let child = Uuid::from_u128(102);
+    let other = Uuid::from_u128(103);
+    let child_ts = "2025-01-03T12-00-00";
+    let other_ts = "2025-01-02T12-00-00";
+    write_session_file(home.path(), other_ts, other, 0, Some(SessionSource::Cli))?;
+    let child_path = home.path().join(format!(
+        "sessions/2025/01/01/{parent}/{child}/{child}/rollout-{child_ts}-{child}.jsonl"
+    ));
+    fs::create_dir_all(child_path.parent().unwrap())?;
+    let meta = serde_json::json!({
+        "timestamp": child_ts,
+        "type": "session_meta",
+        "payload": {
+            "session_id": parent,
+            "id": child,
+            "timestamp": child_ts,
+            "cwd": ".",
+            "originator": "test_originator",
+            "cli_version": "test_version",
+            "source": "cli",
+        }
+    });
+    let user = serde_json::json!({
+        "timestamp": child_ts,
+        "type": "event_msg",
+        "payload": {"type":"user_message", "message":"child", "kind":"plain"}
+    });
+    fs::write(&child_path, format!("{meta}\n{user}\n"))?;
+
+    let mut cursor = None;
+    for expected in [child_path, session_path(home.path(), other_ts, other)] {
+        let page = get_threads(
+            home.path(),
+            1,
+            cursor.as_ref(),
+            ThreadSortKey::CreatedAt,
+            &[],
+            None,
+            None,
+            TEST_PROVIDER,
+        )
+        .await?;
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(page.items[0].path, expected);
+        cursor = page.next_cursor;
+    }
+    assert!(cursor.is_none());
     Ok(())
 }
 
@@ -768,24 +851,9 @@ async fn test_list_conversations_latest_first() {
     .unwrap();
 
     // Build expected objects
-    let p1 = home
-        .join("sessions")
-        .join("2025")
-        .join("01")
-        .join("03")
-        .join(format!("rollout-2025-01-03T12-00-00-{u3}.jsonl"));
-    let p2 = home
-        .join("sessions")
-        .join("2025")
-        .join("01")
-        .join("02")
-        .join(format!("rollout-2025-01-02T12-00-00-{u2}.jsonl"));
-    let p3 = home
-        .join("sessions")
-        .join("2025")
-        .join("01")
-        .join("01")
-        .join(format!("rollout-2025-01-01T12-00-00-{u1}.jsonl"));
+    let p1 = session_path(home, "2025-01-03T12-00-00", u3);
+    let p2 = session_path(home, "2025-01-02T12-00-00", u2);
+    let p3 = session_path(home, "2025-01-01T12-00-00", u1);
 
     let updated_times: Vec<Option<String>> =
         page.items.iter().map(|i| i.updated_at.clone()).collect();
@@ -946,18 +1014,8 @@ async fn test_pagination_cursor() {
     )
     .await
     .unwrap();
-    let p5 = home
-        .join("sessions")
-        .join("2025")
-        .join("03")
-        .join("05")
-        .join(format!("rollout-2025-03-05T09-00-00-{u5}.jsonl"));
-    let p4 = home
-        .join("sessions")
-        .join("2025")
-        .join("03")
-        .join("04")
-        .join(format!("rollout-2025-03-04T09-00-00-{u4}.jsonl"));
+    let p5 = session_path(home, "2025-03-05T09-00-00", u5);
+    let p4 = session_path(home, "2025-03-04T09-00-00", u4);
     let updated_page1: Vec<Option<String>> =
         page1.items.iter().map(|i| i.updated_at.clone()).collect();
     let expected_cursor1 = parse_cursor(&format!("2025-03-04T09:00:00Z|{u4}")).unwrap();
@@ -1017,7 +1075,7 @@ async fn test_pagination_cursor() {
             },
         ],
         next_cursor: Some(expected_cursor1.clone()),
-        num_scanned_files: 3, // scanned 05, 04, and peeked at 03 before breaking
+        num_scanned_files: 5,
         reached_scan_cap: false,
     };
     assert_eq!(page1, expected_page1);
@@ -1034,18 +1092,8 @@ async fn test_pagination_cursor() {
     )
     .await
     .unwrap();
-    let p3 = home
-        .join("sessions")
-        .join("2025")
-        .join("03")
-        .join("03")
-        .join(format!("rollout-2025-03-03T09-00-00-{u3}.jsonl"));
-    let p2 = home
-        .join("sessions")
-        .join("2025")
-        .join("03")
-        .join("02")
-        .join(format!("rollout-2025-03-02T09-00-00-{u2}.jsonl"));
+    let p3 = session_path(home, "2025-03-03T09-00-00", u3);
+    let p2 = session_path(home, "2025-03-02T09-00-00", u2);
     let updated_page2: Vec<Option<String>> =
         page2.items.iter().map(|i| i.updated_at.clone()).collect();
     let expected_cursor2 = parse_cursor(&format!("2025-03-02T09:00:00Z|{u2}")).unwrap();
@@ -1105,7 +1153,7 @@ async fn test_pagination_cursor() {
             },
         ],
         next_cursor: Some(expected_cursor2.clone()),
-        num_scanned_files: 5, // scanned 05, 04 (anchor), 03, 02, and peeked at 01
+        num_scanned_files: 5,
         reached_scan_cap: false,
     };
     assert_eq!(page2, expected_page2);
@@ -1122,12 +1170,7 @@ async fn test_pagination_cursor() {
     )
     .await
     .unwrap();
-    let p1 = home
-        .join("sessions")
-        .join("2025")
-        .join("03")
-        .join("01")
-        .join(format!("rollout-2025-03-01T09-00-00-{u1}.jsonl"));
+    let p1 = session_path(home, "2025-03-01T09-00-00", u1);
     let updated_page3: Vec<Option<String>> =
         page3.items.iter().map(|i| i.updated_at.clone()).collect();
     let expected_page3 = ThreadsPage {
@@ -1158,7 +1201,7 @@ async fn test_pagination_cursor() {
             updated_at: updated_page3.first().cloned().flatten(),
         }],
         next_cursor: None,
-        num_scanned_files: 5, // scanned 05, 04 (anchor), 03, 02 (anchor), 01
+        num_scanned_files: 5,
         reached_scan_cap: false,
     };
     assert_eq!(page3, expected_page3);
@@ -1247,7 +1290,7 @@ async fn test_guardian_rollout_uses_compact_preview() {
     )
     .unwrap();
 
-    let path = home.join(format!("sessions/2025/05/03/rollout-{ts}-{uuid}.jsonl"));
+    let path = session_path(home, ts, uuid);
     let item = crate::read_thread_item_from_rollout(path)
         .await
         .expect("guardian rollout should produce a thread item");
@@ -1333,12 +1376,7 @@ async fn test_get_thread_contents() {
     let content = tokio::fs::read_to_string(path).await.unwrap();
 
     // Page equality (single item)
-    let expected_path = home
-        .join("sessions")
-        .join("2025")
-        .join("04")
-        .join("01")
-        .join(format!("rollout-2025-04-01T10-30-00-{uuid}.jsonl"));
+    let expected_path = session_path(home, "2025-04-01T10-30-00", uuid);
     let expected_page = ThreadsPage {
         items: vec![ThreadItem {
             originator: Some("test_originator".to_string()),
@@ -1545,12 +1583,7 @@ async fn test_created_at_sort_uses_file_mtime_for_updated_at() -> Result<()> {
     let updated = created + Duration::hours(2);
     let expected_updated = updated.format(&time::format_description::well_known::Rfc3339)?;
 
-    let file_path = home
-        .join("sessions")
-        .join("2025")
-        .join("06")
-        .join("01")
-        .join(format!("rollout-{ts}-{uuid}.jsonl"));
+    let file_path = session_path(home, ts, uuid);
     let file = std::fs::OpenOptions::new().write(true).open(&file_path)?;
     let times = FileTimes::new().set_modified(updated.into());
     file.set_times(times)?;
@@ -1582,9 +1615,8 @@ async fn test_updated_at_uses_file_mtime() -> Result<()> {
 
     let ts = "2025-06-01T08-00-00";
     let uuid = Uuid::from_u128(42);
-    let day_dir = home.join("sessions").join("2025").join("06").join("01");
-    fs::create_dir_all(&day_dir)?;
-    let file_path = day_dir.join(format!("rollout-{ts}-{uuid}.jsonl"));
+    let file_path = session_path(home, ts, uuid);
+    fs::create_dir_all(file_path.parent().unwrap())?;
     let mut file = File::create(&file_path)?;
 
     let conversation_id = ThreadId::from_string(&uuid.to_string())?;
@@ -1744,18 +1776,8 @@ async fn test_filesystem_cursor_pages_through_same_timestamp_ties() {
     .await
     .unwrap();
 
-    let p3 = home
-        .join("sessions")
-        .join("2025")
-        .join("07")
-        .join("01")
-        .join(format!("rollout-2025-07-01T00-00-00-{u3}.jsonl"));
-    let p2 = home
-        .join("sessions")
-        .join("2025")
-        .join("07")
-        .join("01")
-        .join(format!("rollout-2025-07-01T00-00-00-{u2}.jsonl"));
+    let p3 = session_path(home, "2025-07-01T00-00-00", u3);
+    let p2 = session_path(home, "2025-07-01T00-00-00", u2);
     let updated_page1: Vec<Option<String>> =
         page1.items.iter().map(|i| i.updated_at.clone()).collect();
     let expected_cursor1 = parse_cursor(&format!("{ts}|{u2}")).unwrap();
@@ -1815,7 +1837,7 @@ async fn test_filesystem_cursor_pages_through_same_timestamp_ties() {
             },
         ],
         next_cursor: Some(expected_cursor1.clone()),
-        num_scanned_files: 3, // scanned u3, u2, peeked u1
+        num_scanned_files: 3,
         reached_scan_cap: false,
     };
     assert_eq!(page1, expected_page1);

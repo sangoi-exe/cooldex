@@ -559,6 +559,122 @@ async fn checkpoint_absence_requires_a_source_wide_scan_and_is_then_cached() {
 }
 
 #[tokio::test]
+async fn replacement_projection_keeps_its_metadata_owner_on_conflicting_advance() {
+    let home = TempDir::new().expect("temp dir");
+    let store = projection_store(home.path()).await;
+    let owner = ThreadId::new();
+    let replacement = ThreadId::new();
+    create_paginated_thread(&store, owner).await;
+    store
+        .persist_thread(owner, PersistContext::Standard)
+        .await
+        .expect("persist metadata");
+    let path = store.live_rollout_path(owner).await.expect("owner rollout");
+    super::materialize_to_sqlite(&store, replacement, &path)
+        .await
+        .expect("project replacement");
+    let pool = store.thread_history_db().await.expect("history database");
+    let before = projection_state(pool, replacement).await;
+    let other = ThreadId::new();
+    super::super::thread_history::apply_projection(
+        &store,
+        replacement,
+        other,
+        u64::try_from(before.0).expect("byte offset"),
+        u64::try_from(before.0 + 1).expect("next byte offset"),
+        /*initial_ordinal*/ 0,
+        Vec::new(),
+    )
+    .await
+    .expect_err("cannot transfer deletion authority");
+    assert_eq!(projection_state(pool, replacement).await, before);
+    let owned = super::super::thread_history::owned_rollout_ids(&store, owner)
+        .await
+        .expect("owned sources");
+    assert!(owned.contains(&replacement));
+    assert!(
+        super::super::thread_history::owned_rollout_ids(&store, other)
+            .await
+            .expect("other sources")
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn first_item_page_rebuilds_missing_history_and_turn_page_catches_up() {
+    let home = TempDir::new().expect("temp dir");
+    let writer = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let thread_id = ThreadId::new();
+    create_paginated_thread(&writer, thread_id).await;
+    writer
+        .append_items(AppendThreadItemsParams {
+            thread_id,
+            items: vec![
+                turn_started("cold"),
+                completed_item(
+                    thread_id,
+                    "cold",
+                    agent_message("answer", MessagePhase::FinalAnswer),
+                ),
+            ],
+        })
+        .await
+        .expect("write unindexed history");
+    writer
+        .persist_thread(thread_id, PersistContext::Standard)
+        .await
+        .expect("persist unindexed history");
+    let path = writer
+        .live_rollout_path(thread_id)
+        .await
+        .expect("rollout path");
+    writer
+        .shutdown_thread(thread_id)
+        .await
+        .expect("close rollout");
+
+    let store = projection_store(home.path()).await;
+    register_paginated_thread(&store, thread_id, &path).await;
+    assert!(!store.config.sqlite.thread_history_db_path().exists());
+    let first = store
+        .list_items(ListItemsParams {
+            thread_id,
+            item_ids: None,
+            turn_id: None,
+            include_archived: false,
+            position: None,
+            history_window: None,
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            sort_key: ItemSortKey::CreatedAtOrdinal,
+            after_updated_at_ordinal: None,
+        })
+        .await
+        .expect("first page before resume");
+    assert_eq!(first.items.len(), 1);
+    assert_eq!(first.items[0].item_id, "answer");
+
+    append_suffix(
+        &path,
+        &format!("{}\n", rollout_line(Some(3), turn_completed("cold"))),
+    );
+    let page = store
+        .list_turns(ListTurnsParams {
+            thread_id,
+            include_archived: false,
+            cursor: None,
+            history_window: None,
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::NotLoaded,
+        })
+        .await
+        .expect("catch up lagging turn");
+    assert_eq!(page.turns.len(), 1);
+    assert_eq!(page.turns[0].status, StoredTurnStatus::Completed);
+}
+
+#[tokio::test]
 async fn missing_projection_is_materialized_once_by_the_existing_page_owner() {
     let home = TempDir::new().expect("temp dir");
     let store = projection_store(home.path()).await;
@@ -1477,6 +1593,65 @@ WHERE thread_id = ?
     assert_eq!(projection_state, (rollout_len, 5));
 }
 
+async fn read_source_item(
+    store: &LocalThreadStore,
+    thread_id: ThreadId,
+    item_id: &str,
+    expected_type: &str,
+) -> ThreadItemPayload {
+    let path = store.live_rollout_path(thread_id).await.expect("rollout");
+    register_paginated_thread(store, thread_id, &path).await;
+    let (start, end) = rollout_line_byte_offsets(&path, 2);
+    let (item_type, json) = sqlx::query_as::<_, (String, String)>(
+        "SELECT item_type, item_json FROM thread_items WHERE thread_id = ? AND item_id = ?",
+    )
+    .bind(thread_id.to_string())
+    .bind(item_id)
+    .fetch_one(store.thread_history_db().await.expect("history database"))
+    .await
+    .expect("projected item");
+    assert_eq!(item_type, expected_type);
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&json).expect("source span"),
+        serde_json::json!({"byte_start": start, "byte_end": end}),
+    );
+
+    let page = store
+        .list_items(ListItemsParams {
+            thread_id,
+            item_ids: None,
+            turn_id: Some("turn-1".to_string()),
+            include_archived: false,
+            position: None,
+            history_window: None,
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            sort_key: ItemSortKey::CreatedAtOrdinal,
+            after_updated_at_ordinal: None,
+        })
+        .await
+        .expect("read hydrated item");
+    let [item] = page.items.as_slice() else {
+        panic!("expected one hydrated item");
+    };
+    assert_eq!(item.item_id, item_id);
+    assert_eq!(
+        (item.started_at_ms, item.completed_at_ms),
+        (Some(0), Some(1))
+    );
+    let payload: ThreadItemPayload = serde_json::from_slice(&item.item_json).expect("page payload");
+    let source = fs::read(path).expect("durable rollout");
+    let line = codex_rollout::parse_rollout_line_bytes(
+        &source[usize::try_from(start).unwrap()..usize::try_from(end).unwrap()],
+    )
+    .expect("completed item line");
+    let RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) = line.item else {
+        panic!("expected a completed source item");
+    };
+    assert_eq!(payload, ThreadItemPayload::from(event.item));
+    payload
+}
+
 #[tokio::test]
 async fn paginated_command_history_caps_aggregated_output() {
     let home = TempDir::new().expect("temp dir");
@@ -1516,21 +1691,7 @@ async fn paginated_command_history_caps_aggregated_output() {
         .await
         .expect("append command history");
 
-    let pool = codex_state::open_thread_history_db(&codex_state::SqliteConfig::new_for_testing(
-        home.path().abs(),
-    ))
-    .await
-    .expect("open thread history db");
-    let item_json = sqlx::query_scalar::<_, String>(
-        "SELECT item_json FROM thread_items WHERE thread_id = ? AND item_id = ?",
-    )
-    .bind(thread_id.to_string())
-    .bind("exec-1")
-    .fetch_one(&pool)
-    .await
-    .expect("read projected command");
-    let projected: ThreadItemPayload =
-        serde_json::from_str(&item_json).expect("deserialize projected command");
+    let projected = read_source_item(&store, thread_id, "exec-1", "commandExecution").await;
     let ThreadItemPayload::CommandExecution {
         aggregated_output: Some(output),
         ..
@@ -1590,21 +1751,7 @@ async fn paginated_mcp_history_caps_large_results() {
         .await
         .expect("append MCP history");
 
-    let pool = codex_state::open_thread_history_db(&codex_state::SqliteConfig::new_for_testing(
-        home.path().abs(),
-    ))
-    .await
-    .expect("open thread history db");
-    let item_json = sqlx::query_scalar::<_, String>(
-        "SELECT item_json FROM thread_items WHERE thread_id = ? AND item_id = ?",
-    )
-    .bind(thread_id.to_string())
-    .bind("mcp-1")
-    .fetch_one(&pool)
-    .await
-    .expect("read projected MCP tool call");
-    let projected: ThreadItemPayload =
-        serde_json::from_str(&item_json).expect("deserialize projected MCP tool call");
+    let projected = read_source_item(&store, thread_id, "mcp-1", "mcpToolCall").await;
     let ThreadItemPayload::McpToolCall {
         arguments: projected_arguments,
         result: Some(result),
@@ -3711,6 +3858,7 @@ async fn paused_projection_releases_writer_and_retains_progress_when_stopped() {
             super::pipeline::apply_batches(
                 &consumer_store,
                 thread_id,
+                /*owner*/ thread_id,
                 before.0 as u64,
                 /*initial_ordinal*/ 0,
                 receiver,

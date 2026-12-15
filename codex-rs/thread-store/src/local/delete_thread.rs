@@ -21,8 +21,7 @@ use codex_rollout::find_thread_path_by_id_str;
 use codex_rollout::remove_thread_name_entries;
 
 use super::LocalThreadStore;
-use super::helpers::scoped_rollout_path;
-use super::helpers::validated_rollout_file_name;
+use super::helpers::managed_rollout_branch;
 use crate::DeleteThreadParams;
 use crate::DeleteThreadsParams;
 use crate::ThreadStoreError;
@@ -61,32 +60,71 @@ fn check_attached_children(
 }
 
 impl ThreadRollouts {
-    fn from_index(
+    // Merge-safety anchor: discover every proven source before checking references, including
+    // projection-owned replacements whose files vanished. A requested ID alone proves no ownership.
+    async fn discover(
+        store: &LocalThreadStore,
         reference_index: &RolloutReferenceIndex,
-        thread_id: codex_protocol::ThreadId,
-    ) -> Self {
-        let mut rollout_ids = HashSet::new();
-        let paths = reference_index
-            .rollouts_for_thread(thread_id)
-            .map(|(rollout_id, path)| {
-                rollout_ids.insert(rollout_id);
-                path.to_path_buf()
-            })
-            .collect();
-        Self {
+        thread_id: ThreadId,
+    ) -> ThreadStoreResult<Self> {
+        let mut rollout_ids: HashSet<_> =
+            super::thread_history::owned_rollout_ids(store, thread_id)
+                .await?
+                .into_iter()
+                .collect();
+        let home = &store.config.codex_home;
+        let mut paths = Vec::new();
+        for (id, path) in reference_index.rollouts_for_thread(thread_id) {
+            if let Some(anchor) = codex_rollout::existing_rollout_path(path).await {
+                managed_rollout_branch(home, collection(home, &anchor), thread_id, &anchor)?;
+            }
+            rollout_ids.insert(id);
+            paths.push(path.to_path_buf());
+        }
+        // An unreadable birth record does not enter the reference index. Only request a
+        // selection where the index has no branch: deleting all edits needs no "latest" choice.
+        let id = thread_id.to_string();
+        for root in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
+            if paths.iter().any(|path| collection(home, path) == root) {
+                continue;
+            }
+            let state_db = store.state_db().await;
+            let path = if root == SESSIONS_SUBDIR {
+                find_thread_path_by_id_str(home, &id, state_db.as_deref()).await
+            } else {
+                find_archived_thread_path_by_id_str(home, &id, state_db.as_deref()).await
+            }
+            .map_err(|err| ThreadStoreError::InvalidRequest {
+                message: format!("failed to locate thread {thread_id} in {root}: {err}"),
+            })?;
+            let Some(path) = path else {
+                continue;
+            };
+            managed_rollout_branch(home, root, thread_id, &path)?;
+            if let Ok(meta) = codex_rollout::read_session_meta_line(&path).await
+                && meta.meta.id != thread_id
+            {
+                return Err(ThreadStoreError::InvalidRequest {
+                    message: format!("rollout {} belongs to another thread", path.display()),
+                });
+            }
+            rollout_ids
+                .insert(codex_rollout::rollout_id_from_path(&path).expect("validated branch"));
+            paths.push(path);
+        }
+        Ok(Self {
             thread_id,
             rollout_ids,
             paths,
-        }
+        })
     }
+}
 
-    fn add_path(&mut self, path: PathBuf) {
-        if let Some(rollout_id) = codex_rollout::rollout_id_from_path(path.as_path()) {
-            self.rollout_ids.insert(rollout_id);
-        }
-        if !self.paths.contains(&path) {
-            self.paths.push(path);
-        }
+fn collection(home: &Path, anchor: &Path) -> &'static str {
+    if anchor.starts_with(home.join(ARCHIVED_SESSIONS_SUBDIR)) {
+        ARCHIVED_SESSIONS_SUBDIR
+    } else {
+        SESSIONS_SUBDIR
     }
 }
 
@@ -99,8 +137,8 @@ pub(super) async fn delete_thread(
     let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
     let mut writer_guards = store.acquire_writer_locks(&[thread_id]).await?;
     let reference_index = scan_reference_index(store).await?;
-    let thread_rollouts = ThreadRollouts::from_index(&reference_index, thread_id);
     check_attached_children(&reference_index, &[thread_id])?;
+    let thread_rollouts = ThreadRollouts::discover(store, &reference_index, thread_id).await?;
     ensure_no_external_references(&reference_index, std::slice::from_ref(&thread_rollouts))?;
     if let Some(cleanup) = &store.thread_data_cleanup {
         cleanup(vec![thread_id]).await?;
@@ -143,11 +181,11 @@ pub(super) async fn delete_threads(
 
     let mut writer_guards = store.acquire_writer_locks(&lock_thread_ids).await?;
     let reference_index = scan_reference_index(store).await?;
-    let thread_rollouts = thread_ids
-        .iter()
-        .map(|thread_id| ThreadRollouts::from_index(&reference_index, *thread_id))
-        .collect::<Vec<_>>();
     check_attached_children(&reference_index, &lock_thread_ids)?;
+    let mut thread_rollouts = Vec::with_capacity(thread_ids.len());
+    for &thread_id in &thread_ids {
+        thread_rollouts.push(ThreadRollouts::discover(store, &reference_index, thread_id).await?);
+    }
     ensure_no_external_references(&reference_index, thread_rollouts.as_slice())?;
     if let Some(cleanup) = &store.thread_data_cleanup {
         cleanup(thread_ids.clone()).await?;
@@ -230,43 +268,11 @@ fn referenced_thread_error(thread_id: codex_protocol::ThreadId) -> ThreadStoreEr
 
 async fn delete_thread_after_reference_check(
     store: &LocalThreadStore,
-    mut thread_rollouts: ThreadRollouts,
+    thread_rollouts: ThreadRollouts,
     writer_guards: &mut Vec<super::WriterLockGuard>,
 ) -> ThreadStoreResult<()> {
     let thread_id = thread_rollouts.thread_id;
-    let thread_id_str = thread_id.to_string();
-    let state_db_ctx = store.state_db().await;
-    match find_thread_path_by_id_str(
-        store.config.codex_home.as_path(),
-        thread_id_str.as_str(),
-        state_db_ctx.as_deref(),
-    )
-    .await
-    {
-        Ok(Some(path)) => thread_rollouts.add_path(path),
-        Ok(None) => {}
-        Err(err) => {
-            return Err(ThreadStoreError::InvalidRequest {
-                message: format!("failed to locate thread id {thread_id}: {err}"),
-            });
-        }
-    }
-    match find_archived_thread_path_by_id_str(
-        store.config.codex_home.as_path(),
-        thread_id_str.as_str(),
-        state_db_ctx.as_deref(),
-    )
-    .await
-    {
-        Ok(Some(path)) => thread_rollouts.add_path(path),
-        Ok(None) => {}
-        Err(err) => {
-            return Err(ThreadStoreError::InvalidRequest {
-                message: format!("failed to locate archived thread id {thread_id}: {err}"),
-            });
-        }
-    }
-    thread_rollouts.rollout_ids.insert(thread_id);
+    let found_rollout = !thread_rollouts.rollout_ids.is_empty();
     for rollout_id in thread_rollouts.rollout_ids {
         super::thread_history::delete_thread(store, rollout_id).await?;
     }
@@ -283,9 +289,8 @@ async fn delete_thread_after_reference_check(
                 message: format!("failed to stop thread writer before deletion: {err}"),
             })?;
     }
-    let found_rollout_path = !thread_rollouts.paths.is_empty();
     for rollout_path in thread_rollouts.paths {
-        delete_rollout_file(store, rollout_path.as_path())?;
+        delete_rollout_file(store, thread_id, rollout_path.as_path())?;
     }
     remove_thread_name_entries(store.config.codex_home.as_path(), thread_id)
         .await
@@ -293,51 +298,91 @@ async fn delete_thread_after_reference_check(
             message: format!("failed to delete thread name index entries for {thread_id}: {err}"),
         })?;
 
-    if !found_rollout_path {
+    if !found_rollout {
         return Err(ThreadStoreError::ThreadNotFound { thread_id });
     }
 
     Ok(())
 }
 
+// Merge-safety anchor: delete physical parts only beneath a validated owned branch. Remove the
+// birth files last so a failed part cleanup remains discoverable on retry.
 pub(super) fn delete_rollout_file(
     store: &LocalThreadStore,
+    thread_id: ThreadId,
     rollout_path: &Path,
 ) -> ThreadStoreResult<bool> {
-    let plain_path = codex_rollout::plain_rollout_path(rollout_path);
-    let compressed_path = plain_path.with_extension("jsonl.zst");
-    let deleted_plain = delete_rollout_path(store, plain_path.as_path())?;
-    let deleted_compressed = delete_rollout_path(store, compressed_path.as_path())?;
-    Ok(deleted_plain || deleted_compressed)
+    let home = &store.config.codex_home;
+    let plain = codex_rollout::plain_rollout_path(rollout_path);
+    let compressed = plain.with_extension("jsonl.zst");
+    let io_error = |err: std::io::Error| ThreadStoreError::Internal {
+        message: format!("failed to delete rollout {}: {err}", rollout_path.display()),
+    };
+    let anchor = if plain.try_exists().map_err(io_error)? {
+        &plain
+    } else if compressed.try_exists().map_err(io_error)? {
+        &compressed
+    } else {
+        return Ok(false);
+    };
+    let branch = managed_rollout_branch(home, collection(home, anchor), thread_id, anchor)?;
+    delete_parts(&branch.join("parts")).map_err(io_error)?;
+    for path in [compressed, plain] {
+        remove_if_present(&path).map_err(io_error)?;
+    }
+    remove_empty_dir(&branch).map_err(io_error)?;
+    Ok(true)
 }
 
-fn delete_rollout_path(store: &LocalThreadStore, rollout_path: &Path) -> ThreadStoreResult<bool> {
-    let canonical_rollout_path = scoped_rollout_path(
-        store.config.codex_home.join(SESSIONS_SUBDIR),
-        rollout_path,
-        "sessions",
-    )
-    .or_else(|_| {
-        scoped_rollout_path(
-            store.config.codex_home.join(ARCHIVED_SESSIONS_SUBDIR),
-            rollout_path,
-            "archived sessions",
-        )
-    })
-    .or_else(|err| match rollout_path.try_exists() {
-        Ok(false) => Ok(rollout_path.to_path_buf()),
-        Ok(true) | Err(_) => Err(err),
-    })?;
-    validated_rollout_file_name(&canonical_rollout_path, rollout_path)?;
-    match std::fs::remove_file(&canonical_rollout_path) {
-        Ok(()) => Ok(true),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(ThreadStoreError::Internal {
-            message: format!(
-                "failed to delete rollout file `{}`: {err}",
-                canonical_rollout_path.display()
-            ),
-        }),
+fn delete_parts(parts: &Path) -> std::io::Result<()> {
+    match parts.symlink_metadata() {
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+        Ok(meta) if !meta.is_dir() => {
+            return Err(std::io::Error::other("invalid rollout parts directory"));
+        }
+        Ok(_) => {}
+    }
+    for entry in parts.read_dir()? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let numbered_part = [".jsonl", ".jsonl.zst", ".start.json"]
+            .into_iter()
+            .any(|suffix| {
+                name.strip_suffix(suffix).is_some_and(|number| {
+                    number
+                        .parse::<u64>()
+                        .is_ok_and(|n| n > 0 && n.to_string() == number)
+                })
+            });
+        if name == "head.json" || numbered_part {
+            remove_if_present(&entry.path())?;
+        }
+    }
+    remove_empty_dir(parts)
+}
+
+fn remove_if_present(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        result => result,
+    }
+}
+
+fn remove_empty_dir(path: &Path) -> std::io::Result<()> {
+    match std::fs::remove_dir(path) {
+        Err(err)
+            if matches!(
+                err.kind(),
+                ErrorKind::NotFound | ErrorKind::DirectoryNotEmpty
+            ) =>
+        {
+            Ok(())
+        }
+        result => result,
     }
 }
 
@@ -362,6 +407,8 @@ mod tests {
     use crate::local::test_support::write_session_file;
     use crate::local::test_support::write_session_file_with;
     use crate::local::test_support::write_session_file_with_history_mode;
+    use crate::local::thread_history::projection_state;
+    use crate::local::thread_history_materialization::materialize_to_sqlite;
 
     #[tokio::test]
     async fn delete_thread_removes_active_and_archived_rollouts() {
@@ -372,6 +419,23 @@ mod tests {
                 .expect("session file");
         let compressed_path = active_path.with_extension("jsonl.zst");
         std::fs::write(&compressed_path, b"compressed sibling").expect("compressed sibling");
+        let parts = active_path.with_file_name("parts");
+        std::fs::create_dir(&parts).expect("parts");
+        let birth_size = active_path.metadata().expect("birth metadata").len();
+        for (number, name) in [(1_u64, "1.start.json"), (2, "head.json")] {
+            let start = serde_json::json!({
+                "number": number,
+                "byte_start": birth_size + 3 * (number - 1),
+                "line_start": number + 1,
+                "window_id": format!("window-{number}"),
+            });
+            std::fs::write(parts.join(name), start.to_string()).expect("part metadata");
+        }
+        let sealed = zstd::encode_all(&b"{}\n"[..], 1).expect("compress part");
+        std::fs::write(parts.join("1.jsonl.zst"), sealed).expect("sealed part");
+        std::fs::write(parts.join("2.jsonl"), b"{}\n").expect("active part");
+        let unrelated = active_path.with_file_name("notes.txt");
+        std::fs::write(&unrelated, b"notes").expect("unrelated file");
         let cases = [
             (Uuid::from_u128(301), active_path),
             (
@@ -395,6 +459,8 @@ mod tests {
             assert!(!path.exists());
         }
         assert!(!compressed_path.exists());
+        assert!(!parts.exists());
+        assert_eq!(std::fs::read(unrelated).expect("retained notes"), b"notes");
     }
 
     #[tokio::test]
@@ -411,11 +477,14 @@ mod tests {
             ThreadHistoryMode::Paginated,
         )
         .expect("source session file");
+        let child = Uuid::from_u128(304);
         let child_path = write_session_file_with(
             home.path(),
-            home.path().join(ARCHIVED_SESSIONS_SUBDIR),
+            home.path().join(format!(
+                "archived_sessions/2025/01/03/{child}/{child}/{child}"
+            )),
             "2025-01-03T12-00-01",
-            Uuid::from_u128(304),
+            child,
             "Archived user message",
             Some("test-provider"),
             ThreadHistoryMode::Paginated,
@@ -451,7 +520,14 @@ mod tests {
     #[tokio::test]
     async fn delete_thread_rejects_reference_to_reverted_rollout() {
         let home = TempDir::new().expect("temp dir");
-        let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+        let config = test_config(home.path());
+        let state_db = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("state database");
+        let store = LocalThreadStore::new(config, Some(state_db));
         let thread_uuid = Uuid::from_u128(320);
         let thread_id = ThreadId::from_string(&thread_uuid.to_string()).expect("thread id");
         let source_path = write_session_file_with_history_mode(
@@ -464,14 +540,16 @@ mod tests {
         let replacement_uuid = Uuid::from_u128(321);
         let replacement_rollout_id =
             ThreadId::from_string(&replacement_uuid.to_string()).expect("replacement rollout id");
-        let replacement_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-01",
-            replacement_uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("replacement session file");
-        set_thread_id(replacement_path.as_path(), thread_id);
+        let replacement_branch = source_path
+            .ancestors()
+            .nth(2)
+            .expect("thread")
+            .join(replacement_uuid.to_string());
+        std::fs::create_dir(&replacement_branch).expect("replacement branch");
+        let replacement_path = replacement_branch.join(format!(
+            "rollout-2025-01-03T12-00-01-{thread_id}_{replacement_uuid}.jsonl"
+        ));
+        std::fs::copy(&source_path, &replacement_path).expect("replacement metadata");
         set_history_base(
             replacement_path.as_path(),
             HistoryPosition {
@@ -493,7 +571,7 @@ mod tests {
             child_path.as_path(),
             HistoryPosition {
                 thread_id: replacement_rollout_id,
-                end_ordinal_exclusive: 1,
+                end_ordinal_exclusive: 2,
                 end_byte_offset: std::fs::metadata(replacement_path.as_path())
                     .expect("replacement rollout metadata")
                     .len(),
@@ -513,6 +591,57 @@ mod tests {
         );
         assert!(source_path.exists());
         assert!(replacement_path.exists());
+
+        // Deletion must still protect a referenced projection after both birth files vanish.
+        materialize_to_sqlite(&store, replacement_rollout_id, &replacement_path)
+            .await
+            .expect("project the replacement");
+        std::fs::remove_file(&replacement_path).expect("remove replacement outside store");
+        std::fs::remove_file(&source_path).expect("remove original outside store");
+        let wrong_owner = store
+            .delete_thread(DeleteThreadParams {
+                thread_id: replacement_rollout_id,
+            })
+            .await
+            .expect_err("a source UUID is not its logical owner");
+        assert!(matches!(
+            wrong_owner,
+            ThreadStoreError::ThreadNotFound { .. }
+        ));
+        let blocked = store
+            .delete_thread(DeleteThreadParams { thread_id })
+            .await
+            .expect_err("missing source is still referenced");
+        assert_eq!(blocked, referenced_thread_error(thread_id));
+        let blocked = store
+            .delete_threads(DeleteThreadsParams {
+                thread_ids: vec![thread_id],
+            })
+            .await
+            .expect_err("batch also checks projected replacement ownership");
+        assert_eq!(blocked, referenced_thread_error(thread_id));
+        assert!(
+            projection_state(&store, replacement_rollout_id)
+                .await
+                .expect("projection")
+                .is_some()
+        );
+        store
+            .delete_thread(DeleteThreadParams {
+                thread_id: ThreadId::from_u128(322),
+            })
+            .await
+            .expect("remove referencing child");
+        store
+            .delete_thread(DeleteThreadParams { thread_id })
+            .await
+            .expect("remove owned projection");
+        assert!(
+            projection_state(&store, replacement_rollout_id)
+                .await
+                .expect("projection")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -524,11 +653,10 @@ mod tests {
             ThreadId::from_string(&source_uuid.to_string()).expect("valid source thread id");
         let source_path = write_session_file(home.path(), "2025-01-03T12-00-00", source_uuid)
             .expect("source session file");
-        let unreadable_path = source_path.with_file_name(format!(
-            "rollout-2025-01-03T12-00-01-{}.jsonl",
-            Uuid::from_u128(306)
-        ));
-        std::fs::write(unreadable_path, "{not json}\n").expect("unreadable rollout metadata");
+        let unreadable_path =
+            write_session_file(home.path(), "2025-01-03T12-00-01", Uuid::from_u128(306))
+                .expect("unrelated session file");
+        std::fs::write(&unreadable_path, "{not json}\n").expect("unreadable rollout metadata");
 
         store
             .delete_thread(DeleteThreadParams {
@@ -538,6 +666,7 @@ mod tests {
             .expect("unreadable metadata should not block delete");
 
         assert!(!source_path.exists());
+        assert!(unreadable_path.exists());
     }
 
     #[tokio::test]
@@ -687,7 +816,10 @@ mod tests {
             write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
         std::fs::remove_file(&path).expect("remove session file");
 
-        assert!(!delete_rollout_file(&store, path.as_path()).expect("delete rollout"));
+        assert!(
+            !delete_rollout_file(&store, ThreadId::from_u128(uuid.as_u128()), path.as_path())
+                .expect("delete rollout")
+        );
     }
 
     #[tokio::test]
@@ -895,21 +1027,9 @@ SELECT
                 .expect("session metadata"),
         )
         .expect("parse session metadata");
+        session_meta["ordinal"] = serde_json::json!(history_base.end_ordinal_exclusive);
         session_meta["payload"]["history_base"] =
             serde_json::to_value(history_base).expect("serialize history base");
-        std::fs::write(path, format!("{session_meta}\n")).expect("write session file");
-    }
-
-    fn set_thread_id(path: &Path, thread_id: ThreadId) {
-        let mut session_meta: serde_json::Value = serde_json::from_str(
-            std::fs::read_to_string(path)
-                .expect("read session file")
-                .lines()
-                .next()
-                .expect("session metadata"),
-        )
-        .expect("parse session metadata");
-        session_meta["payload"]["id"] = serde_json::to_value(thread_id).expect("thread id");
         std::fs::write(path, format!("{session_meta}\n")).expect("write session file");
     }
 }
