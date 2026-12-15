@@ -1045,6 +1045,29 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut app_server =
         crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
+    // Poll the replay and startup scenarios separately: their debug poll frames
+    // cannot share the test thread's stack during a full event dispatch.
+    boxed_future!(check_side_return_with_buffered_input(
+        &mut tui,
+        &mut app_server
+    ))
+    .await?;
+    boxed_future!(check_startup_and_reconnect_input(
+        app,
+        app_event_rx,
+        tui,
+        app_server
+    ))
+    .await
+}
+
+#[cfg(unix)]
+async fn check_startup_and_reconnect_input(
+    mut app: Box<App>,
+    mut app_event_rx: UnboundedReceiver<AppEvent>,
+    mut tui: crate::tui::Tui,
+    mut app_server: AppServerSession,
+) -> Result<()> {
     boxed_future!(check_last_question_expiring_before_drain_retry(
         &mut tui,
         &mut app_server
@@ -1355,12 +1378,6 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
             ..
         } if id == "delayed"
     )));
-
-    boxed_future!(check_side_return_with_buffered_input(
-        &mut tui,
-        &mut app_server
-    ))
-    .await?;
 
     // Overview can open before the first real input, and survives a server reconnect.
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;

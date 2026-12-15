@@ -74,6 +74,9 @@ pub(super) async fn spawn_command_under_sandbox(
         .map_err(|err| io::Error::other(err.to_string()))?;
     child.current_dir(native_cwd);
     child.env_clear();
+    // The unpackaged Linux test binary must find the system Bubblewrap launcher.
+    #[cfg(target_os = "linux")]
+    child.env("PATH", std::env::var_os("PATH").expect("test process PATH"));
     child.envs(exec_request.env);
 
     match stdio_policy {
@@ -93,74 +96,39 @@ pub(super) async fn spawn_command_under_sandbox(
 }
 
 #[cfg(target_os = "linux")]
-/// Determines whether Linux sandbox tests can run on this host.
-///
-/// These tests require an enforceable filesystem sandbox. We run a tiny command
-/// under the production Landlock path and skip when enforcement is unavailable
-/// (for example on kernels or container profiles where Landlock is not
-/// enforced).
-pub(super) async fn linux_sandbox_test_env() -> Option<HashMap<String, String>> {
-    let command_cwd = AbsolutePathBuf::current_dir().ok()?;
-    let sandbox_cwd = command_cwd.clone();
-    let permission_profile = PermissionProfile::read_only();
-
-    if can_apply_linux_sandbox_policy(
-        &permission_profile,
-        &command_cwd,
-        &sandbox_cwd,
+async fn linux_sandbox_available() -> bool {
+    let cwd = AbsolutePathBuf::current_dir().expect("test working directory");
+    let output = spawn_command_under_sandbox(
+        vec!["/usr/bin/true".to_string()],
+        cwd.clone(),
+        &PermissionProfile::read_only(),
+        &cwd,
+        StdioPolicy::RedirectForShellTool,
         HashMap::new(),
     )
     .await
-    {
-        return Some(HashMap::new());
+    .expect("start sandbox probe")
+    .wait_with_output()
+    .await
+    .expect("wait for sandbox probe");
+    if output.status.success() {
+        return true;
     }
-
-    eprintln!("Skipping test: Landlock is not enforceable on this host.");
-    None
-}
-
-#[cfg(target_os = "linux")]
-/// Returns whether a minimal command can run successfully with the requested
-/// Linux sandbox policy applied.
-///
-/// This is used as a capability probe so sandbox behavior tests only run when
-/// Landlock enforcement is actually active.
-async fn can_apply_linux_sandbox_policy(
-    permission_profile: &PermissionProfile,
-    command_cwd: &AbsolutePathBuf,
-    sandbox_cwd: &AbsolutePathBuf,
-    env: HashMap<String, String>,
-) -> bool {
-    let spawn_result = spawn_command_under_sandbox(
-        vec!["/usr/bin/true".to_string()],
-        command_cwd.clone(),
-        permission_profile,
-        sandbox_cwd,
-        StdioPolicy::RedirectForShellTool,
-        env,
-    )
-    .await;
-    let Ok(mut child) = spawn_result else {
-        return false;
-    };
-    child
-        .wait()
-        .await
-        .map(|status| status.success())
-        .unwrap_or(false)
+    assert!(
+        output.status.code().is_some(),
+        "sandbox probe crashed: {output:?}"
+    );
+    eprintln!("Skipping test: Linux sandbox probe failed: {output:?}");
+    false
 }
 
 #[tokio::test]
 async fn python_multiprocessing_lock_works_under_sandbox() {
     core_test_support::skip_if_sandbox!();
     #[cfg(target_os = "linux")]
-    let sandbox_env = match linux_sandbox_test_env().await {
-        Some(env) => env,
-        // Skip on Linux hosts where Landlock cannot actually be enforced.
-        None => return,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let sandbox_env = HashMap::new();
+    if !linux_sandbox_available().await {
+        return;
+    }
     #[cfg(target_os = "macos")]
     let writable_roots = Vec::<AbsolutePathBuf>::new();
 
@@ -204,7 +172,7 @@ if __name__ == '__main__':
         &permission_profile,
         &sandbox_cwd,
         StdioPolicy::Inherit,
-        sandbox_env,
+        HashMap::new(),
     )
     .await
     .expect("should be able to spawn python under sandbox");
@@ -217,12 +185,9 @@ if __name__ == '__main__':
 async fn python_getpwuid_works_under_sandbox() {
     core_test_support::skip_if_sandbox!();
     #[cfg(target_os = "linux")]
-    let sandbox_env = match linux_sandbox_test_env().await {
-        Some(env) => env,
-        None => return,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let sandbox_env = HashMap::new();
+    if !linux_sandbox_available().await {
+        return;
+    }
 
     if std::process::Command::new("python3")
         .arg("--version")
@@ -247,7 +212,7 @@ async fn python_getpwuid_works_under_sandbox() {
         &permission_profile,
         &sandbox_cwd,
         StdioPolicy::RedirectForShellTool,
-        sandbox_env,
+        HashMap::new(),
     )
     .await
     .expect("should be able to spawn python under sandbox");
@@ -263,12 +228,9 @@ async fn python_getpwuid_works_under_sandbox() {
 async fn sandbox_distinguishes_command_and_policy_cwds() {
     core_test_support::skip_if_sandbox!();
     #[cfg(target_os = "linux")]
-    let sandbox_env = match linux_sandbox_test_env().await {
-        Some(env) => env,
-        None => return,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let sandbox_env = HashMap::new();
+    if !linux_sandbox_available().await {
+        return;
+    }
     let temp = tempfile::tempdir().expect("should be able to create temp dir");
     let sandbox_root = temp.path().join("sandbox");
     let command_root = temp.path().join("command").abs();
@@ -303,7 +265,7 @@ async fn sandbox_distinguishes_command_and_policy_cwds() {
         &permission_profile,
         &canonical_sandbox_root,
         StdioPolicy::Inherit,
-        sandbox_env.clone(),
+        HashMap::new(),
     )
     .await
     .expect("should spawn command writing to forbidden path");
@@ -334,7 +296,7 @@ async fn sandbox_distinguishes_command_and_policy_cwds() {
         &permission_profile,
         &canonical_sandbox_root,
         StdioPolicy::Inherit,
-        sandbox_env,
+        HashMap::new(),
     )
     .await
     .expect("should spawn command writing to sandbox root");
@@ -354,12 +316,9 @@ async fn sandbox_distinguishes_command_and_policy_cwds() {
 async fn sandbox_blocks_first_time_dot_codex_creation() {
     core_test_support::skip_if_sandbox!();
     #[cfg(target_os = "linux")]
-    let sandbox_env = match linux_sandbox_test_env().await {
-        Some(env) => env,
-        None => return,
-    };
-    #[cfg(not(target_os = "linux"))]
-    let sandbox_env = HashMap::new();
+    if !linux_sandbox_available().await {
+        return;
+    }
 
     let temp = tempfile::tempdir().expect("should be able to create temp dir");
     let repo_root = temp.path().join("repo").abs();
@@ -384,7 +343,7 @@ async fn sandbox_blocks_first_time_dot_codex_creation() {
         &permission_profile,
         &repo_root,
         StdioPolicy::RedirectForShellTool,
-        sandbox_env,
+        HashMap::new(),
     )
     .await
     .expect("should spawn command creating .codex");
