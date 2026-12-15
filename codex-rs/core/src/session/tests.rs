@@ -13624,9 +13624,11 @@ async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
                 None
             );
         } else {
-            assert!(
-                matches!(result, Err(CodexErr::Fatal(message)) if message.contains("Session persistence is disabled"))
-            );
+            let error = result.expect_err("a persistent turn requires a writer");
+            assert!(matches!(
+                error.details(),
+                CodexErrorDetails::Fatal(message) if message.contains("Session persistence is disabled")
+            ));
             assert_eq!(session.state.lock().await.post_compact_recovery, pending);
         }
     }
