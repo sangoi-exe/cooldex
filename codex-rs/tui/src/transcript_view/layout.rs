@@ -28,6 +28,8 @@ fn activity_layout(cell: &dyn HistoryCell, width: u16, expanded: bool) -> TextLa
         (true, Some(ActivityDisclosure::OutputLines(_))) => "− Show less".to_owned(),
         (true, Some(ActivityDisclosure::Generic) | None) => "− Hide details".to_owned(),
         (false, Some(ActivityDisclosure::OutputLines(count))) => {
+            // Merge-safety anchor: only the focused footer knows the details binding.
+            // The transcript shortcut can close this pager instead of expanding output.
             let noun = if count == 1 { "line" } else { "lines" };
             format!("+ {count} {noun}")
         }

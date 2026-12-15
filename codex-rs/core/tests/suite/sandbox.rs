@@ -146,8 +146,11 @@ async fn python_multiprocessing_lock_works_under_sandbox() {
         /*exclude_slash_tmp*/ true,
     );
 
-    let python_code = r#"import multiprocessing
-from multiprocessing import Lock, Process
+    // Spawn and forkserver import the worker from the main script. With python -c
+    // the child cannot locate f and exits before it ever tries to acquire the lock.
+    let temp = tempfile::tempdir().expect("create multiprocessing fixture directory");
+    let script = temp.path().join("lock_worker.py");
+    let python_code = r#"from multiprocessing import Lock, Process
 
 def f(lock):
     with lock:
@@ -160,14 +163,16 @@ if __name__ == '__main__':
     p.join()
     raise SystemExit(p.exitcode)
 "#;
+    tokio::fs::write(&script, python_code)
+        .await
+        .expect("write multiprocessing fixture");
 
     let command_cwd = AbsolutePathBuf::current_dir().expect("should be able to get current dir");
     let sandbox_cwd = command_cwd.clone();
     let mut child = spawn_command_under_sandbox(
         vec![
             "python3".to_string(),
-            "-c".to_string(),
-            python_code.to_string(),
+            script.to_str().expect("UTF-8 test path").to_string(),
         ],
         command_cwd,
         &permission_profile,

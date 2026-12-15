@@ -486,6 +486,11 @@ impl TranscriptOverlay {
         if key.kind == KeyEventKind::Release {
             return None;
         }
+        // Merge-safety anchor: the active transcript action wins over the pager's
+        // independent defaults, including Find in a newly opened preview.
+        if self.view.owns_activity_key(key) {
+            return self.view.handle_key(key, &self.cells);
+        }
         if !self.view.is_search_editing()
             && !self.view.is_select_mode()
             && (!self.view.has_active_interaction() || !self.owns_interaction_key(key))

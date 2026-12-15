@@ -2181,6 +2181,8 @@ impl App {
             None
         };
         let had_active_modal = self.chat_widget.has_active_modal();
+        // Merge-safety anchor: a selected request can reach the active channel after
+        // the last reset. Protect its installed recipient even when startup is over.
         let replayed_on_selection = matches!(
             &event,
             ThreadBufferedEvent::Request(request)

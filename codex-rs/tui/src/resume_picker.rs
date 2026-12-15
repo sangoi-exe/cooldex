@@ -6023,11 +6023,21 @@ mod tests {
 
     #[tokio::test]
     async fn loaded_preview_routes_activity_chords_and_keeps_the_selected_session() {
+        let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        for (binding, focus) in [
+            ("ctrl-x t", vec![prefix, KeyCode::Char('t').into()]),
+            ("f3", vec![KeyCode::F(3).into()]),
+        ] {
+            check_preview_activity(binding, focus, prefix).await;
+        }
+    }
+
+    async fn check_preview_activity(binding: &str, focus: Vec<KeyEvent>, prefix: KeyEvent) {
         let (mut state, _) = local_db_first_state();
         state.keymap = RuntimeKeymap::from_config(
-            &toml::from_str(
-                "[global]\nfocus_activity = 'ctrl-x t'\n[list]\naccept = 'ctrl-x enter'",
-            )
+            &toml::from_str(&format!(
+                "[global]\nfocus_activity = '{binding}'\n[list]\naccept = 'ctrl-x enter'"
+            ))
             .unwrap(),
         )
         .unwrap();
@@ -6058,12 +6068,12 @@ mod tests {
         state
             .handle_overlay_event(&mut tui, TuiEvent::Draw)
             .unwrap();
-        let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
-        for (completion, expanded) in [(KeyCode::Char('t'), false), (KeyCode::Enter, true)] {
-            assert_eq!(state.route_key_chord(prefix), None);
-            let key = state
-                .route_key_chord(completion.into())
-                .expect("activity chord");
+        for (keys, expanded) in [(focus, false), (vec![prefix, KeyCode::Enter.into()], true)] {
+            let (last, leading) = keys.split_last().unwrap();
+            for stroke in leading {
+                assert_eq!(state.route_key_chord(*stroke), None);
+            }
+            let key = state.route_key_chord(*last).expect("activity binding");
             state
                 .handle_overlay_event(&mut tui, TuiEvent::Key(key))
                 .unwrap();

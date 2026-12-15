@@ -7,6 +7,8 @@
 //! Wheel input accumulates fractional rows and discards the remainder when direction reverses.
 
 use crate::key_hint::KeyBindingListExt;
+use crate::keymap::KeymapContext;
+use crate::keymap::chord_stroke_matches;
 use crossterm::event::KeyCode;
 use crossterm::event::KeyEvent;
 use crossterm::event::KeyEventKind;
@@ -145,7 +147,15 @@ impl TranscriptView {
         true
     }
 
-    /// Keep selection and Find control keys ahead of configurable chord prefixes.
+    /// A resolved activity action belongs to the view even before the list has focus.
+    pub(crate) fn owns_activity_key(&self, key: KeyEvent) -> bool {
+        let keymap = &self.disclosure.keymap;
+        self.can_focus_activity()
+            && (keymap.app.focus_activity.is_pressed(key)
+                || (self.is_activity_focused() && keymap.list.action_for(key).is_some()))
+    }
+
+    /// Keep fixed gestures, selection and active search editing ahead of configurable chords.
     pub(crate) fn owns_interaction_key(&self, key: KeyEvent, chord_pending: bool) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -171,12 +181,28 @@ impl TranscriptView {
                 || (modifiers == KeyModifiers::NONE
                     && matches!(code, KeyCode::PageUp | KeyCode::PageDown));
         }
-        // Focused chords precede passive Find even when a completion is itself a list key.
-        if self.is_activity_focused() && !self.is_search_editing() {
-            if chord_pending {
+        // Merge-safety anchor: passive Find must yield both strokes of an eligible
+        // activity chord. Only a focused activity admits List bindings.
+        if self.can_focus_activity() {
+            if chord_pending
+                || self
+                    .disclosure
+                    .keymap
+                    .chords
+                    .bindings
+                    .iter()
+                    .any(|binding| {
+                        let active = match (binding.action.context, binding.action.action) {
+                            (KeymapContext::Global, "focus_activity") => true,
+                            (KeymapContext::List, _) => self.is_activity_focused(),
+                            _ => false,
+                        };
+                        active && chord_stroke_matches(binding.chord.prefix, key)
+                    })
+            {
                 return false;
             }
-            if self.disclosure.keymap.list.action_for(key).is_some() {
+            if self.owns_activity_key(key) {
                 return true;
             }
         }

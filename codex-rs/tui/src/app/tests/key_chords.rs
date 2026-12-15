@@ -1724,6 +1724,11 @@ async fn focused_activity_bindings_precede_passive_find_and_keep_the_match() -> 
             "⌃x enter details",
             vec![ctrl('x'), KeyCode::Enter.into()],
         ),
+        (
+            "enter j",
+            "enter j details",
+            vec![KeyCode::Enter.into(), KeyCode::Char('j').into()],
+        ),
         ("f3", "f3 details", vec![KeyCode::F(3).into()]),
     ] {
         let config: TuiKeymap = toml::from_str(&format!(
