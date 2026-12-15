@@ -22,6 +22,7 @@ use crate::CreateThreadParams;
 use crate::ResumeThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
+use crate::store::AppendKind;
 use crate::types::canonical_history_mode_from_rollout_items;
 
 const ROLLOUT_SIZE_BYTES_METRIC: &str = "codex.rollout.size_bytes";
@@ -181,11 +182,12 @@ pub(super) async fn resume_thread(
 pub(super) async fn append_items(
     store: &LocalThreadStore,
     params: AppendThreadItemsParams,
+    kind: AppendKind,
 ) -> ThreadStoreResult<Option<AppendThreadItemsResult>> {
     write_and_project(
         store,
         params.thread_id,
-        RolloutWriteOp::AppendItems(params.items),
+        RolloutWriteOp::AppendItems(params.items, kind),
     )
     .await
 }
@@ -375,7 +377,7 @@ fn thread_store_io_error(err: std::io::Error) -> ThreadStoreError {
 }
 
 /// The rollout writer has three distinct lifecycle moments:
-/// - `AppendItems` is normal turn/event persistence and adds new rollout records.
+/// - `AppendItems` adds records to the current part or installs a checkpoint in a new part.
 /// - `Persist` makes the thread durable before any turn items exist; locally this can write the
 ///   initial `SessionMeta`.
 /// - `Flush` writes any rollout records already queued in the recorder and ensures they are
@@ -384,7 +386,7 @@ fn thread_store_io_error(err: std::io::Error) -> ThreadStoreError {
 /// Each can advance the rollout JSONL file on disk, so we need to make sure we materialize the
 /// new data into the SQLite history tables (turns and items) as necessary.
 enum RolloutWriteOp {
-    AppendItems(Vec<RolloutItem>),
+    AppendItems(Vec<RolloutItem>, AppendKind),
     Persist,
     Flush,
 }
@@ -431,7 +433,7 @@ async fn write_and_project(
     let sync_rollout_path = matches!(&write_op, RolloutWriteOp::Persist | RolloutWriteOp::Flush);
     // Merge-safety anchor: the native acknowledgment orders filtered inputs around the actual persisted spans, including prior queued writes.
     let (receipt, should_project) = match write_op {
-        RolloutWriteOp::AppendItems(items) => {
+        RolloutWriteOp::AppendItems(items, kind) => {
             let mut persisted_items = Vec::with_capacity(items.len());
             let mut persisted_inputs = Vec::with_capacity(items.len());
             for item in items {
@@ -445,10 +447,17 @@ async fn write_and_project(
                     persisted_items.push(item);
                 }
             }
-            let acknowledged = recorder
-                .record_canonical_items_and_flush(&persisted_items)
-                .await
-                .map_err(thread_store_io_error)?;
+            let acknowledged = match kind {
+                AppendKind::Ordinary => {
+                    recorder
+                        .record_canonical_items_and_flush(&persisted_items)
+                        .await
+                }
+                AppendKind::InstallCompaction => {
+                    recorder.install_compaction(&persisted_items).await
+                }
+            }
+            .map_err(thread_store_io_error)?;
             let mut byte_frontier = acknowledged
                 .records
                 .first()

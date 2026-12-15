@@ -38,6 +38,9 @@ use std::time::Duration;
 use tempfile::TempDir;
 use uuid::Uuid;
 
+#[path = "recorder/rotation_tests.rs"]
+mod rotation;
+
 fn test_config(codex_home: &Path) -> RolloutConfig {
     RolloutConfig {
         codex_home: codex_home.to_path_buf(),
@@ -172,8 +175,8 @@ fn append_repair_terminates_nonempty_rollout_tail() -> std::io::Result<()> {
     let home = TempDir::new().expect("temp dir");
     let rollout_path = home.path().join("rollout.jsonl");
     fs::write(&rollout_path, b"{\"type\":\"event_msg\"}")?;
-    drop(open_log_file(&rollout_path)?);
-    drop(open_log_file(&rollout_path)?);
+    drop(open_log_file(&rollout_path, false)?);
+    drop(open_log_file(&rollout_path, false)?);
 
     assert_eq!(fs::read(&rollout_path)?, b"{\"type\":\"event_msg\"}\n");
     Ok(())
@@ -190,7 +193,7 @@ async fn opening_existing_rollout_preserves_modified_time() -> std::io::Result<(
         .open(&rollout_path)?
         .set_times(std::fs::FileTimes::new().set_modified(modified))?;
 
-    drop(open_log_file(&rollout_path)?);
+    drop(open_log_file(&rollout_path, false)?);
     assert_eq!(fs::metadata(&rollout_path)?.modified()?, modified);
 
     drop(open_rollout_for_append(&rollout_path, /*writer_lock*/ None).await?);
@@ -214,7 +217,7 @@ fn open_log_file_materializes_rollout_when_acl_denies_timestamp_changes() -> any
         .output()?;
     assert!(acl.status.success(), "{acl:?}");
 
-    let mut file = open_log_file(&rollout_path)?;
+    let mut file = open_log_file(&rollout_path, false)?;
     file.write_all(b"appended\n")?;
     drop(file);
 
@@ -1352,11 +1355,12 @@ async fn acknowledged_append_retains_successful_prefix_spans_across_writer_retry
     let rollout_path = home.path().join("rollout.jsonl");
     write_paginated_rollout(&rollout_path, ThreadId::new(), &[])?;
     let initial_bytes = fs::read(&rollout_path)?;
-    let (_, mut writer, ordinal_state) =
+    let (_, part, mut writer, ordinal_state) =
         open_rollout_for_append(&rollout_path, /*writer_lock*/ None).await?;
     writer.fail_after_successes = Some(2);
     let mut state = RolloutWriterState {
         writer: Some(writer),
+        part,
         deferred_creation: false,
         pending_items: Vec::new(),
         meta: None,
@@ -1420,6 +1424,7 @@ async fn writer_state_retries_write_error_before_reporting_flush_success() -> st
     File::create(&rollout_path)?;
     let read_only_file = std::fs::OpenOptions::new().read(true).open(&rollout_path)?;
     let mut state = RolloutWriterState {
+        part: Part::first(),
         writer: Some(JsonlWriter::new(
             tokio::fs::File::from_std(read_only_file),
             0,

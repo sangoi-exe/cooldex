@@ -27,50 +27,63 @@ pub(super) async fn create_thread(
         model_provider_id: params.metadata.model_provider.clone(),
         generate_memories: matches!(params.metadata.memory_mode, ThreadMemoryMode::Enabled),
     };
-    RolloutRecorder::new_with_writer_lock(
-        &config,
-        RolloutRecorderParams::new(
-            params.thread_id,
-            params.forked_from_id,
-            params.parent_thread_id,
-            params.source,
-            params.thread_source,
-            params.originator,
-            params.base_instructions,
-            params.dynamic_tools,
-        )
-        .with_creator(
-            params.creator_user_id,
-            params.creator_account_id,
-            /*account_scoped*/ true,
-        )
-        .with_session_id(params.session_id)
-        .with_attached_thread(params.attached_thread)
-        .with_selected_capability_roots(params.selected_capability_roots)
-        .with_runtime_workspace_roots(params.runtime_workspace_roots.map(|roots| {
-            roots
-                .into_iter()
-                .map(AbsolutePathBuf::into_path_buf)
-                .collect()
-        }))
-        .with_multi_agent_version(params.multi_agent_version)
-        // Merge-safety anchor: fresh thread creation writes an explicit binding, while rewriters
-        // retain any source metadata absence through the recorder's optional builder field.
-        .with_agent_usage_hint_binding(Some(params.agent_usage_hint_binding))
-        .with_history_mode(params.history_mode)
-        .with_history_base(params.history_base)
-        .with_forked_from_ordinal_exclusive(
-            params
-                .forked_from_id
-                .and(params.history_base)
-                .map(|base| base.end_ordinal_exclusive),
-        )
-        .with_subagent_history_start_ordinal(params.subagent_history_start_ordinal)
-        .with_initial_window_id(params.initial_window_id),
-        writer_lock,
+    let root_id = codex_protocol::ThreadId::from(params.session_id);
+    let mut recorder_params = RolloutRecorderParams::new(
+        params.thread_id,
+        params.forked_from_id,
+        params.parent_thread_id,
+        params.source,
+        params.thread_source,
+        params.originator,
+        params.base_instructions,
+        params.dynamic_tools,
     )
-    .await
-    .map_err(|err| ThreadStoreError::Internal {
-        message: format!("failed to initialize local thread recorder: {err}"),
-    })
+    .with_creator(
+        params.creator_user_id,
+        params.creator_account_id,
+        /*account_scoped*/ true,
+    )
+    .with_session_id(params.session_id)
+    .with_attached_thread(params.attached_thread)
+    .with_selected_capability_roots(params.selected_capability_roots)
+    .with_runtime_workspace_roots(params.runtime_workspace_roots.map(|roots| {
+        roots
+            .into_iter()
+            .map(AbsolutePathBuf::into_path_buf)
+            .collect()
+    }))
+    .with_multi_agent_version(params.multi_agent_version)
+    // Merge-safety anchor: fresh thread creation writes an explicit binding, while rewriters
+    // retain any source metadata absence through the recorder's optional builder field.
+    .with_agent_usage_hint_binding(Some(params.agent_usage_hint_binding))
+    .with_history_mode(params.history_mode)
+    .with_history_base(params.history_base)
+    .with_forked_from_ordinal_exclusive(
+        params
+            .forked_from_id
+            .and(params.history_base)
+            .map(|base| base.end_ordinal_exclusive),
+    )
+    .with_subagent_history_start_ordinal(params.subagent_history_start_ordinal)
+    .with_initial_window_id(params.initial_window_id);
+    if root_id != params.thread_id {
+        // Merge-safety anchor: even a deferred root has reserved its family's opening day.
+        let anchor = match store.live_rollout_path(root_id).await {
+            Ok(path) => path,
+            Err(ThreadStoreError::ThreadNotFound { .. }) => {
+                super::thread_rollout_resolver::resolve_current_including_archived(store, root_id)
+                    .await?
+                    .ok_or(ThreadStoreError::ThreadNotFound { thread_id: root_id })?
+                    .path
+            }
+            Err(err) => return Err(err),
+        };
+        let day = super::helpers::family_day(&anchor, root_id)?;
+        recorder_params = recorder_params.with_family_day(day);
+    }
+    RolloutRecorder::new_with_writer_lock(&config, recorder_params, writer_lock)
+        .await
+        .map_err(|err| ThreadStoreError::Internal {
+            message: format!("failed to initialize local thread recorder: {err}"),
+        })
 }

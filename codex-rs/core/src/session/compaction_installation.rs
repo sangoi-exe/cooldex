@@ -429,7 +429,7 @@ impl Session {
         let live_thread = self
             .live_thread_for_persistence("install compacted history")
             .map_err(|error| CodexErr::Fatal(error.to_string()))?;
-        if let Err(error) = live_thread.append_items_durably(&rollout_items).await {
+        if let Err(error) = live_thread.install_compaction(&rollout_items).await {
             let mut state = self.state.lock().await;
             state
                 .post_compact_recovery

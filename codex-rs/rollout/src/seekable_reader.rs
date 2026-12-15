@@ -13,6 +13,11 @@ use std::path::Path;
 use std::time::Duration;
 
 use crate::plain_rollout_path;
+use crate::segments::Part;
+
+mod segmented;
+
+use segmented::Segmented;
 
 enum RolloutReader {
     Plain(File),
@@ -41,6 +46,16 @@ impl RolloutReader {
     }
 }
 
+pub(crate) fn open_segmented_stream(path: &Path) -> io::Result<Option<impl Read + Send + use<>>> {
+    let anchor = plain_rollout_path(path);
+    let head = Part::head(&anchor)?;
+    if head.number == 0 {
+        return Ok(None);
+    }
+    let source = RolloutReader::open(&head.path(&anchor))?;
+    Segmented::stream(anchor, head, source).map(Some)
+}
+
 /// Reads at most `max_bytes` decoded rollout bytes without materializing the durable file.
 ///
 /// Returns `None` for nonregular files. This retains an open representation while reading, so
@@ -49,17 +64,16 @@ pub fn read_rollout_prefix(path: &Path, max_bytes: usize) -> io::Result<Option<V
     if std::fs::metadata(path).is_ok_and(|metadata| !metadata.is_file()) {
         return Ok(None);
     }
-    let source = RolloutReader::open(path)?;
+    let anchor = plain_rollout_path(path);
+    let head = Part::head(&anchor)?;
+    let source = RolloutReader::open(&head.path(&anchor))?;
     let file = match &source {
         RolloutReader::Plain(file) | RolloutReader::Compressed(file) => file,
     };
     if !file.metadata()?.is_file() {
         return Ok(None);
     }
-    let reader: Box<dyn Read> = match source {
-        RolloutReader::Plain(file) => Box::new(file),
-        RolloutReader::Compressed(file) => Box::new(zstd::stream::read::Decoder::new(file)?),
-    };
+    let reader = Segmented::stream(anchor, head, source)?;
     let mut bytes = Vec::new();
     reader.take(max_bytes as u64).read_to_end(&mut bytes)?;
     Ok(Some(bytes))
@@ -78,28 +92,32 @@ pub fn open_rollout_seekable_reader(
     if is_cancelled() {
         return Err(io::Error::other("rollout read cancelled"));
     }
-    let file = match RolloutReader::open(path)? {
-        RolloutReader::Plain(file) => file,
+    // Merge-safety anchor: retain the selected head and its open EOF, not a path that follows subsequent cuts.
+    let anchor = plain_rollout_path(path);
+    let head = Part::head(&anchor)?;
+    let source = RolloutReader::open(&head.path(&anchor))?;
+    Segmented::seekable(anchor, head, source, is_cancelled)
+}
+
+fn snapshot(source: RolloutReader, is_cancelled: &impl Fn() -> bool) -> io::Result<File> {
+    match source {
+        RolloutReader::Plain(file) => Ok(file),
         RolloutReader::Compressed(file) => {
             let mut decoded = tempfile::tempfile()?;
             // Empty and skippable frames can consume input without producing decoded bytes.
             let file = CancellableReader {
                 inner: file,
-                is_cancelled: &is_cancelled,
+                is_cancelled,
             };
             let mut reader = CancellableReader {
                 inner: zstd::stream::read::Decoder::new(file)?,
-                is_cancelled: &is_cancelled,
+                is_cancelled,
             };
             io::copy(&mut reader, &mut decoded)?;
             decoded.rewind()?;
-            decoded
+            Ok(decoded)
         }
-    };
-    Ok(CancellableReader {
-        inner: file,
-        is_cancelled,
-    })
+    }
 }
 
 struct CancellableReader<R, F> {
@@ -147,7 +165,11 @@ pub fn rollout_contains_prefix(
     if is_cancelled() {
         return Err(io::Error::other("rollout read cancelled"));
     }
-    match RolloutReader::open(path)? {
+    let anchor = plain_rollout_path(path);
+    let head = Part::head(&anchor)?;
+    let part = segmented::locate(&anchor, &head, end_byte_offset.saturating_sub(1))?;
+    let end_byte_offset = end_byte_offset - part.byte_start;
+    match RolloutReader::open(&part.path(&anchor))? {
         RolloutReader::Plain(file) => Ok(end_byte_offset <= file.metadata()?.len()),
         RolloutReader::Compressed(file) => {
             let mut file = CancellableReader {

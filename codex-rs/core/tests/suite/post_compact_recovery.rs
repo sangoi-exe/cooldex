@@ -102,7 +102,7 @@ fn test_rollout_path(test: &TestCodex) -> PathBuf {
 }
 
 fn read_rollout_items(path: &Path) -> Vec<RolloutItem> {
-    fs::read_to_string(path)
+    super::read_rollout(path)
         .expect("read rollout")
         .lines()
         .map(|line| codex_rollout::parse_rollout_line(line).expect("parse rollout line"))
@@ -216,7 +216,8 @@ fn assert_pending_marker_without_application(items: &[RolloutItem]) {
 
 fn block_post_compact_recovery_in_rollout(path: &Path) -> Result<()> {
     let mut compacted_count = 0;
-    let lines = fs::read_to_string(path)?
+    let path = codex_rollout::active_rollout_path(path)?;
+    let lines = fs::read_to_string(&path)?
         .lines()
         .map(|line| {
             let mut rollout_line: serde_json::Value = serde_json::from_str(line)?;
@@ -402,6 +403,7 @@ impl ThreadStore for GatedRecoveryProofStore {
     delegate_recovery_proof_store_methods! {
         fn create_thread(params: CreateThreadParams) -> ();
         fn resume_thread(params: ResumeThreadParams) -> Arc<Vec<RolloutItem>>;
+        fn install_compaction(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
         fn discard_thread(thread_id: ThreadId) -> ();
         fn load_history(params: LoadThreadHistoryParams) -> StoredThreadHistory;
         fn read_thread(params: ReadThreadParams) -> StoredThread;
@@ -1444,7 +1446,7 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
         Some(boundary_id.as_str())
     );
     assert_eq!(
-        fs::read_to_string(&rollout_path)?
+        super::read_rollout(&rollout_path)?
             .matches("Pending note")
             .count(),
         1,

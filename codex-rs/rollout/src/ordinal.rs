@@ -1,9 +1,5 @@
 use std::fs::File;
 use std::io;
-use std::io::BufRead;
-use std::io::BufReader;
-use std::io::Seek;
-use std::io::SeekFrom;
 use std::path::Path;
 
 use codex_protocol::protocol::HistoryPosition;
@@ -55,9 +51,9 @@ impl RolloutOrdinalState {
 pub(crate) fn ordinal_state_for_rollout(
     file: &mut File,
     path: &Path,
+    metadata: Option<(ThreadHistoryMode, Option<u64>)>,
 ) -> io::Result<RolloutOrdinalState> {
-    let Some((history_mode, subagent_history_start_ordinal)) = read_history_metadata(file, path)?
-    else {
+    let Some((history_mode, subagent_history_start_ordinal)) = metadata else {
         return Ok(RolloutOrdinalState::Legacy);
     };
     if matches!(history_mode, ThreadHistoryMode::Legacy) {
@@ -99,33 +95,35 @@ pub(crate) fn ordinal_state_for_rollout(
     })
 }
 
-fn read_history_metadata(
-    file: &mut File,
+// Merge-safety anchor: only the birth part carries the mode and inherited prefix; reverse scanning starts in the active part.
+pub(crate) async fn read_history_metadata(
     path: &Path,
 ) -> io::Result<Option<(ThreadHistoryMode, Option<u64>)>> {
-    file.seek(SeekFrom::Start(0))?;
-    let reader = BufReader::new(file);
-    for line in reader.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
-            continue;
-        }
-        let record = crate::parse_rollout_line(line.as_str()).map_err(|error| {
-            io::Error::other(format!(
-                "failed to parse first rollout record at {}: {error}",
-                path.display()
-            ))
-        })?;
-        let RolloutItem::SessionMeta(session_meta) = record.item else {
-            return Err(io::Error::other(format!(
-                "rollout at {} does not start with session metadata",
-                path.display()
+    let anchor = path.to_path_buf();
+    crate::compression::read_rollout_lines(path, move |lines| {
+        for line in lines {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let record = crate::parse_rollout_line(line.as_str()).map_err(|error| {
+                io::Error::other(format!(
+                    "failed to parse first rollout record at {}: {error}",
+                    anchor.display()
+                ))
+            })?;
+            let RolloutItem::SessionMeta(session_meta) = record.item else {
+                return Err(io::Error::other(format!(
+                    "rollout at {} does not start with session metadata",
+                    anchor.display()
+                )));
+            };
+            return Ok(Some((
+                session_meta.meta.history_mode,
+                session_meta.meta.subagent_history_start_ordinal,
             )));
-        };
-        return Ok(Some((
-            session_meta.meta.history_mode,
-            session_meta.meta.subagent_history_start_ordinal,
-        )));
-    }
-    Ok(None)
+        }
+        Ok(None)
+    })
+    .await
 }

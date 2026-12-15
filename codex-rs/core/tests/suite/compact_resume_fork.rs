@@ -82,7 +82,9 @@ fn response_message_contains_text(item: &ResponseItem, expected: &str) -> bool {
 }
 
 fn seed_first_checkpoint_harness_metadata(path: &Path, retained_text: &str) -> Result<()> {
-    let mut lines = std::fs::read_to_string(path)?
+    // Merge-safety anchor: only the active part holds this first installed checkpoint.
+    let path = codex_rollout::active_rollout_path(path)?;
+    let mut lines = std::fs::read_to_string(&path)?
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(codex_rollout::parse_rollout_line)
@@ -115,7 +117,7 @@ fn assert_latest_checkpoint_retains_harness_metadata(
     path: &Path,
     retained_text: &str,
 ) -> Result<()> {
-    let replacement_history = std::fs::read_to_string(path)?
+    let replacement_history = super::read_rollout(path)?
         .lines()
         .filter(|line| !line.trim().is_empty())
         .map(codex_rollout::parse_rollout_line)

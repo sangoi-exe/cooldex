@@ -83,6 +83,7 @@ impl ThreadStore for GatedChildMetadataStore {
     delegate_store_methods! {
         fn create_thread(params: CreateThreadParams) -> ();
         fn append_items(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
+        fn install_compaction(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
         fn flush_thread(thread_id: ThreadId) -> ();
         fn shutdown_thread(thread_id: ThreadId) -> ();
         fn discard_thread(thread_id: ThreadId) -> ();

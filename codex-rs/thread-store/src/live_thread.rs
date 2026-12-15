@@ -29,6 +29,7 @@ use crate::ThreadStoreFuture;
 use crate::ThreadStoreResult;
 use crate::ThreadStoreResumePreparation;
 use crate::UpdateThreadMetadataParams;
+use crate::store::AppendKind;
 use crate::thread_metadata_sync::ThreadMetadataSync;
 
 /// Handle for an active thread's persistence lifecycle.
@@ -174,7 +175,7 @@ impl LiveThread {
         );
         let live_thread = guard.acquire(Self::create(thread_store, params)).await?;
         live_thread
-            .persist_appended_items(inherited_model_context)
+            .persist_appended_items(inherited_model_context, AppendKind::Ordinary)
             .await?;
         Ok(live_thread)
     }
@@ -235,7 +236,9 @@ impl LiveThread {
         &self,
         raw_items: &[RolloutItem],
     ) -> ThreadStoreResult<Option<AppendThreadItemsResult>> {
-        let (items, receipt) = self.persist_appended_items(raw_items).await?;
+        let (items, receipt) = self
+            .persist_appended_items(raw_items, AppendKind::Ordinary)
+            .await?;
         if items.is_empty() {
             return Ok(receipt);
         }
@@ -267,7 +270,21 @@ impl LiveThread {
     /// Rebuildable metadata remains a projection: a projection failure after the
     /// canonical flush is logged and left pending for a later retry.
     pub async fn append_items_durably(&self, raw_items: &[RolloutItem]) -> ThreadStoreResult<()> {
-        let (items, _) = self.persist_appended_items(raw_items).await?;
+        self.append_durably(raw_items, AppendKind::Ordinary).await
+    }
+
+    /// Durably installs the checkpoint for a new live context window.
+    pub async fn install_compaction(&self, checkpoint: &[RolloutItem]) -> ThreadStoreResult<()> {
+        self.append_durably(checkpoint, AppendKind::InstallCompaction)
+            .await
+    }
+
+    async fn append_durably(
+        &self,
+        raw_items: &[RolloutItem],
+        kind: AppendKind,
+    ) -> ThreadStoreResult<()> {
+        let (items, _) = self.persist_appended_items(raw_items, kind).await?;
         self.flush_history().await?;
         if items.is_empty() {
             return Ok(());
@@ -307,6 +324,7 @@ impl LiveThread {
     async fn persist_appended_items(
         &self,
         raw_items: &[RolloutItem],
+        kind: AppendKind,
     ) -> ThreadStoreResult<(Vec<RolloutItem>, Option<AppendThreadItemsResult>)> {
         let (items, measurement) = if raw_items.is_empty() {
             (Vec::new(), None)
@@ -317,13 +335,15 @@ impl LiveThread {
         } else {
             (persisted_rollout_items(raw_items, self.history_mode), None)
         };
-        let receipt = self
-            .thread_store
-            .append_items(AppendThreadItemsParams {
-                thread_id: self.thread_id,
-                items: raw_items.to_vec(),
-            })
-            .await?;
+        let params = AppendThreadItemsParams {
+            thread_id: self.thread_id,
+            items: raw_items.to_vec(),
+        };
+        let receipt = match kind {
+            AppendKind::Ordinary => self.thread_store.append_items(params),
+            AppendKind::InstallCompaction => self.thread_store.install_compaction(params),
+        }
+        .await?;
         if let Some(measurement) = measurement.as_ref() {
             self.persistence_telemetry
                 .record_batch(raw_items, measurement);

@@ -42,6 +42,14 @@ pub static CODEX_ALIASES_TEMP_DIR: Option<TestBinaryDispatchGuard> = {
     })
 };
 
+// Merge-safety anchor: compaction assertions need the logical transcript, not just the birth file.
+fn read_rollout(path: impl AsRef<std::path::Path>) -> std::io::Result<String> {
+    std::io::read_to_string(codex_rollout::open_rollout_seekable_reader(
+        path.as_ref(),
+        || false,
+    )?)
+}
+
 mod abort_lifecycle;
 #[cfg(not(target_os = "windows"))]
 mod abort_tasks;

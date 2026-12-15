@@ -6,6 +6,7 @@ use codex_protocol::items::CommandExecutionItem;
 use codex_protocol::items::CommandExecutionStatus;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::BaseInstructions;
+use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::parse_command::ParsedCommand;
 use codex_protocol::protocol::AgentUsageHintBinding;
@@ -18,13 +19,16 @@ use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
 use codex_protocol::protocol::UserMessageEvent;
+use codex_protocol::protocol::WorldStateItem;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecordSpan;
 use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
+use serde_json::json;
 use tempfile::TempDir;
 
 use super::LocalThreadStore;
+use super::history_revision;
 use super::live_writer::live_writer_parts;
 use super::test_support::test_config;
 use crate::AppendThreadItemPosition;
@@ -36,6 +40,120 @@ use crate::ResumeThreadParams;
 use crate::RevertThreadParams;
 use crate::ThreadPersistenceMetadata;
 use crate::ThreadStore;
+
+#[tokio::test]
+async fn revision_tracks_published_cut_and_active_append() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let store = Arc::new(LocalThreadStore::new(test_config(home.path()), None));
+    let thread_id = ThreadId::new();
+    let live = LiveThread::create(
+        store.clone(),
+        create_params(thread_id, ThreadHistoryMode::Paginated),
+    )
+    .await
+    .expect("create thread");
+    let anchor = store.live_rollout_path(thread_id).await.expect("anchor");
+    assert!(history_revision::read(&anchor).await.is_none());
+    live.append_items(&[turn_started("turn")])
+        .await
+        .expect("start turn");
+    let birth = history_revision::read(&anchor)
+        .await
+        .expect("birth revision");
+    live.install_compaction(&[
+        serde_json::from_value(json!({
+            "type": "compacted",
+            "payload": {"message": "summary", "window_id": "window-2", "replacement_history": []}
+        }))?,
+        RolloutItem::WorldState(WorldStateItem::full(Default::default())),
+        RolloutItem::TurnContext(serde_json::from_value(json!({
+            "turn_id": "turn",
+            "cwd": home.path(),
+            "approval_policy": "never",
+            "sandbox_policy": {"type": "danger-full-access"},
+            "model": "test"
+        }))?),
+        RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(serde_json::from_value(
+            json!({
+                "thread_settings": {
+                    "model": "test",
+                    "model_provider_id": "test-provider",
+                    "approval_policy": "never",
+                    "approvals_reviewer": "user",
+                    "permission_profile": PermissionProfile::read_only(),
+                    "cwd": home.path(),
+                    "collaboration_mode": {"mode": "default", "settings": {"model": "test"}}
+                }
+            }),
+        )?)),
+    ])
+    .await
+    .expect("install checkpoint");
+    let cut = history_revision::read(&anchor).await.expect("cut revision");
+    assert_ne!(birth, cut);
+    let active = codex_rollout::active_rollout_path(&anchor)?;
+    assert_ne!(active, anchor);
+    live.append_items(&[turn_completed("turn")])
+        .await
+        .expect("complete turn");
+    let appended = history_revision::read(&anchor)
+        .await
+        .expect("tail revision");
+    assert_ne!(cut, appended);
+    live.shutdown().await.expect("shutdown");
+    std::fs::remove_file(active)?;
+    assert!(history_revision::read(&anchor).await.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn child_uses_deferred_root_without_materializing_it() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let root = ThreadId::new();
+    store
+        .create_thread(create_params(root, ThreadHistoryMode::Paginated))
+        .await
+        .expect("reserve root");
+    let anchor = store.live_rollout_path(root).await.expect("root anchor");
+    let child = ThreadId::new();
+    let mut params = create_params(child, ThreadHistoryMode::Paginated);
+    params.session_id = root.into();
+    params.parent_thread_id = Some(root);
+    store.create_thread(params).await.expect("create child");
+    let path = store.live_rollout_path(child).await.expect("child anchor");
+    assert_eq!(path.ancestors().nth(3), anchor.ancestors().nth(3));
+    assert!(!anchor.exists());
+}
+
+#[tokio::test]
+async fn child_inherits_unloaded_roots_opening_day() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+    let root = ThreadId::new();
+    let family = home
+        .path()
+        .join("sessions/2025/01/03")
+        .join(root.to_string());
+    super::test_support::write_session_file_with(
+        home.path(),
+        family.join(root.to_string()).join(root.to_string()),
+        "2025-01-03T12-00-00",
+        root.to_string().parse().expect("root UUID"),
+        "root",
+        Some("test-provider"),
+        ThreadHistoryMode::Paginated,
+    )
+    .expect("write root");
+    let child = ThreadId::new();
+    let mut params = create_params(child, ThreadHistoryMode::Paginated);
+    params.session_id = root.into();
+    params.parent_thread_id = Some(root);
+    store.create_thread(params).await.expect("create child");
+    let path = store.live_rollout_path(child).await.expect("child anchor");
+    let branch = family.join(child.to_string()).join(child.to_string());
+    assert_eq!(path.parent(), Some(branch.as_path()));
+}
 
 #[tokio::test]
 async fn append_receipt_maps_raw_positions_around_acknowledged_records() {

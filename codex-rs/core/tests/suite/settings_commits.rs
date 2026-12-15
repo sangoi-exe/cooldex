@@ -385,7 +385,7 @@ async fn compaction_checkpoints_settings_changed_during_its_model_request() -> R
     test.codex.shutdown_and_wait().await?;
 
     let rollout_path = test.session_configured.rollout_path.expect("rollout path");
-    let rollout: Vec<RolloutLine> = std::fs::read_to_string(rollout_path)?
+    let rollout: Vec<RolloutLine> = super::read_rollout(rollout_path)?
         .lines()
         .map(codex_rollout::parse_rollout_line)
         .collect::<std::result::Result<_, _>>()?;

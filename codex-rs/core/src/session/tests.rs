@@ -12800,6 +12800,7 @@ impl ThreadStore for GatedInMemoryThreadStore {
         fn create_thread(params: CreateThreadParams) -> ();
         fn resume_thread(params: ResumeThreadParams) -> Arc<Vec<RolloutItem>>;
         fn append_items(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
+        fn install_compaction(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
         fn persist_thread(thread_id: ThreadId, context: PersistContext) -> ();
         fn shutdown_thread(thread_id: ThreadId) -> ();
         fn discard_thread(thread_id: ThreadId) -> ();

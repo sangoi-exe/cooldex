@@ -8,6 +8,164 @@ use std::io::Write;
 use pretty_assertions::assert_eq;
 
 use super::*;
+use crate::segments::publish_part;
+
+fn three_parts(home: &Path) -> io::Result<std::path::PathBuf> {
+    let id = "019ff1a2-b3c4-7d5e-8f60-112233445566";
+    let branch = home.join(id);
+    fs::create_dir(&branch)?;
+    let anchor = branch.join(format!("rollout-2026-08-11T18-42-07-{id}.jsonl"));
+    fs::write(&anchor, "α\r\n")?;
+    let mut previous = Part::first();
+    for (number, byte_start, text) in [(1, 4, "界🙂\n"), (2, 12, "tail\n")] {
+        let next = Part {
+            number,
+            byte_start,
+            line_start: number,
+            ordinal_start: Some(number),
+            window_id: None,
+        };
+        let mut staged = tempfile::NamedTempFile::new_in(&branch)?;
+        staged.write_all(text.as_bytes())?;
+        drop(publish_part(&anchor, &previous, &next, staged)?);
+        previous = next;
+    }
+    Ok(anchor)
+}
+
+#[tokio::test]
+async fn segmented_bytes_positions_and_strict_prefixes_survive_compression() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let anchor = three_parts(home.path())?;
+    let middle = Part::head(&anchor)?.at(&anchor, 1)?.path(&anchor);
+    fs::write(
+        middle.with_extension("jsonl.zst"),
+        zstd::stream::encode_all(fs::File::open(&middle)?, 0)?,
+    )?;
+    fs::remove_file(&middle)?;
+    let expected = "α\r\n界🙂\ntail\n".as_bytes();
+    let mut reader = open_rollout_seekable_reader(&anchor, || false)?;
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    assert_eq!(bytes, expected);
+    assert_eq!(reader.seek(SeekFrom::End(-7))?, 10);
+    let mut chunk = [0; 5];
+    reader.read_exact(&mut chunk)?;
+    assert_eq!(chunk, expected[10..15]);
+    assert_eq!(reader.seek(SeekFrom::Current(-13))?, 2);
+    reader.read_exact(&mut chunk)?;
+    assert_eq!(chunk, expected[2..7]);
+    assert_eq!(
+        read_rollout_prefix(&anchor, 12)?,
+        Some(expected[..12].to_vec())
+    );
+    assert!(rollout_contains_prefix(&anchor, 12, || false)?);
+    assert!(rollout_contains_prefix(&anchor, 17, || false)?);
+    assert!(!rollout_contains_prefix(&anchor, 18, || false)?);
+
+    let records = crate::compression::read_rollout_records(&anchor, None, |records| {
+        records
+            .map(|line| line.map(|line| (line.text, line.byte_start, line.byte_end)))
+            .collect::<io::Result<Vec<_>>>()
+    })
+    .await?;
+    assert_eq!(
+        records,
+        vec![
+            ("α".to_owned(), 0, 4),
+            ("界🙂".to_owned(), 4, 12),
+            ("tail".to_owned(), 12, 17),
+        ]
+    );
+    let mut lines = crate::open_rollout_prefix_line_reader(&anchor, 12).await?;
+    assert_eq!(lines.next_line().await?.as_deref(), Some("α"));
+    assert_eq!(lines.next_line().await?.as_deref(), Some("界🙂"));
+    assert_eq!(lines.next_line().await?, None);
+    lines.finish_prefix().await?;
+    let short = crate::open_rollout_prefix_line_reader(&anchor, 18).await?;
+    assert_eq!(
+        short.finish_prefix().await.unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    assert!(!middle.exists());
+    Ok(())
+}
+
+#[test]
+fn tail_and_birth_reads_skip_damaged_middle_but_crossing_it_fails() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let anchor = three_parts(home.path())?;
+    let head = Part::head(&anchor)?;
+    let middle = head.at(&anchor, 1)?.path(&anchor);
+    fs::write(&middle, "x\n")?;
+    let mut reader = open_rollout_seekable_reader(&anchor, || false)?;
+    fs::OpenOptions::new()
+        .append(true)
+        .open(head.path(&anchor))?
+        .write_all(b"later\n")?;
+    assert_eq!(reader.seek(SeekFrom::End(-5))?, 12);
+    let mut tail = String::new();
+    reader.read_to_string(&mut tail)?;
+    assert_eq!(tail, "tail\n");
+    reader.rewind()?;
+    assert_eq!(
+        reader.read_to_end(&mut Vec::new()).unwrap_err().kind(),
+        io::ErrorKind::UnexpectedEof
+    );
+    drop(reader);
+    fs::remove_file(&middle)?;
+    fs::write(middle.with_extension("jsonl.zst"), b"invalid frame")?;
+    assert_eq!(
+        read_rollout_prefix(&anchor, 4)?,
+        Some("α\r\n".as_bytes().to_vec())
+    );
+    let mut reader = open_rollout_seekable_reader(&anchor, || false)?;
+    reader.seek(SeekFrom::Start(12))?;
+    tail.clear();
+    reader.read_to_string(&mut tail)?;
+    assert_eq!(tail, "tail\nlater\n");
+    reader.rewind()?;
+    assert!(reader.read_to_end(&mut Vec::new()).is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn streams_keep_their_open_tail_across_publication_and_compression() -> io::Result<()> {
+    let home = tempfile::tempdir()?;
+    let anchor = three_parts(home.path())?;
+    let head = Part::head(&anchor)?;
+    let mut bytes = open_rollout_seekable_reader(&anchor, || false)?;
+    let mut lines = crate::open_rollout_line_reader(&anchor).await?;
+    let next = Part {
+        number: 3,
+        byte_start: 17,
+        line_start: 3,
+        ordinal_start: Some(3),
+        window_id: None,
+    };
+    let mut staged = tempfile::NamedTempFile::new_in(anchor.parent().expect("branch"))?;
+    staged.write_all(b"new\n")?;
+    drop(publish_part(&anchor, &head, &next, staged)?);
+    let old = head.path(&anchor);
+    fs::write(
+        old.with_extension("jsonl.zst"),
+        zstd::stream::encode_all(fs::File::open(&old)?, 0)?,
+    )?;
+    fs::remove_file(old)?;
+    let mut original = String::new();
+    bytes.read_to_string(&mut original)?;
+    assert_eq!(original, "α\r\n界🙂\ntail\n");
+    let mut observed = Vec::new();
+    while let Some(line) = lines.next_line().await? {
+        observed.push(line);
+    }
+    assert_eq!(observed, vec!["α", "界🙂", "tail"]);
+    assert_eq!(
+        read_rollout_prefix(&anchor, 100)?,
+        Some("α\r\n界🙂\ntail\nnew\n".as_bytes().to_vec())
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn dropping_the_caller_stops_compressed_materialization() -> anyhow::Result<()> {

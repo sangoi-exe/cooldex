@@ -420,7 +420,7 @@ fn assert_single_instruction_fragment(request: &responses::ResponsesRequest, exp
 }
 
 fn replacement_history_from_rollout(path: &Path) -> Result<Vec<Value>> {
-    let rollout_text = fs::read_to_string(path)?;
+    let rollout_text = super::read_rollout(path)?;
     let mut replacement_history = None;
     for line in rollout_text
         .lines()
@@ -809,7 +809,7 @@ async fn summarize_context_three_requests_and_instructions(
 
     // Verify rollout contains user-turn TurnContext entries and a Compacted entry.
     println!("rollout path: {}", rollout_path.display());
-    let text = std::fs::read_to_string(&rollout_path).expect("failed to read rollout file");
+    let text = super::read_rollout(&rollout_path).expect("failed to read rollout file");
     let mut turn_context_count = 0usize;
     let mut saw_compacted_summary = false;
     for line in text.lines() {
@@ -1564,7 +1564,7 @@ async fn manual_compact_records_durable_and_local_token_usage() {
         last > 0,
         "second TokenCount should reflect a non-zero estimated context size after compaction"
     );
-    let rollout_items = fs::read_to_string(rollout_path)
+    let rollout_items = super::read_rollout(rollout_path)
         .expect("read rollout")
         .lines()
         .filter_map(|line| codex_rollout::parse_rollout_line(line).ok())
@@ -1687,8 +1687,8 @@ async fn manual_compact_emits_context_compaction_items() {
         Some(expected_raw_items.clone())
     );
 
-    let rollout =
-        fs::read_to_string(test.codex.rollout_path().expect("rollout path")).expect("read rollout");
+    let rollout = super::read_rollout(test.codex.rollout_path().expect("rollout path"))
+        .expect("read rollout");
     let persisted_output = rollout
         .lines()
         .map(|line| {
@@ -2549,7 +2549,7 @@ async fn refreshed_review_denies_handoff_but_preserves_token_budget_recovery() -
     assert!(!continuation.to_string().contains("<post_compact_handoff>"));
 
     test.codex.shutdown_and_wait().await?;
-    let rollout = fs::read_to_string(rollout_path)?
+    let rollout = super::read_rollout(rollout_path)?
         .lines()
         .map(codex_rollout::parse_rollout_line)
         .collect::<std::result::Result<Vec<_>, _>>()?
@@ -4943,7 +4943,7 @@ async fn auto_compact_persists_rollout_entries() {
     wait_for_event(&codex, |ev| matches!(ev, EventMsg::ShutdownComplete)).await;
 
     let rollout_path = session_configured.rollout_path.expect("rollout path");
-    let text = std::fs::read_to_string(&rollout_path).expect("failed to read rollout file");
+    let text = super::read_rollout(&rollout_path).expect("failed to read rollout file");
 
     let mut turn_context_count = 0usize;
     let mut saw_compaction = false;

@@ -48,12 +48,14 @@ use super::list::get_threads_in_root;
 use super::metadata;
 use super::ordinal::RolloutOrdinalState;
 use super::ordinal::ordinal_state_for_rollout;
+use super::ordinal::read_history_metadata;
 use super::rollout_file_name::RolloutFileName;
 use super::session_index::find_thread_names_by_ids;
 use crate::InitialHistory;
 use crate::ResumedHistory;
 use crate::RolloutItem;
 use crate::config::RolloutConfigView;
+use crate::segments::Part;
 use crate::state_db;
 use crate::state_db::StateDbHandle;
 use codex_git_utils::collect_git_info;
@@ -73,6 +75,7 @@ use codex_utils_path as path_utils;
 
 #[path = "recorder_load.rs"]
 mod recorder_load;
+mod rotation;
 
 /// Writes canonical session rollout items to JSONL.
 ///
@@ -113,6 +116,7 @@ pub struct RolloutAppendResult {
 pub enum RolloutRecorderParams {
     Create {
         session_id: SessionId,
+        family_day: Option<chrono::NaiveDate>,
         conversation_id: ThreadId,
         /// Overrides the rollout ID encoded in the filename.
         ///
@@ -149,6 +153,10 @@ pub enum RolloutRecorderParams {
 
 enum RolloutCmd {
     AddItems(Vec<RolloutItem>),
+    InstallCompaction {
+        items: Vec<RolloutItem>,
+        ack: oneshot::Sender<std::io::Result<RolloutAppendResult>>,
+    },
     AppendAndFlush {
         items: Vec<RolloutItem>,
         ack: oneshot::Sender<std::io::Result<RolloutAppendResult>>,
@@ -222,6 +230,14 @@ fn clone_io_error(err: &IoError) -> IoError {
 }
 
 impl RolloutRecorderParams {
+    /// Keep descendants and replacements under the opening day of their session.
+    pub fn with_family_day(mut self, day: chrono::NaiveDate) -> Self {
+        if let Self::Create { family_day, .. } = &mut self {
+            *family_day = Some(day);
+        }
+        self
+    }
+
     pub fn with_attached_thread(mut self, attached_thread: bool) -> Self {
         if let Self::Create {
             attached_thread: value,
@@ -246,6 +262,7 @@ impl RolloutRecorderParams {
     ) -> Self {
         Self::Create {
             session_id: conversation_id.into(),
+            family_day: None,
             conversation_id,
             rollout_id_override: None,
             forked_from_id,
@@ -965,6 +982,7 @@ impl RolloutRecorder {
         let state = match params {
             RolloutRecorderParams::Create {
                 session_id,
+                family_day,
                 conversation_id,
                 rollout_id_override,
                 forked_from_id,
@@ -990,8 +1008,13 @@ impl RolloutRecorder {
             } => {
                 let ordinal_state =
                     RolloutOrdinalState::for_new_rollout(history_mode, history_base);
-                let (path, started_at) =
-                    precompute_new_rollout_path(config, conversation_id, rollout_id_override)?;
+                let (path, started_at) = precompute_new_rollout_path(
+                    config,
+                    family_day,
+                    session_id,
+                    conversation_id,
+                    rollout_id_override,
+                )?;
 
                 let timestamp_format: &[FormatItem] = format_description!(
                     "[year]-[month]-[day]T[hour]:[minute]:[second].[subsecond digits:3]Z"
@@ -1041,6 +1064,7 @@ impl RolloutRecorder {
 
                 RolloutWriterState {
                     writer: None,
+                    part: Part::first(),
                     deferred_creation: true,
                     pending_items: Vec::new(),
                     meta: Some(session_meta),
@@ -1051,10 +1075,11 @@ impl RolloutRecorder {
                 }
             }
             RolloutRecorderParams::Resume { path } => {
-                let (path, writer, ordinal_state) =
+                let (path, part, writer, ordinal_state) =
                     open_rollout_for_append(path.as_path(), writer_lock.clone()).await?;
                 RolloutWriterState {
                     writer: Some(writer),
+                    part,
                     deferred_creation: false,
                     pending_items: Vec::new(),
                     meta: None,
@@ -1743,19 +1768,28 @@ async fn filter_thread_items_by_search_term(
 
 fn precompute_new_rollout_path(
     config: &impl RolloutConfigView,
+    family_day: Option<chrono::NaiveDate>,
+    session_id: SessionId,
     thread_id: ThreadId,
     rollout_id_override: Option<RolloutId>,
 ) -> std::io::Result<(PathBuf, OffsetDateTime)> {
-    // Resolve ~/.codex/sessions/YYYY/MM/DD path.
+    // Merge-safety anchor: placement follows family birth, while the native filename and metadata date this branch.
     let timestamp = OffsetDateTime::now_local()
         .map_err(|e| IoError::other(format!("failed to get local time: {e}")))?;
     let mut dir = config.codex_home().to_path_buf();
     dir.push(SESSIONS_SUBDIR);
-    dir.push(timestamp.year().to_string());
-    dir.push(format!("{:02}", u8::from(timestamp.month())));
-    dir.push(format!("{:02}", timestamp.day()));
+    if let Some(day) = family_day {
+        dir.push(day.format("%Y/%m/%d").to_string());
+    } else {
+        dir.push(timestamp.year().to_string());
+        dir.push(format!("{:02}", u8::from(timestamp.month())));
+        dir.push(format!("{:02}", timestamp.day()));
+    }
 
     let rollout_id = rollout_id_override.unwrap_or(thread_id);
+    dir.push(session_id.to_string());
+    dir.push(thread_id.to_string());
+    dir.push(rollout_id.to_string());
     let filename = RolloutFileName::new(timestamp, thread_id, rollout_id)
         .render()
         .map_err(|e| IoError::other(format!("failed to format timestamp: {e}")))?;
@@ -1765,7 +1799,7 @@ fn precompute_new_rollout_path(
     Ok((path, timestamp))
 }
 
-fn open_log_file(path: &Path) -> std::io::Result<File> {
+fn open_log_file(path: &Path, create: bool) -> std::io::Result<File> {
     let refresh_modified_time = !compression::plain_rollout_path(path).try_exists()?;
     let path = compression::materialize_rollout_for_append_blocking(path)?;
     let Some(parent) = path.parent() else {
@@ -1774,11 +1808,13 @@ fn open_log_file(path: &Path) -> std::io::Result<File> {
             path.display()
         )));
     };
-    fs::create_dir_all(parent)?;
+    if create {
+        fs::create_dir_all(parent)?;
+    }
     let mut file = std::fs::OpenOptions::new()
         .read(true)
         .append(true)
-        .create(true)
+        .create(create)
         .open(path)?;
     if refresh_modified_time {
         refresh_rollout_modified_time(&file)?;
@@ -1804,6 +1840,7 @@ fn refresh_rollout_modified_time(file: &File) -> std::io::Result<()> {
 /// unwritten suffix so the next barrier can reopen the file and retry.
 struct RolloutWriterState {
     writer: Option<JsonlWriter>,
+    part: Part,
     /// True until a newly created rollout is first materialized.
     deferred_creation: bool,
     pending_items: Vec<RolloutItem>,
@@ -1938,8 +1975,19 @@ impl RolloutWriterState {
             return Ok(());
         }
 
-        let file = open_log_file(self.rollout_path.as_path())?;
-        let position = file.metadata()?.len();
+        let anchor = self.rollout_path.clone();
+        let part = self.part.clone();
+        let create = self.deferred_creation;
+        let (file, position) = tokio::task::spawn_blocking(move || {
+            if Part::head(&anchor)? != part {
+                return Err(IoError::other("rollout append target changed"));
+            }
+            let file = open_log_file(&part.path(&anchor), create)?;
+            let position = part.end_position(&file)?;
+            Ok((file, position))
+        })
+        .await
+        .map_err(IoError::other)??;
         self.writer = Some(JsonlWriter::new(tokio::fs::File::from_std(file), position));
         self.deferred_creation = false;
         Ok(())
@@ -2043,6 +2091,24 @@ async fn rollout_writer(
             RolloutCmd::AppendAndFlush { items, ack } => {
                 let _ = ack.send(state.append_and_flush(items).await);
             }
+            // Merge-safety anchor: only a live installation cuts a part. Never queue or retry an indeterminate publication.
+            RolloutCmd::InstallCompaction { items, ack } => {
+                if let Err(err) = state.persist().await {
+                    let _ = ack.send(Err(err));
+                    continue;
+                }
+                match state.rotate(items).await {
+                    Ok(result) => {
+                        let _ = ack.send(Ok(result));
+                    }
+                    Err(err) => {
+                        rx.close();
+                        let terminal = clone_io_error(&err);
+                        let _ = ack.send(Err(err));
+                        return Err(terminal);
+                    }
+                }
+            }
             RolloutCmd::Persist { ack } => {
                 let _ = ack.send(state.persist().await);
             }
@@ -2106,7 +2172,7 @@ pub async fn append_rollout_item_to_path(
     rollout_path: &Path,
     item: &RolloutItem,
 ) -> std::io::Result<()> {
-    let (_rollout_path, mut writer, ordinal_state) =
+    let (_, _, mut writer, ordinal_state) =
         open_rollout_for_append(rollout_path, /*writer_lock*/ None).await?;
     let ordinal = ordinal_state.current()?;
     writer.write_rollout_item(item, ordinal).await.map(|_| ())
@@ -2115,29 +2181,23 @@ pub async fn append_rollout_item_to_path(
 async fn open_rollout_for_append(
     path: &Path,
     writer_lock: Option<Arc<crate::WriterLockGuard>>,
-) -> std::io::Result<(PathBuf, JsonlWriter, RolloutOrdinalState)> {
-    let refresh_modified_time =
-        !tokio::fs::try_exists(compression::plain_rollout_path(path)).await?;
-    let path = compression::materialize_rollout_for_append(path, writer_lock.clone()).await?;
-    let path_for_open = path.clone();
-    let (file, position, ordinal_state) = tokio::task::spawn_blocking(move || {
+) -> std::io::Result<(PathBuf, Part, JsonlWriter, RolloutOrdinalState)> {
+    let path = compression::plain_rollout_path(path);
+    let metadata = read_history_metadata(&path).await?;
+    let anchor = path.clone();
+    let (part, file, position, ordinal_state) = tokio::task::spawn_blocking(move || {
         let _writer_lock = writer_lock;
-        let mut file = File::options()
-            .read(true)
-            .append(true)
-            .open(path_for_open.as_path())?;
-        if refresh_modified_time {
-            refresh_rollout_modified_time(&file)?;
-        }
-        ensure_rollout_is_newline_terminated(&mut file)?;
-        let ordinal_state = ordinal_state_for_rollout(&mut file, path_for_open.as_path())?;
-        let position = file.metadata()?.len();
-        Ok::<_, std::io::Error>((file, position, ordinal_state))
+        let part = Part::head(&anchor)?;
+        let mut file = open_log_file(&part.path(&anchor), /*create*/ false)?;
+        let ordinal_state = ordinal_state_for_rollout(&mut file, &anchor, metadata)?;
+        let position = part.end_position(&file)?;
+        Ok::<_, std::io::Error>((part, file, position, ordinal_state))
     })
     .await
     .map_err(IoError::other)??;
     Ok((
         path,
+        part,
         JsonlWriter::new(tokio::fs::File::from_std(file), position),
         ordinal_state,
     ))

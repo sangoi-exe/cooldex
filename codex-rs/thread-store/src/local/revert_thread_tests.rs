@@ -59,6 +59,14 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         .shutdown_thread(thread_id)
         .await
         .expect("close source writer");
+    let family = home
+        .path()
+        .join("sessions/2025/01/03")
+        .join(thread_id.to_string());
+    std::fs::create_dir_all(family.parent().expect("opening day")).expect("create opening day");
+    let current_family = original_path.ancestors().nth(3).expect("session directory");
+    std::fs::rename(current_family, &family).expect("place source under earlier opening day");
+    let original_path = family.join(original_path.strip_prefix(current_family).expect("branch"));
     codex_rollout::state_db::reconcile_rollout(
         Some(state_db.as_ref()),
         original_path.as_path(),
@@ -86,6 +94,7 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         .expect("thread metadata")
         .rollout_path;
     assert_ne!(first_replacement_path, original_path);
+    assert!(first_replacement_path.starts_with(&family));
     assert_ne!(
         codex_rollout::rollout_id_from_path(first_replacement_path.as_path()),
         Some(thread_id)
@@ -162,6 +171,7 @@ async fn revert_keeps_thread_id_and_hides_suffix_across_repeated_reverts() {
         .await
         .expect("read metadata")
         .expect("thread metadata");
+    assert!(stored.rollout_path.starts_with(&family));
     let recovered = codex_rollout::read_session_meta_line(&stored.rollout_path)
         .await
         .expect("read recovered creator metadata")

@@ -1159,6 +1159,14 @@ impl ThreadStore for InMemoryThreadStore {
         })
     }
 
+    // Merge-safety anchor: in-memory checkpoints extend logical history without physical parts.
+    fn install_compaction(
+        &self,
+        params: AppendThreadItemsParams,
+    ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>> {
+        ThreadStore::append_items(self, params)
+    }
+
     fn persist_thread(
         &self,
         _thread_id: ThreadId,

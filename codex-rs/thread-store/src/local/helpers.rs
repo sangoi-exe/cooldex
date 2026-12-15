@@ -8,6 +8,7 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use chrono::DateTime;
+use chrono::NaiveDate;
 use chrono::Utc;
 use codex_git_utils::GitSha;
 use codex_protocol::SanitizedGitUrl;
@@ -21,6 +22,7 @@ use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
 use codex_rollout::RolloutReferenceIndex;
+use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::ThreadItem;
 use codex_rollout::find_thread_names_by_ids;
 use codex_state::ThreadMetadata;
@@ -29,6 +31,28 @@ use super::LocalThreadStore;
 use crate::StoredThread;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
+
+// Merge-safety anchor: the family directory, not a branch filename or UUID, owns the opening day.
+pub(super) fn family_day(anchor: &Path, root_id: ThreadId) -> ThreadStoreResult<NaiveDate> {
+    let invalid = || ThreadStoreError::Internal {
+        message: format!("invalid session family path: {}", anchor.display()),
+    };
+    // <sessions>/YYYY/MM/DD/<session>/<thread>/<rollout>/<birth file>
+    let family = anchor.ancestors().nth(3).ok_or_else(invalid)?;
+    let day = family.parent().ok_or_else(invalid)?;
+    let root = day.ancestors().nth(3).ok_or_else(invalid)?;
+    if family.file_name().and_then(OsStr::to_str) != Some(root_id.to_string().as_str())
+        || !matches!(
+            root.file_name().and_then(OsStr::to_str),
+            Some(SESSIONS_SUBDIR | ARCHIVED_SESSIONS_SUBDIR)
+        )
+    {
+        return Err(invalid());
+    }
+    let date = day.strip_prefix(root).map_err(|_| invalid())?;
+    NaiveDate::parse_from_str(&date.to_string_lossy().replace('\\', "/"), "%Y/%m/%d")
+        .map_err(|_| invalid())
+}
 
 pub(super) fn scoped_rollout_path(
     root: PathBuf,

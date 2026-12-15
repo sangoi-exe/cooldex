@@ -102,6 +102,11 @@ impl fmt::Debug for ThreadStoreResumePreparation {
     }
 }
 
+pub(crate) enum AppendKind {
+    Ordinary,
+    InstallCompaction,
+}
+
 /// Why thread persistence is being requested.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PersistContext {
@@ -215,6 +220,13 @@ pub trait ThreadStore: Any + Send + Sync {
     /// Returns source positions only when the store can acknowledge a canonical writer's bytes.
     // Merge-safety anchor: canonical append receipts bind every raw input to its actual rollout source without replacing live payloads.
     fn append_items(
+        &self,
+        params: AppendThreadItemsParams,
+    ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>>;
+
+    // Merge-safety anchor: only a newly installed checkpoint starts a part, never a copied compact marker.
+    /// Installs a new live checkpoint with the same filtering and receipt contract as [`Self::append_items`].
+    fn install_compaction(
         &self,
         params: AppendThreadItemsParams,
     ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>>;

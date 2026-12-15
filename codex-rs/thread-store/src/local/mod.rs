@@ -129,6 +129,7 @@ use crate::TurnPage;
 use crate::UpdateProjectParams;
 use crate::UpdateThreadMetadataParams;
 use crate::UpdatedProject;
+use crate::store::AppendKind;
 
 pub use rollout_migration::RolloutMigrationFailureReason;
 pub use rollout_migration::RolloutMigrationMode;
@@ -547,7 +548,23 @@ impl ThreadStore for LocalThreadStore {
         &self,
         params: AppendThreadItemsParams,
     ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>> {
-        Box::pin(async move { live_writer::append_items(self, params).await })
+        Box::pin(live_writer::append_items(
+            self,
+            params,
+            AppendKind::Ordinary,
+        ))
+    }
+
+    // Merge-safety anchor: route installation through the same locked writer as ordinary appends.
+    fn install_compaction(
+        &self,
+        params: AppendThreadItemsParams,
+    ) -> ThreadStoreFuture<'_, Option<AppendThreadItemsResult>> {
+        Box::pin(live_writer::append_items(
+            self,
+            params,
+            AppendKind::InstallCompaction,
+        ))
     }
 
     fn persist_thread(

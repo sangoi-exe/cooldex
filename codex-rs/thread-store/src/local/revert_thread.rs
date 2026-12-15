@@ -125,6 +125,7 @@ pub(super) async fn revert(
     let rollout_id = ThreadId::new();
     let recorder = create_replacement_recorder(
         store,
+        super::helpers::family_day(&source_path, source_meta.session_id.into())?,
         source_meta,
         rollout_id,
         history_base,
@@ -157,6 +158,7 @@ pub(super) async fn revert(
 
 async fn create_replacement_recorder(
     store: &LocalThreadStore,
+    family_day: chrono::NaiveDate,
     source_meta: codex_rollout::SessionMeta,
     rollout_id: ThreadId,
     history_base: Option<codex_protocol::protocol::HistoryPosition>,
@@ -189,6 +191,8 @@ async fn create_replacement_recorder(
         source_meta.account_scoped,
     )
     .with_session_id(source_meta.session_id)
+    // Merge-safety anchor: replacement birth time changes, but the source family day does not.
+    .with_family_day(family_day)
     .with_attached_thread(source_meta.attached_thread)
     .with_rollout_id(rollout_id)
     .with_selected_capability_roots(source_meta.selected_capability_roots)

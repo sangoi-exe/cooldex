@@ -88,6 +88,18 @@ async fn open_line_reader(
     let started_at = Instant::now();
     let mut metrics = ReadMetrics::default();
     let result = async {
+        // Merge-safety anchor: one logical stream feeds both per-line and blocking scans; apply the prefix before either buffers decoded bytes.
+        let anchor = path.to_path_buf();
+        let segmented = tokio::task::spawn_blocking(move || {
+            crate::seekable_reader::open_segmented_stream(&anchor)
+        })
+        .await
+        .map_err(io::Error::other)
+        .inspect_err(|err| metrics.failed("open", ReadFailureSource::TaskJoin, err))??;
+        if let Some(stream) = segmented {
+            metrics.format = "segmented";
+            return Ok(reader::blocking(stream, decoded_byte_limit));
+        }
         for _ in 0..MAX_NOT_FOUND_RETRIES {
             match reader::open_once(path, decoded_byte_limit, &mut metrics).await {
                 Ok(reader) => return Ok(reader),
@@ -1513,6 +1525,22 @@ mod reader {
         io::Error::new(io::ErrorKind::UnexpectedEof, "rollout prefix is incomplete")
     }
 
+    pub(super) fn blocking(
+        stream: impl Read + Send + 'static,
+        limit: Option<u64>,
+    ) -> RolloutLineReaderInner {
+        let input: Box<dyn Read + Send> = match limit {
+            Some(limit) => Box::new(StrictPrefix(stream.take(limit))),
+            None => Box::new(stream),
+        };
+        let reader = io::BufReader::new(input);
+        if limit.is_some() {
+            RolloutLineReaderInner::BlockingPrefix(Some(reader))
+        } else {
+            RolloutLineReaderInner::Blocking(Some(reader))
+        }
+    }
+
     pub(super) async fn open_once(
         path: &Path,
         decoded_byte_limit: Option<u64>,
@@ -1526,20 +1554,12 @@ mod reader {
             let reader = tokio::task::spawn_blocking(move || {
                 let input = File::open(path.as_path())?;
                 let decoder = super::read_diagnostics::DiagnosticDecoder::new(input)?;
-                let input: Box<dyn Read + Send> = match decoded_byte_limit {
-                    Some(limit) => Box::new(StrictPrefix(decoder.take(limit))),
-                    None => Box::new(decoder),
-                };
-                Ok::<_, io::Error>(io::BufReader::new(input))
+                Ok::<_, io::Error>(blocking(decoder, decoded_byte_limit))
             })
             .await
             .map_err(io::Error::other)
             .inspect_err(|err| metrics.failed("open", ReadFailureSource::TaskJoin, err))??;
-            return Ok(if decoded_byte_limit.is_some() {
-                RolloutLineReaderInner::BlockingPrefix(Some(reader))
-            } else {
-                RolloutLineReaderInner::Blocking(Some(reader))
-            });
+            return Ok(reader);
         }
         metrics.format = "plain";
         let file = tokio::fs::File::open(path).await?;
