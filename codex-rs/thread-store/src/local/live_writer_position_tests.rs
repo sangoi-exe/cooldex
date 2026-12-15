@@ -79,6 +79,32 @@ async fn revision_tracks_published_cut_and_active_append() -> std::io::Result<()
 }
 
 #[tokio::test]
+async fn first_recorder_preserves_a_distinct_session_without_a_root_thread() {
+    let home = TempDir::new().expect("temp dir");
+    let store = LocalThreadStore::new(test_config(home.path()), None);
+    let thread_id = ThreadId::new();
+    let session_id = codex_protocol::SessionId::new();
+    let mut params = create_params(thread_id, ThreadHistoryMode::Paginated);
+    params.session_id = session_id;
+    store
+        .create_thread(params)
+        .await
+        .expect("create first member");
+    store
+        .persist_thread(thread_id, crate::PersistContext::Standard)
+        .await
+        .expect("persist first member");
+    let anchor = store.live_rollout_path(thread_id).await.expect("anchor");
+    let family = anchor.ancestors().nth(3).expect("session directory");
+    assert!(family.ends_with(session_id.to_string()));
+    let meta = codex_rollout::read_session_meta_line(&anchor)
+        .await
+        .expect("read birth metadata")
+        .meta;
+    assert_eq!((meta.session_id, meta.id), (session_id, thread_id));
+}
+
+#[tokio::test]
 async fn child_uses_deferred_root_without_materializing_it() {
     let home = TempDir::new().expect("temp dir");
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
