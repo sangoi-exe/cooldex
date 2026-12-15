@@ -255,13 +255,10 @@ pub(crate) fn parse_rollout_file_name(name: &str) -> Option<&str> {
 /// A discovered rollout file, represented by exactly one physical path.
 ///
 /// This keeps directory walkers from reimplementing the plain/compressed
-/// precedence rules. The physical path may point at either `.jsonl` or
-/// `.jsonl.zst`, while `plain_file_name` is always the canonical `.jsonl`
-/// filename used for timestamp and id parsing.
+/// precedence rules. The physical path may point at either `.jsonl` or `.jsonl.zst`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct RolloutFile {
     path: PathBuf,
-    plain_file_name: String,
 }
 
 impl RolloutFile {
@@ -271,25 +268,17 @@ impl RolloutFile {
     /// an existing plain `.jsonl` file.
     pub(crate) fn from_path(path: PathBuf) -> Option<Self> {
         let file_name = path.file_name().and_then(|name| name.to_str())?;
-        let plain_file_name = file_name::parse_rollout_file_name(file_name)?.to_string();
+        file_name::parse_rollout_file_name(file_name)?;
         if path::should_skip_compressed_sibling(path.as_path()) {
             return None;
         }
 
-        Some(Self {
-            path,
-            plain_file_name,
-        })
+        Some(Self { path })
     }
 
     /// Returns the physical path that should be opened for reads.
     pub(crate) fn path(&self) -> &Path {
         self.path.as_path()
-    }
-
-    /// Returns the canonical `.jsonl` filename for timestamp and id parsing.
-    pub(crate) fn plain_file_name(&self) -> &str {
-        self.plain_file_name.as_str()
     }
 
     /// Returns whether the physical path is the compressed representation.

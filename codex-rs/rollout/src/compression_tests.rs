@@ -380,18 +380,15 @@ async fn read_session_meta_line_preserves_pre_header_and_error_semantics() -> an
 }
 
 #[test]
-fn rollout_file_from_path_normalizes_compressed_file_names() -> anyhow::Result<()> {
+fn rollout_file_preserves_the_discovered_compressed_path() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let uuid = Uuid::from_u128(7);
     let rollout_path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
     let compressed_path = compressed_rollout_path(&rollout_path);
 
     assert_eq!(
-        RolloutFile::from_path(compressed_path.clone()),
-        Some(RolloutFile {
-            path: compressed_path,
-            plain_file_name: format!("rollout-2025-01-03T12-00-00-{uuid}.jsonl"),
-        })
+        RolloutFile::from_path(compressed_path.clone()).map(RolloutFile::into_path),
+        Some(compressed_path)
     );
     Ok(())
 }
