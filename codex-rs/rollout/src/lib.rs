@@ -185,6 +185,7 @@ pub use state_db::StateDbHandle;
 pub use state_db::sqlite_telemetry_recorder;
 pub use writer_lock::WriterLockCoordinator;
 pub use writer_lock::WriterLockGuard;
+pub use writer_lock::layout_import_marker;
 
 #[cfg(test)]
 mod tests;

@@ -82,7 +82,7 @@ pub(super) async fn resume_thread(
 ) -> ThreadStoreResult<Arc<Vec<RolloutItem>>> {
     let _live_writer_guard = store.live_writer_locks.lock(params.thread_id).await;
     store.ensure_live_recorder_absent(params.thread_id).await?;
-    let writer_lock = store.acquire_writer_lock(params.thread_id)?;
+    let writer_lock = store.acquire_resume_writer_lock(params.thread_id)?;
     let rollout_path = match params.rollout_path {
         Some(rollout_path) => rollout_path,
         None => {

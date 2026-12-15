@@ -82,6 +82,25 @@ fn first_acquisition_removes_stale_locks_without_removing_active_locks() {
 }
 
 #[test]
+fn publication_skips_only_the_owner_of_an_interrupted_import() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let publisher = WriterLockCoordinator::new(home.path());
+    let owner = ThreadId::new();
+    let marker = super::layout_import_marker(home.path(), owner);
+    fs::create_dir_all(marker.parent().unwrap())?;
+    fs::File::create(&marker)?;
+    assert!(publisher.try_acquire_for_publication(owner)?.is_none());
+    assert!(
+        publisher
+            .try_acquire_for_publication(ThreadId::new())?
+            .is_some()
+    );
+    fs::remove_file(marker)?;
+    assert!(publisher.try_acquire_for_publication(owner)?.is_some());
+    Ok(())
+}
+
+#[test]
 fn publication_skips_live_writers_and_keeps_coordination_locked() {
     let home = TempDir::new().expect("temp dir");
     let publisher = Arc::new(WriterLockCoordinator::new(home.path()));

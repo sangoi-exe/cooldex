@@ -90,19 +90,22 @@ pub(super) async fn on_resume(
     let home = tokio::fs::canonicalize(&store.config.codex_home)
         .await
         .map_err(failure)?;
+    let marker = codex_rollout::layout_import_marker(&home, owner);
+    let recovery = tokio::fs::try_exists(&marker).await.map_err(failure)?;
     let Some((root, layout)) = [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR]
         .into_iter()
         .map(|name| home.join(name))
         .find_map(|root| managed_rollout_layout(&root, &path).map(|layout| (root, layout)))
     else {
+        if recovery {
+            return Err(failure(invalid(&path)));
+        }
         return Ok(path);
     };
-    let work = home.join(".rollout-import").join(owner.to_string());
-    let marker = work.join("operation.json");
-    let recovery = tokio::fs::try_exists(&marker).await.map_err(failure)?;
     if layout == ManagedRolloutLayout::Family && !recovery {
         return Ok(path);
     }
+    let work = marker.parent().expect("import work directory").to_owned();
 
     let db = store
         .state_db

@@ -19,6 +19,14 @@ use tracing::warn;
 const WRITER_LOCK_DIR: &str = "thread-writer-locks";
 const COORDINATION_LOCK_FILE: &str = ".coordination.lock";
 
+/// A published import keeps its source paths reserved across process restarts.
+pub fn layout_import_marker(codex_home: &Path, thread_id: ThreadId) -> PathBuf {
+    codex_home
+        .join(".rollout-import")
+        .join(thread_id.to_string())
+        .join("operation.json")
+}
+
 /// Coordinates writer ownership within one Codex home.
 pub struct WriterLockCoordinator {
     directory: PathBuf,
@@ -95,6 +103,15 @@ impl WriterLockCoordinator {
         thread_id: ThreadId,
     ) -> io::Result<Option<File>> {
         let coordination_lock = self.lock_coordination()?;
+        // Merge-safety anchor: compression must not replace either copy before resume
+        // has reconciled an interrupted import against its original file revisions.
+        let home = self
+            .directory
+            .parent()
+            .expect("writer lock directory has a home");
+        if layout_import_marker(home, thread_id).try_exists()? {
+            return Ok(None);
+        }
         let path = self.directory.join(format!("{thread_id}.lock"));
         match OpenOptions::new().read(true).write(true).open(path) {
             Ok(file) => match file.try_lock() {

@@ -384,6 +384,26 @@ impl LocalThreadStore {
     }
 
     fn acquire_writer_lock(&self, thread_id: ThreadId) -> ThreadStoreResult<WriterLockGuard> {
+        // Merge-safety anchor: only resume can reconcile an interrupted import. Check
+        // after acquiring ownership so another process cannot start one between steps.
+        let guard = self.acquire_resume_writer_lock(thread_id)?;
+        if codex_rollout::layout_import_marker(&self.config.codex_home, thread_id)
+            .try_exists()
+            .map_err(|err| ThreadStoreError::Internal {
+                message: err.to_string(),
+            })?
+        {
+            return Err(ThreadStoreError::Conflict {
+                message: format!("resume thread {thread_id} to finish its pending history import"),
+            });
+        }
+        Ok(guard)
+    }
+
+    fn acquire_resume_writer_lock(
+        &self,
+        thread_id: ThreadId,
+    ) -> ThreadStoreResult<WriterLockGuard> {
         self.writer_lock_coordinator
             .acquire(thread_id)
             .map(Arc::new)

@@ -20,9 +20,11 @@ use super::super::LocalThreadStore;
 use super::super::test_support;
 use super::Operation;
 use crate::AppendThreadItemsParams;
+use crate::ArchiveThreadsParams;
 use crate::ResumeThreadParams;
 use crate::ThreadPersistenceMetadata;
 use crate::ThreadStore;
+use crate::ThreadStoreError;
 
 type TestResult<T = ()> = Result<T, Box<dyn std::error::Error>>;
 
@@ -241,6 +243,14 @@ async fn interrupted_publication_recovers_before_and_after_catalog_switch() -> T
         if phase == 3 {
             fs::remove_file(&f.source)?;
         }
+        let archive = f
+            .store
+            .archive_threads(ArchiveThreadsParams {
+                thread_ids: vec![f.owner],
+                writer_lock_thread_ids: Vec::new(),
+            })
+            .await;
+        assert!(matches!(archive, Err(ThreadStoreError::Conflict { .. })));
         f.store.resume_thread(f.resume()).await?;
         assert_eq!(f.store.live_rollout_path(f.owner).await?, f.destination());
         assert_eq!(
