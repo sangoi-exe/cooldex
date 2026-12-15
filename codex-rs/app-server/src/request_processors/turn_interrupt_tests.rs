@@ -58,7 +58,6 @@ async fn register_controlled_listener(
             thread,
             WatchRegistration::default(),
             thread_settings_from_config_snapshot(&snapshot),
-            snapshot.history_mode,
         );
         processor.thread_state_manager.register_listener_command_tx(
             thread_id,

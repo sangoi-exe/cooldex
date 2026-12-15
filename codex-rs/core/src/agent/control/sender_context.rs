@@ -98,11 +98,10 @@ impl LocalAgentRuntime {
                             meta.filter(|meta| {
                                 meta.id == source_thread_id && !meta.source.is_internal()
                             })
-                            .map(|meta| {
+                            .map(|_| {
                                 fragment.from_storage = true;
                                 ContextManager::reconstruct_rollout(
                                     &stored.items,
-                                    meta.history_mode,
                                     ContextManager::new(),
                                     // Tool bodies are not sender authorization evidence.
                                     TruncationPolicy::Bytes(0),

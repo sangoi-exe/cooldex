@@ -13,7 +13,6 @@ mod pending_thread_metadata;
 mod projects;
 mod read_thread;
 mod revert_thread;
-mod rollout_migration;
 // This lands before the reader PRs that consume the shared lineage resolver.
 #[allow(dead_code)]
 mod rollout_lineage;
@@ -50,7 +49,6 @@ mod timestamp_metadata_tests;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::RolloutBytePosition;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
@@ -133,28 +131,13 @@ use crate::UpdateThreadMetadataParams;
 use crate::UpdatedProject;
 use crate::store::AppendKind;
 
-pub use rollout_migration::RolloutMigrationFailureReason;
-pub use rollout_migration::RolloutMigrationMode;
-pub use rollout_migration::RolloutMigrationOptions;
-pub use rollout_migration::RolloutMigrationOutcome;
-pub use rollout_migration::RolloutMigrationProgress;
-pub use rollout_migration::RolloutMigrationReport;
-pub use rollout_migration::RolloutMigrationStatus;
-pub use thread_rollout_resolver::rollout_id_from_path_or_legacy_thread_id;
+pub use thread_rollout_resolver::required_rollout_id;
 
 /// Local filesystem/SQLite-backed implementation of [`ThreadStore`].
 ///
-/// Local storage has two compatibility surfaces. Rollout JSONL files are the
-/// durable replay format and remain readable without SQLite, including older
-/// files that encode metadata in `SessionMeta` items and name-index entries.
-/// The SQLite state DB, when available, is the queryable metadata index used by
-/// list/read paths for fast lookup.
-///
-/// Live appends still write canonical JSONL history, but append-derived
-/// metadata is observed above the store and applied through
-/// [`ThreadStore::update_thread_metadata`]. This implementation applies that
-/// patch literally to SQLite while keeping the JSONL/name-index compatibility
-/// behavior needed for SQLite-less reads, repair, and old local rollout files.
+/// Canonical rollout records own replay, including before physical layout conversion.
+/// SQLite holds mutable metadata and selects the current branch after a revert.
+/// Metadata patches do not append replacement session headers.
 #[derive(Clone)]
 pub struct LocalThreadStore {
     pub(super) config: LocalThreadStoreConfig,
@@ -165,8 +148,6 @@ pub struct LocalThreadStore {
     state_db: Option<StateDbHandle>,
     thread_history_db: Arc<OnceCell<sqlx::SqlitePool>>,
     thread_data_cleanup: Option<Arc<ThreadDataCleanup>>,
-    #[cfg(test)]
-    startup_migration_retry_gate: Option<Arc<StartupMigrationRetryGate>>,
 }
 
 type ThreadDataCleanup = dyn Fn(Vec<ThreadId>) -> ThreadStoreFuture<'static, ()> + Send + Sync;
@@ -178,10 +159,6 @@ struct LiveRecorderEntry {
     // Rollout projection rows are keyed by immutable rollout ID, not the stable thread ID used
     // to find this live writer.
     rollout_id: ThreadId,
-    // Local rollout files are materialized lazily, but metadata updates can arrive before the
-    // canonical SessionMeta is durable. Retain the mode captured when live persistence was opened
-    // so missing SQLite rows can still be seeded.
-    history_mode: ThreadHistoryMode,
     writer_lock: WriterLockGuard,
 }
 
@@ -241,14 +218,6 @@ impl LiveWriterLocks {
     }
 }
 
-// Per-store synchronization for exercising startup contention through the public entry point.
-#[cfg(test)]
-#[derive(Default)]
-struct StartupMigrationRetryGate {
-    retry_started: tokio::sync::Notify,
-    retry_allowed: tokio::sync::Notify,
-}
-
 /// Process-scoped configuration for local thread storage.
 ///
 /// This describes where local storage lives. New-thread rollout metadata such
@@ -293,8 +262,6 @@ impl LocalThreadStore {
             state_db,
             thread_history_db: Arc::new(OnceCell::new()),
             thread_data_cleanup: None,
-            #[cfg(test)]
-            startup_migration_retry_gate: None,
         }
     }
 
@@ -356,7 +323,7 @@ impl LocalThreadStore {
         &self,
         thread_id: ThreadId,
     ) -> ThreadStoreResult<Option<PathBuf>> {
-        let (recorder, _, _) = live_writer::live_writer_parts(self, thread_id).await?;
+        let (recorder, _) = live_writer::live_writer_parts(self, thread_id).await?;
         if recorder
             .unpersisted_session_meta()
             .await
@@ -439,7 +406,6 @@ impl LocalThreadStore {
         thread_id: ThreadId,
         recorder: RolloutRecorder,
         rollout_id: ThreadId,
-        history_mode: ThreadHistoryMode,
         writer_lock: WriterLockGuard,
     ) -> ThreadStoreResult<()> {
         match self.live_recorders.lock().await.entry(thread_id) {
@@ -450,7 +416,6 @@ impl LocalThreadStore {
                 entry.insert(LiveRecorderEntry {
                     recorder,
                     rollout_id,
-                    history_mode,
                     writer_lock,
                 });
                 Ok(())
@@ -462,7 +427,7 @@ impl LocalThreadStore {
         &self,
         params: LoadThreadHistoryParams,
     ) -> ThreadStoreResult<StoredThreadHistory> {
-        // Merge-safety anchor: complete replay and finite Recall share lineage selection; direct legacy history reads retain their paginated-mode rejection.
+        // Merge-safety anchor: complete replay and finite Recall share explicit lineage reads, separate from metadata and page requests.
         read_thread::load_history(self, params).await
     }
 
@@ -507,10 +472,6 @@ impl LocalThreadStore {
 }
 
 impl ThreadStore for LocalThreadStore {
-    fn default_history_mode(&self) -> ThreadHistoryMode {
-        ThreadHistoryMode::Paginated
-    }
-
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -953,9 +914,9 @@ mod tests {
     use crate::LiveThread;
     use crate::ThreadPersistenceMetadata;
     use crate::local::test_support::test_config;
+    use crate::local::test_support::user_message_item;
     use crate::local::test_support::write_archived_session_file;
     use crate::local::test_support::write_session_file;
-    use crate::local::test_support::write_session_file_with_history_mode;
 
     #[tokio::test]
     async fn live_writer_lifecycle_writes_and_closes() {
@@ -975,7 +936,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
-                items: vec![user_message_item("first live write")],
+                items: vec![user_message_item(thread_id, "first live write")],
             })
             .await
             .expect("append live item");
@@ -997,7 +958,7 @@ mod tests {
         let err = store
             .append_items(AppendThreadItemsParams {
                 thread_id,
-                items: vec![user_message_item("write after shutdown")],
+                items: vec![user_message_item(thread_id, "write after shutdown")],
             })
             .await
             .expect_err("shutdown should remove the live thread writer");
@@ -1028,7 +989,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
-                items: vec![user_message_item("raw append")],
+                items: vec![user_message_item(thread_id, "raw append")],
             })
             .await
             .expect("append raw item");
@@ -1060,7 +1021,7 @@ mod tests {
             .expect("create live thread");
 
         live_thread
-            .append_items(&[user_message_item("observed append")])
+            .append_items(&[user_message_item(thread_id, "observed append")])
             .await
             .expect("append observed item");
         live_thread.flush().await.expect("flush thread");
@@ -1091,13 +1052,8 @@ mod tests {
         let store = Arc::new(LocalThreadStore::new(config, Some(runtime.clone())));
         let uuid = uuid::Uuid::from_u128(228);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let rollout_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-00",
-            uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("paginated session file");
+        let rollout_path = write_session_file(home.path(), "2025-01-03T12-00-00", uuid)
+            .expect("paginated session file");
         let stale_rollout_path = home.path().join("stale-rollout.jsonl");
         tokio::fs::write(&stale_rollout_path, "malformed session metadata\n")
             .await
@@ -1119,10 +1075,9 @@ mod tests {
             .await
             .expect("update stale sqlite rollout path");
 
-        let history = Arc::new(vec![user_message_item("bounded suffix")]);
+        let history = Arc::new(vec![user_message_item(thread_id, "bounded suffix")]);
         let (resumed, supplied_history) = LiveThread::resume(
             store,
-            ThreadHistoryMode::Paginated,
             ResumeThreadParams {
                 history_revision: None,
                 thread_id,
@@ -1177,8 +1132,7 @@ mod tests {
         .expect("state db should initialize");
         let store = Arc::new(LocalThreadStore::new(config, Some(runtime.clone())));
         let thread_id = ThreadId::default();
-        let mut params = create_thread_params(thread_id);
-        params.history_mode = ThreadHistoryMode::Paginated;
+        let params = create_thread_params(thread_id);
         let cwd = std::env::current_dir().expect("current directory");
         let turn_context = |model: &str, approval_policy| {
             RolloutItem::TurnContext(TurnContextItem {
@@ -1254,7 +1208,7 @@ mod tests {
             .expect("create live thread");
 
         live_thread
-            .append_items(&[user_message_item("start thread")])
+            .append_items(&[user_message_item(thread_id, "start thread")])
             .await
             .expect("append initial user message");
         live_thread.flush().await.expect("flush thread");
@@ -1400,7 +1354,7 @@ mod tests {
                 .expect("sqlite metadata read")
                 .expect("sqlite metadata")
                 .history_mode,
-            ThreadHistoryMode::Legacy
+            ThreadHistoryMode::Paginated
         );
         assert_eq!(
             runtime
@@ -1473,7 +1427,6 @@ mod tests {
             write_session_file(home.path(), "2025-01-03T17-00-00", uuid).expect("session file");
         let (live_thread, _history) = LiveThread::resume(
             store,
-            ThreadHistoryMode::Legacy,
             ResumeThreadParams {
                 history_revision: None,
                 thread_id,
@@ -1492,7 +1445,7 @@ mod tests {
         .expect("resume live thread");
 
         live_thread
-            .append_items(&[user_message_item("new live append")])
+            .append_items(&[user_message_item(thread_id, "new live append")])
             .await
             .expect("append after resume");
 
@@ -1530,7 +1483,6 @@ mod tests {
             .expect("external session file");
         let (live_thread, _history) = LiveThread::resume(
             store,
-            ThreadHistoryMode::Legacy,
             ResumeThreadParams {
                 history_revision: None,
                 thread_id,
@@ -1549,7 +1501,7 @@ mod tests {
         .expect("resume external live thread");
 
         live_thread
-            .append_items(&[user_message_item("new external append")])
+            .append_items(&[user_message_item(thread_id, "new external append")])
             .await
             .expect("append after external resume");
 
@@ -1575,88 +1527,81 @@ mod tests {
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let competing_store =
             LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-        for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
-            let thread_id = ThreadId::default();
-            let mut params = create_thread_params(thread_id);
-            params.history_mode = history_mode;
-            params.metadata.cwd = None;
+        let thread_id = ThreadId::default();
+        let mut params = create_thread_params(thread_id);
+        params.metadata.cwd = None;
 
-            let err = store
-                .create_thread(params)
-                .await
-                .expect_err("local thread store should require cwd");
+        let err = store
+            .create_thread(params)
+            .await
+            .expect_err("local thread store should require cwd");
 
-            assert!(matches!(
-                err,
-                ThreadStoreError::InvalidRequest { message }
-                    if message == "local thread store requires a cwd"
-            ));
+        assert!(matches!(
+            err,
+            ThreadStoreError::InvalidRequest { message }
+                if message == "local thread store requires a cwd"
+        ));
 
-            let mut valid_params = create_thread_params(thread_id);
-            valid_params.history_mode = history_mode;
-            competing_store
-                .create_thread(valid_params)
-                .await
-                .expect("failed initialization should release cross-process writer ownership");
-        }
+        let valid_params = create_thread_params(thread_id);
+        competing_store
+            .create_thread(valid_params)
+            .await
+            .expect("failed initialization should release cross-process writer ownership");
     }
 
     #[tokio::test]
     async fn discard_thread_drops_unmaterialized_live_writer() {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-        for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
-            let thread_id = ThreadId::default();
-            let mut params = create_thread_params(thread_id);
-            params.history_mode = history_mode;
+        let thread_id = ThreadId::default();
+        let params = create_thread_params(thread_id);
 
-            store
-                .create_thread(params)
+        store
+            .create_thread(params)
+            .await
+            .expect("create live thread");
+        let rollout_path = store
+            .live_rollout_path(thread_id)
+            .await
+            .expect("load rollout path");
+        {
+            let recorder = store
+                .live_recorders
+                .lock()
                 .await
-                .expect("create live thread");
-            let rollout_path = store
-                .live_rollout_path(thread_id)
+                .get(&thread_id)
+                .expect("live recorder")
+                .recorder
+                .clone();
+            recorder
+                .record_canonical_items(&[user_message_item(thread_id, "deferred item to discard")])
                 .await
-                .expect("load rollout path");
-            {
-                let recorder = store
-                    .live_recorders
-                    .lock()
-                    .await
-                    .get(&thread_id)
-                    .expect("live recorder")
-                    .recorder
-                    .clone();
-                recorder
-                    .record_canonical_items(&[user_message_item("deferred item to discard")])
-                    .await
-                    .expect("queue deferred item without materializing it");
-            }
-            assert!(!rollout_path.exists());
-
-            let lock_path = home
-                .path()
-                .join("thread-writer-locks")
-                .join(format!("{thread_id}.lock"));
-            assert!(lock_path.exists());
-            store
-                .discard_thread(thread_id)
-                .await
-                .expect("discard live thread");
-
-            assert!(!rollout_path.exists());
-            assert!(!lock_path.exists());
-            let err = store
-                .append_items(AppendThreadItemsParams {
-                    thread_id,
-                    items: vec![user_message_item("write after discard")],
-                })
-                .await
-                .expect_err("discard should remove the live thread writer");
-            assert!(
-                matches!(err, ThreadStoreError::ThreadNotFound { thread_id: missing } if missing == thread_id)
-            );
+                .expect("queue deferred item without materializing it");
         }
+        assert!(!rollout_path.exists());
+
+        let lock_path = home
+            .path()
+            .join("thread-writer-locks")
+            .join(format!("{thread_id}.lock"));
+        assert!(lock_path.exists());
+        store
+            .discard_thread(thread_id)
+            .await
+            .expect("discard live thread");
+
+        assert!(!rollout_path.exists());
+        assert!(!lock_path.exists());
+        let err = store
+            .append_items(AppendThreadItemsParams {
+                thread_id,
+                items: vec![user_message_item(thread_id, "write after discard")],
+            })
+            .await
+            .expect_err("discard should remove the live thread writer");
+        assert!(
+            matches!(err, ThreadStoreError::ThreadNotFound { thread_id: missing } if missing == thread_id)
+        );
     }
 
     #[tokio::test]
@@ -1793,7 +1738,7 @@ mod tests {
         first_store
             .append_items(AppendThreadItemsParams {
                 thread_id,
-                items: vec![user_message_item("before resume")],
+                items: vec![user_message_item(thread_id, "before resume")],
             })
             .await
             .expect("append initial item");
@@ -1820,7 +1765,6 @@ mod tests {
             chrono::Utc::now(),
             SessionSource::Exec,
         );
-        builder.history_mode = ThreadHistoryMode::Legacy;
         builder.cwd = home.path().to_path_buf();
         let metadata = builder.build("test-provider");
         runtime
@@ -1829,21 +1773,27 @@ mod tests {
             .expect("store stale sqlite path");
 
         let resumed_store = LocalThreadStore::new(config, Some(runtime));
+        let mut request = ResumeThreadParams {
+            history_revision: None,
+            thread_id,
+            rollout_path: None,
+            history: None,
+            include_archived: true,
+            metadata: thread_metadata(),
+        };
+        assert!(matches!(
+            resumed_store.resume_thread(request.clone()).await,
+            Err(ThreadStoreError::ThreadNotFound { .. })
+        ));
+        request.rollout_path = Some(rollout_path.clone());
         resumed_store
-            .resume_thread(ResumeThreadParams {
-                history_revision: None,
-                thread_id,
-                rollout_path: None,
-                history: None,
-                include_archived: true,
-                metadata: thread_metadata(),
-            })
+            .resume_thread(request)
             .await
-            .expect("resume live thread");
+            .expect("resume explicitly selected rollout");
         resumed_store
             .append_items(AppendThreadItemsParams {
                 thread_id,
-                items: vec![user_message_item("after resume")],
+                items: vec![user_message_item(thread_id, "after resume")],
             })
             .await
             .expect("append resumed item");
@@ -1863,97 +1813,94 @@ mod tests {
         let primary = LocalThreadStore::new(config.clone(), /*state_db*/ None);
         let secondary = LocalThreadStore::new(config, /*state_db*/ None);
 
-        for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
-            let thread_id = ThreadId::default();
-            let mut create_params = create_thread_params(thread_id);
-            create_params.history_mode = history_mode;
+        let thread_id = ThreadId::default();
+        let create_params = create_thread_params(thread_id);
 
-            primary
-                .create_thread(create_params.clone())
-                .await
-                .expect("create live thread");
-            primary
-                .persist_thread(thread_id, PersistContext::Standard)
-                .await
-                .expect("persist thread for resume");
-            let rollout_path = primary
-                .live_rollout_path(thread_id)
-                .await
-                .expect("load rollout path");
-            let snapshot = primary
-                .load_latest_model_context(LoadThreadHistoryParams {
-                    thread_id,
-                    include_archived: true,
-                })
-                .await
-                .expect("load initial snapshot");
-            let mut expected = snapshot.items;
-            let resume_params = ResumeThreadParams {
-                history_revision: snapshot.revision,
+        primary
+            .create_thread(create_params.clone())
+            .await
+            .expect("create live thread");
+        primary
+            .persist_thread(thread_id, PersistContext::Standard)
+            .await
+            .expect("persist thread for resume");
+        let rollout_path = primary
+            .live_rollout_path(thread_id)
+            .await
+            .expect("load rollout path");
+        let snapshot = primary
+            .load_latest_model_context(LoadThreadHistoryParams {
                 thread_id,
-                rollout_path: Some(rollout_path),
-                history: Some(Arc::new(expected.clone())),
                 include_archived: true,
-                metadata: thread_metadata(),
-            };
+            })
+            .await
+            .expect("load initial snapshot");
+        let mut expected = snapshot.items;
+        let resume_params = ResumeThreadParams {
+            history_revision: snapshot.revision,
+            thread_id,
+            rollout_path: Some(rollout_path),
+            history: Some(Arc::new(expected.clone())),
+            include_archived: true,
+            metadata: thread_metadata(),
+        };
 
-            let error = secondary
-                .create_thread(create_params)
-                .await
-                .expect_err("competing create should fail");
-            assert!(matches!(error, ThreadStoreError::Conflict { .. }));
+        let error = secondary
+            .create_thread(create_params)
+            .await
+            .expect_err("competing create should fail");
+        assert!(matches!(error, ThreadStoreError::Conflict { .. }));
 
-            let error = secondary
-                .resume_thread(resume_params.clone())
-                .await
-                .expect_err("competing resume should fail");
-            assert!(matches!(error, ThreadStoreError::Conflict { .. }));
+        let error = secondary
+            .resume_thread(resume_params.clone())
+            .await
+            .expect_err("competing resume should fail");
+        assert!(matches!(error, ThreadStoreError::Conflict { .. }));
 
-            primary
-                .shutdown_thread(thread_id)
-                .await
-                .expect("release writer");
-            let unchanged = secondary
-                .resume_thread(resume_params.clone())
-                .await
-                .expect("resume unchanged snapshot");
-            assert!(Arc::ptr_eq(
-                &unchanged,
-                resume_params.history.as_ref().unwrap()
-            ));
+        primary
+            .shutdown_thread(thread_id)
+            .await
+            .expect("release writer");
+        let unchanged = secondary
+            .resume_thread(resume_params.clone())
+            .await
+            .expect("resume unchanged snapshot");
+        assert!(Arc::ptr_eq(
+            &unchanged,
+            resume_params.history.as_ref().unwrap()
+        ));
 
-            let late_edit = RolloutItem::ResponseItem(
-                ResponseItem::Message {
-                    status: None,
-                    encrypted_content: None,
-                    id: None,
-                    role: "user".to_string(),
-                    content: vec![ContentItem::InputText {
-                        text: "edit after the initial snapshot".to_string(),
-                    }],
-                    phase: None,
-                    internal_chat_message_metadata_passthrough: None,
-                }
-                .into(),
-            );
-            secondary
-                .append_items(AppendThreadItemsParams {
-                    thread_id,
-                    items: vec![late_edit.clone()],
-                })
-                .await
-                .expect("append before handing off writer ownership");
-            expected.push(late_edit);
-            secondary
-                .shutdown_thread(thread_id)
-                .await
-                .expect("shutdown should release writer ownership");
-            let resumed = primary
-                .resume_thread(resume_params)
-                .await
-                .expect("resume after shutdown should acquire writer ownership");
-            assert_eq!(serde_json::json!(*resumed), serde_json::json!(expected));
-        }
+        let late_edit = RolloutItem::ResponseItem(
+            ResponseItem::Message {
+                status: None,
+                encrypted_content: None,
+                id: None,
+                role: "user".to_string(),
+                content: vec![ContentItem::InputText {
+                    text: "edit after the initial snapshot".to_string(),
+                }],
+                phase: None,
+                internal_chat_message_metadata_passthrough: None,
+            }
+            .into(),
+        );
+        secondary
+            .append_items(AppendThreadItemsParams {
+                thread_id,
+                items: vec![late_edit.clone()],
+            })
+            .await
+            .expect("append before handing off writer ownership");
+        expected.push(late_edit);
+        secondary
+            .shutdown_thread(thread_id)
+            .await
+            .expect("shutdown should release writer ownership");
+        let resumed = primary
+            .resume_thread(resume_params)
+            .await
+            .expect("resume after shutdown should acquire writer ownership");
+        assert_eq!(serde_json::json!(*resumed), serde_json::json!(expected));
     }
 
     #[tokio::test]
@@ -2013,13 +1960,8 @@ mod tests {
             LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let uuid = uuid::Uuid::from_u128(408);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let rollout_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-04T11-30-00",
-            uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("session file");
+        let rollout_path =
+            write_session_file(home.path(), "2025-01-04T11-30-00", uuid).expect("session file");
         let err = store
             .resume_thread(ResumeThreadParams {
                 history_revision: None,
@@ -2053,7 +1995,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn load_history_preserves_legacy_rollout_replay() {
+    async fn load_history_preserves_complete_rollout_replay() {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let uuid = uuid::Uuid::from_u128(/*v*/ 409);
@@ -2062,7 +2004,7 @@ mod tests {
             write_session_file(home.path(), "2025-01-04T10-00-00", uuid).expect("session file");
         let (items, _, _) = RolloutRecorder::load_rollout_items(rollout_path.as_path())
             .await
-            .expect("load legacy rollout");
+            .expect("load rollout");
 
         let history = store
             .load_history(LoadThreadHistoryParams {
@@ -2070,7 +2012,7 @@ mod tests {
                 include_archived: false,
             })
             .await
-            .expect("load legacy history");
+            .expect("load history");
 
         assert_eq!(
             serde_json::to_value(history).expect("serialize history"),
@@ -2107,7 +2049,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
-                items: vec![user_message_item("external history item")],
+                items: vec![user_message_item(thread_id, "external history item")],
             })
             .await
             .expect("append live item");
@@ -2127,7 +2069,7 @@ mod tests {
         assert!(history.items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "external history item"
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) if matches!(&event.item, TurnItem::UserMessage(user) if user.as_legacy_user_message_event().message == "external history item")
             )
         }));
     }
@@ -2158,7 +2100,7 @@ mod tests {
             .read_thread(ReadThreadParams {
                 thread_id,
                 include_archived: false,
-                include_history: true,
+                include_history: false,
             })
             .await
             .expect("read external live thread");
@@ -2167,12 +2109,7 @@ mod tests {
             thread.rollout_path,
             Some(std::fs::canonicalize(rollout_path).expect("canonical rollout path"))
         );
-        assert!(thread.history.expect("history").items.iter().any(|item| {
-            matches!(
-                item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "Hello from user"
-            )
-        }));
+        assert!(thread.history.is_none());
 
         let error = store
             .prepare_fork(PrepareForkParams {
@@ -2221,7 +2158,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
-                items: vec![user_message_item("archived live history item")],
+                items: vec![user_message_item(thread_id, "archived live history item")],
             })
             .await
             .expect("append live item");
@@ -2261,13 +2198,13 @@ mod tests {
         assert!(history.items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "archived live history item"
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) if matches!(&event.item, TurnItem::UserMessage(user) if user.as_legacy_user_message_event().message == "archived live history item")
             )
         }));
     }
 
     #[tokio::test]
-    async fn read_thread_by_rollout_path_includes_history() {
+    async fn read_thread_by_rollout_path_returns_live_metadata() {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let thread_id = ThreadId::default();
@@ -2279,7 +2216,7 @@ mod tests {
         store
             .append_items(AppendThreadItemsParams {
                 thread_id,
-                items: vec![user_message_item("path read")],
+                items: vec![user_message_item(thread_id, "path read")],
             })
             .await
             .expect("append item");
@@ -2293,39 +2230,23 @@ mod tests {
             .read_thread_by_rollout_path(
                 rollout_path,
                 /*include_archived*/ true,
-                /*include_history*/ true,
+                /*include_history*/ false,
             )
             .await
             .expect("read thread by rollout path");
 
         assert_eq!(thread.thread_id, thread_id);
-        assert_eq!(thread.history_mode, ThreadHistoryMode::Legacy);
-        assert_eq!(
-            thread
-                .history
-                .as_ref()
-                .expect("history")
-                .items
-                .iter()
-                .filter(|item| matches!(item, RolloutItem::EventMsg(EventMsg::UserMessage(_))))
-                .count(),
-            1
-        );
+        assert!(thread.history.is_none());
     }
 
     #[tokio::test]
-    async fn paginated_threads_allow_metadata_reads_and_resume_but_reject_legacy_history_paths() {
+    async fn local_full_replay_is_separate_from_metadata_reads() {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let uuid = uuid::Uuid::from_u128(408);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let rollout_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-04T12-00-00",
-            uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("session file");
+        let rollout_path =
+            write_session_file(home.path(), "2025-01-04T12-00-00", uuid).expect("session file");
 
         let thread = store
             .read_thread(ReadThreadParams {
@@ -2335,7 +2256,6 @@ mod tests {
             })
             .await
             .expect("metadata read");
-        assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
         assert!(thread.history.is_none());
 
         let thread = store
@@ -2346,7 +2266,6 @@ mod tests {
             )
             .await
             .expect("metadata path read");
-        assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
         assert!(thread.history.is_none());
 
         assert_paginated_threads_unsupported(
@@ -2376,17 +2295,8 @@ mod tests {
             })
             .await
             .expect("complete history load should succeed");
-        let session_meta = codex_rollout::read_session_meta_line(rollout_path.as_path())
-            .await
-            .expect("read canonical session metadata");
-        assert_eq!(
-            serde_json::to_value(history).expect("serialize history"),
-            serde_json::to_value(StoredThreadHistory {
-                thread_id,
-                items: vec![RolloutItem::SessionMeta(Box::new(session_meta))],
-                revision: None,
-            })
-            .expect("serialize expected history")
+        assert!(
+            matches!(history.items.as_slice(), [RolloutItem::SessionMeta(meta), RolloutItem::ResponseItem(_), RolloutItem::EventMsg(EventMsg::ItemCompleted(_))] if meta.meta.id == thread_id)
         );
         store
             .resume_thread(ResumeThreadParams {
@@ -2402,12 +2312,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paginated_live_appends_use_paginated_history_mode() {
+    async fn live_appends_filter_redundant_user_events() {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let thread_id = ThreadId::default();
-        let mut create_params = create_thread_params(thread_id);
-        create_params.history_mode = ThreadHistoryMode::Paginated;
+        let create_params = create_thread_params(thread_id);
         store
             .create_thread(create_params)
             .await
@@ -2428,7 +2337,10 @@ mod tests {
             .append_items(AppendThreadItemsParams {
                 thread_id,
                 items: vec![
-                    user_message_item("legacy event should not persist"),
+                    RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
+                        message: "legacy event should not persist".to_string(),
+                        ..Default::default()
+                    })),
                     paginated_item,
                 ],
             })
@@ -2477,7 +2389,6 @@ mod tests {
             // Merge-safety anchor: new fixture threads use an explicit Resolve binding just as
             // ordinary runtime creation does.
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: uuid::Uuid::now_v7().to_string(),
@@ -2503,17 +2414,6 @@ mod tests {
         }
     }
 
-    fn user_message_item(message: &str) -> RolloutItem {
-        RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
-            client_id: None,
-            message: message.to_string(),
-            images: None,
-            local_images: Vec::new(),
-            text_elements: Vec::new(),
-            ..Default::default()
-        }))
-    }
-
     async fn assert_rollout_contains_message(path: &std::path::Path, expected: &str) {
         let (items, _, _) = RolloutRecorder::load_rollout_items(path)
             .await
@@ -2521,7 +2421,7 @@ mod tests {
         assert!(items.iter().any(|item| {
             matches!(
                 item,
-                RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == expected
+                RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) if matches!(&event.item, TurnItem::UserMessage(user) if user.as_legacy_user_message_event().message == expected)
             )
         }));
     }

@@ -9,12 +9,15 @@ use chrono::TimeZone;
 use codex_protocol::SanitizedGitUrl;
 use codex_protocol::SessionId;
 use codex_protocol::ThreadId;
+use codex_protocol::items::TurnItem;
+use codex_protocol::items::UserMessageItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::AgentUsageHintBinding;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HistoryPosition;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::RateLimitSnapshot;
 use codex_protocol::protocol::RateLimitWindow;
 use codex_protocol::protocol::SandboxPolicy;
@@ -26,6 +29,7 @@ use codex_protocol::protocol::TokenCountEvent;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::security_risk::SecurityRiskScore;
+use codex_protocol::user_input::UserInput;
 use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
 use std::collections::BTreeMap;
@@ -65,6 +69,20 @@ fn paginated_session_meta_item(thread_id: ThreadId, cwd: &Path) -> RolloutItem {
             ..SessionMeta::default()
         },
         git: None,
+    }))
+}
+
+fn completed_user_message(thread_id: ThreadId, message: &str) -> RolloutItem {
+    RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+        content_token_count: None,
+        thread_id,
+        turn_id: "turn-1".to_string(),
+        item: TurnItem::UserMessage(UserMessageItem::new(&[UserInput::Text {
+            text: message.to_string(),
+            text_elements: Vec::new(),
+        }])),
+        started_at_ms: Some(0),
+        completed_at_ms: 1,
     }))
 }
 
@@ -144,8 +162,10 @@ fn write_session_file(root: &Path, ts: &str, uuid: Uuid) -> std::io::Result<Path
     let mut file = File::create(&path)?;
     let meta = serde_json::json!({
         "timestamp": ts,
+        "ordinal": 0,
         "type": "session_meta",
         "payload": {
+            "history_mode": "paginated",
             "session_id": uuid,
             "id": uuid,
             "timestamp": ts,
@@ -157,16 +177,12 @@ fn write_session_file(root: &Path, ts: &str, uuid: Uuid) -> std::io::Result<Path
         },
     });
     writeln!(file, "{meta}")?;
-    let user_event = serde_json::json!({
-        "timestamp": ts,
-        "type": "event_msg",
-        "payload": {
-            "type": "user_message",
-            "message": "Hello from user",
-            "kind": "plain",
-        },
-    });
-    writeln!(file, "{user_event}")?;
+    let user_event = RolloutLine {
+        timestamp: ts.to_string(),
+        ordinal: Some(1),
+        item: completed_user_message(ThreadId::from_u128(uuid.as_u128()), "Hello from user"),
+    };
+    writeln!(file, "{}", serde_json::to_string(&user_event)?)?;
     Ok(path)
 }
 
@@ -265,7 +281,7 @@ async fn state_db_init_backfills_before_returning() -> anyhow::Result<()> {
             dynamic_tools: None,
             selected_capability_roots: Vec::new(),
             memory_mode: None,
-            history_mode: Default::default(),
+            history_mode: ThreadHistoryMode::Paginated,
             history_base: None,
             subagent_history_start_ordinal: None,
             multi_agent_version: None,
@@ -277,20 +293,13 @@ async fn state_db_init_backfills_before_returning() -> anyhow::Result<()> {
     let lines = [
         RolloutLine {
             timestamp: "2026-01-27T12:34:56Z".to_string(),
-            ordinal: None,
+            ordinal: Some(0),
             item: RolloutItem::SessionMeta(Box::new(session_meta_line)),
         },
         RolloutLine {
             timestamp: "2026-01-27T12:34:57Z".to_string(),
-            ordinal: None,
-            item: RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
-                client_id: None,
-                message: "hello from startup backfill".to_string(),
-                images: None,
-                local_images: Vec::new(),
-                text_elements: Vec::new(),
-                ..Default::default()
-            })),
+            ordinal: Some(1),
+            item: completed_user_message(thread_id, "hello from startup backfill"),
         },
     ];
     let jsonl = lines
@@ -330,8 +339,10 @@ async fn load_rollout_items_defaults_legacy_session_id() -> std::io::Result<()> 
         "{}",
         serde_json::json!({
             "timestamp": ts,
+            "ordinal": 0,
             "type": "session_meta",
             "payload": {
+                "history_mode": "paginated",
                 "id": thread_id,
                 "timestamp": ts,
                 "cwd": ".",
@@ -347,6 +358,7 @@ async fn load_rollout_items_defaults_legacy_session_id() -> std::io::Result<()> 
         "{}",
         serde_json::json!({
             "timestamp": ts,
+            "ordinal": 1,
             "type": "response_item",
             "payload": {
                 "type": "ghost_snapshot",
@@ -363,6 +375,7 @@ async fn load_rollout_items_defaults_legacy_session_id() -> std::io::Result<()> 
         "{}",
         serde_json::json!({
             "timestamp": ts,
+            "ordinal": 2,
             "type": "response_item",
             "payload": {
                 "type": "message",
@@ -411,6 +424,7 @@ async fn load_rollout_items_ignores_unknown_fork_source_history_mode() -> std::i
         "{}",
         serde_json::json!({
             "timestamp": "2025-01-03T12:00:01Z",
+            "ordinal": 2,
             "type": "session_meta",
             "payload": {
                 "session_id": source_uuid,
@@ -448,8 +462,10 @@ async fn load_rollout_items_preserves_legacy_guardian_assessment_lines() -> std:
         "{}",
         serde_json::json!({
             "timestamp": ts,
+            "ordinal": 0,
             "type": "session_meta",
             "payload": {
+                "history_mode": "paginated",
                 "session_id": thread_id,
                 "id": thread_id,
                 "timestamp": ts,
@@ -466,6 +482,7 @@ async fn load_rollout_items_preserves_legacy_guardian_assessment_lines() -> std:
         "{}",
         serde_json::json!({
             "timestamp": ts,
+            "ordinal": 1,
             "type": "event_msg",
             "payload": {
                 "type": "guardian_assessment",
@@ -562,8 +579,10 @@ async fn load_rollout_items_filters_legacy_ghost_snapshots_from_compaction_histo
         "{}",
         serde_json::json!({
             "timestamp": ts,
+            "ordinal": 0,
             "type": "session_meta",
             "payload": {
+                "history_mode": "paginated",
                 "session_id": thread_id,
                 "id": thread_id,
                 "timestamp": ts,
@@ -580,6 +599,7 @@ async fn load_rollout_items_filters_legacy_ghost_snapshots_from_compaction_histo
         "{}",
         serde_json::json!({
             "timestamp": ts,
+            "ordinal": 1,
             "type": "compacted",
             "payload": {
                 "message": "summary",
@@ -669,55 +689,51 @@ fn strip_legacy_ghost_snapshot_keeps_checkpoint_metadata_aligned() {
 }
 
 #[tokio::test]
-async fn recorder_preserves_additional_tools_in_both_history_modes() -> std::io::Result<()> {
-    for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
-        let home = TempDir::new().expect("temp dir");
-        let config = test_config(home.path());
-        let thread_id = ThreadId::new();
-        let recorder = RolloutRecorder::new(
-            &config,
-            RolloutRecorderParams::new(
-                thread_id,
-                /*forked_from_id*/ None,
-                /*parent_thread_id*/ None,
-                SessionSource::Exec,
-                /*thread_source*/ None,
-                "test_originator".to_string(),
-                BaseInstructions::default(),
-                Vec::new(),
-            )
-            .with_history_mode(history_mode),
-        )
-        .await?;
-        let item = RolloutItem::ResponseItem(
-            ResponseItem::AdditionalTools {
-                id: None,
-                role: "developer".to_string(),
-                tools: Arc::from([serde_json::json!({
-                    "type": "namespace",
-                    "name": "functions",
-                    "description": "Available tools.",
-                    "tools": [{"type": "function", "name": "lookup",
-                        "description": "Look up a value.",
-                        "parameters": {"type": "object", "properties": {}}}]
-                })]),
-            }
-            .into(),
-        );
-        let persisted = crate::persisted_rollout_items(std::slice::from_ref(&item), history_mode);
-        recorder.record_canonical_items(&persisted).await?;
-        recorder.flush().await?;
-        let (items, loaded_thread_id, parse_errors) =
-            RolloutRecorder::load_rollout_items(recorder.rollout_path()).await?;
-        assert_eq!(loaded_thread_id, Some(thread_id));
-        assert_eq!(parse_errors, 0);
-        assert_eq!(
-            serde_json::to_value(&items[1..])?,
-            serde_json::to_value([item])?
-        );
-        recorder.shutdown().await?;
-    }
-    Ok(())
+async fn recorder_preserves_additional_tools() -> std::io::Result<()> {
+    let home = TempDir::new().expect("temp dir");
+    let config = test_config(home.path());
+    let thread_id = ThreadId::new();
+    let recorder = RolloutRecorder::new(
+        &config,
+        RolloutRecorderParams::new(
+            thread_id,
+            /*forked_from_id*/ None,
+            /*parent_thread_id*/ None,
+            SessionSource::Exec,
+            /*thread_source*/ None,
+            "test_originator".to_string(),
+            BaseInstructions::default(),
+            Vec::new(),
+        ),
+    )
+    .await?;
+    let item = RolloutItem::ResponseItem(
+        ResponseItem::AdditionalTools {
+            id: None,
+            role: "developer".to_string(),
+            tools: Arc::from([serde_json::json!({
+                "type": "namespace",
+                "name": "functions",
+                "description": "Available tools.",
+                "tools": [{"type": "function", "name": "lookup",
+                    "description": "Look up a value.",
+                    "parameters": {"type": "object", "properties": {}}}]
+            })]),
+        }
+        .into(),
+    );
+    let persisted = crate::persisted_rollout_items(std::slice::from_ref(&item));
+    recorder.record_canonical_items(&persisted).await?;
+    recorder.flush().await?;
+    let (items, loaded_thread_id, parse_errors) =
+        RolloutRecorder::load_rollout_items(recorder.rollout_path()).await?;
+    assert_eq!(loaded_thread_id, Some(thread_id));
+    assert_eq!(parse_errors, 0);
+    assert_eq!(
+        serde_json::to_value(&items[1..])?,
+        serde_json::to_value([item])?
+    );
+    recorder.shutdown().await
 }
 
 #[tokio::test]
@@ -740,7 +756,6 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
             Vec::new(),
         )
         .with_session_id(session_id)
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_initial_window_id(initial_window_id.clone()),
     )
     .await?;
@@ -769,16 +784,7 @@ async fn recorder_materializes_on_flush_with_pending_items() -> std::io::Result<
     );
 
     recorder
-        .record_canonical_items(&[RolloutItem::EventMsg(EventMsg::UserMessage(
-            UserMessageEvent {
-                client_id: None,
-                message: "first-user-message".to_string(),
-                images: None,
-                local_images: Vec::new(),
-                text_elements: Vec::new(),
-                ..Default::default()
-            },
-        ))])
+        .record_canonical_items(&[completed_user_message(thread_id, "first-user-message")])
         .await?;
     recorder.flush().await?;
 
@@ -845,8 +851,7 @@ async fn recorder_acknowledges_exact_jsonl_record_spans() -> std::io::Result<()>
             "test_originator".to_string(),
             BaseInstructions::default(),
             Vec::new(),
-        )
-        .with_history_mode(ThreadHistoryMode::Paginated),
+        ),
     )
     .await?;
     let prior = agent_message_item("queued before the request");
@@ -967,47 +972,6 @@ async fn recorder_empty_acknowledged_append_observes_queued_work_without_creatin
 }
 
 #[tokio::test]
-async fn recorder_acknowledged_append_preserves_legacy_missing_ordinals() -> std::io::Result<()> {
-    let home = TempDir::new().expect("temp dir");
-    let config = test_config(home.path());
-    let recorder = RolloutRecorder::new(
-        &config,
-        RolloutRecorderParams::new(
-            ThreadId::new(),
-            /*forked_from_id*/ None,
-            /*parent_thread_id*/ None,
-            SessionSource::Exec,
-            /*thread_source*/ None,
-            "test_originator".to_string(),
-            BaseInstructions::default(),
-            Vec::new(),
-        ),
-    )
-    .await?;
-    let items = [agent_message_item("legacy")];
-    let result = recorder.record_canonical_items_and_flush(&items).await?;
-    let bytes = fs::read(recorder.rollout_path())?;
-    assert_eq!(result.records[0].ordinal, None);
-    assert_eq!(result.frontier, bytes.len() as u64);
-    let values = String::from_utf8(bytes.clone())
-        .expect("JSONL is UTF-8")
-        .lines()
-        .map(serde_json::from_str::<serde_json::Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert!(values.iter().all(|value| value.get("ordinal").is_none()));
-    assert_record_spans(&bytes, &result.records, &items)?;
-    let (loaded, _, parse_errors) = RolloutRecorder::load_rollout_items_with_positions(
-        recorder.rollout_path(),
-        Some(result.frontier),
-    )
-    .await?;
-    assert_eq!(parse_errors, 0);
-    assert_eq!(loaded.last().map(|(span, _)| span), result.records.first());
-
-    recorder.shutdown().await
-}
-
-#[tokio::test]
 async fn resumed_acknowledged_append_starts_after_repaired_existing_stream() -> std::io::Result<()>
 {
     let home = TempDir::new().expect("temp dir");
@@ -1061,7 +1025,6 @@ async fn referenced_paginated_rollout_starts_at_history_cutoff_and_resumes() -> 
             BaseInstructions::default(),
             Vec::new(),
         )
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_history_base(Some(history_base))
         .with_forked_from_ordinal_exclusive(Some(history_base.end_ordinal_exclusive)),
     )
@@ -1129,7 +1092,6 @@ async fn rollout_id_preserves_session_meta_thread_id() -> std::io::Result<()> {
             BaseInstructions::default(),
             Vec::new(),
         )
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_rollout_id(rollout_id),
     )
     .await?;
@@ -1156,60 +1118,20 @@ async fn rollout_id_preserves_session_meta_thread_id() -> std::io::Result<()> {
 }
 
 #[tokio::test]
-async fn recorder_omits_ordinals_from_legacy_rollouts() -> std::io::Result<()> {
-    let home = TempDir::new().expect("temp dir");
-    let config = test_config(home.path());
-    let recorder = RolloutRecorder::new(
-        &config,
-        RolloutRecorderParams::new(
-            ThreadId::new(),
-            /*forked_from_id*/ None,
-            /*parent_thread_id*/ None,
-            SessionSource::Exec,
-            /*thread_source*/ None,
-            "test_originator".to_string(),
-            BaseInstructions::default(),
-            Vec::new(),
-        ),
-    )
-    .await?;
-    recorder
-        .record_canonical_items(&[agent_message_item("legacy")])
-        .await?;
-    recorder.flush().await?;
-
-    let text = fs::read_to_string(recorder.rollout_path())?;
-    let values = text
-        .lines()
-        .map(serde_json::from_str::<serde_json::Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert!(values.iter().all(|value| value.get("ordinal").is_none()));
-
-    recorder.shutdown().await
-}
-
-#[tokio::test]
-async fn resumed_empty_rollout_omits_ordinals() -> std::io::Result<()> {
-    let home = TempDir::new().expect("temp dir");
-    let config = test_config(home.path());
-    let rollout_path = home.path().join("rollout.jsonl");
-    File::create(&rollout_path)?;
-
-    let recorder =
-        RolloutRecorder::new(&config, RolloutRecorderParams::resume(rollout_path.clone())).await?;
-    recorder
-        .record_canonical_items(&[agent_message_item("legacy")])
-        .await?;
-    recorder.flush().await?;
-
-    let text = fs::read_to_string(rollout_path)?;
-    let values = text
-        .lines()
-        .map(serde_json::from_str::<serde_json::Value>)
-        .collect::<Result<Vec<_>, _>>()?;
-    assert!(values.iter().all(|value| value.get("ordinal").is_none()));
-
-    recorder.shutdown().await
+async fn resume_rejects_empty_rollout_without_appending() -> std::io::Result<()> {
+    let home = TempDir::new()?;
+    let path = home.path().join("rollout.jsonl");
+    File::create(&path)?;
+    assert!(
+        RolloutRecorder::new(
+            &test_config(home.path()),
+            RolloutRecorderParams::resume(path.clone())
+        )
+        .await
+        .is_err()
+    );
+    assert_eq!(fs::metadata(path)?.len(), 0);
+    Ok(())
 }
 
 #[tokio::test]
@@ -1434,7 +1356,7 @@ async fn writer_state_retries_write_error_before_reporting_flush_success() -> st
         meta: None,
         cwd: home.path().to_path_buf(),
         rollout_path: rollout_path.clone(),
-        ordinal_state: RolloutOrdinalState::Legacy,
+        ordinal_state: RolloutOrdinalState::for_new_rollout(None),
         last_logged_error: None,
     };
     state.add_items(vec![RolloutItem::EventMsg(EventMsg::AgentMessage(
@@ -1494,8 +1416,7 @@ async fn resumed_paginated_rollout_continues_after_decimal_token_count() -> std:
             "test_originator".to_string(),
             BaseInstructions::default(),
             Vec::new(),
-        )
-        .with_history_mode(ThreadHistoryMode::Paginated),
+        ),
     )
     .await?;
     let rollout_path = recorder.rollout_path().to_path_buf();
@@ -1677,17 +1598,9 @@ async fn discovery_without_database_skips_attached_threads_before_pagination() -
     let _oldest = write_session_file(home.path(), "2025-01-01T12-00-00", Uuid::from_u128(9003))?;
     let parent = ThreadId::from_string(&Uuid::from_u128(9001).to_string()).unwrap();
     crate::append_thread_name(home.path(), parent, "shared title").await?;
-    for (timestamp, uuid, mode) in [
-        (
-            "2025-01-04T12-00-00",
-            Uuid::from_u128(9004),
-            ThreadHistoryMode::Legacy,
-        ),
-        (
-            "2025-01-03T06-00-00",
-            Uuid::from_u128(9005),
-            ThreadHistoryMode::Paginated,
-        ),
+    for (timestamp, uuid) in [
+        ("2025-01-04T12-00-00", Uuid::from_u128(9004)),
+        ("2025-01-03T06-00-00", Uuid::from_u128(9005)),
     ] {
         let path = write_session_file(home.path(), timestamp, uuid)?;
         let mut lines = read_rollout_lines(&path)?;
@@ -1696,7 +1609,6 @@ async fn discovery_without_database_skips_attached_threads_before_pagination() -
         };
         meta.meta.attached_thread = true;
         meta.meta.forked_from_id = Some(parent);
-        meta.meta.history_mode = mode;
         let mut file = File::create(&path)?;
         for line in lines {
             writeln!(file, "{}", serde_json::to_string(&line)?)?;
@@ -1948,8 +1860,10 @@ async fn list_threads_state_db_only_skips_jsonl_repair_scan() -> std::io::Result
     let mut file = File::create(&path)?;
     let meta = serde_json::json!({
         "timestamp": ts,
+        "ordinal": 0,
         "type": "session_meta",
         "payload": {
+            "history_mode": "paginated",
             "session_id": uuid,
             "id": uuid,
             "timestamp": ts,
@@ -1961,16 +1875,12 @@ async fn list_threads_state_db_only_skips_jsonl_repair_scan() -> std::io::Result
         },
     });
     writeln!(file, "{meta}")?;
-    let user_event = serde_json::json!({
-        "timestamp": ts,
-        "type": "event_msg",
-        "payload": {
-            "type": "user_message",
-            "message": "Hello from user",
-            "kind": "plain",
-        },
-    });
-    writeln!(file, "{user_event}")?;
+    let user_event = RolloutLine {
+        timestamp: ts.to_string(),
+        ordinal: Some(1),
+        item: completed_user_message(ThreadId::from_u128(uuid.as_u128()), "Hello from user"),
+    };
+    writeln!(file, "{}", serde_json::to_string(&user_event)?)?;
 
     let cwd_filters = [home.path().to_path_buf()];
     let state_db_only_page = RolloutRecorder::list_threads_from_state_db(
@@ -2223,7 +2133,6 @@ fn fill_missing_thread_item_metadata_preserves_identity_and_prefers_state_git_fi
                 .expect("valid git remote URL"),
         ),
         source: None,
-        history_mode: Default::default(),
         parent_thread_id: None,
         agent_nickname: None,
         agent_role: None,
@@ -2256,7 +2165,6 @@ fn fill_missing_thread_item_metadata_preserves_identity_and_prefers_state_git_fi
                 .expect("valid git remote URL"),
         ),
         source: Some(SessionSource::Exec),
-        history_mode: Default::default(),
         parent_thread_id: None,
         agent_nickname: Some("state-agent".to_string()),
         agent_role: Some("state-role".to_string()),
@@ -2406,7 +2314,7 @@ async fn resume_candidate_matches_cwd_reads_latest_turn_context() -> std::io::Re
     let mut file = std::fs::OpenOptions::new().append(true).open(&path)?;
     let turn_context = RolloutLine {
         timestamp: "2025-01-03T13:00:01Z".to_string(),
-        ordinal: None,
+        ordinal: Some(2),
         item: RolloutItem::TurnContext(TurnContextItem {
             turn_id: Some("turn-1".to_string()),
             root_turn_id: None,

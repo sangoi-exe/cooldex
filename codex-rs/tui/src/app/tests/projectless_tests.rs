@@ -119,7 +119,6 @@ sandbox = "unelevated"
             path: None,
             thread_id: saved.session.thread_id,
             cwd: Some(source.path().to_path_buf()),
-            history_mode: None,
         },
     )
     .await?;

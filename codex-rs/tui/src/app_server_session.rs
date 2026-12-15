@@ -199,52 +199,17 @@ enum ForkConfigSource {
     Session,
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum ThreadHistorySupport {
-    Paginated,
-    LegacyOnly,
-}
-
 fn bootstrap_request_error(context: &'static str, err: TypedRequestError) -> color_eyre::Report {
     let message = format!("{context}: {err}");
     color_eyre::Report::new(err).wrap_err(message)
 }
 
-pub(crate) fn is_history_pagination_unsupported(source: &JSONRPCErrorError) -> bool {
-    if source.code == JSONRPC_METHOD_NOT_FOUND {
-        return true;
-    }
-
-    if !matches!(
-        source.code,
-        JSONRPC_INVALID_REQUEST | JSONRPC_INVALID_PARAMS
-    ) {
-        return false;
-    }
-
-    let message = source.message.to_ascii_lowercase();
-    [
-        "historymode",
-        "history mode",
-        "excludeturns",
-        "exclude turns",
-        "thread/turns/list",
-        "thread/items/list",
-    ]
-    .into_iter()
-    .any(|field| message.contains(field))
-        || (message.contains("paginated")
-            && ["unknown variant", "unsupported variant", "invalid enum"]
-                .into_iter()
-                .any(|error| message.contains(error)))
-}
-
-pub(crate) async fn request_thread_start_with_history_fallback(
+// Merge-safety anchor: retry unsupported dynamic tools without weakening the paging requirement.
+pub(crate) async fn request_thread_start(
     request_handle: &AppServerRequestHandle,
     mut request_id: RequestId,
     mut params: ThreadStartParams,
-) -> std::result::Result<(ThreadStartResponse, ThreadHistorySupport, bool), TypedRequestError> {
-    let mut history_support = ThreadHistorySupport::Paginated;
+) -> std::result::Result<(ThreadStartResponse, bool), TypedRequestError> {
     loop {
         match request_handle
             .request_typed(ClientRequest::ThreadStart {
@@ -259,14 +224,7 @@ pub(crate) async fn request_thread_start_with_history_fallback(
                         .config
                         .as_ref()
                         .is_some_and(|config| config.contains_key("mcp_servers.codex_tui"));
-                return Ok((response, history_support, task_tools_available));
-            }
-            Err(TypedRequestError::Server { source, .. })
-                if params.history_mode.is_some() && is_history_pagination_unsupported(&source) =>
-            {
-                params.history_mode = None;
-                history_support = ThreadHistorySupport::LegacyOnly;
-                request_id = RequestId::String(format!("legacy-thread-start-{}", Uuid::new_v4()));
+                return Ok((response, task_tools_available));
             }
             Err(TypedRequestError::Server { source, .. })
                 if params.dynamic_tools.is_some()
@@ -286,7 +244,8 @@ pub(crate) async fn request_thread_start_with_history_fallback(
                     "app server does not support TUI dynamic tools; starting without them"
                 );
                 params.dynamic_tools = None;
-                request_id = RequestId::String(format!("legacy-thread-start-{}", Uuid::new_v4()));
+                request_id =
+                    RequestId::String(format!("thread-start-without-tools-{}", Uuid::new_v4()));
             }
             Err(err) => return Err(err),
         }
@@ -356,7 +315,6 @@ pub(crate) struct AppServerSession {
     thread_params_mode: ThreadParamsMode,
     /// Explicit CLI provider selection, distinct from resolved configuration defaults.
     pub(crate) model_provider_override: Option<String>,
-    history_support: ThreadHistorySupport,
     pub(crate) thread_settings_update_supported: bool,
     default_model: Option<String>,
     available_models: Vec<ModelPreset>,
@@ -562,7 +520,6 @@ impl AppServerSession {
             remote_cwd_override: None,
             thread_params_mode,
             model_provider_override: None,
-            history_support: ThreadHistorySupport::Paginated,
             thread_settings_update_supported: true,
             default_model: None,
             available_models: Vec::new(),
@@ -588,7 +545,6 @@ impl AppServerSession {
         view.request_id_namespace = Some(Uuid::new_v4());
         view.remote_cwd_override = self.remote_cwd_override.clone();
         view.model_provider_override = self.model_provider_override.clone();
-        view.history_support = self.history_support;
         view.thread_settings_update_supported = self.thread_settings_update_supported;
         view.default_model = self.default_model.clone();
         view.available_models = self.available_models.clone();
@@ -1052,10 +1008,6 @@ impl AppServerSession {
         self.managed_new_thread_defaults.as_ref()
     }
 
-    pub(crate) fn supports_paginated_history(&self) -> bool {
-        self.history_support == ThreadHistorySupport::Paginated
-    }
-
     /// Fetches the current account info without refreshing the auth token.
     ///
     /// Used by both `bootstrap` (to populate the initial UI) and `get_login_status`
@@ -1144,23 +1096,17 @@ impl AppServerSession {
             params.approvals_reviewer = selected_profile.approvals_reviewer.map(Into::into);
             remove_permission_config_overrides(&mut params.config);
         }
-        if self.history_support == ThreadHistorySupport::LegacyOnly {
-            params.history_mode = None;
-        }
         if self.thread_params_mode.settings_owner() == ThreadSettingsOwner::Client {
             self.thread_tool_transport().validate_config(config)?;
             self.thread_tool_transport().configure(&mut params);
         }
         let request_handle = self.request_handle();
-        let (response, history_support, task_tools_available) =
-            request_thread_start_with_history_fallback(&request_handle, request_id, params)
+        let (response, task_tools_available) =
+            request_thread_start(&request_handle, request_id, params)
                 .await
                 .map_err(|err| {
                     bootstrap_request_error("thread/start failed during TUI bootstrap", err)
                 })?;
-        if history_support == ThreadHistorySupport::LegacyOnly {
-            self.history_support = ThreadHistorySupport::LegacyOnly;
-        }
         // An explicit server selection must not reuse the client's local display policy.
         let selected_permissions = selected_profile.map(|_| {
             PermissionProfile::from_legacy_sandbox_policy_for_cwd(
@@ -1302,11 +1248,6 @@ impl AppServerSession {
                 .ok(),
             ForkPresentation::SideConversation => None,
         };
-        let exclude_turns = self.history_support == ThreadHistorySupport::Paginated
-            && (fork_parent
-                .as_ref()
-                .is_some_and(|thread| thread.history_mode == ThreadHistoryMode::Paginated)
-                || presentation == ForkPresentation::SideConversation);
         let request_id = self.next_request_id();
         let session_config = if config.model.is_none() {
             // Avoid inferring a tier from the stale client default model.
@@ -1318,7 +1259,7 @@ impl AppServerSession {
             last_turn_id,
             before_turn_id,
             defer_goal_continuation: goal_continuation == ForkGoalContinuation::DeferUntilNextTurn,
-            exclude_turns,
+            exclude_turns: true,
             ..thread_fork_params_from_config(
                 session_config,
                 thread_id,
@@ -1366,36 +1307,13 @@ impl AppServerSession {
         }
         self.thread_tool_transport()
             .configure_mcp(&mut params.config);
-        let response: ThreadForkResponse = match self
+        let mut response: ThreadForkResponse = self
             .request_handle
-            .request_typed(ClientRequest::ThreadFork {
-                request_id,
-                params: params.clone(),
-            })
+            .request_typed(ClientRequest::ThreadFork { request_id, params })
             .await
-        {
-            Ok(response) => response,
-            Err(TypedRequestError::Server { source, .. })
-                if params.exclude_turns && is_history_pagination_unsupported(&source) =>
-            {
-                self.history_support = ThreadHistorySupport::LegacyOnly;
-                params.exclude_turns = false;
-                let request_id = self.next_request_id();
-                self.request_handle
-                    .request_typed(ClientRequest::ThreadFork { request_id, params })
-                    .await
-                    .map_err(|err| {
-                        bootstrap_request_error("thread/fork failed during TUI bootstrap", err)
-                    })?
-            }
-            Err(err) => {
-                return Err(bootstrap_request_error(
-                    "thread/fork failed during TUI bootstrap",
-                    err,
-                ));
-            }
-        };
-        let mut response = response;
+            .map_err(|err| {
+                bootstrap_request_error("thread/fork failed during TUI bootstrap", err)
+            })?;
         if presentation == ForkPresentation::Regular
             && !response.thread.ephemeral
             && let Err(error) = self
@@ -1531,43 +1449,12 @@ impl AppServerSession {
                     include_turns,
                 },
             })
-            .await;
-        let mut response: ThreadReadResponse = match response {
-            Ok(response) => {
-                // Freeze the metadata revision observed before history hydration.
-                if !include_turns {
-                    self.remember_read_state(thread_id, response.read_state);
-                }
-                return Ok(response.thread);
-            }
-            Err(TypedRequestError::Server { source, .. })
-                if include_turns
-                    && source.message
-                        == "paginated threads do not support thread/read(includeTurns=true)" =>
-            {
-                let request_id = self.next_request_id();
-                self.request_handle
-                    .request_typed(ClientRequest::ThreadRead {
-                        request_id,
-                        params: ThreadReadParams {
-                            thread_id: thread_id.to_string(),
-                            include_turns: false,
-                        },
-                    })
-                    .await
-                    .wrap_err("thread/read failed during TUI session lookup")?
-            }
-            Err(err) => return Err(err).wrap_err("thread/read failed during TUI session lookup"),
-        };
-        self.hydrate_initial_thread_history(
-            &mut response.thread,
-            /*turn_cursor*/ None,
-            /*item_cursor*/ None,
-            /*config*/ None,
-            /*local_settings*/ None,
-            HistoryHydrationScope::Initial,
-        )
-        .await?;
+            .await
+            .wrap_err("thread/read failed during TUI session lookup")?;
+        // Freeze the metadata revision observed before history hydration.
+        if !include_turns {
+            self.remember_read_state(thread_id, response.read_state);
+        }
         Ok(response.thread)
     }
 
@@ -2136,8 +2023,8 @@ pub(crate) async fn start_thread_with_request_handle(
         params.daybreak_enabled = (config.daybreak_enabled && !config.ephemeral).then_some(true);
         thread_tool_transport.configure(&mut params);
     }
-    let (response, _history_support, task_tools_available) =
-        request_thread_start_with_history_fallback(&request_handle, request_id, params)
+    let (response, task_tools_available) =
+        request_thread_start(&request_handle, request_id, params)
             .await
             .map_err(|err| {
                 bootstrap_request_error("thread/start failed during TUI bootstrap", err)
@@ -2970,7 +2857,6 @@ mod tests {
     use super::*;
     use crate::legacy_core::config::ConfigBuilder;
     use crate::legacy_core::config::ConfigOverrides;
-    use app_test_support::create_fake_paginated_rollout;
     use app_test_support::create_fake_rollout;
     use codex_app_server_protocol::ThreadItem;
     use codex_app_server_protocol::ThreadStatus;
@@ -3386,58 +3272,6 @@ mod tests {
             };
             assert_eq!(
                 is_thread_settings_update_unsupported(&source),
-                expected,
-                "{message}"
-            );
-        }
-    }
-
-    #[test]
-    fn history_pagination_compat_detects_unsupported_server_fields() {
-        let cases = [
-            (JSONRPC_INVALID_PARAMS, "unknown field `historyMode`", true),
-            (
-                JSONRPC_INVALID_REQUEST,
-                "thread/resume.excludeTurns requires experimentalApi capability",
-                true,
-            ),
-            (
-                JSONRPC_INVALID_REQUEST,
-                "thread/fork.excludeTurns requires experimentalApi capability",
-                true,
-            ),
-            (
-                JSONRPC_METHOD_NOT_FOUND,
-                "unknown method thread/turns/list",
-                true,
-            ),
-            (JSONRPC_METHOD_NOT_FOUND, "method not found", true),
-            (
-                JSONRPC_INVALID_PARAMS,
-                "unknown variant \"paginated\", expected \"legacy\"",
-                true,
-            ),
-            (
-                JSONRPC_INVALID_PARAMS,
-                "invalid enum value `paginated`",
-                true,
-            ),
-            (
-                JSONRPC_INVALID_PARAMS,
-                "paginated thread was not found",
-                false,
-            ),
-            (JSONRPC_INVALID_PARAMS, "invalid thread id", false),
-        ];
-
-        for (code, message, expected) in cases {
-            let source = JSONRPCErrorError {
-                code,
-                data: None,
-                message: message.to_string(),
-            };
-            assert_eq!(
-                is_history_pagination_unsupported(&source),
                 expected,
                 "{message}"
             );
@@ -4704,7 +4538,7 @@ mod tests {
         let codex_home = tempfile::tempdir()?;
         let config = build_config(&codex_home).await;
         let source_thread_id = ThreadId::from_string(
-            &create_fake_paginated_rollout(
+            &create_fake_rollout(
                 codex_home.path(),
                 "2025-01-05T12-00-00",
                 "2025-01-05T12:00:00Z",
@@ -4741,7 +4575,7 @@ mod tests {
         config.terminal_resize_reflow.max_rows =
             crate::legacy_core::config::TerminalResizeReflowMaxRows::Limit(100);
         let filename_ts = "2025-01-05T12-00-00";
-        let source_id = create_fake_paginated_rollout(
+        let source_id = create_fake_rollout(
             codex_home.path(),
             filename_ts,
             "2025-01-05T12:00:00Z",
@@ -4761,8 +4595,9 @@ mod tests {
                 "ordinal": ordinal,
             })
         };
+        let first_ordinal = contents.lines().count();
         let started = rollout_line(
-            /*ordinal*/ 3,
+            first_ordinal,
             serde_json::json!({
                 "type": "task_started",
                 "turn_id": "long-history-turn",
@@ -4772,7 +4607,7 @@ mod tests {
         contents.push_str(&format!("{started}\n"));
         for index in 0..256 {
             let item = rollout_line(
-                index + 4,
+                first_ordinal + 1 + index,
                 serde_json::json!({
                     "type": "item_completed",
                     "thread_id": source_id,

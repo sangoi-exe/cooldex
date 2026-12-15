@@ -8,10 +8,7 @@ use std::time::Duration;
 use std::time::SystemTime;
 
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ThreadMemoryMode;
-use codex_protocol::protocol::UserMessageEvent;
-use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
 use codex_rollout::WriterLockCoordinator;
 use pretty_assertions::assert_eq;
@@ -22,6 +19,7 @@ use uuid::Uuid;
 use super::LocalThreadStore;
 use super::test_support::checkpoint;
 use super::test_support::test_config;
+use super::test_support::user_message_item;
 use super::test_support::write_session_file;
 use crate::LoadThreadHistoryParams;
 use crate::ResumeThreadParams;
@@ -59,13 +57,6 @@ fn resume(thread_id: ThreadId, path: &Path, home: &Path) -> ResumeThreadParams {
             memory_mode: ThreadMemoryMode::Enabled,
         },
     }
-}
-
-fn message() -> RolloutItem {
-    RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
-        message: "acknowledged write".into(),
-        ..Default::default()
-    }))
 }
 
 async fn wait_until(ready: impl Fn() -> bool) {
@@ -140,7 +131,10 @@ async fn idle_recorder_retains_stable_thread_ownership_after_store_drop() -> Tes
     assert!(!path.with_extension("jsonl.zst").exists());
     assert!(cold.with_extension("jsonl.zst").exists());
 
-    recorder.record_canonical_items(&[message()]).await?;
+    let message = user_message_item(thread_id, "acknowledged write");
+    recorder
+        .record_canonical_items(std::slice::from_ref(&message))
+        .await?;
     drop(recorder);
     let locks = Arc::new(WriterLockCoordinator::new(home.path()));
     // No yield since enqueueing: only the background task can own the pending write now.
@@ -148,7 +142,7 @@ async fn idle_recorder_retains_stable_thread_ownership_after_store_drop() -> Tes
         matches!(locks.acquire(thread_id), Err(err) if err.kind() == std::io::ErrorKind::WouldBlock)
     );
     wait_until(|| locks.acquire(thread_id).is_ok()).await;
-    expected.push(message());
+    expected.push(message);
     compress(home.path()).await?;
     assert!(!path.exists());
     assert!(active.exists(), "the appended tail is still fresh");
@@ -156,10 +150,7 @@ async fn idle_recorder_retains_stable_thread_ownership_after_store_drop() -> Tes
     compress(home.path()).await?;
     assert!(!active.exists());
     assert!(active.with_extension("jsonl.zst").exists());
-    let offline = RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
-        message: "offline append".into(),
-        ..Default::default()
-    }));
+    let offline = user_message_item(thread_id, "offline append");
     codex_rollout::append_rollout_item_to_path(&path, &offline).await?;
     assert!(!path.exists(), "append must not materialize the birth file");
     assert!(active.exists());
@@ -170,7 +161,7 @@ async fn idle_recorder_retains_stable_thread_ownership_after_store_drop() -> Tes
 }
 
 #[tokio::test]
-async fn metadata_updates_share_ownership_and_resume_compressed_rollouts() -> TestResult<()> {
+async fn metadata_updates_leave_compressed_history_unchanged_on_resume() -> TestResult<()> {
     let (home, thread_id, path) = fixture()?;
     let config = test_config(home.path());
     let db = codex_state::StateRuntime::init(
@@ -193,25 +184,14 @@ async fn metadata_updates_share_ownership_and_resume_compressed_rollouts() -> Te
     };
     owner.update_thread_metadata(patch.clone()).await?;
     let original = fs::read(&path)?;
-    let indexed_mode = db.get_thread_memory_mode(thread_id).await?;
     patch.patch.memory_mode = Some(ThreadMemoryMode::Disabled);
-    let error = competitor
-        .update_thread_metadata(patch.clone())
-        .await
-        .unwrap_err();
-    assert!(matches!(error, crate::ThreadStoreError::Conflict { .. }));
-    assert_eq!(fs::read(&path)?, original);
-    assert_eq!(db.get_thread_memory_mode(thread_id).await?, indexed_mode);
-    owner.update_thread_metadata(patch.clone()).await?;
-    owner.shutdown_thread(thread_id).await?;
-    let (items, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
-    let mut expected = codex_rollout::read_session_meta_line(&path).await?;
-    expected.meta.memory_mode = Some("disabled".into());
-    expected.git = None;
+    competitor.update_thread_metadata(patch.clone()).await?;
     assert_eq!(
-        json!(items.last()),
-        json!(Some(RolloutItem::SessionMeta(Box::new(expected.clone()))))
+        db.get_thread_memory_mode(thread_id).await?.as_deref(),
+        Some("disabled")
     );
+    owner.shutdown_thread(thread_id).await?;
+    assert_eq!(fs::read(&path)?, original);
 
     age(&path)?;
     compress(home.path()).await?;
@@ -235,11 +215,11 @@ async fn metadata_updates_share_ownership_and_resume_compressed_rollouts() -> Te
     compress(home.path()).await?;
     patch.patch.memory_mode = Some(ThreadMemoryMode::Enabled);
     competitor.update_thread_metadata(patch).await?;
-    expected.meta.memory_mode = Some("enabled".into());
-    let (items, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
     assert_eq!(
-        json!(items.last()),
-        json!(Some(RolloutItem::SessionMeta(Box::new(expected))))
+        db.get_thread_memory_mode(thread_id).await?.as_deref(),
+        Some("enabled")
     );
+    let (items, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
+    assert_eq!(json!(items), json!(history.as_ref()));
     Ok(())
 }

@@ -2,7 +2,6 @@ use std::path::Path;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_rollout::ReverseJsonlScanner;
 use codex_rollout::RolloutItem;
@@ -49,17 +48,6 @@ pub(super) async fn load_latest_thread_settings_snapshot(
                 params.thread_id
             ),
         });
-    }
-    if session_meta.meta.history_mode != ThreadHistoryMode::Paginated {
-        let history = store.load_history(params).await?;
-        return Ok(history.items.into_iter().rev().find_map(|item| match item {
-            RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
-                if event.thread_id == Some(session_meta.meta.id) =>
-            {
-                Some(event.thread_settings)
-            }
-            _ => None,
-        }));
     }
 
     let lineage = store

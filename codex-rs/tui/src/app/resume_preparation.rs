@@ -72,9 +72,6 @@ impl App {
             }
         };
 
-        if let Some(history_mode) = target_session.history_mode {
-            app_server.remember_thread_history_mode(target_session.thread_id, history_mode);
-        }
         let resumed = app_server
             .resume_thread_with_permission_overrides(
                 &local_settings,

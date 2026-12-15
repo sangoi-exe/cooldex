@@ -162,7 +162,6 @@ use codex_protocol::protocol::RawResponseItemEvent;
 use codex_protocol::protocol::RolloutBytePosition;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
@@ -538,7 +537,6 @@ pub(crate) struct SessionSpawnArgs {
     pub(crate) resume_preparation: Option<ThreadStoreResumePreparation>,
     pub(crate) history_initialization: HistoryInitialization,
     pub(crate) disabled_plugin_ids: Option<Vec<String>>,
-    pub(crate) requested_history_mode: Option<ThreadHistoryMode>,
     pub(crate) fork_persistence: ForkPersistence,
     pub(crate) session_source: SessionSource,
     pub(crate) forked_from_thread_id: Option<ThreadId>,
@@ -661,7 +659,6 @@ impl Session {
             resume_preparation,
             history_initialization,
             disabled_plugin_ids,
-            requested_history_mode,
             fork_persistence,
             session_source,
             forked_from_thread_id,
@@ -861,9 +858,6 @@ impl Session {
         let multi_agent_version = config.multi_agent_version_override().or_else(|| {
             resolve_multi_agent_version(&conversation_history, inherited_multi_agent_version)
         });
-        let history_mode = conversation_history.get_history_mode(
-            requested_history_mode.unwrap_or_else(|| thread_store.default_history_mode()),
-        );
         let base_instructions = config
             .base_instructions
             .clone()
@@ -990,7 +984,6 @@ impl Session {
             app_server_client_version: None,
             session_source,
             root_capabilities_restricted,
-            history_mode,
             forked_from_thread_id,
             parent_thread_id,
             thread_source,
@@ -1791,9 +1784,6 @@ impl Session {
             (
                 session_configuration.session_source.is_non_root_agent(),
                 matches!(
-                    session_configuration.history_mode,
-                    ThreadHistoryMode::Paginated
-                ) && matches!(
                     session_configuration.thread_source.as_ref(),
                     Some(ThreadSource::Subagent | ThreadSource::GuardianReview)
                 ),

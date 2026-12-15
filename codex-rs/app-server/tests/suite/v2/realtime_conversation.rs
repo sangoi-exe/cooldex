@@ -17,8 +17,6 @@ use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemPayload;
 use codex_app_server_protocol::ThreadItemsListParams;
 use codex_app_server_protocol::ThreadItemsListResponse;
-use codex_app_server_protocol::ThreadReadParams;
-use codex_app_server_protocol::ThreadReadResponse;
 use codex_app_server_protocol::ThreadRealtimeAppendAudioParams;
 use codex_app_server_protocol::ThreadRealtimeAppendAudioResponse;
 use codex_app_server_protocol::ThreadRealtimeAppendSpeechParams;
@@ -56,7 +54,6 @@ use codex_app_server_protocol::ThreadTimelineListParams;
 use codex_app_server_protocol::ThreadTimelineListResponse;
 use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
-use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnCompletedNotification;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
@@ -1744,12 +1741,10 @@ async fn realtime_list_voices_returns_supported_names() -> Result<()> {
     Ok(())
 }
 
-#[test_matrix([ThreadHistoryMode::Paginated, ThreadHistoryMode::Legacy], [false, true])]
+#[test_case(false; "idle")]
+#[test_case(true; "running")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn realtime_conversation_stop_emits_closed_notification(
-    history_mode: ThreadHistoryMode,
-    running: bool,
-) -> Result<()> {
+async fn realtime_conversation_stop_emits_closed_notification(running: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let responses_server = MockServer::start().await;
@@ -1790,7 +1785,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
 
     let thread_start_request_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;
@@ -1873,7 +1868,7 @@ async fn realtime_conversation_stop_emits_closed_notification(
 
     // The parent's handback uses this API immediately after Closed, even when
     // the child's model response is still blocked on response_tx above.
-    let turns = if history_mode == ThreadHistoryMode::Paginated {
+    let turns = {
         let request = mcp
             .send_thread_items_list_request(ThreadItemsListParams {
                 thread_id: started.thread_id.clone(),
@@ -1909,21 +1904,6 @@ async fn realtime_conversation_stop_emits_closed_notification(
             timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
         assert_eq!(tails[0].turn_id, turns.data[0].id);
         turns.data
-    } else {
-        let request = mcp
-            .send_thread_read_request(ThreadReadParams {
-                thread_id: started.thread_id.clone(),
-                include_turns: true,
-            })
-            .await?;
-        let history: ThreadReadResponse =
-            timeout(DEFAULT_TIMEOUT, mcp.read_response(request)).await??;
-        assert_eq!(history.thread.turns.iter().flat_map(Turn::item_payloads).filter(|item| matches!(
-            item, ThreadItemPayload::UserMessage { content, .. }
-            if content.iter().any(|part| matches!(part, V2UserInput::Text { text, .. }
-                if text.contains("<source>transcript_tail_flush</source>") && text.contains("user: final words")))
-        )).count(), 1);
-        history.thread.turns
     };
     assert_eq!(turns.len(), 1);
     assert_eq!(

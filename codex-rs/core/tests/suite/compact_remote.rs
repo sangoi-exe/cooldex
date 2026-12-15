@@ -29,7 +29,6 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::RealtimeConversationRealtimeEvent;
 use codex_protocol::protocol::RealtimeEvent;
 use codex_protocol::protocol::RealtimeOutputModality;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::user_input::UserInput;
 use core_test_support::ThreadIdle;
 use core_test_support::responses;
@@ -1288,7 +1287,6 @@ async fn remote_compact_v2_retries_failures_with_stream_retry_budget() -> Result
 
     let harness = TestCodexHarness::with_builder(
         test_codex()
-            .with_history_mode(ThreadHistoryMode::Paginated)
             .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
             .with_config(|config| {
                 config.model_provider.request_max_retries = Some(0);

@@ -33,7 +33,6 @@ use crate::thread_sample::SampleTask;
 use crate::thread_sample::SampleThread;
 use crate::thread_sample::generate_sample;
 use codex_app_server_protocol::SelectedCapabilityRoot;
-use codex_app_server_protocol::ThreadHistoryMode as ApiThreadHistoryMode;
 use codex_app_server_protocol::ThreadHistoryWindow;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadItemsListAnchor;
@@ -61,7 +60,6 @@ use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::LocalHistoryAccount;
 use codex_thread_store::PersistContext;
 use codex_utils_json_to_toml::json_to_toml;
@@ -1018,12 +1016,7 @@ impl ThreadRequestProcessor {
     ) -> Result<Option<ClientResponsePayload>, JSONRPCErrorError> {
         let include_turns = params.include_turns;
         let response = self.thread_read_response_inner(params).await?;
-        if include_turns
-            && matches!(
-                response.thread.history_mode,
-                ApiThreadHistoryMode::Paginated
-            )
-        {
+        if include_turns && self.thread_store.supports_paginated_history_lists() {
             self.send_deprecation_notice(
                 request_id.connection_id,
                 PAGINATED_THREAD_READ_DEPRECATION_SUMMARY,
@@ -1322,11 +1315,7 @@ impl ThreadRequestProcessor {
             daybreak_enabled,
             environments,
         } = params;
-        if matches!(
-            history_mode,
-            Some(codex_app_server_protocol::ThreadHistoryMode::Paginated)
-        ) && !self.thread_store.supports_paginated_history_lists()
-        {
+        if history_mode.is_some() && !self.thread_store.supports_paginated_history_lists() {
             return Err(invalid_request(
                 "paginated threads require thread/turns/list and thread/items/list support",
             ));
@@ -1401,7 +1390,6 @@ impl ThreadRequestProcessor {
                 typesafe_overrides,
                 dynamic_tools,
                 selected_capability_roots.unwrap_or_default(),
-                history_mode.map(Into::into),
                 session_start_source,
                 thread_source.map(Into::into),
                 project_id,
@@ -1483,7 +1471,6 @@ impl ThreadRequestProcessor {
         typesafe_overrides: ConfigOverrides,
         dynamic_tools: Option<Vec<DynamicToolSpec>>,
         selected_capability_roots: Vec<SelectedCapabilityRoot>,
-        history_mode: Option<ThreadHistoryMode>,
         session_start_source: Option<codex_app_server_protocol::ThreadStartSource>,
         thread_source: Option<codex_protocol::protocol::ThreadSource>,
         project_id: Option<String>,
@@ -1618,10 +1605,6 @@ impl ThreadRequestProcessor {
                 DynamicToolSpec::Namespace(namespace) => namespace.tools.len(),
             })
             .sum();
-        let history_mode = history_mode.or_else(|| {
-            (!config.ephemeral && thread_store.supports_paginated_history_lists())
-                .then_some(ThreadHistoryMode::Paginated)
-        });
         let mut thread_extension_init = ExtensionDataInit::new();
         if experimental_raw_events {
             thread_extension_init.insert(codex_core::UsageAttributionPolicy::Retain);
@@ -1667,7 +1650,6 @@ impl ThreadRequestProcessor {
                     codex_app_server_protocol::ThreadStartSource::Startup => InitialHistory::New,
                     codex_app_server_protocol::ThreadStartSource::Clear => InitialHistory::Cleared,
                 },
-                history_mode,
                 thread_source,
                 dynamic_tools,
                 metrics_service_name: service_name,
@@ -2210,7 +2192,7 @@ impl ThreadRequestProcessor {
             }
             updated_thread
         };
-        let (mut thread, _) = thread_from_stored_thread(
+        let mut thread = thread_from_stored_thread(
             updated_thread,
             self.config.model_provider_id.as_str(),
             &self.config.cwd,
@@ -2271,7 +2253,7 @@ impl ThreadRequestProcessor {
             )
             .await
             .map_err(|err| thread_store_mutation_error("unarchive", err))?;
-        let (mut thread, _) =
+        let mut thread =
             thread_from_stored_thread(stored_thread, fallback_provider.as_str(), &self.config.cwd);
 
         if let Ok(loaded_thread) = self.thread_manager.get_thread(thread_id).await {
@@ -2308,10 +2290,8 @@ impl ThreadRequestProcessor {
                 "ephemeral threads do not support thread/revert",
             ));
         }
-        if !matches!(config_snapshot.history_mode, ThreadHistoryMode::Paginated) {
-            return Err(invalid_request(
-                "thread/revert only supports paginated threads",
-            ));
+        if !self.thread_store.supports_paginated_history_lists() {
+            return Err(unsupported_thread_store_operation("revert_thread"));
         }
         let mut config = thread.config().await.as_ref().clone();
         // Give the replacement its own pending lifetime before removal revokes the old runtime.
@@ -2582,11 +2562,7 @@ impl ThreadRequestProcessor {
         config.personality = settings.personality;
         let thread_id_string = thread_id.to_string();
         let stored_thread = self
-            .read_stored_thread_for_resume(
-                thread_id_string.as_str(),
-                /*path*/ None,
-                /*include_history*/ false,
-            )
+            .read_stored_thread_for_resume(thread_id_string.as_str(), /*path*/ None)
             .await?;
         let (thread_history, resume_source_thread) = self
             .load_resume_initial_history_from_stored_thread(
@@ -2970,7 +2946,7 @@ impl ThreadRequestProcessor {
         let fallback_provider = self.config.model_provider_id.clone();
 
         for stored_thread in stored_threads {
-            let (thread, _) = thread_from_stored_thread(
+            let thread = thread_from_stored_thread(
                 stored_thread,
                 fallback_provider.as_str(),
                 &self.config.cwd,
@@ -3093,7 +3069,7 @@ impl ThreadRequestProcessor {
         let fallback_provider = self.config.model_provider_id.clone();
         let mut data = Vec::with_capacity(search_results.len());
         for result in search_results {
-            let (thread, _) = thread_from_stored_thread(
+            let thread = thread_from_stored_thread(
                 result.thread,
                 fallback_provider.as_str(),
                 &self.config.cwd,
@@ -3231,8 +3207,6 @@ impl ThreadRequestProcessor {
                 .load_persisted_thread_for_read(thread_id, include_turns)
                 .await?
             {
-                // Unloaded thread with turns: load metadata and history together
-                // from the ThreadStore.
                 thread
             } else {
                 return Err(ThreadReadViewError::InvalidRequest(format!(
@@ -3292,33 +3266,27 @@ impl ThreadRequestProcessor {
         include_turns: bool,
     ) -> Result<Option<Thread>, ThreadReadViewError> {
         let fallback_provider = self.config.model_provider_id.as_str();
-        if include_turns {
-            let Some(stored_thread) = self
-                .read_stored_thread_for_read(thread_id, /*include_history*/ false)
-                .await?
-            else {
-                return Ok(None);
-            };
-            if matches!(stored_thread.history_mode, ThreadHistoryMode::Paginated) {
-                let (mut thread, _) =
-                    thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
-                thread.turns = self
-                    .paginated_thread_full_turns(thread_id)
-                    .await
-                    .map_err(ThreadReadViewError::JsonRpc)?;
-                return Ok(Some(thread));
-            }
-        }
-        let Some(stored_thread) = self
-            .read_stored_thread_for_read(thread_id, /*include_history*/ include_turns)
-            .await?
-        else {
+        let Some(stored_thread) = self.read_stored_thread_for_read(thread_id).await? else {
             return Ok(None);
         };
-        let (mut thread, history) =
+        let mut thread =
             thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
-        if include_turns && let Some(history) = history {
-            thread.turns = build_legacy_api_turns_from_rollout_items(&history.items);
+        if include_turns {
+            thread.turns = if self.thread_store.supports_paginated_history_lists() {
+                self.paginated_thread_full_turns(thread_id)
+                    .await
+                    .map_err(ThreadReadViewError::JsonRpc)?
+            } else {
+                let history = self
+                    .thread_store
+                    .load_history(StoreLoadThreadHistoryParams {
+                        thread_id,
+                        include_archived: true,
+                    })
+                    .await
+                    .map_err(|err| thread_read_history_load_error(thread_id, err))?;
+                build_turns_from_rollout_items(&history.items)
+            };
         }
         Ok(Some(thread))
     }
@@ -3326,14 +3294,13 @@ impl ThreadRequestProcessor {
     async fn read_stored_thread_for_read(
         &self,
         thread_id: ThreadId,
-        include_history: bool,
     ) -> Result<Option<StoredThread>, ThreadReadViewError> {
         match self
             .thread_store
             .read_thread(StoreReadThreadParams {
                 thread_id,
                 include_archived: true,
-                include_history,
+                include_history: false,
             })
             .await
         {
@@ -3401,10 +3368,7 @@ impl ThreadRequestProcessor {
         self.attach_thread_name(thread_id, thread).await;
 
         if include_turns {
-            if matches!(
-                thread.history_mode,
-                codex_app_server_protocol::ThreadHistoryMode::Paginated
-            ) {
+            if self.thread_store.supports_paginated_history_lists() {
                 self.thread_store
                     .persist_thread(thread_id, PersistContext::Standard)
                     .await
@@ -3419,7 +3383,7 @@ impl ThreadRequestProcessor {
                 .load_history(/*include_archived*/ true)
                 .await
                 .map_err(|err| thread_read_history_load_error(thread_id, err))?;
-            thread.turns = build_legacy_api_turns_from_rollout_items(&history.items);
+            thread.turns = build_turns_from_rollout_items(&history.items);
         }
 
         Ok(())
@@ -3439,115 +3403,66 @@ impl ThreadRequestProcessor {
         } = params;
         let thread_uuid = ThreadId::from_string(&thread_id)
             .map_err(|err| invalid_request(format!("invalid thread id: {err}")))?;
-        let stored_thread = match self
+        // Merge-safety anchor: a missing rollout is not a reason to replay raw history for a page.
+        if self
+            .read_stored_thread_for_read(thread_uuid)
+            .await
+            .map_err(thread_read_view_error)?
+            .is_none()
+        {
+            let thread = self
+                .thread_manager
+                .get_thread(thread_uuid)
+                .await
+                .map_err(|_| invalid_request(format!("thread not loaded: {thread_uuid}")))?;
+            if thread.config_snapshot().await.ephemeral {
+                return Err(invalid_request(
+                    "ephemeral threads do not support thread/turns/list",
+                ));
+            }
+            return Err(invalid_request(format!(
+                "thread {thread_uuid} is not materialized yet; thread/turns/list is unavailable before first user message"
+            )));
+        }
+        if self.thread_store.supports_paginated_history_lists() {
+            return self
+                .paginated_thread_turns_list_response(
+                    thread_uuid,
+                    cursor,
+                    limit,
+                    sort_direction,
+                    items_view,
+                    history_window.as_ref(),
+                )
+                .await;
+        }
+        if history_window.is_some() {
+            return Err(unsupported_thread_store_operation("history_window"));
+        }
+        // In-memory stores slice their own records and consume the same cursor as the initial resume page.
+        let history = self
             .thread_store
-            .read_thread(StoreReadThreadParams {
+            .load_history(StoreLoadThreadHistoryParams {
                 thread_id: thread_uuid,
                 include_archived: true,
-                include_history: false,
             })
             .await
-        {
-            Ok(thread) if thread.history_mode == ThreadHistoryMode::Paginated => {
-                return self
-                    .paginated_thread_turns_list_response(
-                        thread_uuid,
-                        cursor,
-                        limit,
-                        sort_direction,
-                        items_view,
-                        history_window.as_ref(),
-                    )
-                    .await;
-            }
-            Ok(thread) => Some(thread),
-            Err(ThreadStoreError::InvalidRequest { message })
-                if message == format!("no rollout found for thread id {thread_uuid}") =>
-            {
-                None
-            }
-            Err(ThreadStoreError::ThreadNotFound { thread_id }) if thread_id == thread_uuid => None,
-            Err(ThreadStoreError::InvalidRequest { message }) => {
-                return Err(invalid_request(message));
-            }
-            Err(ThreadStoreError::Unsupported { operation }) => {
-                return Err(unsupported_thread_store_operation(operation));
-            }
-            Err(err) => return Err(internal_error(format!("failed to read thread: {err}"))),
-        };
-        // This API optimizes network transfer by letting clients page through a
-        // thread's turns incrementally, but it still replays the entire rollout on
-        // every request. Rollback and compaction events can change earlier turns, so
-        // the server has to rebuild the full turn list until turn metadata is indexed
-        // separately.
-        if let Some(window) = history_window.as_ref() {
-            let loaded_thread = self.thread_manager.get_thread(thread_uuid).await.ok();
-            let has_live_running_thread = match loaded_thread.as_ref() {
-                Some(thread) => matches!(thread.agent_status().await, AgentStatus::Running),
-                None => false,
-            };
-            let path = loaded_thread
-                .as_ref()
-                .and_then(|thread| thread.rollout_path())
-                .or_else(|| {
-                    stored_thread
-                        .as_ref()
-                        .and_then(|thread| thread.rollout_path.clone())
-                })
-                .ok_or_else(|| internal_error("Legacy thread has no rollout path"))?;
-            let source = thread_history_window::legacy_source_id(&path, thread_uuid)?;
-            let history =
-                thread_history_window::load_legacy_history(&path, thread_uuid, window).await?;
-            let active_turn = if loaded_thread.is_some() {
-                let thread_state = self.thread_state_manager.thread_state(thread_uuid).await;
-                let snapshot = thread_state.lock().await.active_turn_snapshot_with_births();
-                thread_history_window::filter_active_snapshot(snapshot, window, Some(source))?
+            .map_err(thread_store_resume_read_error)?;
+        let (running, active_turn) =
+            if let Ok(thread) = self.thread_manager.get_thread(thread_uuid).await {
+                let state = self.thread_state_manager.thread_state(thread_uuid).await;
+                let running = matches!(thread.agent_status().await, AgentStatus::Running);
+                let active_turn = state.lock().await.active_turn_snapshot();
+                (running, active_turn)
             } else {
-                None
+                (false, None)
             };
-            let turns = normalize_and_merge_thread_turns(
-                history.turns,
-                self.thread_watch_manager
-                    .loaded_status_for_thread(&thread_uuid.to_string())
-                    .await,
-                has_live_running_thread,
-                active_turn,
-            );
-            return paginate_thread_turns_response(
-                turns,
-                ThreadTurnsPageOptions {
-                    cursor: cursor.as_deref(),
-                    limit,
-                    sort_direction: sort_direction.unwrap_or(SortDirection::Desc),
-                    items_view: items_view.unwrap_or(TurnItemsView::Summary),
-                },
-            );
-        }
-        let items = self
-            .load_thread_turns_list_history(thread_uuid)
-            .await
-            .map_err(thread_read_view_error)?;
-        let loaded_thread = self.thread_manager.get_thread(thread_uuid).await.ok();
-        let has_live_running_thread = match loaded_thread.as_ref() {
-            Some(thread) => matches!(thread.agent_status().await, AgentStatus::Running),
-            None => false,
-        };
-        let active_turn = if loaded_thread.is_some() {
-            // Persisted history may not yet include the currently running turn. The
-            // app-server listener has already projected live turn events into ThreadState,
-            // so merge that in-memory snapshot before paginating.
-            let thread_state = self.thread_state_manager.thread_state(thread_uuid).await;
-            let state = thread_state.lock().await;
-            state.active_turn_snapshot()
-        } else {
-            None
-        };
         build_thread_turns_page_response(
-            &items,
+            &history.items,
             self.thread_watch_manager
-                .loaded_status_for_thread(&thread_uuid.to_string())
+                .loaded_status_for_thread(&thread_id)
                 .await,
-            has_live_running_thread,
+            running,
             active_turn,
             ThreadTurnsPageOptions {
                 cursor: cursor.as_deref(),
@@ -3837,66 +3752,6 @@ impl ThreadRequestProcessor {
         Ok(ThreadItemsReadResponse { data })
     }
 
-    async fn load_thread_turns_list_history(
-        &self,
-        thread_id: ThreadId,
-    ) -> Result<Vec<RolloutItem>, ThreadReadViewError> {
-        match self
-            .thread_store
-            .read_thread(StoreReadThreadParams {
-                thread_id,
-                include_archived: true,
-                include_history: true,
-            })
-            .await
-        {
-            Ok(stored_thread) => {
-                let history = stored_thread.history.ok_or_else(|| {
-                    ThreadReadViewError::Internal(format!(
-                        "thread store did not return history for thread {thread_id}"
-                    ))
-                })?;
-                return Ok(history.items);
-            }
-            Err(ThreadStoreError::InvalidRequest { message })
-                if message == format!("no rollout found for thread id {thread_id}") => {}
-            Err(ThreadStoreError::ThreadNotFound {
-                thread_id: missing_thread_id,
-            }) if missing_thread_id == thread_id => {}
-            Err(ThreadStoreError::InvalidRequest { message }) => {
-                return Err(ThreadReadViewError::InvalidRequest(message));
-            }
-            Err(ThreadStoreError::Unsupported { operation }) => {
-                return Err(ThreadReadViewError::Unsupported(operation));
-            }
-            Err(err) => {
-                return Err(ThreadReadViewError::Internal(format!(
-                    "failed to read thread: {err}"
-                )));
-            }
-        }
-
-        let thread = self
-            .thread_manager
-            .get_thread(thread_id)
-            .await
-            .map_err(|_| {
-                ThreadReadViewError::InvalidRequest(format!("thread not loaded: {thread_id}"))
-            })?;
-        let config_snapshot = thread.config_snapshot().await;
-        if config_snapshot.ephemeral {
-            return Err(ThreadReadViewError::InvalidRequest(
-                "ephemeral threads do not support thread/turns/list".to_string(),
-            ));
-        }
-
-        thread
-            .load_history(/*include_archived*/ true)
-            .await
-            .map(|history| history.items)
-            .map_err(|err| thread_turns_list_history_load_error(thread_id, err))
-    }
-
     pub(crate) fn thread_created_receiver(&self) -> broadcast::Receiver<ThreadId> {
         self.thread_manager.subscribe_thread_created()
     }
@@ -3967,6 +3822,10 @@ impl ThreadRequestProcessor {
             return Err(thread_closing_for_resume(thread_id));
         }
 
+        if params.history_window.is_some() && !self.thread_store.supports_paginated_history_lists()
+        {
+            return Err(unsupported_thread_store_operation("history_window"));
+        }
         if params.sandbox.is_some() && params.permissions.is_some() {
             return Err(invalid_request(
                 "`permissions` cannot be combined with `sandbox`",
@@ -4082,12 +3941,8 @@ impl ThreadRequestProcessor {
             let stored_thread = match stored_thread_from_running_probe {
                 Some(stored_thread) => *stored_thread,
                 None => {
-                    self.read_stored_thread_for_resume(
-                        &thread_id,
-                        path.as_ref(),
-                        /*include_history*/ false,
-                    )
-                    .await?
+                    self.read_stored_thread_for_resume(&thread_id, path.as_ref())
+                        .await?
                 }
             };
             permit.check_id(stored_thread.thread_id)?;
@@ -4158,9 +4013,10 @@ impl ThreadRequestProcessor {
         {
             return Err(thread_closing_for_resume(resumed.conversation_id));
         }
-        let paginated_thread_id = resume_source_thread.as_ref().and_then(|thread| {
-            matches!(thread.history_mode, ThreadHistoryMode::Paginated).then_some(thread.thread_id)
-        });
+        let paginated_thread_id = resume_source_thread
+            .as_ref()
+            .filter(|_| self.thread_store.supports_paginated_history_lists())
+            .map(|thread| thread.thread_id);
         let paginated_resume = paginated_thread_id.is_some();
         if paginated_resume
             && include_turns
@@ -4524,12 +4380,10 @@ impl ThreadRequestProcessor {
                             .await;
                         return Ok(ControlFlow::Break(()));
                     }
-                    if paginated_resume {
-                        self.thread_store
-                            .persist_thread(thread_id, PersistContext::Standard)
-                            .await
-                            .map_err(thread_store_resume_read_error)?;
-                    }
+                    self.thread_store
+                        .persist_thread(thread_id, PersistContext::Standard)
+                        .await
+                        .map_err(thread_store_resume_read_error)?;
                     self.thread_watch_manager
                         .upsert_thread(&thread_id.to_string())
                         .await;
@@ -4583,9 +4437,9 @@ impl ThreadRequestProcessor {
                     return Ok(ControlFlow::Break(()));
                 };
                 // Paginated JSONL is canonical, but its SQLite projection can lag after a
-                // previous write failure. Persist after reopening the live writer so legacy
+                // previous write failure. Persist after reopening the live writer so full
                 // response hydration reads the latest durable turns and items.
-                if paginated_resume
+                if self.thread_store.supports_paginated_history_lists()
                     && let Err(error) = self
                         .thread_store
                         .persist_thread(thread_id, PersistContext::Standard)
@@ -4661,7 +4515,7 @@ impl ThreadRequestProcessor {
                 );
                 let config_snapshot = codex_thread.config_snapshot().await;
                 let (turns_backwards_cursor, items_backwards_cursor) =
-                    if matches!(config_snapshot.history_mode, ThreadHistoryMode::Paginated) {
+                    if self.thread_store.supports_paginated_history_lists() {
                         match Self::paginated_resume_backwards_cursors(
                             self.thread_store.as_ref(),
                             thread_id,
@@ -4682,18 +4536,19 @@ impl ThreadRequestProcessor {
                     config_snapshot.active_permission_profile,
                 );
                 let mut initial_turns_page = if let Some(params) = initial_turns_page.as_ref() {
-                    let initial_turns_page_result = if paginated_resume {
-                        self.paginated_resume_initial_turns_page(thread_id, params)
-                            .await
-                    } else {
-                        build_thread_resume_initial_turns_page(
-                            response_history.get_rollout_items(),
-                            thread.status.clone(),
-                            /*has_live_running_thread*/ false,
-                            /*active_turn*/ None,
-                            params,
-                        )
-                    };
+                    let initial_turns_page_result =
+                        if self.thread_store.supports_paginated_history_lists() {
+                            self.paginated_resume_initial_turns_page(thread_id, params)
+                                .await
+                        } else {
+                            build_thread_resume_initial_turns_page(
+                                response_history.get_rollout_items(),
+                                thread.status.clone(),
+                                /*has_live_running_thread*/ false,
+                                /*active_turn*/ None,
+                                params,
+                            )
+                        };
                     match initial_turns_page_result {
                         Ok(page) => Some(page),
                         Err(error) => {
@@ -4855,20 +4710,12 @@ impl ThreadRequestProcessor {
             && let Ok(existing_thread) = self.thread_manager.get_thread(existing_thread_id).await
         {
             let source_thread = self
-                .read_stored_thread_for_resume(
-                    &params.thread_id,
-                    cold_source_path,
-                    /*include_history*/ false,
-                )
+                .read_stored_thread_for_resume(&params.thread_id, cold_source_path)
                 .await?;
             Some((existing_thread_id, existing_thread, source_thread))
         } else {
             let source_thread = self
-                .read_stored_thread_for_resume(
-                    &params.thread_id,
-                    params.path.as_ref(),
-                    /*include_history*/ false,
-                )
+                .read_stored_thread_for_resume(&params.thread_id, params.path.as_ref())
                 .await?;
             let existing_thread_id = source_thread.thread_id;
             match self.thread_manager.get_thread(existing_thread_id).await {
@@ -4881,15 +4728,14 @@ impl ThreadRequestProcessor {
             }
         };
 
-        if let Some((existing_thread_id, existing_thread, mut source_thread)) = running_thread {
+        if let Some((existing_thread_id, existing_thread, source_thread)) = running_thread {
             thread_resume_account::check(
                 &self.config.features,
                 app_server_client_name.as_deref(),
                 &self.thread_manager.auth_manager(),
                 &source_thread,
             )?;
-            let paginated_resume =
-                matches!(source_thread.history_mode, ThreadHistoryMode::Paginated);
+            let paginated_resume = self.thread_store.supports_paginated_history_lists();
             let existing_thread_rollout_path = existing_thread.rollout_path();
             let active_path = existing_thread_rollout_path
                 .as_ref()
@@ -5023,17 +4869,6 @@ impl ThreadRequestProcessor {
             let needs_history = !windowed
                 && !paginated_resume
                 && (include_turns || params.initial_turns_page.is_some());
-            if needs_history {
-                let source_thread_id = source_thread.thread_id.to_string();
-                let source_rollout_path = source_thread.rollout_path.clone();
-                source_thread = self
-                    .read_stored_thread_for_resume(
-                        &source_thread_id,
-                        source_rollout_path.as_ref(),
-                        /*include_history*/ true,
-                    )
-                    .await?;
-            }
             if paginated_resume && (include_turns || params.initial_turns_page.is_some()) {
                 self.thread_store
                     .persist_thread(existing_thread_id, PersistContext::Standard)
@@ -5041,15 +4876,14 @@ impl ThreadRequestProcessor {
                     .map_err(thread_store_resume_read_error)?;
             }
             let history_items = if needs_history {
-                source_thread
-                    .history
-                    .take()
-                    .map(|history| history.items)
-                    .ok_or_else(|| {
-                        internal_error(format!(
-                            "thread {existing_thread_id} did not include persisted history"
-                        ))
-                    })?
+                self.thread_store
+                    .load_history(StoreLoadThreadHistoryParams {
+                        thread_id: existing_thread_id,
+                        include_archived: true,
+                    })
+                    .await
+                    .map_err(thread_store_resume_read_error)?
+                    .items
             } else {
                 Vec::new()
             };
@@ -5078,12 +4912,10 @@ impl ThreadRequestProcessor {
             )
             .await;
 
-            let history_source_path =
-                existing_thread_rollout_path.or_else(|| source_thread.rollout_path.clone());
-            let mut thread_summary = self.stored_thread_to_api_thread(
+            let mut thread_summary = thread_from_stored_thread(
                 source_thread,
                 config_snapshot.model_provider_id.as_str(),
-                /*include_turns*/ false,
+                &self.config.cwd,
             );
             thread_summary.session_id = existing_thread.startup_metadata().session_id.to_string();
             thread_summary.thread_source = config_snapshot.thread_source.clone().map(Into::into);
@@ -5179,7 +5011,6 @@ impl ThreadRequestProcessor {
                     include_turns,
                     initial_turns_page: params.initial_turns_page.clone(),
                     history_window: params.history_window.clone(),
-                    history_source_path,
                     window_store: windowed.then(|| Arc::clone(&self.thread_store)),
                     paginated_turns,
                     paginated_initial_turns_page,
@@ -5219,7 +5050,11 @@ impl ThreadRequestProcessor {
         stored_thread: StoredThread,
         prepared_model_context: Option<ResumedHistory>,
     ) -> Result<(InitialHistory, StoredThread), JSONRPCErrorError> {
-        if matches!(stored_thread.history_mode, ThreadHistoryMode::Paginated) {
+        let params = StoreLoadThreadHistoryParams {
+            thread_id: stored_thread.thread_id,
+            include_archived: true,
+        };
+        let (revision, items) = if self.thread_store.supports_paginated_history_lists() {
             if let Some(context) = prepared_model_context
                 && context.conversation_id == stored_thread.thread_id
                 && context.rollout_path == stored_thread.rollout_path
@@ -5238,36 +5073,26 @@ impl ThreadRequestProcessor {
             {
                 return Ok((InitialHistory::Resumed(context), stored_thread));
             }
-            let model_context = self
+            let context = self
                 .thread_store
-                .load_latest_model_context(StoreLoadThreadHistoryParams {
-                    thread_id: stored_thread.thread_id,
-                    include_archived: true,
-                })
+                .load_latest_model_context(params)
                 .await
                 .map_err(thread_store_resume_read_error)?;
-            let history = InitialHistory::Resumed(ResumedHistory {
-                history_revision: model_context.revision,
-                conversation_id: model_context.thread_id,
-                history: Arc::new(model_context.items),
-                rollout_path: stored_thread.rollout_path.clone(),
-            });
-            return Ok((history, stored_thread));
-        }
-
-        drop(prepared_model_context);
-        let thread_id = stored_thread.thread_id.to_string();
-        let rollout_path = stored_thread.rollout_path.clone();
-        let mut stored_thread = self
-            .read_stored_thread_for_resume(
-                &thread_id,
-                rollout_path.as_ref(),
-                /*include_history*/ true,
-            )
-            .await?;
-        let history = self
-            .stored_thread_to_initial_history(&mut stored_thread)
-            .await?;
+            (context.revision, context.items)
+        } else {
+            let history = self
+                .thread_store
+                .load_history(params)
+                .await
+                .map_err(thread_store_resume_read_error)?;
+            (history.revision, history.items)
+        };
+        let history = InitialHistory::Resumed(ResumedHistory {
+            history_revision: revision,
+            conversation_id: stored_thread.thread_id,
+            history: Arc::new(items),
+            rollout_path: stored_thread.rollout_path.clone(),
+        });
         Ok((history, stored_thread))
     }
 
@@ -5275,14 +5100,13 @@ impl ThreadRequestProcessor {
         &self,
         thread_id: &str,
         path: Option<&PathBuf>,
-        include_history: bool,
     ) -> Result<StoredThread, JSONRPCErrorError> {
         let result = if let Some(path) = path {
             self.thread_store
                 .read_thread_by_rollout_path(StoreReadThreadByRolloutPathParams {
                     rollout_path: path.clone(),
                     include_archived: true,
-                    include_history,
+                    include_history: false,
                 })
                 .await
         } else {
@@ -5295,15 +5119,13 @@ impl ThreadRequestProcessor {
             let params = StoreReadThreadParams {
                 thread_id: existing_thread_id,
                 include_archived: true,
-                include_history,
+                include_history: false,
             };
             self.thread_store.read_thread(params).await
         };
 
         let stored_thread = result.map_err(thread_store_resume_read_error)?;
-        if let Some(requested_path) = path
-            && matches!(stored_thread.history_mode, ThreadHistoryMode::Paginated)
-        {
+        if let Some(requested_path) = path {
             let current_thread = self
                 .thread_store
                 .read_thread(StoreReadThreadParams {
@@ -5337,53 +5159,15 @@ impl ThreadRequestProcessor {
         Ok(stored_thread)
     }
 
-    #[tracing::instrument(level = "trace", skip_all)]
-    async fn stored_thread_to_initial_history(
-        &self,
-        stored_thread: &mut StoredThread,
-    ) -> Result<InitialHistory, JSONRPCErrorError> {
-        let thread_id = stored_thread.thread_id;
-        let history = stored_thread.history.take().ok_or_else(|| {
-            internal_error(format!(
-                "thread {thread_id} did not include persisted history"
-            ))
-        })?;
-        Ok(InitialHistory::Resumed(ResumedHistory {
-            history_revision: history.revision,
-            conversation_id: thread_id,
-            history: Arc::new(history.items),
-            rollout_path: stored_thread.rollout_path.clone(),
-        }))
-    }
-
-    fn stored_thread_to_api_thread(
-        &self,
-        stored_thread: StoredThread,
-        fallback_provider: &str,
-        include_turns: bool,
-    ) -> Thread {
-        let (mut thread, history) =
-            thread_from_stored_thread(stored_thread, fallback_provider, &self.config.cwd);
-        if include_turns && let Some(history) = history {
-            populate_thread_turns_from_history(
-                &mut thread,
-                &history.items,
-                /*active_turn*/ None,
-            );
-        }
-        thread
-    }
-
     async fn read_stored_thread_for_new_fork(
         &self,
         thread_id: ThreadId,
-        include_history: bool,
     ) -> Result<StoredThread, JSONRPCErrorError> {
         self.thread_store
             .read_thread(StoreReadThreadParams {
                 thread_id,
                 include_archived: true,
-                include_history,
+                include_history: false,
             })
             .await
             .map_err(thread_store_resume_read_error)
@@ -5452,8 +5236,7 @@ impl ThreadRequestProcessor {
                         stored_thread,
                         fallback_provider,
                         &self.config.cwd,
-                    )
-                    .0)
+                    ))
                 } else {
                     match self
                         .thread_store
@@ -5468,8 +5251,7 @@ impl ThreadRequestProcessor {
                             stored_thread,
                             fallback_provider,
                             &self.config.cwd,
-                        )
-                        .0),
+                        )),
                         Err(read_err) => {
                             Err(format!("failed to read thread from store: {read_err}"))
                         }
@@ -5498,12 +5280,7 @@ impl ThreadRequestProcessor {
         thread.session_id = session_id;
         thread.path = Some(rollout_path.to_path_buf());
         if include_turns {
-            let history_items = thread_history.get_rollout_items();
-            populate_thread_turns_from_history(
-                &mut thread,
-                history_items,
-                /*active_turn*/ None,
-            );
+            thread.turns = build_turns_from_rollout_items(thread_history.get_rollout_items());
         }
         self.attach_thread_name(thread_id, &mut thread).await;
         Ok(thread)
@@ -5521,11 +5298,7 @@ impl ThreadRequestProcessor {
             && let Some(title) = stored_thread.name.as_deref().map(str::trim)
             && !title.is_empty()
         {
-            if stored_thread.history_mode == ThreadHistoryMode::Paginated {
-                thread.name = Some(title.to_string());
-            } else {
-                set_thread_name_from_title(thread, title.to_string());
-            }
+            thread.name = Some(title.to_string());
         }
     }
 
@@ -5616,11 +5389,7 @@ impl ThreadRequestProcessor {
             ));
         }
         let source_thread = self
-            .read_stored_thread_for_resume(
-                &thread_id,
-                path.as_ref(),
-                /*include_history*/ false,
-            )
+            .read_stored_thread_for_resume(&thread_id, path.as_ref())
             .await?;
         let loaded_parent = self
             .thread_manager
@@ -5688,7 +5457,7 @@ impl ThreadRequestProcessor {
         } else {
             None
         };
-        let paginated_source = matches!(source_thread.history_mode, ThreadHistoryMode::Paginated);
+        let paginated_source = self.thread_store.supports_paginated_history_lists();
         if attach_to_source && !paginated_source {
             return Err(invalid_request(
                 "attachToSource requires a paginated parent",
@@ -5756,23 +5525,15 @@ impl ThreadRequestProcessor {
         let source_history_items = if let Some(prepared_fork) = prepared_fork.as_ref() {
             Arc::clone(&prepared_fork.model_context)
         } else {
-            let mut source_thread = self
-                .read_stored_thread_for_resume(
-                    &thread_id,
-                    path.as_ref(),
-                    /*include_history*/ true,
-                )
-                .await?;
             Arc::new(
-                source_thread
-                    .history
-                    .take()
-                    .map(|history| history.items)
-                    .ok_or_else(|| {
-                        internal_error(format!(
-                            "thread {source_thread_id} did not include persisted history"
-                        ))
-                    })?,
+                self.thread_store
+                    .load_history(StoreLoadThreadHistoryParams {
+                        thread_id: source_thread_id,
+                        include_archived: true,
+                    })
+                    .await
+                    .map_err(thread_store_resume_read_error)?
+                    .items,
             )
         };
         let history_cwd = Some(source_thread.cwd.clone());
@@ -5949,7 +5710,7 @@ impl ThreadRequestProcessor {
             String::new()
         };
         let ephemeral_turns = if ephemeral && include_turns {
-            build_legacy_api_turns_from_rollout_items(&history_items)
+            build_turns_from_rollout_items(&history_items)
         } else {
             Vec::new()
         };
@@ -6096,31 +5857,26 @@ impl ThreadRequestProcessor {
         // Persistent forks materialize their own rollout immediately. Ephemeral forks stay
         // pathless, so their visible history is projected before the source history is consumed.
         let (mut thread, mut token_usage_turn_id) = if session_configured.rollout_path.is_some() {
-            let stored_thread = self
-                .read_stored_thread_for_new_fork(thread_id, include_turns && !paginated_source)
-                .await?;
-            let (mut thread, history) = thread_from_stored_thread(
+            let stored_thread = self.read_stored_thread_for_new_fork(thread_id).await?;
+            let mut thread = thread_from_stored_thread(
                 stored_thread,
                 fallback_model_provider.as_str(),
                 &self.config.cwd,
             );
-            if include_turns && let Some(history) = history.as_ref() {
-                populate_thread_turns_from_history(
-                    &mut thread,
-                    &history.items,
-                    /*active_turn*/ None,
-                );
-            }
-            let token_usage_turn_id = include_turns.then(|| {
-                restored_token_usage_turn_id(
-                    history
-                        .as_ref()
-                        .map(|history| history.items.as_slice())
-                        .or_else(|| token_usage_history_items.as_deref().map(Vec::as_slice))
-                        .unwrap_or(&[]),
-                    thread.turns.as_slice(),
-                )
-            });
+            let token_usage_turn_id = if include_turns && !paginated_source {
+                let history = self
+                    .thread_store
+                    .load_history(StoreLoadThreadHistoryParams {
+                        thread_id,
+                        include_archived: true,
+                    })
+                    .await
+                    .map_err(thread_store_resume_read_error)?;
+                thread.turns = build_turns_from_rollout_items(&history.items);
+                Some(restored_token_usage_turn_id(&history.items, &thread.turns))
+            } else {
+                None
+            };
             (thread, token_usage_turn_id)
         } else {
             let mut thread = build_thread_from_snapshot(
@@ -6609,31 +6365,6 @@ fn paginate_thread_turns_response(
     })
 }
 
-pub(super) fn build_thread_resume_initial_turns_page_from_turns(
-    turns: Vec<Turn>,
-    loaded_status: ThreadStatus,
-    has_live_running_thread: bool,
-    active_turn: Option<Turn>,
-    params: &ThreadResumeInitialTurnsPageParams,
-) -> Result<codex_app_server_protocol::TurnsPage, JSONRPCErrorError> {
-    let turns = normalize_and_merge_thread_turns(
-        turns,
-        loaded_status,
-        has_live_running_thread,
-        active_turn,
-    );
-    paginate_thread_turns_response(
-        turns,
-        ThreadTurnsPageOptions {
-            cursor: None,
-            limit: params.limit,
-            sort_direction: params.sort_direction.unwrap_or(SortDirection::Desc),
-            items_view: params.items_view.unwrap_or(TurnItemsView::Summary),
-        },
-    )
-    .map(Into::into)
-}
-
 pub(super) fn build_thread_resume_initial_turns_page(
     items: &[RolloutItem],
     loaded_status: ThreadStatus,
@@ -6671,20 +6402,7 @@ fn reconstruct_thread_turns_for_turns_list(
     has_live_running_thread: bool,
     active_turn: Option<Turn>,
 ) -> Vec<Turn> {
-    normalize_and_merge_thread_turns(
-        build_legacy_api_turns_from_rollout_items(items),
-        loaded_status,
-        has_live_running_thread,
-        active_turn,
-    )
-}
-
-fn normalize_and_merge_thread_turns(
-    mut turns: Vec<Turn>,
-    loaded_status: ThreadStatus,
-    has_live_running_thread: bool,
-    active_turn: Option<Turn>,
-) -> Vec<Turn> {
+    let mut turns = build_turns_from_rollout_items(items);
     let has_live_in_progress_turn = has_live_running_thread
         || active_turn
             .as_ref()
@@ -6832,28 +6550,6 @@ fn thread_store_resume_read_error(err: ThreadStoreError) -> JSONRPCErrorError {
     }
 }
 
-fn thread_turns_list_history_load_error(
-    thread_id: ThreadId,
-    err: ThreadStoreError,
-) -> ThreadReadViewError {
-    match err {
-        ThreadStoreError::InvalidRequest { message }
-            if message.starts_with("failed to resolve rollout path `") =>
-        {
-            ThreadReadViewError::InvalidRequest(format!(
-                "thread {thread_id} is not materialized yet; thread/turns/list is unavailable before first user message"
-            ))
-        }
-        ThreadStoreError::InvalidRequest { message } => {
-            ThreadReadViewError::InvalidRequest(message)
-        }
-        ThreadStoreError::Unsupported { operation } => ThreadReadViewError::Unsupported(operation),
-        err => ThreadReadViewError::Internal(format!(
-            "failed to load thread history for thread {thread_id}: {err}"
-        )),
-    }
-}
-
 fn thread_read_history_load_error(
     thread_id: ThreadId,
     err: ThreadStoreError,
@@ -6960,7 +6656,7 @@ fn thread_from_stored_thread(
     thread: StoredThread,
     fallback_provider: &str,
     fallback_cwd: &AbsolutePathBuf,
-) -> (Thread, Option<codex_thread_store::StoredThreadHistory>) {
+) -> Thread {
     let path = thread.rollout_path;
     let git_info = thread.git_info.map(|info| ApiGitInfo {
         sha: info.commit_hash.map(|sha| sha.0),
@@ -6979,9 +6675,8 @@ fn thread_from_stored_thread(
         thread.agent_nickname.clone(),
         thread.agent_role.clone(),
     );
-    let history = thread.history;
     let thread_id = thread.thread_id.to_string();
-    let thread = Thread {
+    Thread {
         id: thread_id.clone(),
         environments: None,
         extra: None,
@@ -7004,7 +6699,7 @@ fn thread_from_stored_thread(
             .section_entered_at
             .map(|entered_at| entered_at.timestamp()),
         project_id: thread.project_id,
-        history_mode: thread.history_mode.into(),
+        history_mode: ThreadHistoryMode::Paginated,
         model_provider: if thread.model_provider.is_empty() {
             fallback_provider.to_string()
         } else {
@@ -7029,8 +6724,7 @@ fn thread_from_stored_thread(
         name: thread.name,
         daybreak_enabled: thread.daybreak_enabled,
         turns: Vec::new(),
-    };
-    (thread, history)
+    }
 }
 
 fn summary_from_stored_thread(
@@ -7190,7 +6884,7 @@ fn build_thread_from_snapshot(
         section: None,
         section_entered_at: None,
         project_id: None,
-        history_mode: config_snapshot.history_mode.into(),
+        history_mode: ThreadHistoryMode::Paginated,
         model_provider: config_snapshot.model_provider_id.clone(),
         model: Some(config_snapshot.model.clone()),
         reasoning_effort: config_snapshot.reasoning_effort.clone(),

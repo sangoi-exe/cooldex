@@ -42,7 +42,7 @@ use crate::local::test_support::test_config;
 
 #[tokio::test]
 async fn list_turns_pages_projected_rows_and_applies_item_views() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     let db = history_db(&store).await;
     for (turn_id, ordinal, status, error, first_user, final_agent) in [
         (
@@ -153,7 +153,7 @@ async fn list_turns_pages_projected_rows_and_applies_item_views() {
 
 #[tokio::test]
 async fn paginated_window_rejects_missing_or_out_of_lineage_checkpoint_positions() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     for checkpoint in [
         ThreadHistoryCheckpoint {
             rollout_id: thread_id,
@@ -205,8 +205,9 @@ async fn paginated_window_rejects_missing_or_out_of_lineage_checkpoint_positions
 }
 
 #[tokio::test]
-async fn paginated_checkpoint_scan_rejects_legacy_history() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Legacy).await;
+async fn paginated_checkpoint_scan_rejects_unindexed_history() {
+    let (_home, store, _) = store_with_history().await;
+    let thread_id = ThreadId::new();
     let result = ThreadStore::latest_paginated_compacted_checkpoint(
         &store,
         thread_id,
@@ -226,7 +227,7 @@ async fn paginated_checkpoint_scan_rejects_legacy_history() {
 
 #[tokio::test]
 async fn list_items_pages_whole_thread_and_per_turn_rows() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     let db = history_db(&store).await;
     for (turn_id, ordinal) in [("turn-1", 10), ("turn-2", 20)] {
         insert_turn(
@@ -331,7 +332,7 @@ async fn list_items_pages_whole_thread_and_per_turn_rows() {
 
 #[tokio::test]
 async fn item_anchors_page_exclusively_while_the_turn_grows() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     let db = history_db(&store).await;
     insert_turn(
         db,
@@ -418,7 +419,7 @@ async fn item_anchors_page_exclusively_while_the_turn_grows() {
 
 #[tokio::test]
 async fn item_anchors_require_creation_order_without_an_update_watermark() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     insert_item(
         history_db(&store).await,
         thread_id,
@@ -456,7 +457,7 @@ async fn item_anchors_require_creation_order_without_an_update_watermark() {
 
 #[tokio::test]
 async fn item_anchors_reject_items_outside_the_requested_scope() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     let db = history_db(&store).await;
     insert_item(
         db,
@@ -495,7 +496,7 @@ async fn item_anchors_reject_items_outside_the_requested_scope() {
 #[tokio::test]
 async fn timeline_and_item_lookups_hydrate_only_the_selected_completion()
 -> Result<(), Box<dyn std::error::Error>> {
-    let (home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (home, store, thread_id) = store_with_history().await;
     let path = rollout_path(home.path(), thread_id);
     let mut bytes = fs::read(&path)?;
     for (ordinal, id, tool) in [
@@ -577,7 +578,7 @@ async fn timeline_and_item_lookups_hydrate_only_the_selected_completion()
 
 #[tokio::test]
 async fn timeline_interleaves_items_and_restores_page_boundary_session_state() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     let db = history_db(&store).await;
     for (item_id, ordinal) in [
         ("before", 10),
@@ -734,7 +735,7 @@ INSERT INTO thread_realtime_items (
 
 #[tokio::test]
 async fn timeline_turn_boundaries_page_through_shared_ordinals() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     let db = history_db(&store).await;
     let error = r#"{"message":"failed","codexErrorInfo":null,"additionalDetails":null}"#;
     for (turn_id, start, end, status, error_json) in [
@@ -839,7 +840,7 @@ async fn timeline_turn_boundaries_page_through_shared_ordinals() {
 
 #[tokio::test]
 async fn timeline_page_state_excludes_realtime_events_after_fork_cutoff() {
-    let (home, store, child_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (home, store, child_id) = store_with_history().await;
     let source_id = ThreadId::default();
     let source_path = rollout_path(home.path(), source_id);
     write_rollout_with_end(
@@ -956,7 +957,7 @@ INSERT INTO thread_realtime_items (
 
 #[tokio::test]
 async fn list_items_filters_exclusive_update_ordinals_across_pages_and_turns() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
     let db = history_db(&store).await;
     for (turn_id, item_id, ordinal) in [
         ("turn-1", "item-1", 1),
@@ -1092,7 +1093,7 @@ async fn list_items_filters_exclusive_update_ordinals_across_pages_and_turns() {
 
 #[tokio::test]
 async fn list_items_rejects_update_ordinals_outside_sqlite_integer_range() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_home, store, thread_id) = store_with_history().await;
 
     for sort_key in [ItemSortKey::CreatedAtOrdinal, ItemSortKey::UpdatedAtOrdinal] {
         let error = store
@@ -1109,7 +1110,7 @@ async fn list_items_rejects_update_ordinals_outside_sqlite_integer_range() {
 
 #[tokio::test]
 async fn list_items_update_ordinals_use_selected_rollout_id() {
-    let (home, store, thread_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (home, store, thread_id) = store_with_history().await;
     let rollout_id = ThreadId::new();
     let selected_rollout_path = home.path().join(format!(
         "sessions/2026/07/16/{thread_id}/{thread_id}/{rollout_id}/rollout-2026-07-16T00-00-00-{thread_id}_{rollout_id}.jsonl"
@@ -1155,26 +1156,8 @@ async fn list_items_update_ordinals_use_selected_rollout_id() {
 }
 
 #[tokio::test]
-async fn list_history_keeps_legacy_threads_unsupported() {
-    let (_home, store, thread_id) = store_with_mode(ThreadHistoryMode::Legacy).await;
-
-    let error = store
-        .list_turns(turn_params(
-            thread_id,
-            /*cursor*/ None,
-            /*page_size*/ 1,
-            SortDirection::Asc,
-            StoredTurnItemsView::Summary,
-        ))
-        .await
-        .expect_err("legacy turns remain unsupported");
-    assert!(matches!(
-        error,
-        ThreadStoreError::Unsupported {
-            operation: "list_turns"
-        }
-    ));
-
+async fn list_history_keeps_unindexed_threads_unsupported() {
+    let (_home, store, _) = store_with_history().await;
     let error = store
         .list_turns(turn_params(
             ThreadId::default(),
@@ -1195,7 +1178,7 @@ async fn list_history_keeps_legacy_threads_unsupported() {
 
 #[tokio::test]
 async fn lineage_reads_page_across_parent_and_child_segments() {
-    let (home, store, child_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (home, store, child_id) = store_with_history().await;
     let root_id = ThreadId::default();
     let root_path = rollout_path(home.path(), root_id);
     write_rollout_with_end(
@@ -1446,8 +1429,7 @@ async fn lineage_reads_page_across_parent_and_child_segments() {
         .expect_err("cursor cannot point to segment metadata");
     assert!(matches!(error, ThreadStoreError::InvalidRequest { .. }));
 
-    let (_other_home, other_store, other_thread_id) =
-        store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (_other_home, other_store, other_thread_id) = store_with_history().await;
     let error = other_store
         .list_items(item_params(
             other_thread_id,
@@ -1463,7 +1445,7 @@ async fn lineage_reads_page_across_parent_and_child_segments() {
 
 #[tokio::test]
 async fn inherited_search_excludes_turns_created_after_the_fork() {
-    let (home, store, child_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (home, store, child_id) = store_with_history().await;
     let source_id = ThreadId::default();
     let source_path = rollout_path(home.path(), source_id);
     write_rollout_with_end(
@@ -1519,7 +1501,7 @@ async fn inherited_search_excludes_turns_created_after_the_fork() {
 
 #[tokio::test]
 async fn lineage_reads_nested_forks() {
-    let (home, store, child_id) = store_with_mode(ThreadHistoryMode::Paginated).await;
+    let (home, store, child_id) = store_with_history().await;
     let root_id = ThreadId::default();
     let middle_id = ThreadId::default();
     let root_path = rollout_path(home.path(), root_id);
@@ -1791,31 +1773,28 @@ async fn fixed_window_reselects_visible_inherited_summary_candidates() {
     assert!(page.turns[0].items.is_empty());
 }
 
-async fn store_with_mode(history_mode: ThreadHistoryMode) -> (TempDir, LocalThreadStore, ThreadId) {
+async fn store_with_history() -> (TempDir, LocalThreadStore, ThreadId) {
     let home = TempDir::new().expect("temp dir");
     let config = test_config(home.path());
     let thread_id = ThreadId::default();
     let rollout_path = rollout_path(home.path(), thread_id);
-    if history_mode == ThreadHistoryMode::Paginated {
-        write_rollout(
-            rollout_path.as_path(),
-            thread_id,
-            /*history_base*/ None,
-        );
-    }
+    write_rollout(
+        rollout_path.as_path(),
+        thread_id,
+        /*history_base*/ None,
+    );
     let runtime = codex_state::StateRuntime::init(
         config.sqlite.clone(),
         config.default_model_provider_id.clone(),
     )
     .await
     .expect("state runtime");
-    let mut builder = codex_state::ThreadMetadataBuilder::new(
+    let builder = codex_state::ThreadMetadataBuilder::new(
         thread_id,
         rollout_path,
         Utc::now(),
         SessionSource::Cli,
     );
-    builder.history_mode = history_mode;
     runtime
         .upsert_thread(&builder.build(config.default_model_provider_id.as_str()))
         .await

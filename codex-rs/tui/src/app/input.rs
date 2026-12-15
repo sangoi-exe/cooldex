@@ -445,7 +445,6 @@ impl App {
                         .and_then(|session| session.rollout_path.clone()),
                     thread_id,
                     cwd: None,
-                    history_mode: None,
                 };
                 if let Ok(AppRunControl::Exit(_)) =
                     self.resume_target_session(tui, app_server, target).await

@@ -37,7 +37,6 @@ async fn later_page_error_preserves_loaded_sessions() {
                     page: Ok(PickerPage {
                         rows: vec![Row {
                             backend_id: None,
-                            history_mode: None,
                             path: None,
                             preview: "Loaded session".to_string(),
                             thread_id: Some(thread_id),
@@ -48,7 +47,6 @@ async fn later_page_error_preserves_loaded_sessions() {
                             git_branch: None,
                         }],
                         read_states: HashMap::new(),
-                        history_modes: HashMap::new(),
                         next_cursor: Some(PageCursor::AppServer("next-page".to_string())),
                         num_scanned_files: 1,
                         reached_scan_cap: false,

@@ -4,11 +4,11 @@
 use crate::connection_rpc_gate::ConnectionRpcGate;
 use crate::error_code::internal_error;
 use crate::error_code::invalid_request;
-use crate::request_processors::build_legacy_api_turns_from_rollout_items;
 use codex_app_server_protocol::JSONRPCErrorError;
 use codex_app_server_protocol::ThreadSampleParams;
 use codex_app_server_protocol::ThreadSampleResponse;
 use codex_app_server_protocol::TurnStatus;
+use codex_app_server_protocol::build_turns_from_rollout_items;
 use codex_core::CodexThread;
 use codex_core::ForkSnapshot;
 use codex_core::ThreadManager;
@@ -27,7 +27,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AgentStatus;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::W3cTraceContext;
@@ -130,24 +129,18 @@ impl SampleTask {
             .flush_rollout()
             .await
             .map_err(|error| internal_error(error.to_string()))?;
-        let history = store
-            .load_latest_model_context(LoadThreadHistoryParams {
-                thread_id: id,
-                include_archived: false,
-            })
-            .await
-            .map_err(|error| invalid_request(error.to_string()))?;
-        let matches_source = match snapshot.history_mode {
-            ThreadHistoryMode::Legacy => build_legacy_api_turns_from_rollout_items(&history.items)
-                .last()
-                .is_some_and(|turn| {
-                    turn.id == params.expected_turn_id
-                        && matches!(
-                            turn.status,
-                            TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
-                        )
-                }),
-            ThreadHistoryMode::Paginated => store
+        let source = LoadThreadHistoryParams {
+            thread_id: id,
+            include_archived: false,
+        };
+        // Merge-safety anchor: only a paging store may return a model-context suffix. Check its latest turn through the index.
+        let (history_revision, items, matches_source) = if store.supports_paginated_history_lists()
+        {
+            let history = store
+                .load_latest_model_context(source)
+                .await
+                .map_err(|error| invalid_request(error.to_string()))?;
+            let matches_source = store
                 .list_turns(ListTurnsParams {
                     history_window: None,
                     thread_id: id,
@@ -169,7 +162,23 @@ impl SampleTask {
                                 | StoredTurnStatus::Failed
                                 | StoredTurnStatus::Interrupted
                         )
-                }),
+                });
+            (history.revision, history.items, matches_source)
+        } else {
+            let history = store
+                .load_history(source)
+                .await
+                .map_err(|error| invalid_request(error.to_string()))?;
+            let matches_source = build_turns_from_rollout_items(&history.items)
+                .last()
+                .is_some_and(|turn| {
+                    turn.id == params.expected_turn_id
+                        && matches!(
+                            turn.status,
+                            TurnStatus::Completed | TurnStatus::Failed | TurnStatus::Interrupted
+                        )
+                });
+            (history.revision, history.items, matches_source)
         };
         if !matches_source {
             return Err(invalid_request(
@@ -240,9 +249,9 @@ impl SampleTask {
             ForkSnapshot::Interrupted,
             *options,
             InitialHistory::Resumed(ResumedHistory {
-                history_revision: history.revision,
+                history_revision,
                 conversation_id: id,
-                history: Arc::new(history.items),
+                history: Arc::new(items),
                 rollout_path: None,
             }),
         ))

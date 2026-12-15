@@ -56,7 +56,6 @@ use codex_protocol::protocol::McpToolCallEndEvent;
 use codex_protocol::protocol::PatchApplyBeginEvent;
 use codex_protocol::protocol::PatchApplyEndEvent;
 use codex_protocol::protocol::RolloutBytePosition;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
@@ -365,7 +364,7 @@ impl ThreadHistoryBuilder {
         self.turns.into_iter().map(Turn::from).collect()
     }
 
-    // Merge-safety anchor: full Legacy replay retains native turn indexes and item births before display filtering.
+    // Merge-safety anchor: full replay retains native turn indexes and item births before display filtering.
     /// Finishes full replay with aligned item provenance and each turn's original start index.
     pub fn finish_with_births(mut self) -> Vec<ThreadHistoryTurnSnapshot> {
         self.finish_current_turn();
@@ -464,19 +463,31 @@ impl ThreadHistoryBuilder {
             .map(|turn| turn.rollout_start_index)
     }
 
-    /// Keeps the latest assistant item in memory for live summaries. Full reconnects
-    /// load older text from history. Rollout replay uses the regular reducer.
+    /// Only evict older assistant text when full reconnects can restore it from storage.
     pub fn handle_live_paginated_event(
         &mut self,
         event: &EventMsg,
         origin: Option<RolloutBytePosition>,
+        evict_superseded_agent_text: bool,
     ) {
+        // Merge-safety anchor: only live delivery pairs these ID-less copies with canonical items.
+        if matches!(
+            event,
+            EventMsg::UserMessage(_)
+                | EventMsg::AgentMessage(_)
+                | EventMsg::AgentReasoning(_)
+                | EventMsg::AgentReasoningRawContent(_)
+                | EventMsg::ContextCompacted(_)
+        ) {
+            return;
+        }
         let previous_len = self
             .current_turn
             .as_ref()
             .map_or(0, |turn| turn.items.len());
-        self.handle_event_for_history_mode(event, ThreadHistoryMode::Paginated, origin);
-        if let EventMsg::ItemCompleted(completed) = event
+        self.handle_event(event, origin);
+        if evict_superseded_agent_text
+            && let EventMsg::ItemCompleted(completed) = event
             && let codex_protocol::items::TurnItem::AgentMessage(item) = &completed.item
             && let Some(turn) = self
                 .current_turn
@@ -500,30 +511,9 @@ impl ThreadHistoryBuilder {
         }
     }
 
-    /// Shared reducer for persisted rollout replay and in-memory current-turn
-    /// tracking used by running thread resume/rejoin.
-    ///
-    /// This function should handle all EventMsg variants that can be persisted in a rollout file.
-    /// See `persisted_rollout_item` in `codex-rs/rollout/src/policy.rs`.
+    /// Reduces raw replay or client-supplied events, including standalone compatibility events.
     pub fn handle_event(&mut self, event: &EventMsg, origin: Option<RolloutBytePosition>) {
-        self.handle_event_for_history_mode(event, ThreadHistoryMode::Legacy, origin);
-    }
-
-    /// Paginated live history uses canonical items when Core's compatibility
-    /// events omit their IDs. Legacy rollouts have only the compatibility events.
-    pub fn handle_event_for_history_mode(
-        &mut self,
-        event: &EventMsg,
-        mode: ThreadHistoryMode,
-        origin: Option<RolloutBytePosition>,
-    ) {
         match event {
-            EventMsg::UserMessage(_)
-            | EventMsg::AgentMessage(_)
-            | EventMsg::AgentReasoning(_)
-            | EventMsg::AgentReasoningRawContent(_)
-            | EventMsg::ContextCompacted(_)
-                if mode == ThreadHistoryMode::Paginated => {}
             EventMsg::UserMessage(payload) => self.handle_user_message(payload, origin),
             EventMsg::AgentMessage(payload) => self.handle_agent_message(payload, origin),
             EventMsg::AgentReasoning(payload) => self.handle_agent_reasoning(payload, origin),
@@ -583,8 +573,8 @@ impl ThreadHistoryBuilder {
             }
             EventMsg::CollabResumeEnd(payload) => self.handle_collab_resume_end(payload, origin),
             EventMsg::ContextCompacted(payload) => self.handle_context_compacted(payload, origin),
-            EventMsg::ItemStarted(payload) => self.handle_item_started(payload, mode, origin),
-            EventMsg::ItemCompleted(payload) => self.handle_item_completed(payload, mode, origin),
+            EventMsg::ItemStarted(payload) => self.handle_item_started(payload, origin),
+            EventMsg::ItemCompleted(payload) => self.handle_item_completed(payload, origin),
             EventMsg::HookStarted(_) | EventMsg::HookCompleted(_) => {}
             EventMsg::Error(payload) => self.handle_error(payload),
             EventMsg::TokenCount(_) => {}
@@ -697,7 +687,8 @@ impl ThreadHistoryBuilder {
             ThreadHistoryItemProvenance::reducer_generated(origin)
         };
 
-        self.push_item_in_current_turn(
+        self.upsert_item_with_provenance(
+            None,
             ThreadItemPayload::HookPrompt {
                 id: hook_prompt.id,
                 fragments: hook_prompt
@@ -706,6 +697,7 @@ impl ThreadHistoryBuilder {
                     .map(crate::protocol::v2::HookPromptFragment::from)
                     .collect(),
             },
+            ItemTimes::default(),
             provenance,
         );
     }
@@ -859,74 +851,32 @@ impl ThreadHistoryBuilder {
         );
     }
 
-    fn handle_item_started(
-        &mut self,
-        payload: &ItemStartedEvent,
-        mode: ThreadHistoryMode,
-        origin: Option<RolloutBytePosition>,
-    ) {
-        self.handle_materialized_item_lifecycle(&payload.turn_id, &payload.item, origin);
-        self.record_item_times(
-            &payload.turn_id,
-            &payload.item,
-            Some(payload.started_at_ms),
-            /*completed_at_ms*/ None,
-            mode,
-        );
-    }
-
     fn handle_item_completed(
         &mut self,
         payload: &ItemCompletedEvent,
-        mode: ThreadHistoryMode,
         origin: Option<RolloutBytePosition>,
     ) {
-        if mode == ThreadHistoryMode::Paginated && has_idless_legacy_copy(&payload.item) {
-            let item = ThreadItemPayload::from(payload.item.clone());
-            if !matches!(&item, ThreadItemPayload::AgentMessage { text, .. } if text.is_empty()) {
-                self.upsert_source_item_in_turn_id(&payload.turn_id, item, origin);
-            }
-        } else {
-            self.handle_materialized_item_lifecycle(&payload.turn_id, &payload.item, origin);
+        let item = ThreadItemPayload::from(payload.item.clone());
+        if matches!(&item, ThreadItemPayload::AgentMessage { text, .. } if text.is_empty()) {
+            return;
         }
-        self.record_item_times(
-            &payload.turn_id,
-            &payload.item,
-            payload.started_at_ms,
-            (payload.completed_at_ms != 0).then_some(payload.completed_at_ms),
-            mode,
+        self.upsert_source_item(
+            Some(&payload.turn_id),
+            item,
+            ItemTimes {
+                started_at_ms: payload.started_at_ms,
+                completed_at_ms: (payload.completed_at_ms != 0).then_some(payload.completed_at_ms),
+            },
+            origin,
         );
     }
 
-    fn record_item_times(
+    fn handle_item_started(
         &mut self,
-        turn_id: &str,
-        item: &codex_protocol::items::TurnItem,
-        started_at_ms: Option<i64>,
-        completed_at_ms: Option<i64>,
-        mode: ThreadHistoryMode,
-    ) {
-        // The compatibility events for these items assign synthetic IDs. A matching
-        // ID string alone cannot establish that a timestamp belongs to that item.
-        let keeps_item_id = mode == ThreadHistoryMode::Paginated || !has_idless_legacy_copy(item);
-        if keeps_item_id && let Some(turn) = self.turn_mut(turn_id) {
-            turn.record_item_times(
-                &item.id(),
-                ItemTimes {
-                    started_at_ms,
-                    completed_at_ms,
-                },
-            );
-        }
-    }
-
-    fn handle_materialized_item_lifecycle(
-        &mut self,
-        turn_id: &str,
-        item: &codex_protocol::items::TurnItem,
+        payload: &ItemStartedEvent,
         origin: Option<RolloutBytePosition>,
     ) {
-        let should_upsert = match item {
+        let should_upsert = match &payload.item {
             codex_protocol::items::TurnItem::HookPrompt(_)
             | codex_protocol::items::TurnItem::FunctionCallOutput(_)
             | codex_protocol::items::TurnItem::CommandExecution(_)
@@ -946,8 +896,17 @@ impl ThreadHistoryBuilder {
         };
 
         if should_upsert {
-            let item = ThreadItemPayload::from(item.clone());
-            self.upsert_source_item_in_turn_id(turn_id, item, origin);
+            let item = ThreadItemPayload::from(payload.item.clone());
+            self.upsert_source_item_in_turn_id(&payload.turn_id, item, origin);
+        }
+        if let Some(turn) = self.turn_mut(&payload.turn_id) {
+            turn.record_item_times(
+                &payload.item.id(),
+                ItemTimes {
+                    started_at_ms: Some(payload.started_at_ms),
+                    completed_at_ms: None,
+                },
+            );
         }
     }
 
@@ -2065,18 +2024,6 @@ impl ThreadHistoryBuilder {
     }
 }
 
-/// These items get synthetic IDs when reconstructed from compatibility events.
-fn has_idless_legacy_copy(item: &codex_protocol::items::TurnItem) -> bool {
-    use codex_protocol::items::TurnItem;
-    matches!(
-        item,
-        TurnItem::UserMessage(_)
-            | TurnItem::AgentMessage(_)
-            | TurnItem::Reasoning(_)
-            | TurnItem::ContextCompaction(_)
-    )
-}
-
 fn convert_dynamic_tool_content_items(
     items: &[codex_protocol::dynamic_tools::DynamicToolCallOutputContentItem],
 ) -> Vec<DynamicToolCallOutputContentItem> {
@@ -2371,10 +2318,9 @@ mod tests {
         use codex_protocol::items::ReasoningItem;
         use codex_protocol::protocol::HasLegacyEvent;
 
-        let mode = ThreadHistoryMode::Paginated;
         let mut builder = ThreadHistoryBuilder::new();
         let turn_id = "turn-1".to_string();
-        builder.handle_event_for_history_mode(
+        builder.handle_live_paginated_event(
             &EventMsg::TurnStarted(TurnStartedEvent {
                 turn_id: turn_id.clone(),
                 turn_attribution: None,
@@ -2384,8 +2330,8 @@ mod tests {
                 model_context_window: None,
                 collaboration_mode_kind: Default::default(),
             }),
-            mode,
             None,
+            /*evict_superseded_agent_text*/ false,
         );
         let mut expected = Vec::new();
         for item in [
@@ -2404,7 +2350,11 @@ mod tests {
                 item: item.clone(),
                 started_at_ms: 10,
             };
-            builder.handle_event_for_history_mode(&EventMsg::ItemStarted(started), mode, None);
+            builder.handle_live_paginated_event(
+                &EventMsg::ItemStarted(started),
+                None,
+                /*evict_superseded_agent_text*/ false,
+            );
             let completed = ItemCompletedEvent {
                 content_token_count: None,
                 thread_id: ThreadId::default(),
@@ -2415,9 +2365,15 @@ mod tests {
             };
             expected.push(ThreadItem::from(&completed));
             let copies = completed.as_legacy_events(/*show_raw_agent_reasoning*/ true);
-            builder.handle_event_for_history_mode(&EventMsg::ItemCompleted(completed), mode, None);
+            builder.handle_live_paginated_event(
+                &EventMsg::ItemCompleted(completed),
+                None,
+                /*evict_superseded_agent_text*/ false,
+            );
             for copy in copies {
-                builder.handle_event_for_history_mode(&copy, mode, None);
+                builder.handle_live_paginated_event(
+                    &copy, None, /*evict_superseded_agent_text*/ false,
+                );
             }
         }
         assert_eq!(builder.active_turn_snapshot().unwrap().items, expected);
@@ -4569,6 +4525,7 @@ mod tests {
                     completed_at_ms: 1,
                 }),
                 None,
+                /*evict_superseded_agent_text*/ true,
             );
         }
         let mut texts = builder.current_turn.unwrap().items.into_iter().map(|item| {

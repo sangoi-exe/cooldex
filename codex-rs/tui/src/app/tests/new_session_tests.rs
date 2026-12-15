@@ -549,7 +549,6 @@ async fn backend_handoff_errors_are_snapshotted() -> Result<()> {
         path: None,
         thread_id: ThreadId::new(),
         cwd: None,
-        history_mode: None,
     };
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -620,7 +619,6 @@ async fn resumed_backend_handoff_detaches_through_the_source_connection() -> Res
         path: None,
         thread_id: resumed_id,
         cwd: Some(resumed.session.cwd.to_path_buf()),
-        history_mode: None,
     };
     let mut backends = BackendSessions::from_initial(source, vec![destination]);
     backends
@@ -787,7 +785,6 @@ async fn provider_continuation_starts_current_provider_and_drafts_saved_referenc
             path: None,
             thread_id: source_id,
             cwd: None,
-            history_mode: None,
         };
         app.resume_target_session(&mut tui, &mut server, target)
             .await?;

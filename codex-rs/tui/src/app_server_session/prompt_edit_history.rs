@@ -7,7 +7,6 @@ use crate::legacy_core::config::Config;
 use crate::local_settings::LocalSettings;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::SortDirection;
-use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadHistoryWindow;
 use codex_app_server_protocol::ThreadItem;
 use codex_app_server_protocol::ThreadItemPayload;
@@ -221,7 +220,6 @@ impl AppServerSession {
         self.history_pagination.insert(
             thread_id,
             ThreadHistoryPagination {
-                history_mode: ThreadHistoryMode::Paginated,
                 history_window,
                 next_item_cursor,
                 attachment_item_cursor,

@@ -92,7 +92,7 @@ impl RolloutWriterState {
                 .ok_or_else(|| io::Error::other("rollout part number overflow"))?,
             byte_start: old.position,
             line_start: 0,
-            ordinal_start: ordinal.current()?,
+            ordinal_start: Some(ordinal.current()?),
             window_id: marker.window_id.clone(),
         };
         let mut file = old.file.into_std().await;

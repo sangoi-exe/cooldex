@@ -46,7 +46,6 @@ use std::sync::Arc;
 use std::time::Duration;
 use tempfile::TempDir;
 use test_case::test_case;
-use test_case::test_matrix;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 use wiremock::ResponseTemplate;
@@ -240,18 +239,26 @@ async fn prediction_fork(client: &mut TestAppServer, parent: &str) -> Result<Str
     Ok(fork.thread.id)
 }
 
-#[test_matrix(
-    [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated],
-    [TurnStatus::Completed, TurnStatus::Failed, TurnStatus::Interrupted]
-)]
+// Merge-safety anchor: sampling must not append to the active part after the parent has compacted.
+async fn source_history(path: &std::path::Path) -> Result<Vec<String>> {
+    let mut reader = codex_rollout::open_rollout_line_reader(path).await?;
+    let mut lines = Vec::new();
+    while let Some(line) = reader.next_line().await? {
+        lines.push(line);
+    }
+    Ok(lines)
+}
+
+#[test_case(false, TurnStatus::Completed; "completed")]
+#[test_case(true, TurnStatus::Completed; "compacted")]
+#[test_case(false, TurnStatus::Failed; "failed")]
+#[test_case(false, TurnStatus::Interrupted; "interrupted")]
 #[tokio::test]
 async fn sample_preserves_context_and_keeps_source_unchanged(
-    history_mode: ThreadHistoryMode,
+    compact_parent: bool,
     parent_status: TurnStatus,
 ) -> Result<()> {
     let server = responses::start_mock_server().await;
-    let compact_parent =
-        history_mode == ThreadHistoryMode::Paginated && parent_status == TurnStatus::Completed;
     let mut parent_responses = vec![responses::sse(vec![
         responses::ev_reasoning_item(
             "parent-reasoning",
@@ -296,7 +303,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
     let mut client = client(&home, &server, /*overrides*/ true).await?;
     let parent = client
         .start_thread(ThreadStartParams {
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             base_instructions: Some("Retain these base instructions.".to_string()),
             developer_instructions: Some("Retain this system policy context.".to_string()),
             dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
@@ -370,7 +377,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
         timeout(WAIT, client.read_notification("turn/completed")).await??;
     assert_eq!(completed.turn.status, parent_status);
     let path = parent.thread.path.as_ref().expect("persistent source path");
-    let before = std::fs::read(path)?;
+    let before = source_history(path).await?;
     client.clear_message_buffer();
     let result = sample(
         &mut client,
@@ -404,7 +411,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
             output_tokens: Some(5),
         }
     );
-    assert_eq!(std::fs::read(path)?, before);
+    assert_eq!(source_history(path).await?, before);
     assert!(
         !client
             .pending_notification_methods()
@@ -474,7 +481,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
             .expect("parent turn metadata"),
     )?;
     assert!(parent_metadata.get("generation_trigger").is_none());
-    if history_mode == ThreadHistoryMode::Legacy && parent_status == TurnStatus::Completed {
+    if !compact_parent && parent_status == TurnStatus::Completed {
         insta::assert_snapshot!(
             "sample_inherits_parent_context",
             context_snapshot::format_request_history_snapshot(

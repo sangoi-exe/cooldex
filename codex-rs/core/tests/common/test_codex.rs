@@ -38,6 +38,8 @@ use codex_extension_api::LoadInstructionsFuture;
 use codex_extension_api::UserInstructionsProvider;
 use codex_extension_api::empty_extension_registry;
 use codex_features::Feature;
+use codex_history::InitialHistory;
+use codex_history::ResumedHistory;
 use codex_home::CodexHomeUserInstructionsProvider;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
@@ -67,11 +69,15 @@ use codex_protocol::protocol::RealtimeConversationVersion as RealtimeWsVersion;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_protocol::protocol::TurnEnvironmentSelections;
 use codex_protocol::user_input::UserInput;
+use codex_thread_store::ForkBoundary;
+use codex_thread_store::LoadThreadHistoryParams;
+use codex_thread_store::PrepareForkParams;
+use codex_thread_store::PreparedFork;
+use codex_thread_store::ReadThreadByRolloutPathParams;
 use codex_thread_store::ThreadStore;
 use codex_utils_absolute_path::AbsolutePathBuf;
 use codex_utils_path_uri::LegacyAppPathString;
@@ -423,7 +429,6 @@ pub struct TestCodexBuilder {
     supports_openai_form_elicitation: bool,
     external_time_provider: Option<Arc<dyn TimeProvider>>,
     code_mode_host_program: Option<PathBuf>,
-    history_mode: Option<ThreadHistoryMode>,
     models_manager: Option<SharedModelsManager>,
     model_catalog_settings: Option<ModelCatalogSettings>,
     thread_store: Option<Arc<dyn ThreadStore>>,
@@ -501,11 +506,6 @@ impl TestCodexBuilder {
         self.with_config(move |config| {
             config.model = Some(new_model);
         })
-    }
-
-    pub fn with_history_mode(mut self, history_mode: impl Into<Option<ThreadHistoryMode>>) -> Self {
-        self.history_mode = history_mode.into();
-        self
     }
 
     pub fn with_model_info_override<T>(self, model: &str, override_model_info: T) -> Self
@@ -936,14 +936,18 @@ impl TestCodexBuilder {
             )
         };
 
-        let new_conversation = match (resume_from, user_shell_override) {
-            (Some(path), Some(user_shell_override)) => {
+        let history = match resume_from {
+            Some(path) => Some(load_resume_history(thread_store.as_ref(), path).await?),
+            None => None,
+        };
+        let new_conversation = match (history, user_shell_override) {
+            (Some(history), Some(user_shell_override)) => {
                 let auth_manager = self.auth.manager_for_home(config.codex_home.as_path());
                 Box::pin(
-                    codex_core::test_support::resume_legacy_thread_from_rollout_with_user_shell_override(
+                    codex_core::test_support::resume_thread_with_history_with_user_shell_override(
                         thread_manager.as_ref(),
                         config.clone(),
-                        path,
+                        history,
                         auth_manager,
                         user_shell_override,
                         self.supports_openai_form_elicitation,
@@ -951,11 +955,11 @@ impl TestCodexBuilder {
                 )
                 .await?
             }
-            (Some(path), None) => {
+            (Some(history), None) => {
                 let auth_manager = self.auth.manager_for_home(config.codex_home.as_path());
-                Box::pin(thread_manager.resume_legacy_thread_from_rollout(
+                Box::pin(thread_manager.resume_thread_with_history(
                     config.clone(),
-                    path,
+                    history,
                     auth_manager,
                     /*parent_trace*/ None,
                     client_mcp_extensions(),
@@ -988,7 +992,6 @@ impl TestCodexBuilder {
                     None
                 };
                 Box::pin(thread_manager.start_thread(StartThreadOptions {
-                    history_mode: self.history_mode,
                     client_mcp_extensions: client_mcp_extensions(),
                     environments: environment_requests,
                     ..StartThreadOptions::new(config.clone())
@@ -1100,7 +1103,60 @@ pub struct TestCodex {
     _test_env: TestEnv,
 }
 
+async fn history_params(
+    store: &dyn ThreadStore,
+    rollout_path: &Path,
+) -> Result<LoadThreadHistoryParams> {
+    let source = store
+        .read_thread_by_rollout_path(ReadThreadByRolloutPathParams {
+            rollout_path: rollout_path.to_path_buf(),
+            include_archived: true,
+            include_history: false,
+        })
+        .await?;
+    Ok(LoadThreadHistoryParams {
+        thread_id: source.thread_id,
+        include_archived: true,
+    })
+}
+
+// Merge-safety anchor: resume uses the latest model context; copied snapshots need the entire prefix.
+pub async fn load_resume_history(
+    store: &dyn ThreadStore,
+    rollout_path: PathBuf,
+) -> Result<InitialHistory> {
+    let params = history_params(store, &rollout_path).await?;
+    let context = store.load_latest_model_context(params).await?;
+    Ok(InitialHistory::Resumed(ResumedHistory {
+        history_revision: context.revision,
+        conversation_id: context.thread_id,
+        history: Arc::new(context.items),
+        rollout_path: Some(rollout_path),
+    }))
+}
+
 impl TestCodex {
+    pub async fn copied_history(&self, rollout_path: PathBuf) -> Result<InitialHistory> {
+        let params = history_params(self.thread_store.as_ref(), &rollout_path).await?;
+        let history = self.thread_store.load_history(params).await?;
+        Ok(InitialHistory::Resumed(ResumedHistory {
+            history_revision: history.revision,
+            conversation_id: history.thread_id,
+            history: Arc::new(history.items),
+            rollout_path: Some(rollout_path),
+        }))
+    }
+
+    pub async fn prepare_latest_fork(&self) -> Result<PreparedFork> {
+        Ok(self
+            .thread_store
+            .prepare_fork(PrepareForkParams {
+                thread_id: self.codex.startup_metadata().thread_id,
+                boundary: ForkBoundary::Latest,
+            })
+            .await?)
+    }
+
     /// Starts another test thread with the fixture's current environments and configuration.
     /// Keeping request construction here lets ordinary tests ignore runtime selection fields.
     pub async fn start_thread_options(&self) -> StartThreadOptions {
@@ -1578,8 +1634,6 @@ pub fn test_codex() -> TestCodexBuilder {
         supports_openai_form_elicitation: false,
         external_time_provider: None,
         code_mode_host_program: None,
-        // These fixtures exercise legacy-only resume/fork helpers; store-default tests opt out.
-        history_mode: Some(ThreadHistoryMode::Legacy),
         models_manager: None,
         model_catalog_settings: None,
         thread_store: None,

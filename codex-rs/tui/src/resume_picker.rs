@@ -42,7 +42,6 @@ use codex_app_server_protocol::RequestId;
 use codex_app_server_protocol::Thread;
 use codex_app_server_protocol::ThreadArchiveParams;
 use codex_app_server_protocol::ThreadArchiveResponse;
-use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadListCwdFilter;
 use codex_app_server_protocol::ThreadListParams;
 use codex_app_server_protocol::ThreadSortKey;
@@ -112,6 +111,7 @@ const FOOTER_HINT_LEFT_PADDING: usize = 1;
 const FOOTER_HINT_GAP: usize = 3;
 const PICKER_LIST_HORIZONTAL_INSET: u16 = 4;
 
+// Merge-safety anchor: Selection carries identity and location, never a cached history mode.
 #[derive(Debug, Clone)]
 pub struct SessionTarget {
     /// Logical owner of the native thread ID, retained across connection replacement.
@@ -120,8 +120,6 @@ pub struct SessionTarget {
     pub thread_id: ThreadId,
     /// Working directory reported by `thread/list` or `thread/read` at selection time.
     pub cwd: Option<PathBuf>,
-    /// History mode observed during selection, if the server provided one.
-    pub history_mode: Option<ThreadHistoryMode>,
 }
 
 impl SessionTarget {
@@ -471,7 +469,6 @@ fn resume_picker_backends(
 struct PickerPage {
     rows: Vec<Row>,
     read_states: HashMap<String, codex_app_server_protocol::ThreadReadState>,
-    history_modes: HashMap<ThreadId, ThreadHistoryMode>,
     next_cursor: Option<PageCursor>,
     num_scanned_files: usize,
     reached_scan_cap: bool,
@@ -1076,7 +1073,6 @@ fn spawn_app_server_source(backend: AppServerPickerBackend) -> sources::Source {
                             path: response.thread.path,
                             thread_id,
                             cwd: Some(response.thread.cwd.to_path_buf()),
-                            history_mode: Some(response.thread.history_mode),
                         })
                         .map_err(std::io::Error::other);
                     let _ = bg_tx.send(BackgroundEvent::Unarchive { thread_id, result });
@@ -1231,21 +1227,15 @@ async fn load_app_server_page(
         .await
         .map_err(std::io::Error::other)?;
     let num_scanned_files = response.data.len();
-    let (rows, history_modes): (Vec<_>, HashMap<_, _>) = response
+    let rows = response
         .data
         .into_iter()
-        .filter_map(|thread| {
-            let history_mode = thread.history_mode;
-            let row = row_from_app_server_thread(thread)?;
-            let thread_id = row.thread_id?;
-            Some((row, (thread_id, history_mode)))
-        })
-        .unzip();
+        .filter_map(row_from_app_server_thread)
+        .collect();
 
     Ok(PickerPage {
         rows,
         read_states: response.read_states.unwrap_or_default(),
-        history_modes,
         next_cursor: response.next_cursor.map(PageCursor::AppServer),
         num_scanned_files,
         reached_scan_cap: false,
@@ -1269,7 +1259,6 @@ impl SearchState {
 #[cfg_attr(test, derive(Debug, PartialEq))]
 struct Row {
     backend_id: Option<crate::backend_id::BackendId>,
-    history_mode: Option<ThreadHistoryMode>,
     path: Option<PathBuf>,
     preview: String,
     thread_id: Option<ThreadId>,
@@ -1660,7 +1649,6 @@ impl PickerState {
                             path,
                             thread_id,
                             cwd: row.cwd.clone(),
-                            history_mode: row.history_mode,
                         })));
                     }
                     self.inline_error = Some(match path {
@@ -1995,16 +1983,14 @@ impl PickerState {
         let PickerPage {
             rows,
             mut read_states,
-            history_modes,
             next_cursor,
             num_scanned_files,
             reached_scan_cap,
         } = page;
         self.pagination
             .complete_page(next_cursor, num_scanned_files, reached_scan_cap);
-        for mut row in rows {
+        for row in rows {
             if let Some(thread_id) = row.thread_id {
-                row.history_mode = history_modes.get(&thread_id).copied();
                 self.update_unread(
                     (row.backend_id.unwrap_or(self.backend_id), thread_id),
                     unread_revision(read_states.remove(&thread_id.to_string())),
@@ -2017,15 +2003,8 @@ impl PickerState {
                 self.local_cwd_matches.insert(cwd.clone(), matches);
             }
             if let Some(seen_key) = row.seen_key() {
-                if self.seen_rows.insert(seen_key.clone()) {
+                if self.seen_rows.insert(seen_key) {
                     self.all_rows.push(row);
-                } else if let Some(existing) = self.all_rows.iter_mut().find(|existing| {
-                    existing.seen_key().as_ref() == Some(&seen_key)
-                        && existing.backend_id == row.backend_id
-                        && existing.thread_id == row.thread_id
-                }) {
-                    // Preserve the pre-catalog behavior where metadata from a later page wins.
-                    existing.history_mode = row.history_mode;
                 }
             } else {
                 self.all_rows.push(row);
@@ -2502,7 +2481,6 @@ fn row_from_app_server_thread(thread: Thread) -> Option<Row> {
     let preview = thread.preview.trim();
     Some(Row {
         backend_id: None,
-        history_mode: None,
         path: thread.path,
         preview: if preview.is_empty() {
             String::from("(no message yet)")
@@ -4124,7 +4102,6 @@ mod tests {
         PickerPage {
             rows,
             read_states: HashMap::new(),
-            history_modes: HashMap::new(),
             next_cursor: next_cursor.map(|cursor| PageCursor::AppServer(cursor.to_string())),
             num_scanned_files,
             reached_scan_cap,
@@ -4164,7 +4141,6 @@ mod tests {
         let timestamp = parse_timestamp_str(ts).expect("timestamp should parse");
         Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from(path)),
             preview: preview.to_string(),
             thread_id: None,
@@ -4247,7 +4223,6 @@ mod tests {
     fn row_display_preview_prefers_thread_name() {
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("first message"),
             thread_id: None,
@@ -4680,7 +4655,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn local_db_first_accepts_db_thread_id_and_latest_history_mode() {
+    async fn local_db_first_accepts_db_thread_id() {
         let (mut state, requests) = local_db_first_state();
         state.start_initial_load();
         let db_request = requests.lock().unwrap()[0].clone();
@@ -4692,26 +4667,9 @@ mod tests {
         );
         row.thread_id = Some(thread_id);
         row.cwd = Some(PathBuf::from("/tmp/saved-cwd"));
-        let mut listed_page = ok_page(vec![row], /*next_cursor*/ None)
+        let listed_page = ok_page(vec![row], /*next_cursor*/ None)
             .expect("indexed thread page should be available");
-        listed_page
-            .history_modes
-            .insert(thread_id, ThreadHistoryMode::Legacy);
         deliver_page(&mut state, &db_request, Ok(listed_page)).await;
-
-        let mut updated_row = make_row(
-            "/tmp/missing-rollout.jsonl",
-            "2025-01-02T00:00:00Z",
-            "updated indexed metadata",
-        );
-        updated_row.thread_id = Some(thread_id);
-        updated_row.cwd = Some(PathBuf::from("/tmp/saved-cwd"));
-        let mut updated_page = ok_page(vec![updated_row], /*next_cursor*/ None)
-            .expect("updated indexed thread page should be available");
-        updated_page
-            .history_modes
-            .insert(thread_id, ThreadHistoryMode::Paginated);
-        state.ingest_page(updated_page);
 
         let selection = state
             .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE))
@@ -4722,7 +4680,6 @@ mod tests {
             Some(SessionSelection::Resume(SessionTarget {
                 thread_id: selected_thread_id,
                 cwd: Some(cwd),
-                history_mode: Some(ThreadHistoryMode::Paginated),
                 ..
             })) if selected_thread_id == thread_id && cwd == Path::new("/tmp/saved-cwd")
         ));
@@ -4734,7 +4691,6 @@ mod tests {
             ThreadId::from_string("019dabc1-0ef5-7431-b81c-03037f51f62c").expect("thread id");
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("first message"),
             thread_id: Some(thread_id),
@@ -4798,7 +4754,6 @@ mod tests {
         state.relative_time_reference = parse_timestamp_str("2026-05-02T14:48:19Z");
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("first message"),
             thread_id: Some(thread_id),
@@ -5022,7 +4977,6 @@ mod tests {
 
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: None,
             preview: String::from("remote session"),
             thread_id: Some(ThreadId::new()),
@@ -5050,7 +5004,6 @@ mod tests {
         );
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: None,
             preview: String::from("remote session"),
             thread_id: Some(ThreadId::new()),
@@ -5082,7 +5035,6 @@ mod tests {
         let mut rows = [
             Row {
                 backend_id: None,
-                history_mode: None,
                 path: Some(PathBuf::from("/tmp/a.jsonl")),
                 preview: String::from("Fix resume picker timestamps"),
                 thread_id: None,
@@ -5094,7 +5046,6 @@ mod tests {
             },
             Row {
                 backend_id: None,
-                history_mode: None,
                 path: Some(PathBuf::from("/tmp/b.jsonl")),
                 preview: String::from("Investigate lazy pagination cap"),
                 thread_id: Some(unread_id),
@@ -5106,7 +5057,6 @@ mod tests {
             },
             Row {
                 backend_id: None,
-                history_mode: None,
                 path: Some(PathBuf::from("/tmp/c.jsonl")),
                 preview: String::from("Explain the codebase"),
                 thread_id: None,
@@ -5587,7 +5537,6 @@ mod tests {
         );
         state.filtered_rows = vec![Row {
             backend_id: None,
-            history_mode: None,
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
@@ -5629,7 +5578,6 @@ mod tests {
         state.filtered_rows = vec![
             Row {
                 backend_id: None,
-                history_mode: None,
                 path: None,
                 preview: String::from("one"),
                 thread_id: Some(ThreadId::new()),
@@ -5641,7 +5589,6 @@ mod tests {
             },
             Row {
                 backend_id: None,
-                history_mode: None,
                 path: None,
                 preview: String::from("two"),
                 thread_id: Some(ThreadId::new()),
@@ -5771,7 +5718,6 @@ mod tests {
         state.filtered_rows = vec![
             Row {
                 backend_id: None,
-                history_mode: None,
                 path: None,
                 preview: String::from("Find pending threads and emails"),
                 thread_id: Some(thread_id),
@@ -5783,7 +5729,6 @@ mod tests {
             },
             Row {
                 backend_id: None,
-                history_mode: None,
                 path: None,
                 preview: String::from("Plan raw scrollback mode"),
                 thread_id: Some(ThreadId::new()),
@@ -5841,7 +5786,6 @@ mod tests {
         );
         state.filtered_rows = vec![Row {
             backend_id: None,
-            history_mode: None,
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
@@ -5874,7 +5818,6 @@ mod tests {
         );
         state.filtered_rows = vec![Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("preview"),
             thread_id: None,
@@ -6116,7 +6059,6 @@ mod tests {
         );
         state.filtered_rows = vec![Row {
             backend_id: None,
-            history_mode: None,
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
@@ -6289,7 +6231,6 @@ session_picker_view = "dense"
         );
         state.filtered_rows = vec![Row {
             backend_id: None,
-            history_mode: None,
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
@@ -6331,7 +6272,6 @@ session_picker_view = "dense"
         );
         state.filtered_rows = vec![Row {
             backend_id: None,
-            history_mode: None,
             path: None,
             preview: String::from("preview"),
             thread_id: Some(thread_id),
@@ -6409,7 +6349,6 @@ session_picker_view = "dense"
     fn dense_snapshot_row() -> Row {
         Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from(
                 "Propose session picker redesign with enough title text to exercise truncation",
@@ -6649,7 +6588,6 @@ session_picker_view = "dense"
             ThreadId::from_string("019dabc1-0ef5-7431-b81c-03037f51f62c").expect("thread id");
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("Investigate picker expansion"),
             thread_id: Some(thread_id),
@@ -6722,7 +6660,6 @@ session_picker_view = "dense"
         let loader = page_only_loader(|_| {});
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from("/tmp/a.jsonl")),
             preview: String::from("Investigate picker expansion"),
             thread_id: Some(
@@ -6786,7 +6723,6 @@ session_picker_view = "dense"
         state.all_rows = (0..5)
             .map(|idx| Row {
                 backend_id: None,
-                history_mode: None,
                 path: Some(PathBuf::from(format!("/tmp/{idx}.jsonl"))),
                 preview: format!("item-{idx}"),
                 thread_id: None,
@@ -6841,7 +6777,6 @@ session_picker_view = "dense"
         state.all_rows = (0..4)
             .map(|idx| Row {
                 backend_id: None,
-                history_mode: None,
                 path: Some(PathBuf::from(format!("/tmp/{idx}.jsonl"))),
                 preview: format!("item-{idx}"),
                 thread_id: None,
@@ -7535,7 +7470,6 @@ session_picker_view = "dense"
 
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: Some(PathBuf::from("/tmp/missing.jsonl")),
             preview: String::from("missing metadata"),
             thread_id: None,
@@ -7577,7 +7511,6 @@ session_picker_view = "dense"
         let thread_id = ThreadId::new();
         let row = Row {
             backend_id: None,
-            history_mode: None,
             path: None,
             preview: String::from("pathless thread"),
             thread_id: Some(thread_id),
@@ -7601,7 +7534,6 @@ session_picker_view = "dense"
                 path: None,
                 thread_id: selected_thread_id,
                 cwd: None,
-                history_mode: None,
             })) => assert_eq!(selected_thread_id, thread_id),
             other => panic!("unexpected selection: {other:?}"),
         }

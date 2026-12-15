@@ -940,14 +940,12 @@ pub enum ThreadMemoryMode {
 #[ts(rename_all = "lowercase")]
 pub enum ThreadHistoryMode {
     #[default]
-    Legacy,
     Paginated,
 }
 
 impl ThreadHistoryMode {
     pub const fn as_str(self) -> &'static str {
         match self {
-            Self::Legacy => "legacy",
             Self::Paginated => "paginated",
         }
     }
@@ -958,7 +956,6 @@ impl FromStr for ThreadHistoryMode {
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
         match value {
-            "legacy" => Ok(Self::Legacy),
             "paginated" => Ok(Self::Paginated),
             _ => Err(format!("unknown thread history mode `{value}`")),
         }
@@ -3565,7 +3562,7 @@ pub struct SessionMeta {
     pub selected_capability_roots: Vec<SelectedCapabilityRoot>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub memory_mode: Option<String>,
-    #[serde(default)]
+    // Merge-safety anchor: persisted headers must explicitly identify paginated history.
     pub history_mode: ThreadHistoryMode,
     /// Exclusive prefix of another paginated rollout inherited by this thread.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -6569,8 +6566,8 @@ mod tests {
     }
 
     #[test]
-    fn session_meta_defaults_legacy_history_mode() -> Result<()> {
-        let session_meta: SessionMeta = serde_json::from_value(json!({
+    fn session_meta_requires_paginated_history_mode() -> Result<()> {
+        let mut value = json!({
             "session_id": "00000000-0000-0000-0000-000000000001",
             "id": "00000000-0000-0000-0000-000000000001",
             "timestamp": "2026-01-01T00:00:00Z",
@@ -6579,17 +6576,27 @@ mod tests {
             "cli_version": "0.0.0",
             "model_provider": null,
             "base_instructions": null
-        }))?;
-
-        assert_eq!(session_meta.history_mode, ThreadHistoryMode::Legacy);
+        });
+        assert!(serde_json::from_value::<SessionMeta>(value.clone()).is_err());
+        for unsupported in ["legacy", "future"] {
+            value["history_mode"] = json!(unsupported);
+            assert!(serde_json::from_value::<SessionMeta>(value.clone()).is_err());
+            assert!(unsupported.parse::<ThreadHistoryMode>().is_err());
+        }
+        value["history_mode"] = json!("paginated");
+        let session_meta: SessionMeta = serde_json::from_value(value)?;
+        assert_eq!(session_meta.history_mode, ThreadHistoryMode::Paginated);
         assert_eq!(session_meta.history_base, None);
         assert_eq!(session_meta.forked_from_ordinal_exclusive, None);
         let serialized = serde_json::to_value(&session_meta)?;
         assert!(serialized.get("forked_from_ordinal_exclusive").is_none());
-        assert_eq!(serialized["history_mode"], json!("legacy"));
-        let mut unknown = serialized;
-        unknown["history_mode"] = json!("future");
-        assert!(serde_json::from_value::<SessionMeta>(unknown).is_err());
+        assert_eq!(serialized["history_mode"], json!("paginated"));
+        let mut id_only = serialized;
+        id_only.as_object_mut().unwrap().remove("session_id");
+        let line: SessionMetaLine = serde_json::from_value(id_only.clone())?;
+        assert_eq!(line.meta.session_id, SessionId::from(line.meta.id));
+        id_only.as_object_mut().unwrap().remove("history_mode");
+        assert!(serde_json::from_value::<SessionMetaLine>(id_only).is_err());
         Ok(())
     }
 

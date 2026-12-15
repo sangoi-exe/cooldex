@@ -52,7 +52,6 @@ fn archive_picker_state() -> (PickerState, Arc<Mutex<Vec<ThreadId>>>) {
 fn set_selected_session(state: &mut PickerState, thread_id: ThreadId) {
     state.all_rows = vec![Row {
         backend_id: None,
-        history_mode: None,
         path: None,
         preview: String::from("Selected session"),
         thread_id: Some(thread_id),
@@ -285,7 +284,6 @@ async fn archived_session_restore_resumes_after_completion() {
             path: None,
             thread_id,
             cwd: None,
-            history_mode: None,
         }),
     );
 
@@ -296,7 +294,6 @@ async fn archived_session_restore_resumes_after_completion() {
             path: None,
             thread_id: resumed_thread_id,
             cwd: None,
-            history_mode: None,
         })) if resumed_thread_id == thread_id
     ));
     assert_eq!(state.archive_state, ArchiveState::Idle);

@@ -29,7 +29,6 @@ use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::EnvironmentConfigState;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnEnvironmentRequest;
 use codex_protocol::protocol::TurnEnvironmentRequests;
@@ -1537,20 +1536,12 @@ async fn fork_preserves_thread_instructions(
             .to_vec(),
     )
     .await;
-    let history_mode = match source {
-        InstructionForkSource::LiveRollout | InstructionForkSource::OfflineHistory => {
-            ThreadHistoryMode::Legacy
-        }
-        InstructionForkSource::OfflinePrepared => ThreadHistoryMode::Paginated,
-    };
-    let mut builder = test_codex()
-        .with_config(|config| {
-            config
-                .features
-                .enable(Feature::Sqlite)
-                .expect("enable local persistence");
-        })
-        .with_history_mode(history_mode);
+    let mut builder = test_codex().with_config(|config| {
+        config
+            .features
+            .enable(Feature::Sqlite)
+            .expect("enable local persistence");
+    });
     let test = builder.build_with_auto_env(&server).await?;
     let parent_provider = RecordingThreadInstructionsProvider::with_text(TASK_USER_INSTRUCTIONS);
     let parent_provider = Arc::new(if shared {
@@ -1563,7 +1554,6 @@ async fn fork_preserves_thread_instructions(
         .start_thread(StartThreadOptions {
             environments: Some(Vec::new()),
             thread_instructions_provider: Some(parent_provider.clone()),
-            history_mode: Some(history_mode),
             ..StartThreadOptions::new(test.config.clone())
         })
         .await?;
@@ -1571,10 +1561,6 @@ async fn fork_preserves_thread_instructions(
     parent.thread.ensure_rollout_materialized().await;
     parent.thread.flush_rollout().await?;
     let parent_id = parent.thread_id;
-    let rollout_path = parent
-        .thread
-        .rollout_path()
-        .expect("persisted parent rollout");
     let parent_loads = parent_provider.load_count();
     let offline = !matches!(source, InstructionForkSource::LiveRollout);
     if offline {
@@ -1593,11 +1579,6 @@ async fn fork_preserves_thread_instructions(
         ..StartThreadOptions::new(test.config.clone())
     };
     let fork = match source {
-        InstructionForkSource::LiveRollout => {
-            test.thread_manager
-                .fork_legacy_thread(ForkSnapshot::Interrupted, options, rollout_path)
-                .await?
-        }
         InstructionForkSource::OfflineHistory => {
             let stored = test
                 .thread_store
@@ -1616,7 +1597,7 @@ async fn fork_preserves_thread_instructions(
                 .fork_thread_from_history(ForkSnapshot::Interrupted, options, history)
                 .await?
         }
-        InstructionForkSource::OfflinePrepared => {
+        InstructionForkSource::LiveRollout | InstructionForkSource::OfflinePrepared => {
             let prepared = test
                 .thread_store
                 .prepare_fork(PrepareForkParams {
@@ -2448,7 +2429,6 @@ async fn fork_injects_changed_agents_md_once() -> Result<()> {
     parent.submit_turn("persist instructions").await?;
     parent.codex.ensure_rollout_materialized().await;
     parent.codex.flush_rollout().await?;
-    let rollout_path = parent.codex.rollout_path().expect("rollout path");
 
     // Add a preferred override source, then fork with freshly loaded configuration.
     let new_source = write_global_file(
@@ -2469,10 +2449,9 @@ async fn fork_injects_changed_agents_md_once() -> Result<()> {
         .expect("test config should allow ContentItemKinds override");
     let forked = parent
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
+        .fork_prepared_thread(
             codex_core::StartThreadOptions::new(fork_config),
-            rollout_path,
+            parent.prepare_latest_fork().await?,
         )
         .await?;
 

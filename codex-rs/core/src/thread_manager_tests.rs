@@ -564,10 +564,7 @@ async fn thread_id_generator_applies_to_roots_children_and_forks() {
     )
     .with_thread_id_generator(move || generated_ids[next_id.fetch_add(1, Ordering::Relaxed)]);
     let root = manager
-        .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
-            ..StartThreadOptions::new(config.clone())
-        })
+        .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start root thread");
     let child = root
@@ -597,8 +594,18 @@ async fn thread_id_generator_applies_to_roots_children_and_forks() {
         .await
         .expect("spawn actual child agent")
         .0;
+    root.thread.ensure_rollout_materialized().await;
+    root.thread.flush_rollout().await.expect("flush root");
+    let history =
+        RolloutRecorder::get_rollout_history(&root.thread.rollout_path().expect("root path"))
+            .await
+            .expect("read root history");
     let fork = manager
-        .spawn_legacy_subagent(root.thread_id, StartThreadOptions::new(config))
+        .fork_thread_from_history(
+            ForkSnapshot::Interrupted,
+            StartThreadOptions::new(config),
+            history,
+        )
         .await
         .expect("fork root thread");
 
@@ -632,10 +639,7 @@ async fn thread_id_generator_does_not_replace_resumed_thread_id() {
     )
     .with_thread_id_generator(move || original_thread_id);
     let original = original_manager
-        .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
-            ..StartThreadOptions::new(config.clone())
-        })
+        .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start source thread");
     original.thread.ensure_rollout_materialized().await;
@@ -664,9 +668,11 @@ async fn thread_id_generator_does_not_replace_resumed_thread_id() {
     )
     .with_thread_id_generator(|| panic!("resuming must not allocate a new thread ID"));
     let resumed = resumed_manager
-        .resume_legacy_thread_from_rollout(
+        .resume_thread_with_history(
             config,
-            rollout_path,
+            RolloutRecorder::get_rollout_history(&rollout_path)
+                .await
+                .expect("read source history"),
             Arc::clone(&resumed_manager.state.auth_manager),
             /*parent_trace*/ None,
             ClientMcpExtensions::default(),
@@ -698,10 +704,7 @@ async fn child_session_inherits_resumed_parent_auth(host_child: bool) {
         Arc::new(codex_exec_server::EnvironmentManager::default_for_tests()),
     );
     let original = manager
-        .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
-            ..StartThreadOptions::new(config.clone())
-        })
+        .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start original thread");
     original.thread.ensure_rollout_materialized().await;
@@ -1107,20 +1110,6 @@ fn out_of_range_truncation_drops_only_unfinished_suffix_mid_turn() {
         serde_json::to_value(truncated.get_rollout_items()).unwrap(),
         serde_json::to_value(items[..2].to_vec()).unwrap()
     );
-}
-
-#[test]
-fn fork_thread_accepts_legacy_usize_snapshot_argument() {
-    fn assert_legacy_snapshot_callsite(
-        manager: &ThreadManager,
-        config: Config,
-        path: std::path::PathBuf,
-    ) {
-        let _future =
-            manager.fork_legacy_thread(usize::MAX, crate::StartThreadOptions::new(config), path);
-    }
-
-    let _: fn(&ThreadManager, Config, std::path::PathBuf) = assert_legacy_snapshot_callsite;
 }
 
 #[test]
@@ -2532,7 +2521,6 @@ async fn resume_and_fork_do_not_restore_thread_environments_from_rollout() {
     source_config.cwd = selected_cwd.clone();
     let source = manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
             environments: Some(
                 environments
                     .clone()
@@ -2562,9 +2550,11 @@ async fn resume_and_fork_do_not_restore_thread_environments_from_rollout() {
     let _ = manager.remove_thread(&source.thread_id).await;
 
     let resumed = manager
-        .resume_legacy_thread_from_rollout(
+        .resume_thread_with_history(
             config.clone(),
-            rollout_path.clone(),
+            RolloutRecorder::get_rollout_history(&rollout_path)
+                .await
+                .expect("read source history"),
             auth_manager,
             /*parent_trace*/ None,
             ClientMcpExtensions::default(),
@@ -2607,10 +2597,12 @@ async fn resume_and_fork_do_not_restore_thread_environments_from_rollout() {
     );
 
     let forked = manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::Interrupted,
             crate::StartThreadOptions::new(config),
-            rollout_path,
+            RolloutRecorder::get_rollout_history(&rollout_path)
+                .await
+                .expect("read source history"),
         )
         .await
         .expect("fork source thread");
@@ -2729,10 +2721,7 @@ async fn resume_active_thread_from_rollout_returns_running_thread() {
     );
 
     let source = manager
-        .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
-            ..StartThreadOptions::new(config.clone())
-        })
+        .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start source thread");
     source.thread.ensure_rollout_materialized().await;
@@ -2747,9 +2736,11 @@ async fn resume_active_thread_from_rollout_returns_running_thread() {
         .expect("source rollout path should exist");
 
     let resumed = manager
-        .resume_legacy_thread_from_rollout(
+        .resume_thread_with_history(
             config,
-            rollout_path,
+            RolloutRecorder::get_rollout_history(&rollout_path)
+                .await
+                .expect("read source history"),
             auth_manager,
             /*parent_trace*/ None,
             ClientMcpExtensions::default(),
@@ -2798,10 +2789,7 @@ async fn resume_stopped_thread_from_rollout_spawns_new_thread() {
     );
 
     let source = manager
-        .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
-            ..StartThreadOptions::new(config.clone())
-        })
+        .start_thread(StartThreadOptions::new(config.clone()))
         .await
         .expect("start source thread");
     source.thread.ensure_rollout_materialized().await;
@@ -2821,9 +2809,11 @@ async fn resume_stopped_thread_from_rollout_spawns_new_thread() {
         .expect("shutdown source thread");
 
     let resumed = manager
-        .resume_legacy_thread_from_rollout(
+        .resume_thread_with_history(
             config,
-            rollout_path,
+            RolloutRecorder::get_rollout_history(&rollout_path)
+                .await
+                .expect("read source history"),
             auth_manager,
             /*parent_trace*/ None,
             ClientMcpExtensions::default(),
@@ -2875,7 +2865,6 @@ async fn resume_stopped_thread_from_rollout_preserves_thread_source() {
 
     let source = manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
             thread_source: Some(ThreadSource::User),
             environments: Some(Vec::new()),
             ..StartThreadOptions::new(config.clone())
@@ -2900,9 +2889,11 @@ async fn resume_stopped_thread_from_rollout_preserves_thread_source() {
     let _ = manager.remove_thread(&source.thread_id).await;
 
     let resumed = manager
-        .resume_legacy_thread_from_rollout(
+        .resume_thread_with_history(
             config,
-            rollout_path,
+            RolloutRecorder::get_rollout_history(&rollout_path)
+                .await
+                .expect("read source history"),
             auth_manager,
             /*parent_trace*/ None,
             ClientMcpExtensions::default(),
@@ -2975,7 +2966,7 @@ async fn subtree_listing_uses_injected_graph_store_without_state_db() {
 }
 
 #[tokio::test]
-async fn rollout_path_resume_and_fork_read_history_through_thread_store() {
+async fn in_memory_resume_and_fork_use_supplied_history_without_reading_a_rollout_path() {
     let temp_dir = tempdir().expect("tempdir");
     let mut config = test_config().await;
     config.codex_home = temp_dir.path().join("codex-home").abs();
@@ -3029,58 +3020,50 @@ async fn rollout_path_resume_and_fork_read_history_through_thread_store() {
         .codex_home
         .join("rollouts/source.jsonl")
         .to_path_buf();
+    let history = InitialHistory::Resumed(ResumedHistory {
+        history_revision: None,
+        conversation_id: source.thread_id,
+        history: Arc::new(vec![RolloutItem::ResponseItem(user_msg("hello").into())]),
+        rollout_path: Some(rollout_path.clone()),
+    });
     let resumed = manager
         .resume_thread_with_history(
             config.clone(),
-            InitialHistory::Resumed(ResumedHistory {
-                history_revision: None,
-                conversation_id: source.thread_id,
-                history: Arc::new(vec![RolloutItem::ResponseItem(user_msg("hello").into())]),
-                rollout_path: Some(rollout_path.clone()),
-            }),
-            auth_manager.clone(),
-            /*parent_trace*/ None,
-            ClientMcpExtensions::default(),
-        )
-        .await
-        .expect("seed rollout path in store");
-    resumed
-        .thread
-        .shutdown_and_wait()
-        .await
-        .expect("shutdown seeded resumed thread");
-    let _ = manager.remove_thread(&resumed.thread_id).await;
-
-    let resumed_from_path = manager
-        .resume_legacy_thread_from_rollout(
-            config.clone(),
-            rollout_path.clone(),
+            history.clone(),
             auth_manager,
             /*parent_trace*/ None,
             ClientMcpExtensions::default(),
         )
         .await
-        .expect("resume from rollout path");
-    assert_eq!(resumed_from_path.thread_id, resumed.thread_id);
+        .expect("resume from supplied history");
+    assert_eq!(resumed.thread_id, source.thread_id);
 
     let forked = manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::Interrupted,
             crate::StartThreadOptions::new(config),
-            rollout_path,
+            history,
         )
         .await
-        .expect("fork from rollout path");
+        .expect("fork from supplied history");
     assert_ne!(forked.thread_id, resumed.thread_id);
+    for thread in [&resumed.thread, &forked.thread] {
+        let context = thread.session.clone_history().await;
+        assert!(context.raw_items().any(|item| {
+            matches!(item, ResponseItem::Message { role, content, .. }
+                if role == "user" && matches!(content.as_slice(), [ContentItem::OutputText { text, .. }] if text == "hello"))
+        }));
+    }
 
     let calls = in_memory_store.calls().await;
-    assert_eq!(calls.read_thread_by_rollout_path, 2);
+    assert_eq!(calls.read_thread_by_rollout_path, 0);
+    assert!(!rollout_path.exists());
 
-    resumed_from_path
+    resumed
         .thread
         .shutdown_and_wait()
         .await
-        .expect("shutdown path-resumed thread");
+        .expect("shutdown resumed thread");
     forked
         .thread
         .shutdown_and_wait()
@@ -3640,7 +3623,6 @@ async fn interrupted_fork_snapshot_does_not_synthesize_turn_id_for_legacy_histor
 
     let source = manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
             initial_history: InitialHistory::Forked(vec![
                 RolloutItem::ResponseItem(user_msg("hello").into()),
                 RolloutItem::ResponseItem(assistant_msg("partial").into()),
@@ -3662,10 +3644,10 @@ async fn interrupted_fork_snapshot_does_not_synthesize_turn_id_for_legacy_histor
     assert_eq!(expected_turn_id, None);
 
     let forked = manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::Interrupted,
             crate::StartThreadOptions::new(config.clone()),
-            source_path,
+            source_history,
         )
         .await
         .expect("fork interrupted snapshot");
@@ -3755,7 +3737,6 @@ async fn interrupted_fork_snapshot_preserves_explicit_turn_id() {
 
     let source = manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
             initial_history: InitialHistory::Forked(vec![
                 RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
                     turn_attribution: None,
@@ -3793,10 +3774,10 @@ async fn interrupted_fork_snapshot_preserves_explicit_turn_id() {
     );
 
     let forked = manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::Interrupted,
             crate::StartThreadOptions::new(config.clone()),
-            source_path,
+            source_history,
         )
         .await
         .expect("fork interrupted snapshot");
@@ -3863,7 +3844,6 @@ async fn interrupted_fork_snapshot_uses_persisted_mid_turn_history_without_live_
 
     let source = manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
             initial_history: InitialHistory::Forked(vec![
                 RolloutItem::ResponseItem(user_msg("hello").into()),
                 RolloutItem::ResponseItem(assistant_msg("partial").into()),
@@ -3883,10 +3863,10 @@ async fn interrupted_fork_snapshot_uses_persisted_mid_turn_history_without_live_
     manager.remove_thread(&source.thread_id).await;
 
     let forked = manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::Interrupted,
             crate::StartThreadOptions::new(config.clone()),
-            source_path,
+            source_history,
         )
         .await
         .expect("fork interrupted snapshot");
@@ -3922,10 +3902,10 @@ async fn interrupted_fork_snapshot_uses_persisted_mid_turn_history_without_live_
 
     manager.remove_thread(&forked.thread_id).await;
     let reforked = manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::Interrupted,
             crate::StartThreadOptions::new(config.clone()),
-            forked_path,
+            history,
         )
         .await
         .expect("re-fork interrupted snapshot");

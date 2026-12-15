@@ -1,7 +1,6 @@
 //! Base instructions stay fixed within a context window and refresh when a new window opens.
 
 use anyhow::Result;
-use codex_core::ForkSnapshot;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_features::Feature;
@@ -13,7 +12,6 @@ use codex_protocol::openai_models::ModelVisibility;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::protocol::EventMsg::TurnComplete;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use core_test_support::responses;
@@ -215,18 +213,15 @@ async fn rebuilding_retained_context_reasserts_current_instructions() -> Result<
 
     let server = MockServer::start().await;
     let builder = |instructions: &'static str| {
-        test_codex()
-            .with_model(MODEL)
-            .with_history_mode(Some(ThreadHistoryMode::Legacy))
-            .with_config(move |config| {
-                config.model_catalog = Some(ModelsResponse {
-                    models: vec![managed_model(MODEL, instructions)],
-                });
-                config
-                    .features
-                    .enable(Feature::IncrementalTools)
-                    .expect("enable incremental tools");
-            })
+        test_codex().with_model(MODEL).with_config(move |config| {
+            config.model_catalog = Some(ModelsResponse {
+                models: vec![managed_model(MODEL, instructions)],
+            });
+            config
+                .features
+                .enable(Feature::IncrementalTools)
+                .expect("enable incremental tools");
+        })
     };
     let initial = builder(ORIGINAL).build_with_auto_env(&server).await?;
     let first = send_turn(&initial, &server, "start the conversation").await?;
@@ -307,10 +302,9 @@ async fn model_switches_refresh_the_window_base_across_compaction_and_restart() 
     fork_config.model = Some(SAME_PROMPT_MODEL.to_string());
     let fork = test
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
+        .fork_prepared_thread(
             StartThreadOptions::new(fork_config),
-            test.codex.rollout_path().expect("rollout path"),
+            test.prepare_latest_fork().await?,
         )
         .await?;
     let fork_response =

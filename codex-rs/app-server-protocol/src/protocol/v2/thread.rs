@@ -116,7 +116,7 @@ pub struct ThreadStartParams {
     pub multi_agent_mode: Option<MultiAgentMode>,
     #[ts(optional = nullable)]
     pub ephemeral: Option<bool>,
-    /// Persisted thread history contract to use for this new thread.
+    /// Set to require support for paginated history.
     #[experimental("thread/start.historyMode")]
     #[ts(optional = nullable)]
     pub history_mode: Option<ThreadHistoryMode>,

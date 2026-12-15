@@ -17,7 +17,6 @@ fn completion_page(catalog: &catalog::ThreadCatalog, failed: &HashSet<BackendId>
     PickerPage {
         rows: Vec::new(),
         read_states: HashMap::new(),
-        history_modes: HashMap::new(),
         next_cursor: catalog.next_cursor(failed),
         num_scanned_files: 0,
         reached_scan_cap: false,

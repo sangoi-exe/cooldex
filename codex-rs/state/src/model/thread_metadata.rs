@@ -145,7 +145,7 @@ pub struct ThreadMetadata {
     pub recency_at: DateTime<Utc>,
     /// The session source (stringified enum).
     pub source: String,
-    /// Persisted thread history contract selected when this thread was created.
+    /// Persisted thread history discriminator.
     pub history_mode: ThreadHistoryMode,
     /// Optional analytics source classification for this thread.
     pub thread_source: Option<ThreadSource>,
@@ -220,7 +220,7 @@ pub struct ThreadMetadataBuilder {
     pub recency_at: Option<DateTime<Utc>>,
     /// The session source.
     pub source: SessionSource,
-    /// Persisted thread history contract selected when this thread was created.
+    /// Persisted thread history discriminator.
     pub history_mode: ThreadHistoryMode,
     /// Optional analytics source classification for this thread.
     pub thread_source: Option<ThreadSource>,
@@ -268,7 +268,7 @@ impl ThreadMetadataBuilder {
             creator_user_id: None,
             creator_account_id: None,
             source,
-            history_mode: ThreadHistoryMode::Legacy,
+            history_mode: ThreadHistoryMode::Paginated,
             thread_source: None,
             agent_nickname: None,
             agent_role: None,
@@ -332,8 +332,7 @@ impl ThreadMetadataBuilder {
             } else {
                 String::new()
             },
-            name: (guardian_review && self.history_mode == ThreadHistoryMode::Paginated)
-                .then(|| crate::GUARDIAN_THREAD_TITLE.to_string()),
+            name: guardian_review.then(|| crate::GUARDIAN_THREAD_TITLE.to_string()),
             preview: guardian_review.then(|| crate::GUARDIAN_THREAD_PREVIEW.to_string()),
             sandbox_policy,
             approval_mode,
@@ -355,27 +354,10 @@ impl ThreadMetadataBuilder {
 impl ThreadMetadata {
     /// Preserve SQLite-owned Git fields when rollout-derived metadata is reconciled.
     pub fn prefer_existing_git_info(&mut self, existing: &Self) {
-        if matches!(self.history_mode, ThreadHistoryMode::Paginated)
-            && matches!(existing.history_mode, ThreadHistoryMode::Paginated)
-        {
-            // `self` was rebuilt from the rollout's initial SessionMeta. `existing` is the
-            // current SQLite row. Once that row says paginated, metadata updates are SQLite-only,
-            // so a NULL is an explicit clear, not missing data. Copy the whole tuple or the stale
-            // rollout value would be written back during reconciliation.
-            self.git_sha = existing.git_sha.clone();
-            self.git_branch = existing.git_branch.clone();
-            self.git_origin_url = existing.git_origin_url.clone();
-            return;
-        }
-        if existing.git_sha.is_some() {
-            self.git_sha = existing.git_sha.clone();
-        }
-        if existing.git_branch.is_some() {
-            self.git_branch = existing.git_branch.clone();
-        }
-        if existing.git_origin_url.is_some() {
-            self.git_origin_url = existing.git_origin_url.clone();
-        }
+        // Merge-safety anchor: a SQLite NULL explicitly clears the initial rollout value.
+        self.git_sha = existing.git_sha.clone();
+        self.git_branch = existing.git_branch.clone();
+        self.git_origin_url = existing.git_origin_url.clone();
     }
 
     /// Preserve an existing user-facing title when reconciling rollout-derived metadata.
@@ -778,7 +760,7 @@ mod tests {
             updated_at: 1_700_000_100,
             recency_at: 1_700_000_100,
             source: "cli".to_string(),
-            history_mode: "legacy".to_string(),
+            history_mode: "paginated".to_string(),
             thread_source: None,
             agent_nickname: None,
             agent_role: None,
@@ -822,7 +804,7 @@ mod tests {
             updated_at: DateTime::<Utc>::from_timestamp(1_700_000_100, 0).expect("timestamp"),
             recency_at: DateTime::<Utc>::from_timestamp(1_700_000_100, 0).expect("timestamp"),
             source: "cli".to_string(),
-            history_mode: ThreadHistoryMode::Legacy,
+            history_mode: ThreadHistoryMode::Paginated,
             thread_source: None,
             agent_nickname: None,
             agent_role: None,
@@ -874,17 +856,17 @@ mod tests {
     }
 
     #[test]
-    fn thread_row_rejects_unknown_history_mode() {
-        let mut row = thread_row(/*reasoning_effort*/ None);
-        row.history_mode = "future".to_string();
-
-        assert!(ThreadMetadata::try_from(row).is_err());
+    fn thread_row_rejects_non_paginated_history_mode() {
+        for mode in ["legacy", "", "future"] {
+            let mut row = thread_row(/*reasoning_effort*/ None);
+            row.history_mode = mode.to_string();
+            assert!(ThreadMetadata::try_from(row).is_err(), "{mode:?}");
+        }
     }
 
     #[test]
-    fn paginated_rollout_git_info_keeps_rollout_values_until_sqlite_mode_is_paginated() {
+    fn rollout_git_info_respects_explicit_sqlite_clears() {
         let mut reconciled = expected_thread_metadata(/*reasoning_effort*/ None);
-        reconciled.history_mode = ThreadHistoryMode::Paginated;
         reconciled.git_sha = Some("rollout-sha".to_string());
         reconciled.git_branch = Some("rollout-branch".to_string());
         reconciled.git_origin_url = Some(
@@ -892,10 +874,9 @@ mod tests {
                 .expect("valid git remote URL"),
         );
         let existing = expected_thread_metadata(/*reasoning_effort*/ None);
-        let expected = reconciled.clone();
 
         reconciled.prefer_existing_git_info(&existing);
 
-        assert_eq!(reconciled, expected);
+        assert_eq!(reconciled, existing);
     }
 }

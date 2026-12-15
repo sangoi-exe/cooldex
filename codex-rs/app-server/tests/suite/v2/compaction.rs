@@ -69,15 +69,10 @@ enum CompactionRoute {
 
 /// Prediction forks retain their prompt through pre-, mid-, and post-turn thresholds,
 /// while their parent still compacts normally and keeps the same skill and tool inputs.
-#[test_case(ThreadHistoryMode::Legacy, 0; "legacy pre-turn")]
-#[test_case(ThreadHistoryMode::Paginated, 0; "paginated pre-turn")]
-#[test_case(ThreadHistoryMode::Legacy, 95; "legacy post-turn")]
-#[test_case(ThreadHistoryMode::Paginated, 95; "paginated post-turn")]
+#[test_case(0; "paginated pre-turn")]
+#[test_case(95; "paginated post-turn")]
 #[tokio::test]
-async fn prediction_forks_do_not_auto_compact(
-    history_mode: ThreadHistoryMode,
-    post_turn_percent: u8,
-) -> Result<()> {
+async fn prediction_forks_do_not_auto_compact(post_turn_percent: u8) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let mock = responses::mount_sse_sequence(
@@ -135,7 +130,7 @@ async fn prediction_forks_do_not_auto_compact(
         .await?;
     let parent = mcp
         .start_thread(ThreadStartParams {
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;

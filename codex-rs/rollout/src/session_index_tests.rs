@@ -32,7 +32,7 @@ fn write_rollout_with_source_and_provider(
     let timestamp = "2024-01-01T00-00-00Z".to_string();
     let line = RolloutLine {
         timestamp: timestamp.clone(),
-        ordinal: None,
+        ordinal: Some(0),
         item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
             meta: SessionMeta {
                 account_scoped: false,
@@ -59,7 +59,7 @@ fn write_rollout_with_source_and_provider(
                 dynamic_tools: None,
                 selected_capability_roots: Vec::new(),
                 memory_mode: None,
-                history_mode: Default::default(),
+                history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
                 history_base: None,
                 subagent_history_start_ordinal: None,
                 multi_agent_version: None,

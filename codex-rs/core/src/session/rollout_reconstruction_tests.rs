@@ -1843,11 +1843,10 @@ enum CompactionFormat {
 async fn bounded_replay_matches_full_replay_after_empty_turn_compactions(
     compaction_format: CompactionFormat,
 ) {
-    let (session, mut turn_context) = make_session_and_context().await;
-    turn_context.history_mode = ThreadHistoryMode::Paginated;
+    let (session, turn_context) = make_session_and_context().await;
     let session_meta = SessionMetaLine {
         meta: SessionMeta {
-            history_mode: ThreadHistoryMode::Paginated,
+            history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
             ..Default::default()
         },
         git: None,
@@ -2023,8 +2022,7 @@ async fn bounded_replay_matches_full_replay_after_empty_turn_compactions(
 
 #[tokio::test]
 async fn paginated_compaction_does_not_restore_missing_companions_from_older_history() {
-    let (session, mut turn_context) = make_session_and_context().await;
-    turn_context.history_mode = ThreadHistoryMode::Paginated;
+    let (session, turn_context) = make_session_and_context().await;
 
     for resume_metadata in [None, Some(object!({}))] {
         let mut compacted: CompactedItem = object!({

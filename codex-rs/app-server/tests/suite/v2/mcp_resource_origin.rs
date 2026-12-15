@@ -27,7 +27,7 @@ use std::sync::atomic::Ordering;
 use tokio::time::timeout;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn widget_reads_survive_history_modes_compaction_restarts_and_app_only_visibility()
+async fn widget_reads_survive_ephemeral_threads_compaction_restarts_and_app_only_visibility()
 -> Result<()> {
     let responses_server = responses::start_mock_server().await;
     let (apps_server_url, calls, apps_server_handle) = start_resource_apps_mcp_server().await?;
@@ -62,7 +62,7 @@ async fn widget_reads_survive_history_modes_compaction_restarts_and_app_only_vis
         responses::sse(tool_events),
         responses::sse(vec![responses::ev_completed("widget-done")]),
     ];
-    let mut model_responses = std::iter::repeat_n(response, 4)
+    let mut model_responses = std::iter::repeat_n(response, 3)
         .flatten()
         .collect::<Vec<_>>();
     model_responses.insert(
@@ -87,15 +87,10 @@ async fn widget_reads_survive_history_modes_compaction_restarts_and_app_only_vis
     let response_mock = responses::mount_sse_sequence(&responses_server, model_responses).await;
 
     let mut persistent_thread_ids = Vec::new();
-    for (history_mode, ephemeral) in [
-        (ThreadHistoryMode::Legacy, false),
-        (ThreadHistoryMode::Paginated, false),
-        (ThreadHistoryMode::Legacy, true),
-        (ThreadHistoryMode::Paginated, true),
-    ] {
+    for (ephemeral, compact) in [(false, false), (false, true), (true, false)] {
         let ThreadStartResponse { thread, .. } = app_server
             .start_thread(ThreadStartParams {
-                history_mode: Some(history_mode),
+                history_mode: Some(ThreadHistoryMode::Paginated),
                 ephemeral: ephemeral.then_some(true),
                 ..Default::default()
             })
@@ -182,7 +177,7 @@ async fn widget_reads_survive_history_modes_compaction_restarts_and_app_only_vis
             );
         }
         if !ephemeral {
-            if history_mode == ThreadHistoryMode::Paginated {
+            if compact {
                 let compact_id = app_server
                     .send_thread_compact_start_request(ThreadCompactStartParams {
                         thread_id: thread.id.clone(),

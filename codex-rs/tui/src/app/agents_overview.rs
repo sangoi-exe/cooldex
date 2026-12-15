@@ -29,7 +29,6 @@ use crate::chatwidget::ThreadInputStateRestoreMode;
 use crate::startup_draft::StartupDraftPump;
 use codex_app_server_protocol::SessionSource;
 use codex_app_server_protocol::Thread;
-use codex_app_server_protocol::ThreadHistoryMode;
 use codex_protocol::protocol::SubAgentSource;
 
 pub(crate) const AGENTS_OVERVIEW_VIEW_ID: &str = "agents-overview";
@@ -538,7 +537,6 @@ impl App {
                         path: target_thread.path.clone(),
                         thread_id: root_thread_id,
                         cwd: Some(target_thread.cwd.to_path_buf()),
-                        history_mode: Some(target_thread.history_mode),
                     };
                     match self
                         .resume_config_for_target(
@@ -1193,27 +1191,15 @@ impl App {
         let active_turn_id = match self.active_turn_id_for_thread(thread_id).await {
             Some(turn_id) => Some(turn_id),
             None => match async {
-                let thread = app_server
-                    .thread_read(thread_id, /*include_turns*/ false)
-                    .await?;
-                let turns = match thread.history_mode {
-                    ThreadHistoryMode::Paginated if app_server.supports_paginated_history() => {
-                        app_server
-                            .thread_turns_page(
-                                thread_id,
-                                /*cursor*/ None,
-                                crate::app_server_session::INITIAL_HISTORY_TURN_LIMIT,
-                            )
-                            .await?
-                            .data
-                    }
-                    ThreadHistoryMode::Legacy | ThreadHistoryMode::Paginated => {
-                        app_server
-                            .thread_read(thread_id, /*include_turns*/ true)
-                            .await?
-                            .turns
-                    }
-                };
+                // Merge-safety anchor: Find a running turn from bounded headers without re-reading the entire thread.
+                let turns = app_server
+                    .thread_turns_page(
+                        thread_id,
+                        /*cursor*/ None,
+                        crate::app_server_session::INITIAL_HISTORY_TURN_LIMIT,
+                    )
+                    .await?
+                    .data;
                 Ok::<_, color_eyre::Report>(
                     turns
                         .into_iter()

@@ -116,7 +116,6 @@ fn write_rollout(
     timestamp: &str,
     preview: &str,
     source: SessionSource,
-    history_mode: ThreadHistoryMode,
 ) -> color_eyre::Result<PathBuf> {
     let rollout_path = config
         .codex_home
@@ -133,7 +132,7 @@ fn write_rollout(
             cli_version: "0.0.0".to_string(),
             source,
             model_provider: Some(config.model_provider_id.clone()),
-            history_mode,
+            history_mode: ThreadHistoryMode::Paginated,
             ..Default::default()
         },
         git: None,
@@ -141,11 +140,13 @@ fn write_rollout(
     let lines = [
         serde_json::json!({
             "timestamp": timestamp,
+            "ordinal": 0,
             "type": "session_meta",
             "payload": session_meta,
         }),
         serde_json::json!({
             "timestamp": timestamp,
+            "ordinal": 1,
             "type": "response_item",
             "payload": {
                 "type": "message",
@@ -155,6 +156,7 @@ fn write_rollout(
         }),
         serde_json::json!({
             "timestamp": timestamp,
+            "ordinal": 2,
             "type": "event_msg",
             "payload": {
                 "type": "user_message",
@@ -187,7 +189,6 @@ async fn resolves_name_and_preview_from_server_list() -> color_eyre::Result<()> 
         "2025-02-01T10:00:00Z",
         "preview text",
         SessionSource::Cli,
-        ThreadHistoryMode::Legacy,
     )?;
     upsert_thread(
         &runtime,
@@ -201,7 +202,6 @@ async fn resolves_name_and_preview_from_server_list() -> color_eyre::Result<()> 
         "2025-02-02T10:00:00Z",
         "preview text",
         SessionSource::Cli,
-        ThreadHistoryMode::Legacy,
     )?;
     upsert_thread(
         &runtime,
@@ -217,7 +217,6 @@ async fn resolves_name_and_preview_from_server_list() -> color_eyre::Result<()> 
         "2025-02-03T10:00:00Z",
         "preview text",
         SessionSource::Cli,
-        ThreadHistoryMode::Legacy,
     )?;
     upsert_thread(
         &runtime,
@@ -291,7 +290,6 @@ async fn rejects_duplicate_labels_across_server_pages() -> color_eyre::Result<()
             "2025-02-01T10:00:00Z",
             "preview text",
             SessionSource::Cli,
-            ThreadHistoryMode::Legacy,
         )?;
         let name = if index == 0 || index == 101 {
             "same-label".to_string()
@@ -357,7 +355,6 @@ async fn skips_stale_listed_thread_before_valid_label() -> color_eyre::Result<()
         "2025-02-01T10:00:00Z",
         "same-label",
         SessionSource::Cli,
-        ThreadHistoryMode::Legacy,
     )?;
     upsert_thread(
         &runtime,
@@ -373,7 +370,6 @@ async fn skips_stale_listed_thread_before_valid_label() -> color_eyre::Result<()
         "2025-02-01T10:00:00Z",
         "same-label",
         SessionSource::Cli,
-        ThreadHistoryMode::Legacy,
     )?;
     upsert_thread(
         &runtime,
@@ -389,7 +385,6 @@ async fn skips_stale_listed_thread_before_valid_label() -> color_eyre::Result<()
         "2025-02-01T10:00:01Z",
         "same-label",
         SessionSource::Cli,
-        ThreadHistoryMode::Legacy,
     )?;
     upsert_thread(
         &runtime,
@@ -427,7 +422,6 @@ async fn verifies_name_uniqueness_across_server_pages() -> color_eyre::Result<()
         "2025-02-01T10:00:00Z",
         "preview text",
         SessionSource::Cli,
-        ThreadHistoryMode::Legacy,
     )?;
     upsert_thread(
         &runtime,

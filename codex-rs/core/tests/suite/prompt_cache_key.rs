@@ -249,7 +249,7 @@ async fn ephemeral_fork_shares_cache_routing_but_keeps_session_identity() -> Res
     config.ephemeral = true;
     let fork = test
         .thread_manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::TruncateBeforeNthUserMessage(usize::MAX),
             StartThreadOptions {
                 environments: Some(
@@ -262,7 +262,8 @@ async fn ephemeral_fork_shares_cache_routing_but_keeps_session_identity() -> Res
                 ),
                 ..StartThreadOptions::new(config)
             },
-            test.codex.rollout_path().expect("parent rollout"),
+            test.copied_history(test.codex.rollout_path().expect("parent rollout"))
+                .await?,
         )
         .await?;
     let fork_session = fork.session_configured.session_id.to_string();

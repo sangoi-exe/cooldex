@@ -13,7 +13,6 @@ use anyhow::Result;
 use app_test_support::ChatGptAuthFixture;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
-use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_rollout;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::rollout_path;
@@ -79,7 +78,6 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
@@ -775,21 +773,22 @@ enum ResumeMutation {
     DuplicateResume,
 }
 
-#[test_case(ResumeMutation::GitMetadata, ThreadHistoryMode::Legacy; "git_metadata_and_project_assignment")]
-#[test_case(ResumeMutation::ProjectDeletion, ThreadHistoryMode::Legacy; "project_deletion")]
-#[test_case(ResumeMutation::Archive, ThreadHistoryMode::Legacy; "archive")]
-#[test_case(ResumeMutation::Delete, ThreadHistoryMode::Legacy; "delete")]
-#[test_case(ResumeMutation::DuplicateResume, ThreadHistoryMode::Legacy; "duplicate_resume")]
-#[test_case(ResumeMutation::Unchanged, ThreadHistoryMode::Paginated; "unchanged_paginated_history")]
-#[test_case(ResumeMutation::GitMetadata, ThreadHistoryMode::Paginated; "paginated_git_metadata")]
-#[test_case(ResumeMutation::ProjectDeletion, ThreadHistoryMode::Paginated; "paginated_project_deletion")]
-#[test_case(ResumeMutation::Archive, ThreadHistoryMode::Paginated; "paginated_archive")]
-#[test_case(ResumeMutation::Delete, ThreadHistoryMode::Paginated; "paginated_delete")]
-#[test_case(ResumeMutation::DuplicateResume, ThreadHistoryMode::Paginated; "paginated_duplicate_resume")]
+// Merge-safety anchor: exercise both delivery shapes against the same paginated source.
+#[test_case(ResumeMutation::GitMetadata, false; "git_metadata_and_project_assignment")]
+#[test_case(ResumeMutation::ProjectDeletion, false; "project_deletion")]
+#[test_case(ResumeMutation::Archive, false; "archive")]
+#[test_case(ResumeMutation::Delete, false; "delete")]
+#[test_case(ResumeMutation::DuplicateResume, false; "duplicate_resume")]
+#[test_case(ResumeMutation::Unchanged, true; "unchanged_paginated_history")]
+#[test_case(ResumeMutation::GitMetadata, true; "metadata_only_git_metadata")]
+#[test_case(ResumeMutation::ProjectDeletion, true; "metadata_only_project_deletion")]
+#[test_case(ResumeMutation::Archive, true; "metadata_only_archive")]
+#[test_case(ResumeMutation::Delete, true; "metadata_only_delete")]
+#[test_case(ResumeMutation::DuplicateResume, true; "metadata_only_duplicate_resume")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_revalidates_persisted_thread_after_config_load(
     mutation: ResumeMutation,
-    history_mode: ThreadHistoryMode,
+    exclude_turns: bool,
 ) -> Result<()> {
     let responses_server = responses::start_mock_server().await;
     let model_requests = responses::mount_sse_once(
@@ -804,11 +803,7 @@ async fn resume_revalidates_persisted_thread_after_config_load(
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_server.uri()).write(codex_home.path())?;
     let filename_timestamp = "2025-01-05T12-00-00";
-    let create_rollout = match history_mode {
-        ThreadHistoryMode::Legacy => create_fake_rollout,
-        ThreadHistoryMode::Paginated => create_fake_paginated_rollout,
-    };
-    let thread_id = create_rollout(
+    let thread_id = create_fake_rollout(
         codex_home.path(),
         filename_timestamp,
         "2025-01-05T12:00:00Z",
@@ -877,7 +872,7 @@ async fn resume_revalidates_persisted_thread_after_config_load(
             thread_id: "resume-by-path".to_string(),
             path: Some(path.canonicalize()?),
             cwd: Some(resume_cwd.path().to_string_lossy().into_owned()),
-            exclude_turns: matches!(history_mode, ThreadHistoryMode::Paginated),
+            exclude_turns,
             ..Default::default()
         },
     }));
@@ -926,7 +921,7 @@ async fn resume_revalidates_persisted_thread_after_config_load(
             params: ThreadResumeParams {
                 thread_id: thread_id.clone(),
                 cwd: Some(resume_cwd.path().to_string_lossy().into_owned()),
-                exclude_turns: matches!(history_mode, ThreadHistoryMode::Paginated),
+                exclude_turns,
                 ..Default::default()
             },
         },
@@ -995,6 +990,7 @@ async fn resume_revalidates_persisted_thread_after_config_load(
         | ResumeMutation::ProjectDeletion => {
             let resumed: ThreadResumeResponse =
                 serde_json::from_value(resumed.expect("resume updated thread"))?;
+            assert_eq!(resumed.thread.turns.len(), usize::from(!exclude_turns));
             let expected_git_info =
                 matches!(mutation, ResumeMutation::GitMetadata).then(|| GitInfo {
                     sha: None,
@@ -1084,21 +1080,17 @@ async fn resume_revalidates_persisted_thread_after_config_load(
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
+#[test_case(false; "full_history")]
+#[test_case(true; "metadata_only")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn resume_reloads_config_when_saved_workspace_roots_change(
-    history_mode: ThreadHistoryMode,
+    exclude_turns: bool,
 ) -> Result<()> {
     let responses_server = create_mock_responses_server_repeating_assistant("Ready").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&responses_server.uri()).write(codex_home.path())?;
     let filename_timestamp = "2025-01-05T12-00-00";
-    let create_rollout = match history_mode {
-        ThreadHistoryMode::Legacy => create_fake_rollout,
-        ThreadHistoryMode::Paginated => create_fake_paginated_rollout,
-    };
-    let thread_id = create_rollout(
+    let thread_id = create_fake_rollout(
         codex_home.path(),
         filename_timestamp,
         "2025-01-05T12:00:00Z",
@@ -1144,7 +1136,7 @@ async fn resume_reloads_config_when_saved_workspace_roots_change(
         params: ThreadResumeParams {
             thread_id: thread_id.clone(),
             cwd: Some(cwd.to_string_lossy().into_owned()),
-            exclude_turns: matches!(history_mode, ThreadHistoryMode::Paginated),
+            exclude_turns,
             ..Default::default()
         },
     }));
@@ -1170,7 +1162,8 @@ async fn resume_reloads_config_when_saved_workspace_roots_change(
             .await??
             .expect("resume updated thread"),
     )?;
-    let (items, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
+    let resumed_path = resumed.thread.path.as_deref().expect("resumed rollout");
+    let (items, _, _) = RolloutRecorder::load_rollout_items(resumed_path).await?;
     client.shutdown().await?;
 
     assert_eq!(resumed.runtime_workspace_roots, Vec::new());

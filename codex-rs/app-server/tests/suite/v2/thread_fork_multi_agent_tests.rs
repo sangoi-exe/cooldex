@@ -30,13 +30,11 @@ enum SourceState {
     Unloaded,
 }
 
-#[test_case::test_case(ThreadHistoryMode::Legacy, SourceState::Loaded; "legacy_loaded")]
-#[test_case::test_case(ThreadHistoryMode::Legacy, SourceState::Unloaded; "legacy_unloaded")]
-#[test_case::test_case(ThreadHistoryMode::Paginated, SourceState::Loaded; "paginated_loaded")]
-#[test_case::test_case(ThreadHistoryMode::Paginated, SourceState::Unloaded; "paginated_unloaded")]
+// Merge-safety anchor: empty paginated cutoffs must retain runtime identity even after the source unloads.
+#[test_case::test_case(SourceState::Loaded; "loaded")]
+#[test_case::test_case(SourceState::Unloaded; "unloaded")]
 #[tokio::test]
 async fn fork_before_first_turn_preserves_model_selected_multi_agent_version(
-    history_mode: ThreadHistoryMode,
     source_state: SourceState,
 ) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
@@ -54,7 +52,7 @@ async fn fork_before_first_turn_preserves_model_selected_multi_agent_version(
         .await?;
     let parent = mcp
         .start_thread(ThreadStartParams {
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?
@@ -91,6 +89,7 @@ async fn fork_before_first_turn_preserves_model_selected_multi_agent_version(
             },
         })
         .await?;
+    assert_eq!(child.history_mode, ThreadHistoryMode::Paginated);
     assert_eq!(
         read_session_meta_line(child.path.as_ref().expect("fork rollout").as_path())
             .await?

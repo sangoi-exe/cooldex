@@ -17,7 +17,6 @@ use codex_history::RolloutItem;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::ForkBoundary;
 use codex_thread_store::LoadThreadHistoryParams;
@@ -45,7 +44,6 @@ async fn compressed_shared_fork_resume_preserves_checkpoint_and_frozen_history()
 
     let server = start_mock_server().await;
     let test = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_config(|config| {
             config.model_provider.name = "Local compaction test provider".to_string();
             config

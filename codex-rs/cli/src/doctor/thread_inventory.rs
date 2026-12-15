@@ -53,7 +53,7 @@ struct RolloutScan {
 }
 
 enum RolloutThreadId {
-    Id(String, Option<String>),
+    Id(String, String),
     MalformedName,
     Unusable(String),
 }
@@ -525,8 +525,7 @@ async fn scan_rollout_root(root: &Path, archived: bool, scan: &mut RolloutScan) 
                     continue;
                 }
             };
-            let managed = session_id.and_then(|session_id| {
-                let id = codex_rollout::rollout_id_from_path(&logical_path)?;
+            let managed = codex_rollout::rollout_id_from_path(&logical_path).and_then(|id| {
                 let owner = codex_rollout::thread_id_from_rollout_path(&logical_path)?;
                 if owner.to_string() != thread_id {
                     return None;
@@ -563,7 +562,7 @@ async fn thread_id_from_rollout(path: &Path) -> RolloutThreadId {
         Ok(lines) => lines,
         Err(err) => return RolloutThreadId::Unusable(err.to_string()),
     };
-    let mut has_legacy_item = false;
+    let mut has_non_meta_item = false;
 
     for _ in 0..MAX_ROLLOUT_HEADER_LINES {
         let line = match lines.next_line().await {
@@ -581,7 +580,7 @@ async fn thread_id_from_rollout(path: &Path) -> RolloutThreadId {
                 Ok(line) => match line.item {
                     RolloutItem::SessionMeta(session_meta) => RolloutThreadId::Id(
                         session_meta.meta.id.to_string(),
-                        Some(session_meta.meta.session_id.to_string()),
+                        session_meta.meta.session_id.to_string(),
                     ),
                     _ => RolloutThreadId::Unusable(format!(
                         "rollout at {} has invalid session metadata",
@@ -594,23 +593,22 @@ async fn thread_id_from_rollout(path: &Path) -> RolloutThreadId {
                 )),
             };
         }
-        if !has_legacy_item {
-            has_legacy_item = codex_rollout::parse_rollout_line(line.trim()).is_ok();
+        if !has_non_meta_item {
+            has_non_meta_item = codex_rollout::parse_rollout_line(line.trim()).is_ok();
         }
     }
 
-    if !has_legacy_item {
-        return RolloutThreadId::Unusable(format!(
-            "rollout at {} has no usable header record",
-            path.display()
-        ));
+    // Merge-safety anchor: filenames can diagnose malformed paths but cannot establish paginated history.
+    if has_non_meta_item
+        && codex_rollout::thread_id_from_rollout_path(&codex_rollout::plain_rollout_path(path))
+            .is_none()
+    {
+        return RolloutThreadId::MalformedName;
     }
-    // Legacy rollouts can omit session metadata, so use the validated filename fallback after
-    // the bounded prefix without retaining the first item or loading the full history.
-    let logical_path = codex_rollout::plain_rollout_path(path);
-    codex_rollout::builder_from_items(&[], &logical_path)
-        .map(|builder| RolloutThreadId::Id(builder.id.to_string(), None))
-        .unwrap_or(RolloutThreadId::MalformedName)
+    RolloutThreadId::Unusable(format!(
+        "rollout at {} has no usable session metadata",
+        path.display()
+    ))
 }
 
 fn is_rollout_file(path: &Path) -> bool {
@@ -1108,7 +1106,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_inventory_check_uses_compressed_metadata_id_and_legacy_filename_fallback() {
+    async fn thread_inventory_check_uses_compressed_metadata_id_and_rejects_missing_header() {
         let fixture = Fixture::new().await;
         let filename_id = "00000000-0000-0000-0000-000000000001";
         let metadata_id = ThreadId::from_string("00000000-0000-0000-0000-000000000002")
@@ -1156,9 +1154,9 @@ mod tests {
         .await;
 
         assert_eq!(check.status, CheckStatus::Warning);
-        assert_detail(&check, "rollout DB active files", "2");
+        assert_detail(&check, "rollout DB active files", "1");
         assert_detail(&check, "rollout DB malformed file names", "0");
-        assert_detail(&check, "rollout DB scan errors", "0");
+        assert_detail(&check, "rollout DB scan errors", "1");
         assert_detail(&check, "rollout DB missing active rows", "1");
         assert_detail(&check, "rollout DB stale rows", "0");
     }
@@ -1215,7 +1213,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_id_from_rollout_falls_back_for_legacy_non_meta_record() {
+    async fn thread_id_from_rollout_rejects_non_meta_record_without_filename_fallback() {
         let home = TempDir::new().expect("temp dir");
         let thread_id = "00000000-0000-0000-0000-000000000001";
         let valid_path = home
@@ -1232,7 +1230,7 @@ mod tests {
 
         assert!(matches!(
             thread_id_from_rollout(&valid_path).await,
-            RolloutThreadId::Id(id, _) if id == thread_id
+            RolloutThreadId::Unusable(_)
         ));
         assert!(matches!(
             thread_id_from_rollout(&malformed_path).await,
@@ -1316,7 +1314,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_id_from_rollout_stops_after_legacy_header_line_limit() {
+    async fn thread_id_from_rollout_stops_after_header_line_limit() {
         let home = TempDir::new().expect("temp dir");
         let thread_id = "00000000-0000-0000-0000-000000000001";
         let path = home
@@ -1337,7 +1335,7 @@ mod tests {
 
         assert!(matches!(
             thread_id_from_rollout(&path).await,
-            RolloutThreadId::Id(id, _) if id == thread_id
+            RolloutThreadId::Unusable(reason) if reason.contains("no usable session metadata")
         ));
     }
 
@@ -1393,6 +1391,7 @@ mod tests {
                         "cli_version": "test",
                         "source": "cli",
                         "model_provider": "test-provider",
+                        "history_mode": "paginated",
                     },
                 })
             ),
@@ -1504,6 +1503,7 @@ INSERT INTO threads (
     created_at,
     updated_at,
     source,
+    history_mode,
     model_provider,
     cwd,
     title,
@@ -1511,7 +1511,7 @@ INSERT INTO threads (
     approval_mode,
     archived,
     archived_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+) VALUES (?, ?, ?, ?, ?, 'paginated', ?, ?, ?, ?, ?, ?, ?)
                 "#,
             )
             .bind(id)

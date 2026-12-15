@@ -88,11 +88,13 @@ fn write_rollout(
     let lines = [
         serde_json::json!({
             "timestamp": timestamp,
+            "ordinal": 0,
             "type": "session_meta",
             "payload": session_meta,
         }),
         serde_json::json!({
             "timestamp": timestamp,
+            "ordinal": 1,
             "type": "response_item",
             "payload": {
                 "type": "message",
@@ -102,6 +104,7 @@ fn write_rollout(
         }),
         serde_json::json!({
             "timestamp": timestamp,
+            "ordinal": 2,
             "type": "event_msg",
             "payload": {
                 "type": "user_message",

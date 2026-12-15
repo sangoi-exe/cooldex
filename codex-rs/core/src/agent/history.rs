@@ -37,9 +37,7 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::LoadThreadHistoryParams;
-use codex_thread_store::ReadThreadParams;
 use std::collections::HashSet;
 
 fn keep_forked_rollout_item(item: &RolloutItem, preserve_context_baselines: bool) -> bool {
@@ -178,36 +176,17 @@ fn retain_forked_developer_message(
 pub(super) async fn load_agent_model_context(
     state: &ThreadManagerState,
     thread_id: ThreadId,
-    history_mode: ThreadHistoryMode,
-) -> CodexResult<Option<codex_thread_store::StoredModelContext>> {
-    match history_mode {
-        ThreadHistoryMode::Legacy => Ok(state
-            .read_stored_thread(ReadThreadParams {
-                thread_id,
-                include_archived: true,
-                include_history: true,
-            })
-            .await?
-            .history
-            .map(|history| codex_thread_store::StoredModelContext {
-                thread_id,
-                revision: history.revision,
-                items: history.items,
-            })),
-        ThreadHistoryMode::Paginated => Ok(Some(
-            state
-                .load_latest_model_context(LoadThreadHistoryParams {
-                    thread_id,
-                    include_archived: true,
-                })
-                .await?,
-        )),
-    }
+) -> CodexResult<codex_thread_store::StoredModelContext> {
+    state
+        .load_latest_model_context(LoadThreadHistoryParams {
+            thread_id,
+            include_archived: true,
+        })
+        .await
 }
 
 pub(super) struct PreparedForkedHistory {
     pub(super) initial_history: InitialHistory,
-    pub(super) history_mode: Option<ThreadHistoryMode>,
     pub(super) dynamic_tools: Vec<DynamicToolSpec>,
 }
 
@@ -250,23 +229,15 @@ pub(super) async fn prepare_forked_history(
             .clone()
             .filter(|instructions| !instructions.is_empty())
     });
-    let parent_history_mode = parent_thread.config_snapshot().await.history_mode;
     // `record_conversation_items` only queues persistence writes asynchronously.
     // Flush before snapshotting store history for a fork.
     parent_thread.ensure_rollout_materialized().await;
     parent_thread.flush_rollout().await?;
 
-    // Merge-safety anchor: V2 forks sanitize SessionMeta but must retain the parent's history mode instead of the new-thread default.
-    let destination_history_mode = Some(parent_history_mode);
-    let mut forked_rollout_items =
-        load_agent_model_context(state, parent_thread_id, parent_history_mode)
-            .await?
-            .ok_or_else(|| {
-                CodexErr::Fatal(format!(
-                    "parent thread history unavailable for fork: {parent_thread_id}"
-                ))
-            })?
-            .items;
+    // Merge-safety anchor: copy the parent model context, not a full display history.
+    let mut forked_rollout_items = load_agent_model_context(state, parent_thread_id)
+        .await?
+        .items;
 
     // Merge-safety anchor: resolve the parent-owned catalog before removing its metadata and catalog control records; an empty capture must not fall back to ancestor history.
     let dynamic_tools = if multi_agent_version == MultiAgentVersion::V2 {
@@ -442,16 +413,15 @@ pub(super) async fn prepare_forked_history(
                     &*item,
                     RolloutItem::SessionMeta(_) | RolloutItem::DynamicToolsUpdated { .. }
                 )
-            || destination_history_mode == Some(ThreadHistoryMode::Paginated)
-                && matches!(
-                    &*item,
-                    RolloutItem::EventMsg(
-                        EventMsg::ItemCompleted(_)
-                            | EventMsg::TokenCount(_)
-                            | EventMsg::ThreadGoalUpdated(_)
-                            | EventMsg::ThreadSettingsApplied(_),
-                    )
+            || matches!(
+                &*item,
+                RolloutItem::EventMsg(
+                    EventMsg::ItemCompleted(_)
+                        | EventMsg::TokenCount(_)
+                        | EventMsg::ThreadGoalUpdated(_)
+                        | EventMsg::ThreadSettingsApplied(_),
                 )
+            )
         {
             return false;
         }
@@ -503,7 +473,6 @@ pub(super) async fn prepare_forked_history(
     }
     Ok(PreparedForkedHistory {
         initial_history: InitialHistory::Forked(forked_rollout_items),
-        history_mode: destination_history_mode,
         dynamic_tools,
     })
 }

@@ -19,7 +19,6 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HookEventName;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::user_input::UserInput;
 use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::responses;
@@ -192,7 +191,6 @@ async fn terminated_cell_persists_failure_and_excludes_late_reply_from_context()
                 input_schema: json!({"type": "object"}),
                 defer_loading: false,
             })],
-            history_mode: Some(ThreadHistoryMode::Paginated),
             ..StartThreadOptions::new(test.config.clone())
         })
         .await?

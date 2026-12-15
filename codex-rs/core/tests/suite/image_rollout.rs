@@ -28,7 +28,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
@@ -463,7 +462,6 @@ async fn uploaded_images_preserve_user_message_display_history() -> anyhow::Resu
     let server = start_mock_server().await;
     let test = test_codex()
         .with_image_store(Arc::new(RecordingFileAttachmentStore::default()))
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .build_with_auto_env(&server)
         .await?;
     let image_path = test.cwd.path().join("display-image.png");

@@ -4,7 +4,6 @@ use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
 use app_test_support::create_apply_patch_sse_response;
 use app_test_support::create_command_execution_sse_response;
-use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_rollout;
 use app_test_support::create_fake_rollout_with_source;
 use app_test_support::create_fake_rollout_with_text_elements;
@@ -93,6 +92,11 @@ use codex_protocol::config_types::CollaborationMode;
 use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::Personality;
 use codex_protocol::config_types::Settings;
+use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::AgentMessageItem;
+use codex_protocol::items::ImageGenerationItem;
+use codex_protocol::items::McpToolCallItem;
+use codex_protocol::items::McpToolCallStatus;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::mcp::CallToolResult;
@@ -103,15 +107,9 @@ use codex_protocol::models::ContentItem;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ReasoningEffort;
-use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ImageGenerationEndEvent;
 use codex_protocol::protocol::ItemCompletedEvent;
-use codex_protocol::protocol::McpInvocation;
-use codex_protocol::protocol::McpToolCallEndEvent;
 use codex_protocol::protocol::MultiAgentVersion;
-use codex_protocol::protocol::SessionMeta;
-use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource as RolloutSessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
@@ -283,7 +281,7 @@ async fn thread_resume_paginated_model_context_preserves_original_metadata() -> 
     let codex_home = TempDir::new()?;
     let saved_cwd = normalized_existing_path(codex_home.path())?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -400,7 +398,7 @@ async fn thread_resume_paginated_model_context_preserves_original_metadata() -> 
             .await?
             .meta
             .account_scoped,
-        "resuming legacy history must keep its cross-account visibility"
+        "resuming an unscoped rollout must keep its cross-account visibility"
     );
 
     let mut secondary = TestAppServer::builder()
@@ -465,18 +463,7 @@ async fn thread_resume_paginated_model_context_preserves_original_metadata() -> 
 }
 
 #[tokio::test]
-async fn thread_resume_rejects_legacy_writer_owned_by_another_process() -> Result<()> {
-    assert_thread_resume_rejects_writer_owned_by_another_process(ThreadHistoryMode::Legacy).await
-}
-
-#[tokio::test]
-async fn thread_resume_rejects_paginated_writer_owned_by_another_process() -> Result<()> {
-    assert_thread_resume_rejects_writer_owned_by_another_process(ThreadHistoryMode::Paginated).await
-}
-
-async fn assert_thread_resume_rejects_writer_owned_by_another_process(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn thread_resume_rejects_writer_owned_by_another_process() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
@@ -488,7 +475,7 @@ async fn assert_thread_resume_rejects_writer_owned_by_another_process(
     let ThreadStartResponse { thread, .. } = primary
         .start_thread(ThreadStartParams {
             model: Some("gpt-5.4".to_string()),
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;
@@ -595,15 +582,10 @@ async fn wait_for_responses_request_count(
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy, false; "legacy with turns")]
-#[test_case(ThreadHistoryMode::Legacy, true; "legacy without turns")]
-#[test_case(ThreadHistoryMode::Paginated, false; "paginated with turns")]
-#[test_case(ThreadHistoryMode::Paginated, true; "paginated without turns")]
+#[test_case(false; "paginated with turns")]
+#[test_case(true; "paginated without turns")]
 #[tokio::test]
-async fn thread_resume_rejects_unmaterialized_thread(
-    history_mode: ThreadHistoryMode,
-    exclude_turns: bool,
-) -> Result<()> {
+async fn thread_resume_rejects_unmaterialized_thread(exclude_turns: bool) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
@@ -617,7 +599,7 @@ async fn thread_resume_rejects_unmaterialized_thread(
     let start_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             model: Some("gpt-5.4".to_string()),
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;
@@ -1126,6 +1108,7 @@ sandbox = "unelevated"
 
         // Inspect persistence before shutdown or another resume can hide a missing checkpoint.
         let expected_thread_id = ThreadId::from_string(&thread_id)?;
+        let path = resumed.thread.path.expect("selected rollout");
         let (items, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
         let persisted = items.into_iter().rev().find_map(|item| match item {
             RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
@@ -1165,16 +1148,16 @@ sandbox = "unelevated"
     Ok(())
 }
 
-// Merge-safety anchor: cold V1 resume restores the latest owned role policy from the selected legacy path or full paginated lineage, not from inherited or bounded history.
-#[test_case(Some(false), false, true; "legacy_standard")]
-#[test_case(Some(true), false, true; "legacy_daybreak")]
-#[test_case(None, false, true; "legacy_cleared")]
-#[test_case(Some(true), true, true; "paginated_compaction")]
-#[test_case(Some(true), false, false; "legacy_root_ignores_child_policy")]
+// Merge-safety anchor: cold V1 resume restores the latest owned role policy from the explicit path or full managed lineage, not from inherited or bounded history.
+#[test_case(Some(false), false, true; "external_standard")]
+#[test_case(Some(true), false, true; "external_daybreak")]
+#[test_case(None, false, true; "external_cleared")]
+#[test_case(Some(true), true, true; "managed_compaction")]
+#[test_case(Some(true), false, false; "external_root_ignores_child_policy")]
 #[tokio::test]
 async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
     policy: Option<bool>,
-    paginated: bool,
+    managed: bool,
     threadspawn: bool,
 ) -> Result<()> {
     const STAMP: &str = "2025-01-05T12-00-00";
@@ -1194,38 +1177,26 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
     } else {
         RolloutSessionSource::Cli
     };
-    let history_home = if paginated {
+    let history_home = if managed {
         codex_home.path()
     } else {
         external_home.path()
     };
-    let thread_id = if paginated {
-        create_fake_paginated_rollout(
-            history_home,
-            STAMP,
-            TIMESTAMP,
-            "Saved child history",
-            Some("mock_provider"),
-            /*git_info*/ None,
-        )?
-    } else {
-        create_fake_rollout_with_source(
-            history_home,
-            STAMP,
-            TIMESTAMP,
-            "Saved child history",
-            Some("mock_provider"),
-            /*git_info*/ None,
-            source.clone(),
-        )?
-    };
+    let thread_id = create_fake_rollout_with_source(
+        history_home,
+        STAMP,
+        TIMESTAMP,
+        "Saved child history",
+        Some("mock_provider"),
+        None,
+        source.clone(),
+    )?;
     let path = rollout_path(history_home, STAMP, &thread_id);
     let contents = std::fs::read_to_string(&path)?;
     let mut lines = contents
         .lines()
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<Result<Vec<_>, _>>()?;
-    lines[0]["payload"]["source"] = serde_json::to_value(&source)?;
     lines[0]["payload"]["multi_agent_version"] = serde_json::to_value(MultiAgentVersion::V1)?;
     std::fs::write(
         &path,
@@ -1266,7 +1237,7 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
         )
         .await?;
     }
-    if paginated {
+    if managed {
         append_rollout_item_to_path(
             &path,
             &RolloutItem::Compacted(Box::new(CompactedItem {
@@ -1300,7 +1271,7 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
         .await?;
     }
 
-    if paginated {
+    if managed {
         let store = LocalThreadStore::new(
             LocalThreadStoreConfig {
                 codex_home: codex_home.path().to_path_buf(),
@@ -1349,7 +1320,7 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
     let resume_id = app
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: thread_id.clone(),
-            path: (!paginated).then_some(path.clone()),
+            path: (!managed).then_some(path.clone()),
             model: Some("mock-model".to_string()),
             cwd: Some(
                 normalized_existing_path(codex_home.path())?
@@ -1363,25 +1334,23 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
     let resumed: ThreadResumeResponse =
         timeout(DEFAULT_READ_TIMEOUT, app.read_response(resume_id)).await??;
     assert_eq!(resumed.thread.id, thread_id);
-    assert_eq!(
-        resumed.thread.history_mode,
-        if paginated {
-            ThreadHistoryMode::Paginated
-        } else {
-            ThreadHistoryMode::Legacy
-        },
-    );
-    assert_eq!(
-        normalized_existing_path(resumed.thread.path.as_ref().expect("resumed path"))?,
-        normalized_existing_path(&path)?,
-    );
+    assert_eq!(resumed.thread.history_mode, ThreadHistoryMode::Paginated);
+    let selected = resumed.thread.path.expect("resumed path");
+    if managed {
+        assert!(!path.exists());
+    } else {
+        assert_eq!(
+            normalized_existing_path(&selected)?,
+            normalized_existing_path(&path)?
+        );
+    }
     assert!(
         timeout(DEFAULT_READ_TIMEOUT, app.shutdown_gracefully())
             .await??
             .success()
     );
 
-    let (items, _, _) = RolloutRecorder::load_rollout_items(&path).await?;
+    let (items, _, _) = RolloutRecorder::load_rollout_items(&selected).await?;
     let owned_settings = items
         .iter()
         .filter_map(|item| match item {
@@ -1575,12 +1544,12 @@ async fn cold_resume_workspace_roots_validate_foreign_startup_paths() -> Result<
     Ok(())
 }
 
-// Merge-safety anchor: reading legacy history must not checkpoint unavailable local defaults as saved selections.
+// Merge-safety anchor: reading a rollout without saved settings must not checkpoint unavailable local defaults as saved selections.
 #[test_case(false, false; "allowed_default_checkpoints")]
 #[test_case(false, true; "automatic_reviewer_not_checkpointed")]
 #[test_case(true, false; "protected_model_not_checkpointed")]
 #[tokio::test]
-async fn legacy_resume_checkpoints_only_available_startup_settings(
+async fn resume_without_saved_settings_checkpoints_only_available_startup_settings(
     protected_model: bool,
     automatic_reviewer: bool,
 ) -> Result<()> {
@@ -1659,7 +1628,7 @@ async fn legacy_resume_checkpoints_only_available_startup_settings(
         }));
     }
     mcp.shutdown_gracefully().await?;
-    let after = std::fs::read_to_string(&path)?;
+    let after = std::fs::read_to_string(resumed.thread.path.expect("selected rollout"))?;
     assert!(after.starts_with(&before));
     assert_eq!(
         after.matches("thread_settings_applied").count(),
@@ -1676,7 +1645,7 @@ async fn windowed_resume_preserves_historical_reviewer_and_refuses_work() -> Res
     mock_responses_config(&server.uri())
         .with_root_config("approvals_reviewer = \"user\"")
         .write(codex_home.path())?;
-    let thread_id = create_fake_paginated_rollout(
+    let thread_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -1814,7 +1783,7 @@ async fn windowed_resume_preserves_historical_reviewer_and_refuses_work() -> Res
     let checkpoint = window.checkpoint.expect("compaction checkpoint");
     assert_eq!(checkpoint.rollout_id, thread_id_typed);
     assert_eq!(checkpoint.byte_offset, checkpoint_offset);
-    assert_eq!(checkpoint.ordinal, Some(3));
+    assert_eq!(checkpoint.ordinal, Some(5));
     assert!(window.excluded_items.is_empty());
     let page = initial_turns_page.expect("fixed window initial page");
     assert_eq!(page.data.len(), 1);
@@ -1939,36 +1908,16 @@ async fn windowed_resume_preserves_historical_reviewer_and_refuses_work() -> Res
 
 #[tokio::test]
 async fn thread_resume_restores_persisted_approval_policy() -> Result<()> {
-    assert_thread_resume_approval_policy(
-        ThreadHistoryMode::Legacy,
-        /*approval_policy*/ None,
-        AskForApproval::Never,
-    )
-    .await
-}
-
-#[tokio::test]
-async fn paginated_thread_resume_restores_persisted_approval_policy() -> Result<()> {
-    assert_thread_resume_approval_policy(
-        ThreadHistoryMode::Paginated,
-        /*approval_policy*/ None,
-        AskForApproval::Never,
-    )
-    .await
+    assert_thread_resume_approval_policy(/*approval_policy*/ None, AskForApproval::Never).await
 }
 
 #[tokio::test]
 async fn thread_resume_approval_policy_override_wins_over_persisted_policy() -> Result<()> {
-    assert_thread_resume_approval_policy(
-        ThreadHistoryMode::Legacy,
-        Some(AskForApproval::OnRequest),
-        AskForApproval::OnRequest,
-    )
-    .await
+    assert_thread_resume_approval_policy(Some(AskForApproval::OnRequest), AskForApproval::OnRequest)
+        .await
 }
 
 async fn assert_thread_resume_approval_policy(
-    history_mode: ThreadHistoryMode,
     approval_policy: Option<AskForApproval>,
     expected_approval_policy: AskForApproval,
 ) -> Result<()> {
@@ -2004,7 +1953,7 @@ stream_max_retries = 0
         let start_id = mcp
             .send_thread_start_request(ThreadStartParams {
                 model: Some("gpt-5.4".to_string()),
-                history_mode: Some(history_mode),
+                history_mode: Some(ThreadHistoryMode::Paginated),
                 ..Default::default()
             })
             .await?;
@@ -2084,7 +2033,7 @@ async fn thread_resume_preserves_goal_first_and_fork_human_reviewer() -> Result<
             .send_thread_start_request_with_auto_env(ThreadStartParams {
                 model: Some("gpt-5.2-codex".to_string()),
                 approvals_reviewer: Some(ApprovalsReviewer::User),
-                history_mode: Some(ThreadHistoryMode::Legacy),
+                history_mode: Some(ThreadHistoryMode::Paginated),
                 ..Default::default()
             })
             .await?;
@@ -2218,7 +2167,7 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approval_settings
         let start_id = mcp
             .send_thread_start_request_with_auto_env(ThreadStartParams {
                 model: Some("gpt-5.4".to_string()),
-                history_mode: Some(ThreadHistoryMode::Legacy),
+                history_mode: Some(ThreadHistoryMode::Paginated),
                 approval_policy: Some(AskForApproval::Never),
                 approvals_reviewer: Some(ApprovalsReviewer::User),
                 permissions: Some(":workspace".to_string()),
@@ -2507,7 +2456,7 @@ async fn thread_resume_restores_collaboration_mode_from_legacy_turn_context() ->
 #[tokio::test]
 async fn cold_resume_reresolves_persisted_active_permission_profile() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
-    for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
+    {
         let codex_home = TempDir::new()?;
         let previous_workspace_root = TempDir::new()?;
         let profile_workspace = TempDir::new()?;
@@ -2525,7 +2474,7 @@ async fn cold_resume_reresolves_persisted_active_permission_profile() -> Result<
                 .without_managed_config()
                 .build_initialized()
                 .await?;
-            let thread_id = materialize_dev_permission_thread(&mut mcp, history_mode).await?;
+            let thread_id = materialize_dev_permission_thread(&mut mcp).await?;
             timeout(
                 DEFAULT_READ_TIMEOUT,
                 mcp.start_turn_and_wait_for_completion(TurnStartParams {
@@ -2582,7 +2531,7 @@ async fn cold_resume_reresolves_persisted_active_permission_profile() -> Result<
 #[tokio::test]
 async fn cold_resume_with_removed_permission_profile_uses_configured_default() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
-    for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
+    {
         let codex_home = TempDir::new()?;
         write_dev_permission_config(&server.uri(), codex_home.path(), ":workspace")?;
         let thread_id = {
@@ -2591,7 +2540,7 @@ async fn cold_resume_with_removed_permission_profile_uses_configured_default() -
                 .without_managed_config()
                 .build_initialized()
                 .await?;
-            materialize_dev_permission_thread(&mut mcp, history_mode).await?
+            materialize_dev_permission_thread(&mut mcp).await?
         };
 
         MockResponsesConfig::new(&server.uri())
@@ -2638,7 +2587,7 @@ async fn cold_resume_permission_overrides_win_over_persisted_profile() -> Result
             .without_managed_config()
             .build_initialized()
             .await?;
-        materialize_dev_permission_thread(&mut mcp, ThreadHistoryMode::Legacy).await?
+        materialize_dev_permission_thread(&mut mcp).await?
     };
 
     for params in [
@@ -2874,14 +2823,11 @@ async fn cold_resume_restores_profile_selected_by_settings_update() -> Result<()
     Ok(())
 }
 
-async fn materialize_dev_permission_thread(
-    mcp: &mut TestAppServer,
-    history_mode: ThreadHistoryMode,
-) -> Result<String> {
+async fn materialize_dev_permission_thread(mcp: &mut TestAppServer) -> Result<String> {
     let ThreadStartResponse { thread, .. } = mcp
         .start_thread(ThreadStartParams {
             model: Some("mock-model".to_string()),
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             permissions: Some("dev".to_string()),
             ..Default::default()
         })
@@ -3733,15 +3679,23 @@ fn append_resume_redaction_history(
 ) -> Result<()> {
     let rollout_file_path = rollout_path(codex_home, filename_ts, conversation_id);
     let persisted_rollout = std::fs::read_to_string(&rollout_file_path)?;
-    let appended_rollout = [
-        EventMsg::McpToolCallEnd(McpToolCallEndEvent {
-            turn_id: String::new(),
-            call_id: "mcp-1".to_string(),
-            invocation: McpInvocation {
-                server: "docs".to_string(),
-                tool: "lookup".to_string(),
-                arguments: Some(json!({"secret":"argument"})),
-            },
+    let (prefix, terminal) = persisted_rollout
+        .trim_end()
+        .rsplit_once('\n')
+        .expect("completed turn");
+    let mut terminal: serde_json::Value = serde_json::from_str(terminal)?;
+    let turn_id = terminal["payload"]["turn_id"]
+        .as_str()
+        .expect("turn ID")
+        .to_owned();
+    let items = [
+        TurnItem::McpToolCall(McpToolCallItem {
+            id: "mcp-1".into(),
+            server: "docs".into(),
+            tool: "lookup".into(),
+            arguments: json!({"secret":"argument"}),
+            status: McpToolCallStatus::Completed,
+            error: None,
             connector_id: Some("calendar".to_string()),
             mcp_app_resource_uri: Some("ui://widget/lookup.html".to_string()),
             mcp_app_ui: None,
@@ -3750,8 +3704,8 @@ fn append_resume_redaction_history(
             action_name: Some("lookup".to_string()),
             plugin_id: None,
             read_only_hint: Some(false),
-            duration: Duration::from_millis(8),
-            result: Ok(CallToolResult {
+            duration: Some(Duration::from_millis(8)),
+            result: Some(CallToolResult {
                 content: vec![json!({
                     "type": "text",
                     "text": "secret result",
@@ -3761,35 +3715,31 @@ fn append_resume_redaction_history(
                 meta: Some(json!({"secret":"meta"})),
             }),
         }),
-        EventMsg::ImageGenerationEnd(ImageGenerationEndEvent {
-            call_id: "ig-1".to_string(),
-            status: "completed".to_string(),
-            revised_prompt: Some("secret revised prompt".to_string()),
-            image: GeneratedImageRef::Inline {
-                result: "base64-image-result".to_string(),
-            },
-            transparent_background: None,
-            failure: None,
+        TurnItem::ImageGeneration(ImageGenerationItem {
+            id: "ig-1".into(),
+            status: "completed".into(),
+            revised_prompt: Some("secret revised prompt".into()),
+            result: "base64-image-result".into(),
             saved_path: Some(test_absolute_path("/tmp/ig-1.png")),
-            input_images: Vec::new(),
-            generation_id: None,
         }),
-    ]
-    .into_iter()
-    .map(|payload| {
-        Ok(json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(payload)?,
-        })
-        .to_string())
-    })
-    .collect::<Result<Vec<_>>>()?
-    .join("\n");
-    std::fs::write(
-        &rollout_file_path,
-        format!("{persisted_rollout}{appended_rollout}\n"),
-    )?;
+    ];
+    let mut contents = format!("{prefix}\n");
+    let mut ordinal = prefix.lines().count();
+    for item in items {
+        let event = EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id: ThreadId::from_string(conversation_id)?,
+            turn_id: turn_id.clone(),
+            item,
+            started_at_ms: None,
+            completed_at_ms: 1,
+            content_token_count: None,
+        });
+        let line = json!({"timestamp":meta_rfc3339, "ordinal":ordinal, "type":"event_msg", "payload":event});
+        contents.push_str(&format!("{line}\n"));
+        ordinal += 1;
+    }
+    terminal["ordinal"] = json!(ordinal);
+    std::fs::write(rollout_file_path, format!("{contents}{terminal}\n"))?;
     Ok(())
 }
 
@@ -3836,7 +3786,7 @@ async fn thread_resume_warns_for_paginated_full_history_hydration() -> Result<()
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
 
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -4915,7 +4865,7 @@ async fn assert_cold_paginated_resume_restores_usage(
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -5112,7 +5062,7 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Resul
     let codex_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
     let filename_ts = "2025-01-05T12-00-00";
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         filename_ts,
         "2025-01-05T12:00:00Z",
@@ -5189,7 +5139,7 @@ async fn cold_paginated_resume_omits_usage_when_its_turn_is_ambiguous() -> Resul
         )
         .await
         .is_err(),
-        "usage owned by an implicit turn must not be attributed to {interrupted_turn_id}"
+        "usage recorded between turns must not be attributed to {interrupted_turn_id}"
     );
 
     Ok(())
@@ -5266,6 +5216,45 @@ async fn thread_resume_skips_restored_token_usage_when_turns_are_excluded() -> R
     Ok(())
 }
 
+async fn append_unfinished_turn(
+    path: &Path,
+    thread_id: ThreadId,
+    turn_id: &str,
+    message: &str,
+) -> Result<()> {
+    for event in [
+        EventMsg::TurnStarted(TurnStartedEvent {
+            turn_attribution: None,
+            turn_id: turn_id.to_string(),
+            root_turn_id: None,
+            trace_id: None,
+            started_at: None,
+            model_context_window: None,
+            collaboration_mode_kind: Default::default(),
+        }),
+        EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id,
+            turn_id: turn_id.to_string(),
+            item: TurnItem::AgentMessage(AgentMessageItem {
+                id: Uuid::now_v7().to_string(),
+                content: vec![AgentMessageContent::Text {
+                    text: message.to_string(),
+                }],
+                phase: None,
+                memory_citation: None,
+                delivery: None,
+                questions: None,
+            }),
+            started_at_ms: None,
+            completed_at_ms: 1,
+            content_token_count: None,
+        }),
+    ] {
+        append_rollout_item_to_path(path, &RolloutItem::EventMsg(event)).await?;
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn thread_resume_token_usage_replay_ignores_stale_interrupted_tail_turn() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
@@ -5282,41 +5271,14 @@ async fn thread_resume_token_usage_replay_ignores_stale_interrupted_tail_turn() 
         Some("mock_provider"),
     )?;
     let rollout_file_path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
-    let persisted_rollout = std::fs::read_to_string(&rollout_file_path)?;
     let stale_turn_id = "incomplete-turn-after-token-usage";
-    let appended_rollout = [
-        json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::TurnStarted(TurnStartedEvent {
-                turn_attribution: None,
-                turn_id: stale_turn_id.to_string(),
-                root_turn_id: None,
-                trace_id: None,
-                started_at: None,
-                model_context_window: None,
-                collaboration_mode_kind: Default::default(),
-            }))?,
-        })
-        .to_string(),
-        json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
-                message: "Still running".to_string(),
-                phase: None,
-                memory_citation: None,
-                delivery: None,
-                questions: None,
-            }))?,
-        })
-        .to_string(),
-    ]
-    .join("\n");
-    std::fs::write(
+    append_unfinished_turn(
         &rollout_file_path,
-        format!("{persisted_rollout}{appended_rollout}\n"),
-    )?;
+        ThreadId::from_string(&conversation_id)?,
+        stale_turn_id,
+        "Still running",
+    )
+    .await?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -5372,85 +5334,52 @@ async fn thread_resume_token_usage_replay_can_belong_to_interrupted_turn() -> Re
         Some("mock_provider"),
     )?;
     let rollout_file_path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
-    let persisted_rollout = std::fs::read_to_string(&rollout_file_path)?;
     let interrupted_turn_id = "interrupted-turn-with-token-usage";
-    let appended_rollout = [
-        json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::TurnStarted(TurnStartedEvent {
-                turn_attribution: None,
-                turn_id: interrupted_turn_id.to_string(),
-                root_turn_id: None,
-                trace_id: None,
-                started_at: None,
-                model_context_window: None,
-                collaboration_mode_kind: Default::default(),
-            }))?,
-        })
-        .to_string(),
-        json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
-                message: "Interrupted after usage".to_string(),
-                phase: None,
-                memory_citation: None,
-                delivery: None,
-                questions: None,
-            }))?,
-        })
-        .to_string(),
-        json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::TokenCount(TokenCountEvent {
-                info: Some(TokenUsageInfo {
-                    total_token_usage: TokenUsage {
-                        input_tokens: 180,
-                        cached_input_tokens: 40,
-                        cache_write_input_tokens: 0,
-                        output_tokens: 50,
-                        reasoning_output_tokens: 15,
-                        total_tokens: 230,
-                        codex_rollout_budget_units: None,
-                    },
-                    last_usage_includes_reasoning: None,
-                    last_token_usage: TokenUsage {
-                        input_tokens: 90,
-                        cached_input_tokens: 30,
-                        cache_write_input_tokens: 0,
-                        output_tokens: 40,
-                        reasoning_output_tokens: 12,
-                        total_tokens: 130,
-                        codex_rollout_budget_units: None,
-                    },
-                    model_context_window: Some(200_000),
-                }),
-                rate_limits: None,
-            }))?,
-        })
-        .to_string(),
-        json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::TurnAborted(TurnAbortedEvent {
-                root_turn_id: None,
-                turn_id: Some(interrupted_turn_id.to_string()),
-                started_at: None,
-                reason: TurnAbortReason::Interrupted,
-                error: None,
-                completed_at: None,
-                duration_ms: None,
-            }))?,
-        })
-        .to_string(),
-    ]
-    .join("\n");
-    std::fs::write(
+    append_unfinished_turn(
         &rollout_file_path,
-        format!("{persisted_rollout}{appended_rollout}\n"),
-    )?;
+        ThreadId::from_string(&conversation_id)?,
+        interrupted_turn_id,
+        "Interrupted after usage",
+    )
+    .await?;
+    for event in [
+        EventMsg::TokenCount(TokenCountEvent {
+            info: Some(TokenUsageInfo {
+                total_token_usage: TokenUsage {
+                    input_tokens: 180,
+                    cached_input_tokens: 40,
+                    cache_write_input_tokens: 0,
+                    output_tokens: 50,
+                    reasoning_output_tokens: 15,
+                    total_tokens: 230,
+                    codex_rollout_budget_units: None,
+                },
+                last_usage_includes_reasoning: None,
+                last_token_usage: TokenUsage {
+                    input_tokens: 90,
+                    cached_input_tokens: 30,
+                    cache_write_input_tokens: 0,
+                    output_tokens: 40,
+                    reasoning_output_tokens: 12,
+                    total_tokens: 130,
+                    codex_rollout_budget_units: None,
+                },
+                model_context_window: Some(200_000),
+            }),
+            rate_limits: None,
+        }),
+        EventMsg::TurnAborted(TurnAbortedEvent {
+            root_turn_id: None,
+            turn_id: Some(interrupted_turn_id.to_string()),
+            started_at: None,
+            reason: TurnAbortReason::Interrupted,
+            error: None,
+            completed_at: None,
+            duration_ms: None,
+        }),
+    ] {
+        append_rollout_item_to_path(&rollout_file_path, &RolloutItem::EventMsg(event)).await?;
+    }
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -5552,81 +5481,20 @@ async fn thread_resume_prefers_persisted_git_metadata_for_local_threads() -> Res
         "test repo should stay on master to verify resume ignores live HEAD"
     );
 
-    let thread_id = Uuid::new_v4().to_string();
-    let conversation_id = ThreadId::from_string(&thread_id)?;
-    let rollout_path = rollout_path(codex_home.path(), "2025-01-05T12-00-00", &thread_id);
-    let rollout_dir = rollout_path.parent().expect("rollout parent directory");
-    std::fs::create_dir_all(rollout_dir)?;
-    let session_meta = SessionMeta {
-        account_scoped: false,
-        attached_thread: false,
-        creator_user_id: None,
-        creator_account_id: None,
-        session_id: conversation_id.into(),
-        id: conversation_id,
-        forked_from_id: None,
-        forked_from_ordinal_exclusive: None,
-        parent_thread_id: None,
-        timestamp: "2025-01-05T12:00:00Z".to_string(),
-        cwd: repo_path.clone(),
-        runtime_workspace_roots: None,
-        originator: "codex".to_string(),
-        cli_version: "0.0.0".to_string(),
-        source: RolloutSessionSource::Cli,
-        thread_source: None,
-        agent_path: None,
-        agent_nickname: None,
-        agent_role: None,
-        model_provider: Some("mock_provider".to_string()),
-        base_instructions: None,
-        dynamic_tools: None,
-        selected_capability_roots: Vec::new(),
-        memory_mode: None,
-        history_mode: Default::default(),
-        history_base: None,
-        subagent_history_start_ordinal: None,
-        multi_agent_version: None,
-        // Merge-safety anchor: this synthetic persisted root has no durable binding, so the
-        // fixture must preserve absence instead of manufacturing a Resolve value.
-        agent_usage_hint_binding: None,
-        context_window: None,
-    };
-    std::fs::write(
-        &rollout_path,
-        [
-            json!({
-                "timestamp": "2025-01-05T12:00:00Z",
-                "type": "session_meta",
-                "payload": serde_json::to_value(SessionMetaLine {
-                    meta: session_meta,
-                    git: None,
-                })?,
-            })
-            .to_string(),
-            json!({
-                "timestamp": "2025-01-05T12:00:00Z",
-                "type": "response_item",
-                "payload": {
-                    "type": "message",
-                    "role": "user",
-                    "content": [{"type": "input_text", "text": "Saved user message"}]
-                }
-            })
-            .to_string(),
-            json!({
-                "timestamp": "2025-01-05T12:00:00Z",
-                "type": "event_msg",
-                "payload": {
-                    "type": "user_message",
-                    "message": "Saved user message",
-                    "kind": "plain"
-                }
-            })
-            .to_string(),
-        ]
-        .join("\n")
-            + "\n",
+    let thread_id = create_fake_rollout(
+        codex_home.path(),
+        "2025-01-05T12-00-00",
+        "2025-01-05T12:00:00Z",
+        "Saved user message",
+        Some("mock_provider"),
+        None,
     )?;
+    let path = rollout_path(codex_home.path(), "2025-01-05T12-00-00", &thread_id);
+    let contents = std::fs::read_to_string(&path)?;
+    let (header, history) = contents.split_once('\n').expect("session metadata");
+    let mut header: serde_json::Value = serde_json::from_str(header)?;
+    header["payload"]["cwd"] = json!(repo_path);
+    std::fs::write(path, format!("{header}\n{history}"))?;
     let state_db = StateRuntime::init(
         codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
         "mock_provider".into(),
@@ -5697,41 +5565,14 @@ async fn thread_resume_and_read_interrupt_incomplete_rollout_turn_when_thread_is
         /*git_info*/ None,
     )?;
     let rollout_file_path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
-    let persisted_rollout = std::fs::read_to_string(&rollout_file_path)?;
     let turn_id = "incomplete-turn";
-    let appended_rollout = [
-        json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::TurnStarted(TurnStartedEvent {
-                turn_attribution: None,
-                turn_id: turn_id.to_string(),
-                root_turn_id: None,
-                trace_id: None,
-                started_at: None,
-                model_context_window: None,
-                collaboration_mode_kind: Default::default(),
-            }))?,
-        })
-        .to_string(),
-        json!({
-            "timestamp": meta_rfc3339,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
-                message: "Still running".to_string(),
-                phase: None,
-                memory_citation: None,
-                delivery: None,
-                questions: None,
-            }))?,
-        })
-        .to_string(),
-    ]
-    .join("\n");
-    std::fs::write(
+    append_unfinished_turn(
         &rollout_file_path,
-        format!("{persisted_rollout}{appended_rollout}\n"),
-    )?;
+        ThreadId::from_string(&conversation_id)?,
+        turn_id,
+        "Still running",
+    )
+    .await?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -5824,7 +5665,9 @@ async fn thread_resume_checkpoints_settings_without_advancing_recency() -> Resul
     assert_eq!(thread.status, ThreadStatus::Idle);
 
     let expected_thread_id = ThreadId::from_string(&thread_id)?;
-    let (items, _, _) = RolloutRecorder::load_rollout_items(&rollout.rollout_file_path).await?;
+    let selected = thread.path.expect("writer-selected rollout");
+    assert!(!rollout.rollout_file_path.exists());
+    let (items, _, _) = RolloutRecorder::load_rollout_items(&selected).await?;
     assert!(items.iter().any(|item| matches!(
         item,
         RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
@@ -5845,7 +5688,7 @@ async fn thread_resume_checkpoints_settings_without_advancing_recency() -> Resul
     let resume_id = mcp
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: "not-a-valid-thread-id".to_string(),
-            path: Some(normalized_existing_path(&rollout.rollout_file_path)?),
+            path: Some(normalized_existing_path(&selected)?),
             cwd: Some(codex_home.path().to_string_lossy().to_string()),
             ..Default::default()
         })
@@ -6211,37 +6054,15 @@ async fn thread_resume_rejects_mismatched_path_for_running_thread_id() -> Result
         assert_eq!(thread.id, thread_id);
     }
 
-    let stale_thread_id = Uuid::new_v4().to_string();
+    let stale_thread_id = create_fake_rollout(
+        codex_home.path(),
+        "2025-01-01T00-00-00",
+        "2025-01-01T00:00:00Z",
+        "stale history",
+        Some("test-provider"),
+        None,
+    )?;
     let stale_path = rollout_path(codex_home.path(), "2025-01-01T00-00-00", &stale_thread_id);
-    std::fs::create_dir_all(stale_path.parent().expect("stale path parent"))?;
-    let thread_uuid = Uuid::parse_str(&stale_thread_id)?;
-    let mut stale_file = std::fs::File::create(&stale_path)?;
-    let stale_meta = json!({
-        "timestamp": "2025-01-01T00:00:00Z",
-        "type": "session_meta",
-        "payload": {
-            "session_id": thread_uuid,
-            "id": thread_uuid,
-            "timestamp": "2025-01-01T00:00:00Z",
-            "cwd": codex_home.path(),
-            "originator": "test_originator",
-            "cli_version": "test_version",
-            "source": "cli",
-            "model_provider": "test-provider",
-        },
-    });
-    writeln!(stale_file, "{stale_meta}")?;
-    let stale_user_event = json!({
-        "timestamp": "2025-01-01T00:00:00Z",
-        "type": "event_msg",
-        "payload": {
-            "type": "user_message",
-            "message": "stale history",
-            "kind": "plain",
-        },
-    });
-    writeln!(stale_file, "{stale_user_event}")?;
-
     let stale_resume_id = primary
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: thread_id.clone(),
@@ -7397,7 +7218,7 @@ async fn assert_resume_from_external_path(windowed: bool) -> Result<()> {
             history_window,
             Some(codex_app_server_protocol::ThreadHistoryWindow::default())
         );
-        assert_eq!(resumed.history_mode, ThreadHistoryMode::Legacy);
+        assert_eq!(resumed.history_mode, ThreadHistoryMode::Paginated);
         assert!(!resumed.turns.is_empty());
         assert!(
             resumed

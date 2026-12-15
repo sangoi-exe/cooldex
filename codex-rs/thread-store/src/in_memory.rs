@@ -48,7 +48,6 @@ use crate::ThreadStoreError;
 use crate::ThreadStoreFuture;
 use crate::ThreadStoreResult;
 use crate::UpdateThreadMetadataParams;
-use crate::error::reject_paginated_history_mode;
 
 static IN_MEMORY_THREAD_STORES: OnceLock<Mutex<HashMap<String, Arc<InMemoryThreadStore>>>> =
     OnceLock::new();
@@ -89,7 +88,7 @@ mod tests {
         let store = shared.with_state_db(Some(state_db.clone()));
         let thread_id = ThreadId::new();
         shared
-            .create_thread(create_thread_params(thread_id, ThreadHistoryMode::Legacy))
+            .create_thread(create_thread_params(thread_id))
             .await?;
         let metadata = codex_state::ThreadMetadataBuilder::new(
             thread_id,
@@ -207,7 +206,6 @@ mod tests {
                     selected_capability_roots: Vec::new(),
                     multi_agent_version: None,
                     agent_usage_hint_binding: AgentUsageHintBinding::Resolve,
-                    history_mode: ThreadHistoryMode::Legacy,
                     history_base: None,
                     subagent_history_start_ordinal: None,
                     initial_window_id: uuid::Uuid::now_v7().to_string(),
@@ -349,16 +347,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paginated_threads_allow_metadata_reads_and_resume_but_reject_legacy_history_paths() {
+    async fn in_memory_history_is_available_by_id_and_registered_path() {
         let store = InMemoryThreadStore::default();
         let thread_id = ThreadId::default();
         let rollout_path = PathBuf::from("/tmp/paginated-thread.jsonl");
 
         store
-            .create_thread(create_thread_params(
-                thread_id,
-                ThreadHistoryMode::Paginated,
-            ))
+            .create_thread(create_thread_params(thread_id))
             .await
             .expect("create paginated thread");
         store
@@ -372,6 +367,21 @@ mod tests {
             })
             .await
             .expect("register rollout path");
+        store
+            .append_items(AppendThreadItemsParams {
+                thread_id,
+                items: vec![
+                    RolloutItem::EventMsg(EventMsg::UserMessage(Default::default())),
+                    RolloutItem::EventMsg(EventMsg::TokenCount(
+                        codex_protocol::protocol::TokenCountEvent {
+                            info: None,
+                            rate_limits: None,
+                        },
+                    )),
+                ],
+            })
+            .await
+            .expect("append raw events");
 
         let thread = store
             .read_thread(ReadThreadParams {
@@ -381,7 +391,6 @@ mod tests {
             })
             .await
             .expect("metadata read");
-        assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
         assert!(thread.history.is_none());
 
         let thread = store
@@ -392,39 +401,52 @@ mod tests {
             })
             .await
             .expect("metadata path read");
-        assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
         assert!(thread.history.is_none());
 
-        assert_paginated_threads_unsupported(
-            store
-                .read_thread(ReadThreadParams {
-                    thread_id,
-                    include_archived: false,
-                    include_history: true,
-                })
-                .await
-                .expect_err("full history read should fail"),
+        let by_id = store
+            .read_thread(ReadThreadParams {
+                thread_id,
+                include_archived: false,
+                include_history: true,
+            })
+            .await
+            .expect("full history read")
+            .history
+            .expect("history");
+        let by_path = store
+            .read_thread_by_rollout_path(ReadThreadByRolloutPathParams {
+                rollout_path: PathBuf::from("/tmp/paginated-thread.jsonl"),
+                include_archived: false,
+                include_history: true,
+            })
+            .await
+            .expect("full history path read")
+            .history
+            .expect("history");
+        let history = store
+            .load_history(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            })
+            .await
+            .expect("history load");
+        assert!(
+            matches!(history.items.as_slice(), [RolloutItem::SessionMeta(meta), RolloutItem::EventMsg(EventMsg::TokenCount(_))] if meta.meta.id == thread_id)
         );
-        assert_paginated_threads_unsupported(
-            store
-                .read_thread_by_rollout_path(ReadThreadByRolloutPathParams {
-                    rollout_path: PathBuf::from("/tmp/paginated-thread.jsonl"),
-                    include_archived: false,
-                    include_history: true,
-                })
-                .await
-                .expect_err("full history path read should fail"),
+        let context = store
+            .load_latest_model_context(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            })
+            .await
+            .expect("model context");
+        assert_eq!(
+            serde_json::json!(context.items),
+            serde_json::json!(history.items)
         );
-        assert_paginated_threads_unsupported(
-            store
-                .load_history(LoadThreadHistoryParams {
-                    thread_id,
-                    include_archived: false,
-                })
-                .await
-                .expect_err("history load should fail"),
-        );
-        store
+        assert_eq!(serde_json::json!(by_id), serde_json::json!(history));
+        assert_eq!(serde_json::json!(by_path), serde_json::json!(history));
+        let resumed = store
             .resume_thread(ResumeThreadParams {
                 history_revision: None,
                 thread_id,
@@ -435,6 +457,10 @@ mod tests {
             })
             .await
             .expect("resume should succeed");
+        assert_eq!(
+            serde_json::json!(resumed.as_ref()),
+            serde_json::json!(history.items)
+        );
     }
 
     #[tokio::test]
@@ -442,12 +468,9 @@ mod tests {
         let store = Arc::new(InMemoryThreadStore::default());
         let thread_id = ThreadId::default();
         let thread_store: Arc<dyn ThreadStore> = store.clone();
-        let live_thread = LiveThread::create(
-            thread_store,
-            create_thread_params(thread_id, ThreadHistoryMode::Legacy),
-        )
-        .await
-        .expect("create live thread");
+        let live_thread = LiveThread::create(thread_store, create_thread_params(thread_id))
+            .await
+            .expect("create live thread");
         store.state.lock().await.fail_update_thread_metadata = true;
         let item = RolloutItem::Compacted(Box::new(CompactedItem {
             message: "durable despite metadata failure".to_string(),
@@ -498,12 +521,9 @@ mod tests {
         let store = Arc::new(InMemoryThreadStore::default());
         let thread_id = ThreadId::default();
         let thread_store: Arc<dyn ThreadStore> = store.clone();
-        let live_thread = LiveThread::create(
-            thread_store,
-            create_thread_params(thread_id, ThreadHistoryMode::Legacy),
-        )
-        .await
-        .expect("create live thread");
+        let live_thread = LiveThread::create(thread_store, create_thread_params(thread_id))
+            .await
+            .expect("create live thread");
         store.state.lock().await.fail_append_items = true;
         let item = RolloutItem::Compacted(Box::new(CompactedItem {
             message: "must not become visible".to_string(),
@@ -541,12 +561,9 @@ mod tests {
         let store = Arc::new(InMemoryThreadStore::default());
         let thread_id = ThreadId::default();
         let thread_store: Arc<dyn ThreadStore> = store.clone();
-        let live_thread = LiveThread::create(
-            thread_store,
-            create_thread_params(thread_id, ThreadHistoryMode::Legacy),
-        )
-        .await
-        .expect("create live thread");
+        let live_thread = LiveThread::create(thread_store, create_thread_params(thread_id))
+            .await
+            .expect("create live thread");
         store.state.lock().await.fail_flush_thread = true;
         let item = RolloutItem::Compacted(Box::new(CompactedItem {
             message: "flush must fail before metadata projection".to_string(),
@@ -585,7 +602,7 @@ mod tests {
         let store = InMemoryThreadStore::default();
         let thread_id = ThreadId::default();
         store
-            .create_thread(create_thread_params(thread_id, ThreadHistoryMode::Legacy))
+            .create_thread(create_thread_params(thread_id))
             .await
             .expect("create thread");
 
@@ -607,10 +624,7 @@ mod tests {
         assert_eq!(updated.name.as_deref(), Some("renamed"));
     }
 
-    fn create_thread_params(
-        thread_id: ThreadId,
-        history_mode: ThreadHistoryMode,
-    ) -> CreateThreadParams {
+    fn create_thread_params(thread_id: ThreadId) -> CreateThreadParams {
         CreateThreadParams {
             attached_thread: false,
             creator_user_id: None,
@@ -628,7 +642,6 @@ mod tests {
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: AgentUsageHintBinding::Resolve,
-            history_mode,
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: uuid::Uuid::now_v7().to_string(),
@@ -643,15 +656,6 @@ mod tests {
             model_provider: "test-provider".to_string(),
             memory_mode: ThreadMemoryMode::Enabled,
         }
-    }
-
-    fn assert_paginated_threads_unsupported(err: ThreadStoreError) {
-        assert!(matches!(
-            err,
-            ThreadStoreError::Unsupported {
-                operation: "paginated_threads"
-            }
-        ));
     }
 }
 
@@ -786,7 +790,7 @@ impl InMemoryThreadStore {
             selected_capability_roots: params.selected_capability_roots.clone(),
             memory_mode: matches!(params.metadata.memory_mode, ThreadMemoryMode::Disabled)
                 .then_some("disabled".to_string()),
-            history_mode: params.history_mode,
+            history_mode: ThreadHistoryMode::Paginated,
             history_base: params.history_base,
             subagent_history_start_ordinal: params.subagent_history_start_ordinal,
             multi_agent_version: params.multi_agent_version,
@@ -842,8 +846,7 @@ impl InMemoryThreadStore {
             return Ok(());
         }
         let mut state = self.state.lock().await;
-        let history_mode = history_mode_from_state(&state, params.thread_id);
-        let persisted_items = into_persisted_rollout_items(params.items, history_mode);
+        let persisted_items = into_persisted_rollout_items(params.items);
         if persisted_items.is_empty() {
             return Ok(());
         }
@@ -862,6 +865,7 @@ impl InMemoryThreadStore {
         Ok(())
     }
 
+    // Merge-safety anchor: in-memory stores support full replay without implementing local page lists.
     async fn load_history(
         &self,
         params: LoadThreadHistoryParams,
@@ -875,8 +879,6 @@ impl InMemoryThreadStore {
                 .ok_or(ThreadStoreError::ThreadNotFound {
                     thread_id: params.thread_id,
                 })?;
-        let history_mode = history_mode_from_state(&state, params.thread_id);
-        reject_paginated_history_mode(history_mode)?;
         Ok(StoredThreadHistory {
             revision: None,
             thread_id: params.thread_id,
@@ -932,7 +934,6 @@ impl InMemoryThreadStore {
         state.calls.read_thread += 1;
         if params.include_history {
             state.calls.read_thread_with_history += 1;
-            reject_paginated_history_mode(history_mode_from_state(&state, params.thread_id))?;
         }
         let thread = stored_thread_from_state(&state, params.thread_id, params.include_history)?;
         Ok(thread)
@@ -952,9 +953,6 @@ impl InMemoryThreadStore {
                 ),
             });
         };
-        if params.include_history {
-            reject_paginated_history_mode(history_mode_from_state(&state, thread_id))?;
-        }
         let thread = stored_thread_from_state(&state, thread_id, params.include_history)?;
         Ok(thread)
     }
@@ -1344,11 +1342,10 @@ fn stored_thread_from_state(
         .created_threads
         .get(&thread_id)
         .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
-    let history_items = state.histories.get(&thread_id).cloned().unwrap_or_default();
     let history = include_history.then(|| StoredThreadHistory {
         revision: None,
         thread_id,
-        items: history_items.clone(),
+        items: state.histories.get(&thread_id).cloned().unwrap_or_default(),
     });
     let name = state.names.get(&thread_id).cloned().flatten();
     let metadata = state.metadata_updates.get(&thread_id);
@@ -1423,7 +1420,6 @@ fn stored_thread_from_state(
         source: metadata
             .and_then(|metadata| metadata.source.clone())
             .unwrap_or_else(|| created.source.clone()),
-        history_mode: created.history_mode,
         thread_source: metadata
             .and_then(|metadata| metadata.thread_source.clone())
             .unwrap_or_else(|| created.thread_source.clone()),
@@ -1441,17 +1437,6 @@ fn stored_thread_from_state(
         first_user_message: metadata.and_then(|metadata| metadata.first_user_message.clone()),
         history,
     })
-}
-
-fn history_mode_from_state(
-    state: &InMemoryThreadStoreState,
-    thread_id: ThreadId,
-) -> ThreadHistoryMode {
-    state
-        .created_threads
-        .get(&thread_id)
-        .map(|thread| thread.history_mode)
-        .unwrap_or_default()
 }
 
 fn git_info_from_patch(patch: &ThreadMetadataPatch) -> Option<codex_protocol::protocol::GitInfo> {

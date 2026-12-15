@@ -25,7 +25,6 @@ use codex_protocol::models::BaseInstructions;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
@@ -86,7 +85,6 @@ async fn timeline_pages_mix_items_and_resolve_the_opening_realtime_session() -> 
             // Merge-safety anchor: this newly created timeline fixture carries explicit Resolve,
             // matching ordinary runtime persistence.
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: ThreadHistoryMode::Paginated,
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),
@@ -286,7 +284,6 @@ async fn windowed_resume_and_pages_keep_the_original_checkpoint() -> Result<()> 
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: ThreadHistoryMode::Paginated,
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),

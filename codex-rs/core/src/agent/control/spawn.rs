@@ -157,22 +157,6 @@ pub(super) fn agent_nickname_candidates(config: &Config, role_name: Option<&str>
         .collect()
 }
 
-pub(in crate::agent) async fn fresh_child_history_and_tools(
-    parent: &CodexThread,
-    config: &Config,
-    version: MultiAgentVersion,
-) -> (Option<ThreadHistoryMode>, Vec<DynamicToolSpec>) {
-    let history_mode = matches!(
-        parent.config_snapshot().await.history_mode,
-        ThreadHistoryMode::Paginated
-    )
-    .then_some(ThreadHistoryMode::Paginated);
-    (
-        history_mode,
-        inherited_dynamic_tools(parent, config, version).await,
-    )
-}
-
 pub(in crate::agent) async fn inherited_dynamic_tools(
     parent: &CodexThread,
     config: &Config,
@@ -194,18 +178,7 @@ async fn restore_v2_identity_snapshot(
     config: &Config,
     stored_thread: &codex_thread_store::StoredThread,
 ) -> Result<Option<AgentIdentitySnapshot>, V2AgentMetadataRestoreError> {
-    let model_context = load_agent_model_context(
-        state,
-        stored_thread.thread_id,
-        stored_thread.history_mode,
-    )
-    .await?
-    .ok_or_else(|| {
-        CodexErr::InvalidRequest(format!(
-            "agent {} is missing persisted model context required to restore its identity snapshot",
-            stored_thread.thread_id
-        ))
-    })?;
+    let model_context = load_agent_model_context(state, stored_thread.thread_id).await?;
     let initial_history = InitialHistory::Resumed(ResumedHistory {
         conversation_id: stored_thread.thread_id,
         history: Arc::new(model_context.items.clone()),
@@ -588,9 +561,7 @@ impl LocalAgentControl {
         let stored_reasoning_effort = stored_thread.reasoning_effort.clone();
         let stored_source = stored_thread.source.clone();
         let stored_parent_thread_id = stored_thread.parent_thread_id;
-        let history = load_agent_model_context(&state, thread_id, stored_thread.history_mode)
-            .await?
-            .ok_or(CodexErr::ThreadNotFound(thread_id))?;
+        let history = load_agent_model_context(&state, thread_id).await?;
         let initial_history = InitialHistory::Resumed(ResumedHistory {
             history_revision: history.revision,
             conversation_id: thread_id,
@@ -1045,7 +1016,6 @@ impl LocalAgentControl {
                 .await
                 .map_err(|err| err.with_agent_context(AgentErrorContext::ForkHistory))?;
                 start_options.initial_history = prepared_history.initial_history;
-                start_options.history_mode = prepared_history.history_mode;
                 start_options.dynamic_tools = prepared_history.dynamic_tools;
                 Some(fork_context_started_at.elapsed())
             }
@@ -1053,9 +1023,8 @@ impl LocalAgentControl {
                 if let Some(parent_thread_id) = parent_thread_id
                     && let Ok(parent_thread) = state.get_thread(parent_thread_id).await
                 {
-                    (start_options.history_mode, start_options.dynamic_tools) =
-                        fresh_child_history_and_tools(&parent_thread, &config, multi_agent_version)
-                            .await;
+                    start_options.dynamic_tools =
+                        inherited_dynamic_tools(&parent_thread, &config, multi_agent_version).await;
                 }
                 None
             }
@@ -1226,7 +1195,6 @@ impl LocalAgentControl {
             options.fork_mode.as_ref(),
             multi_agent_version,
             SpawnMeasurements {
-                history_mode: config.history_mode,
                 residency_reservation,
                 fork_context,
                 child_create,
@@ -1337,9 +1305,7 @@ impl LocalAgentControl {
             .map_err(|err| CodexErr::InvalidRequest(format!("invalid stored agent path: {err}")))?;
         let resumed_agent_nickname = stored_thread.agent_nickname.clone();
         let resumed_agent_role = stored_thread.agent_role.clone();
-        let history = load_agent_model_context(&state, thread_id, stored_thread.history_mode)
-            .await?
-            .ok_or(CodexErr::ThreadNotFound(thread_id))?;
+        let history = load_agent_model_context(&state, thread_id).await?;
         let initial_history = InitialHistory::Resumed(ResumedHistory {
             history_revision: history.revision,
             conversation_id: thread_id,

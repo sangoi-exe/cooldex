@@ -8,7 +8,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadHistoryMode;
 
 use crate::ResponseItemEnvelope;
 use crate::RolloutItem;
@@ -117,7 +116,6 @@ struct TurnMeasurementUpdate {
 /// Measures logical JSON sizes while applying the shared rollout persistence policy once.
 pub fn measure_and_filter_rollout_items(
     items: &[RolloutItem],
-    history_mode: ThreadHistoryMode,
 ) -> (Vec<RolloutItem>, RolloutPersistenceBatchMeasurement) {
     let mut persisted = Vec::new();
     let mut measurement = RolloutPersistenceBatchMeasurement {
@@ -126,7 +124,7 @@ pub fn measure_and_filter_rollout_items(
     };
 
     for item in items {
-        let projected = persisted_rollout_item(item, history_mode);
+        let projected = persisted_rollout_item(item);
         let decision = if projected.is_some() {
             PersistenceDecision::Kept
         } else {

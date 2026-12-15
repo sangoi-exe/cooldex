@@ -286,14 +286,14 @@ impl SessionTelemetry {
         phase: &'static str,
         duration: Duration,
         fork_mode: &'static str,
-        history_mode: &'static str,
         multi_agent_version: &'static str,
     ) {
         let Some(metrics) = &self.metrics else {
             return;
         };
         let mut tags = self.multi_agent_spawn_tags(fork_mode, multi_agent_version);
-        tags.push(("history_mode", history_mode));
+        // Merge-safety anchor: retain the metric dimension without a runtime history selector.
+        tags.push(("history_mode", "paginated"));
         tags.push(("phase", phase));
         let _ = metrics.record_duration(MULTI_AGENT_SPAWN_PHASE_DURATION_METRIC, duration, &tags);
     }

@@ -435,6 +435,12 @@ fn thread_resume_response_round_trips_initial_turns_page() {
         })
     );
     assert_eq!(value["thread"]["sectionEnteredAt"], json!(1));
+    assert_eq!(value["thread"]["historyMode"], json!("paginated"));
+    let mut invalid = value["thread"].clone();
+    invalid.as_object_mut().unwrap().remove("historyMode");
+    assert!(serde_json::from_value::<Thread>(invalid.clone()).is_err());
+    invalid["historyMode"] = json!("legacy");
+    assert!(serde_json::from_value::<Thread>(invalid).is_err());
 
     let mut legacy_thread = value["thread"].clone();
     let legacy_thread_fields = legacy_thread
@@ -5143,6 +5149,16 @@ fn thread_start_params_preserve_explicit_null_service_tier() {
 }
 
 #[test]
+fn thread_start_can_require_only_paginated_history() {
+    let omitted: ThreadStartParams = serde_json::from_value(json!({})).unwrap();
+    assert_eq!(omitted.history_mode, None);
+    let required: ThreadStartParams =
+        serde_json::from_value(json!({"historyMode": "paginated"})).unwrap();
+    assert_eq!(required.history_mode, Some(ThreadHistoryMode::Paginated));
+    assert!(serde_json::from_value::<ThreadStartParams>(json!({"historyMode": "legacy"})).is_err());
+}
+
+#[test]
 fn thread_lifecycle_responses_default_missing_optional_fields() {
     let response = json!({
         "thread": {
@@ -5151,6 +5167,7 @@ fn thread_lifecycle_responses_default_missing_optional_fields() {
             "forkedFromId": null,
             "preview": "",
             "ephemeral": false,
+            "historyMode": "paginated",
             "modelProvider": "openai",
             "createdAt": 1,
             "updatedAt": 1,

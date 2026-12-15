@@ -1,10 +1,8 @@
 //! Public history requests preserve bounded metadata loading, cursor ownership and retry settings.
 
 use super::disconnect::serve_reconnect_requests;
-use super::session_lifecycle_requests::HistoryCapabilities;
 use super::session_lifecycle_requests::recorded_params;
 use super::session_lifecycle_requests::start_recording_app_server;
-use super::session_lifecycle_requests::start_recording_app_server_with_history;
 use super::*;
 use crate::app_server_session::HistoryHydrationScope;
 use crate::legacy_core::config::TerminalResizeReflowMaxRows;
@@ -12,7 +10,6 @@ use crate::session_start::SessionStartAction;
 use crate::session_start::SessionStartConfig;
 use crate::session_start::SessionStartOutcome;
 use crate::session_start::complete_session_start;
-use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_rollout;
 use app_test_support::rollout_path;
 use codex_app_server_protocol::ClientRequest;
@@ -314,128 +311,6 @@ async fn windowed_resume_reuses_full_seed_and_keeps_fixed_context_on_pages() -> 
 }
 
 #[tokio::test]
-async fn windowed_legacy_resume_preserves_empty_and_full_history_without_item_pages() -> Result<()>
-{
-    for empty in [true, false] {
-        let (mut app, _, _) = make_test_app_with_channels().await;
-        app.local_settings.tui.resume_from_last_compaction = true;
-        let id = ThreadId::new();
-        let cwd = app.config.cwd.clone();
-        let window = json!({"checkpoint": null, "excludedItems": []});
-        let legacy_item = |id: &str| ThreadItemPayload::UserMessage {
-            id: id.into(),
-            client_id: None,
-            content: vec![UserInput::Text {
-                text: id.into(),
-                text_elements: Vec::new(),
-            }],
-        };
-        let latest = test_turn(
-            "latest",
-            TurnStatus::Completed,
-            vec![legacy_item("latest-item")],
-        );
-        let older = test_turn(
-            "older",
-            TurnStatus::Completed,
-            vec![legacy_item("older-item")],
-        );
-        let listener = TcpListener::bind("127.0.0.1:0").await?;
-        let endpoint = crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?;
-        let server = tokio::spawn(async move {
-            let (stream, _) = listener.accept().await?;
-            serve_reconnect_requests(tokio_tungstenite::accept_async(stream).await?, |request| {
-                let params = request.params.unwrap_or_default();
-                let response = match request.method.as_str() {
-                    "thread/read" => {
-                        assert_ne!(params["includeTurns"], true);
-                        json!({"result": {"thread": {
-                            "id": id, "sessionId": id, "preview": "", "ephemeral": false,
-                            "historyMode": "legacy",
-                            "modelProvider": "test-provider", "createdAt": 1, "updatedAt": 2,
-                            "status": {"type": "idle"}, "cwd": cwd, "cliVersion": "0.0.0",
-                            "source": "cli", "turns": []
-                        }}})
-                    }
-                    "thread/resume" => {
-                        assert_eq!(params["historyWindow"], json!({"type": "latestCompaction"}));
-                        assert_ne!(params["excludeTurns"], true);
-                        assert_eq!(params["initialTurnsPage"]["itemsView"], "full");
-                        json!({"result": {
-                            "thread": {"id": id, "sessionId": id, "preview": "", "ephemeral": false,
-                                "historyMode": "legacy", "modelProvider": "test-provider", "createdAt": 1,
-                                "updatedAt": 2, "status": {"type": "idle"}, "cwd": cwd,
-                                "cliVersion": "0.0.0", "source": "cli",
-                                "turns": if empty { vec![] } else { vec![older.clone(), latest.clone()] }},
-                            "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
-                            "approvalPolicy": "never", "approvalsReviewer": "user",
-                            "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null,
-                            "historyWindow": window,
-                            "initialTurnsPage": if empty {
-                                json!({"data": [], "nextCursor": null, "backwardsCursor": null})
-                            } else {
-                                json!({"data": [latest], "nextCursor": "older", "backwardsCursor": null})
-                            }
-                        }})
-                    }
-                    method => panic!("unexpected legacy history request: {method}"),
-                };
-                std::future::ready(Some(response))
-            }).await
-        });
-        let mut session = AppServerSession::new(
-            crate::backend_id::BackendId::new(),
-            crate::connect_remote_app_server(endpoint).await?,
-            crate::app_server_session::ThreadParamsMode::Remote,
-        );
-        let started = session
-            .resume_thread(
-                &app.local_settings,
-                app.config.clone(),
-                id,
-                crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
-            )
-            .await?;
-        assert_eq!(
-            started
-                .turns
-                .iter()
-                .map(|turn| turn.id.as_str())
-                .collect::<Vec<_>>(),
-            if empty {
-                vec![]
-            } else {
-                vec!["older", "latest"]
-            }
-        );
-        assert_eq!(
-            started
-                .turns
-                .iter()
-                .flat_map(|turn| turn.items.iter().map(ThreadItem::id))
-                .collect::<Vec<_>>(),
-            if empty {
-                vec![]
-            } else {
-                vec!["older-item", "latest-item"]
-            }
-        );
-        assert!(!session.has_older_history(id));
-        session.shutdown().await?;
-        let methods = server.await??;
-        assert_eq!(
-            methods
-                .iter()
-                .filter(|method| *method == "thread/read")
-                .count(),
-            1
-        );
-        assert!(!methods.iter().any(|method| method == "thread/items/list"));
-    }
-    Ok(())
-}
-
-#[tokio::test]
 async fn picker_attachment_keeps_cached_intent_and_uses_preference_for_discovery() -> Result<()> {
     let (mut app, _, _) = make_test_app_with_channels().await;
     let primary = ThreadId::new();
@@ -513,23 +388,32 @@ async fn picker_attachment_keeps_cached_intent_and_uses_preference_for_discovery
             let is_fixed = id == fixed.to_string();
             let is_external = id == external.to_string();
             let is_discovered = id == discovered.to_string();
-            let thread = |id: ThreadId, turns: Vec<Turn>| json!({
+            let thread = |id: ThreadId| json!({
                 "id": id, "sessionId": id, "preview": "task", "ephemeral": false,
-                "historyMode": "legacy", "modelProvider": "test-provider", "createdAt": 1,
+                "historyMode": "paginated", "modelProvider": "test-provider", "createdAt": 1,
                 "updatedAt": 2, "status": {"type": "idle"}, "cwd": cwd,
-                "cliVersion": "0.0.0", "source": "cli", "turns": turns
+                "cliVersion": "0.0.0", "source": "cli", "turns": []
             });
             let response = match request.method.as_str() {
                 "thread/read" => {
                     assert!(is_fixed || is_external || is_discovered);
                     let include_turns = params["includeTurns"].as_bool().unwrap_or(false);
-                    assert!(!include_turns || is_external);
+                    assert!(!include_turns);
                     let id = if is_fixed { fixed } else if is_external { external } else { discovered };
-                    let turns = if include_turns { vec![fallback_turn.clone()] } else { Vec::new() };
-                    json!({"result": {"thread": thread(id, turns), "readState": if is_external {
+                    json!({"result": {"thread": thread(id), "readState": if is_external {
                         Some(json!({"firstUnread": {"type": "threadStart"}, "revision": "external-revision"}))
                     } else { None }}})
                 }
+                "thread/turns/list" if is_external => {
+                    let mut header = fallback_turn.clone();
+                    header.items.clear();
+                    header.items_view = codex_app_server_protocol::TurnItemsView::NotLoaded;
+                    json!({"result": {"data": [header], "nextCursor": null, "backwardsCursor": null}})
+                }
+                "thread/items/list" if is_external => json!({"result": {
+                    "data": [{"turnId": "fallback", "item": fallback_turn.items[0], "startedAtMs": null, "completedAtMs": null}],
+                    "nextCursor": null, "backwardsCursor": "attachment"
+                }}),
                 "thread/resume" if is_fixed => {
                     assert_eq!(params["historyWindow"], json!({"type": "resolved", "window": server_window}));
                     json!({"error": {"code": -32603, "message": "resume failed"}})
@@ -542,7 +426,7 @@ async fn picker_attachment_keeps_cached_intent_and_uses_preference_for_discovery
                     assert_eq!(params["historyWindow"], json!({"type": "latestCompaction"}));
                     assert_eq!(params["initialTurnsPage"]["itemsView"], "full");
                     json!({"result": {
-                        "thread": thread(discovered, vec![fallback_turn.clone()]),
+                        "thread": thread(discovered),
                         "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
                         "approvalPolicy": "never", "approvalsReviewer": "user",
                         "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null,
@@ -622,7 +506,7 @@ async fn picker_attachment_keeps_cached_intent_and_uses_preference_for_discovery
             .collect::<Vec<_>>()
     };
     assert_eq!(reads(fixed), vec![false, false]);
-    assert_eq!(reads(external), vec![false, false, true]);
+    assert_eq!(reads(external), vec![false, false]);
     assert_eq!(reads(discovered), vec![false]);
     Ok(())
 }
@@ -636,7 +520,7 @@ async fn history_fixture(
     app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
     let filename_timestamp = "2026-01-02T00-00-00";
     let timestamp = "2026-01-02T00:00:00Z";
-    let id = create_fake_paginated_rollout(
+    let id = create_fake_rollout(
         codex_home.path(),
         filename_timestamp,
         timestamp,
@@ -708,7 +592,6 @@ async fn history_fixture(
         path: Some(path),
         thread_id,
         cwd: None,
-        history_mode: Some(codex_app_server_protocol::ThreadHistoryMode::Paginated),
     };
     Ok((app, codex_home, target))
 }
@@ -854,83 +737,6 @@ async fn read_thread_newest_items_fixture() -> Result<()> {
     }
     server.shutdown().await?;
     proxy.await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn dynamic_read_thread_preserves_legacy_turn_reads_and_fallback() -> Result<()> {
-    for capabilities in [
-        HistoryCapabilities::Current,
-        HistoryCapabilities::LegacyOnly,
-    ] {
-        let (app, codex_home, _target) = history_fixture(&[]).await?;
-        let legacy = create_fake_rollout(
-            codex_home.path(),
-            "2026-01-03T00-00-00",
-            "2026-01-03T00:00:00Z",
-            "legacy history",
-            Some(app.config.model_provider_id.as_str()),
-            /*git_info*/ None,
-        )
-        .map_err(|error| color_eyre::eyre::eyre!(error))?;
-        let (server, requests, proxy) = start_recording_app_server_with_history(
-            &app.config,
-            capabilities,
-            /*blocked_thread_list*/ None,
-            /*failed_thread_name*/ None,
-            crate::app_server_session::ThreadParamsMode::Embedded,
-            codex_config::LoaderOverrides::without_managed_config_for_tests(),
-        )
-        .await?;
-        requests.lock().unwrap().clear();
-        let (_status_sender, status_updates) = tokio::sync::broadcast::channel(/*capacity*/ 1);
-        let response = crate::dynamic_tools::execute(
-            server.request_handle(),
-            codex_app_server_protocol::DynamicToolCallParams {
-                thread_id: legacy.clone(),
-                turn_id: "source-turn".to_string(),
-                call_id: "read-legacy-history".to_string(),
-                namespace: Some(crate::dynamic_tools::NAMESPACE.to_string()),
-                tool: "read_thread".to_string(),
-                arguments: json!({"threadId": legacy}),
-            },
-            codex_app_server_protocol::ThreadStartParams::default(),
-            app.config.features.get().clone(),
-            status_updates,
-            /*app_event_tx*/ None,
-        )
-        .await;
-        assert!(response.success, "{response:?}");
-        let [codex_app_server_protocol::DynamicToolCallOutputContentItem::InputText { text }] =
-            response.content_items.as_slice()
-        else {
-            panic!("expected a JSON text response");
-        };
-        let read: serde_json::Value = serde_json::from_str(text)?;
-        assert_eq!(read["thread"]["id"], legacy);
-        assert_eq!(read["page"]["order"], "newest_first");
-        assert!(read["turns"].is_array());
-        let metadata = recorded_params(&requests, "thread/turns/list");
-        assert_eq!(metadata.len(), 1);
-        assert_eq!(metadata[0]["itemsView"], "full");
-        assert!(recorded_params(&requests, "thread/items/list").is_empty());
-        let reads = recorded_params(&requests, "thread/read");
-        let expected = if capabilities == HistoryCapabilities::LegacyOnly {
-            vec![false, true]
-        } else {
-            vec![false]
-        };
-        assert_eq!(
-            reads
-                .into_iter()
-                .map(|params| serde_json::from_value::<ThreadReadParams>(params)
-                    .map(|params| params.include_turns))
-                .collect::<Result<Vec<_>, _>>()?,
-            expected
-        );
-        server.shutdown().await?;
-        proxy.await??;
-    }
     Ok(())
 }
 

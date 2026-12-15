@@ -1,6 +1,5 @@
 use anyhow::Result;
 use codex_config::ConfigLayerStack;
-use codex_core::ForkSnapshot;
 use codex_core::TurnInputRequest;
 use codex_core::config::Constrained;
 use codex_exec_server::CreateDirectoryOptions;
@@ -806,11 +805,6 @@ async fn resume_and_fork_append_permissions_messages() -> Result<()> {
         config.permissions.approval_policy = Constrained::allow_any(AskForApproval::OnRequest);
     });
     let initial = builder.build(&server).await?;
-    let rollout_path = initial
-        .session_configured
-        .rollout_path
-        .clone()
-        .expect("rollout path");
 
     initial
         .codex
@@ -867,10 +861,9 @@ async fn resume_and_fork_append_permissions_messages() -> Result<()> {
     fork_config.permissions.approval_policy = Constrained::allow_any(AskForApproval::UnlessTrusted);
     let forked = initial
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
+        .fork_prepared_thread(
             codex_core::StartThreadOptions::new(fork_config.clone()),
-            rollout_path,
+            initial.prepare_latest_fork().await?,
         )
         .await?;
     forked

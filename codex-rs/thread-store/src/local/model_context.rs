@@ -4,7 +4,6 @@ use std::io;
 use std::path::Path;
 
 use codex_protocol::protocol::HistoryPosition;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::ModelContextScan;
 use codex_rollout::ModelContextScanProgress;
 use codex_rollout::ReverseJsonlScanner;
@@ -12,7 +11,6 @@ use codex_rollout::RolloutItem;
 use codex_rollout::ScanOutcome;
 
 use super::LocalThreadStore;
-use super::read_thread;
 use super::rollout_lineage::RolloutLineage;
 use super::thread_rollout_resolver;
 use crate::LoadThreadHistoryParams;
@@ -30,8 +28,7 @@ mod tests;
 /// replacement history and a window number, and returns that compaction plus its newer suffix. If
 /// the newest compaction lacks either field, the scan continues to the beginning of the rollout.
 ///
-/// Compressed segments are decoded before applying their original JSONL offsets. Legacy rollouts
-/// keep the existing full-history path.
+/// Compressed segments are decoded before applying their original JSONL offsets.
 pub(super) async fn load_latest_model_context(
     store: &LocalThreadStore,
     params: LoadThreadHistoryParams,
@@ -73,18 +70,14 @@ pub(super) async fn load_from_rollout_path(
         });
     }
 
-    let items = if matches!(session_meta.meta.history_mode, ThreadHistoryMode::Paginated) {
-        let lineage = store
-            .resolve_rollout_lineage(thread_id, Some(path.to_path_buf()))
-            .await?;
-        let mut items = lineage
-            .read_with_fallback(store, scan_model_context_from_lineage)
-            .await?;
-        items.insert(0, RolloutItem::SessionMeta(Box::new(session_meta)));
-        items
-    } else {
-        read_thread::load_history_items(path).await?
-    };
+    // Merge-safety anchor: startup scans only the selected lineage, including frozen ancestor prefixes.
+    let lineage = store
+        .resolve_rollout_lineage(thread_id, Some(path.to_path_buf()))
+        .await?;
+    let mut items = lineage
+        .read_with_fallback(store, scan_model_context_from_lineage)
+        .await?;
+    items.insert(0, RolloutItem::SessionMeta(Box::new(session_meta)));
 
     let after = super::history_revision::read(path).await;
     Ok(StoredModelContext {

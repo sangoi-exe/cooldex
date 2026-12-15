@@ -45,17 +45,12 @@ use serde_json::Value;
 use serde_json::json;
 use std::collections::HashMap;
 use tempfile::TempDir;
-use test_case::test_case;
 use tokio::time::timeout;
 
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test]
-async fn thread_inject_items_adds_raw_response_items_to_thread_history(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn thread_inject_items_adds_raw_response_items_to_thread_history() -> Result<()> {
     let server = responses::start_mock_server().await;
     let body = responses::sse(vec![
         responses::ev_response_created("resp-1"),
@@ -85,7 +80,7 @@ async fn thread_inject_items_adds_raw_response_items_to_thread_history(
     let thread_req = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             model: Some("mock-model".to_string()),
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;

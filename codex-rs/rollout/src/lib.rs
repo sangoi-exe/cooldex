@@ -170,7 +170,6 @@ pub use recorder::append_rollout_item_to_path;
 pub use reverse_jsonl_scanner::ReverseJsonlScanner;
 pub use reverse_jsonl_scanner::ScanOutcome;
 pub use rollout_reference_index::RolloutReferenceIndex;
-pub use search::first_rollout_content_match_snippet;
 pub use search::first_rollout_range_match_snippet;
 pub use search::rollout_search_path;
 pub use search::search_rollout_matches;

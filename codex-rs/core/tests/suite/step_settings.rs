@@ -66,7 +66,6 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SafetyBufferingEvent;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::TurnSettingsUpdate;
 use codex_protocol::protocol::TurnSettingsUpdateOutcome;
@@ -543,7 +542,6 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
     let started = test
         .thread_manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
             dynamic_tools: vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
                 name: "diagnostics".to_string(),
                 description: "Returns diagnostic text and a screenshot.".to_string(),
@@ -791,9 +789,13 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
         replay_config.model = Some(model.to_string());
         let resumed = test
             .thread_manager
-            .resume_legacy_thread_from_rollout(
+            .resume_thread_with_history(
                 replay_config.clone(),
-                rollout_path.clone(),
+                core_test_support::test_codex::load_resume_history(
+                    test.thread_store.as_ref(),
+                    rollout_path.clone(),
+                )
+                .await?,
                 codex_core::test_support::auth_manager_from_auth(CodexAuth::from_api_key("dummy")),
                 /*parent_trace*/ None,
                 ClientMcpExtensions::default(),
@@ -802,10 +804,10 @@ async fn tool_result_history_keeps_originating_model_across_switch_and_replay() 
             .thread;
         let forked = test
             .thread_manager
-            .fork_legacy_thread(
+            .fork_thread_from_history(
                 ForkSnapshot::Interrupted,
                 StartThreadOptions::new(replay_config),
-                rollout_path.clone(),
+                test.copied_history(rollout_path.clone()).await?,
             )
             .await?
             .thread;
@@ -925,9 +927,13 @@ async fn custom_tool_output_replay_preserves_originating_budget() -> Result<()> 
     replay_config.model = Some(MODEL_A.to_string());
     let resumed = test
         .thread_manager
-        .resume_legacy_thread_from_rollout(
+        .resume_thread_with_history(
             replay_config.clone(),
-            rollout_path.clone(),
+            core_test_support::test_codex::load_resume_history(
+                test.thread_store.as_ref(),
+                rollout_path.clone(),
+            )
+            .await?,
             codex_core::test_support::auth_manager_from_auth(CodexAuth::from_api_key("dummy")),
             /*parent_trace*/ None,
             ClientMcpExtensions::default(),
@@ -936,10 +942,10 @@ async fn custom_tool_output_replay_preserves_originating_budget() -> Result<()> 
         .thread;
     let forked = test
         .thread_manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::Interrupted,
             StartThreadOptions::new(replay_config),
-            rollout_path,
+            test.copied_history(rollout_path).await?,
         )
         .await?
         .thread;
@@ -3425,12 +3431,8 @@ impl<'call> ToolExecutor<ToolCall<'call>> for SettingsEcho {
     }
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn captured_step_settings_and_history_reach_extension_executor(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn captured_step_settings_and_history_reach_extension_executor() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let responses = mount_sse_sequence(
@@ -3451,7 +3453,6 @@ async fn captured_step_settings_and_history_reach_extension_executor(
     let mut extensions = ExtensionRegistryBuilder::<Config>::new();
     extensions.tool_contributor(Arc::new(SettingsEcho(Arc::clone(&history))));
     let test = direct_tool_settings_test()
-        .with_history_mode(history_mode)
         .with_extensions(Arc::new(extensions.build()))
         .with_config(|config| {
             for model in &mut config.model_catalog.as_mut().expect("models").models {

@@ -20,7 +20,6 @@ use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode as MemoryMode;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TokenUsage;
@@ -111,8 +110,7 @@ pub struct CreateThreadParams {
     // Merge-safety anchor: thread creation carries the explicit runtime binding to the canonical
     // rollout metadata; absence is represented only by pre-existing SessionMeta records.
     pub agent_usage_hint_binding: AgentUsageHintBinding,
-    /// Persisted thread history contract selected when the thread was created.
-    pub history_mode: ThreadHistoryMode,
+    // Merge-safety anchor: creation describes lineage, not a choice of persistence policy.
     /// Exclusive prefix of another paginated rollout inherited by this thread.
     pub history_base: Option<HistoryPosition>,
     /// First rollout ordinal that belongs to this subagent's projected history.
@@ -143,20 +141,6 @@ pub struct ResumeThreadParams {
     pub include_archived: bool,
     /// Metadata for future writes appended to the resumed live thread.
     pub metadata: ThreadPersistenceMetadata,
-}
-
-pub(crate) fn canonical_history_mode_from_rollout_items(
-    items: &[RolloutItem],
-) -> ThreadHistoryMode {
-    // Forked rollouts keep copied source SessionMeta items after the new thread's
-    // canonical SessionMeta, so the thread contract comes from the first one.
-    items
-        .iter()
-        .find_map(|item| match item {
-            RolloutItem::SessionMeta(meta_line) => Some(meta_line.meta.history_mode),
-            _ => None,
-        })
-        .unwrap_or_default()
 }
 
 /// Parameters for loading persisted history for resume, fork, and memory jobs.
@@ -676,8 +660,6 @@ pub struct StoredThread {
     pub cli_version: String,
     /// Runtime source for the thread.
     pub source: SessionSource,
-    /// Persisted thread history contract selected when this thread was created.
-    pub history_mode: ThreadHistoryMode,
     /// Optional analytics source classification for this thread.
     pub thread_source: Option<ThreadSource>,
     /// Optional random nickname for thread-spawn sub-agents.
@@ -1109,17 +1091,6 @@ mod tests {
     }
 
     #[test]
-    fn canonical_history_mode_uses_first_session_meta() {
-        assert_eq!(
-            canonical_history_mode_from_rollout_items(&[
-                session_meta(ThreadHistoryMode::Legacy),
-                session_meta(ThreadHistoryMode::Paginated),
-            ]),
-            ThreadHistoryMode::Legacy
-        );
-    }
-
-    #[test]
     fn thread_metadata_patch_merge_uses_presence_semantics() {
         let mut current = ThreadMetadataPatch {
             name: Some(Some("old name".to_string())),
@@ -1155,15 +1126,5 @@ mod tests {
                 origin_url: Some(None),
             })
         );
-    }
-
-    fn session_meta(history_mode: ThreadHistoryMode) -> RolloutItem {
-        RolloutItem::SessionMeta(Box::new(codex_protocol::protocol::SessionMetaLine {
-            meta: codex_protocol::protocol::SessionMeta {
-                history_mode,
-                ..Default::default()
-            },
-            git: None,
-        }))
     }
 }

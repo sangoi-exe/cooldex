@@ -3084,11 +3084,14 @@ async fn responses_websocket_restored_history_metric(fork: bool) -> anyhow::Resu
     options.thread_extension_init.insert(metrics);
     let restored = if fork {
         manager
-            .fork_legacy_thread(codex_core::ForkSnapshot::Interrupted, options, rollout_path)
+            .fork_prepared_thread(options, initial.prepare_latest_fork().await?)
             .await?
     } else {
-        options.initial_history =
-            codex_rollout::RolloutRecorder::get_rollout_history(&rollout_path).await?;
+        options.initial_history = core_test_support::test_codex::load_resume_history(
+            initial.thread_store.as_ref(),
+            rollout_path,
+        )
+        .await?;
         manager.start_thread(options).await?
     };
     initial.codex = restored.thread;

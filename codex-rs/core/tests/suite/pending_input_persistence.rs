@@ -20,7 +20,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::InterAgentCommunication;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::user_input::UserInput;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutRecorder;
@@ -244,7 +243,6 @@ async fn steered_input_checkpoint_controls_next_request(
     let config_server = responses::start_mock_server().await;
     let test = test_codex()
         .with_thread_store(store.clone())
-        .with_history_mode(ThreadHistoryMode::Legacy)
         .with_config(move |config| {
             config.model_provider.base_url = Some(base_url);
         })
@@ -409,7 +407,6 @@ async fn steer_during_final_flush_reaches_the_model_before_turn_completion() -> 
     });
     let test = test_codex()
         .with_thread_store(store.clone())
-        .with_history_mode(ThreadHistoryMode::Legacy)
         .build_with_auto_env(&server)
         .await?;
     let user_message = |text: &str, client_id| {
@@ -517,7 +514,6 @@ async fn preparation_and_first_sampling_do_not_wait_for_durable_metadata(
     let config_server = responses::start_mock_server().await;
     let test = test_codex()
         .with_thread_store(store.clone())
-        .with_history_mode(ThreadHistoryMode::Legacy)
         .with_config(move |config| config.model_provider.base_url = Some(base_url))
         .build_with_auto_env(&config_server)
         .await?;
@@ -624,12 +620,9 @@ async fn preparation_and_first_sampling_do_not_wait_for_durable_metadata(
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_preparation_is_durable_before_first_input_and_survives_restart(
-    history_mode: ThreadHistoryMode,
-) -> anyhow::Result<()> {
+async fn local_preparation_is_durable_before_first_input_and_survives_restart() -> anyhow::Result<()>
+{
     const PREPARED_CONTEXT: &str = "prepared context persisted before first input";
     const FIRST_PROMPT: &str = "first prompt after restart";
 
@@ -643,7 +636,7 @@ async fn local_preparation_is_durable_before_first_input_and_survives_restart(
         ]),
     )
     .await;
-    let mut builder = test_codex().with_history_mode(history_mode);
+    let mut builder = test_codex();
     let initial = builder.build_with_auto_env(&server).await?;
     let prepared: ResponseItem = serde_json::from_value(json!({
         "type": "message",
@@ -675,7 +668,7 @@ async fn local_preparation_is_durable_before_first_input_and_survives_restart(
     initial.codex.shutdown_and_wait().await?;
     let thread_id = initial.session_configured.thread_id;
     initial.thread_manager.remove_thread(&thread_id).await;
-    // Reopen persisted context by ID, which supports both local history modes.
+    // Reopen persisted context by ID through a new store.
     let store = codex_core::ThreadStoreBuilder::from_config(
         &initial.config,
         codex_core::init_state_db(&initial.config).await,
@@ -692,7 +685,7 @@ async fn local_preparation_is_durable_before_first_input_and_survives_restart(
         .resume_thread_with_history(
             initial.config.clone(),
             InitialHistory::Resumed(ResumedHistory {
-                history_revision: None,
+                history_revision: context.revision,
                 conversation_id: context.thread_id,
                 history: Arc::new(context.items),
                 rollout_path: Some(rollout_path),
@@ -760,7 +753,6 @@ async fn cancelled_spawn_discards_provisional_child(caller: SpawnCaller) -> anyh
     });
     let test = test_codex()
         .with_thread_store(store)
-        .with_history_mode(ThreadHistoryMode::Legacy)
         .with_config(move |config| {
             config.agent_max_depth = 1;
             if matches!(caller, SpawnCaller::NativeV2) {

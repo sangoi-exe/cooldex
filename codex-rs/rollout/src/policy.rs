@@ -2,14 +2,11 @@ use std::borrow::Cow;
 
 use crate::RolloutItem;
 use crate::protocol::EventMsg;
-use codex_extension_items::ExtensionItem;
 use codex_protocol::items::CommandExecutionItem;
 use codex_protocol::items::McpToolCallItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::ItemCompletedEvent;
-use codex_protocol::protocol::SubAgentActivityKind;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_utils_output_truncation::truncate_mcp_tool_result;
 use codex_utils_string::truncate_middle_with_marker;
 
@@ -19,29 +16,22 @@ const PERSISTED_COMMAND_OUTPUT_TRUNCATION_MARKER: &str =
     "\n... command output truncated for persistence ...\n";
 
 /// Returns the authoritative durable representation of a rollout item.
-pub fn persisted_rollout_item(
-    item: &RolloutItem,
-    history_mode: ThreadHistoryMode,
-) -> Option<Cow<'_, RolloutItem>> {
+pub fn persisted_rollout_item(item: &RolloutItem) -> Option<Cow<'_, RolloutItem>> {
     match item {
         RolloutItem::ResponseItem(response_item) => {
             should_persist_response_item(&response_item.item).then_some(Cow::Borrowed(item))
         }
         RolloutItem::InterAgentCommunication(_)
         | RolloutItem::InterAgentCommunicationMetadata { .. } => Some(Cow::Borrowed(item)),
-        RolloutItem::EventMsg(ev) => {
-            persisted_event_msg(ev, history_mode).map(|event| match event {
-                Cow::Borrowed(_) => Cow::Borrowed(item),
-                Cow::Owned(event) => Cow::Owned(RolloutItem::EventMsg(event)),
-            })
-        }
-        RolloutItem::RealtimeItem(_) => {
-            matches!(history_mode, ThreadHistoryMode::Paginated).then_some(Cow::Borrowed(item))
-        }
+        RolloutItem::EventMsg(ev) => persisted_event_msg(ev).map(|event| match event {
+            Cow::Borrowed(_) => Cow::Borrowed(item),
+            Cow::Owned(event) => Cow::Owned(RolloutItem::EventMsg(event)),
+        }),
         // Persist Codex executive markers so we can analyze flows (e.g., compaction, API turns).
         // Merge-safety anchor: post-compact recovery application proof remains canonical
         // persisted control history.
-        RolloutItem::Compacted(_)
+        RolloutItem::RealtimeItem(_)
+        | RolloutItem::Compacted(_)
         | RolloutItem::PostCompactRecoveryApplied(_)
         | RolloutItem::TurnContext(_)
         | RolloutItem::TokenUsageRecord(_)
@@ -54,24 +44,18 @@ pub fn persisted_rollout_item(
 }
 
 /// Return the rollout items that should be persisted for a live append.
-pub fn persisted_rollout_items(
-    items: &[RolloutItem],
-    history_mode: ThreadHistoryMode,
-) -> Vec<RolloutItem> {
+pub fn persisted_rollout_items(items: &[RolloutItem]) -> Vec<RolloutItem> {
     items
         .iter()
-        .filter_map(|item| persisted_rollout_item(item, history_mode).map(Cow::into_owned))
+        .filter_map(|item| persisted_rollout_item(item).map(Cow::into_owned))
         .collect()
 }
 
 /// Return the owned rollout items that should be persisted for a live append.
-pub fn into_persisted_rollout_items(
-    items: Vec<RolloutItem>,
-    history_mode: ThreadHistoryMode,
-) -> Vec<RolloutItem> {
+pub fn into_persisted_rollout_items(items: Vec<RolloutItem>) -> Vec<RolloutItem> {
     items
         .into_iter()
-        .filter_map(|item| match persisted_rollout_item(&item, history_mode) {
+        .filter_map(|item| match persisted_rollout_item(&item) {
             Some(Cow::Borrowed(_)) => Some(item),
             Some(Cow::Owned(item)) => Some(item),
             None => None,
@@ -128,12 +112,9 @@ pub fn should_persist_response_item_for_memories(item: &ResponseItem) -> bool {
     }
 }
 
-fn persisted_event_msg(
-    ev: &EventMsg,
-    history_mode: ThreadHistoryMode,
-) -> Option<Cow<'_, EventMsg>> {
+fn persisted_event_msg(ev: &EventMsg) -> Option<Cow<'_, EventMsg>> {
     match ev {
-        EventMsg::ItemCompleted(event) => persisted_item_completed_event(ev, event, history_mode),
+        EventMsg::ItemCompleted(event) => Some(persisted_item_completed_event(ev, event)),
         EventMsg::TokenCount(_)
         | EventMsg::ThreadGoalUpdated(_)
         | EventMsg::ThreadRolledBack(_)
@@ -142,8 +123,7 @@ fn persisted_event_msg(
         | EventMsg::TurnComplete(_)
         | EventMsg::ThreadSettingsApplied(_) => Some(Cow::Borrowed(ev)),
 
-        // Only persist these legacy events when the thread's history mode is Legacy.
-        // New, paginated rollouts persist ItemCompleted events with TurnItems.
+        // Merge-safety anchor: persist canonical completions, not their live event copies.
         EventMsg::UserMessage(_)
         | EventMsg::AgentMessage(_)
         | EventMsg::AgentReasoning(_)
@@ -152,12 +132,8 @@ fn persisted_event_msg(
         | EventMsg::ContextCompacted(_)
         | EventMsg::McpToolCallEnd(_)
         | EventMsg::WebSearchEnd(_)
-        | EventMsg::ImageGenerationEnd(_) => {
-            matches!(history_mode, ThreadHistoryMode::Legacy).then_some(Cow::Borrowed(ev))
-        }
-        EventMsg::SubAgentActivity(event) => (matches!(history_mode, ThreadHistoryMode::Legacy)
-            && event.kind != SubAgentActivityKind::Completed)
-            .then_some(Cow::Borrowed(ev)),
+        | EventMsg::ImageGenerationEnd(_)
+        | EventMsg::SubAgentActivity(_) => None,
 
         // Transient, non-durable events.
         EventMsg::Error(_)
@@ -232,55 +208,39 @@ fn persisted_event_msg(
 fn persisted_item_completed_event<'a>(
     ev: &'a EventMsg,
     event: &ItemCompletedEvent,
-    history_mode: ThreadHistoryMode,
-) -> Option<Cow<'a, EventMsg>> {
-    match history_mode {
-        ThreadHistoryMode::Legacy => {
-            // Legacy rollouts keep only items with no lossless raw ResponseItem or legacy
-            // equivalent.
-            (matches!(
-                event.item,
-                TurnItem::FunctionCallOutput(_) | TurnItem::Extension(ExtensionItem::Sleep(_))
-            ) || matches!(
-                &event.item,
-                TurnItem::SubAgentActivity(item)
-                    if item.kind == SubAgentActivityKind::Completed
-            ))
-            .then_some(Cow::Borrowed(ev))
+) -> Cow<'a, EventMsg> {
+    match &event.item {
+        TurnItem::CommandExecution(CommandExecutionItem {
+            aggregated_output: Some(aggregated_output),
+            ..
+        }) if aggregated_output.len() > PERSISTED_COMMAND_OUTPUT_MAX_BYTES => {
+            let aggregated_output = truncate_middle_with_marker(
+                aggregated_output,
+                PERSISTED_COMMAND_OUTPUT_MAX_BYTES,
+                PERSISTED_COMMAND_OUTPUT_TRUNCATION_MARKER,
+            );
+            let mut event = event.clone();
+            if let TurnItem::CommandExecution(command) = &mut event.item {
+                command.aggregated_output = Some(aggregated_output);
+            }
+            Cow::Owned(EventMsg::ItemCompleted(event))
         }
-        ThreadHistoryMode::Paginated => match &event.item {
-            TurnItem::CommandExecution(CommandExecutionItem {
-                aggregated_output: Some(aggregated_output),
-                ..
-            }) if aggregated_output.len() > PERSISTED_COMMAND_OUTPUT_MAX_BYTES => {
-                let aggregated_output = truncate_middle_with_marker(
-                    aggregated_output,
-                    PERSISTED_COMMAND_OUTPUT_MAX_BYTES,
-                    PERSISTED_COMMAND_OUTPUT_TRUNCATION_MARKER,
-                );
-                let mut event = event.clone();
-                if let TurnItem::CommandExecution(command) = &mut event.item {
-                    command.aggregated_output = Some(aggregated_output);
-                }
-                Some(Cow::Owned(EventMsg::ItemCompleted(event)))
+        TurnItem::McpToolCall(McpToolCallItem {
+            result: Some(result),
+            ..
+        }) => {
+            let Cow::Owned(result) =
+                truncate_mcp_tool_result(result, PERSISTED_MCP_RESULT_MAX_BYTES)
+            else {
+                return Cow::Borrowed(ev);
+            };
+            let mut event = event.clone();
+            if let TurnItem::McpToolCall(tool_call) = &mut event.item {
+                tool_call.result = Some(result);
             }
-            TurnItem::McpToolCall(McpToolCallItem {
-                result: Some(result),
-                ..
-            }) => {
-                let Cow::Owned(result) =
-                    truncate_mcp_tool_result(result, PERSISTED_MCP_RESULT_MAX_BYTES)
-                else {
-                    return Some(Cow::Borrowed(ev));
-                };
-                let mut event = event.clone();
-                if let TurnItem::McpToolCall(tool_call) = &mut event.item {
-                    tool_call.result = Some(result);
-                }
-                Some(Cow::Owned(EventMsg::ItemCompleted(event)))
-            }
-            _ => Some(Cow::Borrowed(ev)),
-        },
+            Cow::Owned(EventMsg::ItemCompleted(event))
+        }
+        _ => Cow::Borrowed(ev),
     }
 }
 

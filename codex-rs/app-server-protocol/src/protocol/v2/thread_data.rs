@@ -12,7 +12,6 @@ use codex_protocol::protocol::MisalignmentErrorDetails as CoreMisalignmentErrorD
 use codex_protocol::protocol::MisalignmentSteer as CoreMisalignmentSteer;
 use codex_protocol::protocol::SessionSource as CoreSessionSource;
 use codex_protocol::protocol::SubAgentSource as CoreSubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode as CoreThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource as CoreThreadSource;
 use codex_utils_absolute_path::AbsolutePathBuf;
 #[cfg(test)]
@@ -78,26 +77,7 @@ impl From<SessionSource> for CoreSessionSource {
 #[ts(rename_all = "lowercase", export_to = "v2/")]
 pub enum ThreadHistoryMode {
     #[default]
-    Legacy,
     Paginated,
-}
-
-impl From<CoreThreadHistoryMode> for ThreadHistoryMode {
-    fn from(value: CoreThreadHistoryMode) -> Self {
-        match value {
-            CoreThreadHistoryMode::Legacy => Self::Legacy,
-            CoreThreadHistoryMode::Paginated => Self::Paginated,
-        }
-    }
-}
-
-impl From<ThreadHistoryMode> for CoreThreadHistoryMode {
-    fn from(value: ThreadHistoryMode) -> Self {
-        match value {
-            ThreadHistoryMode::Legacy => Self::Legacy,
-            ThreadHistoryMode::Paginated => Self::Paginated,
-        }
-    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, TS)]
@@ -237,8 +217,7 @@ pub struct Thread {
         schema_with = "crate::protocol::serde_helpers::nullable_string_schema"
     )]
     pub project_id: Option<String>,
-    /// Persisted thread history contract selected when this thread was created.
-    #[serde(default)]
+    /// Required discriminator for paginated thread history.
     pub history_mode: ThreadHistoryMode,
     /// Model provider used for this thread (for example, 'openai').
     pub model_provider: String,
@@ -314,7 +293,7 @@ struct ThreadCompatibility {
     section_entered_at: Option<i64>,
     #[serde(default)]
     project_id: Option<String>,
-    #[serde(default)]
+    // Merge-safety anchor: missing historyMode must fail even on the custom Thread decode path.
     history_mode: ThreadHistoryMode,
     model_provider: String,
     model: Option<String>,

@@ -173,10 +173,12 @@ async fn model_switch_program_pair(
             config.model = Some(next_model.to_owned());
             initial
                 .thread_manager
-                .fork_legacy_thread(
+                .fork_thread_from_history(
                     ForkSnapshot::TruncateBeforeNthUserMessage(1),
                     StartThreadOptions::new(config),
-                    initial.codex.rollout_path().expect("rollout"),
+                    initial
+                        .copied_history(initial.codex.rollout_path().expect("rollout"))
+                        .await?,
                 )
                 .await?
                 .thread

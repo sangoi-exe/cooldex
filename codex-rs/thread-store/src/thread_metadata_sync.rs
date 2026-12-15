@@ -11,7 +11,6 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::GitInfo;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::protocol::strip_user_message_prefix;
@@ -23,7 +22,6 @@ use crate::CreateThreadParams;
 use crate::GitInfoPatch;
 use crate::ResumeThreadParams;
 use crate::ThreadMetadataPatch;
-use crate::types::canonical_history_mode_from_rollout_items;
 
 const THREAD_UPDATED_AT_TOUCH_INTERVAL: Duration = Duration::from_secs(5);
 // Merge-safety anchor: internal recovery, token, and retained-context rollout records remain
@@ -71,8 +69,7 @@ impl ThreadMetadataSync {
         };
         let guardian_review = codex_state::is_guardian_review_source(&params.source);
         let update = ThreadMetadataPatch {
-            name: (guardian_review && params.history_mode == ThreadHistoryMode::Paginated)
-                .then(|| Some(codex_state::GUARDIAN_THREAD_TITLE.to_string())),
+            name: guardian_review.then(|| Some(codex_state::GUARDIAN_THREAD_TITLE.to_string())),
             title: guardian_review.then(|| codex_state::GUARDIAN_THREAD_TITLE.to_string()),
             preview: guardian_review.then(|| codex_state::GUARDIAN_THREAD_PREVIEW.to_string()),
             model_provider: Some(params.metadata.model_provider.clone()),
@@ -225,15 +222,10 @@ impl ThreadMetadataSync {
 
     fn observe_resume_history(&mut self, items: &[RolloutItem]) -> Option<ThreadMetadataPatch> {
         let mut update = self.observe_items_with_update(items, ThreadMetadataPatch::default())?;
-        if matches!(
-            canonical_history_mode_from_rollout_items(items),
-            ThreadHistoryMode::Paginated
-        ) {
-            // Paginated rollouts never append metadata-only SessionMeta updates. Do not reapply
-            // initial metadata when resume history is flushed after the first append.
-            update.git_info = None;
-            update.memory_mode = None;
-        }
+        // Paginated rollouts never append metadata-only SessionMeta updates. Do not reapply
+        // initial metadata when resume history is flushed after the first append.
+        update.git_info = None;
+        update.memory_mode = None;
         Some(update)
     }
 
@@ -473,6 +465,7 @@ mod tests {
     use codex_protocol::protocol::ThreadGoal;
     use codex_protocol::protocol::ThreadGoalStatus;
     use codex_protocol::protocol::ThreadGoalUpdatedEvent;
+    use codex_protocol::protocol::ThreadHistoryMode;
     use codex_protocol::protocol::ThreadSettingsAppliedEvent;
     use codex_protocol::protocol::ThreadSettingsSnapshot;
     use codex_protocol::protocol::TurnStartedEvent;
@@ -505,7 +498,6 @@ mod tests {
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: ThreadHistoryMode::Legacy,
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: uuid::Uuid::now_v7().to_string(),

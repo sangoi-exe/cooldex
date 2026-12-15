@@ -13,7 +13,6 @@ use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
@@ -44,12 +43,9 @@ async fn revision_tracks_published_cut_and_active_append() -> std::io::Result<()
     let home = TempDir::new()?;
     let store = Arc::new(LocalThreadStore::new(test_config(home.path()), None));
     let thread_id = ThreadId::new();
-    let live = LiveThread::create(
-        store.clone(),
-        create_params(thread_id, ThreadHistoryMode::Paginated),
-    )
-    .await
-    .expect("create thread");
+    let live = LiveThread::create(store.clone(), create_params(thread_id))
+        .await
+        .expect("create thread");
     let anchor = store.live_rollout_path(thread_id).await.expect("anchor");
     assert!(history_revision::read(&anchor).await.is_none());
     live.append_items(&[turn_started("turn")])
@@ -84,7 +80,7 @@ async fn first_recorder_preserves_a_distinct_session_without_a_root_thread() {
     let store = LocalThreadStore::new(test_config(home.path()), None);
     let thread_id = ThreadId::new();
     let session_id = codex_protocol::SessionId::new();
-    let mut params = create_params(thread_id, ThreadHistoryMode::Paginated);
+    let mut params = create_params(thread_id);
     params.session_id = session_id;
     store
         .create_thread(params)
@@ -110,12 +106,12 @@ async fn child_uses_deferred_root_without_materializing_it() {
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
     let root = ThreadId::new();
     store
-        .create_thread(create_params(root, ThreadHistoryMode::Paginated))
+        .create_thread(create_params(root))
         .await
         .expect("reserve root");
     let anchor = store.live_rollout_path(root).await.expect("root anchor");
     let child = ThreadId::new();
-    let mut params = create_params(child, ThreadHistoryMode::Paginated);
+    let mut params = create_params(child);
     params.session_id = root.into();
     params.parent_thread_id = Some(root);
     store.create_thread(params).await.expect("create child");
@@ -140,11 +136,10 @@ async fn child_inherits_unloaded_roots_opening_day() {
         root.to_string().parse().expect("root UUID"),
         "root",
         Some("test-provider"),
-        ThreadHistoryMode::Paginated,
     )
     .expect("write root");
     let child = ThreadId::new();
-    let mut params = create_params(child, ThreadHistoryMode::Paginated);
+    let mut params = create_params(child);
     params.session_id = root.into();
     params.parent_thread_id = Some(root);
     store.create_thread(params).await.expect("create child");
@@ -166,11 +161,10 @@ async fn old_child_uses_archived_root_birth_and_rejects_a_missing_root()
         root.to_string().parse()?,
         "root",
         Some("test-provider"),
-        ThreadHistoryMode::Paginated,
     )?;
     let original = std::fs::read(&archived)?;
     let child = ThreadId::new();
-    let mut params = create_params(child, ThreadHistoryMode::Paginated);
+    let mut params = create_params(child);
     params.session_id = root.into();
     params.parent_thread_id = Some(root);
     store.create_thread(params).await?;
@@ -187,9 +181,8 @@ async fn old_child_uses_archived_root_birth_and_rejects_a_missing_root()
         home.path().join("sessions/2025/01/04"),
         "2025-01-04T10-00-00",
         holder.to_string().parse()?,
-        "old child",
+        "",
         Some("test-provider"),
-        ThreadHistoryMode::Paginated,
     )?;
     let mut header: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
     header["payload"]["session_id"] = serde_json::json!(root);
@@ -228,10 +221,10 @@ async fn append_receipt_maps_raw_positions_around_acknowledged_records() {
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
     let thread_id = ThreadId::new();
     store
-        .create_thread(create_params(thread_id, ThreadHistoryMode::Paginated))
+        .create_thread(create_params(thread_id))
         .await
         .expect("create thread");
-    let (recorder, _, _) = live_writer_parts(&store, thread_id)
+    let (recorder, _) = live_writer_parts(&store, thread_id)
         .await
         .expect("live writer");
     recorder
@@ -364,10 +357,10 @@ async fn empty_and_filtered_appends_observe_the_writer_without_empty_materializa
     let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
     let thread_id = ThreadId::new();
     store
-        .create_thread(create_params(thread_id, ThreadHistoryMode::Paginated))
+        .create_thread(create_params(thread_id))
         .await
         .expect("create thread");
-    let (recorder, _, _) = live_writer_parts(&store, thread_id)
+    let (recorder, _) = live_writer_parts(&store, thread_id)
         .await
         .expect("live writer");
     let empty = store
@@ -425,50 +418,6 @@ async fn empty_and_filtered_appends_observe_the_writer_without_empty_materializa
 }
 
 #[tokio::test]
-async fn legacy_append_receipt_retains_absent_ordinals() {
-    let home = TempDir::new().expect("temp dir");
-    let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-    let thread_id = ThreadId::new();
-    store
-        .create_thread(create_params(thread_id, ThreadHistoryMode::Legacy))
-        .await
-        .expect("create thread");
-    let receipt = store
-        .append_items(AppendThreadItemsParams {
-            thread_id,
-            items: vec![
-                RolloutItem::ResponseItem(ResponseItem::Other.into()),
-                legacy_user_message("legacy record"),
-            ],
-        })
-        .await
-        .expect("append legacy items")
-        .expect("canonical receipt");
-    let [
-        AppendThreadItemPosition::Filtered { byte_frontier },
-        AppendThreadItemPosition::Persisted(span),
-    ] = receipt.positions.as_slice()
-    else {
-        panic!("expected a filtered input and a persisted legacy record");
-    };
-    let path = store
-        .live_rollout_path(thread_id)
-        .await
-        .expect("rollout path");
-    let bytes = tokio::fs::read(path).await.expect("read rollout");
-    let record = record_at(&bytes, span);
-    assert_eq!(*byte_frontier, span.byte_start);
-    assert_eq!(span.ordinal, None);
-    assert_eq!(record.ordinal, None);
-    assert_eq!(receipt.frontier, span.byte_end);
-    assert_eq!(receipt.frontier, bytes.len() as u64);
-    assert!(
-        matches!(record.item, RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "legacy record")
-    );
-    store.shutdown_thread(thread_id).await.expect("shutdown");
-}
-
-#[tokio::test]
 async fn resumed_append_receipt_uses_reverted_source_rollout_id() {
     let home = TempDir::new().expect("temp dir");
     let config = test_config(home.path());
@@ -481,7 +430,7 @@ async fn resumed_append_receipt_uses_reverted_source_rollout_id() {
     let store = LocalThreadStore::new(config, Some(state_db.clone()));
     let thread_id = ThreadId::new();
     store
-        .create_thread(create_params(thread_id, ThreadHistoryMode::Paginated))
+        .create_thread(create_params(thread_id))
         .await
         .expect("create thread");
     store
@@ -597,12 +546,9 @@ async fn live_thread_forwards_writer_receipts_after_metadata_processing() {
     .expect("initialize state database");
     let store = Arc::new(LocalThreadStore::new(config, Some(state_db.clone())));
     let thread_id = ThreadId::new();
-    let live_thread = LiveThread::create(
-        store.clone(),
-        create_params(thread_id, ThreadHistoryMode::Legacy),
-    )
-    .await
-    .expect("create live thread");
+    let live_thread = LiveThread::create(store.clone(), create_params(thread_id))
+        .await
+        .expect("create live thread");
     let path = store
         .live_rollout_path(thread_id)
         .await
@@ -628,7 +574,7 @@ async fn live_thread_forwards_writer_receipts_after_metadata_processing() {
     let receipt = live_thread
         .append_items(&[
             RolloutItem::ResponseItem(ResponseItem::Other.into()),
-            legacy_user_message("observed append"),
+            super::test_support::user_message_item(thread_id, "observed append"),
             RolloutItem::ResponseItem(ResponseItem::Other.into()),
         ])
         .await
@@ -653,7 +599,7 @@ async fn live_thread_forwards_writer_receipts_after_metadata_processing() {
     assert_eq!(receipt.frontier, span.byte_end);
     assert!(receipt.frontier <= bytes.len() as u64);
     assert!(
-        matches!(record_at(&bytes, span).item, RolloutItem::EventMsg(EventMsg::UserMessage(event)) if event.message == "observed append")
+        matches!(record_at(&bytes, span).item, RolloutItem::EventMsg(EventMsg::ItemCompleted(event)) if matches!(&event.item, TurnItem::UserMessage(user) if user.as_legacy_user_message_event().message == "observed append"))
     );
     let metadata = state_db
         .get_thread(thread_id)
@@ -682,12 +628,9 @@ async fn live_thread_forwards_writer_receipts_after_metadata_processing() {
 async fn live_thread_in_memory_returns_no_canonical_receipt() {
     let store = Arc::new(InMemoryThreadStore::default());
     let thread_id = ThreadId::new();
-    let live_thread = LiveThread::create(
-        store.clone(),
-        create_params(thread_id, ThreadHistoryMode::Legacy),
-    )
-    .await
-    .expect("create live thread");
+    let live_thread = LiveThread::create(store.clone(), create_params(thread_id))
+        .await
+        .expect("create live thread");
     let before = store.calls().await;
     assert_eq!(
         live_thread.append_items(&[]).await.expect("empty append"),
@@ -696,7 +639,10 @@ async fn live_thread_in_memory_returns_no_canonical_receipt() {
     assert_eq!(store.calls().await, before);
     assert_eq!(
         live_thread
-            .append_items(&[legacy_user_message("in-memory append")])
+            .append_items(&[super::test_support::user_message_item(
+                thread_id,
+                "in-memory append"
+            )])
             .await
             .expect("append through live thread"),
         None
@@ -717,7 +663,7 @@ fn record_at(bytes: &[u8], span: &RolloutRecordSpan) -> codex_rollout::RolloutLi
     codex_rollout::parse_rollout_line_bytes(&bytes[start..end]).expect("decode record span")
 }
 
-fn create_params(thread_id: ThreadId, history_mode: ThreadHistoryMode) -> CreateThreadParams {
+fn create_params(thread_id: ThreadId) -> CreateThreadParams {
     CreateThreadParams {
         attached_thread: false,
         creator_user_id: None,
@@ -735,7 +681,6 @@ fn create_params(thread_id: ThreadId, history_mode: ThreadHistoryMode) -> Create
         selected_capability_roots: Vec::new(),
         multi_agent_version: None,
         agent_usage_hint_binding: AgentUsageHintBinding::Resolve,
-        history_mode,
         history_base: None,
         subagent_history_start_ordinal: None,
         initial_window_id: "window-1".to_string(),

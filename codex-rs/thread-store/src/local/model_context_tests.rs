@@ -15,7 +15,6 @@ use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SandboxPolicy;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnContextItem;
 use codex_protocol::protocol::TurnStartedEvent;
@@ -30,8 +29,9 @@ use uuid::Uuid;
 
 use super::*;
 use crate::ThreadStore;
+use crate::local::test_support::managed_branch;
 use crate::local::test_support::test_config;
-use crate::local::test_support::write_session_file_with_history_mode;
+use crate::local::test_support::write_session_file_with;
 
 #[tokio::test]
 async fn model_context_revision_invalidates_after_append_or_removal() {
@@ -552,9 +552,15 @@ fn write_paginated_rollout<const N: usize>(
     uuid: Uuid,
     items: [RolloutItem; N],
 ) -> PathBuf {
-    let path =
-        write_session_file_with_history_mode(home, timestamp, uuid, ThreadHistoryMode::Paginated)
-            .expect("write session file");
+    let path = write_session_file_with(
+        home,
+        managed_branch(home.join("sessions/2025/01/03"), uuid),
+        timestamp,
+        uuid,
+        "",
+        Some("test-provider"),
+    )
+    .expect("write session file");
     append_items(path.as_path(), items);
     path
 }
@@ -565,9 +571,7 @@ fn write_ordinaled_paginated_rollout<const N: usize>(
     uuid: Uuid,
     items: [RolloutItem; N],
 ) -> PathBuf {
-    let path =
-        write_session_file_with_history_mode(home, timestamp, uuid, ThreadHistoryMode::Paginated)
-            .expect("write session file");
+    let path = write_paginated_rollout(home, timestamp, uuid, []);
     let mut file = OpenOptions::new()
         .append(true)
         .open(path.as_path())
@@ -643,7 +647,7 @@ async fn assert_reverse_scan_matches_full_history(home: &Path, path: &Path) {
         .await
         .expect("scan model context")
         .items;
-    let full_items = read_thread::load_history_items(path)
+    let (full_items, _, _) = codex_rollout::RolloutRecorder::load_rollout_items(path)
         .await
         .expect("load full history");
 

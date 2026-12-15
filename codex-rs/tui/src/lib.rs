@@ -879,7 +879,6 @@ fn session_target_from_app_server_thread(
             path: thread.path,
             thread_id,
             cwd: Some(thread.cwd.to_path_buf()),
-            history_mode: Some(thread.history_mode),
         }),
         Err(err) => {
             warn!(

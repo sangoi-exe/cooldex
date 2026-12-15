@@ -38,7 +38,6 @@ use codex_protocol::protocol::SKILLS_INSTRUCTIONS_OPEN_TAG;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentActivityKind;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use codex_skills_extension::SkillsExtensionConfig;
@@ -1062,12 +1061,8 @@ async fn subagent_notification_is_included_without_wait() -> Result<()> {
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn spawned_child_receives_forked_parent_context(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn spawned_child_receives_forked_parent_context() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -1129,7 +1124,6 @@ async fn spawned_child_receives_forked_parent_context(
 
     let mut builder = test_codex()
         .with_model_info_override(INHERITED_MODEL, |model| model.comp_hash = None)
-        .with_history_mode(history_mode)
         .with_config(|config| {
             config
                 .features
@@ -1281,16 +1275,12 @@ enum GrandchildParentContext {
     Compacted,
 }
 
-#[test_case(GrandchildParentContext::FullHistory, ThreadHistoryMode::Legacy; "legacy full history")]
-#[test_case(GrandchildParentContext::NoHistory, ThreadHistoryMode::Legacy; "legacy no history")]
-#[test_case(GrandchildParentContext::FullHistory, ThreadHistoryMode::Paginated; "paginated full history")]
-#[test_case(GrandchildParentContext::NoHistory, ThreadHistoryMode::Paginated; "paginated no history")]
-#[test_case(GrandchildParentContext::Compacted, ThreadHistoryMode::Legacy; "legacy full history after compaction")]
-#[test_case(GrandchildParentContext::Compacted, ThreadHistoryMode::Paginated; "paginated full history after compaction")]
+#[test_case(GrandchildParentContext::FullHistory; "paginated full history")]
+#[test_case(GrandchildParentContext::NoHistory; "paginated no history")]
+#[test_case(GrandchildParentContext::Compacted; "paginated full history after compaction")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn grandchild_full_fork_preserves_context_baseline(
     parent_context: GrandchildParentContext,
-    history_mode: ThreadHistoryMode,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -1423,7 +1413,6 @@ async fn grandchild_full_fork_preserves_context_baseline(
         .mount(&server)
         .await;
     let test = test_codex()
-        .with_history_mode(history_mode)
         .with_config(move |config| {
             config
                 .features
@@ -1477,7 +1466,7 @@ async fn grandchild_full_fork_preserves_context_baseline(
         .with_context(|| {
             format!(
                 "timed out waiting for matching request from {agent_name} \
-                 (parent_context={parent_context:?}, history_mode={history_mode:?})"
+                 (parent_context={parent_context:?})"
             )
         })?;
         let thread_id = ThreadId::from_string(
@@ -1566,7 +1555,7 @@ async fn grandchild_full_fork_preserves_context_baseline(
                 format!(
                     "timed out waiting for {agent_name} (thread_id={thread_id}) to reach Completed \
                      (observed_status_after_timeout={observed_status:?}, \
-                     parent_context={parent_context:?}, history_mode={history_mode:?}, \
+                     parent_context={parent_context:?}, \
                      {request_sequence})"
                 )
             });
@@ -1616,7 +1605,7 @@ async fn grandchild_full_fork_preserves_context_baseline(
     };
     assert_eq!(
         context_counts, expected_context_counts,
-        "context ownership should match {parent_context:?} in {history_mode:?} mode"
+        "context ownership should match {parent_context:?}"
     );
     if matches!(parent_context, GrandchildParentContext::FullHistory) {
         let parent_input = root_request.input();
@@ -1813,9 +1802,6 @@ async fn spawned_full_history_v2_child_inherits_parent_model_identity_and_contex
         config.multi_agent_v2.subagent_instructions =
             Some(Arc::from(CONFIGURED_CHILD_INSTRUCTIONS));
     });
-    if world_state_identity {
-        builder = builder.with_history_mode(ThreadHistoryMode::Paginated);
-    }
     if matches!(selection, FullHistoryV2ModelSelection::CurrentTimeReminders) {
         #[derive(Default)]
         struct FailFirstClockRead(std::sync::atomic::AtomicBool);
@@ -2695,12 +2681,12 @@ async fn spawned_multi_agent_v2_child_inherits_parent_developer_context() -> Res
 }
 
 // Merge-safety anchor: a recognized V2-unmarked child model inherits collaboration from its V2 parent; explicit identity changes use fresh no-history children.
-#[test_case(None, None, Some(ReasoningEffort::Ultra), Some("medium"), false, ThreadHistoryMode::Legacy, (true, false); "encrypted")]
-#[test_case(None, None, Some(ReasoningEffort::Ultra), Some("medium"), true, ThreadHistoryMode::Paginated, (true, false); "plaintext")]
-#[test_case(Some("gpt-5.6-luna"), None, Some(ReasoningEffort::Ultra), Some("medium"), false, ThreadHistoryMode::Legacy, (false, true); "luna encrypted leaf")]
-#[test_case(Some("gpt-5.5"), Some(ReasoningEffort::High), Some(ReasoningEffort::Ultra), Some("high"), false, ThreadHistoryMode::Paginated, (true, false); "unspecified gpt 5.5 inherits v2")]
-#[test_case(None, None, Some(ReasoningEffort::Persistent), Some("disabled"), false, ThreadHistoryMode::Paginated, (true, false); "inherited persistent effort")]
-#[test_case(None, None, None, None, false, ThreadHistoryMode::Legacy, (true, false); "unknown model without effort default")]
+#[test_case(None, None, Some(ReasoningEffort::Ultra), Some("medium"), false, (true, false); "encrypted")]
+#[test_case(None, None, Some(ReasoningEffort::Ultra), Some("medium"), true, (true, false); "plaintext")]
+#[test_case(Some("gpt-5.6-luna"), None, Some(ReasoningEffort::Ultra), Some("medium"), false, (false, true); "luna encrypted leaf")]
+#[test_case(Some("gpt-5.5"), Some(ReasoningEffort::High), Some(ReasoningEffort::Ultra), Some("high"), false, (true, false); "unspecified gpt 5.5 inherits v2")]
+#[test_case(None, None, Some(ReasoningEffort::Persistent), Some("disabled"), false, (true, false); "inherited persistent effort")]
+#[test_case(None, None, None, None, false, (true, false); "unknown model without effort default")]
 #[tokio::test]
 async fn multi_agent_v2_spawn_sends_agent_message_to_child(
     model: Option<&str>,
@@ -2708,7 +2694,6 @@ async fn multi_agent_v2_spawn_sends_agent_message_to_child(
     parent_reasoning_effort: Option<ReasoningEffort>,
     expected_reasoning_effort: Option<&str>,
     plaintext: bool,
-    history_mode: ThreadHistoryMode,
     expected_tools: (bool, bool),
 ) -> Result<()> {
     let (expects_collaboration_tools, child_uses_lite) = expected_tools;
@@ -2790,7 +2775,6 @@ async fn multi_agent_v2_spawn_sends_agent_message_to_child(
         "koffing"
     };
     let mut builder = test_codex()
-        .with_history_mode(history_mode)
         .with_model(parent_model)
         .with_config(move |config| {
             config.model_reasoning_effort = parent_reasoning_effort;
@@ -3043,24 +3027,16 @@ enum CompletionScenario {
 }
 
 #[test_case(
-    CompletionScenario::Completed,
-    ThreadHistoryMode::Paginated;
+    CompletionScenario::Completed;
     "completed_paginated"
 )]
 #[test_case(
-    CompletionScenario::Completed,
-    ThreadHistoryMode::Legacy;
-    "completed_legacy"
-)]
-#[test_case(
-    CompletionScenario::TerminalError,
-    ThreadHistoryMode::Paginated;
+    CompletionScenario::TerminalError;
     "terminal_error"
 )]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn plaintext_multi_agent_v2_completion_sends_agent_message(
     scenario: CompletionScenario,
-    history_mode: ThreadHistoryMode,
 ) -> Result<()> {
     let server = start_mock_server().await;
     let spawn_args = serde_json::to_string(&json!({
@@ -3188,7 +3164,6 @@ async fn plaintext_multi_agent_v2_completion_sends_agent_message(
             config.model_provider.stream_max_retries = Some(0);
             config.model_provider.supports_websockets = false;
         })
-        .with_history_mode(history_mode)
         .build(&server)
         .await?;
 
@@ -4065,7 +4040,6 @@ async fn failed_spawn_edge_leaves_no_child_history(fork_context: bool) -> Result
         .with_home(home)
         .with_thread_store(store)
         .with_agent_graph_store(graph.clone())
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_config(|config| {
             config
                 .features

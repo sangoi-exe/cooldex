@@ -102,7 +102,7 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
         let make_thread = |id: ThreadId, name: &str, status: ThreadStatus| -> Result<Thread> {
             Ok(serde_json::from_value(json!({
                 "id": id.to_string(), "sessionId": id.to_string(), "preview": name, "name": name,
-                "ephemeral": false, "modelProvider": "test-provider", "createdAt": 1,
+                "ephemeral": false, "historyMode": "paginated", "modelProvider": "test-provider", "createdAt": 1,
                 "updatedAt": chrono::Utc::now().timestamp() - 120, "status": status,
                 "cwd": app.config.cwd, "cliVersion": "0.0.0", "source": "cli", "turns": []
             }))?)
@@ -232,7 +232,15 @@ async fn reconnect_daemon_command_center_after_socket_replacement_without_a_conv
                         }
                         "thread/loaded/list" => Some(json!({"result": {"data": [selected, added], "nextCursor": null}})),
                         "thread/list" => Some(json!({"result": {"data": [], "nextCursor": null}})),
-                        "thread/turns/list" => Some(json!({"result": {"data": [], "nextCursor": null}})),
+                        "thread/turns/list" => {
+                            let current = request.params.as_ref().unwrap()["threadId"].as_str();
+                            let turns = if changed_child_permissions && previous_thread.is_some_and(|id| current == Some(id.to_string().as_str())) {
+                                let status = if server_available.load(std::sync::atomic::Ordering::SeqCst) { TurnStatus::InProgress } else { TurnStatus::Completed };
+                                vec![test_turn("saved", status, Vec::new())]
+                            } else { Vec::new() };
+                            Some(json!({"result": {"data": turns, "nextCursor": null, "backwardsCursor": null}}))
+                        }
+                        "thread/items/list" => Some(json!({"result": {"data": [], "nextCursor": null, "backwardsCursor": null}})),
                         "thread/goal/get" => Some(json!({"result": {"goal": null}})),
                         "thread/read" if request.params.as_ref().unwrap()["threadId"] == child.to_string() => Some(json!({"result": {"thread": child_thread}})),
                         "thread/read" if previous_thread.is_some_and(|id| request.params.as_ref().unwrap()["threadId"] == id.to_string()) => Some(if changed_child_permissions && child_opened {

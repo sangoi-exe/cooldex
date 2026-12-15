@@ -3294,7 +3294,7 @@ async fn current_account_history_refills_list_and_search() -> Result<()> {
     );
     let mut ids = Vec::new();
     for _ in 0..6 {
-        ids.push(app_test_support::create_fake_paginated_rollout(
+        ids.push(app_test_support::create_fake_rollout(
             home.path(),
             &stamp,
             &timestamp,

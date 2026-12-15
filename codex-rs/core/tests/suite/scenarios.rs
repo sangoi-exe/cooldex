@@ -30,7 +30,6 @@ use codex_config::skill_config_rules_from_stack;
 use codex_config::types::McpServerConfig;
 use codex_context_fragments::AnsweredQuestion;
 use codex_context_fragments::ContextualUserFragment;
-use codex_core::ForkSnapshot;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInput;
 use codex_core::TurnInputRequest;
@@ -3432,11 +3431,7 @@ async fn prediction_fork_preserves_context_above_compaction_threshold() -> Resul
     options.thread_extension_init.insert(AutoCompactionDisabled);
     let child = test
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
-            options,
-            test.codex.rollout_path().expect("parent rollout path"),
-        )
+        .fork_prepared_thread(options, test.prepare_latest_fork().await?)
         .await?;
     child.thread.restore_thread_settings(settings).await?;
     test.codex = child.thread;

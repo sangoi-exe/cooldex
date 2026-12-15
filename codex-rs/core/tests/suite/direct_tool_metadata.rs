@@ -1,7 +1,6 @@
 //! Direct-call metadata coverage, including malformed calls and metadata budgets.
 
 use anyhow::Result;
-use codex_core::ForkSnapshot;
 use codex_core::StartThreadOptions;
 use codex_core::TurnInputRequest;
 use codex_core::TurnStartOptions;
@@ -872,10 +871,9 @@ async fn direct_metadata_limit_respects_provider_support(
     }
     let forked = test
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
+        .fork_prepared_thread(
             StartThreadOptions::new(test.config.clone()),
-            rollout_path.clone(),
+            test.prepare_latest_fork().await?,
         )
         .await?;
     wait_for_mcp_server(&forked.thread, CODEX_APPS_MCP_SERVER_NAME).await?;

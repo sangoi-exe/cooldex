@@ -388,28 +388,22 @@ async fn daemon_startup(command: &str) -> Result<()> {
         } else {
             args.extend([command.into(), "--strict-config".into()]);
             if command == "resume" {
-                let thread_id = "00000000-0000-0000-0000-000000000001";
-                let sessions = home.path().join("sessions/2025/01/05");
-                fs::create_dir_all(&sessions)?;
-                let metadata = serde_json::json!({
-                    "timestamp": "2025-01-05T12:00:00Z",
-                    "type": "session_meta",
-                    "payload": {
-                        "session_id": thread_id, "id": thread_id,
-                        "timestamp": "2025-01-05T12:00:00Z", "cwd": workspace_path,
-                        "originator": "codex", "cli_version": "0.0.0",
-                        "source": "cli", "model_provider": "openai"
-                    }
-                });
-                let message = serde_json::json!({
-                    "timestamp": "2025-01-05T12:00:00Z",
-                    "type": "event_msg",
-                    "payload": {"type": "user_message", "message": "Saved resume session", "kind": "plain"}
-                });
-                fs::write(
-                    sessions.join(format!("rollout-2025-01-05T12-00-00-{thread_id}.jsonl")),
-                    format!("{metadata}\n{message}\n"),
+                // Merge-safety anchor: the picker needs a paginated turn in the trusted launch workspace.
+                let filename_ts = "2025-01-05T12-00-00";
+                let thread_id = app_test_support::create_fake_rollout(
+                    home.path(),
+                    filename_ts,
+                    "2025-01-05T12:00:00Z",
+                    "Saved resume session",
+                    Some("openai"),
+                    /*git_info*/ None,
                 )?;
+                let path = app_test_support::rollout_path(home.path(), filename_ts, &thread_id);
+                let rollout = fs::read_to_string(&path)?;
+                let (header, history) = rollout.split_once('\n').context("missing saved turn")?;
+                let mut metadata: serde_json::Value = serde_json::from_str(header)?;
+                metadata["payload"]["cwd"] = serde_json::json!(workspace_path);
+                fs::write(path, format!("{metadata}\n{history}"))?;
                 steps.push_back(("Savedresumesession", b"\r"));
             } else {
                 steps.push_back(("Nosessionsyet", b"\x1b"));

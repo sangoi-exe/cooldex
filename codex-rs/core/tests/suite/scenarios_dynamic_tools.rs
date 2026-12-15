@@ -211,7 +211,6 @@ async fn dynamic_tools_resume_override_stays_local_after_compaction() -> Result<
             .start_thread(StartThreadOptions {
                 initial_history,
                 dynamic_tools,
-                history_mode: Some(codex_protocol::protocol::ThreadHistoryMode::Legacy),
                 ..test.start_thread_options().await
             })
             .await

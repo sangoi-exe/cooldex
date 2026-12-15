@@ -2,7 +2,6 @@
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
-use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_rollout;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use codex_app_server_protocol::RequestId;
@@ -41,7 +40,7 @@ async fn saved_attached_thread_upgrade_restart_and_delete(recovery: Recovery) ->
     let home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(home.path())?;
     // Both parents were persisted before this app-server (and its SQLite migration) starts.
-    let parent = create_fake_paginated_rollout(
+    let parent = create_fake_rollout(
         home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -49,7 +48,7 @@ async fn saved_attached_thread_upgrade_restart_and_delete(recovery: Recovery) ->
         Some("mock_provider"),
         /*git_info*/ None,
     )?;
-    let other = create_fake_paginated_rollout(
+    let other = create_fake_rollout(
         home.path(),
         "2025-01-06T12-00-00",
         "2025-01-06T12:00:00Z",
@@ -302,11 +301,6 @@ async fn saved_attached_thread_rejects_conflicting_fork_and_discovery_filters() 
         .build_initialized()
         .await?;
     for (method, params, message) in [
-        (
-            "thread/fork",
-            json!({"threadId": parent, "attachToSource": true}),
-            "attachToSource requires a paginated parent",
-        ),
         (
             "thread/fork",
             json!({"threadId": parent, "attachToSource": true, "ephemeral": true}),

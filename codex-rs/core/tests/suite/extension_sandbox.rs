@@ -38,7 +38,6 @@ use codex_protocol::permissions::NetworkSandboxPolicy;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::request_permissions::PermissionGrantScope;
 use codex_protocol::request_permissions::RequestPermissionProfile;
@@ -125,7 +124,6 @@ async fn generated_image_ui_item_is_file_backed_in_rollout() -> Result<()> {
         .with_auth(auth)
         .with_extensions(extensions)
         .with_image_store(image_store.clone())
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_model_info_override("gpt-5.4", |model_info| {
             model_info.use_responses_lite = true;
             model_info.input_modalities = vec![InputModality::Text, InputModality::Image];

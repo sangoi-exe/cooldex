@@ -454,7 +454,6 @@ async fn start_listener(
                         &conversation,
                         watch_registration,
                         thread_settings_baseline,
-                        config_snapshot.history_mode,
                     );
                     let Some(listener_command_tx) = state.listener_command_tx() else {
                         tracing::warn!(
@@ -1164,7 +1163,7 @@ pub(super) async fn handle_pending_thread_resume_request(
     mut pending: crate::thread_state::PendingThreadResumeRequest,
     source_frontier: Option<Option<RolloutBytePosition>>,
 ) {
-    let mut prepared_window = if pending.history_window.is_some() {
+    let prepared_window = if pending.history_window.is_some() {
         let Some(frontier) = source_frontier else {
             outgoing
                 .send_error(
@@ -1262,21 +1261,11 @@ pub(super) async fn handle_pending_thread_resume_request(
     let request_id = pending.request_id;
     let connection_id = request_id.connection_id;
     let mut thread = pending.thread_summary;
-    let mut legacy_turns = prepared_window
-        .as_mut()
-        .and_then(|prepared| prepared.legacy_turns.take());
     if pending.include_turns {
-        if let Some(turns) = pending.paginated_turns.take() {
-            thread.turns = turns;
-        } else if let Some(turns) = legacy_turns.as_ref() {
-            thread.turns = turns.clone();
-        } else {
-            populate_thread_turns_from_history(
-                &mut thread,
-                &pending.history_items,
-                /*active_turn*/ None,
-            );
-        }
+        thread.turns = pending
+            .paginated_turns
+            .take()
+            .unwrap_or_else(|| build_turns_from_rollout_items(&pending.history_items));
         if let Some(active_turn) = active_turn.as_ref() {
             merge_turn_history_with_active_turn(&mut thread.turns, active_turn.clone());
         }
@@ -1312,23 +1301,13 @@ pub(super) async fn handle_pending_thread_resume_request(
         );
         Some(page)
     } else if let Some(params) = pending.initial_turns_page.as_ref() {
-        let result = if let Some(turns) = legacy_turns.take() {
-            super::thread_processor::build_thread_resume_initial_turns_page_from_turns(
-                turns,
-                thread.status.clone(),
-                has_live_in_progress_turn,
-                active_turn,
-                params,
-            )
-        } else {
-            super::thread_processor::build_thread_resume_initial_turns_page(
-                &pending.history_items,
-                thread.status.clone(),
-                has_live_in_progress_turn,
-                active_turn,
-                params,
-            )
-        };
+        let result = super::thread_processor::build_thread_resume_initial_turns_page(
+            &pending.history_items,
+            thread.status.clone(),
+            has_live_in_progress_turn,
+            active_turn,
+            params,
+        );
         match result {
             Ok(page) => Some(page),
             Err(error) => {
@@ -1515,18 +1494,6 @@ pub(super) async fn send_thread_goal_snapshot_notification(
             );
         }
     }
-}
-
-pub(crate) fn populate_thread_turns_from_history(
-    thread: &mut Thread,
-    items: &[RolloutItem],
-    active_turn: Option<&Turn>,
-) {
-    let mut turns = build_legacy_api_turns_from_rollout_items(items);
-    if let Some(active_turn) = active_turn {
-        merge_turn_history_with_active_turn(&mut turns, active_turn.clone());
-    }
-    thread.turns = turns;
 }
 
 pub(super) async fn resolve_pending_server_request(

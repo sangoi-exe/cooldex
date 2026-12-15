@@ -54,7 +54,6 @@ use codex_config::ResidencyRequirement as CoreResidencyRequirement;
 use codex_config::SandboxModeRequirement as CoreSandboxModeRequirement;
 use codex_core::ThreadManager;
 use codex_core::config::ConfigBuildError;
-use codex_features::BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE;
 use codex_features::Feature;
 // Merge-safety anchor: runtime-enableable keys are shared with the global-config catalog without changing app-server policy.
 use codex_features::SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT;
@@ -343,18 +342,6 @@ impl ConfigRequestProcessor {
             return Ok(ExperimentalFeatureEnablementSetResponse { enablement });
         }
 
-        // Most runtime features are read later from config. Background migration is a one-shot
-        // process-scoped task, so start it when runtime enablement first changes it to on.
-        let feature = Feature::BackgroundPaginatedRolloutMigration;
-        let should_start_background_rollout_migration = enablement
-            .get(BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE)
-            .is_some_and(|enabled| *enabled)
-            && !self
-                .load_latest_config(/*fallback_cwd*/ None)
-                .await?
-                .features
-                .enabled(feature);
-
         self.config_manager
             .extend_runtime_feature_enablement(
                 enablement
@@ -367,9 +354,6 @@ impl ConfigRequestProcessor {
         self.thread_manager.set_api_key_model_discovery_enabled(
             config.features.enabled(Feature::ApiKeyModelDiscovery),
         );
-        if should_start_background_rollout_migration && config.features.enabled(feature) {
-            self.thread_manager.start_background_rollout_migration();
-        }
 
         Ok(ExperimentalFeatureEnablementSetResponse { enablement })
     }

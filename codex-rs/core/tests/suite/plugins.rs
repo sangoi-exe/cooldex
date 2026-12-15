@@ -433,9 +433,13 @@ async fn shared_analytics_client_preserves_session_products() -> Result<()> {
             config.analytics_enabled = Some(false);
             let resumed = session
                 .thread_manager
-                .resume_legacy_thread_from_rollout(
+                .resume_thread_with_history(
                     config,
-                    session.codex.rollout_path().expect("rollout path"),
+                    core_test_support::test_codex::load_resume_history(
+                        session.thread_store.as_ref(),
+                        session.codex.rollout_path().expect("rollout path"),
+                    )
+                    .await?,
                     session.thread_manager.auth_manager(),
                     /*parent_trace*/ None,
                     ClientMcpExtensions::default(),

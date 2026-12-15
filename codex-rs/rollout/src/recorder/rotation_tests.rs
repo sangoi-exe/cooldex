@@ -53,8 +53,7 @@ async fn only_installed_checkpoints_rotate_and_resume_at_global_positions() -> s
     )
     .with_session_id(session)
     .with_family_day(chrono::NaiveDate::from_ymd_opt(2024, 2, 29).unwrap())
-    .with_rollout_id(branch)
-    .with_history_mode(ThreadHistoryMode::Paginated);
+    .with_rollout_id(branch);
     let recorder = RolloutRecorder::new(&config, params).await?;
     let anchor = recorder.rollout_path().to_path_buf();
     let dir = home

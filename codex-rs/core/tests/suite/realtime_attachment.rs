@@ -11,7 +11,6 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::RealtimeConversationVersion;
 use codex_protocol::protocol::RealtimeOutputModality;
 use codex_protocol::protocol::RealtimeSidebandTransport;
-use codex_protocol::protocol::ThreadHistoryMode;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::start_mock_server;
 use core_test_support::test_codex::TestCodex;
@@ -52,7 +51,6 @@ async fn initiated_sideband_delegates_without_callback() -> Result<()> {
     )
     .await;
     let test = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_model_info_override("gpt-5.5", |model| model.use_responses_lite = false)
         .with_config(|config| config.base_instructions = Some(String::new()))
         .build_with_auto_env(&api)
@@ -433,7 +431,6 @@ pub(super) async fn attachment_replacement_scenario() -> Result<Vec<ResponsesReq
     )
     .await;
     let mut builder = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_model_info_override("gpt-5.5", |model| {
             model.use_responses_lite = false;
         })

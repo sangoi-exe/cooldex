@@ -42,7 +42,6 @@ fn records_bounded_spawn_phase_metrics() {
         Some(&SpawnAgentForkMode::FullHistory),
         MultiAgentVersion::V2,
         SpawnMeasurements {
-            history_mode: ThreadHistoryMode::Paginated,
             residency_reservation: Some(Duration::from_millis(11)),
             fork_context: Some(Duration::from_millis(13)),
             child_create: Duration::from_millis(17),

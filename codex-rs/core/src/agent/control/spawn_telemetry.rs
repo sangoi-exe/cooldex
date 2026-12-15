@@ -6,11 +6,9 @@
 use crate::agent::types::SpawnAgentForkMode;
 use codex_otel::SessionTelemetry;
 use codex_protocol::protocol::MultiAgentVersion;
-use codex_protocol::protocol::ThreadHistoryMode;
 use std::time::Duration;
 
 pub(super) struct SpawnMeasurements {
-    pub(super) history_mode: ThreadHistoryMode,
     pub(super) residency_reservation: Option<Duration>,
     pub(super) fork_context: Option<Duration>,
     pub(super) child_create: Duration,
@@ -29,23 +27,13 @@ pub(super) fn record_spawn_success(
         None => "none",
         Some(SpawnAgentForkMode::FullHistory) => "all",
     };
-    let history_mode = match measurements.history_mode {
-        ThreadHistoryMode::Legacy => "legacy",
-        ThreadHistoryMode::Paginated => "paginated",
-    };
     let multi_agent_version = match multi_agent_version {
         MultiAgentVersion::Disabled => "disabled",
         MultiAgentVersion::V1 => "v1",
         MultiAgentVersion::V2 => "v2",
     };
     let record_phase = |phase, duration| {
-        telemetry.record_multi_agent_spawn_phase(
-            phase,
-            duration,
-            fork_mode,
-            history_mode,
-            multi_agent_version,
-        );
+        telemetry.record_multi_agent_spawn_phase(phase, duration, fork_mode, multi_agent_version);
     };
     if let Some(duration) = measurements.residency_reservation {
         record_phase("residency_reservation", duration);

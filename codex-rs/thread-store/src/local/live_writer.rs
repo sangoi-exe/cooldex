@@ -4,7 +4,6 @@ use std::sync::Arc;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::SessionMeta;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_rollout::RolloutConfig;
 use codex_rollout::RolloutItem;
@@ -23,7 +22,6 @@ use crate::ResumeThreadParams;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 use crate::store::AppendKind;
-use crate::types::canonical_history_mode_from_rollout_items;
 
 const ROLLOUT_SIZE_BYTES_METRIC: &str = "codex.rollout.size_bytes";
 
@@ -58,7 +56,6 @@ pub(super) async fn create_thread(
         None
     };
     let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
-    let history_mode = params.history_mode;
     store.ensure_live_recorder_absent(thread_id).await?;
     let writer_lock = store.acquire_writer_lock(thread_id)?;
     let recorder = create_thread::create_thread(store, params, writer_lock.clone()).await?;
@@ -72,7 +69,7 @@ pub(super) async fn create_thread(
         }
     }
     store
-        .insert_live_recorder(thread_id, recorder, thread_id, history_mode, writer_lock)
+        .insert_live_recorder(thread_id, recorder, thread_id, writer_lock)
         .await
 }
 
@@ -145,7 +142,6 @@ pub(super) async fn resume_thread(
                 .items,
         ),
     };
-    let history_mode = canonical_history_mode_from_rollout_items(&history);
     let config = RolloutConfig {
         codex_home: store.config.codex_home.clone(),
         sqlite: store.config.sqlite.clone(),
@@ -153,11 +149,7 @@ pub(super) async fn resume_thread(
         model_provider_id: params.metadata.model_provider.clone(),
         generate_memories: matches!(params.metadata.memory_mode, ThreadMemoryMode::Enabled),
     };
-    let rollout_id = super::thread_rollout_resolver::rollout_id_from_path_or_legacy_thread_id(
-        rollout_path.as_path(),
-        params.thread_id,
-        history_mode,
-    )?;
+    let rollout_id = super::required_rollout_id(&rollout_path)?;
     let recorder = RolloutRecorder::new_with_writer_lock(
         &config,
         RolloutRecorderParams::resume(rollout_path),
@@ -168,13 +160,7 @@ pub(super) async fn resume_thread(
         message: format!("failed to resume local thread recorder: {err}"),
     })?;
     store
-        .insert_live_recorder(
-            params.thread_id,
-            recorder,
-            rollout_id,
-            history_mode,
-            writer_lock,
-        )
+        .insert_live_recorder(params.thread_id, recorder, rollout_id, writer_lock)
         .await?;
     Ok(history)
 }
@@ -221,21 +207,17 @@ pub(super) async fn shutdown_thread(
 ) -> ThreadStoreResult<()> {
     let mut pending_metadata = store.pending_thread_metadata.lock(thread_id).await;
     let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
-    let (recorder, rollout_id, history_mode) = live_writer_parts(store, thread_id).await?;
+    let (recorder, rollout_id) = live_writer_parts(store, thread_id).await?;
     let rollout_path = recorder.rollout_path().to_path_buf();
-    if matches!(history_mode, ThreadHistoryMode::Legacy) {
-        recorder.shutdown().await.map_err(thread_store_io_error)?;
-    } else {
-        recorder.shutdown().await.map_err(thread_store_io_error)?;
-        if let Err(err) = super::thread_history_materialization::materialize_to_sqlite(
-            store,
-            rollout_id,
-            rollout_path.as_path(),
-        )
-        .await
-        {
-            warn!("failed to project durable rollout during shutdown for {thread_id}: {err}");
-        }
+    recorder.shutdown().await.map_err(thread_store_io_error)?;
+    if let Err(err) = super::thread_history_materialization::materialize_to_sqlite(
+        store,
+        rollout_id,
+        rollout_path.as_path(),
+    )
+    .await
+    {
+        warn!("failed to project durable rollout during shutdown for {thread_id}: {err}");
     }
     sync_materialized_rollout_path(store, thread_id, rollout_path.as_path()).await?;
     if let Some(metrics) = codex_otel::global()
@@ -399,12 +381,12 @@ enum RolloutWriteOp {
 pub(super) async fn live_writer_parts(
     store: &LocalThreadStore,
     thread_id: ThreadId,
-) -> ThreadStoreResult<(RolloutRecorder, ThreadId, ThreadHistoryMode)> {
+) -> ThreadStoreResult<(RolloutRecorder, ThreadId)> {
     let live_recorders = store.live_recorders.lock().await;
     let entry = live_recorders
         .get(&thread_id)
         .ok_or(ThreadStoreError::ThreadNotFound { thread_id })?;
-    Ok((entry.recorder.clone(), entry.rollout_id, entry.history_mode))
+    Ok((entry.recorder.clone(), entry.rollout_id))
 }
 
 /// Uses the writer's creation record only until its rollout has been materialized.
@@ -412,7 +394,7 @@ pub(super) async fn unpersisted_session_meta(
     store: &LocalThreadStore,
     thread_id: ThreadId,
 ) -> Option<(PathBuf, SessionMeta)> {
-    let (recorder, _, _) = live_writer_parts(store, thread_id).await.ok()?;
+    let (recorder, _) = live_writer_parts(store, thread_id).await.ok()?;
     // Materialized reads should not queue behind unrelated transcript writes.
     if codex_rollout::existing_rollout_path(recorder.rollout_path())
         .await
@@ -434,7 +416,7 @@ async fn write_and_project(
     // shutdown/discard/delete removes it. Keep the lookup defensive so late writes fail after
     // teardown.
     let _live_writer_guard = store.live_writer_locks.lock(thread_id).await;
-    let (recorder, rollout_id, history_mode) = live_writer_parts(store, thread_id).await?;
+    let (recorder, rollout_id) = live_writer_parts(store, thread_id).await?;
     let sync_rollout_path = matches!(&write_op, RolloutWriteOp::Persist | RolloutWriteOp::Flush);
     // Merge-safety anchor: the native acknowledgment orders filtered inputs around the actual persisted spans, including prior queued writes.
     let (receipt, should_project) = match write_op {
@@ -442,7 +424,7 @@ async fn write_and_project(
             let mut persisted_items = Vec::with_capacity(items.len());
             let mut persisted_inputs = Vec::with_capacity(items.len());
             for item in items {
-                let persisted = match persisted_rollout_item(&item, history_mode) {
+                let persisted = match persisted_rollout_item(&item) {
                     Some(Cow::Borrowed(_)) => Some(item),
                     Some(Cow::Owned(item)) => Some(item),
                     None => None,
@@ -500,7 +482,7 @@ async fn write_and_project(
             (None, true)
         }
     };
-    if !matches!(history_mode, ThreadHistoryMode::Legacy) && should_project {
+    if should_project {
         let rollout_path = recorder.rollout_path();
         // SQLite is a rebuildable view. The flush barrier must win before projection starts so it
         // can lag JSONL after failure, but can never get ahead of canonical history.

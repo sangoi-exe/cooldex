@@ -1,7 +1,7 @@
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
-use app_test_support::create_fake_paginated_rollout;
+use app_test_support::create_fake_rollout;
 use app_test_support::create_fake_rollout_with_text_elements;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::rollout_path;
@@ -69,7 +69,6 @@ use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::items::UserMessageItem;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::MessagePhase;
-use codex_protocol::protocol::AgentMessageEvent;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::SessionSource as ProtocolSessionSource;
@@ -95,7 +94,6 @@ use core_test_support::responses;
 use pretty_assertions::assert_eq;
 use serde_json::Value;
 use serde_json::json;
-use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 use tempfile::TempDir;
@@ -236,7 +234,7 @@ async fn thread_read_can_include_turns() -> Result<()> {
     }
     assert_eq!(thread.status, ThreadStatus::NotLoaded);
     assert!(
-        !mcp.pending_notification_methods()
+        mcp.pending_notification_methods()
             .contains(&"deprecationNotice".to_string())
     );
 
@@ -244,12 +242,8 @@ async fn thread_read_can_include_turns() -> Result<()> {
 }
 
 /// Preserves a file-backed image and causal root across completion and a cold history read.
-#[test_case::test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case::test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test]
-async fn thread_read_preserves_file_id_and_root_from_completed_turn(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn thread_read_preserves_file_id_and_root_from_completed_turn() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
@@ -261,7 +255,7 @@ async fn thread_read_preserves_file_id_and_root_from_completed_turn(
     let start_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             model: Some("mock-model".to_string()),
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;
@@ -359,7 +353,7 @@ async fn paginated_stored_thread_routes_projected_turns() -> Result<()> {
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -455,14 +449,11 @@ async fn paginated_stored_thread_routes_projected_turns() -> Result<()> {
         mcp.read_stream_until_response_message(RequestId::Integer(turns_list_id)),
     )
     .await??;
-    assert_eq!(
-        to_response::<ThreadTurnsListResponse>(turns_list_resp)?,
-        ThreadTurnsListResponse {
-            data: Vec::new(),
-            next_cursor: None,
-            backwards_cursor: None,
-        }
-    );
+    let page = to_response::<ThreadTurnsListResponse>(turns_list_resp)?;
+    assert_eq!(turn_user_texts(&page.data), vec!["Saved user message"]);
+    assert_eq!(page.data.len(), 1);
+    assert_eq!(page.next_cursor, None);
+    assert!(page.backwards_cursor.is_some());
 
     Ok(())
 }
@@ -484,8 +475,8 @@ async fn thread_turns_list_can_page_backward_and_forward() -> Result<()> {
         /*git_info*/ None,
     )?;
     let rollout_path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
-    append_user_message(rollout_path.as_path(), "2025-01-05T12:01:00Z", "second")?;
-    append_user_message(rollout_path.as_path(), "2025-01-05T12:02:00Z", "third")?;
+    append_user_message(&rollout_path, &conversation_id, "second").await?;
+    append_user_message(&rollout_path, &conversation_id, "third").await?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -531,7 +522,7 @@ async fn thread_turns_list_can_page_backward_and_forward() -> Result<()> {
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     assert_eq!(turn_user_texts(&data), vec!["first"]);
 
-    append_user_message(rollout_path.as_path(), "2025-01-05T12:03:00Z", "fourth")?;
+    append_user_message(&rollout_path, &conversation_id, "fourth").await?;
 
     let read_id = mcp
         .send_thread_turns_list_request(ThreadTurnsListParams {
@@ -567,8 +558,7 @@ async fn thread_turns_list_supports_requested_items_view() -> Result<()> {
         /*git_info*/ None,
     )?;
     let rollout_path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
-    append_agent_message(rollout_path.as_path(), "2025-01-05T12:01:00Z", "draft")?;
-    append_agent_message(rollout_path.as_path(), "2025-01-05T12:02:00Z", "final")?;
+    insert_agent_replies(&rollout_path, &conversation_id).await?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -658,7 +648,6 @@ async fn thread_search_occurrences_reads_paginated_projection() -> Result<()> {
             // Merge-safety anchor: these test-created threads model fresh persistence and retain
             // the explicit Resolve binding rather than legacy metadata absence.
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),
@@ -1251,7 +1240,7 @@ async fn cold_resume_pages_inherited_history_when_active_ancestor_is_short() -> 
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
     let filename_ts = "2025-01-05T12-00-00";
-    let parent_id = create_fake_paginated_rollout(
+    let parent_id = create_fake_rollout(
         codex_home.path(),
         filename_ts,
         "2025-01-05T12:00:00Z",
@@ -1361,8 +1350,8 @@ async fn thread_resume_initial_turns_page_matches_requested_turns_list_page() ->
         /*git_info*/ None,
     )?;
     let rollout_path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
-    append_user_message(rollout_path.as_path(), "2025-01-05T12:01:00Z", "second")?;
-    append_user_message(rollout_path.as_path(), "2025-01-05T12:02:00Z", "third")?;
+    append_user_message(&rollout_path, &conversation_id, "second").await?;
+    append_user_message(&rollout_path, &conversation_id, "third").await?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -1415,7 +1404,7 @@ async fn thread_resume_initial_turns_page_matches_requested_turns_list_page() ->
 }
 
 #[tokio::test]
-async fn thread_turns_list_rejects_cursor_when_anchor_turn_is_rolled_back() -> Result<()> {
+async fn thread_turns_list_rejects_cursor_from_another_thread() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
@@ -1430,9 +1419,14 @@ async fn thread_turns_list_rejects_cursor_when_anchor_turn_is_rolled_back() -> R
         Some("mock_provider"),
         /*git_info*/ None,
     )?;
-    let rollout_path = rollout_path(codex_home.path(), filename_ts, &conversation_id);
-    append_user_message(rollout_path.as_path(), "2025-01-05T12:01:00Z", "second")?;
-    append_user_message(rollout_path.as_path(), "2025-01-05T12:02:00Z", "third")?;
+    let other_id = create_fake_rollout(
+        codex_home.path(),
+        filename_ts,
+        "2025-01-05T12:00:00Z",
+        "other thread",
+        Some("mock_provider"),
+        /*git_info*/ None,
+    )?;
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -1442,7 +1436,7 @@ async fn thread_turns_list_rejects_cursor_when_anchor_turn_is_rolled_back() -> R
 
     let read_id = mcp
         .send_thread_turns_list_request(ThreadTurnsListParams {
-            thread_id: conversation_id.clone(),
+            thread_id: conversation_id,
             cursor: None,
             limit: Some(2),
             sort_direction: Some(SortDirection::Desc),
@@ -1455,16 +1449,10 @@ async fn thread_turns_list_rejects_cursor_when_anchor_turn_is_rolled_back() -> R
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     let backwards_cursor = backwards_cursor.expect("expected backwardsCursor for newest turn");
 
-    append_thread_rollback(
-        rollout_path.as_path(),
-        "2025-01-05T12:03:00Z",
-        /*num_turns*/ 1,
-    )?;
-
     let read_id = mcp
         .send_thread_turns_list_request(ThreadTurnsListParams {
-            thread_id: conversation_id,
-            cursor: Some(backwards_cursor),
+            thread_id: other_id,
+            cursor: Some(backwards_cursor.clone()),
             limit: Some(10),
             sort_direction: Some(SortDirection::Asc),
             items_view: None,
@@ -1477,9 +1465,10 @@ async fn thread_turns_list_rejects_cursor_when_anchor_turn_is_rolled_back() -> R
     )
     .await??;
 
+    assert_eq!(read_err.error.code, -32600);
     assert_eq!(
         read_err.error.message,
-        "invalid cursor: anchor turn is no longer present"
+        format!("invalid cursor: {backwards_cursor}")
     );
 
     Ok(())
@@ -1579,7 +1568,7 @@ async fn paginated_thread_name_set_is_reflected_in_read_list_and_metadata_resume
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -1751,7 +1740,6 @@ async fn thread_read_include_turns_rejects_unmaterialized_loaded_thread() -> Res
     let start_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             model: Some("mock-model".to_string()),
-            history_mode: Some(ThreadHistoryMode::Legacy),
             ..Default::default()
         })
         .await?;
@@ -1841,7 +1829,7 @@ async fn thread_turns_list_rejects_unmaterialized_loaded_thread() -> Result<()> 
 }
 
 #[tokio::test]
-async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items() -> Result<()> {
+async fn paginated_history_lists_and_full_reads_use_projected_turns_and_items() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
@@ -1875,7 +1863,6 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),
@@ -2031,17 +2018,17 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(read_id)).await??;
     assert_eq!(unloaded_thread.turns, expected_full_turns);
 
-    let legacy_resume_id = mcp
+    let full_resume_id = mcp
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: thread_id.to_string(),
             ..Default::default()
         })
         .await?;
     let ThreadResumeResponse {
-        thread: legacy_thread,
+        thread: full_thread,
         ..
-    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(legacy_resume_id)).await??;
-    assert_eq!(legacy_thread.turns, expected_full_turns);
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(full_resume_id)).await??;
+    assert_eq!(full_thread.turns, expected_full_turns);
 
     let initial_page_resume_id = mcp
         .send_thread_resume_request(ThreadResumeParams {
@@ -2441,7 +2428,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
             thread_id: thread_id.to_string(),
             client_user_message_id: None,
             input: vec![UserInput::Text {
-                text: "continue after legacy resume".to_string(),
+                text: "continue after full resume".to_string(),
                 text_elements: Vec::new(),
             }],
             ..Default::default()
@@ -2468,7 +2455,7 @@ async fn paginated_history_lists_and_legacy_reads_use_projected_turns_and_items(
     assert_eq!(&loaded_thread.turns[..2], expected_full_turns);
     assert_eq!(
         turn_user_texts(&loaded_thread.turns),
-        vec!["continue after legacy resume"]
+        vec!["continue after full resume"]
     );
 
     Ok(())
@@ -2617,58 +2604,63 @@ async fn thread_read_preserves_model_not_found_after_failed_turn() -> Result<()>
     Ok(())
 }
 
-fn append_user_message(path: &Path, timestamp: &str, text: &str) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    writeln!(
-        file,
-        "{}",
-        json!({
-            "timestamp": timestamp,
-            "type":"event_msg",
-            "payload": {
-                "type":"user_message",
-                "message": text,
-                "text_elements": [],
-                "local_images": []
-            }
-        })
-    )
-}
-
-fn append_agent_message(path: &Path, timestamp: &str, text: &str) -> anyhow::Result<()> {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    writeln!(
-        file,
-        "{}",
-        json!({
-            "timestamp": timestamp,
-            "type": "event_msg",
-            "payload": serde_json::to_value(EventMsg::AgentMessage(AgentMessageEvent {
-                message: text.to_string(),
-                phase: None,
-                memory_citation: None,
-                delivery: None,
-                questions: None,
-            }))?,
-        })
-    )?;
+// Merge-safety anchor: only ordinalized turn and completed-item records feed projected pages.
+async fn append_user_message(path: &Path, thread_id: &str, text: &str) -> Result<()> {
+    let turn_id = Uuid::now_v7().to_string();
+    for item in [
+        paginated_turn_started(&turn_id),
+        paginated_completed_item(
+            codex_protocol::ThreadId::from_string(thread_id)?,
+            &turn_id,
+            CoreTurnItem::UserMessage(UserMessageItem {
+                id: Uuid::now_v7().to_string(),
+                client_id: None,
+                content: vec![codex_protocol::user_input::UserInput::Text {
+                    text: text.to_string(),
+                    text_elements: Vec::new(),
+                }],
+            }),
+        ),
+        paginated_turn_completed(&turn_id),
+    ] {
+        codex_rollout::append_rollout_item_to_path(path, &item).await?;
+    }
     Ok(())
 }
 
-fn append_thread_rollback(path: &Path, timestamp: &str, num_turns: u32) -> std::io::Result<()> {
-    let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
-    writeln!(
-        file,
-        "{}",
-        json!({
-            "timestamp": timestamp,
-            "type":"event_msg",
-            "payload": {
-                "type":"thread_rolled_back",
-                "num_turns": num_turns
-            }
-        })
-    )
+async fn insert_agent_replies(path: &Path, thread_id: &str) -> Result<()> {
+    let contents = std::fs::read_to_string(path)?;
+    let (prefix, last) = contents
+        .trim_end()
+        .rsplit_once('\n')
+        .expect("completed turn");
+    let completion = codex_rollout::parse_rollout_line(last)?.item;
+    let RolloutItem::EventMsg(EventMsg::TurnComplete(event)) = &completion else {
+        panic!("expected the fixture to end with turn completion");
+    };
+    std::fs::write(path, format!("{prefix}\n"))?;
+    for (text, phase) in [
+        ("draft", MessagePhase::Commentary),
+        ("final", MessagePhase::FinalAnswer),
+    ] {
+        let item = paginated_completed_item(
+            codex_protocol::ThreadId::from_string(thread_id)?,
+            &event.turn_id,
+            CoreTurnItem::AgentMessage(AgentMessageItem {
+                id: Uuid::now_v7().to_string(),
+                content: vec![AgentMessageContent::Text {
+                    text: text.to_string(),
+                }],
+                phase: Some(phase),
+                memory_citation: None,
+                delivery: None,
+                questions: None,
+            }),
+        );
+        codex_rollout::append_rollout_item_to_path(path, &item).await?;
+    }
+    codex_rollout::append_rollout_item_to_path(path, &completion).await?;
+    Ok(())
 }
 
 async fn read_single_turn_items_view(
@@ -2850,7 +2842,6 @@ async fn seed_pathless_store_thread(
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: Default::default(),
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),

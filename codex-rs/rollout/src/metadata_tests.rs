@@ -4,10 +4,6 @@ use super::*;
 use crate::CompactedItem;
 use crate::RolloutItem;
 use crate::RolloutLine;
-use chrono::DateTime;
-use chrono::NaiveDateTime;
-use chrono::Timelike;
-use chrono::Utc;
 use codex_history::PostCompactRecoveryAppliedItem;
 use codex_history::PostCompactRecoveryPayloadKind;
 use codex_protocol::SanitizedGitUrl;
@@ -19,7 +15,6 @@ use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_state::BackfillStatus;
-use codex_state::ThreadMetadataBuilder;
 use codex_utils_absolute_path::test_support::PathExt;
 use pretty_assertions::assert_eq;
 use std::fs::File;
@@ -210,7 +205,7 @@ async fn extract_metadata_from_rollout_rejects_unknown_history_mode() {
         .join(format!("rollout-2026-01-27T12-34-56-{uuid}.jsonl"));
     let mut rollout_line = serde_json::to_value(RolloutLine {
         timestamp: "2026-01-27T12:34:56Z".to_string(),
-        ordinal: None,
+        ordinal: Some(0),
         item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
             meta: SessionMeta {
                 session_id: id.into(),
@@ -270,7 +265,7 @@ async fn extract_metadata_from_rollout_returns_latest_memory_mode() {
         dynamic_tools: None,
         selected_capability_roots: Vec::new(),
         memory_mode: None,
-        history_mode: Default::default(),
+        history_mode: ThreadHistoryMode::Paginated,
         history_base: None,
         subagent_history_start_ordinal: None,
         multi_agent_version: None,
@@ -285,7 +280,7 @@ async fn extract_metadata_from_rollout_returns_latest_memory_mode() {
     let lines = vec![
         RolloutLine {
             timestamp: "2026-01-27T12:34:56Z".to_string(),
-            ordinal: None,
+            ordinal: Some(0),
             item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
                 meta: session_meta,
                 git: None,
@@ -293,7 +288,7 @@ async fn extract_metadata_from_rollout_returns_latest_memory_mode() {
         },
         RolloutLine {
             timestamp: "2026-01-27T12:35:00Z".to_string(),
-            ordinal: None,
+            ordinal: Some(1),
             item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
                 meta: polluted_meta,
                 git: None,
@@ -318,7 +313,7 @@ async fn extract_metadata_from_rollout_returns_latest_memory_mode() {
 }
 
 #[test]
-fn builder_from_items_falls_back_to_filename() {
+fn builder_from_items_requires_valid_birth_metadata_even_with_canonical_filename() {
     let dir = tempdir().expect("tempdir");
     let uuid = Uuid::new_v4();
     let path = dir
@@ -340,20 +335,19 @@ fn builder_from_items_falls_back_to_filename() {
         resume_metadata: None,
     }))];
 
-    let builder = builder_from_items(items.as_slice(), path.as_path()).expect("builder");
-    let naive = NaiveDateTime::parse_from_str("2026-01-27T12-34-56", "%Y-%m-%dT%H-%M-%S")
-        .expect("timestamp");
-    let created_at = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
-        .with_nanosecond(0)
-        .expect("nanosecond");
-    let expected = ThreadMetadataBuilder::new(
-        ThreadId::from_string(&uuid.to_string()).expect("thread id"),
-        path,
-        created_at,
-        SessionSource::default(),
+    assert!(builder_from_items(&items, &path).is_none());
+    let header = |timestamp: &str| {
+        RolloutItem::SessionMeta(Box::new(SessionMetaLine {
+            meta: SessionMeta {
+                timestamp: timestamp.to_string(),
+                ..SessionMeta::default()
+            },
+            git: None,
+        }))
+    };
+    assert!(
+        builder_from_items(&[header("invalid"), header("2026-01-27T12:34:56Z")], &path).is_none()
     );
-
-    assert_eq!(builder, expected);
 }
 
 // Merge-safety anchor: PostCompactRecoveryApplied remains canonical persisted history but does
@@ -373,7 +367,7 @@ fn post_compact_recovery_current_projections_ignore_internal_metadata() {
     });
 
     assert!(
-        crate::policy::persisted_rollout_item(&item, ThreadHistoryMode::Paginated).is_some(),
+        crate::policy::persisted_rollout_item(&item).is_some(),
         "the application proof must remain canonical persisted history"
     );
     assert_eq!(
@@ -382,20 +376,8 @@ fn post_compact_recovery_current_projections_ignore_internal_metadata() {
         "internal recovery metadata must not satisfy a model-context cutoff"
     );
 
-    let builder = builder_from_items(std::slice::from_ref(&item), path.as_path()).expect("builder");
-    let naive = NaiveDateTime::parse_from_str("2026-01-27T12-34-56", "%Y-%m-%dT%H-%M-%S")
-        .expect("timestamp");
-    let created_at = DateTime::<Utc>::from_naive_utc_and_offset(naive, Utc)
-        .with_nanosecond(0)
-        .expect("nanosecond");
-    let expected = ThreadMetadataBuilder::new(
-        ThreadId::from_string(&uuid.to_string()).expect("thread id"),
-        path,
-        created_at,
-        SessionSource::default(),
-    );
-    assert_eq!(
-        builder, expected,
+    assert!(
+        builder_from_items(std::slice::from_ref(&item), &path).is_none(),
         "internal recovery metadata must not become thread metadata"
     );
 }
@@ -592,7 +574,6 @@ async fn backfill_sessions_preserves_existing_paginated_memory_mode() {
         thread_uuid,
         codex_home.clone(),
         /*git*/ None,
-        ThreadHistoryMode::Paginated,
     );
     let rollout_path = codex_home.join(format!(
         "sessions/2026/01/27/rollout-2026-01-27T12-34-56-{thread_uuid}.jsonl"
@@ -652,7 +633,6 @@ async fn backfill_sessions_normalizes_cwd_before_upsert() {
         thread_uuid,
         session_cwd.clone(),
         /*git*/ None,
-        ThreadHistoryMode::Legacy,
     );
 
     let runtime = codex_state::StateRuntime::init(
@@ -697,7 +677,6 @@ fn write_rollout_in_sessions(
         thread_uuid,
         codex_home.to_path_buf(),
         git,
-        ThreadHistoryMode::Legacy,
     )
 }
 
@@ -708,7 +687,6 @@ fn write_rollout_in_sessions_with_cwd(
     thread_uuid: Uuid,
     cwd: PathBuf,
     git: Option<GitInfo>,
-    history_mode: ThreadHistoryMode,
 ) -> PathBuf {
     let id = ThreadId::from_string(&thread_uuid.to_string()).expect("thread id");
     let sessions_dir = codex_home.join(format!(
@@ -741,7 +719,7 @@ fn write_rollout_in_sessions_with_cwd(
         dynamic_tools: None,
         selected_capability_roots: Vec::new(),
         memory_mode: None,
-        history_mode,
+        history_mode: ThreadHistoryMode::Paginated,
         history_base: None,
         subagent_history_start_ordinal: None,
         multi_agent_version: None,
@@ -754,7 +732,7 @@ fn write_rollout_in_sessions_with_cwd(
     };
     let rollout_line = RolloutLine {
         timestamp: event_ts.to_string(),
-        ordinal: None,
+        ordinal: Some(0),
         item: RolloutItem::SessionMeta(Box::new(session_meta_line)),
     };
     let json = serde_json::to_string(&rollout_line).expect("serialize rollout");

@@ -15,7 +15,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::AppendThreadItemsParams;
 use codex_thread_store::AppendThreadItemsResult;
 use codex_thread_store::ArchiveThreadParams;
@@ -74,10 +73,6 @@ macro_rules! delegate_store_methods {
 impl ThreadStore for GatedChildMetadataStore {
     fn as_any(&self) -> &dyn Any {
         self
-    }
-
-    fn default_history_mode(&self) -> ThreadHistoryMode {
-        self.inner.default_history_mode()
     }
 
     delegate_store_methods! {

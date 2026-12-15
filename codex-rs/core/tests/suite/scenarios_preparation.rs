@@ -2,10 +2,8 @@
 
 use super::*;
 use codex_protocol::error::CodexErrorDetails;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::turn_input::AnnotatedResponseItem;
 use pretty_assertions::assert_eq;
-use test_case::test_case;
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn raw_injection_rejects_uploaded_audio_before_modifying_history() -> Result<()> {
@@ -65,21 +63,14 @@ async fn raw_injection_rejects_uploaded_audio_before_modifying_history() -> Resu
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prepared_context_reaches_first_request_and_survives_follow_up(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn prepared_context_reaches_first_request_and_survives_follow_up() -> Result<()> {
     const PREPARED_CONTEXT: &str = "Prepared project context: the launch owner is Mira.";
 
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
-    let test = test_codex()
-        .with_history_mode(history_mode)
-        .build_with_auto_env(&server)
-        .await?;
+    let test = test_codex().build_with_auto_env(&server).await?;
     let mock = mount_sse_sequence(
         &server,
         vec![

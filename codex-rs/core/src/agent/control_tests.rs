@@ -321,7 +321,6 @@ impl AgentControlHarness {
         let new_thread = self
             .manager
             .start_thread(StartThreadOptions {
-                history_mode: Some(ThreadHistoryMode::Paginated),
                 environments: Some(Vec::new()),
                 ..StartThreadOptions::new(self.config.clone())
             })
@@ -2487,7 +2486,6 @@ enabled = false
     let root = harness
         .manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Paginated),
             client_mcp_extensions: client_mcp_extensions.clone(),
             user_instructions: Some(LoadedUserInstructions {
                 instructions: Some(Instructions {
@@ -2737,7 +2735,6 @@ enabled = false
         )
         .await
         .expect("child metadata should be readable");
-    assert_eq!(stored_child.history_mode, ThreadHistoryMode::Paginated);
     if matches!(
         expectation,
         V2ReloadExpectation::MissingSettingsSnapshot
@@ -3747,7 +3744,6 @@ async fn cold_resume_with_thread_instructions_preserves_lazy_v2_child_inheritanc
     let parent = harness
         .manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
             thread_instructions_provider: Some(Arc::new(TestThreadInstructionsProvider {
                 text: "initial thread instructions".into(),
                 shared,
@@ -4389,7 +4385,6 @@ async fn spawn_agent_disabled_plugins_follow_parent_unless_overridden(
     let parent = harness
         .manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Paginated),
             environments: Some(Vec::new()),
             disabled_plugin_ids: Some(vec!["parent-plugin".to_string()]),
             ..StartThreadOptions::new(harness.config.clone())
@@ -4454,7 +4449,6 @@ async fn spawn_agent_fork_from_paginated_parent_uses_model_context_prefix(
     let parent = harness
         .manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Paginated),
             environments: Some(Vec::new()),
             client_mcp_extensions: client_mcp_extensions.clone(),
             ..StartThreadOptions::new(harness.config.clone())
@@ -4680,7 +4674,6 @@ async fn spawn_agent_without_fork_from_paginated_parent_stays_fresh_and_paginate
     let parent = harness
         .manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Paginated),
             environments: Some(Vec::new()),
             dynamic_tools: dynamic_tools.clone(),
             ..StartThreadOptions::new(harness.config.clone())
@@ -4760,13 +4753,10 @@ async fn spawn_agent_without_fork_from_paginated_parent_stays_fresh_and_paginate
         .expect("parent shutdown should submit");
 }
 
-#[test_case::test_case(ThreadHistoryMode::Legacy, false; "legacy_creation_catalog")]
-#[test_case::test_case(ThreadHistoryMode::Legacy, true; "legacy_clear_with_foreign_catalog")]
-#[test_case::test_case(ThreadHistoryMode::Paginated, false; "paginated_creation_catalog")]
-#[test_case::test_case(ThreadHistoryMode::Paginated, true; "paginated_clear_with_foreign_catalog")]
+#[test_case::test_case(false; "creation_catalog")]
+#[test_case::test_case(true; "clear_with_foreign_catalog")]
 #[tokio::test]
 async fn full_history_fork_captures_parent_catalog_before_removing_parent_metadata(
-    history_mode: ThreadHistoryMode,
     clear_parent_catalog: bool,
 ) {
     use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
@@ -4793,7 +4783,6 @@ async fn full_history_fork_captures_parent_catalog_before_removing_parent_metada
     let parent = harness
         .manager
         .start_thread(StartThreadOptions {
-            history_mode: Some(history_mode),
             environments: Some(Vec::new()),
             dynamic_tools: parent_tools.clone(),
             ..StartThreadOptions::new(harness.config.clone())
@@ -5170,10 +5159,7 @@ async fn spawn_agent_can_fork_parent_thread_history_with_sanitized_items() {
         Some("Child subagent guidance.".to_string());
     let new_thread = harness
         .manager
-        .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
-            ..StartThreadOptions::new(parent_config.clone())
-        })
+        .start_thread(StartThreadOptions::new(parent_config.clone()))
         .await
         .expect("start parent thread");
     let parent_thread_id = new_thread.thread_id;
@@ -5359,10 +5345,6 @@ async fn spawn_agent_can_fork_parent_thread_history_with_sanitized_items() {
         .await
         .expect("child thread should be registered");
     assert_ne!(child_thread_id, parent_thread_id);
-    assert_eq!(
-        child_thread.config_snapshot().await.history_mode,
-        ThreadHistoryMode::Legacy
-    );
     let history = child_thread.session.clone_history().await;
     let history_items = history.raw_items().cloned().collect::<Vec<_>>();
     let assistant_position = |history: &crate::context_manager::ContextManager| {
@@ -6419,12 +6401,9 @@ async fn resume_and_cold_fork_restore_mcp_attribution_in_constructed_requests(
     let harness = AgentControlHarness::new().await;
     let source = harness
         .manager
-        .start_thread(StartThreadOptions {
-            history_mode: Some(ThreadHistoryMode::Legacy),
-            ..StartThreadOptions::new(harness.config.clone())
-        })
+        .start_thread(StartThreadOptions::new(harness.config.clone()))
         .await
-        .expect("start legacy source");
+        .expect("start source");
     let source_thread_id = source.thread_id;
     let source_thread = source.thread;
     let turn_context = source_thread.session.new_default_turn().await;
@@ -6485,20 +6464,23 @@ async fn resume_and_cold_fork_restore_mcp_attribution_in_constructed_requests(
     );
     drop(source_thread);
 
+    let history = codex_rollout::RolloutRecorder::get_rollout_history(&rollout_path)
+        .await
+        .expect("read source history");
     let forked = harness
         .manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::Interrupted,
             StartThreadOptions::new(harness.config.clone()),
-            rollout_path.clone(),
+            history.clone(),
         )
         .await
         .expect("fork unloaded source thread");
     let resumed = harness
         .manager
-        .resume_legacy_thread_from_rollout(
+        .resume_thread_with_history(
             harness.config.clone(),
-            rollout_path,
+            history,
             AuthManager::from_auth_for_testing(CodexAuth::from_api_key("dummy")),
             /*parent_trace*/ None,
             ClientMcpExtensions::default(),
@@ -7720,10 +7702,6 @@ async fn resume_agent_from_paginated_rollout_loads_model_context(disabled_plugin
         .get_thread(child_thread_id)
         .await
         .expect("child thread should exist");
-    assert_eq!(
-        child_thread.config_snapshot().await.history_mode,
-        ThreadHistoryMode::Paginated
-    );
     persist_thread_for_tree_resume(&child_thread, "persist before resume").await;
     let _ = harness
         .control

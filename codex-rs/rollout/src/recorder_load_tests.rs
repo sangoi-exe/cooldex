@@ -19,7 +19,7 @@ fn append_record(contents: &mut String, record: &str, terminator: &str) -> (u64,
 }
 
 #[tokio::test]
-async fn positioned_legacy_admission_and_prefix_match_native_replay() -> anyhow::Result<()> {
+async fn positioned_admission_and_prefix_match_native_replay() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let thread_id = ThreadId::new();
     let timestamp = "2025-01-03T12:00:00Z";
@@ -30,7 +30,9 @@ async fn positioned_legacy_admission_and_prefix_match_native_replay() -> anyhow:
     let metadata = json!({
         "timestamp": timestamp,
         "type": "session_meta",
+        "ordinal": 0,
         "payload": {
+            "history_mode": "paginated",
             "id": thread_id,
             "timestamp": timestamp,
             "cwd": ".",
@@ -44,6 +46,7 @@ async fn positioned_legacy_admission_and_prefix_match_native_replay() -> anyhow:
     let ghost = json!({
         "timestamp": timestamp,
         "type": "response_item",
+        "ordinal": 1,
         "payload": {"type": "ghost_snapshot", "ghost_commit": {"id": "deadbeef"}}
     });
     append_record(&mut contents, &ghost.to_string(), "\n");
@@ -64,10 +67,12 @@ async fn positioned_legacy_admission_and_prefix_match_native_replay() -> anyhow:
     let foreign_meta = json!({
         "timestamp": timestamp,
         "type": "session_meta",
+        "ordinal": 9,
         "payload": {"history_mode": "future"}
     });
     append_record(&mut contents, &foreign_meta.to_string(), "\n");
     let message = json!({
+        "ordinal": 10,
         "timestamp": timestamp,
         "type": "response_item",
         "payload": {
@@ -79,7 +84,7 @@ async fn positioned_legacy_admission_and_prefix_match_native_replay() -> anyhow:
     let message_span = append_record(&mut contents, &message.to_string(), "");
 
     for compressed in [false, true] {
-        let path = home.path().join(format!("legacy-{compressed}.jsonl"));
+        let path = home.path().join(format!("replay-{compressed}.jsonl"));
         if compressed {
             fs::write(
                 compression::compressed_rollout_path(&path),
@@ -105,7 +110,7 @@ async fn positioned_legacy_admission_and_prefix_match_native_replay() -> anyhow:
                 &RolloutRecordSpan {
                     byte_start: metadata_span.0,
                     byte_end: metadata_span.1,
-                    ordinal: None
+                    ordinal: Some(0)
                 },
                 &RolloutRecordSpan {
                     byte_start: compacted_span.0,
@@ -115,7 +120,7 @@ async fn positioned_legacy_admission_and_prefix_match_native_replay() -> anyhow:
                 &RolloutRecordSpan {
                     byte_start: message_span.0,
                     byte_end: message_span.1,
-                    ordinal: None
+                    ordinal: Some(10)
                 },
             ]
         );
@@ -142,6 +147,50 @@ async fn positioned_legacy_admission_and_prefix_match_native_replay() -> anyhow:
                     .map(|(_, item)| item)
                     .collect::<Vec<_>>()
             )?
+        );
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn copied_metadata_cannot_replace_an_invalid_birth() -> anyhow::Result<()> {
+    let home = TempDir::new()?;
+    let path = home.path().join("rollout.jsonl");
+    let copied = json!({
+        "timestamp": "t", "ordinal": 1, "type": "session_meta",
+        "payload": {
+            "id": ThreadId::new(), "timestamp": "t", "cwd": ".", "originator": "test",
+            "cli_version": "test", "source": "cli", "history_mode": "paginated"
+        }
+    });
+    let mut birth = copied.clone();
+    birth["ordinal"] = json!(0);
+    birth["payload"]["id"] = json!(ThreadId::new());
+    let mut missing = birth.clone();
+    missing["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("history_mode");
+    let mut legacy = birth.clone();
+    legacy["payload"]["history_mode"] = json!("legacy");
+    let mut unknown = birth.clone();
+    unknown["payload"]["history_mode"] = json!("future");
+    let mut malformed = birth;
+    malformed["payload"]["id"] = json!("not-a-thread-id");
+    for invalid in [missing, legacy, unknown, malformed] {
+        let bytes = format!("{invalid}\n{copied}\n");
+        fs::write(&path, &bytes)?;
+        assert!(
+            super::super::open_rollout_for_append(&path, None)
+                .await
+                .is_err()
+        );
+        assert_eq!(fs::read_to_string(&path)?, bytes);
+        assert!(RolloutRecorder::load_rollout_items(&path).await.is_err());
+        assert!(
+            RolloutRecorder::load_rollout_items_with_positions(&path, None)
+                .await
+                .is_err()
         );
     }
     Ok(())

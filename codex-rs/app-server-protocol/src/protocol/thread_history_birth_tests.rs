@@ -87,7 +87,7 @@ fn positioned_rollout_completion_keeps_begin_birth_and_unpositioned_input_stays_
 }
 
 #[test]
-fn legacy_policy_retains_source_identity_when_only_completion_is_persisted() {
+fn paginated_policy_retains_source_identity_when_only_completion_is_persisted() {
     let records = [
         (
             RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
@@ -126,29 +126,37 @@ fn legacy_policy_retains_source_identity_when_only_completion_is_persisted() {
             birth(20),
         ),
         (
-            RolloutItem::EventMsg(EventMsg::WebSearchEnd(WebSearchEndEvent {
-                call_id: "search".into(),
-                query: "finished".into(),
-                action: CoreWebSearchAction::Search {
-                    query: Some("finished".into()),
-                    queries: None,
-                },
-                results: None,
+            RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+                thread_id: ThreadId::default(),
+                turn_id: "turn".into(),
+                content_token_count: None,
+                started_at_ms: Some(10),
+                completed_at_ms: 30,
+                item: CoreTurnItem::WebSearch(codex_protocol::items::WebSearchItem {
+                    id: "search".into(),
+                    query: "finished".into(),
+                    action: CoreWebSearchAction::Search {
+                        query: Some("finished".into()),
+                        queries: None,
+                    },
+                    results: None,
+                }),
             })),
             birth(30),
         ),
     ];
-    let mode = ThreadHistoryMode::Legacy;
-    assert!(codex_rollout::persisted_rollout_item(&records[1].0, mode).is_none());
-    assert!(codex_rollout::persisted_rollout_item(&records[3].0, mode).is_some());
+    assert!(codex_rollout::persisted_rollout_item(&records[1].0).is_none());
+    assert!(codex_rollout::persisted_rollout_item(&records[3].0).is_some());
 
     let mut live = ThreadHistoryBuilder::new();
     let mut persisted = ThreadHistoryBuilder::new();
     for (record, origin) in &records {
         if let RolloutItem::EventMsg(event) = record {
-            live.handle_event_for_history_mode(event, mode, *origin);
+            live.handle_live_paginated_event(
+                event, *origin, /*evict_superseded_agent_text*/ true,
+            );
         }
-        if let Some(admitted) = codex_rollout::persisted_rollout_item(record, mode) {
+        if let Some(admitted) = codex_rollout::persisted_rollout_item(record) {
             persisted.handle_rollout_item(admitted.as_ref(), *origin);
         }
     }
@@ -156,7 +164,9 @@ fn legacy_policy_retains_source_identity_when_only_completion_is_persisted() {
     let persisted = persisted.finish_with_births().pop().unwrap();
     assert_eq!(live.turn.id, persisted.turn.id);
     assert_eq!(live.turn.items[0].id(), "search");
-    assert_eq!(live.turn.items[0].id(), persisted.turn.items[0].id());
+    assert_eq!(live.turn.items, persisted.turn.items);
+    assert_eq!(persisted.turn.items[0].started_at_ms, Some(10));
+    assert_eq!(persisted.turn.items[0].completed_at_ms, Some(30));
     assert_eq!(live.item_provenance, [source(birth(10))]);
     assert_eq!(persisted.item_provenance, [source(birth(30))]);
     let checkpoint_end = 25;
@@ -399,8 +409,8 @@ fn hook_prompt_provenance_follows_optional_source_id() {
         (idless, generated(birth(7)), None),
     ] {
         let record = RolloutItem::ResponseItem(message.into());
-        let admitted = codex_rollout::persisted_rollout_item(&record, ThreadHistoryMode::Legacy)
-            .expect("hook prompt is admitted");
+        let admitted =
+            codex_rollout::persisted_rollout_item(&record).expect("hook prompt is admitted");
         let mut builder = ThreadHistoryBuilder::new();
         builder.handle_rollout_item(admitted.as_ref(), birth(7));
         let snapshot = builder.active_turn_snapshot_with_births().unwrap();
@@ -408,6 +418,29 @@ fn hook_prompt_provenance_follows_optional_source_id() {
         let id = snapshot.turn.items[0].id();
         if let Some(expected_id) = expected_id {
             assert_eq!(id, expected_id);
+            let mut canonical_first = ThreadHistoryBuilder::new();
+            let turn_id = canonical_first.ensure_turn().id.clone();
+            canonical_first.handle_rollout_item(
+                &RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+                    content_token_count: None,
+                    thread_id: ThreadId::default(),
+                    turn_id,
+                    item: CoreTurnItem::HookPrompt(codex_protocol::items::HookPromptItem {
+                        id: expected_id,
+                        fragments: vec![CoreHookPromptFragment::from_single_hook(
+                            "Retry with tests.",
+                            "hook-run-1",
+                        )],
+                    }),
+                    started_at_ms: Some(5),
+                    completed_at_ms: 6,
+                })),
+                birth(6),
+            );
+            canonical_first.handle_rollout_item(admitted.as_ref(), birth(7));
+            let replay = canonical_first.active_turn_snapshot_with_births().unwrap();
+            assert_eq!(replay.item_provenance, [source(birth(6))]);
+            assert_eq!(replay.turn.items[0].completed_at_ms, Some(6));
         } else {
             assert!(Uuid::parse_str(id).is_ok());
         }
@@ -440,50 +473,53 @@ fn streaming_reasoning_updates_payload_without_replacing_birth() {
 
 #[test]
 fn paginated_text_eviction_and_correction_leave_slot_births_intact() {
-    let mut builder = ThreadHistoryBuilder::new();
-    let turn_id = builder.ensure_turn().id.clone();
-    for (id, text, offset) in [
-        ("a", "old", 1),
-        ("b", "draft", 2),
-        ("b", "corrected", 3),
-        ("c", "latest", 4),
-    ] {
-        builder.handle_live_paginated_event(
-            &EventMsg::ItemCompleted(ItemCompletedEvent {
-                content_token_count: None,
-                thread_id: ThreadId::default(),
-                turn_id: turn_id.clone(),
-                item: CoreTurnItem::AgentMessage(codex_protocol::items::AgentMessageItem {
-                    id: id.into(),
-                    content: vec![codex_protocol::items::AgentMessageContent::Text {
-                        text: text.into(),
-                    }],
-                    phase: None,
-                    memory_citation: None,
-                    delivery: None,
-                    questions: None,
+    for (evict_superseded_agent_text, first_text) in [(false, "old"), (true, "")] {
+        let mut builder = ThreadHistoryBuilder::new();
+        let turn_id = builder.ensure_turn().id.clone();
+        for (id, text, offset) in [
+            ("a", "old", 1),
+            ("b", "draft", 2),
+            ("b", "corrected", 3),
+            ("c", "latest", 4),
+        ] {
+            builder.handle_live_paginated_event(
+                &EventMsg::ItemCompleted(ItemCompletedEvent {
+                    content_token_count: None,
+                    thread_id: ThreadId::default(),
+                    turn_id: turn_id.clone(),
+                    item: CoreTurnItem::AgentMessage(codex_protocol::items::AgentMessageItem {
+                        id: id.into(),
+                        content: vec![codex_protocol::items::AgentMessageContent::Text {
+                            text: text.into(),
+                        }],
+                        phase: None,
+                        memory_citation: None,
+                        delivery: None,
+                        questions: None,
+                    }),
+                    started_at_ms: None,
+                    completed_at_ms: 1,
                 }),
-                started_at_ms: None,
-                completed_at_ms: 1,
-            }),
-            birth(offset),
+                birth(offset),
+                evict_superseded_agent_text,
+            );
+        }
+        let snapshot = builder.active_turn_snapshot_with_births().unwrap();
+        assert_eq!(
+            snapshot.item_provenance,
+            [source(birth(1)), source(birth(2)), source(birth(4))]
         );
+        let texts: Vec<_> = snapshot
+            .turn
+            .items
+            .iter()
+            .map(|item| match &item.payload {
+                ThreadItemPayload::AgentMessage { text, .. } => text.as_str(),
+                _ => panic!("expected assistant item"),
+            })
+            .collect();
+        assert_eq!(texts, [first_text, "corrected", "latest"]);
     }
-    let snapshot = builder.active_turn_snapshot_with_births().unwrap();
-    assert_eq!(
-        snapshot.item_provenance,
-        [source(birth(1)), source(birth(2)), source(birth(4))]
-    );
-    let texts: Vec<_> = snapshot
-        .turn
-        .items
-        .iter()
-        .map(|item| match &item.payload {
-            ThreadItemPayload::AgentMessage { text, .. } => text.as_str(),
-            _ => panic!("expected assistant item"),
-        })
-        .collect();
-    assert_eq!(texts, ["", "corrected", "latest"]);
 }
 
 #[test]

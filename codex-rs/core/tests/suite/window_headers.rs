@@ -65,10 +65,10 @@ async fn window_id_advances_after_compact_persists_on_resume_and_resets_on_fork(
 
     let forked = resumed
         .thread_manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             /*snapshot*/ 0usize,
             codex_core::StartThreadOptions::new(resumed.config.clone()),
-            rollout_path,
+            resumed.copied_history(rollout_path).await?,
         )
         .await?;
     submit_user_turn(&forked.thread, "after fork").await?;

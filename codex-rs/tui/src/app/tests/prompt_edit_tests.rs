@@ -95,7 +95,7 @@ pub(super) async fn create_prompt_edit_rollout(
     late_reasoning_after: Option<&str>,
 ) -> Result<(ThreadId, PathBuf)> {
     let filename_ts = "2025-01-05T12-00-00";
-    let id = app_test_support::create_fake_paginated_rollout(
+    let id = app_test_support::create_fake_rollout(
         config.codex_home.as_path(),
         filename_ts,
         "2025-01-05T12:00:00Z",

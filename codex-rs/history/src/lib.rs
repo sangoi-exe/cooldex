@@ -40,7 +40,6 @@ use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TokenUsageRecord;
 use codex_protocol::protocol::TurnContextItem;
@@ -549,16 +548,6 @@ impl InitialHistory {
                 multi_agent_version_from_items(&resumed.history, Some(resumed.conversation_id))
             }
             Self::Forked(items) => multi_agent_version_from_items(items, /*thread_id*/ None),
-        }
-    }
-
-    pub fn get_history_mode(&self, default_history_mode: ThreadHistoryMode) -> ThreadHistoryMode {
-        match self {
-            Self::New | Self::Cleared => default_history_mode,
-            Self::Resumed(_) | Self::Forked(_) => self
-                .get_session_meta()
-                .map(|meta| meta.history_mode)
-                .unwrap_or(default_history_mode),
         }
     }
 

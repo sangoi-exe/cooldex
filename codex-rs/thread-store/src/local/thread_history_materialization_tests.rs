@@ -1282,7 +1282,6 @@ async fn split_homes_support_backfill_listing_and_paginated_history() {
             BaseInstructions::default(),
             Vec::new(),
         )
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_initial_window_id("window-1".to_string()),
     )
     .await
@@ -1338,14 +1337,9 @@ async fn split_homes_support_backfill_listing_and_paginated_history() {
     assert_eq!(
         (
             threads.items[0].thread_id,
-            threads.items[0].rollout_path.as_deref(),
-            threads.items[0].history_mode,
+            threads.items[0].rollout_path.as_deref()
         ),
-        (
-            thread_id,
-            Some(rollout_path.as_path()),
-            ThreadHistoryMode::Paginated,
-        )
+        (thread_id, Some(rollout_path.as_path()))
     );
 
     store
@@ -1927,76 +1921,6 @@ async fn paginated_realtime_items_materialize_separately_in_rollout_order() {
     .await
     .expect("read replayed realtime items");
     assert_eq!(replayed_rows, expected_rows);
-
-    let legacy_thread_id = ThreadId::new();
-    store
-        .create_thread(CreateThreadParams {
-            attached_thread: false,
-            creator_user_id: None,
-            creator_account_id: None,
-            session_id: legacy_thread_id.into(),
-            thread_id: legacy_thread_id,
-            extra_config: None,
-            forked_from_id: None,
-            parent_thread_id: None,
-            source: SessionSource::Exec,
-            thread_source: None,
-            originator: "test_originator".to_string(),
-            base_instructions: BaseInstructions::default(),
-            dynamic_tools: Vec::new(),
-            selected_capability_roots: Vec::new(),
-            multi_agent_version: None,
-            // Merge-safety anchor: new materialization fixtures use explicit Resolve, matching
-            // canonical fresh-thread persistence.
-            agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: ThreadHistoryMode::Legacy,
-            history_base: None,
-            subagent_history_start_ordinal: None,
-            initial_window_id: "window-1".to_string(),
-            runtime_workspace_roots: None,
-            metadata: ThreadPersistenceMetadata {
-                cwd: Some(home.path().to_path_buf()),
-                model_provider: "test-provider".to_string(),
-                memory_mode: ThreadMemoryMode::Enabled,
-            },
-        })
-        .await
-        .expect("create legacy thread");
-    store
-        .persist_thread(legacy_thread_id, PersistContext::Standard)
-        .await
-        .expect("persist legacy thread metadata");
-    store
-        .append_items(AppendThreadItemsParams {
-            thread_id: legacy_thread_id,
-            items: vec![RolloutItem::RealtimeItem(RealtimeItem {
-                id: "legacy:started".to_string(),
-                realtime_session_id: "legacy".to_string(),
-                content: RealtimeItemContent::RealtimeSessionStarted,
-            })],
-        })
-        .await
-        .expect("ignore realtime item for legacy rollout");
-    let legacy_rollout_path = store
-        .live_rollout_path(legacy_thread_id)
-        .await
-        .expect("legacy rollout path");
-    let (legacy_items, _, _) = RolloutRecorder::load_rollout_items(legacy_rollout_path.as_path())
-        .await
-        .expect("load legacy rollout");
-    assert!(
-        !legacy_items
-            .iter()
-            .any(|item| matches!(item, RolloutItem::RealtimeItem(_)))
-    );
-    let legacy_realtime_count = sqlx::query_scalar::<_, i64>(
-        "SELECT COUNT(*) FROM thread_realtime_items WHERE thread_id = ?",
-    )
-    .bind(legacy_thread_id.to_string())
-    .fetch_one(&pool)
-    .await
-    .expect("count legacy realtime items");
-    assert_eq!(legacy_realtime_count, 0);
 }
 
 #[tokio::test]
@@ -4468,8 +4392,8 @@ async fn create_paginated_subagent_thread(
             dynamic_tools: Vec::new(),
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
+            // Merge-safety anchor: new materialization fixtures use explicit Resolve, matching canonical fresh-thread persistence.
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: ThreadHistoryMode::Paginated,
             history_base,
             subagent_history_start_ordinal,
             initial_window_id: "window-1".to_string(),

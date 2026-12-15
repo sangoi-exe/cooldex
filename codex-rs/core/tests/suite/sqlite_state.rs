@@ -19,14 +19,16 @@ use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::PermissionProfile;
+use codex_protocol::models::ResponseInputItem;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
+use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
-use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::ThreadMetadataPatch;
 use codex_web_search_extension::install as install_web_search_extension;
@@ -154,10 +156,9 @@ async fn thread_creator_survives_resume_and_forks_use_current_auth() -> Result<(
 
         let fork = resumed
             .thread_manager
-            .fork_legacy_thread(
-                codex_core::ForkSnapshot::Interrupted,
+            .fork_prepared_thread(
                 StartThreadOptions::new(resumed.config.clone()),
-                rollout_path,
+                resumed.prepare_latest_fork().await?,
             )
             .await?;
         fork.thread
@@ -358,7 +359,6 @@ async fn resume_restores_dynamic_tools_from_rollout_with_sqlite_enabled() -> Res
         .thread_manager
         .start_thread(StartThreadOptions {
             dynamic_tools: vec![dynamic_tool],
-            history_mode: Some(codex_protocol::protocol::ThreadHistoryMode::Legacy),
             ..StartThreadOptions::new(base_test.config.clone())
         })
         .await?;
@@ -452,10 +452,7 @@ async fn resume_restores_legacy_dynamic_tools_from_rollout_with_sqlite_enabled()
     let base_test = builder.build(&server).await?;
     let started = base_test
         .thread_manager
-        .start_thread(StartThreadOptions {
-            history_mode: Some(codex_protocol::protocol::ThreadHistoryMode::Legacy),
-            ..StartThreadOptions::new(base_test.config.clone())
-        })
+        .start_thread(StartThreadOptions::new(base_test.config.clone()))
         .await?;
     let rollout_path = started
         .session_configured
@@ -581,7 +578,7 @@ async fn backfill_scans_existing_rollouts() -> Result<()> {
                     dynamic_tools: None,
                     selected_capability_roots: Vec::new(),
                     memory_mode: None,
-                    history_mode: Default::default(),
+                    history_mode: ThreadHistoryMode::Paginated,
                     history_base: None,
                     subagent_history_start_ordinal: None,
                     multi_agent_version: None,
@@ -596,20 +593,19 @@ async fn backfill_scans_existing_rollouts() -> Result<()> {
             let lines = [
                 RolloutLine {
                     timestamp: "2026-01-27T12:00:00Z".to_string(),
-                    ordinal: None,
+                    ordinal: Some(0),
                     item: RolloutItem::SessionMeta(Box::new(session_meta_line)),
                 },
                 RolloutLine {
                     timestamp: "2026-01-27T12:00:01Z".to_string(),
-                    ordinal: None,
-                    item: RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
-                        client_id: None,
-                        message: "hello from backfill".to_string(),
-                        images: None,
-                        local_images: Vec::new(),
-                        text_elements: Vec::new(),
-                        ..Default::default()
-                    })),
+                    ordinal: Some(1),
+                    item: RolloutItem::ResponseItem(
+                        ResponseItem::from(ResponseInputItem::from(vec![UserInput::Text {
+                            text: "hello from backfill".to_string(),
+                            text_elements: Vec::new(),
+                        }]))
+                        .into(),
+                    ),
                 },
             ];
 

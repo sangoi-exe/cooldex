@@ -3,7 +3,7 @@
 use super::session_lifecycle_requests::start_recording_app_server;
 use super::*;
 use crate::pager_overlay::TranscriptHistoryState;
-use app_test_support::create_fake_paginated_rollout;
+use app_test_support::create_fake_rollout;
 use app_test_support::rollout_path;
 use chrono::TimeZone;
 use codex_app_server_protocol::ThreadItemsListResponse;
@@ -36,7 +36,7 @@ pub(super) async fn completed_history_app(
         .expect("unambiguous local completion time");
     let timestamp = completed_at.to_rfc3339();
     let filename_timestamp = "2000-09-06T14-32-00";
-    let thread_id = create_fake_paginated_rollout(
+    let thread_id = create_fake_rollout(
         codex_home.path(),
         filename_timestamp,
         &timestamp,

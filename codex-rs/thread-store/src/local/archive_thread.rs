@@ -123,7 +123,6 @@ mod tests {
     use crate::local::test_support::test_config;
     use crate::local::test_support::write_session_file;
     use crate::local::test_support::write_session_file_with;
-    use crate::local::test_support::write_session_file_with_history_mode;
 
     #[tokio::test]
     async fn monolith_lifecycle_preserves_selected_edit_and_shared_day()
@@ -146,7 +145,6 @@ mod tests {
             uuid,
             "root",
             Some("test-provider"),
-            ThreadHistoryMode::Paginated,
         )?;
         let sibling = write_session_file_with(
             home.path(),
@@ -155,7 +153,6 @@ mod tests {
             Uuid::from_u128(212),
             "sibling",
             Some("test-provider"),
-            ThreadHistoryMode::Paginated,
         )?;
         let untouched = fs::read(&sibling)?;
         let compressed = zstd::encode_all(fs::File::open(&birth)?, 1)?;
@@ -259,8 +256,7 @@ mod tests {
                 BaseInstructions::default(),
                 Vec::new(),
             )
-            .with_family_day(chrono::NaiveDate::from_ymd_opt(2024, 2, 29).expect("opening day"))
-            .with_history_mode(ThreadHistoryMode::Paginated),
+            .with_family_day(chrono::NaiveDate::from_ymd_opt(2024, 2, 29).expect("opening day")),
         )
         .await?;
         let anchor = recorder.rollout_path().to_path_buf();
@@ -337,13 +333,8 @@ mod tests {
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let uuid = Uuid::from_u128(205);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let active_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-00",
-            uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("session file");
+        let active_path =
+            write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
         let reservation = store.live_writer_locks.reserve_lifecycle(thread_id).await;
         let mut archive = Box::pin(store.archive_thread(ArchiveThreadParams { thread_id }));
 
@@ -370,52 +361,31 @@ mod tests {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let owner = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-        for (parent_uuid, child_uuid, history_mode) in [
-            (
-                Uuid::from_u128(203),
-                Uuid::from_u128(204),
-                ThreadHistoryMode::Legacy,
-            ),
-            (
-                Uuid::from_u128(206),
-                Uuid::from_u128(207),
-                ThreadHistoryMode::Paginated,
-            ),
-        ] {
-            let parent_thread_id =
-                ThreadId::from_string(&parent_uuid.to_string()).expect("valid parent thread id");
-            let parent_path = write_session_file_with_history_mode(
-                home.path(),
-                "2025-01-03T12-00-00",
-                parent_uuid,
-                history_mode,
-            )
+        let parent_uuid = Uuid::from_u128(206);
+        let child_uuid = Uuid::from_u128(207);
+        let parent_thread_id =
+            ThreadId::from_string(&parent_uuid.to_string()).expect("valid parent thread id");
+        let parent_path = write_session_file(home.path(), "2025-01-03T12-00-00", parent_uuid)
             .expect("parent session file");
-            let child_thread_id =
-                ThreadId::from_string(&child_uuid.to_string()).expect("valid child thread id");
-            let child_path = write_session_file_with_history_mode(
-                home.path(),
-                "2025-01-03T12-00-01",
-                child_uuid,
-                history_mode,
-            )
+        let child_thread_id =
+            ThreadId::from_string(&child_uuid.to_string()).expect("valid child thread id");
+        let child_path = write_session_file(home.path(), "2025-01-03T12-00-01", child_uuid)
             .expect("child session file");
-            let _owner_guard = owner
-                .acquire_writer_lock(child_thread_id)
-                .expect("acquire child writer lock");
+        let _owner_guard = owner
+            .acquire_writer_lock(child_thread_id)
+            .expect("acquire child writer lock");
 
-            let error = store
-                .archive_threads(ArchiveThreadsParams {
-                    thread_ids: vec![parent_thread_id, child_thread_id],
-                    writer_lock_thread_ids: Vec::new(),
-                })
-                .await
-                .expect_err("owned descendant should block archive");
+        let error = store
+            .archive_threads(ArchiveThreadsParams {
+                thread_ids: vec![parent_thread_id, child_thread_id],
+                writer_lock_thread_ids: Vec::new(),
+            })
+            .await
+            .expect_err("owned descendant should block archive");
 
-            assert!(matches!(error, ThreadStoreError::Conflict { .. }));
-            assert!(parent_path.exists());
-            assert!(child_path.exists());
-        }
+        assert!(matches!(error, ThreadStoreError::Conflict { .. }));
+        assert!(parent_path.exists());
+        assert!(child_path.exists());
     }
 
     #[tokio::test]

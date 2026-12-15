@@ -1204,50 +1204,6 @@ fn historical_post_compact_recovery_telemetry_deserializes_as_legacy_unknown() -
     Ok(())
 }
 
-#[test]
-fn copied_history_uses_persisted_history_mode() -> Result<()> {
-    let thread_id = ThreadId::from_string("00000000-0000-0000-0000-000000000001")?;
-    let session_meta = RolloutItem::SessionMeta(Box::new(SessionMetaLine {
-        meta: SessionMeta {
-            session_id: thread_id.into(),
-            id: thread_id,
-            history_mode: ThreadHistoryMode::Legacy,
-            ..SessionMeta::default()
-        },
-        git: None,
-    }));
-    let history = InitialHistory::Resumed(ResumedHistory {
-        history_revision: None,
-        conversation_id: thread_id,
-        history: Arc::new(vec![session_meta.clone()]),
-        rollout_path: None,
-    });
-
-    assert_eq!(
-        history.get_history_mode(ThreadHistoryMode::Paginated),
-        ThreadHistoryMode::Legacy
-    );
-    assert_eq!(
-        InitialHistory::Forked(vec![session_meta]).get_history_mode(ThreadHistoryMode::Paginated),
-        ThreadHistoryMode::Legacy
-    );
-    assert_eq!(
-        InitialHistory::New.get_history_mode(ThreadHistoryMode::Paginated),
-        ThreadHistoryMode::Paginated
-    );
-    assert_eq!(
-        InitialHistory::Resumed(ResumedHistory {
-            history_revision: None,
-            conversation_id: thread_id,
-            history: Arc::new(Vec::new()),
-            rollout_path: None,
-        })
-        .get_history_mode(ThreadHistoryMode::Paginated),
-        ThreadHistoryMode::Paginated
-    );
-    Ok(())
-}
-
 // Merge-safety anchor: canonical resumed metadata distinguishes missing old child binding from
 // an inherited parent binding, so the identity restore boundary cannot silently fall through.
 #[test]

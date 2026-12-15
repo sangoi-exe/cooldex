@@ -10,10 +10,8 @@ use super::compact::SUMMARY_TEXT;
 use anyhow::Context;
 use anyhow::Result;
 use codex_core::CodexThread;
-use codex_core::ThreadManager;
 use codex_core::TurnInputRequest;
 use codex_core::compact::SUMMARIZATION_PROMPT;
-use codex_core::config::Config;
 use codex_core::spawn::CODEX_SANDBOX_NETWORK_DISABLED_ENV_VAR;
 use codex_extension_api::ExtensionRegistryBuilder;
 use codex_history::CodexHarnessMetadata;
@@ -32,6 +30,7 @@ use core_test_support::responses::ev_completed;
 use core_test_support::responses::mount_sse_once_match;
 use core_test_support::responses::mount_sse_sequence;
 use core_test_support::responses::sse;
+use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
@@ -39,7 +38,6 @@ use serde_json::Value;
 use serde_json::json;
 use std::path::Path;
 use std::sync::Arc;
-use tempfile::TempDir;
 use wiremock::MockServer;
 
 // Merge-safety anchor: resume/fork comparisons retain durable checkpoint history while
@@ -217,20 +215,19 @@ async fn compact_resume_and_fork_preserve_model_history_view() {
     let request_log = mount_initial_flow(&server).await;
     let expected_model = "gpt-5.4";
     // 2. Start a new conversation and drive it through the compact/resume/fork steps.
-    let (_home, config, manager, base) =
-        start_test_conversation(&server, Some(expected_model)).await;
+    let test = start_test_conversation(&server, Some(expected_model)).await;
 
-    user_turn(&base, "hello world").await;
-    compact_conversation(&base).await;
-    user_turn(&base, "AFTER_COMPACT").await;
-    let base_path = fetch_conversation_path(&base);
+    user_turn(&test.codex, "hello world").await;
+    compact_conversation(&test.codex).await;
+    user_turn(&test.codex, "AFTER_COMPACT").await;
+    let base_path = fetch_conversation_path(&test.codex);
     assert!(
         base_path.exists(),
         "compact+resume test expects base path {base_path:?} to exist",
     );
 
-    shutdown_conversation(&base).await;
-    let resumed = resume_conversation(&manager, &config, base_path).await;
+    shutdown_conversation(&test.codex).await;
+    let resumed = resume_conversation(&test, base_path).await;
     user_turn(&resumed, "AFTER_RESUME").await;
     let resumed_path = fetch_conversation_path(&resumed);
     assert!(
@@ -238,7 +235,7 @@ async fn compact_resume_and_fork_preserve_model_history_view() {
         "compact+resume test expects resumed path {resumed_path:?} to exist",
     );
 
-    let forked = fork_thread(&manager, &config, resumed_path, /*nth_user_message*/ 2).await;
+    let forked = fork_thread(&test, resumed_path, /*nth_user_message*/ 2).await;
     user_turn(&forked, "AFTER_FORK").await;
 
     // 3. Capture the requests to the model and validate the history slices.
@@ -373,20 +370,20 @@ async fn compact_resume_after_second_compaction_preserves_history() -> Result<()
     let request_log = mount_second_compact_sequence(&server).await;
 
     // 2. Drive the conversation through compact -> resume -> fork -> compact -> resume.
-    let (_home, config, manager, base) = start_test_conversation(&server, /*model*/ None).await;
+    let test = start_test_conversation(&server, /*model*/ None).await;
 
-    user_turn(&base, "hello world").await;
-    compact_conversation(&base).await;
-    user_turn(&base, "AFTER_COMPACT").await;
-    let base_path = fetch_conversation_path(&base);
+    user_turn(&test.codex, "hello world").await;
+    compact_conversation(&test.codex).await;
+    user_turn(&test.codex, "AFTER_COMPACT").await;
+    let base_path = fetch_conversation_path(&test.codex);
     assert!(
         base_path.exists(),
         "second compact test expects base path {base_path:?} to exist",
     );
 
-    shutdown_conversation(&base).await;
+    shutdown_conversation(&test.codex).await;
     seed_first_checkpoint_harness_metadata(&base_path, "hello world")?;
-    let resumed = resume_conversation(&manager, &config, base_path).await;
+    let resumed = resume_conversation(&test, base_path).await;
     user_turn(&resumed, "AFTER_RESUME").await;
     let resumed_path = fetch_conversation_path(&resumed);
     assert!(
@@ -394,7 +391,7 @@ async fn compact_resume_after_second_compaction_preserves_history() -> Result<()
         "second compact test expects resumed path {resumed_path:?} to exist",
     );
 
-    let forked = fork_thread(&manager, &config, resumed_path, /*nth_user_message*/ 3).await;
+    let forked = fork_thread(&test, resumed_path, /*nth_user_message*/ 3).await;
     user_turn(&forked, "AFTER_FORK").await;
 
     compact_conversation(&forked).await;
@@ -407,7 +404,7 @@ async fn compact_resume_after_second_compaction_preserves_history() -> Result<()
 
     shutdown_conversation(&forked).await;
     assert_latest_checkpoint_retains_harness_metadata(&forked_path, "hello world")?;
-    let resumed_again = resume_conversation(&manager, &config, forked_path).await;
+    let resumed_again = resume_conversation(&test, forked_path).await;
     user_turn(&resumed_again, AFTER_SECOND_RESUME).await;
 
     let mut requests = request_log
@@ -625,10 +622,7 @@ async fn mount_second_compact_sequence(server: &MockServer) -> ResponseMock {
     mount_sse_sequence(server, vec![sse1, sse2, sse3, sse4, sse5, sse6, sse7, sse8]).await
 }
 
-async fn start_test_conversation(
-    server: &MockServer,
-    model: Option<&str>,
-) -> (Arc<TempDir>, Config, Arc<ThreadManager>, Arc<CodexThread>) {
+async fn start_test_conversation(server: &MockServer, model: Option<&str>) -> TestCodex {
     let base_url = format!("{}/v1", server.uri());
     let model = model.map(str::to_string);
     let mut extensions = ExtensionRegistryBuilder::new();
@@ -644,10 +638,9 @@ async fn start_test_conversation(
                 config.model = Some(model);
             }
         });
-    let test = Box::pin(builder.build(server))
+    Box::pin(builder.build(server))
         .await
-        .expect("create conversation");
-    (test.home, test.config, test.thread_manager, test.codex)
+        .expect("create conversation")
 }
 
 async fn user_turn(conversation: &Arc<CodexThread>, text: &str) {
@@ -693,21 +686,21 @@ async fn shutdown_conversation(conversation: &Arc<CodexThread>) {
         .expect("shutdown conversation");
 }
 
-async fn resume_conversation(
-    manager: &ThreadManager,
-    config: &Config,
-    path: std::path::PathBuf,
-) -> Arc<CodexThread> {
+async fn resume_conversation(test: &TestCodex, path: std::path::PathBuf) -> Arc<CodexThread> {
     let auth_manager = codex_core::test_support::auth_manager_from_auth(
         codex_login::CodexAuth::from_api_key("dummy"),
     );
-    Box::pin(manager.resume_legacy_thread_from_rollout(
-        config.clone(),
-        path,
-        auth_manager,
-        /*parent_trace*/ None,
-        ClientMcpExtensions::default(),
-    ))
+    Box::pin(
+        test.thread_manager.resume_thread_with_history(
+            test.config.clone(),
+            core_test_support::test_codex::load_resume_history(test.thread_store.as_ref(), path)
+                .await
+                .expect("load resume history"),
+            auth_manager,
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
+        ),
+    )
     .await
     .expect("resume conversation")
     .thread
@@ -715,15 +708,14 @@ async fn resume_conversation(
 
 #[cfg(test)]
 async fn fork_thread(
-    manager: &ThreadManager,
-    config: &Config,
+    test: &TestCodex,
     path: std::path::PathBuf,
     nth_user_message: usize,
 ) -> Arc<CodexThread> {
-    Box::pin(manager.fork_legacy_thread(
+    Box::pin(test.thread_manager.fork_thread_from_history(
         nth_user_message,
-        codex_core::StartThreadOptions::new(config.clone()),
-        path,
+        codex_core::StartThreadOptions::new(test.config.clone()),
+        test.copied_history(path).await.expect("load fork history"),
     ))
     .await
     .expect("fork conversation")

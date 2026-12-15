@@ -538,10 +538,7 @@ async fn resume_preserves_recovery_turn_before_status_publication() -> Result<()
             .set_delay(Duration::from_secs(/*secs*/ 60)),
     )
     .await;
-    let test = test_codex()
-        .with_history_mode(codex_protocol::protocol::ThreadHistoryMode::Paginated)
-        .build_with_auto_env(&server)
-        .await?;
+    let test = test_codex().build_with_auto_env(&server).await?;
     assert!(test.thread_store.supports_paginated_history_lists());
     let thread = &test.codex;
     let thread_id = test.session_configured.thread_id;
@@ -731,7 +728,6 @@ async fn revert_settles_interrupts_before_replacing_a_runtime() -> Result<()> {
     use codex_extension_api::TurnLifecycleContributor;
     use codex_extension_api::TurnStopInput;
     use codex_protocol::protocol::MultiAgentVersion;
-    use codex_protocol::protocol::ThreadHistoryMode;
     use tokio::sync::Notify;
 
     #[derive(Default)]
@@ -756,7 +752,6 @@ async fn revert_settles_interrupts_before_replacing_a_runtime() -> Result<()> {
     responses::mount_sse_once(&server, responses::sse_completed("first")).await;
     let test = test_codex()
         .with_extensions(Arc::new(extensions.build()))
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_config(|config| {
             config.agents_enabled = false;
             config

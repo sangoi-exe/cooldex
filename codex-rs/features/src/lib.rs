@@ -224,8 +224,7 @@ pub enum Feature {
     LocalThreadStoreCompression,
     /// Removed compatibility flag; local_thread_store_compression controls all rollout files.
     LocalThreadStoreSharedCompression,
-    /// Migrate legacy local rollout files to paginated history in the background.
-    BackgroundPaginatedRolloutMigration,
+    // Merge-safety anchor: compression stays configurable; semantic rollout migration is retired.
     /// Enable the Chronicle sidecar for passive screen-context memories.
     Chronicle,
     /// Compress request bodies (zstd) when sending streaming requests to codex-backend.
@@ -1065,16 +1064,11 @@ pub trait FeatureConfig {
     fn enabled(&self) -> Option<bool>;
 }
 
-/// Feature key for the app-server's one-shot background rollout migration.
-pub const BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE: &str =
-    "background_paginated_rollout_migration";
-
 // Merge-safety anchor: share the app-server's runtime-enableable feature keys with the global-config catalog so explicit defaults do not block host enablement.
 pub const SUPPORTED_EXPERIMENTAL_FEATURE_ENABLEMENT: &[&str] = &[
     "api_key_cyber_access_programs",
     "api_key_model_discovery",
     "auth_elicitation",
-    BACKGROUND_PAGINATED_ROLLOUT_MIGRATION_FEATURE,
     "codex_apps_mcp_2026_07_28",
     "mcp_2026_07_28",
     "mcp_connection_sharing",
@@ -1434,12 +1428,6 @@ pub const FEATURES: &[FeatureSpec] = &[
         id: Feature::LocalThreadStoreSharedCompression,
         key: "local_thread_store_shared_compression",
         stage: Stage::Removed,
-        default_enabled: false,
-    },
-    FeatureSpec {
-        id: Feature::BackgroundPaginatedRolloutMigration,
-        key: "background_paginated_rollout_migration",
-        stage: Stage::UnderDevelopment,
         default_enabled: false,
     },
     FeatureSpec {

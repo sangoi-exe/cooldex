@@ -1,7 +1,6 @@
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
-use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_rollout;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use codex_app_server_protocol::ClientInfo;
@@ -135,7 +134,7 @@ async fn thread_archive_shuts_down_resumed_archived_descendant() -> Result<()> {
     MockResponsesConfig::new(&server.uri())
         .enable_feature(Feature::Collab)
         .write(codex_home.path())?;
-    let parent_id = create_fake_paginated_rollout(
+    let parent_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-01T00-00-00",
         "2025-01-01T00:00:00Z",
@@ -143,7 +142,7 @@ async fn thread_archive_shuts_down_resumed_archived_descendant() -> Result<()> {
         Some("mock_provider"),
         /*git_info*/ None,
     )?;
-    let child_id = create_fake_paginated_rollout(
+    let child_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-01T00-01-00",
         "2025-01-01T00:01:00Z",
@@ -278,10 +277,8 @@ async fn thread_archive_shuts_down_resumed_archived_descendant() -> Result<()> {
     Ok(())
 }
 
-#[test_case::test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case::test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test]
-async fn thread_archive_without_turns(history_mode: ThreadHistoryMode) -> Result<()> {
+async fn thread_archive_without_turns() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri())
@@ -304,7 +301,7 @@ async fn thread_archive_without_turns(history_mode: ThreadHistoryMode) -> Result
     let ThreadStartResponse { thread, .. } = mcp
         .start_thread(ThreadStartParams {
             model: Some("mock-model".to_string()),
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             thread_source: Some(ThreadSource::User),
             service_name: Some("codex_work_desktop".to_string()),
             ..Default::default()
@@ -391,9 +388,9 @@ async fn thread_archive_without_turns(history_mode: ThreadHistoryMode) -> Result
 
     // Verify file moved.
     let archived_directory = codex_home.path().join(ARCHIVED_SESSIONS_SUBDIR);
-    // The archived file keeps the original filename (rollout-...-<id>.jsonl).
+    // Merge-safety anchor: archiving a family retains the opening date, thread and branch.
     let archived_rollout_path =
-        archived_directory.join(rollout_path.file_name().expect("rollout file name"));
+        archived_directory.join(rollout_path.strip_prefix(codex_home.path().join("sessions"))?);
     assert!(
         !rollout_path.exists(),
         "expected rollout path {} to be moved",

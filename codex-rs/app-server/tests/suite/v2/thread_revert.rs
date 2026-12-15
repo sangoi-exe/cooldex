@@ -1,7 +1,7 @@
 use anyhow::Result;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
-use app_test_support::create_fake_paginated_rollout;
+use app_test_support::create_fake_rollout;
 use app_test_support::create_final_assistant_message_sse_response;
 use app_test_support::create_mock_responses_server_repeating_assistant;
 use app_test_support::create_mock_responses_server_sequence;
@@ -69,7 +69,7 @@ use tokio::time::timeout;
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[test_case::test_case(None; "default_paginated")]
-#[test_case::test_case(Some(ThreadHistoryMode::Legacy); "explicit_legacy")]
+#[test_case::test_case(Some(ThreadHistoryMode::Paginated); "explicit_paginated")]
 #[tokio::test]
 async fn thread_revert_rejects_ephemeral_without_losing_context(
     history_mode: Option<ThreadHistoryMode>,
@@ -824,7 +824,7 @@ async fn thread_revert_only_checkpoints_a_known_unavailable_reviewer(
         )?;
     }
 
-    let thread_id = create_fake_paginated_rollout(
+    let thread_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",

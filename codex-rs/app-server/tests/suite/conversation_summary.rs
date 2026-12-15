@@ -140,7 +140,6 @@ async fn get_conversation_summary_by_thread_id_reads_pathless_store_thread() -> 
             // Merge-safety anchor: pathless fixture creation follows the fresh-thread contract
             // and must persist an explicit Resolve binding.
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: Default::default(),
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),

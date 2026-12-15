@@ -5579,7 +5579,6 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         .with_model_info_override("gpt-5.4", |model| {
             model.multi_agent_version = Some(codex_protocol::protocol::MultiAgentVersion::V2);
         })
-        .with_history_mode(codex_protocol::protocol::ThreadHistoryMode::Paginated)
         .with_config(move |config| {
             config
                 .features
@@ -6413,7 +6412,11 @@ async fn auto_compact_accounts_for_encrypted_reasoning(continuation: ContinueThr
             test.codex.shutdown_and_wait().await.expect("flush rollout");
             test.codex = test
                 .thread_manager
-                .fork_legacy_thread(usize::MAX, options, path)
+                .fork_thread_from_history(
+                    usize::MAX,
+                    options,
+                    test.copied_history(path).await.expect("load fork history"),
+                )
                 .await
                 .expect("fork")
                 .thread;

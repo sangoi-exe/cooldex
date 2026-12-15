@@ -10,7 +10,7 @@ use app_test_support::ChatGptAuthFixture;
 use app_test_support::DEFAULT_CLIENT_NAME;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
-use app_test_support::create_fake_paginated_rollout;
+use app_test_support::create_fake_rollout;
 use app_test_support::to_response;
 use app_test_support::write_chatgpt_auth;
 use codex_app_server::AppServerRuntimeOptions;
@@ -530,7 +530,7 @@ async fn stdio_eof_releases_thread_writer_with_pending_remote_control_enable() -
             toml::to_string(&config)?
         ),
     )?;
-    let thread_id = create_fake_paginated_rollout(
+    let thread_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-01T00-00-00",
         "2025-01-01T00:00:00Z",

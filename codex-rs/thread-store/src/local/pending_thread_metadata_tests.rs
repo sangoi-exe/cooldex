@@ -3,16 +3,13 @@ use std::time::Duration;
 
 use codex_protocol::ThreadId;
 use codex_protocol::models::BaseInstructions;
-use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
-use codex_protocol::protocol::UserMessageEvent;
-use codex_rollout::RolloutItem;
-use codex_rollout::RolloutRecorder;
 use pretty_assertions::assert_eq;
 use tempfile::TempDir;
 
+use super::test_support::user_message_item;
 use super::*;
 use crate::CreateThreadParams;
 use crate::LiveThread;
@@ -25,8 +22,7 @@ use crate::local::test_support::test_config;
 async fn paginated_metadata_write_failure_stays_pending_until_retry() {
     let (_home, store, runtime) = store_with_runtime().await;
     let thread_id = ThreadId::new();
-    let mut params = create_thread_params(thread_id);
-    params.history_mode = ThreadHistoryMode::Paginated;
+    let params = create_thread_params(thread_id);
     let live_thread = LiveThread::create(store.clone(), params)
         .await
         .expect("create live thread");
@@ -84,8 +80,7 @@ async fn paginated_metadata_write_failure_stays_pending_until_retry() {
 async fn metadata_patch_failure_does_not_partially_apply() {
     let (_home, store, runtime) = store_with_runtime().await;
     let thread_id = ThreadId::new();
-    let mut params = create_thread_params(thread_id);
-    params.history_mode = ThreadHistoryMode::Paginated;
+    let params = create_thread_params(thread_id);
     let live_thread = LiveThread::create(store.clone(), params)
         .await
         .expect("create thread");
@@ -149,8 +144,7 @@ async fn metadata_patch_failure_does_not_partially_apply() {
 async fn naming_empty_paginated_thread_materializes_rollout() {
     let (_home, store, runtime) = store_with_runtime().await;
     let thread_id = ThreadId::new();
-    let mut params = create_thread_params(thread_id);
-    params.history_mode = ThreadHistoryMode::Paginated;
+    let params = create_thread_params(thread_id);
     let live_thread = LiveThread::create(store.clone(), params)
         .await
         .expect("create live thread");
@@ -174,7 +168,6 @@ async fn naming_empty_paginated_thread_materializes_rollout() {
 
     assert!(rollout_path.exists());
     assert_eq!(named.name.as_deref(), Some("Scheduled task"));
-    assert_eq!(named.history_mode, ThreadHistoryMode::Paginated);
     assert_eq!(
         runtime
             .get_thread_memory_mode(thread_id)
@@ -194,15 +187,13 @@ async fn naming_empty_paginated_thread_materializes_rollout() {
         .expect("read durable empty thread");
     assert_eq!(stored.thread_id, thread_id);
     assert_eq!(stored.name, named.name);
-    assert_eq!(stored.history_mode, ThreadHistoryMode::Paginated);
 }
 
 #[tokio::test]
 async fn naming_empty_paginated_thread_propagates_rollout_persistence_failure() {
     let (_home, store, runtime) = store_with_runtime().await;
     let thread_id = ThreadId::new();
-    let mut params = create_thread_params(thread_id);
-    params.history_mode = ThreadHistoryMode::Paginated;
+    let params = create_thread_params(thread_id);
     let live_thread = LiveThread::create(store.clone(), params)
         .await
         .expect("create live thread");
@@ -246,7 +237,7 @@ async fn pending_thread_metadata_is_consumed_by_first_metadata_update() {
         .await
         .expect("create live thread");
     live_thread
-        .append_items(&[user_message_item("materialize pending metadata")])
+        .append_items(&[user_message_item(thread_id, "materialize pending metadata")])
         .await
         .expect("append observed item");
 
@@ -313,8 +304,8 @@ async fn pending_rollout_compatible_metadata_does_not_deadlock() {
 }
 
 #[tokio::test]
-async fn pending_rollout_compatible_metadata_is_written_with_observed_update() {
-    let (_home, store, _runtime) = store_with_runtime().await;
+async fn pending_memory_mode_is_indexed_with_observed_update() {
+    let (_home, store, runtime) = store_with_runtime().await;
     let thread_id = ThreadId::new();
 
     store
@@ -342,111 +333,101 @@ async fn pending_rollout_compatible_metadata_is_written_with_observed_update() {
         .await
         .expect("apply observed metadata");
 
-    let rollout_path = store
-        .live_rollout_path(thread_id)
-        .await
-        .expect("rollout path");
-    let (items, _, _) = RolloutRecorder::load_rollout_items(rollout_path.as_path())
-        .await
-        .expect("load durable rollout");
-    let memory_mode = items.iter().rev().find_map(|item| match item {
-        RolloutItem::SessionMeta(session_meta) => session_meta.meta.memory_mode.as_deref(),
-        _ => None,
-    });
-
-    assert_eq!(memory_mode, Some("disabled"));
+    assert_eq!(
+        runtime
+            .get_thread_memory_mode(thread_id)
+            .await
+            .expect("read memory mode")
+            .as_deref(),
+        Some("disabled")
+    );
     assert_pending_metadata_consumed(&store, thread_id).await;
 }
 
 #[tokio::test]
 async fn deferred_reads_preserve_creation_metadata_and_updates() {
-    for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
-        let (_home, store, runtime) = store_with_runtime().await;
-        let thread_id = ThreadId::new();
-        let mut params = create_thread_params(thread_id);
-        params.history_mode = history_mode;
-        params.forked_from_id = Some(ThreadId::new());
-        params.parent_thread_id = Some(ThreadId::new());
-        let live_thread = LiveThread::create(store.clone(), params.clone())
-            .await
-            .expect("create live thread");
-        let rollout_path = store
-            .live_rollout_path(thread_id)
-            .await
-            .expect("live rollout path");
-        let initial = live_thread
-            .read_thread(
-                /*include_archived*/ false, /*include_history*/ false,
-            )
-            .await
-            .expect_err("untouched threads still have no stored record");
-        assert!(matches!(
-            initial,
-            ThreadStoreError::InvalidRequest { message }
-                if message == format!("no rollout found for thread id {thread_id}")
-        ));
-        assert!(!rollout_path.exists());
-        assert_eq!(
-            runtime.get_thread(thread_id).await.expect("read index"),
-            None
-        );
+    let (_home, store, runtime) = store_with_runtime().await;
+    let thread_id = ThreadId::new();
+    let mut params = create_thread_params(thread_id);
+    params.forked_from_id = Some(ThreadId::new());
+    params.parent_thread_id = Some(ThreadId::new());
+    let live_thread = LiveThread::create(store.clone(), params.clone())
+        .await
+        .expect("create live thread");
+    let rollout_path = store
+        .live_rollout_path(thread_id)
+        .await
+        .expect("live rollout path");
+    let initial = live_thread
+        .read_thread(
+            /*include_archived*/ false, /*include_history*/ false,
+        )
+        .await
+        .expect_err("untouched threads still have no stored record");
+    assert!(matches!(
+        initial,
+        ThreadStoreError::InvalidRequest { message }
+            if message == format!("no rollout found for thread id {thread_id}")
+    ));
+    assert!(!rollout_path.exists());
+    assert_eq!(
+        runtime.get_thread(thread_id).await.expect("read index"),
+        None
+    );
 
-        let updated = live_thread
-            .update_metadata(
-                ThreadMetadataPatch {
-                    daybreak_enabled: Some(true),
-                    ..Default::default()
-                },
-                /*include_archived*/ false,
-            )
-            .await
-            .expect("update metadata without materializing history");
-        let read = live_thread
-            .read_thread(
-                /*include_archived*/ false, /*include_history*/ false,
-            )
-            .await
-            .expect("read updated metadata");
-        assert_eq!(
-            serde_json::to_value(read).expect("serialize metadata read"),
-            serde_json::to_value(&updated).expect("serialize update result")
-        );
-        assert_eq!(
-            (
-                updated.forked_from_id,
-                updated.parent_thread_id,
-                updated.originator.clone(),
-                updated.history_mode,
-                updated.daybreak_enabled,
-            ),
-            (
-                params.forked_from_id,
-                params.parent_thread_id,
-                Some(params.originator),
-                history_mode,
-                Some(true),
-            )
-        );
-        assert!(!rollout_path.exists());
+    let updated = live_thread
+        .update_metadata(
+            ThreadMetadataPatch {
+                daybreak_enabled: Some(true),
+                ..Default::default()
+            },
+            /*include_archived*/ false,
+        )
+        .await
+        .expect("update metadata without materializing history");
+    let read = live_thread
+        .read_thread(
+            /*include_archived*/ false, /*include_history*/ false,
+        )
+        .await
+        .expect("read updated metadata");
+    assert_eq!(
+        serde_json::to_value(read).expect("serialize metadata read"),
+        serde_json::to_value(&updated).expect("serialize update result")
+    );
+    assert_eq!(
+        (
+            updated.forked_from_id,
+            updated.parent_thread_id,
+            updated.originator.clone(),
+            updated.daybreak_enabled,
+        ),
+        (
+            params.forked_from_id,
+            params.parent_thread_id,
+            Some(params.originator),
+            Some(true),
+        )
+    );
+    assert!(!rollout_path.exists());
 
-        live_thread
-            .persist(PersistContext::Standard)
-            .await
-            .expect("persist history");
-        live_thread.shutdown().await.expect("shutdown writer");
-        let durable = store
-            .read_thread(ReadThreadParams {
-                thread_id,
-                include_archived: false,
-                include_history: false,
-            })
-            .await
-            .expect("read durable metadata");
-        assert_eq!(
-            serde_json::to_value(durable).expect("serialize durable metadata"),
-            serde_json::to_value(updated).expect("serialize initial metadata")
-        );
-    }
+    live_thread
+        .persist(PersistContext::Standard)
+        .await
+        .expect("persist history");
+    live_thread.shutdown().await.expect("shutdown writer");
+    let durable = store
+        .read_thread(ReadThreadParams {
+            thread_id,
+            include_archived: false,
+            include_history: false,
+        })
+        .await
+        .expect("read durable metadata");
+    assert_eq!(
+        serde_json::to_value(durable).expect("serialize durable metadata"),
+        serde_json::to_value(updated).expect("serialize initial metadata")
+    );
 }
 
 #[tokio::test]
@@ -599,7 +580,6 @@ fn create_thread_params(thread_id: ThreadId) -> CreateThreadParams {
         multi_agent_version: None,
         // Merge-safety anchor: new fixture threads retain the explicit Resolve creation contract.
         agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-        history_mode: ThreadHistoryMode::Legacy,
         history_base: None,
         subagent_history_start_ordinal: None,
         initial_window_id: uuid::Uuid::now_v7().to_string(),
@@ -610,15 +590,4 @@ fn create_thread_params(thread_id: ThreadId) -> CreateThreadParams {
             memory_mode: ThreadMemoryMode::Enabled,
         },
     }
-}
-
-fn user_message_item(message: &str) -> RolloutItem {
-    RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
-        client_id: None,
-        message: message.to_string(),
-        images: None,
-        local_images: Vec::new(),
-        text_elements: Vec::new(),
-        ..Default::default()
-    }))
 }

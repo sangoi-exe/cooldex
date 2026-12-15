@@ -2,7 +2,6 @@ use super::*;
 use crate::app_event::TranscriptExportDestination;
 use crate::bottom_pane::BottomPaneView;
 use crate::test_support::boxed_future;
-use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_parented_rollout_with_source;
 use app_test_support::create_fake_rollout;
 use app_test_support::rollout_path;
@@ -15,7 +14,6 @@ use codex_app_server_protocol::JSONRPCMessage;
 use codex_app_server_protocol::JSONRPCRequest;
 use codex_app_server_protocol::JSONRPCResponse;
 use codex_app_server_protocol::SortDirection;
-use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadItemsListCursor;
 use codex_app_server_protocol::ThreadItemsListParams;
 use codex_app_server_protocol::ThreadItemsListResponse;
@@ -649,7 +647,6 @@ async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()>
             path,
             thread_id,
             cwd: None,
-            history_mode: None,
         },
     )
     .await?;
@@ -667,9 +664,9 @@ async fn same_thread_retry_keeps_subscription_and_restores_draft() -> Result<()>
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(super) enum HistoryCapabilities {
     Current,
-    LegacyOnly,
-    LegacyOnlyUnsupportedVariant,
-    LegacyDynamicToolsAndHistory,
+    RecencySortUnsupported,
+    PaginationUnsupported,
+    DynamicToolsUnsupported,
     ForkHydrationFails,
     ReadAfterResumeFails,
     ItemsListFails,
@@ -891,7 +888,7 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                             .iter()
                             .any(|recorded| recorded.method == "thread/fork");
                     let reject_dynamic_tools = history_capabilities
-                        == HistoryCapabilities::LegacyDynamicToolsAndHistory
+                        == HistoryCapabilities::DynamicToolsUnsupported
                         && request.method == "thread/start"
                         && params
                             .and_then(|params| params.get("dynamicTools"))
@@ -1020,7 +1017,7 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                                 message: "thread listing unavailable".to_string(),
                             },
                         })
-                    } else if history_capabilities == HistoryCapabilities::LegacyOnly
+                    } else if history_capabilities == HistoryCapabilities::RecencySortUnsupported
                         && request.method == "thread/list"
                         && params.is_some_and(|params| params["sortKey"] == "recency_at")
                     {
@@ -1041,17 +1038,10 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
                                 message: "missing field `inputSchema`".to_string(),
                             },
                         })
-                    } else if matches!(
-                        history_capabilities,
-                        HistoryCapabilities::LegacyOnly
-                            | HistoryCapabilities::LegacyOnlyUnsupportedVariant
-                            | HistoryCapabilities::LegacyDynamicToolsAndHistory
-                    ) && requires_pagination
+                    } else if history_capabilities == HistoryCapabilities::PaginationUnsupported
+                        && requires_pagination
                     {
-                        let (code, message) = if history_capabilities
-                            == HistoryCapabilities::LegacyOnlyUnsupportedVariant
-                            && request.method == "thread/start"
-                        {
+                        let (code, message) = if request.method == "thread/start" {
                             (-32602, "unknown variant \"paginated\", expected \"legacy\"")
                         } else {
                             (-32601, "method not found")
@@ -1207,16 +1197,8 @@ pub(super) async fn start_recording_app_server_with_realtime_speech(
     ))
 }
 
-fn create_history_rollout(
-    config: &Config,
-    history_mode: ThreadHistoryMode,
-    preview: &str,
-) -> Result<ThreadId> {
-    let create_rollout = match history_mode {
-        ThreadHistoryMode::Legacy => create_fake_rollout,
-        ThreadHistoryMode::Paginated => create_fake_paginated_rollout,
-    };
-    let thread_id = create_rollout(
+fn create_history_rollout(config: &Config, preview: &str) -> Result<ThreadId> {
+    let thread_id = create_fake_rollout(
         config.codex_home.as_path(),
         "2026-01-02T00-00-00",
         "2026-01-02T00:00:00Z",
@@ -1307,8 +1289,7 @@ async fn delete_current_thread_navigates_only_after_success() -> Result<()> {
         (AppServerTarget::Remote { endpoint }, true),
     ] {
         let (mut app, _codex_home) = make_history_test_app().await?;
-        let thread_id =
-            create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "delete me")?;
+        let thread_id = create_history_rollout(&app.config, "delete me")?;
         let (mut server, requests, proxy) = start_recording_app_server(
             &app.config,
             /*blocked_thread_list*/ None,
@@ -1679,8 +1660,7 @@ async fn archive_current_thread_shuts_down_side_threads_before_navigation_or_exi
         .map(|(attachment, side_exists)| (target.clone(), command_center, attachment, side_exists))
     }) {
         let (mut app, _codex_home) = make_history_test_app().await?;
-        let thread_id =
-            create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "archive me")?;
+        let thread_id = create_history_rollout(&app.config, "archive me")?;
         let (mut server, requests, proxy) = start_recording_app_server(
             &app.config,
             /*blocked_thread_list*/ None,
@@ -1897,11 +1877,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
     app.config
         .web_search_mode
         .set(codex_protocol::config_types::WebSearchMode::Disabled)?;
-    let delegation_source = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Legacy,
-        "Approved task source",
-    )?;
+    let delegation_source = create_history_rollout(&app.config, "Approved task source")?;
     Box::pin(app_server.resume_thread(
         &app.local_settings,
         app.config.clone(),
@@ -2053,8 +2029,7 @@ async fn local_daemon_registers_approval_gated_mcp_tools_for_both_start_paths_sc
         starts[0]["config"]["mcp_servers.codex_tui"]
     );
     // Fork another task: this synthetic MCP call has no active turn to cut before.
-    let fork_source =
-        create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "Task to fork")?;
+    let fork_source = create_history_rollout(&app.config, "Task to fork")?;
     let forked = tokio::spawn(
         call_tool(
             3,
@@ -2195,11 +2170,11 @@ async fn local_mcp_respects_configured_servers_and_managed_requirements() -> Res
 }
 
 #[tokio::test]
-async fn older_external_server_starts_without_unsupported_dynamic_tools_or_history() -> Result<()> {
+async fn unsupported_dynamic_tools_retry_preserves_paging_requirement() -> Result<()> {
     let (app, _codex_home) = make_history_test_app().await?;
     let (mut app_server, requests, proxy) = start_recording_app_server_with_history(
         &app.config,
-        HistoryCapabilities::LegacyDynamicToolsAndHistory,
+        HistoryCapabilities::DynamicToolsUnsupported,
         /*blocked_thread_list*/ None,
         /*failed_thread_name*/ None,
         crate::app_server_session::ThreadParamsMode::Embedded,
@@ -2223,14 +2198,12 @@ async fn older_external_server_starts_without_unsupported_dynamic_tools_or_histo
     assert!(!startup.task_tools_available);
 
     let starts = recorded_params(&requests, "thread/start");
-    assert_eq!(starts.len(), 6);
-    for attempts in starts.chunks_exact(3) {
+    assert_eq!(starts.len(), 4);
+    for attempts in starts.chunks_exact(2) {
         assert_eq!(attempts[0]["dynamicTools"][0]["type"], "namespace");
         assert_eq!(attempts[0]["historyMode"], "paginated");
         assert_eq!(attempts[1]["dynamicTools"], serde_json::Value::Null);
         assert_eq!(attempts[1]["historyMode"], "paginated");
-        assert_eq!(attempts[2]["dynamicTools"], serde_json::Value::Null);
-        assert_eq!(attempts[2]["historyMode"], serde_json::Value::Null);
     }
 
     app_server.shutdown().await?;
@@ -2525,11 +2498,7 @@ async fn check_dynamic_tool_requests(
         assert!(!response.success);
     }
 
-    let creation_source = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Legacy,
-        "Background task source",
-    )?;
+    let creation_source = create_history_rollout(&app.config, "Background task source")?;
     app_server
         .resume_thread(
             &app.local_settings,
@@ -2800,7 +2769,7 @@ async fn older_pagination_preserves_prompt_selection_across_page_boundaries() ->
     // The inline scrollback row cap fixes the page boundary between ordinary messages.
     app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(100);
-    let thread_id = create_fake_paginated_rollout(
+    let thread_id = create_fake_rollout(
         codex_home.path(),
         "2026-01-02T00-00-00",
         "2026-01-02T00:00:00Z",
@@ -2817,6 +2786,7 @@ async fn older_pagination_preserves_prompt_selection_across_page_boundaries() ->
     );
     let mut records = std::fs::read_to_string(&path)?
         .lines()
+        .take(1)
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<Result<Vec<_>, _>>()?;
     let user_item = |id: &str, text: &str| {
@@ -3017,7 +2987,7 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
     app.config.codex_home = codex_home.path().to_path_buf().abs();
     app.config.sqlite = SqliteConfig::new_for_testing(codex_home.path().abs());
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(2);
-    let thread_id = create_fake_paginated_rollout(
+    let thread_id = create_fake_rollout(
         codex_home.path(),
         "2026-01-02T00-00-00",
         "2026-01-02T00:00:00Z",
@@ -3034,6 +3004,7 @@ async fn transcript_alt_beginning_loads_every_older_history_page() -> Result<()>
     );
     let mut records = std::fs::read_to_string(&path)?
         .lines()
+        .take(1)
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<Result<Vec<_>, _>>()?;
     let events = std::iter::once(EventMsg::TurnStarted(TurnStartedEvent {
@@ -3295,18 +3266,12 @@ async fn persisted_export_keeps_task_link_markdown_while_display_decodes_it() ->
 }
 
 #[tokio::test]
-async fn remote_legacy_history_start_negotiates_once_for_resume_and_fork() -> Result<()> {
+async fn unsupported_pagination_does_not_retry_start_resume_or_fork() -> Result<()> {
     let (app, _codex_home) = make_history_test_app().await?;
-    let legacy_thread_id =
-        create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "legacy history")?;
-    let paginated_thread_id = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Paginated,
-        "paginated history",
-    )?;
+    let thread_id = create_history_rollout(&app.config, "saved history")?;
     let (mut app_server, requests, proxy) = start_recording_app_server_with_history(
         &app.config,
-        HistoryCapabilities::LegacyOnly,
+        HistoryCapabilities::PaginationUnsupported,
         /*blocked_thread_list*/ None,
         /*failed_thread_name*/ None,
         crate::app_server_session::ThreadParamsMode::Embedded,
@@ -3314,193 +3279,39 @@ async fn remote_legacy_history_start_negotiates_once_for_resume_and_fork() -> Re
     )
     .await?;
 
-    let started = app_server.start_thread(&app.config).await?;
-    let resumed = app_server
-        .resume_thread(
+    assert!(app_server.start_thread(&app.config).await.is_err());
+    assert!(
+        Box::pin(app_server.resume_thread(
             &app.local_settings,
             app.config.clone(),
-            legacy_thread_id,
+            thread_id,
             crate::app_server_session::ResumeModelSettings::RestoreFromThread,
-        )
-        .await?;
-    let forked = app_server
-        .fork_thread(&app.local_settings, app.config.clone(), legacy_thread_id)
-        .await?;
-
-    assert_ne!(started.session.thread_id, legacy_thread_id);
-    assert_eq!(resumed.session.thread_id, legacy_thread_id);
-    assert_ne!(forked.session.thread_id, legacy_thread_id);
+        ))
+        .await
+        .is_err()
+    );
+    assert!(
+        Box::pin(app_server.fork_thread(&app.local_settings, app.config.clone(), thread_id))
+            .await
+            .is_err()
+    );
     let starts = recorded_params(&requests, "thread/start");
-    assert_eq!(starts.len(), 2);
+    assert_eq!(starts.len(), 1);
     assert_eq!(starts[0]["historyMode"], "paginated");
-    assert_eq!(starts[1]["historyMode"], serde_json::Value::Null);
-
     for method in ["thread/resume", "thread/fork"] {
-        let params = recorded_params(&requests, method);
-        assert_eq!(params.len(), 1, "legacy {method} must not be reprobed");
-        assert_ne!(params[0]["excludeTurns"], true);
-    }
-    assert!(recorded_params(&requests, "thread/turns/list").is_empty());
-    assert!(recorded_params(&requests, "thread/items/list").is_empty());
-
-    let initial_read_count = recorded_params(&requests, "thread/read").len();
-    let exported = crate::app::transcript_export::load_export_transcript(
-        &mut app_server,
-        paginated_thread_id,
-        crate::thread_transcript::RawReasoningVisibility::Hidden,
-        Some(&app.config),
-        vec![Arc::new(PlainHistoryCell::new(vec!["visible".into()]))],
-    )
-    .await
-    .map_err(|error| color_eyre::eyre::eyre!(error))?;
-    assert_eq!(exported[0].raw_lines()[0].to_string(), "visible");
-    assert!(
-        recorded_params(&requests, "thread/read")[initial_read_count..]
-            .iter()
-            .any(|params| params["includeTurns"] == true)
-    );
-    assert_eq!(recorded_params(&requests, "thread/turns/list").len(), 1);
-
-    let (_status_sender, status_updates) = tokio::sync::broadcast::channel(/*capacity*/ 1);
-    let response = crate::dynamic_tools::execute(
-        app_server.request_handle(),
-        codex_app_server_protocol::DynamicToolCallParams {
-            thread_id: started.session.thread_id.to_string(),
-            turn_id: "source-turn".to_string(),
-            call_id: "legacy-wait".to_string(),
-            namespace: Some(crate::dynamic_tools::NAMESPACE.to_string()),
-            tool: "wait_threads".to_string(),
-            arguments: serde_json::json!({
-                "targets": [{"threadId": legacy_thread_id}],
-                "timeoutMs": 0
-            }),
-        },
-        codex_app_server_protocol::ThreadStartParams::default(),
-        app.config.features.get().clone(),
-        status_updates,
-        /*app_event_tx*/ None,
-    )
-    .await;
-    assert!(response.success, "{response:?}");
-    assert!(
-        recorded_params(&requests, "thread/read")
-            .iter()
-            .any(|params| {
-                params["threadId"] == legacy_thread_id.to_string() && params["includeTurns"] == true
-            })
-    );
-
-    app_server.shutdown().await?;
-    proxy.await??;
-    Ok(())
-}
-
-#[tokio::test]
-async fn remote_legacy_history_start_retries_unsupported_paginated_variant() -> Result<()> {
-    let (app, _codex_home) = make_history_test_app().await?;
-    let (mut app_server, requests, proxy) = start_recording_app_server_with_history(
-        &app.config,
-        HistoryCapabilities::LegacyOnlyUnsupportedVariant,
-        /*blocked_thread_list*/ None,
-        /*failed_thread_name*/ None,
-        crate::app_server_session::ThreadParamsMode::Embedded,
-        LoaderOverrides::default(),
-    )
-    .await?;
-
-    app_server.start_thread(&app.config).await?;
-
-    let starts = recorded_params(&requests, "thread/start");
-    assert_eq!(starts.len(), 2);
-    assert_eq!(starts[0]["historyMode"], "paginated");
-    assert_eq!(starts[1]["historyMode"], serde_json::Value::Null);
-
-    app_server.shutdown().await?;
-    proxy.await??;
-    Ok(())
-}
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum LegacyHistoryRequest {
-    Resume,
-    Fork,
-}
-
-async fn assert_remote_legacy_history_retry(request: LegacyHistoryRequest) -> Result<()> {
-    let (app, _codex_home) = make_history_test_app().await?;
-    let legacy_thread_id =
-        create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "legacy history")?;
-    let (mut app_server, requests, proxy) = start_recording_app_server_with_history(
-        &app.config,
-        HistoryCapabilities::LegacyOnly,
-        /*blocked_thread_list*/ None,
-        /*failed_thread_name*/ None,
-        crate::app_server_session::ThreadParamsMode::Embedded,
-        LoaderOverrides::default(),
-    )
-    .await?;
-
-    let method = match request {
-        LegacyHistoryRequest::Resume => {
-            let resumed = app_server
-                .resume_thread(
-                    &app.local_settings,
-                    app.config.clone(),
-                    legacy_thread_id,
-                    crate::app_server_session::ResumeModelSettings::RestoreFromThread,
-                )
-                .await?;
-            assert_eq!(resumed.session.thread_id, legacy_thread_id);
-            "thread/resume"
-        }
-        LegacyHistoryRequest::Fork => {
-            let forked = app_server
-                .fork_thread(&app.local_settings, app.config.clone(), legacy_thread_id)
-                .await?;
-            assert_ne!(forked.session.thread_id, legacy_thread_id);
-            "thread/fork"
-        }
-    };
-    let attempts = recorded_params(&requests, method);
-    if request == LegacyHistoryRequest::Resume {
-        assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts[0]["excludeTurns"], true);
-    } else {
+        let attempts = recorded_params(&requests, method);
         assert_eq!(attempts.len(), 1);
+        assert_eq!(attempts[0]["excludeTurns"], true);
     }
-    assert_ne!(
-        attempts.last().expect("history request")["excludeTurns"],
-        true
-    );
-    assert!(recorded_params(&requests, "thread/turns/list").is_empty());
-    assert!(recorded_params(&requests, "thread/items/list").is_empty());
-
     app_server.shutdown().await?;
     proxy.await??;
     Ok(())
-}
-
-#[tokio::test]
-async fn remote_legacy_history_resume_retries_generic_method_not_found() -> Result<()> {
-    Box::pin(assert_remote_legacy_history_retry(
-        LegacyHistoryRequest::Resume,
-    ))
-    .await
-}
-
-#[tokio::test]
-async fn remote_legacy_history_fork_avoids_unsupported_fields() -> Result<()> {
-    assert_remote_legacy_history_retry(LegacyHistoryRequest::Fork).await
 }
 
 #[tokio::test]
 async fn paginated_fork_survives_post_response_hydration_failure() -> Result<()> {
     let (app, _codex_home) = Box::pin(make_history_test_app()).await?;
-    let parent_thread_id = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Paginated,
-        "paginated fork parent",
-    )?;
+    let parent_thread_id = create_history_rollout(&app.config, "paginated fork parent")?;
     let (mut app_server, requests, proxy) = start_recording_app_server_with_history(
         &app.config,
         HistoryCapabilities::ForkHydrationFails,
@@ -3541,11 +3352,7 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
     // Keep initial hydration within the inline scrollback budget so refill has work to do.
     app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(8);
-    let thread_id = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Paginated,
-        "scrollback pagination",
-    )?;
+    let thread_id = create_history_rollout(&app.config, "scrollback pagination")?;
     let path = rollout_path(
         codex_home.path(),
         "2026-01-02T00-00-00",
@@ -3553,6 +3360,7 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
     );
     let mut records = std::fs::read_to_string(&path)?
         .lines()
+        .take(1)
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<Result<Vec<_>, _>>()?;
     let events = std::iter::once(EventMsg::TurnStarted(TurnStartedEvent {
@@ -3728,16 +3536,7 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
 #[tokio::test]
 async fn paginated_workflows_never_request_full_thread_history() -> Result<()> {
     let (app, _codex_home) = make_history_test_app().await?;
-    let paginated_thread_id = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Paginated,
-        "paginated visible history",
-    )?;
-    let legacy_thread_id = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Legacy,
-        "legacy visible history",
-    )?;
+    let paginated_thread_id = create_history_rollout(&app.config, "paginated visible history")?;
     let (mut app_server, requests, proxy) = start_recording_app_server(
         &app.config,
         /*blocked_thread_list*/ None,
@@ -3745,7 +3544,6 @@ async fn paginated_workflows_never_request_full_thread_history() -> Result<()> {
     )
     .await?;
 
-    app_server.remember_thread_history_mode(paginated_thread_id, ThreadHistoryMode::Legacy);
     let resumed = Box::pin(app_server.resume_thread(
         &app.local_settings,
         app.config.clone(),
@@ -3792,7 +3590,7 @@ async fn paginated_workflows_never_request_full_thread_history() -> Result<()> {
     let previous_read_count = paginated_reads.len();
     let preview = crate::resume_picker::load_transcript_preview(
         &mut app_server,
-        legacy_thread_id,
+        paginated_thread_id,
         Some(&app.config),
     )
     .await?;
@@ -3804,46 +3602,15 @@ async fn paginated_workflows_never_request_full_thread_history() -> Result<()> {
         .collect::<Vec<_>>();
     assert_eq!(preview_include_turns, vec![false]);
 
-    let previous_read_count = preview_reads.len();
-    crate::thread_transcript::load_session_transcript(
-        &mut app_server,
-        legacy_thread_id,
-        crate::thread_transcript::RawReasoningVisibility::Hidden,
-        Some(&app.config),
-    )
-    .await?;
-    let legacy_reads = recorded_params(&requests, "thread/read");
-    let legacy_include_turns = legacy_reads[previous_read_count..]
-        .iter()
-        .map(|params| params["includeTurns"].as_bool().unwrap_or(false))
-        .collect::<Vec<_>>();
-    assert_eq!(legacy_include_turns, vec![false, true]);
-
     app_server.shutdown().await?;
     proxy.await??;
     Ok(())
 }
 
 #[tokio::test]
-async fn agents_overview_stop_uses_history_mode_for_turn_lookup() -> Result<()> {
+async fn agents_overview_stop_uses_one_bounded_page_for_turn_lookup() -> Result<()> {
     let (mut app, _codex_home) = make_history_test_app().await?;
-    let paginated_thread_id = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Paginated,
-        "paginated background task",
-    )?;
-    let cases = [
-        (paginated_thread_id, vec![false], 1),
-        (
-            create_history_rollout(
-                &app.config,
-                ThreadHistoryMode::Legacy,
-                "legacy background task",
-            )?,
-            vec![false, true],
-            0,
-        ),
-    ];
+    let paginated_thread_id = create_history_rollout(&app.config, "paginated background task")?;
     let (mut app_server, requests, proxy) = start_recording_app_server_with_history(
         &app.config,
         HistoryCapabilities::Current,
@@ -3854,24 +3621,16 @@ async fn agents_overview_stop_uses_history_mode_for_turn_lookup() -> Result<()> 
     )
     .await?;
 
-    for (thread_id, expected_include_turns, expected_turn_page_count) in cases {
-        let previous_reads = recorded_params(&requests, "thread/read");
-        let previous_turn_page_count = recorded_params(&requests, "thread/turns/list").len();
-
-        app.stop_agents_overview_thread(&mut app_server, thread_id)
-            .await;
-
-        let reads = recorded_params(&requests, "thread/read");
-        let include_turns = reads[previous_reads.len()..]
-            .iter()
-            .map(|params| params["includeTurns"].as_bool().unwrap_or(false))
-            .collect::<Vec<_>>();
-        assert_eq!(include_turns, expected_include_turns);
-        assert_eq!(
-            recorded_params(&requests, "thread/turns/list").len() - previous_turn_page_count,
-            expected_turn_page_count
-        );
-    }
+    app.stop_agents_overview_thread(&mut app_server, paginated_thread_id)
+        .await;
+    assert!(recorded_params(&requests, "thread/read").is_empty());
+    let pages = recorded_params(&requests, "thread/turns/list");
+    assert_eq!(pages.len(), 1);
+    assert_eq!(pages[0]["threadId"], paginated_thread_id.to_string());
+    assert_eq!(
+        pages[0]["limit"],
+        crate::app_server_session::INITIAL_HISTORY_TURN_LIMIT
+    );
 
     app_server.shutdown().await?;
     proxy.await??;
@@ -3963,7 +3722,7 @@ async fn instance_child_never_spawns_visible_dashboard_discovery() -> Result<()>
 async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable() -> Result<()> {
     for (capabilities, expected_sort_keys) in [
         (
-            HistoryCapabilities::LegacyOnly,
+            HistoryCapabilities::RecencySortUnsupported,
             vec!["recency_at", "recency_at", "updated_at", "updated_at"],
         ),
         (
@@ -4046,47 +3805,9 @@ async fn agents_overview_seeds_loaded_threads_when_recent_listing_is_unavailable
 }
 
 #[tokio::test]
-async fn agents_overview_stop_uses_full_history_after_legacy_negotiation() -> Result<()> {
-    let (mut app, _codex_home) = make_history_test_app().await?;
-    let thread_id = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Paginated,
-        "paginated background task",
-    )?;
-    let (mut app_server, requests, proxy) = start_recording_app_server_with_history(
-        &app.config,
-        HistoryCapabilities::LegacyOnly,
-        /*blocked_thread_list*/ None,
-        /*failed_thread_name*/ None,
-        crate::app_server_session::ThreadParamsMode::Embedded,
-        LoaderOverrides::default(),
-    )
-    .await?;
-    app_server.start_thread(&app.config).await?;
-
-    app.stop_agents_overview_thread(&mut app_server, thread_id)
-        .await;
-
-    let include_turns = recorded_params(&requests, "thread/read")
-        .into_iter()
-        .map(|params| params["includeTurns"].as_bool().unwrap_or(false))
-        .collect::<Vec<_>>();
-    assert_eq!(include_turns, vec![false, true]);
-    assert!(recorded_params(&requests, "thread/turns/list").is_empty());
-
-    app_server.shutdown().await?;
-    proxy.await??;
-    Ok(())
-}
-
-#[tokio::test]
 async fn cold_paginated_subagent_transcript_excludes_inherited_parent_history() -> Result<()> {
     let (app, codex_home) = make_history_test_app().await?;
-    let parent_thread_id = create_history_rollout(
-        &app.config,
-        ThreadHistoryMode::Paginated,
-        "parent-only paginated history",
-    )?;
+    let parent_thread_id = create_history_rollout(&app.config, "parent-only paginated history")?;
     let child_timestamp = "2026-01-02T00-00-01";
     let child_thread_id = ThreadId::from_string(
         &create_fake_parented_rollout_with_source(
@@ -4120,7 +3841,6 @@ async fn cold_paginated_subagent_transcript_excludes_inherited_parent_history() 
         .map(serde_json::from_str::<serde_json::Value>)
         .collect::<Result<Vec<_>, _>>()?;
     let mut meta = child_lines.remove(/*index*/ 0);
-    meta["payload"]["history_mode"] = serde_json::json!("paginated");
     meta["payload"]["subagent_history_start_ordinal"] = serde_json::json!(3);
     meta["ordinal"] = serde_json::json!(0);
     for (index, line) in child_lines.iter_mut().enumerate() {
@@ -4158,34 +3878,6 @@ async fn cold_paginated_subagent_transcript_excludes_inherited_parent_history() 
     let lines = std::iter::once(meta)
         .chain([inherited_response, inherited_event])
         .chain(child_lines)
-        .chain([
-            rollout_record(
-                /*ordinal*/ 5,
-                "event_msg",
-                serde_json::json!({
-                    "type": "task_started",
-                    "turn_id": "child-visible-turn",
-                    "model_context_window": null,
-                }),
-            ),
-            rollout_record(
-                /*ordinal*/ 6,
-                "event_msg",
-                serde_json::json!({
-                    "type": "item_completed",
-                    "thread_id": child_thread_id,
-                    "turn_id": "child-visible-turn",
-                    "item": {
-                        "type": "UserMessage",
-                        "id": "child-visible-user",
-                        "content": [{
-                            "type": "text",
-                            "text": "child-only paginated history",
-                        }],
-                    },
-                }),
-            ),
-        ])
         .map(|line| line.to_string())
         .collect::<Vec<_>>()
         .join("\n");
@@ -5659,7 +5351,6 @@ fn session_lifecycle_avoids_redundant_subagent_metadata_reads_for_target(
                             path: Some(root_rollout_path),
                             thread_id: root_thread_id,
                             cwd: None,
-                            history_mode: None,
                         },
                     )
                     .await?;
@@ -5806,8 +5497,7 @@ async fn external_writer_escape_preserves_snapshot_and_explicit_quits() -> Resul
         AppServerTarget::Remote { endpoint },
     ] {
         let (mut app, _codex_home) = make_history_test_app().await?;
-        let thread_id =
-            create_history_rollout(&app.config, ThreadHistoryMode::Legacy, "owned elsewhere")?;
+        let thread_id = create_history_rollout(&app.config, "owned elsewhere")?;
         let (mut server, requests, proxy) = start_recording_app_server(
             &app.config,
             /*blocked_thread_list*/ None,
@@ -5900,16 +5590,8 @@ async fn command_center_read_only_open_requests_and_failure_preservation() -> Re
             )
             .map_err(std::io::Error::other)?;
         }
-        let history_mode = if matches!(
-            history_capabilities,
-            HistoryCapabilities::ItemsListFails | HistoryCapabilities::ItemsAndSummaryTurnsFail
-        ) {
-            ThreadHistoryMode::Paginated
-        } else {
-            ThreadHistoryMode::Legacy
-        };
-        let thread_id = create_history_rollout(&app.config, history_mode, "Locked task")?;
-        if history_mode == ThreadHistoryMode::Paginated {
+        let thread_id = create_history_rollout(&app.config, "Locked task")?;
+        if saved_turn_count > 0 {
             let path = rollout_path(
                 app.config.codex_home.as_path(),
                 "2026-01-02T00-00-00",
@@ -6123,11 +5805,7 @@ async fn provider_error_preserves_partial_history_notice() -> Result<()> {
         }
         let mut saved_config = app.config.clone();
         saved_config.model_provider_id = "missing_provider".into();
-        let thread_id = create_history_rollout(
-            &saved_config,
-            ThreadHistoryMode::Paginated,
-            "Saved provider chat",
-        )?;
+        let thread_id = create_history_rollout(&saved_config, "Saved provider chat")?;
         let (mut server, requests, proxy) = start_recording_app_server_with_history(
             &app.config,
             HistoryCapabilities::ItemsListFails,
@@ -6148,7 +5826,6 @@ async fn provider_error_preserves_partial_history_notice() -> Result<()> {
                 path: None,
                 thread_id,
                 cwd: None,
-                history_mode: Some(ThreadHistoryMode::Paginated),
             };
             Box::pin(app.resume_target_session(&mut tui, &mut server, target)).await?;
         }

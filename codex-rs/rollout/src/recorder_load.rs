@@ -1,4 +1,4 @@
-//! Native Legacy rollout admission shared by item-only and positioned replay.
+//! Native rollout admission shared by item-only and positioned replay.
 
 use std::io;
 use std::path::Path;
@@ -83,15 +83,18 @@ fn admit_records<S, T>(
             trace!("skipping legacy ghost_snapshot rollout line");
             continue;
         }
-        if thread_id.is_none() {
-            // The first SessionMeta belongs to this rollout. Later SessionMeta lines
-            // can be copied from fork history, so only validate unknown history modes
-            // before we have parsed the rollout's own SessionMeta.
+        // A copied ancestor's metadata must never replace an invalid birth header.
+        let is_birth = thread_id.is_none()
+            && value.get("type").and_then(Value::as_str) == Some("session_meta");
+        if is_birth {
             reject_unknown_thread_history_mode(&value)?;
         }
 
         let rollout_line = match crate::decode_rollout_line(value) {
             Ok(rollout_line) => rollout_line,
+            Err(e) if is_birth => {
+                return Err(io::Error::other(format!("invalid session metadata: {e}")));
+            }
             Err(e) => {
                 trace!("failed to parse rollout line: {e}");
                 parse_errors = parse_errors.saturating_add(1);

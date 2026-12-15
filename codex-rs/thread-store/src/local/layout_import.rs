@@ -11,7 +11,6 @@ use std::path::PathBuf;
 use std::time::SystemTime;
 
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
 use codex_rollout::ManagedRolloutLayout;
 use codex_rollout::SESSIONS_SUBDIR;
@@ -200,10 +199,7 @@ async fn session_id(path: &Path, owner: ThreadId) -> ThreadStoreResult<ThreadId>
         .await
         .map_err(failure)?
         .meta;
-    if meta.id != owner
-        || meta.history_mode != ThreadHistoryMode::Paginated
-        || codex_rollout::thread_id_from_rollout_path(path) != Some(owner)
-    {
+    if meta.id != owner || codex_rollout::thread_id_from_rollout_path(path) != Some(owner) {
         return Err(failure(invalid(path)));
     }
     Ok(meta.session_id.into())

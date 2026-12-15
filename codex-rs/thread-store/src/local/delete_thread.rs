@@ -399,7 +399,6 @@ fn remove_empty_dir(path: &Path) -> std::io::Result<()> {
 mod tests {
     use codex_protocol::ThreadId;
     use codex_protocol::protocol::HistoryPosition;
-    use codex_protocol::protocol::ThreadHistoryMode;
     use codex_protocol::protocol::ThreadMemoryMode;
     use codex_utils_absolute_path::test_support::PathExt;
     use pretty_assertions::assert_eq;
@@ -415,7 +414,6 @@ mod tests {
     use crate::local::test_support::write_archived_session_file;
     use crate::local::test_support::write_session_file;
     use crate::local::test_support::write_session_file_with;
-    use crate::local::test_support::write_session_file_with_history_mode;
     use crate::local::thread_history::projection_state;
     use crate::local::thread_history_materialization::materialize_to_sqlite;
 
@@ -497,13 +495,8 @@ mod tests {
         let source_uuid = Uuid::from_u128(303);
         let source_thread_id =
             ThreadId::from_string(&source_uuid.to_string()).expect("valid source thread id");
-        let source_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-00",
-            source_uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("source session file");
+        let source_path = write_session_file(home.path(), "2025-01-03T12-00-00", source_uuid)
+            .expect("source session file");
         let child = Uuid::from_u128(304);
         let child_path = write_session_file_with(
             home.path(),
@@ -514,14 +507,13 @@ mod tests {
             child,
             "Archived user message",
             Some("test-provider"),
-            ThreadHistoryMode::Paginated,
         )
         .expect("child session file");
         set_history_base(
             child_path.as_path(),
             HistoryPosition {
                 thread_id: source_thread_id,
-                end_ordinal_exclusive: 1,
+                end_ordinal_exclusive: 3,
                 end_byte_offset: std::fs::metadata(source_path.as_path())
                     .expect("source rollout metadata")
                     .len(),
@@ -557,13 +549,8 @@ mod tests {
         let store = LocalThreadStore::new(config, Some(state_db));
         let thread_uuid = Uuid::from_u128(320);
         let thread_id = ThreadId::from_string(&thread_uuid.to_string()).expect("thread id");
-        let source_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-00",
-            thread_uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("source session file");
+        let source_path = write_session_file(home.path(), "2025-01-03T12-00-00", thread_uuid)
+            .expect("source session file");
         let replacement_uuid = Uuid::from_u128(321);
         let replacement_rollout_id =
             ThreadId::from_string(&replacement_uuid.to_string()).expect("replacement rollout id");
@@ -581,24 +568,20 @@ mod tests {
             replacement_path.as_path(),
             HistoryPosition {
                 thread_id,
-                end_ordinal_exclusive: 1,
+                end_ordinal_exclusive: 3,
                 end_byte_offset: std::fs::metadata(source_path.as_path())
                     .expect("source rollout metadata")
                     .len(),
             },
         );
-        let child_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-02",
-            Uuid::from_u128(322),
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("child session file");
+        let child_path =
+            write_session_file(home.path(), "2025-01-03T12-00-02", Uuid::from_u128(322))
+                .expect("child session file");
         set_history_base(
             child_path.as_path(),
             HistoryPosition {
                 thread_id: replacement_rollout_id,
-                end_ordinal_exclusive: 2,
+                end_ordinal_exclusive: 4,
                 end_byte_offset: std::fs::metadata(replacement_path.as_path())
                     .expect("replacement rollout metadata")
                     .len(),
@@ -703,28 +686,18 @@ mod tests {
         let source_uuid = Uuid::from_u128(307);
         let source_thread_id =
             ThreadId::from_string(&source_uuid.to_string()).expect("valid source thread id");
-        let source_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-00",
-            source_uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("source session file");
+        let source_path = write_session_file(home.path(), "2025-01-03T12-00-00", source_uuid)
+            .expect("source session file");
         let child_uuid = Uuid::from_u128(308);
         let child_thread_id =
             ThreadId::from_string(&child_uuid.to_string()).expect("valid child thread id");
-        let child_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-01",
-            child_uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("child session file");
+        let child_path = write_session_file(home.path(), "2025-01-03T12-00-01", child_uuid)
+            .expect("child session file");
         set_history_base(
             child_path.as_path(),
             HistoryPosition {
                 thread_id: source_thread_id,
-                end_ordinal_exclusive: 1,
+                end_ordinal_exclusive: 3,
                 end_byte_offset: std::fs::metadata(source_path.as_path())
                     .expect("source rollout metadata")
                     .len(),
@@ -747,51 +720,30 @@ mod tests {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let owner = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
-        for (parent_uuid, child_uuid, history_mode) in [
-            (
-                Uuid::from_u128(309),
-                Uuid::from_u128(310),
-                ThreadHistoryMode::Legacy,
-            ),
-            (
-                Uuid::from_u128(312),
-                Uuid::from_u128(313),
-                ThreadHistoryMode::Paginated,
-            ),
-        ] {
-            let parent_thread_id =
-                ThreadId::from_string(&parent_uuid.to_string()).expect("valid parent thread id");
-            let parent_path = write_session_file_with_history_mode(
-                home.path(),
-                "2025-01-03T12-00-00",
-                parent_uuid,
-                history_mode,
-            )
+        let parent_uuid = Uuid::from_u128(312);
+        let child_uuid = Uuid::from_u128(313);
+        let parent_thread_id =
+            ThreadId::from_string(&parent_uuid.to_string()).expect("valid parent thread id");
+        let parent_path = write_session_file(home.path(), "2025-01-03T12-00-00", parent_uuid)
             .expect("parent session file");
-            let child_thread_id =
-                ThreadId::from_string(&child_uuid.to_string()).expect("valid child thread id");
-            let child_path = write_session_file_with_history_mode(
-                home.path(),
-                "2025-01-03T12-00-01",
-                child_uuid,
-                history_mode,
-            )
+        let child_thread_id =
+            ThreadId::from_string(&child_uuid.to_string()).expect("valid child thread id");
+        let child_path = write_session_file(home.path(), "2025-01-03T12-00-01", child_uuid)
             .expect("child session file");
-            let _owner_guard = owner
-                .acquire_writer_lock(child_thread_id)
-                .expect("acquire child writer lock");
+        let _owner_guard = owner
+            .acquire_writer_lock(child_thread_id)
+            .expect("acquire child writer lock");
 
-            let error = store
-                .delete_threads(DeleteThreadsParams {
-                    thread_ids: vec![parent_thread_id, child_thread_id],
-                })
-                .await
-                .expect_err("owned descendant should block deletion");
+        let error = store
+            .delete_threads(DeleteThreadsParams {
+                thread_ids: vec![parent_thread_id, child_thread_id],
+            })
+            .await
+            .expect_err("owned descendant should block deletion");
 
-            assert!(matches!(error, ThreadStoreError::Conflict { .. }));
-            assert!(parent_path.exists());
-            assert!(child_path.exists());
-        }
+        assert!(matches!(error, ThreadStoreError::Conflict { .. }));
+        assert!(parent_path.exists());
+        assert!(child_path.exists());
     }
 
     #[tokio::test]
@@ -856,13 +808,8 @@ mod tests {
         let store = LocalThreadStore::new(config.clone(), /*state_db*/ None);
         let uuid = Uuid::from_u128(312);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let rollout_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-00",
-            uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("session file");
+        let rollout_path =
+            write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
         let pool = codex_state::open_thread_history_db(&config.sqlite)
             .await
             .expect("open existing thread history database");
@@ -940,13 +887,8 @@ SELECT
         let store = LocalThreadStore::new(config, Some(state_db));
         let uuid = Uuid::from_u128(306);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let rollout_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-00",
-            uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("session file");
+        let rollout_path =
+            write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
         let pool = codex_state::open_thread_history_db(
             &codex_state::SqliteConfig::new_for_testing(home.path().abs()),
         )

@@ -62,7 +62,6 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::ReviewDecision;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use codex_tools::FreeformTool;
@@ -3233,7 +3232,6 @@ async fn code_mode_resumed_wait_does_not_certify_a_reused_runtime_cell() -> Resu
     };
     let mut builder = test_codex()
         .with_model("test-gpt-5.1-codex")
-        .with_history_mode(ThreadHistoryMode::Legacy)
         .with_config(configure);
     let initial = builder.build(&server).await?;
     let seed = responses::mount_sse_sequence(

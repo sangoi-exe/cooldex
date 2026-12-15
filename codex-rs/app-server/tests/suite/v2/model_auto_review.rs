@@ -706,7 +706,7 @@ async fn explicit_cold_resume_validates_the_selected_catalog_default() -> Result
             home.path(),
             timestamp,
             "2025-01-05T12:00:00Z",
-            "Legacy history without model metadata",
+            "Saved history without model metadata",
             Some("mock_provider"),
             /*git_info*/ None,
         )?;
@@ -715,12 +715,15 @@ async fn explicit_cold_resume_validates_the_selected_catalog_default() -> Result
             .lines()
             .map(serde_json::from_str)
             .collect::<std::result::Result<_, _>>()?;
-        assert_eq!(lines.len(), 3);
+        assert_eq!(lines.len(), 5);
         assert_eq!(lines[0]["type"], "session_meta");
+        assert_eq!(lines[0]["payload"]["history_mode"], "paginated");
         assert_eq!(lines[0]["payload"].get("model"), None);
-        assert_eq!(lines[1]["type"], "response_item");
-        assert_eq!(lines[2]["type"], "event_msg");
-        assert_eq!(lines[2]["payload"]["type"], "user_message");
+        assert_eq!(lines[1]["payload"]["type"], "task_started");
+        assert_eq!(lines[2]["type"], "response_item");
+        assert_eq!(lines[3]["payload"]["type"], "item_completed");
+        assert_eq!(lines[3]["payload"]["item"]["type"], "UserMessage");
+        assert_eq!(lines[4]["payload"]["type"], "task_complete");
         thread_ids.push(thread_id);
     }
 

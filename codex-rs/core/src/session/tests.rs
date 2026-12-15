@@ -4696,10 +4696,10 @@ async fn fork_startup_context_then_first_turn_diff() -> anyhow::Result<()> {
         codex_config::Constrained::allow_any(AskForApproval::UnlessTrusted);
     let forked = initial
         .thread_manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             usize::MAX,
             core_test_support::test_codex::StartThreadOptions::new(fork_config.clone()),
-            rollout_path,
+            RolloutRecorder::get_rollout_history(&rollout_path).await?,
         )
         .await?;
 
@@ -4907,7 +4907,6 @@ async fn set_rate_limits_retains_previous_credits() {
         app_server_client_version: None,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
-        history_mode: Default::default(),
         forked_from_thread_id: None,
         parent_thread_id: None,
         thread_source: None,
@@ -5030,7 +5029,6 @@ async fn set_rate_limits_updates_plan_type_when_present() {
         app_server_client_version: None,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
-        history_mode: Default::default(),
         forked_from_thread_id: None,
         parent_thread_id: None,
         thread_source: None,
@@ -5317,13 +5315,6 @@ fn success_flag_true_with_no_error_and_content_used() {
 }
 
 async fn open_thread_persistence(session: &mut Session) -> PathBuf {
-    open_thread_persistence_with_mode(session, Default::default()).await
-}
-
-async fn open_thread_persistence_with_mode(
-    session: &mut Session,
-    history_mode: codex_protocol::protocol::ThreadHistoryMode,
-) -> PathBuf {
     let config = session.get_config().await;
     let live_thread = LiveThread::create(
         Arc::clone(&session.services.thread_store),
@@ -5344,7 +5335,6 @@ async fn open_thread_persistence_with_mode(
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: config.agent_usage_hint_binding.clone(),
-            history_mode,
             subagent_history_start_ordinal: None,
             history_base: None,
             initial_window_id: Uuid::now_v7().to_string(),
@@ -5663,7 +5653,6 @@ pub(crate) async fn make_session_configuration_for_tests() -> SessionConfigurati
         app_server_client_version: None,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
-        history_mode: Default::default(),
         forked_from_thread_id: None,
         parent_thread_id: None,
         thread_source: None,
@@ -7521,7 +7510,6 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         app_server_client_version: None,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
-        history_mode: Default::default(),
         forked_from_thread_id: None,
         parent_thread_id: None,
         thread_source: None,
@@ -7848,7 +7836,6 @@ async fn make_session_with_config_and_rx(
         app_server_client_version: None,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
-        history_mode: Default::default(),
         forked_from_thread_id: None,
         parent_thread_id: None,
         thread_source: None,
@@ -7986,7 +7973,6 @@ async fn make_session_with_history_source_and_agent_control_and_rx(
         app_server_client_version: None,
         session_source: session_source.clone(),
         root_capabilities_restricted: session_source.is_non_root_agent(),
-        history_mode: Default::default(),
         forked_from_thread_id: None,
         parent_thread_id: None,
         thread_source: None,
@@ -9663,7 +9649,6 @@ async fn shutdown_complete_does_not_append_to_thread_store_after_shutdown() {
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: config.agent_usage_hint_binding.clone(),
-            history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
             initial_window_id: Uuid::now_v7().to_string(),
@@ -9803,7 +9788,6 @@ async fn submission_loop_channel_close_runs_full_thread_teardown() -> anyhow::Re
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: config.agent_usage_hint_binding.clone(),
-            history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
             initial_window_id: Uuid::now_v7().to_string(),
@@ -10117,7 +10101,6 @@ where
         app_server_client_version: None,
         session_source: SessionSource::Exec,
         root_capabilities_restricted: false,
-        history_mode: Default::default(),
         forked_from_thread_id: None,
         parent_thread_id: None,
         thread_source: None,
@@ -12876,7 +12859,6 @@ async fn attach_test_thread_store(session: &mut Session, thread_store: Arc<dyn T
             selected_capability_roots: Vec::new(),
             multi_agent_version: None,
             agent_usage_hint_binding: config.agent_usage_hint_binding.clone(),
-            history_mode: Default::default(),
             subagent_history_start_ordinal: None,
             history_base: None,
             initial_window_id: Uuid::now_v7().to_string(),

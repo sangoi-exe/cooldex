@@ -16,8 +16,6 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
-use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_state::BackfillState;
 use codex_state::BackfillStats;
 use codex_state::BackfillStatus;
@@ -76,7 +74,8 @@ pub fn builder_from_items(
     items: &[RolloutItem],
     rollout_path: &Path,
 ) -> Option<ThreadMetadataBuilder> {
-    if let Some(session_meta) = items.iter().find_map(|item| match item {
+    // Merge-safety anchor: a filename cannot establish the persisted history contract.
+    let session_meta = items.iter().find_map(|item| match item {
         RolloutItem::SessionMeta(meta_line) => Some(meta_line),
         RolloutItem::ResponseItem(_)
         | RolloutItem::InterAgentCommunication(_)
@@ -93,22 +92,8 @@ pub fn builder_from_items(
         | RolloutItem::DynamicToolsUpdated { .. }
         | RolloutItem::SecurityRiskScore(_)
         | RolloutItem::EventMsg(_) => None,
-    }) && let Some(builder) = builder_from_session_meta(session_meta, rollout_path)
-    {
-        return Some(builder);
-    }
-
-    let file_name = rollout_path.file_name()?.to_str()?;
-    let file_name = RolloutFileName::parse(file_name)?;
-    let created_ts = file_name.timestamp();
-    let created_at =
-        DateTime::<Utc>::from_timestamp(created_ts.unix_timestamp(), 0)?.with_nanosecond(0)?;
-    Some(ThreadMetadataBuilder::new(
-        file_name.thread_id(),
-        rollout_path.to_path_buf(),
-        created_at,
-        SessionSource::default(),
-    ))
+    })?;
+    builder_from_session_meta(session_meta, rollout_path)
 }
 
 /// Returns the stable thread ID from a canonical filename, including a reverted rollout's name.
@@ -359,10 +344,6 @@ pub(crate) async fn backfill_sessions_with_lease(
                     }
                     metadata.cwd = normalize_cwd_for_state_db(&metadata.cwd);
                     let memory_mode = outcome.memory_mode.unwrap_or_else(|| "enabled".to_string());
-                    // Paginated metadata updates are SQLite-only. Use the rollout mode to seed a
-                    // missing row, then keep the value from SQLite.
-                    let restore_memory_mode_from_rollout = existing_metadata.is_none()
-                        || matches!(metadata.history_mode, ThreadHistoryMode::Legacy);
                     if let Some(existing_metadata) = existing_metadata.as_ref() {
                         metadata
                             .rollout_path
@@ -382,7 +363,8 @@ pub(crate) async fn backfill_sessions_with_lease(
                         stats.failed = stats.failed.saturating_add(1);
                         warn!("failed to upsert rollout {}: {err}", rollout.path.display());
                     } else {
-                        if restore_memory_mode_from_rollout
+                        // Merge-safety anchor: the rollout seeds memory mode only until SQLite owns it.
+                        if existing_metadata.is_none()
                             && let Err(err) = runtime
                                 .set_thread_memory_mode(metadata.id, memory_mode.as_str())
                                 .await

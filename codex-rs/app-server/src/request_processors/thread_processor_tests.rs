@@ -350,14 +350,45 @@ mod thread_processor_behavior_tests {
             duration_ms: None,
         };
 
-        let turns = reconstruct_thread_turns_for_turns_list(
+        let first = build_thread_resume_initial_turns_page(
             &persisted_items,
             ThreadStatus::Idle,
             /*has_live_running_thread*/ false,
             Some(active_turn.clone()),
+            &ThreadResumeInitialTurnsPageParams {
+                limit: Some(1),
+                sort_direction: Some(SortDirection::Desc),
+                items_view: Some(TurnItemsView::Full),
+            },
+        )
+        .expect("initial page");
+        assert_eq!(first.data, [active_turn.clone()]);
+        let cursor = first.next_cursor.expect("older in-memory turn");
+        let older = build_thread_turns_page_response(
+            &persisted_items,
+            ThreadStatus::Idle,
+            /*has_live_running_thread*/ false,
+            Some(active_turn),
+            ThreadTurnsPageOptions {
+                cursor: Some(&cursor),
+                limit: Some(1),
+                sort_direction: SortDirection::Desc,
+                items_view: TurnItemsView::Full,
+            },
+        )
+        .expect("consume the initial page cursor");
+        assert_eq!(older.data.len(), 1);
+        let ThreadItemPayload::UserMessage { content, .. } = &older.data[0].items[0].payload else {
+            panic!("expected the persisted user message");
+        };
+        assert_eq!(
+            content,
+            &vec![V2UserInput::Text {
+                text: "persisted".to_string(),
+                text_elements: Vec::new()
+            }]
         );
-
-        assert_eq!(turns.last(), Some(&active_turn));
+        assert_eq!(older.next_cursor, None);
     }
 
     #[test]
@@ -527,7 +558,6 @@ mod thread_processor_behavior_tests {
             cwd: PathBuf::from("/tmp"),
             cli_version: "0.0.0".to_string(),
             source: SessionSource::Cli,
-            history_mode: Default::default(),
             thread_source: Some(codex_protocol::protocol::ThreadSource::User),
             agent_nickname: None,
             agent_role: None,
@@ -758,7 +788,6 @@ mod thread_processor_behavior_tests {
                 },
             },
             session_source: SessionSource::Cli,
-            history_mode: Default::default(),
             forked_from_thread_id: None,
             parent_thread_id: None,
             thread_source: None,

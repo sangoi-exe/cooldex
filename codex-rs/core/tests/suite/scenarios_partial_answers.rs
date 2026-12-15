@@ -3,7 +3,6 @@
 use super::super::guardian_retained_context::ForkTestLifecycle;
 use super::*;
 use codex_protocol::models::MessagePhase;
-use codex_protocol::protocol::ThreadHistoryMode;
 use core_test_support::ThreadIdle;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
@@ -109,15 +108,13 @@ async fn partial_answers_preserve_phase_across_sampling_continuation() -> Result
     Ok(())
 }
 
-#[test_case(false, false, ThreadHistoryMode::Legacy; "filtered")]
-#[test_case(true, false, ThreadHistoryMode::Legacy; "preserved legacy")]
-#[test_case(true, false, ThreadHistoryMode::Paginated; "preserved paginated")]
-#[test_case(true, true, ThreadHistoryMode::Paginated; "preserved code mode")]
+#[test_case(false, false; "filtered")]
+#[test_case(true, false; "preserved paginated")]
+#[test_case(true, true; "preserved code mode")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn partial_answers_survive_forked_child_requests(
     preserve_fork_prefix: bool,
     code_mode: bool,
-    history_mode: ThreadHistoryMode,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
@@ -171,7 +168,6 @@ async fn partial_answers_survive_forked_child_requests(
         } else {
             "test-gpt-5.1"
         })
-        .with_history_mode(history_mode)
         .with_extensions(Arc::new(extensions.build()))
         .with_config(move |config| {
             configure_scenario_catalog(config);

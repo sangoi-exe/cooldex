@@ -1,7 +1,6 @@
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutBytePosition;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_rollout::RolloutItem;
 use std::any::Any;
@@ -140,14 +139,6 @@ impl PersistContext {
 pub trait ThreadStore: Any + Send + Sync {
     /// Return this store as [`Any`] for implementation-owned escape hatches.
     fn as_any(&self) -> &dyn Any;
-
-    /// Returns the history mode to use when history does not carry a persisted mode.
-    ///
-    /// The default is legacy so existing stores stay compatible. Stores whose durable contract is
-    /// already paginated should override this instead of relying on core to infer storage behavior.
-    fn default_history_mode(&self) -> ThreadHistoryMode {
-        ThreadHistoryMode::Legacy
-    }
 
     /// Creates a new live thread.
     fn create_thread(&self, params: CreateThreadParams) -> ThreadStoreFuture<'_, ()>;
@@ -566,7 +557,8 @@ pub trait ThreadStore: Any + Send + Sync {
         })
     }
 
-    /// Whether paginated threads can hydrate durable history through turn and item lists.
+    // Merge-safety anchor: paging is an optional read capability, never a selector for the stored format.
+    /// Whether this store can hydrate durable history through turn and item lists.
     fn supports_paginated_history_lists(&self) -> bool {
         false
     }

@@ -11,7 +11,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::items::TurnItem;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
@@ -134,10 +133,12 @@ async fn fork_thread_twice_drops_to_first_message() {
         thread: codex_fork1,
         ..
     } = thread_manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::TruncateBeforeNthUserMessage(1),
             codex_core::StartThreadOptions::new(config_for_fork.clone()),
-            base_path.clone(),
+            test.copied_history(base_path.clone())
+                .await
+                .expect("load fork history"),
         )
         .await
         .expect("fork 1");
@@ -161,10 +162,12 @@ async fn fork_thread_twice_drops_to_first_message() {
         thread: codex_fork2,
         ..
     } = thread_manager
-        .fork_legacy_thread(
+        .fork_thread_from_history(
             ForkSnapshot::TruncateBeforeNthUserMessage(0),
             codex_core::StartThreadOptions::new(config_for_fork.clone()),
-            fork1_path.clone(),
+            test.copied_history(fork1_path.clone())
+                .await
+                .expect("load fork history"),
         )
         .await
         .expect("fork 2");
@@ -277,15 +280,6 @@ async fn fork_thread_restores_history_selection_and_preserves_explicit_clear() -
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn fork_thread_from_history_does_not_require_source_rollout_path() {
-    assert_copied_fork_persists_inherited_history(ThreadHistoryMode::Legacy).await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn copied_paginated_fork_persists_inherited_history() {
-    assert_copied_fork_persists_inherited_history(ThreadHistoryMode::Paginated).await;
-}
-
-async fn assert_copied_fork_persists_inherited_history(history_mode: ThreadHistoryMode) {
     skip_if_no_network!();
 
     let server = MockServer::start().await;
@@ -297,15 +291,11 @@ async fn assert_copied_fork_persists_inherited_history(history_mode: ThreadHisto
                 .insert_header("content-type", "text/event-stream")
                 .set_body_raw(sse, "text/event-stream"),
         )
-        .expect(if matches!(history_mode, ThreadHistoryMode::Paginated) {
-            2
-        } else {
-            1
-        })
+        .expect(2)
         .mount(&server)
         .await;
 
-    let mut builder = test_codex().with_history_mode(history_mode);
+    let mut builder = test_codex();
     let test = builder.build(&server).await.expect("create conversation");
     let codex = test.codex.clone();
     let thread_manager = test.thread_manager.clone();
@@ -358,52 +348,51 @@ async fn assert_copied_fork_persists_inherited_history(history_mode: ThreadHisto
         "forked history should start with the supplied source history"
     );
 
-    if matches!(history_mode, ThreadHistoryMode::Paginated) {
-        forked_thread
-            .shutdown_and_wait()
-            .await
-            .expect("shutdown copied paginated fork");
-        let resumed_history = codex_rollout::RolloutRecorder::get_rollout_history(&forked_path)
+    forked_thread
+        .shutdown_and_wait()
+        .await
+        .expect("shutdown copied paginated fork");
+    let resumed_history =
+        core_test_support::test_codex::load_resume_history(test.thread_store.as_ref(), forked_path)
             .await
             .expect("load copied paginated fork history");
-        let resumed = thread_manager
-            .resume_thread_with_history(
-                test.config.clone(),
-                resumed_history,
-                codex_core::test_support::auth_manager_from_auth(
-                    codex_login::CodexAuth::from_api_key("dummy"),
-                ),
-                /*parent_trace*/ None,
-                ClientMcpExtensions::default(),
-            )
-            .await
-            .expect("resume copied paginated fork")
-            .thread;
-        resumed
-            .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
-                text: "continue after cold resume".to_string(),
-                text_elements: Vec::new(),
-            }]))
-            .await
-            .expect("start resumed turn");
-        wait_for_event(&resumed, |event| matches!(event, EventMsg::TurnComplete(_))).await;
-        let requests = server.received_requests().await.expect("response requests");
-        let input = serde_json::to_string(
-            &requests
-                .last()
-                .expect("resumed model request")
-                .body_json::<serde_json::Value>()
-                .expect("response request body")["input"],
+    let resumed = thread_manager
+        .resume_thread_with_history(
+            test.config.clone(),
+            resumed_history,
+            codex_core::test_support::auth_manager_from_auth(codex_login::CodexAuth::from_api_key(
+                "dummy",
+            )),
+            /*parent_trace*/ None,
+            ClientMcpExtensions::default(),
         )
-        .expect("serialize model input");
-        assert!(input.contains("fork me from stored history"));
-        assert!(input.contains("continue after cold resume"));
-    }
+        .await
+        .expect("resume copied paginated fork")
+        .thread;
+    resumed
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "continue after cold resume".to_string(),
+            text_elements: Vec::new(),
+        }]))
+        .await
+        .expect("start resumed turn");
+    wait_for_event(&resumed, |event| matches!(event, EventMsg::TurnComplete(_))).await;
+    let requests = server.received_requests().await.expect("response requests");
+    let input = serde_json::to_string(
+        &requests
+            .last()
+            .expect("resumed model request")
+            .body_json::<serde_json::Value>()
+            .expect("response request body")["input"],
+    )
+    .expect("serialize model input");
+    assert!(input.contains("fork me from stored history"));
+    assert!(input.contains("continue after cold resume"));
 }
 
 fn read_rollout_items(path: &std::path::Path) -> Vec<RolloutItem> {
     let read_message = format!("failed to read rollout file {}", path.display());
-    let text = std::fs::read_to_string(path).expect(&read_message);
+    let text = super::read_rollout(path).expect(&read_message);
     let mut items: Vec<RolloutItem> = Vec::new();
     for line in text.lines() {
         if line.trim().is_empty() {

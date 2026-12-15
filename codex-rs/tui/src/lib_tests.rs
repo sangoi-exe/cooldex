@@ -269,12 +269,14 @@ pub(crate) fn write_session_rollout(
     let lines = [
         serde_json::json!({
             "timestamp": meta_rfc3339,
+            "ordinal": 0,
             "type": "session_meta",
             "payload": session_meta,
         })
         .to_string(),
         serde_json::json!({
             "timestamp": meta_rfc3339,
+            "ordinal": 1,
             "type": "response_item",
             "payload": {
                 "type": "message",
@@ -285,6 +287,7 @@ pub(crate) fn write_session_rollout(
         .to_string(),
         serde_json::json!({
             "timestamp": meta_rfc3339,
+            "ordinal": 2,
             "type": "event_msg",
             "payload": {
                 "type": "user_message",
@@ -509,7 +512,6 @@ async fn startup_resume_and_fork_use_configured_or_explicit_cwd() -> color_eyre:
             path: Some(rollout_path),
             thread_id,
             cwd: Some(session_cwd.clone()),
-            history_mode: None,
         };
         let session_selection = match action {
             CwdPromptAction::Resume => resume_picker::SessionSelection::Resume(target_session),
@@ -617,7 +619,6 @@ async fn startup_remote_current_cwd_without_override_is_rejected() -> color_eyre
             path: None,
             thread_id: ThreadId::new(),
             cwd: None,
-            history_mode: None,
         }),
         /*cwd_override*/ None,
         /*uses_remote_workspace*/ false,
@@ -640,7 +641,6 @@ async fn startup_remote_current_cwd_without_override_is_rejected() -> color_eyre
             path: None,
             thread_id: ThreadId::new(),
             cwd: None,
-            history_mode: None,
         }),
         Some(Path::new("/remote-only/project")),
         /*uses_remote_workspace*/ true,
@@ -678,7 +678,6 @@ async fn startup_session_cwd_without_metadata_is_rejected() -> color_eyre::Resul
             path: None,
             thread_id: ThreadId::new(),
             cwd: None,
-            history_mode: None,
         }),
         /*cwd_override*/ None,
         /*uses_remote_workspace*/ false,
@@ -727,7 +726,6 @@ fn session_target_display_label_falls_back_to_thread_id() {
         path: None,
         thread_id,
         cwd: None,
-        history_mode: None,
     };
 
     assert_eq!(target.display_label(), format!("thread {thread_id}"));
@@ -1422,12 +1420,12 @@ async fn latest_session_lookup_falls_back_for_rollout_missing_from_state_db()
         ThreadParamsMode::Embedded,
     );
 
-    // Simulate a legacy writer creating a rollout after the state DB backfill completed.
+    // Simulate another writer creating a rollout after the state DB backfill completed.
     let thread_id = write_session_rollout(
         temp_dir.path(),
         "2025-01-02T10-00-00",
         "2025-01-02T10:00:00Z",
-        "legacy writer session",
+        "unindexed session",
         "previous-provider",
         &project_cwd,
     )?;
@@ -1631,7 +1629,7 @@ async fn embedded_app_server_supports_thread_start_rpc() -> color_eyre::Result<(
 }
 
 #[tokio::test]
-async fn resume_picker_loads_complete_paginated_and_legacy_transcripts() -> color_eyre::Result<()> {
+async fn resume_picker_loads_complete_paginated_transcripts() -> color_eyre::Result<()> {
     let temp_dir = TempDir::new()?;
     let mut config = build_config(&temp_dir).await?;
     config.terminal_resize_reflow.max_rows =
@@ -1650,100 +1648,105 @@ async fn resume_picker_loads_complete_paginated_and_legacy_transcripts() -> colo
             "ordinal": ordinal,
         })
     };
-    for (history_mode, create_rollout) in [
-        app_test_support::create_fake_rollout,
-        app_test_support::create_fake_paginated_rollout,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let thread_id = create_rollout(
-            temp_dir.path(),
-            filename_ts,
-            "2025-01-05T12:00:00Z",
-            "message 0",
-            Some(config.model_provider_id.as_str()),
-            /*git_info*/ None,
-        )
-        .expect("create session rollout");
-        let path = app_test_support::rollout_path(temp_dir.path(), filename_ts, &thread_id);
-        let mut contents = std::fs::read_to_string(&path)?;
-        let started = rollout_line(
-            /*ordinal*/ 3,
-            serde_json::json!({ "type": "task_started", "turn_id": "history-turn", "model_context_window": null }),
+    let thread_id = app_test_support::create_fake_rollout(
+        temp_dir.path(),
+        filename_ts,
+        "2025-01-05T12:00:00Z",
+        "message 0",
+        Some(config.model_provider_id.as_str()),
+        /*git_info*/ None,
+    )
+    .expect("create session rollout");
+    let path = app_test_support::rollout_path(temp_dir.path(), filename_ts, &thread_id);
+    let mut contents = std::fs::read_to_string(&path)?;
+    let first_ordinal = contents.lines().count();
+    let started = rollout_line(
+        first_ordinal,
+        serde_json::json!({ "type": "task_started", "turn_id": "history-turn", "model_context_window": null }),
+    );
+    contents.push_str(&format!("{started}\n"));
+    for index in 0..=100 {
+        let message = format!("message {index}");
+        let payload = serde_json::json!({
+            "type": "item_completed",
+            "thread_id": thread_id,
+            "turn_id": "history-turn",
+            "item": { "type": "UserMessage", "id": format!("user-{index}"),
+                "content": [{ "type": "text", "text": message }] },
+        });
+        let item = rollout_line(first_ordinal + 1 + index, payload);
+        contents.push_str(&format!("{item}\n"));
+    }
+    let first_hidden_ordinal = contents.lines().count();
+    for index in 0..125 {
+        let item = rollout_line(
+            first_hidden_ordinal + index,
+            serde_json::json!({
+                "type": "item_completed",
+                "thread_id": thread_id,
+                "turn_id": "history-turn",
+                "item": { "type": "Reasoning", "id": format!("hidden-{index}"),
+                    "summary_text": [], "raw_content": [] },
+            }),
         );
-        contents.push_str(&format!("{started}\n"));
-        for index in 0..=100 {
-            let message = format!("message {index}");
-            let payload = if history_mode == 1 {
-                serde_json::json!({
-                    "type": "item_completed",
-                    "thread_id": thread_id,
-                    "turn_id": "history-turn",
-                    "item": { "type": "UserMessage", "id": format!("user-{index}"),
-                        "content": [{ "type": "text", "text": message }] },
-                })
-            } else {
-                serde_json::json!({ "type": "user_message", "message": message })
-            };
-            let item = rollout_line(index + 4, payload);
-            contents.push_str(&format!("{item}\n"));
-        }
-        if history_mode == 1 {
-            for index in 0..125 {
-                let item = rollout_line(
-                    index + 105,
-                    serde_json::json!({
-                        "type": "item_completed",
-                        "thread_id": thread_id,
-                        "turn_id": "history-turn",
-                        "item": { "type": "Reasoning", "id": format!("hidden-{index}"),
-                            "summary_text": [], "raw_content": [] },
-                    }),
-                );
-                contents.push_str(&format!("{item}\n"));
-            }
-        }
-        std::fs::write(path, contents)?;
-        let thread_id = ThreadId::from_string(&thread_id)?;
-        let started = app_server
-            .resume_thread(
-                &crate::local_settings::LocalSettings::from(&config),
-                config.clone(),
-                thread_id,
-                app_server_session::ResumeModelSettings::RestoreFromThread,
-            )
-            .await?;
-        if history_mode == 1 {
-            assert!(
-                started
-                    .turns
-                    .iter()
-                    .flat_map(Turn::item_payloads)
-                    .any(|item| {
-                        matches!(
-                            item,
-                            codex_app_server_protocol::ThreadItemPayload::UserMessage { .. }
-                        )
-                    })
-            );
-            let preview = crate::resume_picker::load_transcript_preview(
-                &mut app_server,
-                thread_id,
-                /*config*/ None,
-            )
-            .await?;
-            assert!(!preview.is_empty());
-        }
-        let cells = crate::thread_transcript::load_session_transcript(
-            &mut app_server,
+        contents.push_str(&format!("{item}\n"));
+    }
+    std::fs::write(&path, &contents)?;
+    let thread_id = ThreadId::from_string(&thread_id)?;
+    let before =
+        crate::resume_picker::load_transcript_preview(&mut app_server, thread_id, None).await?;
+    assert!(!before.is_empty());
+    assert_eq!(std::fs::read_to_string(&path)?, contents);
+    let started = app_server
+        .resume_thread(
+            &crate::local_settings::LocalSettings::from(&config),
+            config.clone(),
             thread_id,
-            crate::thread_transcript::RawReasoningVisibility::Hidden,
-            /*config*/ None,
+            app_server_session::ResumeModelSettings::RestoreFromThread,
         )
         .await?;
-        assert!(cells.len() > 100);
-    }
+    let selected = started
+        .session
+        .rollout_path
+        .as_ref()
+        .expect("selected writer");
+    assert_ne!(selected, &path);
+    assert!(selected.is_file());
+    assert_eq!(
+        app_server
+            .thread_read(thread_id, /*include_turns*/ false)
+            .await?
+            .path
+            .as_ref(),
+        Some(selected)
+    );
+    assert!(
+        started
+            .turns
+            .iter()
+            .flat_map(Turn::item_payloads)
+            .any(|item| {
+                matches!(
+                    item,
+                    codex_app_server_protocol::ThreadItemPayload::UserMessage { .. }
+                )
+            })
+    );
+    let preview = crate::resume_picker::load_transcript_preview(
+        &mut app_server,
+        thread_id,
+        /*config*/ None,
+    )
+    .await?;
+    assert_eq!(preview, before);
+    let cells = crate::thread_transcript::load_session_transcript(
+        &mut app_server,
+        thread_id,
+        crate::thread_transcript::RawReasoningVisibility::Hidden,
+        /*config*/ None,
+    )
+    .await?;
+    assert!(cells.len() > 100);
     app_server.shutdown().await?;
     Ok(())
 }

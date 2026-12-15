@@ -691,9 +691,13 @@ async fn externally_changed_queues_dispatch_independently_and_retry_failed_wakes
     advance_queue_poll().await;
     let resumed = test
         .thread_manager
-        .resume_legacy_thread_from_rollout(
+        .resume_thread_with_history(
             test.config.clone(),
-            rollout_path,
+            core_test_support::test_codex::load_resume_history(
+                test.thread_store.as_ref(),
+                rollout_path,
+            )
+            .await?,
             test.thread_manager.auth_manager(),
             /*parent_trace*/ None,
             Default::default(),

@@ -82,7 +82,7 @@ async fn slow_repairing_chat_listing_keeps_estimate_budget_and_ranks_across_page
                     let range = if pages.len() == 1 { 0..100 } else { 100..101 };
                     let data = range.map(|index| json!({
                         "id": format!("chat-{index}"), "sessionId": format!("chat-{index}"),
-                        "preview": "", "name": format!("Chat {index}"), "ephemeral": false,
+                        "preview": "", "name": format!("Chat {index}"), "ephemeral": false, "historyMode": "paginated",
                         "modelProvider": "openai", "createdAt": 0,
                         "updatedAt": chrono::Utc::now().timestamp(), "status": {"type": "idle"},
                         "cwd": std::env::temp_dir(), "cliVersion": "test", "source": "cli", "turns": [],

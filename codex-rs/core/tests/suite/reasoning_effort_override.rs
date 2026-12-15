@@ -1,7 +1,6 @@
 //! Trusted reasoning-effort updates follow surviving history and the next turn's selected settings.
 
 use codex_config::test_support::CloudConfigBundleFixture;
-use codex_core::ForkSnapshot;
 use codex_core::RecoverTurnRequest;
 use codex_core::StartIfIdleSubmission;
 use codex_core::StartThreadOptions;
@@ -155,11 +154,7 @@ pub(super) async fn prediction_fork_requests() -> anyhow::Result<Vec<ResponsesRe
     options.thread_source = Some(ThreadSource::Feature("composer_predictions".to_string()));
     let child = test
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
-            options,
-            parent.rollout_path().expect("parent rollout path"),
-        )
+        .fork_prepared_thread(options, test.prepare_latest_fork().await?)
         .await?;
     child.thread.restore_thread_settings(settings).await?;
     assert_eq!(
@@ -267,11 +262,7 @@ async fn prediction_fork_pins_effort_from_parent_with_overrides_disabled(
     options.thread_source = Some(ThreadSource::Feature("composer_predictions".to_string()));
     let child = test
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
-            options,
-            test.codex.rollout_path().expect("parent rollout path"),
-        )
+        .fork_prepared_thread(options, test.prepare_latest_fork().await?)
         .await?;
     child.thread.restore_thread_settings(settings).await?;
     test.codex = child.thread;
@@ -381,11 +372,7 @@ async fn worker_reasoning_overrides_follow_effective_client_policy(
     options.thread_source = Some(thread_source);
     let forked = test
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
-            options,
-            parent.rollout_path().expect("parent rollout path"),
-        )
+        .fork_prepared_thread(options, test.prepare_latest_fork().await?)
         .await?;
     test.codex = forked.thread;
     test.session_configured = forked.session_configured;
@@ -992,10 +979,9 @@ async fn reasoning_effort_override_websocket_prewarm_preserves_baseline(
             configure_prewarm(&mut config);
             let forked = previous
                 .thread_manager
-                .fork_legacy_thread(
-                    ForkSnapshot::Interrupted,
+                .fork_prepared_thread(
                     codex_core::StartThreadOptions::new(config.clone()),
-                    previous.codex.rollout_path().expect("rollout path"),
+                    previous.prepare_latest_fork().await?,
                 )
                 .await?;
             previous.codex = forked.thread;

@@ -71,7 +71,6 @@ async fn search_matches_selected_rollout_across_path_spellings_and_compression()
             uuid,
             "needle in selected rollout",
             Some("test-provider"),
-            ThreadHistoryMode::Legacy,
         )
         .expect("write selected rollout");
         // Reverting a thread leaves its previous rollout on disk with the same thread ID.
@@ -83,7 +82,6 @@ async fn search_matches_selected_rollout_across_path_spellings_and_compression()
             uuid,
             "obsolete needle in previous rollout",
             Some("test-provider"),
-            ThreadHistoryMode::Legacy,
         )
         .expect("write unselected rollout");
         fs::rename(
@@ -205,15 +203,14 @@ async fn search_uses_only_the_selected_edits_retained_prefix()
         uuid,
         "",
         Some("test-provider"),
-        ThreadHistoryMode::Paginated,
     )?;
     let mut meta: serde_json::Value = serde_json::from_slice(&fs::read(&original)?)?;
     let message = |ordinal: u64, text: &str| {
         serde_json::json!({
             "timestamp": "2025-01-03T12:00:00Z",
             "ordinal": ordinal,
-            "type": "event_msg",
-            "payload": { "type": "user_message", "message": text, "kind": "plain" }
+            "type": "response_item",
+            "payload": { "type": "message", "role": "user", "content": [{"type":"input_text","text":text}] }
         })
     };
     let mut file = fs::OpenOptions::new().append(true).open(&original)?;

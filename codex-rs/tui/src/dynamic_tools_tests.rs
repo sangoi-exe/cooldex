@@ -2,7 +2,6 @@ use super::*;
 use crate::app_server_session::AppServerSession;
 use crate::app_server_session::ResumeModelSettings;
 use crate::legacy_core::config::ConfigBuilder;
-use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_rollout;
 use app_test_support::rollout_path;
 use codex_protocol::ThreadId;
@@ -18,7 +17,7 @@ async fn test_server(
         .codex_home(codex_home.path().to_path_buf())
         .build()
         .await?;
-    let target = create_fake_paginated_rollout(
+    let target = create_fake_rollout(
         codex_home.path(),
         "2026-01-02T00-00-00",
         "2026-01-02T00:00:00Z",
@@ -448,16 +447,16 @@ async fn task_management_tools_use_existing_app_server_operations() -> color_eyr
             .is_some_and(|threads| { threads.iter().any(|thread| thread["id"] == target) })
     );
 
-    let legacy = create_fake_rollout(
+    let second = create_fake_rollout(
         codex_home.path(),
         "2026-01-03T00-00-00",
         "2026-01-03T00:00:00Z",
-        "Legacy test task",
+        "Second test task",
         Some("openai"),
         /*git_info*/ None,
     )
-    .map_err(|error| color_eyre::eyre::eyre!("failed to create legacy rollout: {error}"))?;
-    for thread_id in [&target, &legacy] {
+    .map_err(|error| color_eyre::eyre::eyre!("failed to create second rollout: {error}"))?;
+    for thread_id in [&target, &second] {
         let read = response_json(
             call_tool(
                 &server,
@@ -536,7 +535,7 @@ async fn task_management_tools_use_existing_app_server_operations() -> color_eyr
 
     let mut expected_archived = vec![target.clone()];
     for day in 4..12 {
-        let archived_id = create_fake_paginated_rollout(
+        let archived_id = create_fake_rollout(
             codex_home.path(),
             &format!("2026-01-{day:02}T00-00-00"),
             &format!("2026-01-{day:02}T00:00:00Z"),

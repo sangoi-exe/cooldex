@@ -5,7 +5,6 @@ use std::path::Path;
 use crate::app_server_session::AppServerSession;
 use codex_app_server_client::TypedRequestError;
 use codex_app_server_protocol::Thread;
-use codex_app_server_protocol::ThreadHistoryMode;
 use codex_app_server_protocol::ThreadListParams;
 use codex_app_server_protocol::ThreadSortKey;
 use codex_app_server_protocol::ThreadSourceKind;
@@ -100,10 +99,8 @@ pub(super) async fn lookup(
                             SessionCollection::Active => codex_rollout::SESSIONS_SUBDIR,
                             SessionCollection::Archived => codex_rollout::ARCHIVED_SESSIONS_SUBDIR,
                         });
-                        if !path.starts_with(expected_root)
-                            || (thread.history_mode == ThreadHistoryMode::Legacy
-                                && codex_rollout::existing_rollout_path(path).await.is_none())
-                        {
+                        // Merge-safety anchor: Verify catalog membership here and let thread/read resolve the selected physical layout.
+                        if !path.starts_with(expected_root) {
                             continue;
                         }
                     }

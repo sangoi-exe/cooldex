@@ -7,7 +7,6 @@ use codex_protocol::config_types::WindowsSandboxLevel;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::InMemoryThreadStore;
@@ -71,19 +70,12 @@ async fn resume_uses_prepared_store_path_when_preparation_is_present() -> Result
     Ok(())
 }
 
-#[test_case::test_case(None, ThreadHistoryMode::Paginated; "store default")]
-#[test_case::test_case(Some(ThreadHistoryMode::Legacy), ThreadHistoryMode::Legacy; "explicit legacy")]
-#[test_case::test_case(Some(ThreadHistoryMode::Paginated), ThreadHistoryMode::Paginated; "explicit paginated")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_thread_history_mode_survives_restart(
-    requested: Option<ThreadHistoryMode>,
-    expected: ThreadHistoryMode,
-) -> Result<()> {
+async fn local_thread_history_survives_restart() -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
-    let mut builder = test_codex().with_history_mode(requested);
+    let mut builder = test_codex();
     let initial = builder.build_with_auto_env(&server).await?;
-    assert_eq!(initial.codex.config_snapshot().await.history_mode, expected);
     mount_sse_once(
         &server,
         sse(vec![
@@ -95,6 +87,18 @@ async fn local_thread_history_mode_survives_restart(
     initial.submit_text_turn("Remember this task").await?;
 
     initial.codex.shutdown_and_wait().await?;
+    let path = initial
+        .session_configured
+        .rollout_path
+        .as_deref()
+        .expect("local rollout");
+    assert_eq!(
+        codex_rollout::read_session_meta_line(path)
+            .await?
+            .meta
+            .history_mode,
+        codex_protocol::protocol::ThreadHistoryMode::Paginated
+    );
     let history = initial
         .thread_store
         .load_latest_model_context(LoadThreadHistoryParams {
@@ -107,7 +111,7 @@ async fn local_thread_history_mode_survives_restart(
         .resume_thread_with_history(
             initial.config.clone(),
             InitialHistory::Resumed(ResumedHistory {
-                history_revision: None,
+                history_revision: history.revision,
                 conversation_id: history.thread_id,
                 history: Arc::new(history.items),
                 rollout_path: initial.session_configured.rollout_path.clone(),
@@ -117,10 +121,7 @@ async fn local_thread_history_mode_survives_restart(
             ClientMcpExtensions::default(),
         )
         .await?;
-    assert_eq!(
-        resumed.thread.config_snapshot().await.history_mode,
-        expected
-    );
+    assert_eq!(resumed.thread_id, initial.session_configured.thread_id);
     let response = mount_sse_once(&server, sse(vec![ev_completed("followup")])).await;
     resumed
         .thread

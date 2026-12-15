@@ -173,7 +173,7 @@ async fn thread_section_operations_without_sqlite_return_method_not_found() -> R
 }
 
 #[tokio::test]
-async fn thread_start_defaults_to_legacy_without_history_list_support() -> Result<()> {
+async fn thread_start_without_list_support_does_not_require_paging() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     let store_id = Uuid::new_v4().to_string();
@@ -187,7 +187,10 @@ async fn thread_start_defaults_to_legacy_without_history_list_support() -> Resul
 
     let ThreadStartResponse { thread, .. } = mcp.start_thread(ThreadStartParams::default()).await?;
 
-    assert_eq!(thread.history_mode, ThreadHistoryMode::Legacy);
+    // Merge-safety anchor: the discriminator is not a promise of store paging support.
+    assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
+    assert_eq!(thread.path, None);
+    assert!(!codex_home.path().join("sessions").exists());
     Ok(())
 }
 
@@ -299,7 +302,6 @@ async fn thread_list_repeated_cursor_returns_internal_error() -> Result<()> {
             multi_agent_version: None,
             // Merge-safety anchor: ordinary fresh fixture threads retain the explicit Resolve birth binding required by runtime creation.
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: Default::default(),
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),
@@ -550,7 +552,6 @@ async fn thread_delete_with_non_local_thread_store_does_not_create_local_persist
             // Merge-safety anchor: new fixture threads must carry the same explicit Resolve
             // binding as ordinary runtime creation.
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: Default::default(),
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),

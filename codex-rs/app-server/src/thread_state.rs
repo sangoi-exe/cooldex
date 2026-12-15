@@ -26,14 +26,12 @@ use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::models::MessagePhase;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::RolloutBytePosition;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutItem;
 use codex_rollout::state_db::StateDbHandle;
 use codex_utils_path_uri::LegacyAppPathString;
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::collections::hash_map::Entry;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
@@ -64,7 +62,6 @@ pub(crate) struct PendingThreadResumeRequest {
     pub(crate) initial_turns_page:
         Option<codex_app_server_protocol::ThreadResumeInitialTurnsPageParams>,
     pub(crate) history_window: Option<codex_app_server_protocol::ThreadResumeHistoryWindow>,
-    pub(crate) history_source_path: Option<PathBuf>,
     pub(crate) window_store: Option<Arc<dyn codex_thread_store::ThreadStore>>,
     pub(crate) paginated_turns: Option<Vec<Turn>>,
     pub(crate) paginated_initial_turns_page: Option<codex_app_server_protocol::TurnsPage>,
@@ -145,7 +142,6 @@ pub(crate) struct ThreadState {
     last_thread_settings: Option<ThreadSettings>,
     listener_command_tx: Option<mpsc::UnboundedSender<ThreadListenerCommand>>,
     current_turn_history: ThreadHistoryBuilder,
-    history_mode: ThreadHistoryMode,
     evict_superseded_agent_text: bool,
     listener_thread: Option<Weak<CodexThread>>,
     watch_registration: WatchRegistration,
@@ -190,7 +186,6 @@ impl ThreadState {
         conversation: &Arc<CodexThread>,
         watch_registration: WatchRegistration,
         thread_settings_baseline: ThreadSettings,
-        history_mode: ThreadHistoryMode,
     ) -> (mpsc::UnboundedReceiver<ThreadListenerCommand>, u64) {
         if let Some(previous) = self.cancel_tx.replace(cancel_tx) {
             let _ = previous.send(());
@@ -204,9 +199,8 @@ impl ThreadState {
         self.listener_generation = self.listener_generation.wrapping_add(1);
         self.listener_shutdown = false;
         self.last_thread_settings = Some(thread_settings_baseline);
-        self.history_mode = history_mode;
-        self.evict_superseded_agent_text =
-            history_mode == ThreadHistoryMode::Paginated && conversation.rollout_path().is_some();
+        // Merge-safety anchor: pathless threads cannot hydrate evicted assistant text by item ID.
+        self.evict_superseded_agent_text = conversation.rollout_path().is_some();
         let (listener_command_tx, listener_command_rx) = mpsc::unbounded_channel();
         self.listener_command_tx = Some(listener_command_tx);
         self.listener_thread = Some(Arc::downgrade(conversation));
@@ -357,16 +351,11 @@ impl ThreadState {
             }
             return;
         }
-        if self.evict_superseded_agent_text {
-            self.current_turn_history
-                .handle_live_paginated_event(event, origin);
-        } else {
-            self.current_turn_history.handle_event_for_history_mode(
-                event,
-                self.history_mode,
-                origin,
-            );
-        }
+        self.current_turn_history.handle_live_paginated_event(
+            event,
+            origin,
+            self.evict_superseded_agent_text,
+        );
         if matches!(event, EventMsg::TurnAborted(_) | EventMsg::TurnComplete(_)) {
             self.last_terminal_turn_id = Some(event_turn_id.to_string());
             if !self.current_turn_history.has_active_turn() {
@@ -429,19 +418,14 @@ mod tests {
     use pretty_assertions::assert_eq;
 
     #[test]
-    fn tracked_events_preserve_provenance_in_each_history_mode() {
+    fn tracked_events_preserve_positioned_and_unpositioned_provenance() {
         let origin = RolloutBytePosition {
             rollout_id: ThreadId::default(),
             byte_offset: 42,
         };
-        for (mode, evict) in [
-            (ThreadHistoryMode::Legacy, false),
-            (ThreadHistoryMode::Paginated, false),
-            (ThreadHistoryMode::Paginated, true),
-        ] {
+        for evict_superseded_agent_text in [false, true] {
             let mut state = ThreadState {
-                history_mode: mode,
-                evict_superseded_agent_text: evict,
+                evict_superseded_agent_text,
                 ..Default::default()
             };
             for (call_id, position) in [("positioned", Some(origin)), ("unpositioned", None)] {

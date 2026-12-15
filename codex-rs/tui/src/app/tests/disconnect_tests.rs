@@ -539,6 +539,7 @@ async fn rejected_initial_thread_start_reconnects_and_submits_prompt_once() -> R
                             "sessionId": thread_id,
                             "preview": "startup prompt",
                             "ephemeral": false,
+                            "historyMode": "paginated",
                             "modelProvider": "test-provider",
                             "createdAt": 1,
                             "updatedAt": 1,

@@ -12,7 +12,6 @@ use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
 use codex_protocol::protocol::EventMsg;
-use codex_protocol::protocol::ThreadHistoryMode;
 
 use super::Part;
 use super::SealedStart;
@@ -294,10 +293,7 @@ fn first_local_ordinal(line: &[u8], owner: ThreadId) -> io::Result<u64> {
     let first = meta
         .history_base
         .map_or(0, |base| base.end_ordinal_exclusive);
-    if meta.id != owner
-        || meta.history_mode != ThreadHistoryMode::Paginated
-        || record.ordinal != Some(first)
-    {
+    if meta.id != owner || record.ordinal != Some(first) {
         return Err(invalid("invalid paginated rollout birth"));
     }
     Ok(meta

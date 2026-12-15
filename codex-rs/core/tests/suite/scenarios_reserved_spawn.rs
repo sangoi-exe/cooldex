@@ -25,7 +25,6 @@ use codex_protocol::ThreadId;
 use codex_protocol::config_types::ResponsesFormat;
 use codex_protocol::dynamic_tools::DynamicToolCallRequest;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_thread_store::AddThreadAttachmentParams;
 use codex_thread_store::ListThreadAttachmentsParams;
@@ -85,7 +84,6 @@ async fn host_spawn_fixture(
     options
         .thread_extension_init
         .insert(HostToolInvocationLookup);
-    options.history_mode = Some(ThreadHistoryMode::Legacy);
     options.thread_instructions_provider = thread_instructions_provider;
     options.reserved_thread_id = Some(root_id);
     options.disabled_plugin_ids = Some(vec!["captured-plugin@local".into()]);

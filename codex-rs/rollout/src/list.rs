@@ -37,7 +37,6 @@ use codex_protocol::items::TurnItem;
 use codex_protocol::openai_models::ReasoningEffort;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::user_message_preview;
 use serde_json::Value;
 
@@ -83,8 +82,6 @@ pub struct ThreadItem {
     pub git_origin_url: Option<SanitizedGitUrl>,
     /// Session source from session metadata.
     pub source: Option<SessionSource>,
-    /// Persisted thread history contract selected when this thread was created.
-    pub history_mode: ThreadHistoryMode,
     /// Immediate control/spawn parent thread id from session metadata.
     pub parent_thread_id: Option<ThreadId>,
     /// Random unique nickname from session metadata for AgentControl-spawned sub-agents.
@@ -128,7 +125,6 @@ struct HeadTailSummary {
     git_sha: Option<String>,
     git_origin_url: Option<SanitizedGitUrl>,
     source: Option<SessionSource>,
-    history_mode: ThreadHistoryMode,
     parent_thread_id: Option<ThreadId>,
     agent_nickname: Option<String>,
     agent_role: Option<String>,
@@ -516,7 +512,6 @@ async fn build_thread_item(
             git_sha,
             git_origin_url,
             source,
-            history_mode,
             parent_thread_id,
             agent_nickname,
             agent_role,
@@ -543,7 +538,6 @@ async fn build_thread_item(
             git_sha,
             git_origin_url,
             source,
-            history_mode,
             parent_thread_id,
             agent_nickname,
             agent_role,
@@ -628,6 +622,33 @@ impl<'a> ProviderMatcher<'a> {
     }
 }
 
+fn parse_head_record(line: &str, saw_session_meta: bool) -> io::Result<Option<crate::RolloutLine>> {
+    match crate::parse_rollout_line(line) {
+        Ok(record) => Ok(Some(record)),
+        Err(error) => {
+            // Merge-safety anchor: never promote a copied header over an undecodable birth header.
+            if !saw_session_meta
+                && let Ok(value) = serde_json::from_str::<Value>(line)
+                && value.get("type").and_then(Value::as_str) == Some("session_meta")
+            {
+                let (reason, error) =
+                    match crate::recorder::reject_unknown_thread_history_mode(&value) {
+                        Err(error) => ("invalid_history_mode", error),
+                        Ok(()) => (
+                            "invalid_metadata",
+                            io::Error::new(io::ErrorKind::InvalidData, error),
+                        ),
+                    };
+                return Err(io::Error::new(
+                    error.kind(),
+                    MetadataReadError { reason, error },
+                ));
+            }
+            Ok(None)
+        }
+    }
+}
+
 async fn read_head_summary(path: &Path, head_limit: usize) -> io::Result<HeadTailSummary> {
     let mut lines = compression::open_rollout_line_reader(path).await?;
     let mut summary = HeadTailSummary::default();
@@ -646,20 +667,8 @@ async fn read_head_summary(path: &Path, head_limit: usize) -> io::Result<HeadTai
         }
         lines_scanned += 1;
 
-        let parsed = crate::parse_rollout_line(trimmed);
-        let rollout_line = match parsed {
-            Ok(rollout_line) => rollout_line,
-            Err(_) => {
-                if !summary.saw_session_meta
-                    && let Ok(value) = serde_json::from_str::<Value>(trimmed)
-                {
-                    // The first SessionMeta belongs to this rollout. Later SessionMeta lines can
-                    // be copied from fork history, so only an unknown mode before the first parsed
-                    // SessionMeta should make this thread unreadable.
-                    crate::recorder::reject_unknown_thread_history_mode(&value)?;
-                }
-                continue;
-            }
+        let Some(rollout_line) = parse_head_record(trimmed, summary.saw_session_meta)? else {
+            continue;
         };
 
         match rollout_line.item {
@@ -669,7 +678,6 @@ async fn read_head_summary(path: &Path, head_limit: usize) -> io::Result<HeadTai
                         .then(|| session_meta_line.meta.originator.clone());
                     summary.source = Some(session_meta_line.meta.source.clone());
                     summary.attached_to_parent = session_meta_line.meta.attached_thread;
-                    summary.history_mode = session_meta_line.meta.history_mode;
                     summary.parent_thread_id = session_meta_line.meta.parent_thread_id;
                     summary.agent_nickname = session_meta_line.meta.agent_nickname.clone();
                     summary.agent_role = session_meta_line.meta.agent_role.clone();
@@ -729,8 +737,6 @@ async fn read_head_summary(path: &Path, head_limit: usize) -> io::Result<HeadTai
             }
             RolloutItem::EventMsg(ev) => {
                 if let Some(preview) = event_msg_preview(&ev) {
-                    // Legacy rollouts persist UserMessage while paginated rollouts persist
-                    // ItemCompleted(UserMessage), so summaries must recognize both formats.
                     let is_user_message = match &ev {
                         EventMsg::UserMessage(_) => true,
                         EventMsg::ItemCompleted(event) => {
@@ -764,6 +770,7 @@ async fn read_head_summary(path: &Path, head_limit: usize) -> io::Result<HeadTai
 pub async fn read_head_for_summary(path: &Path) -> io::Result<Vec<serde_json::Value>> {
     let mut lines = compression::open_rollout_line_reader(path).await?;
     let mut head = Vec::new();
+    let mut saw_session_meta = false;
 
     while head.len() < HEAD_RECORD_LIMIT {
         let Some(line) = lines.next_line().await? else {
@@ -773,9 +780,10 @@ pub async fn read_head_for_summary(path: &Path) -> io::Result<Vec<serde_json::Va
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(rollout_line) = crate::parse_rollout_line(trimmed) {
-            match rollout_line.item {
+        if let Some(record) = parse_head_record(trimmed, saw_session_meta)? {
+            match record.item {
                 RolloutItem::SessionMeta(session_meta_line) => {
+                    saw_session_meta = true;
                     if let Ok(value) = serde_json::to_value(session_meta_line) {
                         head.push(value);
                     }
@@ -862,21 +870,10 @@ pub async fn read_session_meta_line(path: &Path) -> io::Result<SessionMetaLine> 
         if trimmed.is_empty() {
             continue;
         }
-        let Ok(rollout_line) = crate::parse_rollout_line(trimmed) else {
-            if let Ok(value) = serde_json::from_str::<serde_json::Value>(trimmed) {
-                crate::recorder::reject_unknown_thread_history_mode(&value).map_err(|error| {
-                    io::Error::new(
-                        error.kind(),
-                        MetadataReadError {
-                            reason: "invalid_history_mode",
-                            error,
-                        },
-                    )
-                })?;
-            }
+        let Some(record) = parse_head_record(trimmed, false)? else {
             continue;
         };
-        match rollout_line.item {
+        match record.item {
             RolloutItem::SessionMeta(session_meta_line) => return Ok(*session_meta_line),
             RolloutItem::ResponseItem(_) | RolloutItem::InterAgentCommunication(_) => {
                 return Err(io::Error::other(MetadataReadError {

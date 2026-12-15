@@ -39,7 +39,6 @@ use codex_protocol::protocol::RealtimeOutputModality;
 use codex_protocol::protocol::RealtimeTranscriptEntry;
 use codex_protocol::protocol::RealtimeVoice;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::user_input::UserInput;
 use codex_thread_store::ListTimelineParams;
@@ -485,15 +484,13 @@ async fn conversation_records_history_without_an_event_observer(
         events.push(json!({ "type": "error", "error": { "message": "fixture failure" } }));
     }
     let realtime_server = start_websocket_server(vec![vec![events.clone()], vec![events]]).await;
-    let mut builder = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
-        .with_config({
-            let url = realtime_server.uri().to_string();
-            move |config| {
-                config.experimental_realtime_ws_base_url = Some(url);
-                config.realtime.version = RealtimeWsVersion::V2;
-            }
-        });
+    let mut builder = test_codex().with_config({
+        let url = realtime_server.uri().to_string();
+        move |config| {
+            config.experimental_realtime_ws_base_url = Some(url);
+            config.realtime.version = RealtimeWsVersion::V2;
+        }
+    });
     let test = builder.build_with_auto_env(&api_server).await?;
     test.codex.ensure_rollout_materialized().await;
     let mut expected = Vec::new();
@@ -3912,17 +3909,15 @@ async fn conversation_user_text_turn_is_not_sent_to_realtime(ephemeral: bool) ->
     ]])
     .await;
 
-    let mut builder = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
-        .with_config({
-            let realtime_base_url = realtime_server.uri().to_string();
-            move |config| {
-                config.ephemeral = ephemeral;
-                config.realtime.version = RealtimeWsVersion::V2;
-                config.experimental_realtime_ws_base_url = Some(realtime_base_url);
-                config.experimental_realtime_ws_startup_context = Some(String::new());
-            }
-        });
+    let mut builder = test_codex().with_config({
+        let realtime_base_url = realtime_server.uri().to_string();
+        move |config| {
+            config.ephemeral = ephemeral;
+            config.realtime.version = RealtimeWsVersion::V2;
+            config.experimental_realtime_ws_base_url = Some(realtime_base_url);
+            config.experimental_realtime_ws_startup_context = Some(String::new());
+        }
+    });
     let test = builder.build_with_auto_env(&api_server).await?;
 
     test.codex
@@ -4865,15 +4860,13 @@ async fn inbound_handoff_request_starts_turn_and_promotes_its_artifact() -> Resu
     ]]])
     .await;
 
-    let mut builder = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
-        .with_config({
-            let realtime_base_url = realtime_server.uri().to_string();
-            move |config| {
-                config.experimental_realtime_ws_base_url = Some(realtime_base_url);
-                config.realtime.version = RealtimeWsVersion::V1;
-            }
-        });
+    let mut builder = test_codex().with_config({
+        let realtime_base_url = realtime_server.uri().to_string();
+        move |config| {
+            config.experimental_realtime_ws_base_url = Some(realtime_base_url);
+            config.realtime.version = RealtimeWsVersion::V1;
+        }
+    });
     let test = builder.build_with_auto_env(&api_server).await?;
 
     test.codex

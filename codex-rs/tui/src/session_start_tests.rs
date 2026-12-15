@@ -72,7 +72,6 @@ async fn archived_session_requires_confirmation_before_resume_or_fork() -> Resul
             path: Some(archived_path.clone()),
             thread_id: ThreadId::from_string(&id)?,
             cwd: None,
-            history_mode: None,
         };
         let prompts = Cell::new(0);
 
@@ -145,10 +144,13 @@ async fn archived_session_requires_confirmation_before_resume_or_fork() -> Resul
         else {
             panic!("confirmed session should start")
         };
-        assert_eq!(
-            (prompts.get(), archived_path.exists(), active_path.exists()),
-            (9, false, true)
-        );
+        assert_eq!((prompts.get(), archived_path.exists()), (9, false));
+        let selected = started
+            .session
+            .rollout_path
+            .as_ref()
+            .expect("persistent session");
+        assert!(selected.is_file());
         match action {
             SessionStartAction::Resume(..) => {
                 assert_eq!(started.session.thread_id, target.thread_id)
@@ -187,7 +189,6 @@ async fn archived_session_requires_confirmation_before_resume_or_fork() -> Resul
             path: None,
             thread_id: ThreadId::new(),
             cwd: None,
-            history_mode: None,
         };
         let error = start_session(
             &mut app_server,
@@ -220,7 +221,6 @@ fn session_start_error_surfaces_archived_guidance_without_rollout_path() {
         )),
         thread_id,
         cwd: None,
-        history_mode: None,
     };
     let expected = format!(
         "session {thread_id} is archived. Run `codex unarchive {thread_id}` to unarchive it first."

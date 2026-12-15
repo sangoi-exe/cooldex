@@ -14,7 +14,7 @@ use super::MeasuredRecords;
 use super::ReadMetrics;
 use super::read_rollout_lines;
 use super::read_rollout_records;
-use super::scan_lines;
+use super::scan_records;
 
 #[tokio::test]
 async fn raw_record_spans_and_prefixes_match_across_representations() -> anyhow::Result<()> {
@@ -180,9 +180,10 @@ async fn cancellation_during_read_does_not_deliver_the_record() -> anyhow::Resul
     }) as Box<dyn Read + Send>;
     let calls = Arc::new(AtomicUsize::new(0));
     let seen = Arc::clone(&calls);
-    let task = tokio::spawn(scan_lines(
+    let task = tokio::spawn(scan_records(
         io::BufReader::new(reader),
         ReadMetrics::default(),
+        /*bounded*/ false,
         move |lines| {
             for line in lines {
                 line?;

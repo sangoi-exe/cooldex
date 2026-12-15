@@ -64,7 +64,6 @@ mod marketplace_cmd;
 mod mcp_cmd;
 mod mcp_login;
 mod migrate_nfs_db;
-mod migrate_rollouts;
 mod plugin_cmd;
 mod queue_cmd;
 mod remote_control_cmd;
@@ -221,9 +220,7 @@ enum Subcommand {
     /// Permanently delete a saved session by id or session name.
     Delete(DeleteCommand),
 
-    /// Inspect or migrate legacy local sessions to paginated thread history.
-    MigrateRollouts(migrate_rollouts::MigrateRolloutsCommand),
-
+    // Merge-safety anchor: local layout conversion runs on writable resume, not via a semantic rollout migration command.
     /// [experimental] Migrate configured SQLite databases to DELETE mode in place.
     MigrateNfsDb(migrate_nfs_db::MigrateNfsDbCommand),
 
@@ -1611,14 +1608,6 @@ async fn dispatch_cli(
             .await?;
             println!("{output}");
         }
-        Some(Subcommand::MigrateRollouts(command)) => {
-            reject_remote_mode_for_subcommand(
-                root_remote.as_deref(),
-                root_remote_auth_token_env.as_deref(),
-                "migrate-rollouts",
-            )?;
-            migrate_rollouts::run(command, root_config_overrides).await?;
-        }
         Some(Subcommand::MigrateNfsDb(command)) => {
             reject_remote_mode_for_subcommand(
                 root_remote.as_deref(),
@@ -2454,7 +2443,6 @@ fn unsupported_subcommand_name_for_strict_config(
         Some(Subcommand::RemoteControl(remote_control)) => Some(remote_control.subcommand_name()),
         Some(Subcommand::Mcp(_)) => Some("mcp"),
         Some(Subcommand::Plugin(_)) => Some("plugin"),
-        Some(Subcommand::MigrateRollouts(_)) => Some("migrate-rollouts"),
         Some(Subcommand::MigrateNfsDb(_)) => Some("migrate-nfs-db"),
         #[cfg(any(target_os = "macos", target_os = "windows"))]
         Some(Subcommand::App(_)) => Some("app"),

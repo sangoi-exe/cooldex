@@ -18,7 +18,6 @@ use codex_history::VerifiedQuestionAnswer;
 use codex_login::CodexAuth;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::user_input::UserInput;
@@ -94,7 +93,6 @@ async fn independent_history_resume_filters_rolled_back_sources(compaction: &str
     let server = responses::start_mock_server().await;
     let local = compaction == "local";
     let test = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(move |config| {
             config
@@ -175,7 +173,6 @@ async fn legacy_checkpoint_retains_evidence_across_compaction_and_resume() -> Re
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let test = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_model_info_override("gpt-5.5", |model| {
             model.comp_hash = Some("previous-model".to_owned());

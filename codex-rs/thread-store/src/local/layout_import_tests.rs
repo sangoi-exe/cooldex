@@ -111,9 +111,8 @@ fn write_old(root: &Path, day: &Path, owner: ThreadId) -> TestResult<PathBuf> {
         day.to_path_buf(),
         "2025-01-03T12-00-00",
         owner.to_string().parse()?,
-        "unused",
+        "",
         Some("test-provider"),
-        ThreadHistoryMode::Paginated,
     )?)
 }
 

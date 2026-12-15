@@ -445,7 +445,7 @@ async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
     assert_eq!(
         thread_json.get("historyMode").and_then(Value::as_str),
         Some("paginated"),
-        "durable threads should default to `historyMode: paginated` when supported"
+        "durable threads must declare `historyMode: paginated`"
     );
     assert_eq!(
         thread_json.get("threadSource").and_then(Value::as_str),
@@ -508,7 +508,7 @@ async fn thread_start_creates_thread_and_emits_started() -> Result<()> {
 }
 
 #[tokio::test]
-async fn thread_start_history_mode_accepts_legacy_and_paginated() -> Result<()> {
+async fn thread_start_requires_paginated_history_when_specified() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     create_config_toml_without_approval_policy(codex_home.path(), &server.uri())?;
@@ -518,14 +518,20 @@ async fn thread_start_history_mode_accepts_legacy_and_paginated() -> Result<()> 
         .build_initialized()
         .await?;
 
-    let ThreadStartResponse { thread, .. } = mcp
-        .start_thread(ThreadStartParams {
-            history_mode: Some(ThreadHistoryMode::Legacy),
-            ..Default::default()
-        })
+    // Merge-safety anchor: historyMode is a capability requirement, not a storage selector.
+    let request = mcp
+        .send_request(
+            "thread/start",
+            Some(serde_json::json!({"historyMode": "legacy"})),
+        )
         .await?;
-
-    assert_eq!(thread.history_mode, ThreadHistoryMode::Legacy);
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(request)),
+    )
+    .await??;
+    assert_eq!(error.error.code, -32600);
+    assert!(error.error.message.contains("legacy"), "{error:?}");
 
     let ThreadStartResponse { thread, .. } = mcp
         .start_thread(ThreadStartParams {

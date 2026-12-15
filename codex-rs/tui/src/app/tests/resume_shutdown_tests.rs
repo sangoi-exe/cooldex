@@ -100,7 +100,7 @@ async fn failed_close_status_read_reconnects_remote_or_closes_embedded() -> Resu
                             Some(json!({"error": {"code": -32601, "message": "method not found"}}))
                         }
                         "transient" if attempt == 1 => Some(json!({"result": {"thread": {
-                            "id": id, "sessionId": id, "preview": "", "ephemeral": false,
+                            "id": id, "sessionId": id, "preview": "", "ephemeral": false, "historyMode": "paginated",
                             "modelProvider": "test-provider", "createdAt": 1, "updatedAt": 2,
                             "status": {"type": "idle"}, "cwd": cwd, "cliVersion": "0.0.0",
                             "source": "cli", "turns": []

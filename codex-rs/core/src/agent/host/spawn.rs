@@ -8,7 +8,7 @@ use crate::agent::control::AgentControlInit;
 use crate::agent::control::PendingSpawn;
 use crate::agent::control::SpawnOwner;
 use crate::agent::control::effective_spawn_config;
-use crate::agent::control::fresh_child_history_and_tools;
+use crate::agent::control::inherited_dynamic_tools;
 use crate::agent::control::inherited_exec_policy_for_parent;
 use crate::agent::history::prepare_forked_history;
 use crate::agent::types::AgentMetadata;
@@ -50,20 +50,20 @@ async fn prepare_spawn_inputs(
     let snapshot = options.environments.as_ref().ok_or_else(|| {
         CodexErr::InvalidRequest("prepared spawn requires captured environments".into())
     })?;
-    let (initial_history, history_mode, dynamic_tools) = if options.fork_mode.is_some() {
+    let (initial_history, dynamic_tools) = if options.fork_mode.is_some() {
         let prepared_history =
             prepare_forked_history(&state, &source, &options, &config, MultiAgentVersion::V2)
                 .await
                 .map_err(|error| error.with_agent_context(AgentErrorContext::ForkHistory))?;
         (
             prepared_history.initial_history,
-            prepared_history.history_mode,
             prepared_history.dynamic_tools,
         )
     } else {
-        let (mode, tools) =
-            fresh_child_history_and_tools(parent, &config, MultiAgentVersion::V2).await;
-        (InitialHistory::New, mode, tools)
+        (
+            InitialHistory::New,
+            inherited_dynamic_tools(parent, &config, MultiAgentVersion::V2).await,
+        )
     };
     if !std::ptr::eq(state.get_thread(caller).await?.as_ref(), parent) {
         return Err(CodexErr::ThreadNotFound(caller));
@@ -73,7 +73,6 @@ async fn prepare_spawn_inputs(
         session_source: Some(source),
         thread_source: Some(ThreadSource::Subagent),
         initial_history,
-        history_mode,
         dynamic_tools,
         disabled_plugin_ids: options.disabled_plugin_ids,
         client_mcp_extensions: parent.session.services.client_mcp_extensions.clone(),

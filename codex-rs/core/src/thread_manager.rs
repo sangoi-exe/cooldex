@@ -92,7 +92,6 @@ use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionConfiguredEvent;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnAbortReason;
@@ -107,7 +106,6 @@ use codex_thread_store::LocalThreadStore;
 use codex_thread_store::LocalThreadStoreConfig;
 use codex_thread_store::MoveThreadToSectionParams;
 use codex_thread_store::PreparedFork;
-use codex_thread_store::ReadThreadByRolloutPathParams;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::StoredModelContext;
 use codex_thread_store::StoredThread;
@@ -267,8 +265,6 @@ struct ForkHistory {
     persistence: ForkPersistence,
 }
 
-/// Preserve legacy `fork_legacy_thread(usize, ...)` callsites by mapping them to the
-/// existing truncate-before-nth-user-message snapshot mode.
 impl From<usize> for ForkSnapshot {
     fn from(value: usize) -> Self {
         Self::TruncateBeforeNthUserMessage(value)
@@ -344,12 +340,12 @@ pub struct StartThreadOptions {
     pub allow_provider_model_fallback: bool,
     /// Validate an explicit stored-resume review selection after resolving an unset model.
     pub validate_resume_approval_review: bool,
+    // Merge-safety anchor: callers supply history or a prepared store resume, never a persistence mode.
     pub initial_history: InitialHistory,
     /// Store-owned state prepared while loading the resumed history.
     pub resume_preparation: Option<ThreadStoreResumePreparation>,
     /// Parent captured for `start_thread`, including a parent not in the live registry.
     pub internal_parent: Option<InternalSessionParent>,
-    pub history_mode: Option<ThreadHistoryMode>,
     pub session_source: Option<SessionSource>,
     pub thread_source: Option<ThreadSource>,
     /// Creation metadata forwarded to storage; never inherited from a fork source.
@@ -428,7 +424,6 @@ impl StartThreadOptions {
             initial_history: InitialHistory::New,
             resume_preparation: None,
             internal_parent: None,
-            history_mode: None,
             session_source: None,
             thread_source: None,
             attached_thread: false,
@@ -988,27 +983,6 @@ impl ThreadManager {
         Arc::clone(&self.state.image_store)
     }
 
-    /// Starts the local rollout migration path after a runtime feature enablement.
-    ///
-    /// Startup config handles the initial launch in [`crate::ThreadStoreBuilder::build`]. This covers
-    /// clients that decide to enable background migration after constructing the app-server.
-    pub fn start_background_rollout_migration(&self) {
-        let Some(store) = self
-            .state
-            .thread_store
-            .as_any()
-            .downcast_ref::<LocalThreadStore>()
-        else {
-            return;
-        };
-        let store = store.clone();
-        tokio::spawn(async move {
-            if let Err(err) = store.migrate_rollouts_on_startup().await {
-                warn!("failed to migrate legacy rollouts on startup: {err}");
-            }
-        });
-    }
-
     /// Refreshes every loaded thread and marks threads that are still being created.
     pub async fn invalidate_mcp_runtimes(&self) {
         self.invalidate_starting_mcp_runtimes();
@@ -1404,72 +1378,6 @@ impl ThreadManager {
         Box::pin(self.state.spawn_thread(request)).await
     }
 
-    // TODO(jif) merge with fork_agent
-    /// Spawn a subagent from a legacy thread's full persisted history.
-    ///
-    /// Paginated sources are rejected. For paginated thread forks, use
-    /// [`ThreadStore::prepare_fork`] and [`Self::fork_prepared_thread`].
-    pub async fn spawn_legacy_subagent(
-        &self,
-        forked_from_thread_id: ThreadId,
-        mut options: StartThreadOptions,
-    ) -> CodexResult<NewThread> {
-        let fork_source = self.get_thread(forked_from_thread_id).await?;
-        // Persist queued rollout updates before reading the fork snapshot.
-        fork_source.ensure_rollout_materialized().await;
-        fork_source.flush_rollout().await?;
-        let stored_thread = fork_source
-            .read_thread(
-                /*include_archived*/ true, /*include_history*/ true,
-            )
-            .await
-            .map_err(|err| {
-                CodexErr::Fatal(format!(
-                    "failed to read subagent fork source {forked_from_thread_id}: {err}"
-                ))
-            })?;
-        let history = stored_thread_to_initial_history(stored_thread, fork_source.rollout_path())?;
-        let inherited_multi_agent_version = fork_source
-            .multi_agent_version()
-            .unwrap_or(MultiAgentVersion::V1);
-        options.initial_history = fork_history_from_snapshot(
-            ForkSnapshot::Interrupted,
-            history,
-            InterruptedTurnHistoryMarker::from_config_and_version(
-                &options.config,
-                inherited_multi_agent_version,
-            ),
-        );
-        self.start_thread_inner(options, Some(forked_from_thread_id), /*startup*/ None)
-            .await
-    }
-
-    /// Resume a legacy thread by reading its full rollout history.
-    ///
-    /// Paginated sources are rejected. Load their context with
-    /// [`ThreadStore::load_latest_model_context`] and pass it to
-    /// [`Self::resume_thread_with_history`] instead.
-    pub async fn resume_legacy_thread_from_rollout(
-        &self,
-        config: Config,
-        rollout_path: PathBuf,
-        auth_manager: Arc<AuthManager>,
-        parent_trace: Option<W3cTraceContext>,
-        client_mcp_extensions: ClientMcpExtensions,
-    ) -> CodexResult<NewThread> {
-        let initial_history = self
-            .legacy_initial_history_from_rollout_path(rollout_path)
-            .await?;
-        Box::pin(self.resume_thread_with_history(
-            config,
-            initial_history,
-            auth_manager,
-            parent_trace,
-            client_mcp_extensions,
-        ))
-        .await
-    }
-
     /// Reloads a recorded Multi-Agent V2 child through its currently loaded immediate parent.
     ///
     /// The child keeps the existing parent-controlled reload semantics. Callers cannot supply
@@ -1550,18 +1458,15 @@ impl ThreadManager {
         Box::pin(self.state.spawn_thread(request)).await
     }
 
-    pub(crate) async fn resume_legacy_thread_from_rollout_with_user_shell_override_for_tests(
+    pub(crate) async fn resume_thread_with_history_with_user_shell_override_for_tests(
         &self,
         config: Config,
-        rollout_path: PathBuf,
+        initial_history: InitialHistory,
         auth_manager: Arc<AuthManager>,
         user_shell_override: crate::shell::Shell,
         client_mcp_extensions: ClientMcpExtensions,
     ) -> CodexResult<NewThread> {
         let agent_control = self.agent_control_for_config(&config);
-        let initial_history = self
-            .legacy_initial_history_from_rollout_path(rollout_path)
-            .await?;
         let (session_source, thread_source) = initial_history
             .get_resumed_session_sources()
             .unwrap_or_else(|| (self.state.session_source.clone(), None));
@@ -1686,7 +1591,6 @@ impl ThreadManager {
         thread_extension_init.insert(reasoning_effort_pin);
         Ok((
             StartThreadOptions {
-                history_mode: Some(settings.history_mode),
                 environments: Some(settings.environments.into_requests().environment_requests),
                 inherited_environments: Some(environments),
                 client_mcp_extensions: parent.client_mcp_extensions(),
@@ -1701,47 +1605,6 @@ impl ThreadManager {
                 ..Default::default()
             },
         ))
-    }
-
-    /// Fork a legacy thread by snapshotting its full rollout history according to
-    /// `snapshot` and starting a new thread with identical configuration
-    /// (unless overridden by the caller's options). The new thread has a fresh id.
-    /// Fork history replaces `options.initial_history`; hosts can supply the new
-    /// task's instruction provider through the same options as thread creation.
-    ///
-    /// Paginated sources are rejected. Use [`ThreadStore::prepare_fork`] and
-    /// [`Self::fork_prepared_thread`] for paginated thread forks.
-    pub async fn fork_legacy_thread<S>(
-        &self,
-        snapshot: S,
-        options: StartThreadOptions,
-        path: PathBuf,
-    ) -> CodexResult<NewThread>
-    where
-        S: Into<ForkSnapshot>,
-    {
-        let snapshot = snapshot.into();
-        let history = self.legacy_initial_history_from_rollout_path(path).await?;
-        self.fork_thread_from_history(snapshot, options, history)
-            .await
-    }
-
-    async fn legacy_initial_history_from_rollout_path(
-        &self,
-        rollout_path: PathBuf,
-    ) -> CodexResult<InitialHistory> {
-        let requested_rollout_path = rollout_path.clone();
-        let stored_thread = self
-            .state
-            .thread_store
-            .read_thread_by_rollout_path(ReadThreadByRolloutPathParams {
-                rollout_path,
-                include_archived: true,
-                include_history: true,
-            })
-            .await
-            .map_err(thread_store_rollout_read_error)?;
-        stored_thread_to_initial_history(stored_thread, Some(requested_rollout_path))
     }
 
     /// Fork an existing thread from already-loaded store history.
@@ -2227,8 +2090,7 @@ impl ThreadManagerState {
         )
     }
 
-    /// Start a newly spawned agent. Both history modes use the same options captured
-    /// from the spawning turn; only history ownership and persistence differ.
+    /// Start a newly spawned agent with options captured from the spawning turn.
     pub(crate) async fn spawn_child_thread(
         &self,
         mut options: StartThreadOptions,
@@ -2471,7 +2333,6 @@ impl ThreadManagerState {
             initial_history,
             resume_preparation,
             internal_parent: _,
-            history_mode,
             session_source,
             thread_source,
             attached_thread,
@@ -2801,7 +2662,6 @@ impl ThreadManagerState {
             resume_preparation,
             history_initialization: startup_context.history_initialization,
             disabled_plugin_ids,
-            requested_history_mode: history_mode,
             fork_persistence,
             // Keep only the manager registration internal. The session and its saved
             // history retain Guardian's existing identity for metadata, filtering and resume.
@@ -2961,32 +2821,6 @@ impl ThreadManagerState {
 
     pub(crate) fn notify_thread_created(&self, thread_id: ThreadId) {
         let _ = self.thread_created_tx.send(thread_id);
-    }
-}
-
-fn stored_thread_to_initial_history(
-    stored_thread: StoredThread,
-    rollout_path: Option<PathBuf>,
-) -> CodexResult<InitialHistory> {
-    let thread_id = stored_thread.thread_id;
-    let history = stored_thread.history.ok_or_else(|| {
-        CodexErr::Fatal(format!(
-            "thread {thread_id} did not include persisted history"
-        ))
-    })?;
-    Ok(InitialHistory::Resumed(ResumedHistory {
-        history_revision: history.revision,
-        conversation_id: thread_id,
-        history: Arc::new(history.items),
-        rollout_path: rollout_path.or(stored_thread.rollout_path),
-    }))
-}
-
-fn thread_store_rollout_read_error(err: ThreadStoreError) -> CodexErr {
-    match err {
-        ThreadStoreError::ThreadNotFound { thread_id } => CodexErr::ThreadNotFound(thread_id),
-        ThreadStoreError::InvalidRequest { message } => CodexErr::InvalidRequest(message),
-        err => CodexErr::Fatal(format!("failed to read thread by rollout path: {err}")),
     }
 }
 

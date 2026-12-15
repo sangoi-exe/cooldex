@@ -13,7 +13,6 @@ use codex_protocol::history_window::ThreadHistoryCheckpoint;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::HistoryPosition;
 use codex_protocol::protocol::RolloutBytePosition;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutItem;
 
 mod ancestor_reads;
@@ -125,11 +124,7 @@ impl LocalThreadStore {
             } else {
                 let (rollout_id, path) = match initial_path.take() {
                     Some(path) => {
-                        let id = thread_rollout_resolver::rollout_id_from_path_or_legacy_thread_id(
-                            &path,
-                            requested_thread_id,
-                            ThreadHistoryMode::Paginated,
-                        )?;
+                        let id = thread_rollout_resolver::required_rollout_id(&path)?;
                         (id, path)
                     }
                     None => {
@@ -456,12 +451,6 @@ impl RolloutBounds {
             return Err(malformed_lineage(
                 requested_thread_id,
                 "source rollout belongs to another thread",
-            ));
-        }
-        if meta.meta.history_mode != ThreadHistoryMode::Paginated {
-            return Err(malformed_lineage(
-                requested_thread_id,
-                "source rollout is not paginated",
             ));
         }
         let Some(base) = meta.meta.history_base else {

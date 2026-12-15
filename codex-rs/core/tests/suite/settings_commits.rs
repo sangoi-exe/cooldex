@@ -11,7 +11,6 @@ use codex_history::RolloutLine;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_protocol::user_input::UserInput;
@@ -60,19 +59,12 @@ fn assert_checkpoints(test: &TestCodex, expected: &[ThreadSettingsSnapshot]) -> 
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test]
-async fn initial_settings_include_plugin_ids_without_duplicate_checkpoints(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn initial_settings_include_plugin_ids_without_duplicate_checkpoints() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
-    let test = test_codex()
-        .with_history_mode(history_mode)
-        .build_with_auto_env(&server)
-        .await?;
+    let test = test_codex().build_with_auto_env(&server).await?;
     let selected = vec!["slack@openai".to_string()];
     submit_thread_settings(
         &test.codex,

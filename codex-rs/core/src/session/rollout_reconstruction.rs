@@ -4,7 +4,6 @@ use crate::context_manager::is_user_turn_boundary;
 use codex_history::ResponseItemEnvelope;
 use codex_history::TurnAttribution;
 use codex_protocol::protocol::SessionContextWindow;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_utils_output_truncation::TruncationPolicy;
 use uuid::Uuid;
 
@@ -71,10 +70,7 @@ struct ReplayCheckpoint<'a> {
 ///
 /// Returns `None` when reconstruction must replay all supplied items, either because there is no
 /// compaction or the newest compaction cannot bound replay.
-fn select_input_compaction(
-    rollout_items: &[RolloutItem],
-    history_mode: ThreadHistoryMode,
-) -> Option<ReplayCheckpoint<'_>> {
+fn select_input_compaction(rollout_items: &[RolloutItem]) -> Option<ReplayCheckpoint<'_>> {
     // Only the newest compaction can bound replay. If it is incomplete, an older compaction
     // cannot replace the history or window state that the newer one may have changed.
     let (index, item, compacted) =
@@ -86,13 +82,8 @@ fn select_input_compaction(
                 RolloutItem::Compacted(compacted) => Some((index, item, compacted)),
                 _ => None,
             })?;
-    // Paginated histories always honor this boundary. Other histories only do so when resume
-    // metadata identifies a compaction written under the newer resume contract.
-    if compacted.replacement_history.is_none()
-        || compacted.window_number.is_none()
-        || (compacted.resume_metadata.is_none()
-            && !matches!(history_mode, ThreadHistoryMode::Paginated))
-    {
+    // Merge-safety anchor: a numbered replacement bounds replay even without optional resume metadata.
+    if compacted.replacement_history.is_none() || compacted.window_number.is_none() {
         return None;
     }
     Some(ReplayCheckpoint {
@@ -225,7 +216,6 @@ impl Session {
     ) -> RolloutReconstruction {
         ContextManager::reconstruct_rollout(
             rollout_items,
-            turn_context.history_mode,
             ContextManager::for_session(
                 turn_context.root_capabilities_restricted,
                 &turn_context.config.features,
@@ -239,7 +229,6 @@ impl ContextManager {
     /// Replays stored history without starting a session or acquiring its writer.
     pub(crate) fn reconstruct_rollout(
         rollout_items: &[RolloutItem],
-        history_mode: ThreadHistoryMode,
         mut history: Self,
         truncation_policy: TruncationPolicy,
     ) -> RolloutReconstruction {
@@ -260,7 +249,7 @@ impl ContextManager {
                 _ => None,
             })
         };
-        let input_checkpoint = select_input_compaction(rollout_items, history_mode);
+        let input_checkpoint = select_input_compaction(rollout_items);
         let replay_items = input_checkpoint.map_or(rollout_items, |checkpoint| checkpoint.suffix);
         let resume_metadata =
             input_checkpoint.and_then(|checkpoint| checkpoint.compacted.resume_metadata.as_ref());

@@ -381,6 +381,7 @@ fn write_rollout(
     fs::create_dir_all(path.parent().expect("rollout parent"))?;
     let session_meta = serde_json::json!({
         "timestamp": "2025-01-03T12:00:00Z",
+        "ordinal": history_base.map_or(0, |base| base.end_ordinal_exclusive),
         "type": "session_meta",
         "payload": {
             "id": thread_id,

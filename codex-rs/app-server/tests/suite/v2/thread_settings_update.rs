@@ -90,15 +90,10 @@ async fn disabled_plugin_ids_replace_preserve_and_clear_without_inference() -> R
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy, true; "cold legacy parent")]
-#[test_case(ThreadHistoryMode::Legacy, false; "loaded legacy parent")]
-#[test_case(ThreadHistoryMode::Paginated, true; "cold paginated parent")]
-#[test_case(ThreadHistoryMode::Paginated, false; "loaded paginated parent")]
+#[test_case(true; "cold paginated parent")]
+#[test_case(false; "loaded paginated parent")]
 #[tokio::test]
-async fn disabled_plugin_ids_restore_from_fork_boundary(
-    history_mode: ThreadHistoryMode,
-    restart_before_fork: bool,
-) -> Result<()> {
+async fn disabled_plugin_ids_restore_from_fork_boundary(restart_before_fork: bool) -> Result<()> {
     let server = create_mock_responses_server_sequence_unchecked(vec![
         create_final_assistant_message_sse_response("done")?,
         create_final_assistant_message_sse_response("done again")?,
@@ -112,7 +107,7 @@ async fn disabled_plugin_ids_restore_from_fork_boundary(
         .await?;
     let started = mcp
         .start_thread(ThreadStartParams {
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;

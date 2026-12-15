@@ -104,22 +104,6 @@ where
     scan_records(input, reader.metrics, bounded, read).await
 }
 
-/// Runs a consumer over measured lines, retaining metrics if the caller drops the future.
-pub(super) async fn scan_lines<T, F>(
-    reader: BlockingReader,
-    metrics: ReadMetrics,
-    scan: F,
-) -> io::Result<T>
-where
-    T: Send + 'static,
-    F: FnOnce(&mut dyn Iterator<Item = io::Result<String>>) -> io::Result<T> + Send + 'static,
-{
-    scan_records(reader, metrics, false, move |records| {
-        scan(&mut records.map(|record| record.map(|record| record.text)))
-    })
-    .await
-}
-
 async fn scan_records<T, F>(
     reader: BlockingReader,
     metrics: ReadMetrics,

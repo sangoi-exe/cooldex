@@ -1620,7 +1620,6 @@ enabled = false
             thread_id: ThreadId::new(),
             path: None,
             cwd: None,
-            history_mode: None,
         };
         let mut tui = crate::tui::test_support::make_test_tui()?;
         let candidate = app

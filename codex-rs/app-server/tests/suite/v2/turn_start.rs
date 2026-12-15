@@ -446,7 +446,7 @@ async fn tool_call_metadata_stays_out_of_raw_response_item_notifications(
         .start_thread(ThreadStartParams {
             model: Some("mock-model".to_string()),
             experimental_raw_events: true,
-            history_mode: Some(ThreadHistoryMode::Legacy),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;
@@ -4888,12 +4888,8 @@ async fn turn_start_emits_spawn_agent_item_with_model_metadata_v2() -> Result<()
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test]
-async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn direct_input_to_multi_agent_v2_subagent_is_rejected() -> Result<()> {
     const CHILD_PROMPT: &str = "child: do work";
     const PARENT_PROMPT: &str = "spawn a child and continue";
     const SPAWN_CALL_ID: &str = "spawn-call-direct-input-rejection";
@@ -4949,7 +4945,7 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
     let ThreadStartResponse { thread, .. } = mcp
         .start_thread(ThreadStartParams {
             model: Some("gpt-5.4".to_string()),
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;
@@ -5031,7 +5027,7 @@ async fn direct_input_to_multi_agent_v2_subagent_is_rejected(
             }
         )
     ));
-    assert_eq!(listed_child.history_mode, history_mode);
+    assert_eq!(listed_child.history_mode, ThreadHistoryMode::Paginated);
     assert_eq!(listed_child.can_accept_direct_input, Some(false));
 
     let direct_inject_req = mcp

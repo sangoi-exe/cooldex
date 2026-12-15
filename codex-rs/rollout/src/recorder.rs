@@ -46,7 +46,7 @@ use super::list::get_threads_in_root;
 use super::metadata;
 use super::ordinal::RolloutOrdinalState;
 use super::ordinal::ordinal_state_for_rollout;
-use super::ordinal::read_history_metadata;
+use super::ordinal::read_subagent_history_start_ordinal;
 use super::rollout_file_name::RolloutFileName;
 use super::session_index::find_thread_names_by_ids;
 use crate::InitialHistory;
@@ -139,7 +139,6 @@ pub enum RolloutRecorderParams {
         runtime_workspace_roots: Option<Vec<PathBuf>>,
         multi_agent_version: Option<MultiAgentVersion>,
         agent_usage_hint_binding: Option<AgentUsageHintBinding>,
-        history_mode: ThreadHistoryMode,
         history_base: Option<HistoryPosition>,
         subagent_history_start_ordinal: Option<u64>,
         initial_window_id: Option<String>,
@@ -279,7 +278,6 @@ impl RolloutRecorderParams {
             runtime_workspace_roots: None,
             multi_agent_version: None,
             agent_usage_hint_binding: Some(AgentUsageHintBinding::Resolve),
-            history_mode: Default::default(),
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: None,
@@ -383,16 +381,6 @@ impl RolloutRecorderParams {
         } = &mut self
         {
             *binding = agent_usage_hint_binding;
-        }
-        self
-    }
-
-    pub fn with_history_mode(mut self, history_mode: ThreadHistoryMode) -> Self {
-        if let Self::Create {
-            history_mode: mode, ..
-        } = &mut self
-        {
-            *mode = history_mode;
         }
         self
     }
@@ -1004,13 +992,11 @@ impl RolloutRecorder {
                 runtime_workspace_roots,
                 multi_agent_version,
                 agent_usage_hint_binding,
-                history_mode,
                 history_base,
                 subagent_history_start_ordinal,
                 initial_window_id,
             } => {
-                let ordinal_state =
-                    RolloutOrdinalState::for_new_rollout(history_mode, history_base);
+                let ordinal_state = RolloutOrdinalState::for_new_rollout(history_base);
                 let (path, started_at) = precompute_new_rollout_path(
                     config,
                     family_day,
@@ -1057,7 +1043,8 @@ impl RolloutRecorder {
                     },
                     selected_capability_roots,
                     memory_mode: (!config.generate_memories()).then_some("disabled".to_string()),
-                    history_mode,
+                    // Merge-safety anchor: history is always paginated; the header is a discriminator, not a caller choice.
+                    history_mode: ThreadHistoryMode::Paginated,
                     history_base,
                     subagent_history_start_ordinal,
                     multi_agent_version,
@@ -1229,7 +1216,7 @@ impl RolloutRecorder {
         })?
     }
 
-    // Merge-safety anchor: item-only and positioned Legacy replay share the same admission rules and native decoded stream.
+    // Merge-safety anchor: item-only and positioned replay share the same admission rules and native decoded stream.
     pub async fn load_rollout_items(
         path: &Path,
     ) -> std::io::Result<(Vec<RolloutItem>, Option<ThreadId>, usize)> {
@@ -1320,12 +1307,10 @@ pub(crate) fn reject_unknown_thread_history_mode(value: &Value) -> std::io::Resu
     if value.get("type").and_then(Value::as_str) != Some("session_meta") {
         return Ok(());
     }
-    let Some(history_mode) = value
+    let history_mode = value
         .get("payload")
         .and_then(|payload| payload.get("history_mode"))
-    else {
-        return Ok(());
-    };
+        .ok_or_else(|| IoError::other("missing session metadata history_mode"))?;
     serde_json::from_value::<ThreadHistoryMode>(history_mode.clone())
         .map(|_| ())
         .map_err(|err| IoError::other(format!("invalid session metadata history_mode: {err}")))
@@ -1468,7 +1453,6 @@ fn fill_missing_thread_item_metadata(item: &mut ThreadItem, state_item: ThreadIt
         git_sha,
         git_origin_url,
         source,
-        history_mode: _,
         parent_thread_id,
         agent_nickname,
         agent_role,
@@ -2182,13 +2166,13 @@ async fn open_rollout_for_append(
     writer_lock: Option<Arc<crate::WriterLockGuard>>,
 ) -> std::io::Result<(PathBuf, Part, JsonlWriter, RolloutOrdinalState)> {
     let path = compression::plain_rollout_path(path);
-    let metadata = read_history_metadata(&path).await?;
+    let subagent_start = read_subagent_history_start_ordinal(&path).await?;
     let anchor = path.clone();
     let (part, file, position, ordinal_state) = tokio::task::spawn_blocking(move || {
         let _writer_lock = writer_lock;
         let part = Part::head(&anchor)?;
         let mut file = open_log_file(&part.path(&anchor), /*create*/ false)?;
-        let ordinal_state = ordinal_state_for_rollout(&mut file, &anchor, metadata)?;
+        let ordinal_state = ordinal_state_for_rollout(&mut file, &anchor, subagent_start)?;
         let position = part.end_position(&file)?;
         Ok::<_, std::io::Error>((part, file, position, ordinal_state))
     })
@@ -2228,8 +2212,7 @@ struct JsonlWriter {
 #[derive(serde::Serialize)]
 struct RolloutLineRef<'a> {
     timestamp: String,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    ordinal: Option<u64>,
+    ordinal: u64,
     #[serde(flatten)]
     item: &'a RolloutItem,
 }
@@ -2247,7 +2230,7 @@ impl JsonlWriter {
     async fn write_rollout_item(
         &mut self,
         rollout_item: &RolloutItem,
-        ordinal: Option<u64>,
+        ordinal: u64,
     ) -> std::io::Result<RolloutRecordSpan> {
         #[cfg(test)]
         if self.fail_after_successes == Some(0) {
@@ -2275,7 +2258,7 @@ impl JsonlWriter {
         Ok(RolloutRecordSpan {
             byte_start,
             byte_end,
-            ordinal,
+            ordinal: Some(ordinal),
         })
     }
     async fn write_line(&mut self, item: &impl serde::Serialize) -> std::io::Result<(u64, u64)> {
@@ -2340,7 +2323,6 @@ fn thread_item_from_state_metadata(
                 .or_else(|_| serde_json::from_value(Value::String(item.source)))
                 .unwrap_or(SessionSource::Unknown),
         ),
-        history_mode: item.history_mode,
         parent_thread_id,
         agent_nickname: item.agent_nickname,
         agent_role: item.agent_role,

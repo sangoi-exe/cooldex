@@ -2,7 +2,6 @@ use anyhow::Result;
 use app_test_support::ChatGptAuthFixture;
 use app_test_support::MockResponsesConfig;
 use app_test_support::TestAppServer;
-use app_test_support::create_fake_paginated_rollout;
 use app_test_support::create_fake_rollout;
 use app_test_support::create_fake_rollout_with_token_usage;
 use app_test_support::create_mock_responses_server_repeating_assistant;
@@ -81,7 +80,6 @@ use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::MultiAgentVersion;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
-use codex_protocol::protocol::UserMessageEvent;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
 use codex_rollout::RolloutRecorder;
@@ -144,6 +142,7 @@ async fn list_threads(mcp: &mut TestAppServer) -> Result<ThreadListResponse> {
     to_response::<ThreadListResponse>(list_resp)
 }
 
+// Merge-safety anchor: local forks reference the source prefix without rewriting an old flat rollout or copying its turns.
 #[tokio::test]
 async fn thread_fork_creates_new_thread_and_emits_started() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
@@ -233,25 +232,25 @@ async fn thread_fork_creates_new_thread_and_emits_started() -> Result<()> {
     assert_ne!(thread.id, conversation_id);
     assert_eq!(thread.session_id, thread.id);
     assert_eq!(thread.forked_from_id, Some(conversation_id.clone()));
-    assert_eq!(thread.preview, preview);
+    assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
     assert_eq!(thread.model_provider, "mock_provider");
     assert_eq!(thread.status, ThreadStatus::Idle);
     let thread_path = thread.path.clone().expect("thread path");
     assert!(thread_path.as_path().is_absolute());
     assert_ne!(thread_path.as_path(), original_path);
+    let child_meta = read_session_meta_line(thread_path.as_path()).await?.meta;
+    let base = child_meta.history_base.expect("source history reference");
+    assert_eq!(base.thread_id, ThreadId::from_string(&conversation_id)?);
     assert_eq!(
         (
             read_session_meta_line(&original_path)
                 .await?
                 .meta
                 .account_scoped,
-            read_session_meta_line(thread_path.as_path())
-                .await?
-                .meta
-                .account_scoped,
+            child_meta.account_scoped,
         ),
         (false, true),
-        "forking legacy history creates a newly account-scoped thread"
+        "forking unscoped history creates a newly account-scoped thread"
     );
     assert!(thread.cwd.as_path().is_absolute());
     assert_eq!(thread.source, SessionSource::VsCode);
@@ -264,7 +263,8 @@ async fn thread_fork_creates_new_thread_and_emits_started() -> Result<()> {
         "expected forked thread to include one turn"
     );
     let turn = &thread.turns[0];
-    assert_eq!(turn.status, TurnStatus::Interrupted);
+    assert_eq!(turn.status, TurnStatus::Completed);
+    assert_eq!(turn.items_view, TurnItemsView::Full);
     assert_eq!(turn.items.len(), 1, "expected user message item");
     match &turn.items[0].payload {
         ThreadItemPayload::UserMessage { content, .. } => {
@@ -314,7 +314,7 @@ async fn thread_fork_creates_new_thread_and_emits_started() -> Result<()> {
     assert_eq!(
         started_thread_json.get("turns"),
         Some(&json!([])),
-        "thread/started must not emit copied fork turns"
+        "thread/started must not emit hydrated fork turns"
     );
     assert_eq!(
         started_thread_json
@@ -332,129 +332,115 @@ async fn thread_fork_creates_new_thread_and_emits_started() -> Result<()> {
     Ok(())
 }
 
-// Merge-safety anchor: fork restores historical reviewer settings but refuses unavailable live review.
-#[tokio::test]
-async fn thread_fork_rejects_historical_auto_reviewer() -> Result<()> {
-    assert_thread_fork_rejects_historical_auto_reviewer(ThreadHistoryMode::Legacy).await
-}
-
-#[tokio::test]
-async fn paginated_thread_fork_rejects_historical_auto_reviewer() -> Result<()> {
-    assert_thread_fork_rejects_historical_auto_reviewer(ThreadHistoryMode::Paginated).await
-}
-
 #[tokio::test]
 async fn thread_fork_preserves_persisted_permission_profile_and_honors_overrides() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
 
-    for history_mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
-        let codex_home = TempDir::new()?;
-        MockResponsesConfig::new(&server.uri())
-            .with_root_config("default_permissions = \":danger-full-access\"")
-            .with_extra_config("[permissions.dev]\nextends = \":read-only\"")
-            .write(codex_home.path())?;
+    let codex_home = TempDir::new()?;
+    MockResponsesConfig::new(&server.uri())
+        .with_root_config("default_permissions = \":danger-full-access\"")
+        .with_extra_config("[permissions.dev]\nextends = \":read-only\"")
+        .write(codex_home.path())?;
 
-        let source_thread_id = {
-            let mut mcp = TestAppServer::builder()
-                .with_codex_home(codex_home.path())
-                .without_managed_config()
-                .build_initialized()
-                .await?;
-            let start_id = mcp
-                .send_thread_start_request_with_auto_env(ThreadStartParams {
-                    history_mode: Some(history_mode),
-                    approval_policy: Some(AskForApproval::OnRequest),
-                    permissions: Some("dev".to_string()),
-                    ..Default::default()
-                })
-                .await?;
-            let ThreadStartResponse { thread, .. } =
-                timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(start_id)).await??;
-            timeout(
-                DEFAULT_READ_TIMEOUT,
-                mcp.start_turn_and_wait_for_completion(TurnStartParams {
-                    thread_id: thread.id.clone(),
-                    input: vec![UserInput::Text {
-                        text: "persist permission profile".to_string(),
-                        text_elements: Vec::new(),
-                    }],
-                    ..Default::default()
-                }),
-            )
-            .await??;
-            thread.id
-        };
-
+    let source_thread_id = {
         let mut mcp = TestAppServer::builder()
             .with_codex_home(codex_home.path())
             .without_managed_config()
             .build_initialized()
             .await?;
-        let fork_id = mcp
-            .send_thread_fork_request(ThreadForkParams {
-                thread_id: source_thread_id.clone(),
+        let start_id = mcp
+            .send_thread_start_request_with_auto_env(ThreadStartParams {
+                approval_policy: Some(AskForApproval::OnRequest),
+                permissions: Some("dev".to_string()),
                 ..Default::default()
             })
             .await?;
-        let ThreadForkResponse {
-            approval_policy,
-            sandbox,
-            active_permission_profile,
-            ..
-        } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
-        assert!(matches!(sandbox, SandboxPolicy::ReadOnly { .. }));
-        assert_eq!(approval_policy, AskForApproval::OnRequest);
-        assert_eq!(
-            active_permission_profile,
-            Some(ActivePermissionProfile {
-                id: "dev".to_string(),
-                extends: Some(":read-only".to_string()),
-            })
-        );
+        let ThreadStartResponse { thread, .. } =
+            timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(start_id)).await??;
+        timeout(
+            DEFAULT_READ_TIMEOUT,
+            mcp.start_turn_and_wait_for_completion(TurnStartParams {
+                thread_id: thread.id.clone(),
+                input: vec![UserInput::Text {
+                    text: "persist permission profile".to_string(),
+                    text_elements: Vec::new(),
+                }],
+                ..Default::default()
+            }),
+        )
+        .await??;
+        thread.id
+    };
 
-        let fork_id = mcp
-            .send_thread_fork_request(ThreadForkParams {
-                thread_id: source_thread_id.clone(),
-                approval_policy: Some(AskForApproval::Never),
-                sandbox: Some(SandboxMode::DangerFullAccess),
-                ..Default::default()
-            })
-            .await?;
-        let ThreadForkResponse {
-            approval_policy,
-            sandbox,
-            active_permission_profile,
-            ..
-        } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
-        assert!(matches!(sandbox, SandboxPolicy::DangerFullAccess));
-        assert_eq!(approval_policy, AskForApproval::Never);
-        assert_eq!(active_permission_profile, None);
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .without_managed_config()
+        .build_initialized()
+        .await?;
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: source_thread_id.clone(),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadForkResponse {
+        approval_policy,
+        sandbox,
+        active_permission_profile,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
+    assert!(matches!(sandbox, SandboxPolicy::ReadOnly { .. }));
+    assert_eq!(approval_policy, AskForApproval::OnRequest);
+    assert_eq!(
+        active_permission_profile,
+        Some(ActivePermissionProfile {
+            id: "dev".to_string(),
+            extends: Some(":read-only".to_string()),
+        })
+    );
 
-        let fork_id = mcp
-            .send_thread_fork_request(ThreadForkParams {
-                thread_id: source_thread_id,
-                permissions: Some(":workspace".to_string()),
-                ..Default::default()
-            })
-            .await?;
-        let ThreadForkResponse {
-            sandbox,
-            active_permission_profile,
-            ..
-        } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
-        assert!(matches!(sandbox, SandboxPolicy::WorkspaceWrite { .. }));
-        assert_eq!(
-            active_permission_profile,
-            Some(ActivePermissionProfile::new(":workspace"))
-        );
-    }
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: source_thread_id.clone(),
+            approval_policy: Some(AskForApproval::Never),
+            sandbox: Some(SandboxMode::DangerFullAccess),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadForkResponse {
+        approval_policy,
+        sandbox,
+        active_permission_profile,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
+    assert!(matches!(sandbox, SandboxPolicy::DangerFullAccess));
+    assert_eq!(approval_policy, AskForApproval::Never);
+    assert_eq!(active_permission_profile, None);
+
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: source_thread_id,
+            permissions: Some(":workspace".to_string()),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadForkResponse {
+        sandbox,
+        active_permission_profile,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
+    assert!(matches!(sandbox, SandboxPolicy::WorkspaceWrite { .. }));
+    assert_eq!(
+        active_permission_profile,
+        Some(ActivePermissionProfile::new(":workspace"))
+    );
 
     Ok(())
 }
 
-async fn assert_thread_fork_rejects_historical_auto_reviewer(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+// Merge-safety anchor: fork restores historical reviewer settings but refuses unavailable live review.
+#[tokio::test]
+async fn thread_fork_rejects_historical_auto_reviewer() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri())
@@ -469,7 +455,7 @@ async fn assert_thread_fork_rejects_historical_auto_reviewer(
 
         let start_id = mcp
             .send_thread_start_request_with_auto_env(ThreadStartParams {
-                history_mode: Some(history_mode),
+                history_mode: Some(ThreadHistoryMode::Paginated),
                 permissions: Some(":workspace".to_string()),
                 ..Default::default()
             })
@@ -480,7 +466,7 @@ async fn assert_thread_fork_rejects_historical_auto_reviewer(
         )
         .await??;
         let ThreadStartResponse { thread, .. } = to_response(start_resp)?;
-        assert_eq!(thread.history_mode, history_mode);
+        assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
 
         let turn_id = mcp
             .send_turn_start_request(TurnStartParams {
@@ -527,27 +513,25 @@ async fn assert_thread_fork_rejects_historical_auto_reviewer(
         )
         .await??;
 
-        if matches!(history_mode, ThreadHistoryMode::Paginated) {
-            let fork_id = mcp
-                .send_thread_fork_request(ThreadForkParams {
-                    thread_id: thread.id.clone(),
-                    last_turn_id: Some(turn.id.clone()),
-                    ..Default::default()
-                })
-                .await?;
-            let ThreadForkResponse {
-                approval_policy,
-                approvals_reviewer,
-                active_permission_profile,
-                ..
-            } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
-            assert_eq!(approval_policy, AskForApproval::OnRequest);
-            assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
-            assert_eq!(
-                active_permission_profile,
-                Some(ActivePermissionProfile::new(":read-only"))
-            );
-        }
+        let fork_id = mcp
+            .send_thread_fork_request(ThreadForkParams {
+                thread_id: thread.id.clone(),
+                last_turn_id: Some(turn.id.clone()),
+                ..Default::default()
+            })
+            .await?;
+        let ThreadForkResponse {
+            approval_policy,
+            approvals_reviewer,
+            active_permission_profile,
+            ..
+        } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
+        assert_eq!(approval_policy, AskForApproval::OnRequest);
+        assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
+        assert_eq!(
+            active_permission_profile,
+            Some(ActivePermissionProfile::new(":read-only"))
+        );
 
         let status = timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
         assert!(status.success());
@@ -716,47 +700,33 @@ async fn assert_thread_fork_rejects_historical_auto_reviewer(
         response_count_before + 1
     );
 
-    if matches!(history_mode, ThreadHistoryMode::Paginated) {
-        let fork_id = mcp
-            .send_thread_fork_request(ThreadForkParams {
-                thread_id: source_thread_id,
-                last_turn_id: Some(source_turn_id),
-                approval_policy: Some(AskForApproval::Never),
-                approvals_reviewer: Some(ApprovalsReviewer::User),
-                ..Default::default()
-            })
-            .await?;
-        let ThreadForkResponse {
-            approval_policy,
-            approvals_reviewer,
-            active_permission_profile,
-            ..
-        } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
-        assert_eq!(approval_policy, AskForApproval::Never);
-        assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
-        assert_eq!(
-            active_permission_profile,
-            Some(ActivePermissionProfile::new(":read-only"))
-        );
-    }
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: source_thread_id,
+            last_turn_id: Some(source_turn_id),
+            approval_policy: Some(AskForApproval::Never),
+            approvals_reviewer: Some(ApprovalsReviewer::User),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadForkResponse {
+        approval_policy,
+        approvals_reviewer,
+        active_permission_profile,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
+    assert_eq!(approval_policy, AskForApproval::Never);
+    assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
+    assert_eq!(
+        active_permission_profile,
+        Some(ActivePermissionProfile::new(":read-only"))
+    );
 
     Ok(())
 }
 
 #[tokio::test]
-async fn thread_fork_at_last_turn_id_keeps_only_terminal_prefix() -> Result<()> {
-    assert_thread_fork_at_named_boundary_keeps_only_terminal_prefix(ThreadHistoryMode::Legacy).await
-}
-
-#[tokio::test]
-async fn paginated_thread_fork_at_named_boundaries_keeps_only_terminal_prefix() -> Result<()> {
-    assert_thread_fork_at_named_boundary_keeps_only_terminal_prefix(ThreadHistoryMode::Paginated)
-        .await
-}
-
-async fn assert_thread_fork_at_named_boundary_keeps_only_terminal_prefix(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
+async fn thread_fork_at_named_boundaries_keeps_only_terminal_prefix() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
@@ -768,7 +738,7 @@ async fn assert_thread_fork_at_named_boundary_keeps_only_terminal_prefix(
 
     let start_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
-            history_mode: Some(history_mode),
+            history_mode: Some(ThreadHistoryMode::Paginated),
             ..Default::default()
         })
         .await?;
@@ -959,9 +929,6 @@ async fn assert_thread_fork_at_named_boundary_keeps_only_terminal_prefix(
             .all(|turn| turn.status == TurnStatus::Completed)
     );
     assert_eq!(forked_thread.forked_from_id, Some(source_thread_id.clone()));
-    if history_mode == ThreadHistoryMode::Legacy {
-        assert_eq!(forked_thread.preview, "first");
-    }
     assert_eq!(
         std::fs::read_to_string(source_path.as_path())?,
         original_contents,
@@ -970,70 +937,64 @@ async fn assert_thread_fork_at_named_boundary_keeps_only_terminal_prefix(
 
     let forked_path = forked_thread.path.clone().expect("forked thread path");
     let forked_contents = std::fs::read_to_string(forked_path.as_path())?;
-    if history_mode == ThreadHistoryMode::Paginated {
-        assert!(
-            read_session_meta_line(forked_path.as_path())
-                .await?
-                .meta
-                .history_base
-                .is_some()
-        );
-        assert!(!forked_contents.contains(turn_ids[1].as_str()));
-    } else {
-        assert!(forked_contents.contains(turn_ids[1].as_str()));
-    }
+    assert!(
+        read_session_meta_line(forked_path.as_path())
+            .await?
+            .meta
+            .history_base
+            .is_some()
+    );
+    assert!(!forked_contents.contains(turn_ids[1].as_str()));
     assert!(!forked_contents.contains(turn_ids[2].as_str()));
 
-    if history_mode == ThreadHistoryMode::Paginated {
-        let before_fork_id = mcp
-            .send_thread_fork_request(ThreadForkParams {
-                thread_id: source_thread_id,
-                before_turn_id: Some(turn_ids[2].clone()),
-                ..Default::default()
-            })
-            .await?;
-        let ThreadForkResponse {
-            thread: before_fork,
-            ..
-        } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(before_fork_id)).await??;
-        assert_eq!(
-            before_fork
-                .turns
-                .iter()
-                .map(|turn| turn.id.clone())
-                .collect::<Vec<_>>(),
-            turn_ids[..2]
-        );
+    let before_fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: source_thread_id,
+            before_turn_id: Some(turn_ids[2].clone()),
+            ..Default::default()
+        })
+        .await?;
+    let ThreadForkResponse {
+        thread: before_fork,
+        ..
+    } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(before_fork_id)).await??;
+    assert_eq!(
+        before_fork
+            .turns
+            .iter()
+            .map(|turn| turn.id.clone())
+            .collect::<Vec<_>>(),
+        turn_ids[..2]
+    );
 
-        let completed = timeout(
-            DEFAULT_READ_TIMEOUT,
-            mcp.start_turn_and_wait_for_completion(TurnStartParams {
+    let completed = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: forked_thread.id.clone(),
+            input: vec![UserInput::Text {
+                text: "private child prompt".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        }),
+    )
+    .await??;
+    let ThreadForkResponse {
+        thread: ephemeral_fork,
+        ..
+    } = mcp
+        .request(|request_id| ClientRequest::ThreadFork {
+            request_id,
+            params: ThreadForkParams {
                 thread_id: forked_thread.id.clone(),
-                input: vec![UserInput::Text {
-                    text: "private child prompt".to_string(),
-                    text_elements: Vec::new(),
-                }],
+                before_turn_id: Some(completed.turn.id),
+                ephemeral: true,
+                exclude_turns: true,
                 ..Default::default()
-            }),
-        )
-        .await??;
-        let ThreadForkResponse {
-            thread: ephemeral_fork,
-            ..
-        } = mcp
-            .request(|request_id| ClientRequest::ThreadFork {
-                request_id,
-                params: ThreadForkParams {
-                    thread_id: forked_thread.id.clone(),
-                    before_turn_id: Some(completed.turn.id),
-                    ephemeral: true,
-                    exclude_turns: true,
-                    ..Default::default()
-                },
-            })
-            .await?;
-        assert_eq!(ephemeral_fork.preview, "first");
-    }
+            },
+        })
+        .await?;
+    assert_eq!(ephemeral_fork.preview, "first");
 
     // Resuming a fork must not copy its parent's attachments again after an explicit removal.
     mcp.shutdown_gracefully().await?;
@@ -1396,9 +1357,9 @@ async fn thread_fork_can_load_source_by_path() -> Result<()> {
 
     assert_ne!(thread.id, conversation_id);
     assert_eq!(thread.forked_from_id, Some(conversation_id));
-    assert_eq!(thread.preview, preview);
     assert_eq!(thread.model_provider, "mock_provider");
-    assert_eq!(thread.turns.len(), 1, "expected copied fork history");
+    assert_eq!(thread.turns.len(), 1, "expected hydrated fork history");
+    assert_eq!(thread.turns[0].status, TurnStatus::Completed);
 
     Ok(())
 }
@@ -1435,9 +1396,20 @@ async fn thread_fork_can_cut_before_unfinished_stored_turn() -> Result<()> {
     .await?;
     append_rollout_item_to_path(
         &source_path,
-        &RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
-            message: "Unfinished user message".to_string(),
-            ..Default::default()
+        &RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            content_token_count: None,
+            thread_id: ThreadId::from_string(&conversation_id)?,
+            turn_id: unfinished_turn_id.to_string(),
+            item: CoreTurnItem::UserMessage(UserMessageItem {
+                id: "unfinished-user".to_string(),
+                client_id: None,
+                content: vec![codex_protocol::user_input::UserInput::Text {
+                    text: "Unfinished user message".to_string(),
+                    text_elements: Vec::new(),
+                }],
+            }),
+            started_at_ms: Some(0),
+            completed_at_ms: 1,
         })),
     )
     .await?;
@@ -1461,6 +1433,7 @@ async fn thread_fork_can_cut_before_unfinished_stored_turn() -> Result<()> {
     assert_eq!(source_thread.turns.len(), 2);
     assert_eq!(source_thread.turns[1].id, unfinished_turn_id);
     assert_eq!(source_thread.turns[1].status, TurnStatus::Interrupted);
+    assert_eq!(source_thread.turns[1].items.len(), 1);
 
     let fork_id = mcp
         .send_thread_fork_request(ThreadForkParams {
@@ -1474,7 +1447,7 @@ async fn thread_fork_can_cut_before_unfinished_stored_turn() -> Result<()> {
         ..
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
     assert_eq!(forked_thread.turns.len(), 1);
-    assert_eq!(forked_thread.preview, "Saved user message");
+    assert_eq!(forked_thread.turns[0], source_thread.turns[0]);
 
     Ok(())
 }
@@ -1563,7 +1536,7 @@ async fn thread_fork_can_exclude_turns_and_skip_restored_token_usage() -> Result
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
 
     assert_eq!(thread.forked_from_id, Some(conversation_id));
-    assert_eq!(thread.preview, "Saved user message");
+    assert_eq!(thread.history_mode, ThreadHistoryMode::Paginated);
     assert!(thread.turns.is_empty());
 
     let note = timeout(
@@ -1636,10 +1609,8 @@ async fn thread_fork_tracks_thread_initialized_analytics() -> Result<()> {
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test]
-async fn thread_fork_rejects_unmaterialized_thread(history_mode: ThreadHistoryMode) -> Result<()> {
+async fn thread_fork_rejects_unmaterialized_thread() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
@@ -1652,7 +1623,6 @@ async fn thread_fork_rejects_unmaterialized_thread(history_mode: ThreadHistoryMo
     let start_id = mcp
         .send_thread_start_request_with_auto_env(ThreadStartParams {
             model: Some("mock-model".to_string()),
-            history_mode: Some(history_mode),
             ..Default::default()
         })
         .await?;
@@ -1688,7 +1658,7 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -1696,34 +1666,6 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
         Some("mock_provider"),
         /*git_info*/ None,
     )?;
-    let source_path = rollout_path(
-        codex_home.path(),
-        "2025-01-05T12-00-00",
-        conversation_id.as_str(),
-    );
-    for item in [
-        RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
-            turn_attribution: None,
-            turn_id: "turn-1".to_string(),
-            root_turn_id: None,
-            trace_id: None,
-            started_at: Some(10),
-            model_context_window: None,
-            collaboration_mode_kind: Default::default(),
-        })),
-        RolloutItem::EventMsg(EventMsg::TurnComplete(TurnCompleteEvent {
-            root_turn_id: None,
-            turn_id: "turn-1".to_string(),
-            last_agent_message: None,
-            error: None,
-            started_at: Some(10),
-            completed_at: Some(20),
-            duration_ms: Some(10_000),
-            time_to_first_token_ms: None,
-        })),
-    ] {
-        append_rollout_item_to_path(source_path.as_path(), &item).await?;
-    }
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
@@ -1743,11 +1685,13 @@ async fn thread_fork_creates_reference_backed_paginated_thread() -> Result<()> {
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
     assert_eq!(forked_thread.forked_from_id, Some(conversation_id.clone()));
     assert_eq!(forked_thread.turns.len(), 1);
+    assert_eq!(forked_thread.turns[0].status, TurnStatus::Completed);
     let forked_thread_id = forked_thread.id.clone();
     let forked_path = forked_thread.path.expect("forked rollout path");
     assert!(!std::fs::read_to_string(forked_path.as_path())?.contains("Saved user message"));
     let meta = read_session_meta_line(forked_path.as_path()).await?;
     let history_base = meta.meta.history_base.expect("history base");
+    assert_eq!(history_base.end_ordinal_exclusive, 5);
     assert_eq!(
         history_base.thread_id,
         ThreadId::from_string(conversation_id.as_str())?
@@ -1889,7 +1833,7 @@ async fn thread_fork_accepts_resumed_rollout_under_symlinked_sessions_root() -> 
     )?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -1911,12 +1855,20 @@ async fn thread_fork_accepts_resumed_rollout_under_symlinked_sessions_root() -> 
     let resume_id = mcp
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: conversation_id.clone(),
-            path: Some(source_path),
+            path: Some(source_path.clone()),
             ..Default::default()
         })
         .await?;
-    let _: ThreadResumeResponse =
+    let resumed: ThreadResumeResponse =
         timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
+    let selected = resumed.thread.path.expect("resumed rollout path");
+    assert!(!source_path.exists());
+    assert!(
+        selected
+            .as_path()
+            .canonicalize()?
+            .starts_with(external_sessions.canonicalize()?)
+    );
 
     let fork_id = mcp
         .send_thread_fork_request(ThreadForkParams {
@@ -1937,7 +1889,7 @@ async fn thread_fork_warns_for_paginated_full_history_hydration() -> Result<()> 
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
-    let conversation_id = create_fake_paginated_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -2022,7 +1974,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         MultiAgentVersion::Disabled => unreachable!("interruption markers require agent support"),
     };
     config.write(codex_home.path())?;
-    let source_thread_id = create_fake_paginated_rollout(
+    let source_thread_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -2031,6 +1983,10 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         /*git_info*/ None,
     )?;
     let source_path = rollout_path(codex_home.path(), "2025-01-05T12-00-00", &source_thread_id);
+    // This source has only an active turn; replace the fixture's completed turn.
+    let contents = std::fs::read_to_string(&source_path)?;
+    let header = contents.lines().next().expect("session metadata");
+    std::fs::write(&source_path, format!("{header}\n"))?;
     let source_id = ThreadId::from_string(source_thread_id.as_str())?;
     let user_response_item = |id: &str| {
         RolloutItem::ResponseItem(
@@ -2567,28 +2523,12 @@ async fn thread_fork_surfaces_cloud_config_bundle_load_errors() -> Result<()> {
 
 #[tokio::test]
 async fn thread_fork_ephemeral_remains_pathless_and_omits_listing() -> Result<()> {
-    assert_thread_fork_ephemeral_remains_pathless_and_omits_listing(ThreadHistoryMode::Legacy).await
-}
-
-#[tokio::test]
-async fn paginated_thread_fork_ephemeral_remains_pathless_and_omits_listing() -> Result<()> {
-    assert_thread_fork_ephemeral_remains_pathless_and_omits_listing(ThreadHistoryMode::Paginated)
-        .await
-}
-
-async fn assert_thread_fork_ephemeral_remains_pathless_and_omits_listing(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
 
     let preview = "Saved user message";
-    let create_rollout = match history_mode {
-        ThreadHistoryMode::Legacy => create_fake_rollout,
-        ThreadHistoryMode::Paginated => create_fake_paginated_rollout,
-    };
-    let conversation_id = create_rollout(
+    let conversation_id = create_fake_rollout(
         codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
@@ -2603,30 +2543,28 @@ async fn assert_thread_fork_ephemeral_remains_pathless_and_omits_listing(
         .build_initialized()
         .await?;
 
-    if history_mode == ThreadHistoryMode::Paginated {
-        let fork_id = mcp
-            .send_thread_fork_request(ThreadForkParams {
-                thread_id: conversation_id.clone(),
-                ephemeral: true,
-                ..Default::default()
-            })
-            .await?;
-        let error = timeout(
-            DEFAULT_READ_TIMEOUT,
-            mcp.read_stream_until_error_message(RequestId::Integer(fork_id)),
-        )
-        .await??;
-        assert_eq!(
-            error.error.message,
-            "ephemeral paginated thread/fork requires `excludeTurns: true`"
-        );
-    }
+    let fork_id = mcp
+        .send_thread_fork_request(ThreadForkParams {
+            thread_id: conversation_id.clone(),
+            ephemeral: true,
+            ..Default::default()
+        })
+        .await?;
+    let error = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(fork_id)),
+    )
+    .await??;
+    assert_eq!(
+        error.error.message,
+        "ephemeral paginated thread/fork requires `excludeTurns: true`"
+    );
 
     let fork_id = mcp
         .send_thread_fork_request(ThreadForkParams {
             thread_id: conversation_id.clone(),
             ephemeral: true,
-            exclude_turns: history_mode == ThreadHistoryMode::Paginated,
+            exclude_turns: true,
             ..Default::default()
         })
         .await?;
@@ -2650,27 +2588,7 @@ async fn assert_thread_fork_ephemeral_remains_pathless_and_omits_listing(
     assert_eq!(thread.preview, preview);
     assert_eq!(thread.status, ThreadStatus::Idle);
     assert_eq!(thread.name, None);
-    if history_mode == ThreadHistoryMode::Paginated {
-        assert!(thread.turns.is_empty());
-    } else {
-        assert_eq!(thread.turns.len(), 1, "expected copied fork history");
-
-        let turn = &thread.turns[0];
-        assert_eq!(turn.status, TurnStatus::Completed);
-        assert_eq!(turn.items.len(), 1, "expected user message item");
-        match &turn.items[0].payload {
-            ThreadItemPayload::UserMessage { content, .. } => {
-                assert_eq!(
-                    content,
-                    &vec![UserInput::Text {
-                        text: preview.to_string(),
-                        text_elements: Vec::new(),
-                    }]
-                );
-            }
-            other => panic!("expected user message item, got {other:?}"),
-        }
-    }
+    assert!(thread.turns.is_empty());
 
     let thread_json = fork_result
         .get("thread")
@@ -2718,7 +2636,7 @@ async fn assert_thread_fork_ephemeral_remains_pathless_and_omits_listing(
     assert_eq!(
         started_thread_json.get("turns"),
         Some(&json!([])),
-        "thread/started must not emit copied ephemeral fork turns"
+        "thread/started must not emit ephemeral fork turns"
     );
     let started: ThreadStartedNotification =
         serde_json::from_value(notif.params.expect("params must be present"))?;
@@ -2847,6 +2765,7 @@ async fn pathless_ephemeral_thread_rejects_codex_home_path_after_reload() -> Res
             .send_thread_fork_request(ThreadForkParams {
                 thread_id: parent_thread_id,
                 ephemeral: true,
+                exclude_turns: true,
                 ..Default::default()
             })
             .await?;
@@ -2933,10 +2852,8 @@ async fn pathless_ephemeral_thread_rejects_codex_home_path_after_reload() -> Res
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case(ThreadHistoryMode::Paginated; "paginated")]
 #[tokio::test]
-async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode) -> Result<()> {
+async fn inheriting_fork_preserves_parent_config() -> Result<()> {
     let server = responses::start_mock_server().await;
     let mock = responses::mount_sse_sequence(
         &server,
@@ -2965,7 +2882,6 @@ async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode
     let tier = &model.service_tiers[0].id;
     let parent = mcp
         .start_thread(ThreadStartParams {
-            history_mode: Some(history_mode),
             base_instructions: Some("Retain these base instructions.".into()),
             developer_instructions: Some("Retain this system policy context.".into()),
             dynamic_tools: Some(vec![DynamicToolSpec::Function(DynamicToolFunctionSpec {
@@ -3009,6 +2925,7 @@ async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode
                 thread_id: parent.thread.id.clone(),
                 experimental_prediction_mode: true,
                 ephemeral: true,
+                exclude_turns: true,
                 config: Some([("thread_unload_delay_secs".into(), delay)].into()),
                 ..Default::default()
             })
@@ -3123,14 +3040,12 @@ async fn inheriting_fork_preserves_parent_config(history_mode: ThreadHistoryMode
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy, false, true, true; "prediction fork retains MCPs")]
-#[test_case(ThreadHistoryMode::Legacy, true, true, true; "disable MCPs in prediction fork")]
-#[test_case(ThreadHistoryMode::Paginated, true, true, true; "disable MCPs in paginated fork")]
-#[test_case(ThreadHistoryMode::Legacy, true, false, true; "retain MCPs without incremental tools")]
-#[test_case(ThreadHistoryMode::Legacy, true, true, false; "retain MCPs without Responses Lite")]
+#[test_case(false, true, true; "prediction fork retains MCPs")]
+#[test_case(true, true, true; "disable MCPs in prediction fork")]
+#[test_case(true, false, true; "retain MCPs without incremental tools")]
+#[test_case(true, true, false; "retain MCPs without Responses Lite")]
 #[tokio::test]
 async fn fork_option_disables_mcp_servers(
-    history_mode: ThreadHistoryMode,
     disable_mcp: bool,
     incremental_tools: bool,
     responses_lite: bool,
@@ -3201,12 +3116,7 @@ async fn fork_option_disables_mcp_servers(
         .with_codex_home(codex_home.path())
         .build_initialized()
         .await?;
-    let parent = app
-        .start_thread(ThreadStartParams {
-            history_mode: Some(history_mode),
-            ..Default::default()
-        })
-        .await?;
+    let parent = app.start_thread(ThreadStartParams::default()).await?;
     app.start_turn_and_wait_for_completion(TurnStartParams {
         thread_id: parent.thread.id.clone(),
         input: vec![UserInput::Text {
@@ -3327,15 +3237,10 @@ async fn fork_option_disables_mcp_servers(
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy, false; "fresh persistent legacy")]
-#[test_case(ThreadHistoryMode::Legacy, true; "ephemeral legacy")]
-#[test_case(ThreadHistoryMode::Paginated, false; "fresh persistent paginated")]
-#[test_case(ThreadHistoryMode::Paginated, true; "ephemeral paginated")]
+#[test_case(false; "fresh persistent")]
+#[test_case(true; "ephemeral")]
 #[tokio::test]
-async fn inheriting_fork_requires_persisted_parent(
-    history_mode: ThreadHistoryMode,
-    ephemeral: bool,
-) -> Result<()> {
+async fn inheriting_fork_requires_persisted_parent(ephemeral: bool) -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
@@ -3346,7 +3251,6 @@ async fn inheriting_fork_requires_persisted_parent(
         .await?;
     let parent = mcp
         .start_thread(ThreadStartParams {
-            history_mode: Some(history_mode),
             ephemeral: Some(ephemeral),
             ..Default::default()
         })
@@ -3410,6 +3314,7 @@ async fn inheriting_fork_requires_loaded_parent() -> Result<()> {
             thread_id,
             experimental_prediction_mode: true,
             ephemeral: true,
+            exclude_turns: true,
             ..Default::default()
         })
         .await?;

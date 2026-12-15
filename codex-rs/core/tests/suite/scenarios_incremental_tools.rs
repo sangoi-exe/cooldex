@@ -1,7 +1,6 @@
 //! Request-history coverage for incremental tools on Responses Lite.
 
 use anyhow::Result;
-use codex_core::ForkSnapshot;
 use codex_core::McpServersDisabled;
 use codex_core::compact::AutoCompactionDisabled;
 use codex_features::Feature;
@@ -102,11 +101,7 @@ async fn prediction_fork_keeps_inherited_tools() -> Result<()> {
     options.thread_extension_init.insert(McpServersDisabled);
     let child = test
         .thread_manager
-        .fork_legacy_thread(
-            ForkSnapshot::Interrupted,
-            options,
-            parent.rollout_path().expect("parent rollout"),
-        )
+        .fork_prepared_thread(options, test.prepare_latest_fork().await?)
         .await?;
     child.thread.restore_thread_settings(settings).await?;
     test.codex = child.thread;

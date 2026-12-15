@@ -6,7 +6,6 @@ use codex_protocol::protocol::ExecCommandSource;
 use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::ItemStartedEvent;
 use codex_protocol::protocol::RolloutBytePosition;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsAppliedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
@@ -30,15 +29,8 @@ async fn publication_binds_filtered_birth_and_persisted_full_live_payload() {
     let (mut session, turn_context) = make_session_and_context().await;
     let (tx_event, rx_event) = async_channel::unbounded();
     session.tx_event = tx_event;
-    session
-        .state
-        .lock()
-        .await
-        .session_configuration
-        .history_mode = ThreadHistoryMode::Paginated;
     session.realtime_history = Some(Mutex::new(Default::default()));
-    let rollout_path =
-        open_thread_persistence_with_mode(&mut session, ThreadHistoryMode::Paginated).await;
+    let rollout_path = open_thread_persistence(&mut session).await;
     let thread_id = session.thread_id();
     let session = Arc::new(session);
     let (thread, _submissions) = make_thread_for_session(

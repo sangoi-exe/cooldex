@@ -49,7 +49,6 @@ use codex_protocol::protocol::AgentRoleSkillRestrictions;
 use codex_protocol::protocol::EnvironmentConfig;
 use codex_protocol::protocol::HookCompletedEvent;
 use codex_protocol::protocol::MultiAgentVersion;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSource;
 use codex_protocol::protocol::TurnEnvironmentRequests;
 use codex_protocol::protocol::TurnEnvironmentSelections;
@@ -167,8 +166,6 @@ pub(crate) struct SessionConfiguration {
     pub(super) session_source: SessionSource,
     /// Whether native lineage or the trusted host restricts this session's root-only capabilities.
     pub(super) root_capabilities_restricted: bool,
-    /// Persisted thread history contract selected when this thread was created.
-    pub(super) history_mode: ThreadHistoryMode,
     /// Immediate history source copied into this thread, when this thread was forked.
     pub(super) forked_from_thread_id: Option<ThreadId>,
     /// Immediate control/spawn parent for this thread, when it has one.
@@ -319,7 +316,6 @@ impl SessionConfiguration {
             personality: self.step_settings.personality,
             collaboration_mode: self.step_settings.collaboration_mode.clone(),
             session_source: self.session_source.clone(),
-            history_mode: self.history_mode,
             forked_from_thread_id: self.forked_from_thread_id,
             parent_thread_id: self.parent_thread_id,
             thread_source: self.thread_source.clone(),
@@ -968,10 +964,8 @@ impl Session {
             .parent_thread_id
             .or_else(|| initial_history.get_resumed_parent_thread_id());
         session_configuration.parent_thread_id = parent_thread_id;
+        // Merge-safety anchor: copied agent context belongs to creation, not a second append during replay.
         let is_paginated_subagent = matches!(
-            session_configuration.history_mode,
-            ThreadHistoryMode::Paginated
-        ) && matches!(
             session_configuration.thread_source.as_ref(),
             Some(ThreadSource::Subagent | ThreadSource::GuardianReview)
         );
@@ -1457,7 +1451,6 @@ impl Session {
                             // Merge-safety anchor: session creation freezes the already-selected
                             // runtime binding into durable metadata without resolving or rendering it.
                             agent_usage_hint_binding: config.agent_usage_hint_binding.clone(),
-                            history_mode: session_configuration.history_mode,
                             history_base: match &fork_persistence {
                                 ForkPersistence::Copied | ForkPersistence::CopiedDeferred => None,
                                 ForkPersistence::Referenced { history_base, .. } => *history_base,
@@ -1515,17 +1508,11 @@ impl Session {
                             },
                         };
                         let store = Arc::clone(&thread_store);
-                        let history_mode = session_configuration.history_mode;
                         let (context_tx, context_rx) = tokio::sync::oneshot::channel();
                         let live_thread = guard
                             .acquire(async move {
-                                let (live_thread, history) = LiveThread::resume(
-                                    store,
-                                    history_mode,
-                                    params,
-                                    resume_preparation,
-                                )
-                                .await?;
+                                let (live_thread, history) =
+                                    LiveThread::resume(store, params, resume_preparation).await?;
                                 // Cancellation still leaves the writer with the acquisition guard.
                                 let _ = context_tx.send(history);
                                 Ok(live_thread)
@@ -2272,10 +2259,10 @@ impl Session {
                 mcp_prewarm_shutdown: CancellationToken::new(),
                 mcp_prewarm_task: std::sync::Mutex::new(None),
                 conversation: Arc::new(RealtimeConversationManager::new()),
-                realtime_history: (session_configuration.history_mode
-                    == ThreadHistoryMode::Paginated
-                    && services.live_thread.is_some())
-                .then(|| Mutex::new(Default::default())),
+                realtime_history: services
+                    .live_thread
+                    .is_some()
+                    .then(|| Mutex::new(Default::default())),
                 active_turn: Mutex::new(None),
                 pending_user_message_admissions: Default::default(),
                 async_hook_results,

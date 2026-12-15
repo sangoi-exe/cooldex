@@ -71,38 +71,6 @@ WHERE threads.id = ?
             .transpose()
     }
 
-    /// Permanently promote a thread, preserving its canonical name or a legacy-visible fallback.
-    pub async fn mark_thread_paginated(
-        &self,
-        thread_id: ThreadId,
-        legacy_name: Option<&str>,
-    ) -> anyhow::Result<bool> {
-        // Legacy threads display `title`, then fall back to the name index. Paginated threads
-        // display `name`; `title` remains derived metadata used for search. Preserve an existing
-        // `name`, unless it is the Guardian default seeded by metadata cleanup.
-        let result = sqlx::query(
-            r#"
-UPDATE threads
-SET
-    history_mode = 'paginated',
-    name = CASE
-        WHEN name IS NULL OR trim(name) = '' THEN ?
-        WHEN history_mode = 'legacy'
-            AND source = '{"subagent":{"other":"guardian"}}'
-            AND name = ? THEN COALESCE(?, name)
-        ELSE name
-    END
-WHERE id = ?
-            "#,
-        )
-        .bind(legacy_name)
-        .bind(crate::GUARDIAN_THREAD_TITLE)
-        .bind(legacy_name)
-        .bind(thread_id.to_string())
-        .execute_with_busy_retry(self.pool.as_ref())
-        .await?;
-        Ok(result.rows_affected() > 0)
-    }
     pub async fn get_thread_memory_mode(&self, id: ThreadId) -> anyhow::Result<Option<String>> {
         let row = sqlx::query("SELECT memory_mode FROM threads WHERE id = ?")
             .bind(id.to_string())
@@ -974,6 +942,7 @@ WHERE id = ?
         // read/modify/write is not atomic. Preserve non-null SQLite git fields here so
         // an explicit metadata update cannot be lost if a stale rollout upsert lands later.
         // Daybreak and project choices are insert-only here; explicit changes use their setters.
+        // Merge-safety anchor: history_mode is insert-only. Reconciliation must not promote an unsupported row.
         sqlx::query(
             r#"
 INSERT INTO threads (
@@ -1034,11 +1003,6 @@ ON CONFLICT(id) DO UPDATE SET
     originator = COALESCE(threads.originator, excluded.originator),
     creator_user_id = COALESCE(threads.creator_user_id, excluded.creator_user_id),
     creator_account_id = COALESCE(threads.creator_account_id, excluded.creator_account_id),
-    -- Paginated history is a one-way promotion; stale legacy metadata must not downgrade it.
-    history_mode = CASE
-        WHEN threads.history_mode = 'paginated' THEN threads.history_mode
-        ELSE excluded.history_mode
-    END,
     thread_source = excluded.thread_source,
     agent_nickname = excluded.agent_nickname,
     agent_role = excluded.agent_role,
@@ -1738,7 +1702,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn thread_metadata_history_mode_does_not_downgrade() {
+    async fn thread_metadata_upsert_does_not_promote_unsupported_history() {
         let codex_home = unique_temp_dir();
         let runtime = StateRuntime::init(
             crate::SqliteConfig::new_for_testing(codex_home.as_path().abs()),
@@ -1755,13 +1719,6 @@ mod tests {
             .await
             .expect("upsert should succeed");
 
-        assert!(
-            runtime
-                .mark_thread_paginated(thread_id, /*legacy_name*/ None)
-                .await
-                .expect("mark paginated history")
-        );
-
         let metadata = runtime
             .get_thread(thread_id)
             .await
@@ -1769,21 +1726,13 @@ mod tests {
             .expect("thread should exist");
         assert_eq!(metadata.history_mode, ThreadHistoryMode::Paginated);
 
-        let mut stale_metadata = metadata;
-        stale_metadata.history_mode = ThreadHistoryMode::Legacy;
-        runtime
-            .upsert_thread(&stale_metadata)
+        sqlx::query("UPDATE threads SET history_mode = 'legacy' WHERE id = ?")
+            .bind(thread_id.to_string())
+            .execute(runtime.pool.as_ref())
             .await
-            .expect("upsert stale legacy metadata");
-        assert_eq!(
-            runtime
-                .get_thread(thread_id)
-                .await
-                .expect("read migrated thread")
-                .expect("thread should exist")
-                .history_mode,
-            ThreadHistoryMode::Paginated
-        );
+            .expect("seed unsupported history");
+        runtime.upsert_thread(&metadata).await.expect("reconcile");
+        assert!(runtime.get_thread(thread_id).await.is_err());
     }
 
     #[tokio::test]

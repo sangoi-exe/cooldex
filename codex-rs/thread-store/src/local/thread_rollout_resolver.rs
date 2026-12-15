@@ -7,7 +7,6 @@
 use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::find_archived_thread_path_by_id_str;
 use codex_rollout::find_thread_path_by_id_str;
 
@@ -68,7 +67,7 @@ impl LookupScope {
 ///
 /// 1. The live writer, when one exists.
 /// 2. SQLite's selected rollout path.
-/// 3. Filesystem fallback for threads SQLite does not identify as paginated.
+/// 3. Filesystem fallback only when SQLite has no selection for this thread.
 /// 4. Archived filesystem fallback, when requested.
 async fn resolve(
     store: &LocalThreadStore,
@@ -79,7 +78,7 @@ async fn resolve(
         && codex_rollout::existing_rollout_path(path.as_path())
             .await
             .is_some()
-        && let Some(resolved) = resolve_path_in_scope(store, thread_id, path, scope).await?
+        && let Some(resolved) = resolve_path_in_scope(store, thread_id, path, scope)?
     {
         return Ok(Some(resolved));
     }
@@ -88,10 +87,7 @@ async fn resolve(
     if let Some(state_db_ctx) = state_db_ctx.as_deref() {
         match state_db_ctx.get_thread(thread_id).await {
             Ok(Some(metadata)) => {
-                // Once SQLite identifies a thread as paginated, its rollout path is
-                // authoritative: after `thread/revert`, a scan could find an older immutable
-                // rollout for the same thread. Filesystem fallback remains available when SQLite
-                // has no row or identifies the thread as legacy.
+                // Merge-safety anchor: SQLite selects the current branch. A scan could reopen an immutable predecessor after revert.
                 if let Some(path) =
                     codex_rollout::existing_rollout_path(metadata.rollout_path.as_path()).await
                 {
@@ -101,12 +97,10 @@ async fn resolve(
                             Err(_) => true,
                         };
                     if belongs_to_thread {
-                        return resolve_path_in_scope(store, thread_id, path, scope).await;
+                        return resolve_path_in_scope(store, thread_id, path, scope);
                     }
                 }
-                if metadata.history_mode == ThreadHistoryMode::Paginated {
-                    return Ok(None);
-                }
+                return Ok(None);
             }
             Ok(None) => {}
             Err(err) => {
@@ -124,7 +118,7 @@ async fn resolve(
     .await
     .map_err(|err| ThreadStoreError::InvalidRequest {
         message: format!("failed to locate thread id {thread_id}: {err}"),
-    })? && let Some(resolved) = resolve_path_in_scope(store, thread_id, path, scope).await?
+    })? && let Some(resolved) = resolve_path_in_scope(store, thread_id, path, scope)?
     {
         return Ok(Some(resolved));
     }
@@ -141,12 +135,12 @@ async fn resolve(
         message: format!("failed to locate archived thread id {thread_id}: {err}"),
     })?;
     match path {
-        Some(path) => resolve_path_in_scope(store, thread_id, path, scope).await,
+        Some(path) => resolve_path_in_scope(store, thread_id, path, scope),
         None => Ok(None),
     }
 }
 
-async fn resolve_path_in_scope(
+fn resolve_path_in_scope(
     store: &LocalThreadStore,
     thread_id: ThreadId,
     path: PathBuf,
@@ -156,7 +150,12 @@ async fn resolve_path_in_scope(
     if !scope.accepts(location) {
         return Ok(None);
     }
-    resolve_path(thread_id, path, location).await.map(Some)
+    Ok(Some(ResolvedThreadRollout {
+        thread_id,
+        rollout_id: required_rollout_id(&path)?,
+        path,
+        location,
+    }))
 }
 
 fn location_for_path(store: &LocalThreadStore, path: &std::path::Path) -> RolloutLocation {
@@ -167,50 +166,12 @@ fn location_for_path(store: &LocalThreadStore, path: &std::path::Path) -> Rollou
     }
 }
 
-async fn resolve_path(
-    thread_id: ThreadId,
-    path: PathBuf,
-    location: RolloutLocation,
-) -> ThreadStoreResult<ResolvedThreadRollout> {
-    let rollout_id = match codex_rollout::rollout_id_from_path(path.as_path()) {
-        Some(rollout_id) => rollout_id,
-        None => {
-            let history_mode = codex_rollout::read_session_meta_line(path.as_path())
-                .await
-                .map_err(|err| ThreadStoreError::Internal {
-                    message: format!("failed to read session metadata {}: {err}", path.display()),
-                })?
-                .meta
-                .history_mode;
-            rollout_id_from_path_or_legacy_thread_id(path.as_path(), thread_id, history_mode)?
-        }
-    };
-    Ok(ResolvedThreadRollout {
-        thread_id,
-        rollout_id,
-        path,
-        location,
-    })
-}
-
-/// Returns the immutable rollout ID for a path while preserving legacy noncanonical filenames.
-pub fn rollout_id_from_path_or_legacy_thread_id(
-    path: &std::path::Path,
-    thread_id: ThreadId,
-    history_mode: ThreadHistoryMode,
-) -> ThreadStoreResult<ThreadId> {
-    Ok(match codex_rollout::rollout_id_from_path(path) {
-        Some(rollout_id) => rollout_id,
-        None => {
-            if history_mode == ThreadHistoryMode::Paginated {
-                return Err(ThreadStoreError::InvalidRequest {
-                    message: format!(
-                        "paginated rollout path `{}` does not have a canonical rollout filename",
-                        path.display()
-                    ),
-                });
-            }
-            thread_id
-        }
+/// Returns the immutable rollout ID encoded by a canonical rollout filename.
+pub fn required_rollout_id(path: &std::path::Path) -> ThreadStoreResult<ThreadId> {
+    codex_rollout::rollout_id_from_path(path).ok_or_else(|| ThreadStoreError::InvalidRequest {
+        message: format!(
+            "paginated rollout path `{}` does not have a canonical rollout filename",
+            path.display()
+        ),
     })
 }

@@ -45,7 +45,6 @@ use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadSettingsOverrides;
 use codex_protocol::request_user_input::RequestUserInputAnswer;
 use codex_protocol::request_user_input::RequestUserInputResponse;
@@ -287,7 +286,6 @@ async fn streamed_question_precedes_reply_across_resume(message_id: &str) -> Res
     .await;
     let test = test_codex()
         .with_model("gpt-5.4")
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_config(|config| {
             // This fixture retains the question by allowing its response to finish.
             config
@@ -426,7 +424,6 @@ async fn retained_instructions_keep_identity_across_compaction_and_resume(
     };
     let server = start_mock_server().await;
     let test = test_codex()
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_config(move |config| {
             config.experimental_thread_store = ThreadStoreConfig::Local;
 
@@ -647,21 +644,16 @@ enum LegacyInstructionSource {
     Missing,
 }
 
-#[test_case(ThreadHistoryMode::Legacy, LegacyInstructionSource::GuardianHistory; "legacy backup")]
-#[test_case(ThreadHistoryMode::Paginated, LegacyInstructionSource::GuardianHistory; "paginated backup")]
-#[test_case(ThreadHistoryMode::Legacy, LegacyInstructionSource::ModelWindow; "legacy window")]
-#[test_case(ThreadHistoryMode::Paginated, LegacyInstructionSource::ModelWindow; "paginated window")]
-#[test_case(ThreadHistoryMode::Legacy, LegacyInstructionSource::Missing; "legacy missing source")]
-#[test_case(ThreadHistoryMode::Paginated, LegacyInstructionSource::Missing; "paginated missing source")]
+#[test_case(LegacyInstructionSource::GuardianHistory; "paginated backup")]
+#[test_case(LegacyInstructionSource::ModelWindow; "paginated window")]
+#[test_case(LegacyInstructionSource::Missing; "paginated missing source")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_checkpoint_recovers_root_excerpt_before_discarding_backup(
-    history_mode: ThreadHistoryMode,
     source_location: LegacyInstructionSource,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let test = test_codex()
-        .with_history_mode(history_mode)
         .with_config(|config| {
             config.experimental_thread_store = ThreadStoreConfig::Local;
 
@@ -842,17 +834,13 @@ async fn inherited_instruction_authorization_after_cold_resume(restricted: bool)
 
 // Cover live copied history and a truncated referenced checkpoint. Parent-answer
 // omission is already exercised by retained_answers_cross_real_session_boundaries.
-#[test_case(ThreadHistoryMode::Legacy; "copied worker history")]
-#[test_case(ThreadHistoryMode::Paginated; "referenced truncated checkpoint")]
+#[test_case(false; "copied worker history")]
+#[test_case(true; "referenced truncated checkpoint")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn standalone_fork_retains_inherited_user_instructions(
-    history_mode: ThreadHistoryMode,
-) -> Result<()> {
-    let compacted = history_mode == ThreadHistoryMode::Paginated;
+async fn standalone_fork_retains_inherited_user_instructions(compacted: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let mut test = test_codex()
-        .with_history_mode(history_mode)
         .with_config(|config| {
             config.experimental_thread_store = ThreadStoreConfig::Local;
             config
@@ -963,7 +951,7 @@ async fn standalone_fork_retains_inherited_user_instructions(
         .features
         .enable(Feature::TokenBudget)
         .expect("use mechanical root compaction");
-    let fork = if history_mode == ThreadHistoryMode::Paginated {
+    let fork = if compacted {
         let prepared = test
             .thread_store
             .prepare_fork(PrepareForkParams {
@@ -1063,7 +1051,6 @@ async fn forked_parent_instructions_do_not_become_local_authorization(
     extensions.thread_lifecycle_contributor(child_gate.clone());
     let test = test_codex()
         .with_extensions(Arc::new(extensions.build()))
-        .with_history_mode(ThreadHistoryMode::Legacy)
         .with_config(move |config| {
             config.experimental_thread_store = ThreadStoreConfig::Local;
             config.update_plan_enabled = true;
@@ -1314,19 +1301,13 @@ async fn forked_parent_instructions_do_not_become_local_authorization(
     Ok(())
 }
 
-#[test_case(ThreadHistoryMode::Legacy, false; "legacy child fork")]
-#[test_case(ThreadHistoryMode::Paginated, false; "paginated child fork")]
-#[test_case(ThreadHistoryMode::Legacy, true; "legacy preserved child fork")]
-#[test_case(ThreadHistoryMode::Paginated, true; "paginated preserved child fork")]
+#[test_case(false; "paginated child fork")]
+#[test_case(true; "paginated preserved child fork")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn retained_answers_cross_real_session_boundaries(
-    history_mode: ThreadHistoryMode,
-    preserve_fork_prefix: bool,
-) -> Result<()> {
+async fn retained_answers_cross_real_session_boundaries(preserve_fork_prefix: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
     let test = test_codex()
-        .with_history_mode(history_mode)
         .with_config(move |config| {
             config.experimental_thread_store = ThreadStoreConfig::Local;
             config.multi_agent_v2.preserve_fork_prefix = preserve_fork_prefix;

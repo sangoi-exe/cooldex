@@ -36,9 +36,12 @@ use crate::rollout_date_parts;
 use anyhow::Result;
 use codex_history::CodexHarnessMetadata;
 use codex_protocol::ThreadId;
+use codex_protocol::items::TurnItem;
+use codex_protocol::items::UserMessageItem;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
@@ -47,6 +50,7 @@ use codex_protocol::protocol::ThreadGoal;
 use codex_protocol::protocol::ThreadGoalStatus;
 use codex_protocol::protocol::ThreadGoalUpdatedEvent;
 use codex_protocol::protocol::UserMessageEvent;
+use codex_protocol::user_input::UserInput;
 
 const NO_SOURCE_FILTER: &[SessionSource] = &[];
 const TEST_PROVIDER: &str = "test-provider";
@@ -333,7 +337,7 @@ async fn sibling_rollout_prefetch_preserves_first_match_for_duplicate_ids() -> R
 }
 
 #[tokio::test]
-async fn read_thread_item_from_rollout_rejects_unknown_canonical_history_mode() {
+async fn discovery_rejects_invalid_birth_header_before_valid_copied_header() {
     let temp = TempDir::new().unwrap();
     let home = temp.path();
     let uuid = Uuid::from_u128(303);
@@ -351,20 +355,47 @@ async fn read_thread_item_from_rollout_rejects_unknown_canonical_history_mode() 
     let mut lines = contents.lines();
     let mut canonical_meta: serde_json::Value =
         serde_json::from_str(lines.next().expect("canonical session meta")).unwrap();
-    canonical_meta["payload"]["history_mode"] = serde_json::json!("future");
     let user_event = lines.next().expect("user event");
     let mut source_meta = canonical_meta.clone();
     let source_uuid = Uuid::from_u128(304);
     source_meta["payload"]["session_id"] = serde_json::json!(source_uuid);
     source_meta["payload"]["id"] = serde_json::json!(source_uuid);
-    source_meta["payload"]["history_mode"] = serde_json::json!("legacy");
-    fs::write(
-        &path,
-        format!("{canonical_meta}\n{user_event}\n{source_meta}\n"),
-    )
-    .unwrap();
-
-    assert_eq!(crate::list::read_thread_item_from_rollout(path).await, None);
+    source_meta["ordinal"] = serde_json::json!(2);
+    canonical_meta["payload"]
+        .as_object_mut()
+        .unwrap()
+        .remove("history_mode");
+    let mut legacy = canonical_meta.clone();
+    legacy["payload"]["history_mode"] = serde_json::json!("legacy");
+    let mut unknown = canonical_meta.clone();
+    unknown["payload"]["history_mode"] = serde_json::json!("future");
+    let mut invalid = source_meta.clone();
+    invalid["payload"]["id"] = serde_json::json!("not-a-uuid");
+    fs::remove_file(&path).unwrap();
+    for header in [canonical_meta, legacy, unknown, invalid] {
+        let contents = format!("{header}\n{user_event}\n{source_meta}\n");
+        for compressed in [false, true] {
+            let physical = if compressed {
+                let physical = path.with_extension("jsonl.zst");
+                fs::write(
+                    &physical,
+                    zstd::stream::encode_all(contents.as_bytes(), 0).unwrap(),
+                )
+                .unwrap();
+                physical
+            } else {
+                fs::write(&path, &contents).unwrap();
+                path.clone()
+            };
+            assert_eq!(
+                crate::list::read_thread_item_from_rollout(path.clone()).await,
+                None
+            );
+            assert!(crate::read_session_meta_line(&path).await.is_err());
+            assert!(read_head_for_summary(&path).await.is_err());
+            fs::remove_file(physical).unwrap();
+        }
+    }
 }
 
 #[tokio::test]
@@ -539,6 +570,7 @@ fn write_session_file_with_provider(
     let mut file = File::create(file_path)?;
 
     let mut payload = serde_json::json!({
+        "history_mode": "paginated",
         "session_id": uuid,
         "id": uuid,
         "timestamp": ts_str,
@@ -556,6 +588,7 @@ fn write_session_file_with_provider(
     }
 
     let meta = serde_json::json!({
+        "ordinal": 0,
         "timestamp": ts_str,
         "type": "session_meta",
         "payload": payload,
@@ -564,6 +597,7 @@ fn write_session_file_with_provider(
 
     // Include at least one user message event to satisfy listing filters
     let user_event = serde_json::json!({
+        "ordinal": 1,
         "timestamp": ts_str,
         "type": "event_msg",
         "payload": {
@@ -603,9 +637,11 @@ fn write_goal_started_session_file(
     let mut file = File::create(file_path)?;
 
     let meta = serde_json::json!({
+        "ordinal": 0,
         "timestamp": ts_str,
         "type": "session_meta",
         "payload": {
+            "history_mode": "paginated",
             "session_id": uuid,
             "id": uuid,
             "timestamp": ts_str,
@@ -635,6 +671,7 @@ fn write_goal_started_session_file(
         },
     });
     let event = serde_json::json!({
+        "ordinal": 1,
         "timestamp": ts_str,
         "type": "event_msg",
         "payload": goal_event,
@@ -643,6 +680,7 @@ fn write_goal_started_session_file(
 
     if let Some(message) = later_user_message {
         let user_event = serde_json::json!({
+            "ordinal": 2,
             "timestamp": ts_str,
             "type": "event_msg",
             "payload": {
@@ -681,6 +719,7 @@ fn write_session_file_with_delayed_user_event(
             Uuid::from_u128(100 + i as u128)
         };
         let payload = serde_json::json!({
+            "history_mode": "paginated",
             "session_id": uuid,
             "id": id,
             "timestamp": ts_str,
@@ -691,6 +730,7 @@ fn write_session_file_with_delayed_user_event(
             "model_provider": "test-provider",
         });
         let meta = serde_json::json!({
+            "ordinal": i,
             "timestamp": ts_str,
             "type": "session_meta",
             "payload": payload,
@@ -699,6 +739,7 @@ fn write_session_file_with_delayed_user_event(
     }
 
     let user_event = serde_json::json!({
+        "ordinal": meta_lines_before_user,
         "timestamp": ts_str,
         "type": "event_msg",
         "payload": {"type": "user_message", "message": "Hello from user", "kind": "plain"}
@@ -717,6 +758,7 @@ fn write_session_file_with_meta_payload(
     mut payload: serde_json::Value,
 ) -> std::io::Result<()> {
     payload["session_id"] = serde_json::json!(uuid);
+    payload["history_mode"] = serde_json::json!("paginated");
     let format: &[FormatItem] =
         format_description!("[year]-[month]-[day]T[hour]-[minute]-[second]");
     let dt = PrimitiveDateTime::parse(ts_str, format)
@@ -727,18 +769,36 @@ fn write_session_file_with_meta_payload(
     let mut file = File::create(file_path)?;
 
     let meta = serde_json::json!({
+        "ordinal": 0,
         "timestamp": ts_str,
         "type": "session_meta",
         "payload": payload,
     });
     writeln!(file, "{meta}")?;
 
-    let user_event = serde_json::json!({
+    let response = serde_json::json!({
+        "ordinal": 1,
         "timestamp": ts_str,
-        "type": "event_msg",
-        "payload": {"type": "user_message", "message": "Hello from user", "kind": "plain"}
+        "type": "response_item",
+        "payload": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "Hello from user"}]},
     });
-    writeln!(file, "{user_event}")?;
+    writeln!(file, "{response}")?;
+    let completed = RolloutLine {
+        ordinal: Some(2),
+        timestamp: ts_str.to_string(),
+        item: RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+            thread_id: thread_id_from_uuid(uuid),
+            turn_id: "turn-1".into(),
+            item: TurnItem::UserMessage(UserMessageItem::new(&[UserInput::Text {
+                text: "Hello from user".into(),
+                text_elements: Vec::new(),
+            }])),
+            content_token_count: None,
+            started_at_ms: None,
+            completed_at_ms: 1,
+        })),
+    };
+    writeln!(file, "{}", serde_json::to_string(&completed)?)?;
 
     let times = FileTimes::new().set_modified(dt.into());
     file.set_times(times)?;
@@ -763,7 +823,7 @@ async fn discovery_pages_mixed_placements_without_relocating_paginated_files() -
                 id,
                 serde_json::json!({
                     "id": id, "timestamp": timestamp, "cwd": ".", "source": "cli",
-                    "originator": "test", "cli_version": "test", "history_mode": "paginated"
+                    "originator": "test", "cli_version": "test"
                 }),
             )?;
         }
@@ -814,6 +874,28 @@ async fn discovery_pages_mixed_placements_without_relocating_paginated_files() -
             Some(&old)
         );
         assert_eq!(fs::read(&old)?, bytes);
+        let compressed = old.with_extension("jsonl.zst");
+        fs::write(&compressed, zstd::stream::encode_all(bytes.as_slice(), 0)?)?;
+        fs::remove_file(&old)?;
+        let hits = crate::search_rollout_matches(
+            Path::new("missing-rg-for-test"),
+            home.path(),
+            archived,
+            "Hello from user",
+        )
+        .await?;
+        assert_eq!(
+            crate::first_rollout_range_match_snippet(&hits[&old], "Hello from user", 1, None)
+                .await?,
+            Some("Hello from user".to_owned())
+        );
+        assert_eq!(
+            crate::first_rollout_range_match_snippet(&hits[&old], "Hello from user", 2, None)
+                .await?,
+            None
+        );
+        assert!(!old.exists());
+        assert_eq!(zstd::stream::decode_all(File::open(compressed)?)?, bytes);
     }
     Ok(())
 }
@@ -832,9 +914,11 @@ async fn family_date_does_not_order_child_creation_or_its_cursor() -> Result<()>
     ));
     fs::create_dir_all(child_path.parent().unwrap())?;
     let meta = serde_json::json!({
+        "ordinal": 0,
         "timestamp": child_ts,
         "type": "session_meta",
         "payload": {
+            "history_mode": "paginated",
             "session_id": parent,
             "id": child,
             "timestamp": child_ts,
@@ -845,6 +929,7 @@ async fn family_date_does_not_order_child_creation_or_its_cursor() -> Result<()>
         }
     });
     let user = serde_json::json!({
+        "ordinal": 1,
         "timestamp": child_ts,
         "type": "event_msg",
         "payload": {"type":"user_message", "message":"child", "kind":"plain"}
@@ -946,7 +1031,6 @@ async fn test_list_conversations_latest_first() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,
@@ -972,7 +1056,6 @@ async fn test_list_conversations_latest_first() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,
@@ -998,7 +1081,6 @@ async fn test_list_conversations_latest_first() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,
@@ -1107,7 +1189,6 @@ async fn test_pagination_cursor() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,
@@ -1133,7 +1214,6 @@ async fn test_pagination_cursor() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,
@@ -1185,7 +1265,6 @@ async fn test_pagination_cursor() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,
@@ -1211,7 +1290,6 @@ async fn test_pagination_cursor() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,
@@ -1260,7 +1338,6 @@ async fn test_pagination_cursor() {
             git_sha: None,
             git_origin_url: None,
             source: Some(SessionSource::VSCode),
-            history_mode: Default::default(),
             parent_thread_id: None,
             agent_nickname: None,
             agent_role: None,
@@ -1464,7 +1541,6 @@ async fn test_get_thread_contents() {
             git_sha: None,
             git_origin_url: None,
             source: Some(SessionSource::VSCode),
-            history_mode: Default::default(),
             parent_thread_id: None,
             agent_nickname: None,
             agent_role: None,
@@ -1484,9 +1560,11 @@ async fn test_get_thread_contents() {
 
     // Entire file contents equality
     let meta = serde_json::json!({
+        "ordinal": 0,
         "timestamp": ts,
         "type": "session_meta",
         "payload": {
+            "history_mode": "paginated",
             "session_id": uuid,
             "id": uuid,
             "timestamp": ts,
@@ -1499,6 +1577,7 @@ async fn test_get_thread_contents() {
         }
     });
     let user_event = serde_json::json!({
+        "ordinal": 1,
         "timestamp": ts,
         "type": "event_msg",
         "payload": {"type": "user_message", "message": "Hello from user", "kind": "plain"}
@@ -1694,7 +1773,7 @@ async fn test_updated_at_uses_file_mtime() -> Result<()> {
     let conversation_id = ThreadId::from_string(&uuid.to_string())?;
     let meta_line = RolloutLine {
         timestamp: ts.to_string(),
-        ordinal: None,
+        ordinal: Some(0),
         item: RolloutItem::SessionMeta(Box::new(SessionMetaLine {
             meta: SessionMeta {
                 account_scoped: false,
@@ -1721,7 +1800,7 @@ async fn test_updated_at_uses_file_mtime() -> Result<()> {
                 dynamic_tools: None,
                 selected_capability_roots: Vec::new(),
                 memory_mode: None,
-                history_mode: Default::default(),
+                history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
                 history_base: None,
                 subagent_history_start_ordinal: None,
                 multi_agent_version: None,
@@ -1737,7 +1816,7 @@ async fn test_updated_at_uses_file_mtime() -> Result<()> {
 
     let user_event_line = RolloutLine {
         timestamp: ts.to_string(),
-        ordinal: None,
+        ordinal: Some(1),
         item: RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
             client_id: None,
             message: "hello".into(),
@@ -1753,7 +1832,7 @@ async fn test_updated_at_uses_file_mtime() -> Result<()> {
     for idx in 0..total_messages {
         let response_line = RolloutLine {
             timestamp: format!("{ts}-{idx:02}"),
-            ordinal: None,
+            ordinal: Some(idx as u64 + 2),
             item: RolloutItem::ResponseItem(ResponseItemEnvelope::new(ResponseItem::Message {
                 status: None,
                 encrypted_content: None,
@@ -1869,7 +1948,6 @@ async fn test_filesystem_cursor_pages_through_same_timestamp_ties() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,
@@ -1895,7 +1973,6 @@ async fn test_filesystem_cursor_pages_through_same_timestamp_ties() {
                 git_sha: None,
                 git_origin_url: None,
                 source: Some(SessionSource::VSCode),
-                history_mode: Default::default(),
                 parent_thread_id: None,
                 agent_nickname: None,
                 agent_role: None,

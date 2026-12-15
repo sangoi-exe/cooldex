@@ -265,7 +265,6 @@ async fn thread_unarchive_preserves_pathless_store_metadata() -> Result<()> {
             // Merge-safety anchor: this fresh pathless fixture must retain explicit Resolve;
             // only source-preserving rewrites may carry metadata absence.
             agent_usage_hint_binding: codex_protocol::protocol::AgentUsageHintBinding::Resolve,
-            history_mode: Default::default(),
             history_base: None,
             subagent_history_start_ordinal: None,
             initial_window_id: Uuid::now_v7().to_string(),

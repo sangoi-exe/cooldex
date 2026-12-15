@@ -7,7 +7,6 @@ use codex_protocol::protocol::ContextCompactionPhase;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::ImageGenerationEndEvent;
 use codex_protocol::protocol::ItemCompletedEvent;
-use codex_protocol::protocol::ThreadHistoryMode;
 
 use super::persisted_event_msg;
 
@@ -24,9 +23,7 @@ fn context_compaction_progress_is_never_persisted() {
             item_id: "item-1".to_string(),
             phase,
         };
-        for mode in [ThreadHistoryMode::Legacy, ThreadHistoryMode::Paginated] {
-            assert!(persisted_event_msg(&event, mode).is_none());
-        }
+        assert!(persisted_event_msg(&event).is_none());
     }
 }
 
@@ -60,8 +57,7 @@ fn paginated_image_generation_preserves_file_reference() {
         completed_at_ms: 2,
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Paginated)
-        .expect("expected persisted image-generation item");
+    let persisted = persisted_event_msg(&event).expect("expected persisted image-generation item");
     let EventMsg::ItemCompleted(persisted) = persisted.as_ref() else {
         panic!("expected persisted image-generation item");
     };
@@ -78,7 +74,7 @@ fn paginated_image_generation_preserves_file_reference() {
 }
 
 #[test]
-fn legacy_image_generation_preserves_file_reference() {
+fn image_generation_end_is_not_persisted_alongside_completion() {
     let event = EventMsg::ImageGenerationEnd(ImageGenerationEndEvent {
         call_id: "image-1".to_string(),
         status: "completed".to_string(),
@@ -93,18 +89,7 @@ fn legacy_image_generation_preserves_file_reference() {
         generation_id: None,
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Legacy)
-        .expect("expected persisted legacy image-generation event");
-    let EventMsg::ImageGenerationEnd(persisted) = persisted.as_ref() else {
-        panic!("expected persisted legacy image-generation event");
-    };
-
-    assert_eq!(
-        persisted.image,
-        GeneratedImageRef::File {
-            file_id: "file-1".to_string(),
-        }
-    );
+    assert!(persisted_event_msg(&event).is_none());
 }
 
 #[test]
@@ -122,8 +107,8 @@ fn inline_image_generation_result_is_preserved() {
         completed_at_ms: 2,
     });
 
-    let persisted = persisted_event_msg(&event, ThreadHistoryMode::Paginated)
-        .expect("expected persisted inline image-generation item");
+    let persisted =
+        persisted_event_msg(&event).expect("expected persisted inline image-generation item");
     let EventMsg::ItemCompleted(persisted) = persisted.as_ref() else {
         panic!("expected persisted inline image-generation item");
     };

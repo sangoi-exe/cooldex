@@ -36,16 +36,6 @@ pub struct RolloutSearchHit {
     first: Option<ContentMatch>,
 }
 
-impl RolloutSearchHit {
-    /// A complete uncut compressed source already supplied its first visible snippet.
-    pub fn legacy_snippet(&self) -> Option<&str> {
-        if self.file.byte_start == 0 && self.file.byte_end.is_none() {
-            return self.first.as_ref().map(|hit| hit.snippet.as_str());
-        }
-        None
-    }
-}
-
 struct ContentMatch {
     ordinal: Option<u64>,
     local_end: u64,
@@ -252,22 +242,6 @@ async fn search_files(root: &Path) -> io::Result<Vec<SearchFile>> {
     })
     .await
     .map_err(io::Error::other)?
-}
-
-pub async fn first_rollout_content_match_snippet(
-    path: &Path,
-    search_term: &str,
-) -> io::Result<Option<String>> {
-    let lines = compression::open_rollout_line_reader(path).await?;
-    let (json_term, term) = search_patterns(search_term)?;
-    lines
-        .find_map(move |line| {
-            if !json_term.is_match(line) {
-                return None;
-            }
-            content_match_snippet(line, &term, None).map(|(_, snippet)| snippet)
-        })
-        .await
 }
 
 /// Search matching physical parts in source order, clipped to the selected lineage.

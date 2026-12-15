@@ -198,7 +198,6 @@ async fn cli_fork_omits_implicit_model_and_effort() -> Result<()> {
             path: None,
             thread_id: source,
             cwd: None,
-            history_mode: None,
         }),
         AppServerTarget::Embedded,
     ));

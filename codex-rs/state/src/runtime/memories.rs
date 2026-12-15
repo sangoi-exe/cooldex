@@ -1734,7 +1734,6 @@ mod tests {
     use chrono::Duration;
     use chrono::Utc;
     use codex_protocol::ThreadId;
-    use codex_protocol::protocol::ThreadHistoryMode;
     use codex_utils_absolute_path::test_support::PathExt;
     use pretty_assertions::assert_eq;
     use sqlx::Row;
@@ -2259,8 +2258,6 @@ mod tests {
             ThreadId::from_string(&Uuid::new_v4().to_string()).expect("current thread id");
         let disabled_thread_id =
             ThreadId::from_string(&Uuid::new_v4().to_string()).expect("disabled thread id");
-        let paginated_thread_id =
-            ThreadId::from_string(&Uuid::new_v4().to_string()).expect("paginated thread id");
         let enabled_thread_id =
             ThreadId::from_string(&Uuid::new_v4().to_string()).expect("enabled thread id");
 
@@ -2277,7 +2274,6 @@ mod tests {
             test_thread_metadata(&codex_home, disabled_thread_id, codex_home.join("disabled"));
         disabled.created_at = eligible_at;
         disabled.updated_at = eligible_at;
-        disabled.history_mode = ThreadHistoryMode::Paginated;
         runtime
             .upsert_thread(&disabled)
             .await
@@ -2287,19 +2283,6 @@ mod tests {
             .execute(runtime.pool.as_ref())
             .await
             .expect("disable thread memory mode");
-
-        let mut paginated = test_thread_metadata(
-            &codex_home,
-            paginated_thread_id,
-            codex_home.join("paginated"),
-        );
-        paginated.created_at = eligible_at;
-        paginated.updated_at = eligible_at;
-        paginated.history_mode = ThreadHistoryMode::Paginated;
-        runtime
-            .upsert_thread(&paginated)
-            .await
-            .expect("upsert paginated thread");
 
         let mut enabled =
             test_thread_metadata(&codex_home, enabled_thread_id, codex_home.join("enabled"));
@@ -2326,17 +2309,8 @@ mod tests {
             .await
             .expect("claim stage1 startup jobs");
 
-        let mut claimed_ids = claims
-            .iter()
-            .map(|claim| claim.thread.id.to_string())
-            .collect::<Vec<_>>();
-        claimed_ids.sort();
-        let mut expected_ids = vec![
-            enabled_thread_id.to_string(),
-            paginated_thread_id.to_string(),
-        ];
-        expected_ids.sort();
-        assert_eq!(claimed_ids, expected_ids);
+        assert_eq!(claims.len(), 1);
+        assert_eq!(claims[0].thread.id, enabled_thread_id);
 
         let _ = tokio::fs::remove_dir_all(codex_home).await;
     }
@@ -3442,9 +3416,7 @@ VALUES (?, ?, ?, ?, ?)
             (thread_id_enabled, "workspace-enabled"),
             (thread_id_polluted, "workspace-polluted"),
         ] {
-            let mut metadata =
-                test_thread_metadata(&codex_home, thread_id, codex_home.join(workspace));
-            metadata.history_mode = ThreadHistoryMode::Paginated;
+            let metadata = test_thread_metadata(&codex_home, thread_id, codex_home.join(workspace));
             runtime
                 .upsert_thread(&metadata)
                 .await

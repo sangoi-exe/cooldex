@@ -54,14 +54,6 @@ impl App {
                 let store = channel.store.lock().await;
                 (store.turns.clone(), store.latest_turn_id.clone())
             };
-            let thread = app_server
-                .thread_read(thread_id, /*include_turns*/ false)
-                .await?;
-            if thread.history_mode == codex_app_server_protocol::ThreadHistoryMode::Legacy {
-                color_eyre::eyre::bail!(
-                    "the app server does not support editing prompts in legacy history"
-                );
-            }
             let visible_sources =
                 crate::app_backtrack::visible_user_sources(&self.transcript_cells);
             let mut turns = app_server

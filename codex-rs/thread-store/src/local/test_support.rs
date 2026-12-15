@@ -24,15 +24,6 @@ pub(super) fn test_config(codex_home: &Path) -> LocalThreadStoreConfig {
 }
 
 pub(super) fn write_session_file(root: &Path, ts: &str, uuid: Uuid) -> std::io::Result<PathBuf> {
-    write_session_file_with_history_mode(root, ts, uuid, ThreadHistoryMode::Legacy)
-}
-
-pub(super) fn write_session_file_with_history_mode(
-    root: &Path,
-    ts: &str,
-    uuid: Uuid,
-    history_mode: ThreadHistoryMode,
-) -> std::io::Result<PathBuf> {
     write_session_file_with(
         root,
         managed_branch(root.join("sessions/2025/01/03"), uuid),
@@ -40,7 +31,6 @@ pub(super) fn write_session_file_with_history_mode(
         uuid,
         "Hello from user",
         Some("test-provider"),
-        history_mode,
     )
 }
 
@@ -56,7 +46,6 @@ pub(super) fn write_archived_session_file(
         uuid,
         "Archived user message",
         Some("test-provider"),
-        ThreadHistoryMode::Legacy,
     )
 }
 
@@ -102,7 +91,6 @@ pub(super) fn write_session_file_with(
     uuid: Uuid,
     first_user_message: &str,
     model_provider: Option<&str>,
-    history_mode: ThreadHistoryMode,
 ) -> std::io::Result<PathBuf> {
     write_session_file_with_fork(
         root,
@@ -112,11 +100,9 @@ pub(super) fn write_session_file_with(
         first_user_message,
         model_provider,
         /*forked_from_id*/ None,
-        history_mode,
     )
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn write_session_file_with_fork(
     root: &Path,
     day_dir: PathBuf,
@@ -125,12 +111,12 @@ pub(super) fn write_session_file_with_fork(
     first_user_message: &str,
     model_provider: Option<&str>,
     forked_from_id: Option<Uuid>,
-    history_mode: ThreadHistoryMode,
 ) -> std::io::Result<PathBuf> {
     fs::create_dir_all(&day_dir)?;
     let path = day_dir.join(format!("rollout-{ts}-{uuid}.jsonl"));
     let mut file = fs::File::create(&path)?;
-    let mut meta = serde_json::json!({
+    let meta = serde_json::json!({
+        "ordinal": 0,
         "timestamp": ts,
         "type": "session_meta",
         "payload": {
@@ -143,7 +129,7 @@ pub(super) fn write_session_file_with_fork(
             "cli_version": "test_version",
             "source": "cli",
             "model_provider": model_provider,
-            "history_mode": history_mode,
+            "history_mode": ThreadHistoryMode::Paginated,
             "git": {
                 "commit_hash": "abcdef",
                 "branch": "main",
@@ -151,21 +137,58 @@ pub(super) fn write_session_file_with_fork(
             }
         },
     });
-    if matches!(history_mode, ThreadHistoryMode::Paginated) {
-        meta["ordinal"] = serde_json::json!(0);
-    }
     writeln!(file, "{meta}")?;
-    if matches!(history_mode, ThreadHistoryMode::Legacy) {
-        let user_event = serde_json::json!({
-            "timestamp": ts,
-            "type": "event_msg",
-            "payload": {
-                "type": "user_message",
-                "message": first_user_message,
-                "kind": "plain",
-            },
-        });
-        writeln!(file, "{user_event}")?;
+    if !first_user_message.is_empty() {
+        use codex_protocol::models::ContentItem;
+        use codex_protocol::models::ResponseItem;
+        // Merge-safety anchor: search reads the model message while preview reads the completed user item.
+        let line = codex_rollout::RolloutLine {
+            timestamp: ts.to_string(),
+            ordinal: Some(1),
+            item: RolloutItem::ResponseItem(
+                ResponseItem::Message {
+                    id: None,
+                    status: None,
+                    encrypted_content: None,
+                    role: "user".to_string(),
+                    content: vec![ContentItem::InputText {
+                        text: first_user_message.to_string(),
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                }
+                .into(),
+            ),
+        };
+        writeln!(file, "{}", serde_json::to_string(&line)?)?;
+        let line = codex_rollout::RolloutLine {
+            timestamp: ts.to_string(),
+            ordinal: Some(2),
+            item: user_message_item(
+                codex_protocol::ThreadId::from_u128(uuid.as_u128()),
+                first_user_message,
+            ),
+        };
+        writeln!(file, "{}", serde_json::to_string(&line)?)?;
     }
     Ok(path)
+}
+
+pub(super) fn user_message_item(thread_id: codex_protocol::ThreadId, message: &str) -> RolloutItem {
+    use codex_protocol::items::TurnItem;
+    use codex_protocol::items::UserMessageItem;
+    use codex_protocol::protocol::ItemCompletedEvent;
+    use codex_protocol::user_input::UserInput;
+
+    RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+        thread_id,
+        turn_id: "turn-1".to_string(),
+        item: TurnItem::UserMessage(UserMessageItem::new(&[UserInput::Text {
+            text: message.to_string(),
+            text_elements: Vec::new(),
+        }])),
+        started_at_ms: Some(0),
+        completed_at_ms: 1,
+        content_token_count: None,
+    }))
 }

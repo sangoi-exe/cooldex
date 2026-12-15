@@ -24,7 +24,6 @@ use codex_protocol::models::PermissionProfile;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::user_input::UserInput;
 use codex_rollout::RolloutRecorder;
 use core_test_support::responses;
@@ -73,7 +72,6 @@ async fn interrupted_one_shot_launch_failure_completes_and_persists() -> Result<
     extensions.turn_lifecycle_contributor(gate.clone());
     let test = test_codex()
         .with_extensions(Arc::new(extensions.build()))
-        .with_history_mode(ThreadHistoryMode::Paginated)
         .with_cloud_config_bundle(
             CloudConfigBundleFixture::loader_with_enterprise_requirement(
                 "[features]\nunified_exec = false\nshell_tool = true\n",

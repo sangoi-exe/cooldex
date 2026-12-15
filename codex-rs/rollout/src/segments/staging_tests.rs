@@ -188,9 +188,19 @@ fn rejects_wrong_owner_branch_mode_or_birth_ordinal_before_staging() -> io::Resu
         .as_object_mut()
         .unwrap()
         .remove("history_mode");
+    let mut legacy = valid.clone();
+    legacy["payload"]["history_mode"] = json!("legacy");
+    let mut unknown = valid.clone();
+    unknown["payload"]["history_mode"] = json!("future");
     let mut wrong_ordinal = valid;
     wrong_ordinal["ordinal"] = json!(3);
-    for invalid in [missing_mode, wrong_ordinal, birth(ThreadId::new(), 0, None)] {
+    for invalid in [
+        missing_mode,
+        legacy,
+        unknown,
+        wrong_ordinal,
+        birth(ThreadId::new(), 0, None),
+    ] {
         fs::write(&source, invalid.to_string())?;
         assert!(stage_paginated_rollout(&source, &destination, owner).is_err());
         assert!(!destination.exists());

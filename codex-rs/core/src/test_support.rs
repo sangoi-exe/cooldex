@@ -399,18 +399,18 @@ pub async fn start_thread_with_user_shell_override(
         .await
 }
 
-pub async fn resume_legacy_thread_from_rollout_with_user_shell_override(
+pub async fn resume_thread_with_history_with_user_shell_override(
     thread_manager: &ThreadManager,
     config: Config,
-    rollout_path: PathBuf,
+    initial_history: codex_history::InitialHistory,
     auth_manager: Arc<AuthManager>,
     user_shell_override: crate::shell::Shell,
     supports_openai_form_elicitation: bool,
 ) -> codex_protocol::error::Result<crate::NewThread> {
     thread_manager
-        .resume_legacy_thread_from_rollout_with_user_shell_override_for_tests(
+        .resume_thread_with_history_with_user_shell_override_for_tests(
             config,
-            rollout_path,
+            initial_history,
             auth_manager,
             user_shell_override,
             ClientMcpExtensions::new(

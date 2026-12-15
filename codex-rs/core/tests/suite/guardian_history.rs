@@ -11,7 +11,6 @@ use codex_history::RolloutItem;
 use codex_protocol::mcp::ClientMcpExtensions;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_thread_store::ForkBoundary;
 use codex_thread_store::InMemoryThreadStore;
 use codex_thread_store::LoadThreadHistoryParams;
@@ -27,15 +26,12 @@ use pretty_assertions::assert_eq;
 use std::sync::Arc;
 use test_case::test_case;
 
-#[test_case(ThreadHistoryMode::Paginated, ThreadStoreConfig::Local; "paginated")]
-// The pathless test store only supports Legacy mode; this case tests the store interface,
-// not legacy rollout compatibility.
-#[test_case(ThreadHistoryMode::Legacy, ThreadStoreConfig::InMemory {
+#[test_case(ThreadStoreConfig::Local; "paginated")]
+#[test_case(ThreadStoreConfig::InMemory {
     id: uuid::Uuid::new_v4().to_string(),
 }; "pathless")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn retained_instructions_survive_restart_and_user_fork(
-    history_mode: ThreadHistoryMode,
     store_config: ThreadStoreConfig,
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -44,15 +40,13 @@ async fn retained_instructions_survive_restart_and_user_fork(
         ThreadStoreConfig::Local => None,
         ThreadStoreConfig::InMemory { id } => Some(InMemoryThreadStore::for_id(id)),
     };
-    let mut builder = test_codex()
-        .with_history_mode(history_mode)
-        .with_config(move |config| {
-            config.experimental_thread_store = store_config;
-            config
-                .features
-                .enable(Feature::TokenBudget)
-                .expect("enable token budget");
-        });
+    let mut builder = test_codex().with_config(move |config| {
+        config.experimental_thread_store = store_config;
+        config
+            .features
+            .enable(Feature::TokenBudget)
+            .expect("enable token budget");
+    });
     let initial = builder.build_with_auto_env(&server).await?;
     let authorization = "You may publish the reviewed release.";
     mount_sse_once(&server, sse(vec![ev_completed("authorized")])).await;
@@ -81,12 +75,12 @@ async fn retained_instructions_survive_restart_and_user_fork(
     let items: Vec<RolloutItem> =
         serde_json::from_value(serde_json::to_value(model_context.items)?)?;
     let history = InitialHistory::Resumed(ResumedHistory {
-        history_revision: None,
+        history_revision: model_context.revision,
         conversation_id: thread_id,
         history: Arc::new(items),
-        rollout_path: None,
+        rollout_path: initial.session_configured.rollout_path.clone(),
     });
-    let fork = if history_mode == ThreadHistoryMode::Paginated {
+    let fork = if pathless_store.is_none() {
         let prepared = initial
             .thread_store
             .prepare_fork(PrepareForkParams {

@@ -1,9 +1,7 @@
 use std::collections::HashMap;
 
 use codex_install_context::InstallContext;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::RolloutConfig;
-use codex_rollout::first_rollout_content_match_snippet;
 use codex_rollout::first_rollout_range_match_snippet;
 use codex_rollout::parse_cursor;
 use codex_rollout::rollout_search_path;
@@ -13,7 +11,6 @@ use codex_rollout::thread_id_from_rollout_path;
 use super::LocalThreadStore;
 use super::helpers::resolve_thread_names;
 use super::helpers::resolve_thread_section_metadata;
-use super::helpers::set_thread_name;
 use super::helpers::stored_thread_from_rollout_item;
 use super::list_threads::list_rollout_threads;
 use crate::ListThreadsParams;
@@ -158,44 +155,26 @@ pub(super) async fn search_threads(
             {
                 continue;
             }
-            let snippet = match item.history_mode {
-                ThreadHistoryMode::Legacy => {
-                    let Some(hits) = candidates.get(&rollout_search_path(&item.path)) else {
-                        continue;
-                    };
-                    match hits.first().and_then(|hit| hit.legacy_snippet()) {
-                        Some(snippet) => Some(snippet.to_owned()),
-                        None => first_rollout_content_match_snippet(&item.path, search_term)
-                            .await
-                            .map_err(search_read_error)?,
-                    }
+            let lineage = store
+                .resolve_rollout_lineage_for_history_page(thread_id)
+                .await?;
+            let mut snippet = None;
+            for segment in lineage.segments() {
+                let Some(hits) = candidates.get(&rollout_search_path(&segment.rollout_path)) else {
+                    continue;
+                };
+                snippet = first_rollout_range_match_snippet(
+                    hits,
+                    search_term,
+                    segment.start_ordinal(),
+                    segment.end,
+                )
+                .await
+                .map_err(search_read_error)?;
+                if snippet.is_some() {
+                    break;
                 }
-                ThreadHistoryMode::Paginated => {
-                    let lineage = store
-                        .resolve_rollout_lineage_for_history_page(thread_id)
-                        .await?;
-                    let mut snippet = None;
-                    for segment in lineage.segments() {
-                        let Some(hits) =
-                            candidates.get(&rollout_search_path(&segment.rollout_path))
-                        else {
-                            continue;
-                        };
-                        snippet = first_rollout_range_match_snippet(
-                            hits,
-                            search_term,
-                            segment.start_ordinal(),
-                            segment.end,
-                        )
-                        .await
-                        .map_err(search_read_error)?;
-                        if snippet.is_some() {
-                            break;
-                        }
-                    }
-                    snippet
-                }
-            };
+            }
             let Some(snippet) = snippet else { continue };
             matching_items.push(ThreadSearchItem { item, snippet });
             if matching_items.len() > params.page_size {
@@ -296,20 +275,16 @@ async fn set_thread_search_result_names(
     store: &LocalThreadStore,
     items: &mut [StoredThreadSearchResult],
 ) {
-    let thread_history_modes = items
+    let thread_ids = items
         .iter()
-        .map(|item| (item.thread.thread_id, item.thread.history_mode))
-        .collect::<HashMap<_, _>>();
-    let names = resolve_thread_names(
-        store,
-        &thread_history_modes,
-        /*use_state_db_only*/ false,
-    )
-    .await
-    .unwrap_or_default();
+        .map(|item| item.thread.thread_id)
+        .collect::<Vec<_>>();
+    let names = resolve_thread_names(store, &thread_ids, /*use_state_db_only*/ false)
+        .await
+        .unwrap_or_default();
     for item in items {
         if let Some(name) = names.get(&item.thread.thread_id).cloned() {
-            set_thread_name(&mut item.thread, name);
+            item.thread.name = Some(name);
         }
     }
 }

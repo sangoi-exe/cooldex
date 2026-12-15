@@ -1,5 +1,4 @@
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::ffi::OsStr;
 use std::fs::FileTimes;
 use std::fs::OpenOptions;
@@ -20,13 +19,11 @@ use codex_protocol::protocol::NetworkAccess;
 use codex_protocol::protocol::SandboxPolicy;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_rollout::ARCHIVED_SESSIONS_SUBDIR;
 use codex_rollout::ManagedRolloutLayout;
 use codex_rollout::RolloutReferenceIndex;
 use codex_rollout::SESSIONS_SUBDIR;
 use codex_rollout::ThreadItem;
-use codex_rollout::find_thread_names_by_ids;
 use codex_rollout::managed_rollout_layout;
 use codex_state::ThreadMetadata;
 
@@ -416,7 +413,6 @@ pub(super) fn stored_thread_from_rollout_item(
         cli_version: item.cli_version.unwrap_or_default(),
         originator: item.originator,
         source,
-        history_mode: item.history_mode,
         thread_source: None,
         agent_nickname: item.agent_nickname,
         agent_role: item.agent_role,
@@ -474,32 +470,16 @@ pub(super) async fn resolve_thread_section_metadata(
         .unwrap_or_default()
 }
 
+// Merge-safety anchor: user names come from the dedicated SQLite field, not derived titles or the session index.
 /// DB-only listings require complete names; ordinary listings retain best-effort enrichment.
 pub(super) async fn resolve_thread_names(
     store: &LocalThreadStore,
-    thread_history_modes: &HashMap<ThreadId, ThreadHistoryMode>,
+    thread_ids: &[ThreadId],
     use_state_db_only: bool,
 ) -> ThreadStoreResult<HashMap<ThreadId, String>> {
-    let legacy_thread_ids = thread_history_modes
-        .iter()
-        .filter_map(|(&thread_id, &history_mode)| {
-            (history_mode == ThreadHistoryMode::Legacy).then_some(thread_id)
-        })
-        .collect::<HashSet<_>>();
-    let mut names =
-        match find_thread_names_by_ids(store.config.codex_home.as_path(), &legacy_thread_ids).await
-        {
-            Ok(names) => names,
-            Err(err) if use_state_db_only => {
-                return Err(ThreadStoreError::Internal {
-                    message: format!("failed to read indexed thread names: {err}"),
-                });
-            }
-            Err(_) => HashMap::new(),
-        };
+    let mut names = HashMap::new();
     if let Some(state_db_ctx) = store.state_db().await {
-        let thread_ids = thread_history_modes.keys().copied().collect::<Vec<_>>();
-        let metadata_by_id = match state_db_ctx.get_threads(&thread_ids).await {
+        let metadata_by_id = match state_db_ctx.get_threads(thread_ids).await {
             Ok(metadata) => metadata,
             Err(err) if use_state_db_only => {
                 return Err(ThreadStoreError::Internal {
@@ -508,48 +488,13 @@ pub(super) async fn resolve_thread_names(
             }
             Err(_) => return Ok(names),
         };
-        for (&thread_id, &history_mode) in thread_history_modes {
-            let Some(metadata) = metadata_by_id.get(&thread_id) else {
-                continue;
-            };
-            let name = match history_mode {
-                ThreadHistoryMode::Legacy => distinct_thread_metadata_title(metadata),
-                ThreadHistoryMode::Paginated => sqlite_thread_name(metadata),
-            };
-            if let Some(name) = name {
-                if history_mode == ThreadHistoryMode::Legacy && has_guardian_default_title(metadata)
-                {
-                    names.entry(thread_id).or_insert(name);
-                } else {
-                    names.insert(thread_id, name);
-                }
+        for (id, metadata) in metadata_by_id {
+            if let Some(name) = sqlite_thread_name(&metadata) {
+                names.insert(id, name);
             }
         }
     }
     Ok(names)
-}
-
-/// Identifies the derived Guardian label, which must yield to legacy indexed names.
-pub(super) fn has_guardian_default_title(metadata: &ThreadMetadata) -> bool {
-    metadata.title.trim() == codex_state::GUARDIAN_THREAD_TITLE
-        && serde_json::from_str::<SessionSource>(&metadata.source)
-            .as_ref()
-            .is_ok_and(codex_state::is_guardian_review_source)
-}
-
-pub(super) fn distinct_thread_metadata_title(metadata: &ThreadMetadata) -> Option<String> {
-    let title = metadata.title.trim();
-    if title.is_empty() || metadata.first_user_message.as_deref().map(str::trim) == Some(title) {
-        None
-    } else {
-        Some(title.to_string())
-    }
-}
-
-pub(super) fn set_thread_name(thread: &mut StoredThread, name: String) {
-    if thread.history_mode == ThreadHistoryMode::Paginated || thread.preview.trim() != name.trim() {
-        thread.name = Some(name);
-    }
 }
 
 fn parse_rfc3339(value: Option<&str>) -> Option<DateTime<Utc>> {

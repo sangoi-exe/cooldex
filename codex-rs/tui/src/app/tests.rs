@@ -2844,6 +2844,7 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
         };
         let root_session_meta_line = serde_json::json!({
             "timestamp": "2026-01-01T00:00:00Z",
+            "ordinal": 0,
             "type": "session_meta",
             "payload": serde_json::to_value(root_session_meta)?,
         });
@@ -2960,15 +2961,30 @@ fn selected_and_resumed_threads_use_server_capability_for_v1_and_v2_children() -
                     "content": [{"type": "input_text", "text": saved_message}]
                 }
             });
-            let user_message = serde_json::json!({
-                "timestamp": timestamp,
-                "type": "event_msg",
-                "payload": {"type": "user_message", "message": saved_message, "kind": "plain"}
+            let turn_started = serde_json::json!({
+                "timestamp": timestamp, "type": "event_msg",
+                "payload": {"type": "task_started", "turn_id": "saved", "model_context_window": null}
             });
-            rollout_lines.extend([response_item, user_message]);
+            let user_message = serde_json::json!({
+                "timestamp": timestamp, "type": "event_msg",
+                "payload": {
+                    "type": "item_completed", "thread_id": child_thread_id, "turn_id": "saved",
+                    "item": {"type": "UserMessage", "id": "saved-input",
+                        "content": [{"type": "text", "text": saved_message}]}
+                }
+            });
+            let turn_complete = serde_json::json!({
+                "timestamp": timestamp, "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "saved", "last_agent_message": null}
+            });
+            rollout_lines.extend([turn_started, response_item, user_message, turn_complete]);
             let rollout = rollout_lines
                 .into_iter()
-                .map(|line| format!("{line}\n"))
+                .enumerate()
+                .map(|(ordinal, mut line)| {
+                    line["ordinal"] = serde_json::json!(ordinal);
+                    format!("{line}\n")
+                })
                 .collect::<String>();
             std::fs::write(rollout_path, rollout)?;
             child_thread_ids.push(child_thread_id);
@@ -3960,7 +3976,6 @@ async fn remote_resume_rejects_explicit_permission_override() -> Result<()> {
                 thread_id: ThreadId::new(),
                 path: None,
                 cwd: None,
-                history_mode: None,
             },
             super::resume_preparation::ResumeSource::Backend(&settings),
         )
@@ -8233,7 +8248,6 @@ async fn remote_resume_current_cwd_rejection_snapshot() -> Result<()> {
                 path: None,
                 thread_id: ThreadId::new(),
                 cwd: None,
-                history_mode: None,
             },
         )
         .await?;
@@ -8279,7 +8293,6 @@ async fn remote_exec_resume_current_cwd_is_rejected() -> Result<()> {
                 path: None,
                 thread_id: ThreadId::new(),
                 cwd: None,
-                history_mode: None,
             },
         )
         .await?;
@@ -8321,7 +8334,6 @@ async fn in_app_resume_session_cwd_without_metadata_is_non_fatal() -> Result<()>
                 path: None,
                 thread_id: ThreadId::new(),
                 cwd: None,
-                history_mode: None,
             },
         )
         .await?;
@@ -8406,7 +8418,6 @@ async fn remote_resume_keeps_server_only_cwd_out_of_local_config() -> Result<()>
             path: Some(rollout_path),
             thread_id: ThreadId::from_string(&thread_id)?,
             cwd: None,
-            history_mode: None,
         },
     ))
     .await?;
@@ -8575,7 +8586,6 @@ async fn in_app_resume_uses_configured_or_explicit_cwd() -> Result<()> {
                     path: Some(rollout_path),
                     thread_id,
                     cwd: None,
-                    history_mode: None,
                 },
                 super::resume_preparation::ResumeSource::Backend(&settings),
             )
@@ -8707,7 +8717,6 @@ async fn remembered_current_cwd_stays_at_launch_across_in_app_resumes() -> Resul
             path: Some(rollout_path),
             thread_id: ThreadId::from_string(&thread_id)?,
             cwd: None,
-            history_mode: None,
         });
     }
     let state_db =

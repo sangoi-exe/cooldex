@@ -127,7 +127,7 @@ async fn reconnect_restores_history_permissions_and_resumes_unsent_input() -> Re
             }
         }
         let thread = json!({
-            "id": id, "sessionId": id, "preview": "only once", "ephemeral": false,
+            "id": id, "sessionId": id, "preview": "only once", "ephemeral": false, "historyMode": "paginated",
             "modelProvider": "test-provider", "createdAt": 1, "updatedAt": 2,
             "status": {"type": "idle"}, "cwd": cwd, "cliVersion": "0.0.0", "source": "cli",
             "turns": [test_turn("accepted", TurnStatus::Completed, vec![ThreadItemPayload::UserMessage {
@@ -608,7 +608,7 @@ async fn reconnect_restores_offscreen_profile_before_submitting_turn() -> Result
         serve_reconnect_requests(tokio_tungstenite::accept_async(stream).await?, |request| {
             let id = request.params.as_ref().and_then(|params| params["threadId"].as_str());
             let thread = |id: ThreadId| json!({
-                "id": id, "sessionId": id, "preview": "task", "ephemeral": false,
+                "id": id, "sessionId": id, "preview": "task", "ephemeral": false, "historyMode": "paginated",
                 "modelProvider": "test-provider", "createdAt": 1, "updatedAt": 2,
                 "status": {"type": "idle"}, "cwd": cwd, "cliVersion": "0.0.0",
                 "source": "cli", "turns": []
@@ -642,6 +642,7 @@ async fn reconnect_restores_offscreen_profile_before_submitting_turn() -> Result
                     assert_eq!(params["sandboxPolicy"], json!(null));
                     json!({"result": {"turn": {"id": "fresh", "items": [], "status": "inProgress"}}})
                 }
+                "thread/turns/list" | "thread/items/list" => json!({"result": {"data": [], "nextCursor": null, "backwardsCursor": null}}),
                 "thread/list" | "thread/loaded/list" =>
                     json!({"result": {"data": [], "nextCursor": null}}),
                 "thread/goal/get" => json!({"result": {"goal": null}}),

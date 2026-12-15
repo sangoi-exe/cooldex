@@ -52,7 +52,6 @@ mod queued_items;
 pub(crate) mod reclamation;
 pub(crate) mod recovery;
 mod remote_control;
-mod rollout_migration;
 #[cfg(test)]
 pub(crate) mod test_support;
 mod thread_attachments;

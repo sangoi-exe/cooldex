@@ -462,29 +462,25 @@ async fn compacted_full_history_fork_preserves_parent_developer_instructions(
 #[test_case(
     None,
     None,
-    None,
-    ThreadHistoryMode::Legacy;
+    None;
     "does not inherit parent developer instructions without a child override"
 )]
 #[test_case(
     Some(CHILD_INSTRUCTIONS),
     None,
-    Some(CHILD_INSTRUCTIONS),
-    ThreadHistoryMode::Legacy;
+    Some(CHILD_INSTRUCTIONS);
     "reapplies configured subagent developer instructions"
 )]
 #[test_case(
     Some(CHILD_INSTRUCTIONS),
     Some("custom"),
-    Some(ROLE_INSTRUCTIONS),
-    ThreadHistoryMode::Paginated;
+    Some(ROLE_INSTRUCTIONS);
     "reapplies updated configured role settings and restores paginated usage"
 )]
 #[test_case(
     Some(CHILD_INSTRUCTIONS),
     Some("default"),
-    Some(ROLE_INSTRUCTIONS),
-    ThreadHistoryMode::Legacy;
+    Some(ROLE_INSTRUCTIONS);
     "reapplies an implicitly selected configured default role"
 )]
 #[tokio::test]
@@ -492,7 +488,6 @@ async fn cold_resume_preserves_effective_developer_instructions_for_worker(
     configured_subagent_developer_instructions: Option<&str>,
     agent_type: Option<&str>,
     expected_developer_instructions: Option<&str>,
-    history_mode: ThreadHistoryMode,
 ) -> Result<()> {
     const INITIAL_PROMPT: &str = "spawn a durable instruction worker";
     const INITIAL_TASK: &str = "perform the initial durable instruction task";
@@ -636,7 +631,7 @@ async fn cold_resume_preserves_effective_developer_instructions_for_worker(
         let ThreadStartResponse { thread, .. } = app_server
             .start_thread(ThreadStartParams {
                 model: Some("gpt-5.5".to_string()),
-                history_mode: Some(history_mode),
+                history_mode: Some(ThreadHistoryMode::Paginated),
                 ..Default::default()
             })
             .await?;
@@ -853,7 +848,7 @@ features.shell_tool = false
         .clone()
         .expect("initial worker reasoning effort");
     let expected = baseline;
-    if history_mode == ThreadHistoryMode::Paginated {
+    {
         let state_db = StateRuntime::init(
             codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
             "mock_provider".into(),
@@ -903,8 +898,8 @@ features.shell_tool = false
         }
     })
     .await??;
-    if history_mode == ThreadHistoryMode::Paginated {
-        assert_eq!(resumed.thread.history_mode, history_mode);
+    {
+        assert_eq!(resumed.thread.history_mode, ThreadHistoryMode::Paginated);
         assert!(resumed.thread.turns.is_empty());
         let replay = timeout(
             READ_TIMEOUT,

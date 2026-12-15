@@ -272,7 +272,6 @@ fn startup_waiting_gate_is_only_for_fresh_or_exit_session_selection() {
                 path: Some(PathBuf::from("/tmp/restore")),
                 thread_id: ThreadId::new(),
                 cwd: None,
-                history_mode: None,
             }
         )),
         false
@@ -284,7 +283,6 @@ fn startup_waiting_gate_is_only_for_fresh_or_exit_session_selection() {
                 path: Some(PathBuf::from("/tmp/fork")),
                 thread_id: ThreadId::new(),
                 cwd: None,
-                history_mode: None,
             }
         )),
         false
@@ -298,14 +296,12 @@ fn startup_paused_goal_prompt_gate_is_only_for_quiet_resume() {
         path: Some(PathBuf::from("/tmp/restore")),
         thread_id: ThreadId::new(),
         cwd: None,
-        history_mode: None,
     });
     let fork = SessionSelection::Fork(crate::resume_picker::SessionTarget {
         backend_id: crate::backend_id::BackendId::new(),
         path: Some(PathBuf::from("/tmp/fork")),
         thread_id: ThreadId::new(),
         cwd: None,
-        history_mode: None,
     });
     let no_images: Vec<PathBuf> = Vec::new();
     let initial_images = vec![PathBuf::from("/tmp/image.png")];
@@ -376,7 +372,6 @@ fn startup_waiting_gate_not_applied_for_resume_or_fork_session_selection() {
             path: Some(PathBuf::from("/tmp/restore")),
             thread_id: ThreadId::new(),
             cwd: None,
-            history_mode: None,
         },
     ));
     assert_eq!(
@@ -392,7 +387,6 @@ fn startup_waiting_gate_not_applied_for_resume_or_fork_session_selection() {
             path: Some(PathBuf::from("/tmp/fork")),
             thread_id: ThreadId::new(),
             cwd: None,
-            history_mode: None,
         },
     ));
     assert_eq!(
@@ -2201,7 +2195,6 @@ async fn ignore_same_thread_resume_reports_noop_for_current_thread() {
         path: Some(test_path_buf("/tmp/project")),
         thread_id,
         cwd: None,
-        history_mode: None,
     });
 
     assert!(ignored);
@@ -2228,7 +2221,6 @@ async fn ignore_same_thread_resume_allows_reattaching_displayed_inactive_thread(
         path: Some(test_path_buf("/tmp/project")),
         thread_id,
         cwd: None,
-        history_mode: None,
     });
 
     assert!(!ignored);
@@ -2256,7 +2248,6 @@ async fn ignore_same_thread_resume_allows_retrying_read_only_view() -> Result<()
             path: Some(test_path_buf("/tmp/project")),
             thread_id,
             cwd: None,
-            history_mode: None,
         })
     );
     let app_server =
@@ -2442,7 +2433,6 @@ async fn check_provider_resume_retries(reopen_via: ProviderResumeRoute) -> Resul
             path: None,
             thread_id,
             cwd: None,
-            history_mode: None,
         };
         Box::pin(app.resume_target_session(&mut tui, &mut server, target.clone())).await?;
         assert!(app.chat_widget.has_provider_error());

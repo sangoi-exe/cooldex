@@ -1,5 +1,3 @@
-use std::collections::HashMap;
-
 use chrono::DateTime;
 use chrono::Utc;
 use codex_rollout::RolloutConfig;
@@ -10,7 +8,6 @@ use codex_state::ThreadFilterOptions;
 use super::LocalThreadStore;
 use super::helpers::resolve_thread_names;
 use super::helpers::resolve_thread_section_metadata;
-use super::helpers::set_thread_name;
 use super::helpers::stored_thread_from_rollout_item;
 use super::read_thread::stored_thread_from_state_metadata;
 use crate::ListThreadsParams;
@@ -83,15 +80,14 @@ pub(super) async fn list_threads(
         })
         .collect::<Vec<_>>();
 
-    let thread_history_modes = items
+    let thread_ids = items
         .iter()
-        .map(|thread| (thread.thread_id, thread.history_mode))
-        .collect::<HashMap<_, _>>();
-    let names =
-        resolve_thread_names(store, &thread_history_modes, params.use_state_db_only).await?;
+        .map(|thread| thread.thread_id)
+        .collect::<Vec<_>>();
+    let names = resolve_thread_names(store, &thread_ids, params.use_state_db_only).await?;
     for thread in &mut items {
         if let Some(name) = names.get(&thread.thread_id).cloned() {
-            set_thread_name(thread, name);
+            thread.name = Some(name);
         }
     }
     if let Some(state_db) = state_db {
@@ -380,7 +376,6 @@ mod tests {
             uuid,
             "Hello from user",
             /*model_provider*/ None,
-            ThreadHistoryMode::Legacy,
         )
         .expect("session file");
 
@@ -408,7 +403,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_threads_preserves_sqlite_title_search_results() {
+    async fn list_threads_preserves_sqlite_name_search_results() {
         let home = TempDir::new().expect("temp dir");
         let config = test_config(home.path());
         let uuid = Uuid::from_u128(103);
@@ -438,7 +433,7 @@ mod tests {
         builder.cwd = home.path().to_path_buf();
         builder.cli_version = Some("test_version".to_string());
         let mut metadata = builder.build(config.default_model_provider_id.as_str());
-        metadata.title = "needle title".to_string();
+        metadata.name = Some("needle name".to_string());
         metadata.first_user_message = Some("plain preview".to_string());
         metadata.preview = metadata.first_user_message.clone();
         runtime
@@ -478,7 +473,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn list_paginated_threads_uses_sqlite_name_over_legacy_compatibility() {
+    async fn list_threads_uses_sqlite_name_over_title_and_index() {
         let home = TempDir::new().expect("temp dir");
         let config = test_config(home.path());
         let uuid = Uuid::from_u128(104);
@@ -671,12 +666,11 @@ mod tests {
         assert_eq!(page.items[0].source, SessionSource::Cli);
 
         // Name query errors must abort DB-only lookup while ordinary listing keeps its fallback.
-        let history_modes = HashMap::from([(thread_id, ThreadHistoryMode::Legacy)]);
         codex_rollout::append_thread_name(home.path(), thread_id, "indexed name")
             .await
             .expect("write indexed name");
         runtime.close().await;
-        resolve_thread_names(&store, &history_modes, /*use_state_db_only*/ true)
+        resolve_thread_names(&store, &[thread_id], /*use_state_db_only*/ true)
             .await
             .expect_err("name query errors must be reported");
         let fallback = store
@@ -684,7 +678,7 @@ mod tests {
             .await
             .expect("ordinary listing must preserve filesystem fallback");
         assert_eq!(fallback.items[0].thread_id, thread_id);
-        assert_eq!(fallback.items[0].name.as_deref(), Some("indexed name"));
+        assert_eq!(fallback.items[0].name, None);
     }
 
     #[tokio::test]

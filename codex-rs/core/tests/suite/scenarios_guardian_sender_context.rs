@@ -9,7 +9,6 @@ use codex_login::CodexAuth;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::Op;
-use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::turn_input::TurnInput;
 use codex_thread_store::InMemoryThreadStore;
@@ -23,16 +22,15 @@ use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
-#[test_case::test_case(ThreadHistoryMode::Legacy; "legacy")]
-#[test_case::test_case(ThreadHistoryMode::Paginated; "paginated")]
+#[test_case::test_case(false; "uncompacted")]
+#[test_case::test_case(true; "compacted")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cross_host_sender_context(history_mode: ThreadHistoryMode) -> Result<()> {
+async fn cross_host_sender_context(compacted: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = responses::start_mock_server().await;
     let store = Arc::new(InMemoryThreadStore::default());
     let sender = test_codex()
         .with_thread_store(store.clone())
-        .with_history_mode(history_mode)
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_config(super::configure_scenario_catalog)
         .build_with_auto_env(&server)
@@ -40,7 +38,6 @@ async fn cross_host_sender_context(history_mode: ThreadHistoryMode) -> Result<()
     // Separate managers share durable storage, as cloud workers do. Neither loads the other.
     let receiver = test_codex()
         .with_thread_store(store)
-        .with_history_mode(history_mode)
         .with_config(super::configure_scenario_catalog)
         .build_with_auto_env(&server)
         .await?;
@@ -56,7 +53,7 @@ async fn cross_host_sender_context(history_mode: ThreadHistoryMode) -> Result<()
             ev_completed("done"),
         ]),
     ];
-    if history_mode == ThreadHistoryMode::Paginated {
+    if compacted {
         sender_responses.push(sse(vec![
             json!({"type": "response.output_item.done", "item": {
                 "type": "compaction", "id": "checkpoint", "encrypted_content": "opaque sender summary"
@@ -70,7 +67,7 @@ async fn cross_host_sender_context(history_mode: ThreadHistoryMode) -> Result<()
     sender
         .submit_text_turn("Yes. Staging only; never production.")
         .await?;
-    if history_mode == ThreadHistoryMode::Paginated {
+    if compacted {
         sender.codex.submit(Op::Compact).await?;
         wait_for_event(&sender.codex, |event| {
             matches!(event, EventMsg::TurnComplete(_))

@@ -5,21 +5,15 @@ use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
 use codex_protocol::protocol::SessionSource;
-use codex_protocol::protocol::ThreadHistoryMode;
-use codex_rollout::RolloutRecorder;
-use codex_rollout::find_thread_name_by_id;
 use codex_rollout::read_session_meta_line;
 use codex_rollout::read_thread_item_from_rollout;
 use codex_state::ThreadMetadata;
 use std::num::NonZeroUsize;
 
 use super::LocalThreadStore;
-use super::helpers::distinct_thread_metadata_title;
 use super::helpers::git_info_from_parts;
-use super::helpers::has_guardian_default_title;
 use super::helpers::permission_profile_from_metadata_value;
 use super::helpers::rollout_path_is_archived;
-use super::helpers::set_thread_name;
 use super::helpers::sqlite_thread_name;
 use super::helpers::stored_thread_from_rollout_item;
 use super::live_writer;
@@ -30,16 +24,14 @@ use crate::StoredThread;
 use crate::StoredThreadHistory;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
-use crate::error::reject_paginated_history_mode;
 
 #[derive(Clone, Copy)]
 enum HistoryScope {
-    LegacyOnly,
     Complete,
     Recall(NonZeroUsize),
 }
 
-// Merge-safety anchor: complete replay preserves legacy selection and loading while paginated replay uses the shared lineage owner; the direct read APIs remain legacy-history-only.
+// Merge-safety anchor: metadata reads do not replay history. Full reads and Recall resolve the selected rollout and respect its frozen lineage.
 pub(super) async fn load_history(
     store: &LocalThreadStore,
     params: LoadThreadHistoryParams,
@@ -61,37 +53,53 @@ async fn load_scoped_history(
     params: LoadThreadHistoryParams,
     scope: HistoryScope,
 ) -> ThreadStoreResult<StoredThreadHistory> {
-    let thread = if let Ok(rollout_path) = live_writer::rollout_path(store, params.thread_id).await
-    {
-        if !params.include_archived
-            && rollout_path_is_archived(store.config.codex_home.as_path(), rollout_path.as_path())
-        {
+    let thread_id = params.thread_id;
+    let path = if let Ok(path) = live_writer::rollout_path(store, thread_id).await {
+        let path = resolve_requested_rollout_path(store, path).await?;
+        if !params.include_archived && rollout_path_is_archived(&store.config.codex_home, &path) {
             return Err(ThreadStoreError::InvalidRequest {
-                message: format!("thread {} is archived", params.thread_id),
+                message: format!("thread {thread_id} is archived"),
             });
         }
-        read_thread_by_rollout_path_with_history_scope(
-            store,
-            rollout_path,
-            /*include_archived*/ true,
-            /*include_history*/ true,
-            scope,
-        )
-        .await?
+        path
     } else {
-        read_thread_with_history_scope(
-            store,
-            ReadThreadParams {
-                thread_id: params.thread_id,
-                include_archived: params.include_archived,
-                include_history: true,
-            },
-            scope,
-        )
-        .await?
+        let resolved = if params.include_archived {
+            thread_rollout_resolver::resolve_current_including_archived(store, thread_id).await?
+        } else {
+            thread_rollout_resolver::resolve_current(store, thread_id).await?
+        };
+        resolved
+            .map(|resolved| resolved.path)
+            .ok_or_else(|| ThreadStoreError::InvalidRequest {
+                message: format!("no rollout found for thread id {thread_id}"),
+            })?
     };
-    thread.history.ok_or_else(|| ThreadStoreError::Internal {
-        message: format!("failed to load history for thread {}", params.thread_id),
+    // A partial Recall result is never a reusable resume snapshot.
+    let before = match scope {
+        HistoryScope::Recall(_) => None,
+        HistoryScope::Complete => super::history_revision::read(&path).await,
+    };
+    // Merge-safety anchor: complete paginated replay uses the selected leaf path and its frozen lineage, paired with the same source revision used for writer-owned resume validation.
+    let items = store
+        .resolve_rollout_lineage(thread_id, Some(path.clone()))
+        .await?
+        .read_with_fallback(store, |lineage| async move {
+            match scope {
+                HistoryScope::Recall(count) => lineage.load_recall_items(count).await,
+                HistoryScope::Complete => lineage.load_history().await,
+            }
+        })
+        .await?;
+    let revision = match before {
+        Some(before) if super::history_revision::read(&path).await.as_ref() == Some(&before) => {
+            Some(before)
+        }
+        _ => None,
+    };
+    Ok(StoredThreadHistory {
+        revision,
+        thread_id,
+        items,
     })
 }
 
@@ -99,19 +107,14 @@ pub(super) async fn read_thread(
     store: &LocalThreadStore,
     params: ReadThreadParams,
 ) -> ThreadStoreResult<StoredThread> {
-    read_thread_with_history_scope(store, params, HistoryScope::LegacyOnly).await
-}
-
-async fn read_thread_with_history_scope(
-    store: &LocalThreadStore,
-    params: ReadThreadParams,
-    history_scope: HistoryScope,
-) -> ThreadStoreResult<StoredThread> {
+    if params.include_history {
+        return Err(ThreadStoreError::Unsupported {
+            operation: "paginated_threads",
+        });
+    }
     let thread_id = params.thread_id;
     let sqlite_metadata = read_sqlite_metadata(store, thread_id).await;
-    if !params.include_history
-        && let Some((path, meta)) =
-            super::live_writer::unpersisted_session_meta(store, thread_id).await
+    if let Some((path, meta)) = live_writer::unpersisted_session_meta(store, thread_id).await
         && sqlite_metadata
             .as_ref()
             .is_none_or(|metadata| metadata.rollout_path == path && metadata.archived_at.is_none())
@@ -119,7 +122,7 @@ async fn read_thread_with_history_scope(
         // A new writer already owns its metadata. Missing JSONL is intentional, so neither
         // filesystem discovery nor compression-race retries can find anything more authoritative.
         return match sqlite_metadata {
-            Some(metadata) => Ok(stored_thread_from_metadata(store, metadata, Some(meta)).await),
+            Some(metadata) => Ok(stored_thread_from_metadata(store, metadata, Some(meta))),
             // Preserve the saved-thread contract used by fork/resume. A live but untouched
             // thread has no stored record yet; its absence is known without searching history.
             None => Err(ThreadStoreError::InvalidRequest {
@@ -140,46 +143,8 @@ async fn read_thread_with_history_scope(
                     store.config.codex_home.as_path(),
                     metadata.rollout_path.as_path(),
                 )))
-        && (!params.include_history
-            || sqlite_rollout_path_can_load_history_for_thread(&metadata.rollout_path, thread_id)
-                .await)
     {
-        let metadata_sandbox_policy = metadata.sandbox_policy.clone();
-        let mut thread = stored_thread_from_sqlite_metadata(store, metadata).await?;
-        // Paginated history may contain only a suffix, so its display metadata lives in SQLite.
-        // Legacy display metadata remains rollout-derived.
-        if thread.history_mode == ThreadHistoryMode::Legacy
-            && !params.include_history
-            && let Some(rollout_path) = thread.rollout_path.clone()
-            && let Ok(mut rollout_thread) = read_thread_from_rollout_path(store, rollout_path).await
-            && rollout_thread.thread_id == thread_id
-            && (params.include_archived || rollout_thread.archived_at.is_none())
-            && !rollout_thread.preview.is_empty()
-        {
-            rollout_thread.recency_at = thread.recency_at;
-            rollout_thread.section = thread.section;
-            rollout_thread.section_position = thread.section_position;
-            rollout_thread.section_entered_at = thread.section_entered_at;
-            if !thread.cwd.as_os_str().is_empty() {
-                rollout_thread.cwd = thread.cwd;
-            }
-            if thread.name.is_some() {
-                rollout_thread.name = thread.name;
-            }
-            rollout_thread.project_id = thread.project_id;
-            rollout_thread.daybreak_enabled = thread.daybreak_enabled;
-            rollout_thread.model = thread.model;
-            rollout_thread.reasoning_effort = thread.reasoning_effort;
-            rollout_thread.git_info = thread.git_info;
-            rollout_thread.permission_profile = permission_profile_from_metadata_value(
-                &metadata_sandbox_policy,
-                rollout_thread.cwd.as_path(),
-            );
-            thread = rollout_thread;
-        }
-        attach_history_if_requested(store, &mut thread, params.include_history, history_scope)
-            .await?;
-        return Ok(thread);
+        return stored_thread_from_sqlite_metadata(store, metadata).await;
     }
 
     let resolved = if params.include_archived {
@@ -205,23 +170,7 @@ async fn read_thread_with_history_scope(
             message: format!("thread {} is archived", thread.thread_id),
         });
     }
-    attach_history_if_requested(store, &mut thread, params.include_history, history_scope).await?;
     Ok(thread)
-}
-
-async fn sqlite_rollout_path_can_load_history_for_thread(
-    path: &std::path::Path,
-    thread_id: codex_protocol::ThreadId,
-) -> bool {
-    if codex_rollout::existing_rollout_path(path).await.is_none() {
-        return false;
-    }
-    // SQLite metadata can outlive a moved/recreated rollout path. When history is
-    // requested, verify the path still resolves to the requested thread before
-    // trusting it as the source replay.
-    read_session_meta_line(path)
-        .await
-        .is_ok_and(|metadata| metadata.meta.id == thread_id)
 }
 
 pub(super) async fn read_thread_by_rollout_path(
@@ -230,23 +179,11 @@ pub(super) async fn read_thread_by_rollout_path(
     include_archived: bool,
     include_history: bool,
 ) -> ThreadStoreResult<StoredThread> {
-    read_thread_by_rollout_path_with_history_scope(
-        store,
-        rollout_path,
-        include_archived,
-        include_history,
-        HistoryScope::LegacyOnly,
-    )
-    .await
-}
-
-async fn read_thread_by_rollout_path_with_history_scope(
-    store: &LocalThreadStore,
-    rollout_path: std::path::PathBuf,
-    include_archived: bool,
-    include_history: bool,
-    history_scope: HistoryScope,
-) -> ThreadStoreResult<StoredThread> {
+    if include_history {
+        return Err(ThreadStoreError::Unsupported {
+            operation: "paginated_threads",
+        });
+    }
     let path = resolve_requested_rollout_path(store, rollout_path).await?;
     let mut thread = read_thread_from_rollout_path(store, path.clone()).await?;
     if !include_archived && thread.archived_at.is_some() {
@@ -255,48 +192,11 @@ async fn read_thread_by_rollout_path_with_history_scope(
         });
     }
     if let Some(mut metadata) = read_sqlite_metadata(store, thread.thread_id).await {
-        if thread.history_mode == ThreadHistoryMode::Paginated {
-            // Paginated display metadata lives in SQLite because rollout history may be partial.
-            metadata.rollout_path = path;
-            metadata.archived_at = thread.archived_at;
-            thread = stored_thread_from_sqlite_metadata(store, metadata).await?;
-        } else {
-            thread.recency_at = metadata.recency_at;
-            thread.section = metadata.section;
-            thread.section_position = metadata.section_position;
-            thread.section_entered_at = metadata.section_entered_at;
-            thread.project_id = metadata.project_id;
-            thread.daybreak_enabled = metadata.daybreak_enabled;
-            thread.model = metadata.model;
-            thread.reasoning_effort = metadata.reasoning_effort;
-            if !metadata.cwd.as_os_str().is_empty()
-                && resolve_requested_rollout_path(store, metadata.rollout_path.clone())
-                    .await
-                    .is_ok_and(|metadata_rollout_path| metadata_rollout_path == path)
-            {
-                thread.cwd = metadata.cwd;
-                thread.permission_profile = permission_profile_from_metadata_value(
-                    &metadata.sandbox_policy,
-                    thread.cwd.as_path(),
-                );
-            }
-            let (fallback_sha, fallback_branch, fallback_origin_url) = match thread.git_info.take()
-            {
-                Some(info) => (
-                    info.commit_hash.map(|sha| sha.0),
-                    info.branch,
-                    info.repository_url,
-                ),
-                None => (None, None, None),
-            };
-            thread.git_info = git_info_from_parts(
-                metadata.git_sha.or(fallback_sha),
-                metadata.git_branch.or(fallback_branch),
-                metadata.git_origin_url.or(fallback_origin_url),
-            );
-        }
+        // Paginated display metadata lives in SQLite because rollout history may be partial.
+        metadata.rollout_path = path;
+        metadata.archived_at = thread.archived_at;
+        thread = stored_thread_from_sqlite_metadata(store, metadata).await?;
     }
-    attach_history_if_requested(store, &mut thread, include_history, history_scope).await?;
     Ok(thread)
 }
 
@@ -363,59 +263,6 @@ pub(super) async fn resolve_requested_rollout_path(
     }
 }
 
-async fn attach_history_if_requested(
-    store: &LocalThreadStore,
-    thread: &mut StoredThread,
-    include_history: bool,
-    scope: HistoryScope,
-) -> ThreadStoreResult<()> {
-    if !include_history {
-        return Ok(());
-    }
-    if matches!(scope, HistoryScope::LegacyOnly) {
-        reject_paginated_history_mode(thread.history_mode)?;
-    }
-    let thread_id = thread.thread_id;
-    let Some(path) = thread.rollout_path.clone() else {
-        return Err(ThreadStoreError::Internal {
-            message: format!("failed to load thread history for thread {thread_id}"),
-        });
-    };
-    // A partial Recall result is never a reusable resume snapshot.
-    let before = match scope {
-        HistoryScope::Recall(_) => None,
-        _ => super::history_revision::read(&path).await,
-    };
-    // Merge-safety anchor: complete paginated replay uses the selected leaf path and its frozen lineage, paired with the same source revision used for writer-owned resume validation.
-    let items = match thread.history_mode {
-        ThreadHistoryMode::Legacy => load_history_items(&path).await?,
-        ThreadHistoryMode::Paginated => {
-            store
-                .resolve_rollout_lineage(thread_id, Some(path.clone()))
-                .await?
-                .read_with_fallback(store, |lineage| async move {
-                    match scope {
-                        HistoryScope::Recall(count) => lineage.load_recall_items(count).await,
-                        _ => lineage.load_history().await,
-                    }
-                })
-                .await?
-        }
-    };
-    let revision = match before {
-        Some(before) if super::history_revision::read(&path).await.as_ref() == Some(&before) => {
-            Some(before)
-        }
-        _ => None,
-    };
-    thread.history = Some(StoredThreadHistory {
-        revision,
-        thread_id,
-        items,
-    });
-    Ok(())
-}
-
 async fn read_thread_from_rollout_path(
     store: &LocalThreadStore,
     path: std::path::PathBuf,
@@ -438,7 +285,6 @@ async fn read_thread_from_rollout_path(
     thread.creator_account_id = meta_line.meta.creator_account_id;
     thread.forked_from_id = meta_line.meta.forked_from_id;
     thread.parent_thread_id = meta_line.meta.parent_thread_id;
-    thread.history_mode = meta_line.meta.history_mode;
     if let Some(model_provider) = meta_line
         .meta
         .model_provider
@@ -446,25 +292,7 @@ async fn read_thread_from_rollout_path(
     {
         thread.model_provider = model_provider;
     }
-    if thread.history_mode == ThreadHistoryMode::Legacy
-        && let Ok(Some(name)) =
-            find_thread_name_by_id(store.config.codex_home.as_path(), &thread.thread_id).await
-        && !name.trim().is_empty()
-    {
-        set_thread_name(&mut thread, name);
-    }
     Ok(thread)
-}
-
-pub(super) async fn load_history_items(
-    path: &std::path::Path,
-) -> ThreadStoreResult<Vec<codex_rollout::RolloutItem>> {
-    let (items, _, _) = RolloutRecorder::load_rollout_items(path)
-        .await
-        .map_err(|err| ThreadStoreError::Internal {
-            message: format!("failed to load thread history {}: {err}", path.display()),
-        })?;
-    Ok(items)
 }
 
 async fn read_sqlite_metadata(
@@ -508,21 +336,16 @@ pub(super) async fn stored_thread_from_sqlite_metadata(
             });
         }
     };
-    Ok(stored_thread_from_metadata(store, metadata, session_meta).await)
+    Ok(stored_thread_from_metadata(store, metadata, session_meta))
 }
 
-async fn stored_thread_from_metadata(
+fn stored_thread_from_metadata(
     store: &LocalThreadStore,
     metadata: ThreadMetadata,
     session_meta: Option<SessionMeta>,
 ) -> StoredThread {
     let forked_from_id = session_meta.as_ref().and_then(|meta| meta.forked_from_id);
     let parent_thread_id = session_meta.as_ref().and_then(|meta| meta.parent_thread_id);
-    let history_mode = session_meta
-        .as_ref()
-        .map(|meta| meta.history_mode)
-        .unwrap_or(metadata.history_mode);
-    let name = thread_name_from_metadata(store, &metadata, history_mode).await;
     let mut thread = stored_thread_from_state_metadata(store, metadata, parent_thread_id);
     if let Some(meta) = &session_meta {
         thread.creator_user_id = thread
@@ -538,8 +361,6 @@ async fn stored_thread_from_metadata(
             .filter(|originator| !originator.is_empty())
     });
     thread.forked_from_id = forked_from_id;
-    thread.history_mode = history_mode;
-    thread.name = name;
     thread
 }
 
@@ -548,10 +369,7 @@ pub(super) fn stored_thread_from_state_metadata(
     metadata: ThreadMetadata,
     parent_thread_id: Option<codex_protocol::ThreadId>,
 ) -> StoredThread {
-    let name = match metadata.history_mode {
-        ThreadHistoryMode::Paginated => sqlite_thread_name(&metadata),
-        ThreadHistoryMode::Legacy => distinct_thread_metadata_title(&metadata),
-    };
+    let name = sqlite_thread_name(&metadata);
     let rollout_path = codex_rollout::plain_rollout_path(metadata.rollout_path.as_path());
     let preview = metadata
         .preview
@@ -590,7 +408,6 @@ pub(super) fn stored_thread_from_state_metadata(
         cli_version: metadata.cli_version,
         originator: metadata.originator,
         source: parse_session_source(&metadata.source),
-        history_mode: metadata.history_mode,
         thread_source: metadata.thread_source,
         agent_nickname: metadata.agent_nickname,
         agent_role: metadata.agent_role,
@@ -605,29 +422,6 @@ pub(super) fn stored_thread_from_state_metadata(
         token_usage: None,
         first_user_message: metadata.first_user_message,
         history: None,
-    }
-}
-
-async fn thread_name_from_metadata(
-    store: &LocalThreadStore,
-    metadata: &ThreadMetadata,
-    history_mode: ThreadHistoryMode,
-) -> Option<String> {
-    match history_mode {
-        ThreadHistoryMode::Paginated => sqlite_thread_name(metadata),
-        ThreadHistoryMode::Legacy => {
-            let title = distinct_thread_metadata_title(metadata);
-            if title.is_some() && !has_guardian_default_title(metadata) {
-                title
-            } else {
-                find_thread_name_by_id(store.config.codex_home.as_path(), &metadata.id)
-                    .await
-                    .ok()
-                    .flatten()
-                    .filter(|name| !name.trim().is_empty())
-                    .or(title)
-            }
-        }
     }
 }
 
@@ -695,7 +489,6 @@ fn stored_thread_from_meta_line(
         cli_version: meta_line.meta.cli_version,
         originator: (!meta_line.meta.originator.is_empty()).then_some(meta_line.meta.originator),
         source: meta_line.meta.source,
-        history_mode: meta_line.meta.history_mode,
         thread_source: meta_line.meta.thread_source,
         agent_nickname: meta_line.meta.agent_nickname,
         agent_role: meta_line.meta.agent_role,
@@ -737,16 +530,10 @@ mod tests {
 
     use chrono::Utc;
     use codex_protocol::ThreadId;
-    use codex_protocol::items::TurnItem;
-    use codex_protocol::items::UserMessageItem;
     use codex_protocol::openai_models::ReasoningEffort;
-    use codex_protocol::protocol::EventMsg;
-    use codex_protocol::protocol::ItemCompletedEvent;
     use codex_protocol::protocol::SandboxPolicy;
     use codex_protocol::protocol::SessionSource;
     use codex_protocol::protocol::ThreadHistoryMode;
-    use codex_protocol::user_input::UserInput;
-    use codex_rollout::RolloutItem;
     use codex_state::ThreadMetadataBuilder;
     use pretty_assertions::assert_eq;
     use tempfile::TempDir;
@@ -759,7 +546,6 @@ mod tests {
     use crate::local::test_support::write_archived_session_file;
     use crate::local::test_support::write_session_file;
     use crate::local::test_support::write_session_file_with_fork;
-    use crate::local::test_support::write_session_file_with_history_mode;
 
     #[tokio::test]
     async fn read_thread_returns_active_rollout_summary() {
@@ -774,7 +560,7 @@ mod tests {
             .read_thread(ReadThreadParams {
                 thread_id,
                 include_archived: false,
-                include_history: true,
+                include_history: false,
             })
             .await
             .expect("read thread");
@@ -783,10 +569,27 @@ mod tests {
         assert_eq!(thread.rollout_path, Some(active_path));
         assert_eq!(thread.archived_at, None);
         assert_eq!(thread.preview, "Hello from user");
-        assert_eq!(
-            thread.history.expect("history should load").thread_id,
-            thread_id
-        );
+        assert!(thread.history.is_none());
+        let history = store
+            .load_history(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            })
+            .await
+            .expect("load selected history");
+        assert_eq!(history.thread_id, thread_id);
+        assert!(matches!(
+            store
+                .read_thread(ReadThreadParams {
+                    thread_id,
+                    include_archived: false,
+                    include_history: true
+                })
+                .await,
+            Err(ThreadStoreError::Unsupported {
+                operation: "paginated_threads"
+            })
+        ));
     }
 
     #[tokio::test]
@@ -802,6 +605,18 @@ mod tests {
             .expect("path should be under codex home")
             .to_path_buf();
 
+        assert!(matches!(
+            store
+                .read_thread_by_rollout_path(
+                    relative_path.clone(),
+                    /*include_archived*/ false,
+                    /*include_history*/ true
+                )
+                .await,
+            Err(ThreadStoreError::Unsupported {
+                operation: "paginated_threads"
+            })
+        ));
         let thread = store
             .read_thread_by_rollout_path(
                 relative_path,
@@ -820,7 +635,58 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_thread_by_rollout_path_preserves_legacy_name_and_sqlite_git_info() {
+    async fn read_thread_rejects_non_paginated_headers_even_with_sqlite_metadata() {
+        let home = TempDir::new().expect("temp dir");
+        let config = test_config(home.path());
+        let runtime = codex_state::StateRuntime::init(
+            config.sqlite.clone(),
+            config.default_model_provider_id.clone(),
+        )
+        .await
+        .expect("initialize state");
+        let uuid = Uuid::new_v4();
+        let thread_id = ThreadId::from_u128(uuid.as_u128());
+        let path =
+            write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
+        let metadata =
+            ThreadMetadataBuilder::new(thread_id, path.clone(), Utc::now(), SessionSource::Cli)
+                .build(&config.default_model_provider_id);
+        runtime
+            .upsert_thread(&metadata)
+            .await
+            .expect("seed metadata");
+        let store = LocalThreadStore::new(config, Some(runtime));
+        let contents = std::fs::read_to_string(&path).expect("read rollout");
+        let (header, tail) = contents.split_once('\n').expect("header and items");
+        let mut header: serde_json::Value = serde_json::from_str(header).expect("parse header");
+        for mode in [Some("legacy"), None] {
+            let payload = header["payload"].as_object_mut().expect("session metadata");
+            if let Some(mode) = mode {
+                payload.insert("history_mode".to_string(), mode.into());
+            } else {
+                payload.remove("history_mode");
+            }
+            std::fs::write(&path, format!("{header}\n{tail}")).expect("replace header");
+            store
+                .read_thread(ReadThreadParams {
+                    thread_id,
+                    include_archived: false,
+                    include_history: false,
+                })
+                .await
+                .expect_err("SQLite cannot override an invalid header");
+            store
+                .load_history(LoadThreadHistoryParams {
+                    thread_id,
+                    include_archived: false,
+                })
+                .await
+                .expect_err("invalid header cannot be replayed");
+        }
+    }
+
+    #[tokio::test]
+    async fn read_thread_by_rollout_path_preserves_sqlite_name_and_git_info() {
         let home = TempDir::new().expect("temp dir");
         let config = test_config(home.path());
         let uuid = Uuid::from_u128(223);
@@ -847,7 +713,7 @@ mod tests {
             .with_timezone(&Utc);
         builder.recency_at = Some(recency_at);
         let mut metadata = builder.build(config.default_model_provider_id.as_str());
-        metadata.title = "Stale SQLite name".to_string();
+        metadata.name = Some("SQLite name".to_string());
         metadata.section = Some(codex_state::ThreadSection {
             id: codex_state::PINNED_THREAD_SECTION_ID.to_string(),
             name: codex_state::PINNED_THREAD_SECTION_NAME.to_string(),
@@ -873,7 +739,7 @@ mod tests {
             .expect("read thread by rollout path");
 
         let git_info = thread.git_info.expect("git info should be present");
-        assert_eq!(thread.name.as_deref(), Some("Latest index name"));
+        assert_eq!(thread.name.as_deref(), Some("SQLite name"));
         assert_eq!(thread.recency_at, recency_at);
         assert_eq!(
             thread.section.as_ref().map(|section| section.id.as_str()),
@@ -882,14 +748,8 @@ mod tests {
         assert_eq!(thread.section_position, Some(2_000_000));
         assert_eq!(thread.section_entered_at, Some(recency_at));
         assert_eq!(git_info.branch.as_deref(), Some("sqlite-branch"));
-        assert_eq!(
-            git_info.commit_hash.as_ref().map(|sha| sha.0.as_str()),
-            Some("abcdef")
-        );
-        assert_eq!(
-            git_info.repository_url.as_deref(),
-            Some("https://example.com/repo.git")
-        );
+        assert_eq!(git_info.commit_hash, None);
+        assert_eq!(git_info.repository_url, None);
     }
 
     #[tokio::test]
@@ -975,7 +835,6 @@ mod tests {
             "Forked user message",
             Some("test-provider"),
             Some(parent_uuid),
-            ThreadHistoryMode::Legacy,
         )
         .expect("forked session file");
 
@@ -1012,7 +871,7 @@ mod tests {
         builder.cwd = home.path().to_path_buf();
         builder.cli_version = Some("test_version".to_string());
         let mut metadata = builder.build(config.default_model_provider_id.as_str());
-        metadata.title = "Saved title".to_string();
+        metadata.name = Some("Saved title".to_string());
         metadata.first_user_message = Some("Hello from user".to_string());
         runtime
             .upsert_thread(&metadata)
@@ -1037,29 +896,8 @@ mod tests {
         let config = test_config(home.path());
         let uuid = Uuid::from_u128(228);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let rollout_path = write_session_file_with_history_mode(
-            home.path(),
-            "2025-01-03T12-00-00",
-            uuid,
-            ThreadHistoryMode::Paginated,
-        )
-        .expect("session file");
-        codex_rollout::append_rollout_item_to_path(
-            &rollout_path,
-            &RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
-                content_token_count: None,
-                thread_id,
-                turn_id: "turn-1".to_string(),
-                item: TurnItem::UserMessage(UserMessageItem::new(&[UserInput::Text {
-                    text: "Rollout user message".to_string(),
-                    text_elements: Vec::new(),
-                }])),
-                started_at_ms: Some(0),
-                completed_at_ms: 0,
-            })),
-        )
-        .await
-        .expect("append rollout user message");
+        let rollout_path =
+            write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
         let runtime = codex_state::StateRuntime::init(
             config.sqlite.clone(),
             config.default_model_provider_id.clone(),
@@ -1166,7 +1004,7 @@ mod tests {
             .await
             .expect("read thread");
 
-        assert_eq!(thread.preview, "Hello from user");
+        assert_eq!(thread.preview, "");
         assert_eq!(thread.permission_profile, PermissionProfile::Disabled);
     }
 
@@ -1200,7 +1038,7 @@ mod tests {
             .read_thread(ReadThreadParams {
                 thread_id,
                 include_archived: false,
-                include_history: true,
+                include_history: false,
             })
             .await
             .expect("read thread");
@@ -1229,7 +1067,9 @@ mod tests {
         let meta = serde_json::json!({
             "timestamp": "2025-01-03T12:00:00Z",
             "type": "session_meta",
+            "ordinal": 0,
             "payload": {
+                "history_mode": "paginated",
                 "session_id": uuid,
                 "id": uuid,
                 "timestamp": "2025-01-03T12:00:00Z",
@@ -1241,16 +1081,17 @@ mod tests {
             },
         });
         writeln!(file, "{meta}").expect("write session meta");
-        let user_event = serde_json::json!({
-            "timestamp": "2025-01-03T12:00:00Z",
-            "type": "event_msg",
-            "payload": {
-                "type": "user_message",
-                "message": "Hello from rollout",
-                "kind": "plain",
-            },
-        });
-        writeln!(file, "{user_event}").expect("write user event");
+        let user_event = codex_rollout::RolloutLine {
+            timestamp: "2025-01-03T12:00:00Z".to_string(),
+            ordinal: Some(1),
+            item: crate::local::test_support::user_message_item(thread_id, "Hello from rollout"),
+        };
+        writeln!(
+            file,
+            "{}",
+            serde_json::to_string(&user_event).expect("serialize user event")
+        )
+        .expect("write user event");
 
         let mut builder = ThreadMetadataBuilder::new(
             thread_id,
@@ -1262,7 +1103,7 @@ mod tests {
         let sqlite_cwd = home.path().join("sqlite-workspace");
         builder.cwd = sqlite_cwd.clone();
         let mut metadata = builder.build(config.default_model_provider_id.as_str());
-        metadata.title = "Saved title".to_string();
+        metadata.name = Some("Saved title".to_string());
         metadata.first_user_message = Some("Hello from sqlite".to_string());
         metadata.sandbox_policy = "workspace-write".to_string();
         runtime
@@ -1281,9 +1122,9 @@ mod tests {
 
         assert_eq!(thread.thread_id, thread_id);
         assert_eq!(thread.rollout_path, Some(rollout_path.clone()));
-        assert_eq!(thread.preview, "Hello from rollout");
+        assert_eq!(thread.preview, "Hello from sqlite");
         assert_eq!(thread.name, Some("Saved title".to_string()));
-        assert_eq!(thread.model_provider, "rollout-provider");
+        assert_eq!(thread.model_provider, config.default_model_provider_id);
         assert_eq!(thread.cwd, sqlite_cwd);
         let legacy_policy = SandboxPolicy::WorkspaceWrite {
             writable_roots: Vec::new(),
@@ -1338,7 +1179,7 @@ mod tests {
                 .await
                 .expect("read rollout path with empty sqlite cwd"),
         ] {
-            assert_eq!(thread.cwd, rollout_cwd);
+            assert_eq!(thread.cwd, PathBuf::new());
         }
 
         metadata.cwd = sqlite_cwd;
@@ -1358,11 +1199,11 @@ mod tests {
             .await
             .expect("read explicitly requested rollout");
 
-        assert_eq!(thread_from_requested_rollout.cwd, rollout_cwd);
+        assert_eq!(thread_from_requested_rollout.cwd, metadata.cwd);
     }
 
     #[tokio::test]
-    async fn read_thread_uses_legacy_thread_name_when_sqlite_title_is_missing() {
+    async fn read_thread_ignores_index_name_without_sqlite() {
         let home = TempDir::new().expect("temp dir");
         let store = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
         let uuid = Uuid::from_u128(213);
@@ -1381,7 +1222,7 @@ mod tests {
             .await
             .expect("read thread");
 
-        assert_eq!(thread.name, Some("Legacy title".to_string()));
+        assert_eq!(thread.name, None);
     }
 
     #[tokio::test]
@@ -1397,7 +1238,9 @@ mod tests {
         let mut meta = serde_json::json!({
             "timestamp": "2025-01-03T12-00-00",
             "type": "session_meta",
+            "ordinal": 0,
             "payload": {
+                "history_mode": "paginated",
                 "session_id": uuid,
                 "id": uuid,
                 "timestamp": "2025-01-03T12-00-00",
@@ -1427,7 +1270,7 @@ mod tests {
         builder.cwd = home.path().join("workspace");
         builder.cli_version = Some("sqlite-cli".to_string());
         let mut metadata = builder.build(config.default_model_provider_id.as_str());
-        metadata.title = "Command-only thread".to_string();
+        metadata.name = Some("Command-only thread".to_string());
         runtime
             .upsert_thread(&metadata)
             .await
@@ -1437,7 +1280,7 @@ mod tests {
             .read_thread(ReadThreadParams {
                 thread_id,
                 include_archived: false,
-                include_history: true,
+                include_history: false,
             })
             .await
             .expect("read thread");
@@ -1450,7 +1293,13 @@ mod tests {
         assert_eq!(thread.cwd, home.path().join("workspace"));
         assert_eq!(thread.cli_version, "sqlite-cli");
         assert_eq!(thread.originator.as_deref(), Some("test_originator"));
-        let history = thread.history.expect("history should load");
+        let history = store
+            .load_history(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            })
+            .await
+            .expect("load selected history");
         assert_eq!(history.thread_id, thread_id);
         assert_eq!(history.items.len(), 1);
 
@@ -1474,13 +1323,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn read_thread_falls_back_to_rollout_search_when_sqlite_path_is_stale() {
+    async fn missing_selected_rollout_keeps_metadata_but_rejects_replay() {
         let home = TempDir::new().expect("temp dir");
         let external = TempDir::new().expect("external temp dir");
         let config = test_config(home.path());
         let uuid = Uuid::from_u128(220);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let rollout_path =
+        let _unselected =
             write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
         let stale_path = external.path().join("missing-rollout.jsonl");
         let runtime = codex_state::StateRuntime::init(
@@ -1510,32 +1359,38 @@ mod tests {
             .read_thread(ReadThreadParams {
                 thread_id,
                 include_archived: true,
-                include_history: true,
+                include_history: false,
             })
             .await
             .expect("read thread");
 
         assert_eq!(thread.thread_id, thread_id);
-        assert_eq!(thread.rollout_path, Some(rollout_path));
-        assert_eq!(thread.preview, "Hello from user");
-        assert_eq!(thread.model_provider, config.default_model_provider_id);
+        assert_eq!(thread.rollout_path, Some(stale_path));
+        assert_eq!(thread.preview, "stale sqlite preview");
+        assert_eq!(thread.model_provider, "stale-sqlite-provider");
         assert_eq!(
             (thread.model.as_deref(), thread.reasoning_effort),
             (Some("persisted-model"), Some(ReasoningEffort::High))
         );
-        let history = thread.history.expect("history should load");
-        assert_eq!(history.thread_id, thread_id);
-        assert_eq!(history.items.len(), 2);
+        assert!(
+            store
+                .load_history(LoadThreadHistoryParams {
+                    thread_id,
+                    include_archived: true
+                })
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
-    async fn read_thread_falls_back_when_sqlite_path_points_to_another_thread() {
+    async fn read_thread_rejects_sqlite_path_pointing_to_another_thread() {
         let home = TempDir::new().expect("temp dir");
         let external = TempDir::new().expect("external temp dir");
         let config = test_config(home.path());
         let uuid = Uuid::from_u128(221);
         let thread_id = ThreadId::from_string(&uuid.to_string()).expect("valid thread id");
-        let rollout_path =
+        let _unselected =
             write_session_file(home.path(), "2025-01-03T12-00-00", uuid).expect("session file");
         let other_uuid = Uuid::from_u128(222);
         let stale_path = write_session_file(external.path(), "2025-01-04T12-00-00", other_uuid)
@@ -1557,22 +1412,26 @@ mod tests {
             .await
             .expect("state db upsert should succeed");
 
-        let thread = store
+        let error = store
             .read_thread(ReadThreadParams {
                 thread_id,
                 include_archived: true,
-                include_history: true,
+                include_history: false,
             })
             .await
-            .expect("read thread");
-
-        assert_eq!(thread.thread_id, thread_id);
-        assert_eq!(thread.rollout_path, Some(rollout_path));
-        assert_eq!(thread.preview, "Hello from user");
-        assert_eq!(thread.model_provider, config.default_model_provider_id);
-        let history = thread.history.expect("history should load");
-        assert_eq!(history.thread_id, thread_id);
-        assert_eq!(history.items.len(), 2);
+            .expect_err("reject mismatched header");
+        assert!(
+            matches!(error, ThreadStoreError::Internal { message } if message.contains("belongs to thread"))
+        );
+        assert!(
+            store
+                .load_history(LoadThreadHistoryParams {
+                    thread_id,
+                    include_archived: true
+                })
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1588,7 +1447,9 @@ mod tests {
         let meta = serde_json::json!({
             "timestamp": "2025-01-03T12:00:00Z",
             "type": "session_meta",
+            "ordinal": 0,
             "payload": {
+                "history_mode": "paginated",
                 "session_id": uuid,
                 "id": uuid,
                 "timestamp": "2025-01-03T12:00:00Z",
@@ -1605,7 +1466,7 @@ mod tests {
             .read_thread(ReadThreadParams {
                 thread_id,
                 include_archived: false,
-                include_history: true,
+                include_history: false,
             })
             .await
             .expect("read thread");
@@ -1624,7 +1485,13 @@ mod tests {
         assert_eq!(thread.cwd, home.path());
         assert_eq!(thread.cli_version, "test_version");
         assert_eq!(thread.source, SessionSource::Cli);
-        let history = thread.history.expect("history should load");
+        let history = store
+            .load_history(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: false,
+            })
+            .await
+            .expect("load selected history");
         assert_eq!(history.thread_id, thread_id);
         assert_eq!(history.items.len(), 1);
     }
@@ -1781,7 +1648,7 @@ mod tests {
             .read_thread(ReadThreadParams {
                 thread_id,
                 include_archived: true,
-                include_history: true,
+                include_history: false,
             })
             .await
             .expect("read archived thread");
@@ -1790,9 +1657,15 @@ mod tests {
         assert_eq!(thread.rollout_path, Some(archived_path));
         assert_eq!(thread.preview, "Archived SQLite preview");
         assert!(thread.archived_at.is_some());
-        let history = thread.history.expect("history should load");
+        let history = store
+            .load_history(LoadThreadHistoryParams {
+                thread_id,
+                include_archived: true,
+            })
+            .await
+            .expect("load selected history");
         assert_eq!(history.thread_id, thread_id);
-        assert_eq!(history.items.len(), 2);
+        assert_eq!(history.items.len(), 3);
     }
 
     #[tokio::test]

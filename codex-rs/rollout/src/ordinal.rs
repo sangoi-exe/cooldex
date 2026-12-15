@@ -3,63 +3,38 @@ use std::io;
 use std::path::Path;
 
 use codex_protocol::protocol::HistoryPosition;
-use codex_protocol::protocol::ThreadHistoryMode;
 
 use crate::RolloutItem;
 use crate::reverse_jsonl_scanner::ReverseJsonlScanner;
 use crate::reverse_jsonl_scanner::ScanOutcome;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum RolloutOrdinalState {
-    Legacy,
-    Paginated { next: Option<u64> },
+pub(crate) struct RolloutOrdinalState {
+    next: Option<u64>,
 }
 
 impl RolloutOrdinalState {
-    pub(crate) fn for_new_rollout(
-        history_mode: ThreadHistoryMode,
-        history_base: Option<HistoryPosition>,
-    ) -> Self {
-        match history_mode {
-            ThreadHistoryMode::Legacy => Self::Legacy,
-            ThreadHistoryMode::Paginated => Self::Paginated {
-                next: Some(history_base.map_or(0, |base| base.end_ordinal_exclusive)),
-            },
+    pub(crate) fn for_new_rollout(history_base: Option<HistoryPosition>) -> Self {
+        Self {
+            next: Some(history_base.map_or(0, |base| base.end_ordinal_exclusive)),
         }
     }
 
-    pub(crate) fn current(&self) -> io::Result<Option<u64>> {
-        match self {
-            Self::Legacy => Ok(None),
-            Self::Paginated { next } => {
-                let ordinal = (*next)
-                    .ok_or_else(|| io::Error::other("paginated rollout record ordinal overflow"))?;
-                Ok(Some(ordinal))
-            }
-        }
+    pub(crate) fn current(&self) -> io::Result<u64> {
+        self.next
+            .ok_or_else(|| io::Error::other("paginated rollout record ordinal overflow"))
     }
 
     pub(crate) fn advance(&mut self) {
-        if let Self::Paginated { next } = self
-            && let Some(ordinal) = *next
-        {
-            *next = ordinal.checked_add(1);
-        }
+        self.next = self.next.and_then(|ordinal| ordinal.checked_add(1));
     }
 }
 
 pub(crate) fn ordinal_state_for_rollout(
     file: &mut File,
     path: &Path,
-    metadata: Option<(ThreadHistoryMode, Option<u64>)>,
+    subagent_history_start_ordinal: Option<u64>,
 ) -> io::Result<RolloutOrdinalState> {
-    let Some((history_mode, subagent_history_start_ordinal)) = metadata else {
-        return Ok(RolloutOrdinalState::Legacy);
-    };
-    if matches!(history_mode, ThreadHistoryMode::Legacy) {
-        return Ok(RolloutOrdinalState::Legacy);
-    }
-
     let mut scanner = ReverseJsonlScanner::new(file)?;
     let record = loop {
         match scanner.scan_next_rollout_line()? {
@@ -90,15 +65,13 @@ pub(crate) fn ordinal_state_for_rollout(
             path.display()
         )));
     }
-    Ok(RolloutOrdinalState::Paginated {
+    Ok(RolloutOrdinalState {
         next: ordinal.checked_add(1),
     })
 }
 
 // Merge-safety anchor: only the birth part carries the mode and inherited prefix; reverse scanning starts in the active part.
-pub(crate) async fn read_history_metadata(
-    path: &Path,
-) -> io::Result<Option<(ThreadHistoryMode, Option<u64>)>> {
+pub(crate) async fn read_subagent_history_start_ordinal(path: &Path) -> io::Result<Option<u64>> {
     let anchor = path.to_path_buf();
     crate::compression::read_rollout_lines(path, move |lines| {
         for line in lines {
@@ -118,12 +91,9 @@ pub(crate) async fn read_history_metadata(
                     anchor.display()
                 )));
             };
-            return Ok(Some((
-                session_meta.meta.history_mode,
-                session_meta.meta.subagent_history_start_ordinal,
-            )));
+            return Ok(session_meta.meta.subagent_history_start_ordinal);
         }
-        Ok(None)
+        Err(io::Error::other("empty session file"))
     })
     .await
 }

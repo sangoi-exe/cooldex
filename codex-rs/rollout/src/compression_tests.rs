@@ -28,7 +28,7 @@ use crate::RolloutLine;
 use crate::RolloutRecorder;
 use crate::RolloutRecorderParams;
 use crate::append_rollout_item_to_path;
-use crate::first_rollout_content_match_snippet;
+use crate::first_rollout_range_match_snippet;
 use crate::read_session_meta_line;
 use crate::search_rollout_matches;
 
@@ -454,11 +454,8 @@ async fn search_rollout_matches_uses_logical_path_for_compressed_rollout() -> an
     .await?;
 
     assert_eq!(
-        matches
-            .get(rollout_path.as_path())
-            .and_then(|hits| hits.first())
-            .and_then(|hit| hit.legacy_snippet()),
-        Some("targeted search term")
+        first_rollout_range_match_snippet(&matches[&rollout_path], "search term", 0, None).await?,
+        Some("targeted search term".to_owned())
     );
     Ok(())
 }
@@ -497,8 +494,16 @@ async fn compressed_search_preserves_first_visible_snippet_and_no_match() -> any
             ("raw-only", None),
             ("absent", None),
         ] {
+            let matches = search_rollout_matches(
+                std::path::Path::new("missing-rg-for-test"),
+                home.path(),
+                false,
+                query,
+            )
+            .await?;
+            let hits = matches.get(&path).map(Vec::as_slice).unwrap_or_default();
             assert_eq!(
-                first_rollout_content_match_snippet(&path, query).await?,
+                first_rollout_range_match_snippet(hits, query, 0, None).await?,
                 expected.map(str::to_string),
                 "compressed={compressed}, query={query}"
             );
@@ -518,12 +523,20 @@ async fn compressed_search_only_reports_stream_errors_before_a_match() -> anyhow
     contents.extend_from_slice(b"\xff\n");
     fs::write(&path, contents)?;
     compress_now(&path)?;
+    let matches = search_rollout_matches(
+        std::path::Path::new("missing-rg-for-test"),
+        home.path(),
+        false,
+        "needle",
+    )
+    .await?;
+    let hits = &matches[&path];
     assert_eq!(
-        first_rollout_content_match_snippet(&path, "needle").await?,
+        first_rollout_range_match_snippet(hits, "needle", 1, None).await?,
         Some("needle before unreadable tail".to_owned())
     );
     assert_eq!(
-        first_rollout_content_match_snippet(&path, "absent")
+        first_rollout_range_match_snippet(hits, "needle", 2, None)
             .await
             .unwrap_err()
             .kind(),
@@ -548,23 +561,28 @@ async fn compressed_search_stops_between_lines_when_cancelled() -> anyhow::Resul
     let path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
     write_rollout(&path, thread_id, "multiple lines are available")?;
     compress_now(&path)?;
-    let reader = open_rollout_line_reader(&path).await?;
     let calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let seen = calls.clone();
     let (entered, waiting) = tokio::sync::oneshot::channel();
     let (release, blocked) = std::sync::mpsc::channel();
     let (finished, done) = tokio::sync::oneshot::channel();
     let guard = NotifyOnDrop(Some(finished));
-    let mut entered = Some(entered);
-    let handle = tokio::spawn(reader.find_map(move |_| {
-        let _guard = &guard;
-        seen.fetch_add(1, Ordering::SeqCst);
-        if let Some(entered) = entered.take() {
-            let _ = entered.send(());
-            let _ = blocked.recv();
-        }
-        None::<()>
-    }));
+    let handle = tokio::spawn(async move {
+        read_physical_records(&path, None, move |records| {
+            let _guard = guard;
+            let mut entered = Some(entered);
+            for record in records {
+                record?;
+                seen.fetch_add(1, Ordering::SeqCst);
+                if let Some(entered) = entered.take() {
+                    let _ = entered.send(());
+                    let _ = blocked.recv();
+                }
+            }
+            Ok(())
+        })
+        .await
+    });
     waiting.await?;
     handle.abort();
     assert!(handle.await.unwrap_err().is_cancelled());
@@ -655,10 +673,11 @@ async fn compressed_birth_discovers_only_published_parts_and_uses_tail_mtime() -
             number,
             byte_start: expected.len() as u64,
             line_start: number + 1,
-            ordinal_start: None,
+            ordinal_start: Some(number + 1),
             window_id: Some(format!("window-{number}")),
         };
         let record = serde_json::json!({
+            "ordinal": number + 1,
             "timestamp": "2025-01-03T12:00:00Z",
             "type": "compacted",
             "payload": {"message": format!("summary-{number}"), "window_id": next.window_id},
@@ -1379,7 +1398,7 @@ fn write_rollout(path: &std::path::Path, thread_id: ThreadId, message: &str) -> 
             dynamic_tools: None,
             selected_capability_roots: Vec::new(),
             memory_mode: None,
-            history_mode: Default::default(),
+            history_mode: codex_protocol::protocol::ThreadHistoryMode::Paginated,
             history_base: None,
             subagent_history_start_ordinal: None,
             multi_agent_version: None,
@@ -1393,12 +1412,12 @@ fn write_rollout(path: &std::path::Path, thread_id: ThreadId, message: &str) -> 
     let lines = [
         RolloutLine {
             timestamp: "2025-01-03T12:00:00Z".to_string(),
-            ordinal: None,
+            ordinal: Some(0),
             item: RolloutItem::SessionMeta(Box::new(session_meta_line)),
         },
         RolloutLine {
             timestamp: "2025-01-03T12:00:01Z".to_string(),
-            ordinal: None,
+            ordinal: Some(1),
             item: RolloutItem::EventMsg(EventMsg::UserMessage(UserMessageEvent {
                 message: message.to_string(),
                 ..Default::default()
@@ -1419,10 +1438,14 @@ fn set_history_base(path: &std::path::Path, history_base: HistoryPosition) -> an
     let mut lines = contents.lines();
     let mut head: serde_json::Value = serde_json::from_str(lines.next().expect("session meta"))?;
     head["payload"]["history_base"] = serde_json::to_value(history_base)?;
+    head["ordinal"] = serde_json::json!(history_base.end_ordinal_exclusive);
     let mut updated = serde_json::to_string(&head)?;
-    for line in lines {
+    for (index, line) in lines.enumerate() {
+        let mut record: serde_json::Value = serde_json::from_str(line)?;
+        record["ordinal"] =
+            serde_json::json!(history_base.end_ordinal_exclusive + index as u64 + 1);
         updated.push('\n');
-        updated.push_str(line);
+        updated.push_str(&record.to_string());
     }
     updated.push('\n');
     fs::write(path, updated)?;

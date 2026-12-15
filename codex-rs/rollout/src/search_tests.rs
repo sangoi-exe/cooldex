@@ -18,13 +18,13 @@ fn birth(root: &Path, id: Uuid) -> io::Result<PathBuf> {
 async fn compressed_search_preserves_error_handling() -> io::Result<()> {
     let home = TempDir::new()?;
     let root = home.path().join(SESSIONS_SUBDIR);
-    let line = br#"{"timestamp":"2025-01-01T00:00:00Z","type":"event_msg","payload":{"type":"agent_message","message":"needle"}}"#;
+    let line = br#"{"timestamp":"2025-01-01T00:00:00Z","ordinal":1,"type":"event_msg","payload":{"type":"agent_message","message":"needle"}}"#;
     let compressed = zstd::stream::encode_all(&line[..], 3)?;
     let mut expected = HashMap::new();
     for index in 0..7 {
         let path = birth(&root, Uuid::from_u128(index))?;
         std::fs::write(path.with_extension("jsonl.zst"), &compressed)?;
-        expected.insert(path, Some("needle"));
+        expected.insert(path, Some("needle".to_string()));
     }
     std::fs::write(
         birth(&root, Uuid::from_u128(7))?.with_extension("jsonl.zst"),
@@ -32,10 +32,13 @@ async fn compressed_search_preserves_error_handling() -> io::Result<()> {
     )?;
     let files = search_files(&root).await?;
     let hits = scan_compressed_rollout_matches(&files, "needle").await;
-    let observed = hits
-        .iter()
-        .map(|hit| (hit.file.anchor.clone(), hit.legacy_snippet()))
-        .collect::<HashMap<_, _>>();
+    let mut observed = HashMap::new();
+    for hit in &hits {
+        observed.insert(
+            hit.file.anchor.clone(),
+            first_rollout_range_match_snippet(std::slice::from_ref(hit), "needle", 1, None).await?,
+        );
+    }
     assert_eq!(observed, expected);
     let query = "a".repeat(500_000);
 
@@ -45,8 +48,9 @@ async fn compressed_search_preserves_error_handling() -> io::Result<()> {
             .await
             .is_empty()
     );
+    std::fs::remove_file(&hits[0].file.path)?;
     assert_eq!(
-        first_rollout_content_match_snippet(&root.join("missing.jsonl"), &query)
+        first_rollout_range_match_snippet(&hits[..1], "needle", 2, None)
             .await
             .unwrap_err()
             .kind(),

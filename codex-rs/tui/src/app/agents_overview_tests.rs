@@ -507,6 +507,7 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
     history.push_str(
         &serde_json::json!({
             "timestamp": "2025-01-11T12:00:01Z",
+            "ordinal": history.lines().count(),
             "type": "event_msg",
             "payload": { "type": "agent_message", "message": "Found the regression in the parser." }
         })
@@ -1958,7 +1959,6 @@ async fn overview_selection_applies_user_permissions_only_to_unloaded_threads() 
             path: None,
             thread_id: thread_ids[4],
             cwd: None,
-            history_mode: None,
         },
     ))
     .await?;
@@ -2311,7 +2311,6 @@ async fn resuming_active_session_closes_command_center() -> Result<()> {
                 path: None,
                 thread_id,
                 cwd: None,
-                history_mode: None,
             })
         )
         .await?,
@@ -2374,7 +2373,6 @@ async fn resume_picker_round_trip_preserves_each_threads_input() -> Result<()> {
             )),
             thread_id: ThreadId::from_string(&id)?,
             cwd: None,
-            history_mode: None,
         });
     }
     let mut tui = crate::tui::test_support::make_test_tui()?;
@@ -2477,7 +2475,6 @@ async fn command_center_handles_resume_failure_and_success() -> Result<()> {
                 path: None,
                 thread_id: ThreadId::new(),
                 cwd: None,
-                history_mode: None,
             })
         ))
         .await?,
@@ -2502,7 +2499,6 @@ async fn command_center_handles_resume_failure_and_success() -> Result<()> {
                 path: Some(path),
                 thread_id,
                 cwd: None,
-                history_mode: None,
             })
         ))
         .await?,
