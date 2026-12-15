@@ -283,3 +283,100 @@ fn size_accounting_saturates_without_overflow() {
 
     assert_eq!((error.kind(), limit.failed), (ErrorKind::InvalidData, true));
 }
+
+#[tokio::test]
+async fn reply_posts_cannot_answer_a_request_with_the_same_id() -> anyhow::Result<()> {
+    use std::sync::Arc;
+
+    use codex_exec_server::RouteAwareHttpClient;
+    use codex_http_client::HttpClientFactory;
+    use codex_http_client::OutboundProxyPolicy;
+    use rmcp::model::ClientJsonRpcMessage;
+    use rmcp::transport::streamable_http_client::StreamableHttpClient;
+    use rmcp::transport::streamable_http_client::StreamableHttpError;
+    use rmcp::transport::streamable_http_client::StreamableHttpPostResponse;
+    use serde_json::json;
+    use wiremock::Mock;
+    use wiremock::MockServer;
+    use wiremock::ResponseTemplate;
+    use wiremock::matchers::method;
+    use wiremock::matchers::path;
+
+    let rejection = json!({
+        "jsonrpc": "2.0", "id": 7,
+        "error": {"code": -32600, "message": "unknown request"},
+    });
+    let server = MockServer::start().await;
+    for (endpoint, response) in [
+        (
+            "/reject",
+            ResponseTemplate::new(409).set_body_json(&rejection),
+        ),
+        (
+            "/json",
+            ResponseTemplate::new(200).set_body_json(&rejection),
+        ),
+        (
+            "/sse",
+            ResponseTemplate::new(200).set_body_raw(
+                format!("event: message\ndata: {rejection}\n\n"),
+                "text/event-stream",
+            ),
+        ),
+        ("/ack", ResponseTemplate::new(202)),
+        ("/empty", ResponseTemplate::new(204)),
+    ] {
+        Mock::given(method("POST"))
+            .and(path(endpoint))
+            .respond_with(response)
+            .mount(&server)
+            .await;
+    }
+    let adapter = super::StreamableHttpClientAdapter::new(
+        Arc::new(RouteAwareHttpClient::new(HttpClientFactory::new(
+            OutboundProxyPolicy::ReqwestDefault,
+        ))),
+        HeaderMap::new(),
+        /*auth_provider*/ None,
+        /*has_configured_headers*/ false,
+        StreamableHttpRedirectMode::Legacy,
+        Arc::default(),
+    );
+    let post = |endpoint: &str, message| {
+        adapter.post_message(
+            format!("{}{endpoint}", server.uri()).into(),
+            message,
+            Some("same-session".into()),
+            /*auth_token*/ None,
+            Default::default(),
+        )
+    };
+    let request = serde_json::from_value(json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}))?;
+    let result: ClientJsonRpcMessage = serde_json::from_value(json!({
+        "jsonrpc": "2.0", "id": 7, "result": {"action": "accept"},
+    }))?;
+    let error: ClientJsonRpcMessage = serde_json::from_value(rejection.clone())?;
+    let (request_response, result_response, error_response, stream_response) = tokio::join!(
+        post("/reject", request),
+        post("/reject", result.clone()),
+        post("/json", error.clone()),
+        post("/sse", result.clone()),
+    );
+    let StreamableHttpPostResponse::Json(message, _) = request_response? else {
+        anyhow::bail!("request lost its JSON-RPC error");
+    };
+    assert_eq!(serde_json::to_value(message)?, rejection);
+    for response in [result_response, error_response, stream_response] {
+        assert!(matches!(
+            response,
+            Err(StreamableHttpError::UnexpectedServerResponse(_))
+        ));
+    }
+    for (endpoint, reply) in [("/ack", result), ("/empty", error)] {
+        assert!(matches!(
+            post(endpoint, reply).await?,
+            StreamableHttpPostResponse::Accepted
+        ));
+    }
+    Ok(())
+}
