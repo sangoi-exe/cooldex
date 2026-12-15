@@ -772,8 +772,12 @@ impl BottomPane {
         self.request_redraw();
     }
 
-    fn pop_active_view_with_completion(&mut self, completion: Option<ViewCompletion>) {
-        if let Some(mut removed) = self.view_stack.pop() {
+    fn pop_active_view_with_completion(
+        &mut self,
+        completion: Option<ViewCompletion>,
+        now: Instant,
+    ) {
+        if self.view_stack.pop().is_some() {
             match completion {
                 Some(ViewCompletion::Accepted) => {
                     while self
@@ -791,16 +795,24 @@ impl BottomPane {
                 }
                 None => {}
             }
-            self.on_view_stack_depth_decreased(removed.prompt_handoff().is_some());
+            self.on_active_view_removed(now);
         }
     }
 
-    fn on_view_stack_depth_decreased(&mut self, removed_active_prompt: bool) {
-        self.key_chord_reset_requested = true;
+    fn on_active_view_removed(&mut self, now: Instant) {
+        self.settle_exposed_view(now);
         if self.view_stack.is_empty() {
             self.on_active_view_complete();
-        } else if removed_active_prompt && let Some(handoff) = self.prompt_handoff() {
+        }
+    }
+
+    // Merge-safety anchor: settle the exposed prompt or promote a due approval before binding the closing key, regardless of which view was removed.
+    fn settle_exposed_view(&mut self, now: Instant) {
+        self.key_chord_reset_requested = true;
+        if let Some(handoff) = self.prompt_handoff() {
             *handoff = PromptHandoff::NeedsPaint(None);
+        } else if self.view_stack.is_empty() {
+            self.maybe_show_delayed_approval_requests_at(now);
         }
     }
 
@@ -968,15 +980,14 @@ impl BottomPane {
                 )
             };
 
-            if ctrl_c_completed {
-                self.pop_active_view_with_completion(completion);
-                if let Some(next_view) = self.view_stack.last()
+            if view_complete {
+                self.pop_active_view_with_completion(completion, Instant::now());
+                if ctrl_c_completed
+                    && let Some(next_view) = self.view_stack.last()
                     && next_view.is_in_paste_burst()
                 {
                     self.request_redraw_in(ChatComposer::recommended_paste_flush_delay());
                 }
-            } else if view_complete {
-                self.pop_active_view_with_completion(completion);
             } else if view_in_paste_burst {
                 self.request_redraw_in(ChatComposer::recommended_paste_flush_delay());
             }
@@ -1074,7 +1085,7 @@ impl BottomPane {
             let completion = view.completion();
             if matches!(event, CancellationEvent::Handled) {
                 if view_complete {
-                    self.pop_active_view_with_completion(completion);
+                    self.pop_active_view_with_completion(completion, Instant::now());
                 }
                 self.record_prompt_activation(key_hint::ctrl(KeyCode::Char('c')));
                 self.show_quit_shortcut_hint(key_hint::ctrl(KeyCode::Char('c')));
@@ -1145,20 +1156,20 @@ impl BottomPane {
 
     fn pre_draw_tick_at(&mut self, now: Instant) {
         self.composer.sync_popups();
-        self.maybe_show_delayed_approval_requests_at(now);
         self.tick_active_view(now);
         self.schedule_active_view_frame();
     }
 
     fn tick_active_view(&mut self, now: Instant) {
         let Some(view) = self.view_stack.last_mut() else {
+            self.maybe_show_delayed_approval_requests_at(now);
             return;
         };
         let needs_redraw = view.pre_draw_tick(now);
         let view_complete = view.is_complete();
         if view_complete {
             let completion = view.completion();
-            self.pop_active_view_with_completion(completion);
+            self.pop_active_view_with_completion(completion, now);
         }
         if needs_redraw || view_complete {
             self.key_chord_reset_requested = true;
@@ -1751,8 +1762,8 @@ impl BottomPane {
             return false;
         }
 
-        self.key_chord_reset_requested = true;
         self.view_stack.pop();
+        self.settle_exposed_view(Instant::now());
         self.request_redraw();
         true
     }
@@ -1770,7 +1781,7 @@ impl BottomPane {
         let removed_active_view = index + 1 == self.view_stack.len();
         self.view_stack.remove(index);
         if removed_active_view {
-            self.key_chord_reset_requested = true;
+            self.settle_exposed_view(Instant::now());
             self.schedule_active_view_frame();
         }
         self.request_redraw();
@@ -2310,13 +2321,17 @@ impl BottomPane {
         if !changed {
             return false;
         }
-        let mut removed_active_prompt = false;
+        let removed_active_view = completed_indices
+            .first()
+            .is_some_and(|&index| index + 1 == self.view_stack.len());
         for index in completed_indices {
-            let was_active = index + 1 == self.view_stack.len();
-            let mut removed = self.view_stack.remove(index);
-            removed_active_prompt |= was_active && removed.prompt_handoff().is_some();
+            self.view_stack.remove(index);
         }
-        self.on_view_stack_depth_decreased(removed_active_prompt);
+        if removed_active_view {
+            self.on_active_view_removed(Instant::now());
+        } else {
+            self.key_chord_reset_requested = true;
+        }
         self.request_redraw();
         true
     }
@@ -3040,6 +3055,25 @@ mod tests {
     }
 
     #[test]
+    fn prompt_activation_requires_confirmed_key_release_reporting() {
+        let enter = key_hint::plain(KeyCode::Enter);
+        for (supported, enabled) in [(false, true), (true, false)] {
+            let mut handoff = PromptHandoff::NeedsPaint(Some(enter));
+            handoff.drained(Some(enter), supported, enabled);
+            assert!(handoff.consume_key(KeyCode::Enter.into()));
+            assert!(!handoff.consume_key(KeyCode::Char('y').into()));
+        }
+
+        let mut handoff = PromptHandoff::NeedsPaint(Some(enter));
+        handoff.drained(
+            Some(enter),
+            /*enhanced_keys_supported*/ true,
+            /*reports_key_releases*/ true,
+        );
+        assert!(!handoff.consume_key(KeyCode::Enter.into()));
+    }
+
+    #[test]
     fn view_transition_key_guard_survives_an_intervening_modal() {
         let (tx_raw, _rx) = unbounded_channel::<AppEvent>();
         let mut pane = test_pane(AppEventSender::new(tx_raw));
@@ -3364,6 +3398,89 @@ mod tests {
     }
 
     #[test]
+    fn verification_exit_protects_the_exposed_approval_with_the_closing_key() {
+        let (tx, _rx) = unbounded_channel();
+        let covered_approval = || {
+            let mut pane = test_pane(AppEventSender::new(tx.clone()));
+            let approval = exec_request();
+            let thread_id = approval.thread_id();
+            pane.push_approval_request(approval, &Features::with_defaults());
+            pane.push_user_verification_request(
+                thread_id,
+                user_verification::UserVerificationRequest {
+                    title: "Verify".into(),
+                    description: "Confirm access".into(),
+                    thread_label: None,
+                    server_name: "service".into(),
+                    request_id: codex_app_server_protocol::RequestId::Integer(7),
+                },
+            );
+            assert!(pane.prompt_handoff().is_none());
+            pane
+        };
+
+        let mut pane = covered_approval();
+        let physical_key = key_hint::plain(KeyCode::Char('x'));
+        pane.handle_key_event_with_activation_key(KeyCode::Esc.into(), Some(physical_key));
+        assert!(matches!(
+            pane.prompt_handoff(),
+            Some(PromptHandoff::NeedsPaint(Some(key))) if *key == physical_key
+        ));
+
+        let mut pane = covered_approval();
+        assert_eq!(pane.on_ctrl_c(), CancellationEvent::Handled);
+        assert!(matches!(
+            pane.prompt_handoff(),
+            Some(PromptHandoff::NeedsPaint(Some(key))) if *key == key_hint::ctrl(KeyCode::Char('c'))
+        ));
+
+        let mut pane = covered_approval();
+        assert!(
+            pane.dismiss_app_server_request(&ResolvedAppServerRequest::McpElicitation {
+                server_name: "service".into(),
+                request_id: codex_app_server_protocol::RequestId::Integer(7),
+            })
+        );
+        assert!(matches!(
+            pane.prompt_handoff(),
+            Some(PromptHandoff::NeedsPaint(None))
+        ));
+    }
+
+    #[test]
+    fn id_dismissal_arms_only_a_newly_exposed_prompt() {
+        let (tx, _rx) = unbounded_channel();
+        let mut pane = test_pane(AppEventSender::new(tx));
+        let cover = || {
+            Box::new(DismissibleView {
+                id: Some("cover"),
+                ..Default::default()
+            })
+        };
+        pane.push_view(cover());
+        pane.push_approval_request(exec_request(), &Features::with_defaults());
+        assert!(!pane.dismiss_active_view_if_id("cover"));
+        assert!(pane.dismiss_view_by_id("cover"));
+        assert!(matches!(pane.prompt_handoff(), Some(PromptHandoff::Ready)));
+
+        pane.push_view(cover());
+        assert!(pane.dismiss_active_view_if_id("cover"));
+        assert!(matches!(
+            pane.prompt_handoff(),
+            Some(PromptHandoff::NeedsPaint(None))
+        ));
+        pane.prompt_handoff().unwrap().drained(
+            None, /*enhanced_keys_supported*/ false, /*reports_key_releases*/ false,
+        );
+        pane.push_view(cover());
+        assert!(pane.dismiss_view_by_id("cover"));
+        assert!(matches!(
+            pane.prompt_handoff(),
+            Some(PromptHandoff::NeedsPaint(None))
+        ));
+    }
+
+    #[test]
     fn remote_dismissal_arms_only_the_prompt_it_exposes() {
         let (tx, mut rx) = unbounded_channel();
         let mut pane = test_pane(AppEventSender::new(tx));
@@ -3393,11 +3510,25 @@ mod tests {
 
     #[test]
     fn timed_question_reveals_pending_approval_without_deciding_it() {
+        check_timed_question_reveals_approval(/*delayed*/ false);
+    }
+
+    #[test]
+    fn timed_question_promotes_due_approval_in_the_same_frame() {
+        check_timed_question_reveals_approval(/*delayed*/ true);
+    }
+
+    fn check_timed_question_reveals_approval(delayed: bool) {
         let (tx, mut rx) = unbounded_channel();
         let mut pane = test_pane(AppEventSender::new(tx));
         let approval = exec_request();
         let thread_id = approval.thread_id();
+        if delayed {
+            pane.record_composer_activity_at(Instant::now());
+        }
         pane.push_approval_request(approval, &Features::with_defaults());
+        assert_eq!(pane.has_pending_approval(), delayed);
+        assert_eq!(pane.has_active_modal(), !delayed);
         pane.push_user_input_request(UserInputRequest {
             thread_id,
             request_id: codex_app_server_protocol::RequestId::Integer(3),
@@ -3405,6 +3536,8 @@ mod tests {
             is_blocking: false,
         });
         pane.pre_draw_tick_at(Instant::now() + Duration::from_secs(/*secs*/ 120));
+        assert!(!pane.has_pending_approval());
+        assert!(!pane.composer_input_enabled());
         assert!(matches!(
             rx.try_recv(),
             Ok(AppEvent::SubmitThreadOp {
@@ -3420,7 +3553,9 @@ mod tests {
             pane.prompt_handoff(),
             Some(PromptHandoff::NeedsPaint(None))
         ));
-        pane.prompt_handoff().unwrap().drained(None);
+        pane.prompt_handoff().unwrap().drained(
+            None, /*enhanced_keys_supported*/ false, /*reports_key_releases*/ false,
+        );
         pane.handle_key_event(KeyCode::Char('y').into());
         assert!(
             std::iter::from_fn(|| rx.try_recv().ok()).any(|event| matches!(

@@ -22,9 +22,20 @@ pub(crate) enum PromptHandoff {
 }
 
 impl PromptHandoff {
-    pub(crate) fn drained(&mut self, activation: Option<KeyBinding>) {
+    pub(crate) fn drained(
+        &mut self,
+        activation: Option<KeyBinding>,
+        enhanced_keys_supported: bool,
+        reports_key_releases: bool,
+    ) {
+        // Merge-safety anchor: a successful mode write does not establish terminal support.
+        // Conversely, a capable terminal can have event-type reporting turned off.
         *self = Self::AwaitingPress(activation.map(|key| {
-            ActivationKeyGuard::new_at(key, Instant::now(), crate::tui::reports_key_releases())
+            ActivationKeyGuard::new_at(
+                key,
+                Instant::now(),
+                enhanced_keys_supported && reports_key_releases,
+            )
         }));
     }
 

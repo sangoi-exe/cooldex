@@ -1041,7 +1041,9 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     assert!(!app.chat_widget.has_active_modal());
     assert!(app.chat_widget.has_pending_protected_request());
 
-    // A remote resolution can advance a question without an activation key.
+    // The startup queues can be empty even while a remote resolution advances
+    // a question. Only an input admitted by the replacement can end protection.
+    app.startup_protected_input_boundary = true;
     // Both questions share an item; the RPC IDs differ only in type.
     for request_id in [
         AppServerRequestId::Integer(4),
@@ -1066,27 +1068,63 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
             request_id: AppServerRequestId::Integer(4),
         },
     );
-    app.handle_tui_event(&mut tui, &mut app_server, enter())
-        .await?;
+    app.dispatch_tui_event(
+        &mut tui,
+        &mut app_server,
+        enter(),
+        /*startup_ready*/ true,
+    )
+    .await?;
+    app.dispatch_tui_event(
+        &mut tui,
+        &mut app_server,
+        TuiEvent::Paste("stale".into()),
+        /*startup_ready*/ true,
+    )
+    .await?;
+    assert!(app.startup_protected_input_boundary);
     assert!(app.chat_widget.has_active_modal());
     crossterm::event::buffer_input(b"\x1b]10;")?;
-    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
-        .await?;
+    app.dispatch_tui_event(
+        &mut tui,
+        &mut app_server,
+        TuiEvent::Draw,
+        /*startup_ready*/ true,
+    )
+    .await?;
+    assert!(app.startup_pending_protected_request);
     crossterm::event::buffer_input(b"1\x1b\\\r")?;
     app.handle_tui_event(&mut tui, &mut app_server, enter())
         .await?;
+    assert!(app.startup_protected_input_boundary);
+    assert!(!app.startup_pending_protected_request);
     assert!(!crossterm::event::poll(std::time::Duration::ZERO)?);
     let repeat =
         KeyEvent::new_with_kind(KeyCode::Char('1'), KeyModifiers::NONE, KeyEventKind::Repeat);
-    app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Key(repeat))
-        .await?;
+    app.dispatch_tui_event(
+        &mut tui,
+        &mut app_server,
+        TuiEvent::Key(repeat),
+        /*startup_ready*/ true,
+    )
+    .await?;
+    assert!(app.startup_protected_input_boundary);
     assert!(
         app.chat_widget.has_active_modal(),
         "held digit answered a remotely advanced question"
     );
-    app.handle_tui_event(&mut tui, &mut app_server, enter())
-        .await?;
-    assert!(!app.chat_widget.has_active_modal());
+    app.dispatch_tui_event(
+        &mut tui,
+        &mut app_server,
+        enter(),
+        /*startup_ready*/ true,
+    )
+    .await?;
+    assert!(!app.startup_protected_input_boundary);
+    assert!(
+        app.chat_widget.has_active_modal(),
+        "the due approval must replace the question without exposing the composer"
+    );
     assert!(
         std::iter::from_fn(|| app_event_rx.try_recv().ok()).any(|event| matches!(
             event,
@@ -1097,7 +1135,8 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
         ))
     );
 
-    // The approval is now due. Even a redraw before the pending Enter must drain it.
+    // The terminal reports both a held Enter and a second press as Press. Even
+    // after the buffered Enter is gone, the immediate repeat cannot approve.
     crossterm::event::buffer_input(b"\r")?;
     app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
         .await?;
@@ -1106,6 +1145,22 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     assert!(app.chat_widget.has_active_modal());
     app.handle_tui_event(&mut tui, &mut app_server, enter())
         .await?;
+    assert!(app.chat_widget.has_active_modal());
+    while let Ok(event) = app_event_rx.try_recv() {
+        assert!(!matches!(
+            event,
+            AppEvent::SubmitThreadOp {
+                op: Op::ExecApproval { .. },
+                ..
+            }
+        ));
+    }
+    app.handle_tui_event(
+        &mut tui,
+        &mut app_server,
+        TuiEvent::Key(KeyCode::Char('y').into()),
+    )
+    .await?;
     assert!(!app.chat_widget.has_active_modal());
     assert!(std::iter::from_fn(|| app_event_rx.try_recv().ok()).any(|event| matches!(event,
         AppEvent::SubmitThreadOp {

@@ -12,6 +12,20 @@ use crate::test_support::boxed_future;
 use codex_models_manager::test_support::construct_model_info_offline_for_tests;
 use codex_models_manager::test_support::get_model_offline_for_tests;
 
+impl App {
+    /// Direct event fixtures have no startup queues to release. Startup scenarios pass
+    /// their actual eligibility to the dispatcher.
+    pub(crate) async fn handle_tui_event(
+        &mut self,
+        tui: &mut tui::Tui,
+        app_server: &mut AppServerSession,
+        event: TuiEvent,
+    ) -> Result<AppRunControl> {
+        self.dispatch_tui_event(tui, app_server, event, /*startup_ready*/ false)
+            .await
+    }
+}
+
 pub(super) fn enable_side_retention(app: &mut App) -> Result<()> {
     app.config.features.enable(Feature::TuiWorkspace)?;
     app.local_settings.transcript_mode = crate::transcript_mode::TranscriptMode::Owned;

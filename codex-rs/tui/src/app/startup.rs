@@ -216,7 +216,7 @@ impl App {
     /// Keep a visible modal closed to input if the terminal has not settled yet. The next input
     /// event retries the drain instead of acting on the modal; server events can continue meanwhile.
     pub(super) fn discard_startup_modal_input(&mut self, tui: &mut tui::Tui) -> Result<()> {
-        // A replacement prompt owns its own paint and retry boundary. Never drain twice for one frame.
+        // Merge-safety anchor: the replacement owns its paint and retry boundary. Do not drain twice for one frame.
         if let Some(handoff) = self.chat_widget.prompt_handoff()
             && !matches!(handoff, PromptHandoff::Ready)
         {
@@ -1635,11 +1635,8 @@ See the Codex keymap documentation for supported actions and examples."
                         && (!app.side_retention_enabled(tui) || app_event_rx.is_empty())
                         && (app.reconnect.offline || !block_terminal_input_for_pending_startup_events) => {
                         if let Some(event) = event {
-                            if (matches!(
-                                &event,
-                                TuiEvent::Key(key)
-                                    if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
-                            ) || matches!(&event, TuiEvent::Paste(_)))
+                            // Merge-safety anchor: empty startup queues alone do not make a buffered key fresh.
+                            let startup_ready = app.startup_protected_input_boundary
                                 && !app.reconnect.offline
                                 && pending_startup_draft.is_none()
                                 && !waiting_for_initial_session_configured
@@ -1651,14 +1648,11 @@ See the Codex keymap documentation for supported actions and examples."
                                     .is_none_or(tokio::sync::mpsc::Receiver::is_empty)
                                 && !app.pending_primary_events.iter().any(|event| {
                                     matches!(event, ThreadBufferedEvent::Request(_))
-                                })
-                            {
-                                app.startup_protected_input_boundary = false;
-                            }
-                            match app.handle_tui_event(tui, backends.session_at_mut(displayed_session), event).await {
+                                });
+                            match app.dispatch_tui_event(tui, backends.session_at_mut(displayed_session), event, startup_ready).await {
                                 Ok(control) => control,
                                 Err(err) if app.recover_transport_error(&err) => AppRunControl::Continue,
-                            Err(err) => break Err(err),
+                                Err(err) => break Err(err),
                             }
                         } else {
                             tracing::warn!("terminal input stream closed; shutting down active thread");

@@ -843,12 +843,16 @@ impl App {
         }
     }
 
-    pub(crate) async fn handle_tui_event(
+    async fn dispatch_tui_event(
         &mut self,
         tui: &mut tui::Tui,
         app_server: &mut AppServerSession,
         event: TuiEvent,
+        startup_ready: bool,
     ) -> Result<AppRunControl> {
+        let can_end_startup = startup_ready
+            && (matches!(&event, TuiEvent::Key(key) if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat))
+                || matches!(&event, TuiEvent::Paste(_)));
         self.transcript_view
             .sync_patch_approval(self.chat_widget.current_patch_approval());
         tui.link_hover.observe(&event);
@@ -869,6 +873,11 @@ impl App {
         {
             self.discard_startup_modal_input(tui)?;
             return Ok(AppRunControl::Continue);
+        }
+        // Merge-safety anchor: buffered input, drain retries and held keys are not fresh
+        // startup input. Retire the boundary only after both quarantines admit the event.
+        if can_end_startup {
+            self.startup_protected_input_boundary = false;
         }
         if matches!(&event, TuiEvent::Key(key) if key.kind != KeyEventKind::Release)
             || matches!(&event, TuiEvent::Paste(text) if !text.is_empty())
@@ -1330,13 +1339,20 @@ impl App {
         };
         match tui.discard_pending_input_before_interactive_screen() {
             Ok(()) => {
-                handoff.drained(activation);
+                handoff.drained(
+                    activation,
+                    self.enhanced_keys_supported,
+                    crate::tui::reports_key_releases(),
+                );
                 if self.startup_protected_input_boundary {
                     self.startup_pending_protected_request = false;
                 }
             }
             Err(err) if err.kind() == std::io::ErrorKind::TimedOut => {
                 *handoff = PromptHandoff::RetryOnInput(activation);
+                if self.startup_protected_input_boundary {
+                    self.startup_pending_protected_request = true;
+                }
             }
             Err(err) => return Err(err.into()),
         }
