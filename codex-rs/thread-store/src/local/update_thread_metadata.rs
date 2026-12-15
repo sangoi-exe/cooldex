@@ -1467,7 +1467,10 @@ mod tests {
             })
             .await
             .expect("read thread after memory mode update");
-        assert_eq!(thread.git_info, Some(git_info));
+        let reconciled = thread.git_info.expect("Git metadata after reconciliation");
+        assert_eq!(reconciled.commit_hash, git_info.commit_hash);
+        assert_eq!(reconciled.branch, git_info.branch);
+        assert_eq!(reconciled.repository_url, git_info.repository_url);
     }
 
     #[tokio::test]
