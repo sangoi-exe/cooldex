@@ -133,7 +133,7 @@ pub(super) async fn compaction_snapshot(
     }
     let pool = store.thread_history_db().await?;
     let columns = sqlx::query_as::<_, ProjectionColumns>(
-        "SELECT next_rollout_byte_offset, next_rollout_ordinal, latest_compaction_ordinal, latest_compaction_end_byte_offset, compaction_checked_through_byte_offset, compaction_next_ordinal FROM thread_history_projection_state WHERE thread_id = ?",
+        "SELECT next_rollout_byte_offset, next_rollout_ordinal, latest_compaction_ordinal, latest_compaction_end_byte_offset, compaction_checked_through_byte_offset, compaction_next_ordinal FROM thread_history_projection_state WHERE thread_id = ? AND next_rollout_byte_offset != 0",
     )
     .bind(thread_id.to_string())
     .fetch_optional(pool)
@@ -239,7 +239,7 @@ pub(super) async fn projection_state(
         r#"
 SELECT next_rollout_byte_offset, next_rollout_ordinal
 FROM thread_history_projection_state
-WHERE thread_id = ?
+WHERE thread_id = ? AND next_rollout_byte_offset != 0
         "#,
     )
     .bind(thread_id.to_string())
@@ -298,6 +298,14 @@ WHERE thread_id = ?
         .await
         .map_err(thread_history_error)?;
     let initial_ordinal = sqlite_integer(initial_ordinal, "rollout ordinal")?;
+    // Merge-safety anchor: migration invalidates progress, not ownership. Replace stale rows with the first batch at the source's inherited ordinal in this same transaction.
+    let projection_state = match projection_state {
+        Some((0, ..)) => {
+            clear_projection_rows(&mut transaction, &thread_id).await?;
+            None
+        }
+        state => state,
+    };
     let (expected_offset, mut next_ordinal, mut proof) = match projection_state {
         Some((offset, ordinal, compact_ordinal, compact_end, checked, next)) => (
             offset,
@@ -541,19 +549,7 @@ pub(super) async fn delete_thread(
         .await
         .map_err(thread_history_delete_error)?;
     let thread_id = thread_id.to_string();
-    sqlx::query("DELETE FROM thread_items WHERE thread_id = ?")
-        .bind(thread_id.as_str())
-        .execute(&mut *transaction)
-        .await
-        .map_err(thread_history_delete_error)?;
-    sqlx::query("DELETE FROM thread_realtime_items WHERE thread_id = ?")
-        .bind(thread_id.as_str())
-        .execute(&mut *transaction)
-        .await
-        .map_err(thread_history_delete_error)?;
-    sqlx::query("DELETE FROM thread_turns WHERE thread_id = ?")
-        .bind(thread_id.as_str())
-        .execute(&mut *transaction)
+    clear_projection_rows(&mut transaction, &thread_id)
         .await
         .map_err(thread_history_delete_error)?;
     sqlx::query("DELETE FROM thread_history_projection_state WHERE thread_id = ?")
@@ -565,6 +561,23 @@ pub(super) async fn delete_thread(
         .commit()
         .await
         .map_err(thread_history_delete_error)
+}
+
+async fn clear_projection_rows(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
+    thread_id: &str,
+) -> Result<(), sqlx::Error> {
+    for query in [
+        "DELETE FROM thread_items WHERE thread_id = ?",
+        "DELETE FROM thread_realtime_items WHERE thread_id = ?",
+        "DELETE FROM thread_turns WHERE thread_id = ?",
+    ] {
+        sqlx::query(query)
+            .bind(thread_id)
+            .execute(&mut **transaction)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn apply_change_set(

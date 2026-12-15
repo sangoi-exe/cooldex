@@ -2112,6 +2112,55 @@ async fn referenced_paginated_rollout_projects_inherited_ordinal_range() {
     .await
     .expect("read child projection ordinal");
     assert_eq!((turn_ordinal, next_ordinal), (5, 8));
+
+    // Merge-safety anchor: the first page after cursor invalidation rebuilds only the requested branch, starting at its inherited ordinal.
+    let child_path = store.live_rollout_path(child_id).await.expect("child path");
+    register_paginated_thread(&store, child_id, &child_path).await;
+    for query in [
+        "UPDATE thread_history_projection_state SET next_rollout_byte_offset = 0, next_rollout_ordinal = 0, compaction_checked_through_byte_offset = NULL, compaction_next_ordinal = NULL WHERE thread_id = ?",
+        "UPDATE thread_turns SET turn_id = 'stale' WHERE thread_id = ?",
+        "INSERT INTO thread_items (thread_id, turn_id, item_id, rollout_ordinal, created_at_ms, item_type, item_json) VALUES (?, 'stale', 'stale', 6, 0, 'commandExecution', '{}')",
+        "INSERT INTO thread_realtime_items (thread_id, item_id, rollout_ordinal, created_at_ms, item_type, item_json) VALUES (?, 'stale', 6, 0, 'realtime_session_started', '{}')",
+    ] {
+        sqlx::query(query)
+            .bind(child_id.to_string())
+            .execute(&pool)
+            .await
+            .expect("simulate invalidated child rows");
+    }
+    assert!(
+        super::super::thread_history::compaction_snapshot(&store, child_id)
+            .await
+            .expect("invalidated checkpoint")
+            .is_none()
+    );
+    let page = store
+        .list_turns(ListTurnsParams {
+            thread_id: child_id,
+            include_archived: false,
+            cursor: None,
+            history_window: None,
+            page_size: 10,
+            sort_direction: SortDirection::Asc,
+            items_view: StoredTurnItemsView::NotLoaded,
+        })
+        .await
+        .expect("rebuild invalidated branch");
+    assert_eq!(
+        page.turns
+            .iter()
+            .map(|turn| turn.turn_id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["source-turn", "child-turn"]
+    );
+    assert_eq!(projection_state(&pool, child_id).await.1, 8);
+    let stale = sqlx::query_scalar::<_, i64>(
+        "SELECT (SELECT COUNT(*) FROM thread_items WHERE item_id = 'stale') + (SELECT COUNT(*) FROM thread_realtime_items WHERE item_id = 'stale')",
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("stale items");
+    assert_eq!(stale, 0);
 }
 
 #[tokio::test]

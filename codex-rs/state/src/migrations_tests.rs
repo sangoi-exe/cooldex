@@ -588,12 +588,12 @@ async fn realtime_items_preserve_older_thread_history_writers() {
         let _ = std::fs::remove_dir_all(sqlite_home);
     });
     let sqlite = crate::SqliteConfig::new_for_testing(sqlite_home.as_path().abs());
-    let older_migrator = Migrator {
+    let history_before = |version| Migrator {
         migrations: Cow::Owned(
             THREAD_HISTORY_MIGRATOR
                 .migrations
                 .iter()
-                .filter(|migration| migration.version < 5)
+                .filter(|migration| migration.version < version)
                 .cloned()
                 .collect(),
         ),
@@ -603,6 +603,7 @@ async fn realtime_items_preserve_older_thread_history_writers() {
         create_schemas: THREAD_HISTORY_MIGRATOR.create_schemas.clone(),
         no_tx: THREAD_HISTORY_MIGRATOR.no_tx,
     };
+    let older_migrator = history_before(5);
     let pool = sqlite
         .open_thread_history_db(&older_migrator, /*telemetry_override*/ None)
         .await
@@ -623,7 +624,7 @@ async fn realtime_items_preserve_older_thread_history_writers() {
         .await
         .expect("insert an existing projection checkpoint");
 
-    THREAD_HISTORY_MIGRATOR
+    history_before(11)
         .run(&pool)
         .await
         .expect("realtime item migration should apply");
@@ -648,6 +649,30 @@ async fn realtime_items_preserve_older_thread_history_writers() {
     .await
     .expect("existing projection checkpoint survives migration");
     assert_eq!(checkpoint, (42, 3));
+
+    // Merge-safety anchor: invalidating inline history preserves the source owner, not its progress or checkpoint evidence.
+    sqlx::query(
+        "UPDATE thread_history_projection_state SET owner_thread_id = 'owner', latest_compaction_ordinal = 1, latest_compaction_end_byte_offset = 20, compaction_checked_through_byte_offset = 42, compaction_next_ordinal = 3",
+    )
+    .execute(&pool)
+    .await
+    .expect("record projection owner and certificate");
+    THREAD_HISTORY_MIGRATOR
+        .run(&pool)
+        .await
+        .expect("invalidate inline history");
+    let reset = sqlx::query_scalar::<_, String>(
+        r#"
+SELECT owner_thread_id FROM thread_history_projection_state
+WHERE thread_id = 'thread-1' AND next_rollout_byte_offset = 0 AND next_rollout_ordinal = 0
+  AND latest_compaction_ordinal IS NULL AND latest_compaction_end_byte_offset IS NULL
+  AND compaction_checked_through_byte_offset IS NULL AND compaction_next_ordinal IS NULL
+        "#,
+    )
+    .fetch_one(&pool)
+    .await
+    .expect("progress and proof are invalidated");
+    assert_eq!(reset, "owner");
 
     let older_pool = sqlite
         .open_thread_history_db(&older_migrator, /*telemetry_override*/ None)
