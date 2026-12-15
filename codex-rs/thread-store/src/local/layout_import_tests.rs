@@ -4,11 +4,12 @@ use std::path::Path;
 use std::path::PathBuf;
 
 use codex_protocol::ThreadId;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::ThreadHistoryMode;
 use codex_protocol::protocol::ThreadMemoryMode;
-use codex_protocol::protocol::UserMessageEvent;
 use codex_rollout::RolloutItem;
 use codex_rollout::RolloutLine;
 use pretty_assertions::assert_eq;
@@ -171,12 +172,20 @@ async fn first_resume_moves_owned_edits_and_appends_only_to_the_new_tail() -> Te
     f.store
         .append_items(AppendThreadItemsParams {
             thread_id: owner,
-            items: vec![RolloutItem::EventMsg(EventMsg::UserMessage(
-                UserMessageEvent {
-                    message: "new tail only".into(),
-                    ..Default::default()
-                },
-            ))],
+            items: vec![RolloutItem::ResponseItem(
+                ResponseItem::Message {
+                    status: None,
+                    encrypted_content: None,
+                    id: None,
+                    role: "user".to_string(),
+                    content: vec![ContentItem::InputText {
+                        text: "new tail only".to_string(),
+                    }],
+                    phase: None,
+                    internal_chat_message_metadata_passthrough: None,
+                }
+                .into(),
+            )],
         })
         .await?;
     f.store.shutdown_thread(owner).await?;
