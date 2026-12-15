@@ -1033,15 +1033,7 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
         return Ok(());
     }
 
-    let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
-    app.startup_protected_input_boundary = true;
-    let thread_id = ThreadId::new();
-    app.enqueue_primary_thread_session(
-        test_thread_session(thread_id, test_path_buf("/tmp/project")),
-        Vec::new(),
-    )
-    .await?;
-    while app_event_rx.try_recv().is_ok() {}
+    let (app, app_event_rx, _op_rx) = make_test_app_with_channels().await;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut app_server =
         crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
@@ -1068,6 +1060,14 @@ async fn check_startup_and_reconnect_input(
     mut tui: crate::tui::Tui,
     mut app_server: AppServerSession,
 ) -> Result<()> {
+    app.startup_protected_input_boundary = true;
+    let thread_id = ThreadId::new();
+    app.enqueue_primary_thread_session(
+        test_thread_session(thread_id, test_path_buf("/tmp/project")),
+        Vec::new(),
+    )
+    .await?;
+    while app_event_rx.try_recv().is_ok() {}
     boxed_future!(check_last_question_expiring_before_drain_retry(
         &mut tui,
         &mut app_server
