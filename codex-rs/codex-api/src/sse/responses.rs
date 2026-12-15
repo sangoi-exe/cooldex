@@ -1,10 +1,10 @@
+use super::responses_error::parse_error_event;
 use super::responses_error::parse_failed_response;
 use crate::common::ResponseEvent;
 use crate::common::ResponseStream;
 use crate::common::SafetyBuffering;
 use crate::common::SafetyBufferingTreatment;
 use crate::error::ApiError;
-use crate::error::parse_terminal_provider_error;
 use crate::guardian_assessment::parse_guardian_assessment;
 use crate::rate_limits::parse_all_rate_limits;
 use crate::safety_buffering::treatment_from_headers;
@@ -377,9 +377,7 @@ pub fn process_responses_event(
 ) -> std::result::Result<Option<ResponseEvent>, ResponsesEventError> {
     match event.kind.as_str() {
         "error" => {
-            if let Some(error) =
-                parse_terminal_provider_error(event.error.as_ref(), /*status*/ None)
-            {
+            if let Some(error) = parse_error_event(event.error.as_ref(), event.headers.as_ref()) {
                 return Err(ResponsesEventError::Api(error));
             }
         }
@@ -589,7 +587,6 @@ async fn process_sse_with_treatment(
     safety_buffering_treatment: SafetyBufferingTreatment,
 ) {
     let mut stream = stream.eventsource();
-    let mut response_error: Option<ApiError> = None;
     let mut last_server_model: Option<String> = None;
 
     loop {
@@ -616,9 +613,7 @@ async fn process_sse_with_treatment(
                 return;
             }
             Ok(None) => {
-                let error = response_error.unwrap_or(ApiError::Stream(
-                    "stream closed before response.completed".into(),
-                ));
+                let error = ApiError::Stream("stream closed before response.completed".into());
                 let _ = tx_event.send(Err(error)).await;
                 return;
             }
@@ -678,15 +673,8 @@ async fn process_sse_with_treatment(
             }
             Ok(None) => {}
             Err(error) => {
-                let error = error.into_api_error();
-                if matches!(
-                    error,
-                    ApiError::FlexUnavailable | ApiError::ResponseIncomplete(_)
-                ) {
-                    let _ = tx_event.send(Err(error)).await;
-                    return;
-                }
-                response_error = Some(error);
+                let _ = tx_event.send(Err(error.into_api_error())).await;
+                return;
             }
         };
     }
@@ -1200,6 +1188,7 @@ mod tests {
             json!({"type": "response.failed", "response": {"error": null}}),
             json!({"type": "response.failed", "response": {"error": {"code": 42}}}),
             json!({"type": "response.failed", "response": {"error": {"code": "server_is_overloaded", "plan_type": 42}}}),
+            json!({"type": "response.failed", "response": {"error": {"code": "invalid_prompt", "plan_type": 42}}}),
         ] {
             let sse = format!("event: response.failed\ndata: {event}\n\n");
             let events = collect_events(&[sse.as_bytes()]).await;

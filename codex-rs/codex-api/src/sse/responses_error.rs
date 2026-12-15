@@ -23,17 +23,63 @@ struct Error {
     misalignment: Option<Value>,
 }
 
+fn retry_after_header(headers: Option<&Value>) -> Option<RetryAfter> {
+    headers
+        .and_then(Value::as_object)
+        .and_then(|headers| RetryAfter::from_headers(&json_headers_to_http_headers(headers)))
+}
+
+pub(super) fn parse_error_event(
+    error: Option<&Value>,
+    headers: Option<&Value>,
+) -> Option<ApiError> {
+    if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
+        return Some(error);
+    }
+    let error = error.filter(|error| error.is_object())?;
+    let detail = Error::deserialize(error).ok()?;
+    let retry_after =
+        retry_after_header(error.get("headers")).or_else(|| retry_after_header(headers));
+    parse_statusless_error(&detail, retry_after)
+}
+
+// Merge-safety anchor: classify these codes only after failed-response field validation, unlike Flex and audio errors.
+fn parse_statusless_error(error: &Error, retry_after: Option<RetryAfter>) -> Option<ApiError> {
+    Some(match error.code.as_deref()? {
+        "insufficient_quota" | "credit_balance_exhausted" => ApiError::QuotaExceeded,
+        "usage_not_included" => ApiError::UsageNotIncluded,
+        "misalignment_policy_violation" => ApiError::MisalignmentPolicyViolation {
+            message: error
+                .message
+                .as_deref()
+                .filter(|message| !message.trim().is_empty())
+                .unwrap_or("This request was blocked due to a misalignment policy violation.")
+                .to_owned(),
+            misalignment: error
+                .misalignment
+                .as_ref()
+                .and_then(|details| MisalignmentErrorDetails::deserialize(details).ok()),
+        },
+        "invalid_prompt" => ApiError::InvalidPrompt {
+            message: error
+                .message
+                .as_deref()
+                .unwrap_or("Invalid request.")
+                .to_owned(),
+        },
+        "policy_capacity_unavailable" => ApiError::PolicyCapacityUnavailable { retry_after },
+        "server_is_overloaded" => ApiError::ServerOverloaded { retry_after },
+        _ => return None,
+    })
+}
+
 pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
     let error = response.as_ref().and_then(|response| response.get("error"));
-    let retry_after_header = error
-        .and_then(|error| error.get("headers"))
-        .and_then(Value::as_object)
-        .and_then(|headers| RetryAfter::from_headers(&json_headers_to_http_headers(headers)));
+    let retry_after_header = retry_after_header(error.and_then(|error| error.get("headers")));
     if let Some(error) = parse_terminal_provider_error(error, /*status*/ None) {
         return error;
     }
-    let Some(error) = error.and_then(|error| serde_json::from_value::<Error>(error.clone()).ok())
-    else {
+    let Some(error) = error.and_then(|error| Error::deserialize(error).ok()) else {
         let message = "response.failed event received".to_string();
         return match retry_after_header {
             Some(_) => ApiError::Retryable {
@@ -44,15 +90,14 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
         };
     };
 
+    if let Some(error) = parse_statusless_error(&error, retry_after_header) {
+        return error;
+    }
     match error.code.as_deref() {
         Some("context_length_exceeded") => ApiError::ContextWindowExceeded,
-        Some(
-            "insufficient_quota"
-            | "credit_balance_exhausted"
-            | "organization_spend_limit_exceeded"
-            | "project_spend_limit_exceeded",
-        ) => ApiError::QuotaExceeded,
-        Some("usage_not_included") => ApiError::UsageNotIncluded,
+        Some("organization_spend_limit_exceeded" | "project_spend_limit_exceeded") => {
+            ApiError::QuotaExceeded
+        }
         Some("cyber_policy") => ApiError::CyberPolicy {
             message: cyber_policy_message(error.message),
         },
@@ -65,31 +110,6 @@ pub(super) fn parse_failed_response(response: Option<Value>) -> ApiError {
                 });
             ApiError::BioPolicy { message }
         }
-        Some("misalignment_policy_violation") => {
-            let message = error
-                .message
-                .filter(|message| !message.trim().is_empty())
-                .unwrap_or_else(|| {
-                    "This request was blocked due to a misalignment policy violation.".to_string()
-                });
-            ApiError::MisalignmentPolicyViolation {
-                message,
-                misalignment: error.misalignment.and_then(|details| {
-                    serde_json::from_value::<MisalignmentErrorDetails>(details).ok()
-                }),
-            }
-        }
-        Some("invalid_prompt") => ApiError::InvalidPrompt {
-            message: error
-                .message
-                .unwrap_or_else(|| "Invalid request.".to_string()),
-        },
-        Some("policy_capacity_unavailable") => ApiError::PolicyCapacityUnavailable {
-            retry_after: retry_after_header,
-        },
-        Some("server_is_overloaded") => ApiError::ServerOverloaded {
-            retry_after: retry_after_header,
-        },
         Some("rate_limit_exceeded" | "slow_down") => {
             let retry_after = retry_after_header
                 .or_else(|| try_parse_retry_delay(&error).and_then(RetryAfter::from_delay));

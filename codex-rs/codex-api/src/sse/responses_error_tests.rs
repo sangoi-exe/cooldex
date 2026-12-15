@@ -4,6 +4,7 @@ use super::process_responses_event;
 use super::spawn_response_stream;
 use crate::api_bridge::map_api_error;
 use crate::common::ResponseEvent;
+use crate::error::ApiError;
 use bytes::Bytes;
 use codex_client::StreamResponse;
 use codex_http_client::RetryAfter;
@@ -107,6 +108,113 @@ async fn policy_capacity_classification_preserves_overload_retry_behavior() {
     }
 }
 
+async fn immediate_stream_error(data: String) -> ApiError {
+    let start = tokio::time::Instant::now();
+    let bytes = stream::iter([Ok(Bytes::from(data))]).chain(stream::pending());
+    let mut stream = spawn_response_stream(
+        StreamResponse {
+            status: StatusCode::OK,
+            headers: HeaderMap::new(),
+            bytes: Box::pin(bytes),
+        },
+        Duration::from_secs(60),
+        /*telemetry*/ None,
+        /*turn_state*/ None,
+    );
+    let error = loop {
+        match stream.next().await {
+            Some(Ok(ResponseEvent::RateLimits(_))) => {}
+            Some(Err(error)) => break error,
+            event => panic!("expected a stream error, got {event:?}"),
+        }
+    };
+    assert!(stream.next().await.is_none());
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    error
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_response_preempts_later_completion_and_idle_timeout() {
+    let failure = json!({"type": "response.failed", "response": {"error": {
+        "code": "rate_limit_exceeded", "headers": {"retry-after": "7"}
+    }}});
+    let completed = json!({"type": "response.completed", "response": {"id": "later"}});
+    for tail in [String::new(), format!("data: {completed}\n\n")] {
+        let error = immediate_stream_error(format!("data: {failure}\n\n{tail}")).await;
+        let ApiError::RateLimitExceeded { retry_after, .. } = error else {
+            panic!("expected rate limit, got {error:?}");
+        };
+        assert_eq!(retry_after, RetryAfter::from_delay(Duration::from_secs(7)));
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn statusless_capacity_errors_prefer_valid_nested_advice() {
+    for (code, expected, nested, outer, seconds) in [
+        (
+            "server_is_overloaded",
+            CodexErrorInfo::ServerOverloaded,
+            Some("3"),
+            Some("5"),
+            Some(3),
+        ),
+        (
+            "policy_capacity_unavailable",
+            CodexErrorInfo::PolicyCapacityUnavailable,
+            Some("bad"),
+            Some("5"),
+            Some(5),
+        ),
+        (
+            "server_is_overloaded",
+            CodexErrorInfo::ServerOverloaded,
+            None,
+            None,
+            None,
+        ),
+        (
+            "policy_capacity_unavailable",
+            CodexErrorInfo::PolicyCapacityUnavailable,
+            None,
+            None,
+            None,
+        ),
+    ] {
+        let failure = json!({"type": "error", "headers": {"Retry-After": outer}, "error": {
+            "code": code, "headers": {"retry-after": nested}, "message": "Try again in 20 seconds."
+        }});
+        let error = map_api_error(immediate_stream_error(format!("data: {failure}\n\n")).await);
+        assert_eq!(error.to_codex_protocol_error(), expected);
+        assert_eq!(
+            error.retry_after(),
+            seconds
+                .map(Duration::from_secs)
+                .and_then(RetryAfter::from_delay)
+        );
+        // Merge-safety anchor: unadvised overload retains local backoff, unlike policy capacity.
+        let delay = error.retry_delay(/*retry_count*/ 1);
+        if seconds.is_none() && expected == CodexErrorInfo::ServerOverloaded {
+            assert!(delay.is_some());
+        } else {
+            assert_eq!(delay, seconds.map(Duration::from_secs));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn unknown_notifications_do_not_mask_statusless_terminal_errors() {
+    let unknown = json!({"type": "error", "error": {"code": "unknown_notification"}});
+    for code in ["credit_balance_exhausted", "usage_not_included"] {
+        let failure = json!({"type": "error", "error": {"code": code}});
+        let error = immediate_stream_error(format!("data: {unknown}\n\ndata: {failure}\n\n")).await;
+        assert!(matches!(
+            (code, error),
+            ("credit_balance_exhausted", ApiError::QuotaExceeded)
+                | ("usage_not_included", ApiError::UsageNotIncluded)
+        ));
+    }
+}
+
 /// Flex failures remain terminal even with retry headers and a later completed event.
 #[tokio::test(start_paused = true)]
 async fn flex_failure_with_retry_header_ends_stream_immediately() {
@@ -120,27 +228,9 @@ async fn flex_failure_with_retry_header_ends_stream_immediately() {
         json!({"type": "response.failed", "response": {"error": error}}),
     ] {
         let completed = json!({"type": "response.completed", "response": {"id": "later"}});
-        let bytes = stream::iter([Ok(Bytes::from(format!(
-            "data: {failure}\n\ndata: {completed}\n\n"
-        )))])
-        .chain(stream::pending());
-        let mut stream = spawn_response_stream(
-            StreamResponse {
-                status: StatusCode::OK,
-                headers: HeaderMap::new(),
-                bytes: Box::pin(bytes),
-            },
-            Duration::from_secs(60),
-            /*telemetry*/ None,
-            /*turn_state*/ None,
+        let error = map_api_error(
+            immediate_stream_error(format!("data: {failure}\n\ndata: {completed}\n\n")).await,
         );
-        let error = loop {
-            match stream.next().await {
-                Some(Ok(ResponseEvent::RateLimits(_))) => {}
-                Some(Err(error)) => break map_api_error(error),
-                event => panic!("expected a Flex error, got {event:?}"),
-            }
-        };
         assert_eq!(
             (
                 error.to_codex_protocol_error(),
@@ -148,7 +238,6 @@ async fn flex_failure_with_retry_header_ends_stream_immediately() {
             ),
             (CodexErrorInfo::FlexUnavailable, None)
         );
-        assert!(stream.next().await.is_none());
     }
 }
 

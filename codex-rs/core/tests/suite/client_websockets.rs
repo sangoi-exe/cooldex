@@ -43,6 +43,7 @@ use codex_protocol::models::ToolResultSources;
 use codex_protocol::openai_models::ModelInfo;
 use codex_protocol::openai_models::ModelServiceTier;
 use codex_protocol::openai_models::ReasoningEffort as ReasoningEffortConfig;
+use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::W3cTraceContext;
@@ -2679,22 +2680,37 @@ async fn responses_websocket_v2_after_error_uses_full_create_without_previous_re
     server.shutdown().await;
 }
 
+#[test_case::test_case(
+    json!({"type": "response.failed", "response": {"error": {"code": "invalid_prompt", "message": "synthetic websocket failure"}}}),
+    CodexErrorInfo::InvalidPrompt; "failed response"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "invalid_prompt"}}),
+    CodexErrorInfo::InvalidPrompt; "statusless invalid prompt"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "insufficient_quota"}}),
+    CodexErrorInfo::UsageLimitExceeded; "statusless quota"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "misalignment_policy_violation"}}),
+    CodexErrorInfo::MisalignmentPolicyViolation; "statusless misalignment"
+)]
+#[test_case::test_case(
+    json!({"type": "error", "error": {"code": "server_is_overloaded"}}),
+    CodexErrorInfo::ServerOverloaded; "statusless overload without advice"
+)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn responses_websocket_v2_surfaces_terminal_error_without_close_handshake() {
+async fn responses_websocket_v2_surfaces_terminal_error_without_close_handshake(
+    failure: serde_json::Value,
+    expected: CodexErrorInfo,
+) {
     skip_if_no_network!();
 
     let server = start_websocket_server_with_headers(vec![WebSocketConnectionConfig {
         requests: vec![
             vec![ev_response_created("resp-1"), ev_completed("resp-1")],
-            vec![json!({
-                "type": "response.failed",
-                "response": {
-                    "error": {
-                        "code": "invalid_prompt",
-                        "message": "synthetic websocket failure"
-                    }
-                }
-            })],
+            vec![failure],
         ],
         response_headers: Vec::new(),
         accept_delay: None,
@@ -2724,18 +2740,18 @@ async fn responses_websocket_v2_surfaces_terminal_error_without_close_handshake(
         .await
         .expect("websocket stream failed");
 
-    let saw_error = tokio::time::timeout(Duration::from_secs(2), async {
+    let error = tokio::time::timeout(Duration::from_secs(2), async {
         while let Some(event) = second_stream.next().await {
-            if event.is_err() {
-                return true;
+            if let Err(error) = event {
+                return error;
             }
         }
-        false
+        panic!("expected second websocket stream to error");
     })
     .await
     .expect("timed out waiting for terminal websocket error");
 
-    assert!(saw_error, "expected second websocket stream to error");
+    assert_eq!(error.to_codex_protocol_error(), expected);
 
     server.shutdown().await;
 }
