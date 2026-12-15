@@ -24,6 +24,7 @@ pub(in crate::keymap) fn register(keymap: &TuiKeymap, resolved: &mut RuntimeKeym
     );
     use KeymapContext::Chat;
     use KeymapContext::Global;
+    // Merge-safety anchor: side conversations switch threads; no implicit leader keys target Workspace panes.
     for (context, name, completion) in [
         (Global, "change_host", 'b'),
         (Global, "select_transcript", '['),

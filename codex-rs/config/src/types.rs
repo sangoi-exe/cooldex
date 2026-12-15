@@ -803,14 +803,14 @@ pub enum TuiPetAnchor {
     ScreenBottom,
 }
 
-/// When mouse selections are copied on release.
+/// When to copy mouse selections in the transcript overlay and resume preview on release.
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq, JsonSchema, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum CopyOnSelect {
     /// Use the terminal-specific default.
     #[default]
     Auto,
-    /// Copy every nonempty transcript, footer, or composer mouse selection on release.
+    /// Copy every nonempty mouse selection in either view on release.
     Always,
     /// Require an explicit copy action.
     Never,
@@ -959,24 +959,25 @@ pub struct Tui {
     #[schemars(schema_with = "crate::tui_mouse_scroll::schema")]
     pub mouse_scroll_speed: Option<f64>,
 
-    /// Copy selected transcript, footer, or composer text when the mouse button is released.
+    /// Copy mouse selections in the transcript overlay and resume preview on release.
+    /// The terminal handles selection in the inline conversation.
     /// Defaults to `auto`: enabled except in direct terminals known to forward their native
     /// copy shortcut (Ghostty 1.2+, Kitty on macOS, Windows Terminal, and VS Code on Windows).
     /// Unknown terminals, Ghostty without a recognized version, and tmux/Zellij default to copying.
     #[serde(default)]
     pub copy_on_select: CopyOnSelect,
 
-    /// Deselect read-only transcript or footer text after Copy on select confirms delivery.
-    /// Editable composer selections remain visible. Defaults to `false` and has no effect when
-    /// Copy on select is off.
+    /// Clear the mouse selection in the transcript overlay or resume preview after automatic copy succeeds.
+    /// Defaults to `false` and has no effect when Copy on select is off.
     #[serde(default)]
     pub copy_on_select_clear_selection: bool,
 
-    /// Controls whether the TUI uses the terminal's alternate screen buffer.
+    /// Controls the alternate screen for temporary overlays. The main conversation always runs inline.
+    /// `--no-alt-screen` overrides this setting.
     ///
-    /// - `auto` (default): Use alternate screen.
-    /// - `always`: Always use alternate screen.
-    /// - `never`: Never use alternate screen (inline mode only, preserves scrollback).
+    /// - `auto` (default): Use the alternate screen except in Terminal.app over SSH.
+    /// - `always`: Use the alternate screen.
+    /// - `never`: Keep overlays inline.
     #[serde(default)]
     pub alternate_screen: AltScreenMode,
 

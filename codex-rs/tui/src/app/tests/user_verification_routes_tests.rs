@@ -269,7 +269,6 @@ async fn inactive_thread_user_verification_preserves_foreground_stream() -> Resu
             AppEvent::InsertHistoryCell(cell) => app.insert_history_cell(&mut tui, cell),
             AppEvent::ConsolidateAgentMessage {
                 source,
-                copy_source,
                 cwd,
                 inline_visualization_context,
                 scrollback_reflow,
@@ -282,8 +281,7 @@ async fn inactive_thread_user_verification_preserves_foreground_stream() -> Resu
                         source,
                         &cwd,
                         inline_visualization_context,
-                    )
-                    .with_copy_source(copy_source),
+                    ),
                     scrollback_reflow,
                     deferred_history_cell,
                 )?;

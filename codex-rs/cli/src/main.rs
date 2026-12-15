@@ -341,7 +341,7 @@ struct AgentsCommand {
     #[arg(long = "cd", short = 'C', value_name = "DIR")]
     cwd: Option<PathBuf>,
 
-    /// Disable alternate screen mode.
+    /// Keep temporary overlays inline. The main conversation always runs inline.
     #[arg(long = "no-alt-screen", default_value_t = false)]
     no_alt_screen: bool,
 }

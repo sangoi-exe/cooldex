@@ -1589,6 +1589,103 @@ async fn preset_menu_consumes_cancel_and_new_preset_keys() -> Result<()> {
 }
 
 #[tokio::test]
+async fn activity_shortcuts_inspect_committed_details_and_return_to_the_draft() -> Result<()> {
+    use crate::app::test_support::buffer_text;
+    use crate::app::test_support::user_cell;
+    use crate::custom_terminal::test_support::last_rendered_buffer;
+    use crate::pager_overlay::Overlay;
+
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut app_server = start_config_write_test_app_server(&app).await?;
+    let mut activity = crate::exec_cell::new_active_exec_command(
+        "activity".into(),
+        vec!["echo visible\necho concealed".into()],
+        Vec::new(),
+        codex_app_server_protocol::CommandExecutionSource::Agent,
+        /*interaction_input*/ None,
+        /*animations_enabled*/ false,
+    );
+    assert!(activity.complete_call(
+        "activity",
+        crate::exec_cell::CommandOutput::new(/*exit_code*/ 0, String::new()),
+        std::time::Duration::ZERO,
+    ));
+    app.transcript_cells = vec![user_cell("previous prompt"), std::sync::Arc::new(activity)];
+    app.chat_widget.apply_external_edit("draft".to_string());
+
+    enum Entry {
+        Default,
+        Remapped,
+        Detailed,
+        Browsing,
+    }
+    for entry in [
+        Entry::Default,
+        Entry::Remapped,
+        Entry::Detailed,
+        Entry::Browsing,
+    ] {
+        if matches!(entry, Entry::Remapped) {
+            let config: TuiKeymap = toml::from_str(
+                "[global]\nfocus_activity = 'ctrl-x t'\n[list]\naccept = 'ctrl-x enter'",
+            )?;
+            app.keymap = RuntimeKeymap::from_config(&config).expect("valid activity chords");
+            app.chat_widget.apply_keymap_update(config, &app.keymap);
+        }
+        if matches!(entry, Entry::Detailed | Entry::Browsing) {
+            press(&mut app, &mut tui, &mut app_server, ctrl('t')).await?;
+            assert!(
+                matches!(&app.overlay, Some(Overlay::Transcript(overlay)) if overlay.is_detailed())
+            );
+        }
+        if matches!(entry, Entry::Browsing) {
+            press(&mut app, &mut tui, &mut app_server, KeyCode::Esc.into()).await?;
+        }
+        if matches!(entry, Entry::Default) {
+            press(&mut app, &mut tui, &mut app_server, KeyCode::F(4).into()).await?;
+        } else {
+            press(&mut app, &mut tui, &mut app_server, ctrl('x')).await?;
+            press(
+                &mut app,
+                &mut tui,
+                &mut app_server,
+                KeyCode::Char('t').into(),
+            )
+            .await?;
+        }
+        assert_eq!(
+            app.backtrack.overlay_preview_active,
+            matches!(entry, Entry::Browsing)
+        );
+        app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+            .await?;
+        let preview = buffer_text(last_rendered_buffer(&tui.terminal));
+        assert!(preview.contains("details · esc back"), "{preview}");
+        assert!(!preview.contains("concealed"), "{preview}");
+        if !matches!(entry, Entry::Default) {
+            press(&mut app, &mut tui, &mut app_server, ctrl('x')).await?;
+        }
+        press(&mut app, &mut tui, &mut app_server, KeyCode::Enter.into()).await?;
+        app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+            .await?;
+        let expanded = buffer_text(last_rendered_buffer(&tui.terminal));
+        assert!(expanded.contains("concealed"), "{expanded}");
+        press(
+            &mut app,
+            &mut tui,
+            &mut app_server,
+            KeyCode::Char('q').into(),
+        )
+        .await?;
+        assert!(app.overlay.is_none());
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+    }
+    app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn transcript_fixed_keys_take_precedence_over_pager_chord_prefixes() -> Result<()> {
     let (mut app, mut tui, mut app_server) = chord_app().await?;
     app.keymap = RuntimeKeymap::from_config(&serde_json::from_value(serde_json::json!({

@@ -171,10 +171,10 @@ pub(crate) fn copy_on_select(
     ];
     SelectionViewParams {
         title: Some("Copy on select".to_string()),
-        subtitle: Some(
-            "Copy transcript, footer, and composer selections on release; Auto follows terminal defaults"
-                .to_string(),
-        ),
+        subtitle: Some(format!(
+            "{}. Auto follows terminal defaults.",
+            super::COPY_ON_SELECT_DESCRIPTION
+        )),
         footer_hint: Some(picker_hint_line_for_keymap(keymap)),
         initial_selected_idx: modes.iter().position(|(_, mode)| *mode == current),
         allow_input_when_disconnected: true,

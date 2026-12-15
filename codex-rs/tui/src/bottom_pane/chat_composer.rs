@@ -6,8 +6,7 @@
 //! It edits [`TextArea`] and attachments, routes popup keys, makes completed slash commands atomic,
 //! and handles Enter/newlines. It shows Luna Reserve's yellow arrow and detects unbracketed paste
 //! bursts, especially on Windows. Paste timing uses Tokio's clock so asynchronous flush deadlines
-//! and input classification share a clock, including in paused-time tests. Copy shortcuts and right
-//! clicks preserve selected draft text.
+//! and input classification share a clock, including in paused-time tests.
 //! Local recall retains full draft metadata for composer submissions and accepted command-line
 //! initial prompts; transcript replay seeds earlier prompts separately.
 //! Pending WSL images preserve their original insertion target across disjoint edits and attachment relabeling, and block submission. A leading shell marker inserted into the draft at that target is deferred until cancellation; an image inserted before it keeps the marker literal. The separate Vim Normal `!` command still enters shell mode directly.

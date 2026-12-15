@@ -906,6 +906,88 @@ async fn check_last_question_expiring_before_drain_retry(
 }
 
 #[cfg(unix)]
+async fn check_side_return_with_buffered_input(
+    tui: &mut crate::tui::Tui,
+    server: &mut AppServerSession,
+) -> Result<()> {
+    for from_agent in [false, true] {
+        let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+        let parent = server.start_thread(&app.config).await?;
+        let parent_id = parent.session.thread_id;
+        app.enqueue_primary_thread_session(parent.session, parent.turns)
+            .await?;
+        let side_id = ThreadId::new();
+        app.side_threads
+            .insert(side_id, SideThreadState::new(parent_id));
+        app.thread_event_channels.insert(
+            side_id,
+            ThreadEventChannel::new_with_session(
+                /*capacity*/ 4,
+                test_thread_session(side_id, test_path_buf("/tmp/side")),
+                Vec::new(),
+            ),
+        );
+        app.select_agent_thread(tui, server, side_id).await?;
+        assert_eq!(app.active_thread_id, Some(side_id));
+        while let Ok(event) = events.try_recv() {
+            boxed_future!(app.handle_event(tui, server, event)).await?;
+        }
+
+        let owner = if from_agent {
+            ThreadId::new()
+        } else {
+            parent_id
+        };
+        let request = exec_approval_request(owner, "turn", "deferred", None);
+        assert!(
+            app.pending_app_server_requests
+                .note_server_request(&request)
+                .is_none()
+        );
+        app.enqueue_thread_request(owner, request).await?;
+        assert!(!app.chat_widget.has_active_view());
+        assert!(!app.startup_protected_input_boundary);
+        crossterm::event::buffer_input(b"\rya")?;
+        app.toggle_side_conversation(tui, server).await?;
+        assert_eq!(app.active_thread_id, Some(parent_id));
+        assert!(app.chat_widget.has_active_modal());
+        while app.pending_thread_switch_resets > 0 {
+            let event = events.try_recv()?;
+            assert!(!matches!(event, AppEvent::SubmitThreadOp { .. }));
+            boxed_future!(app.handle_event(tui, server, event)).await?;
+        }
+
+        // Exercise both input winning the race and a draw draining the entire queue.
+        if from_agent {
+            assert!(crossterm::event::poll(Duration::ZERO)?);
+            let crossterm::event::Event::Key(key) = crossterm::event::read()? else {
+                panic!("expected the buffered Enter");
+            };
+            app.handle_tui_event(tui, server, TuiEvent::Key(key))
+                .await?;
+        }
+        app.handle_tui_event(tui, server, TuiEvent::Draw).await?;
+        assert!(buffer_text(tui.terminal.previous_buffer()).contains("echo hello"));
+        assert!(!crossterm::event::poll(Duration::ZERO)?);
+        assert!(
+            !std::iter::from_fn(|| events.try_recv().ok())
+                .any(|event| matches!(event, AppEvent::SubmitThreadOp { .. }))
+        );
+
+        app.handle_tui_event(tui, server, TuiEvent::Key(KeyCode::Char('y').into()))
+            .await?;
+        assert!(!app.chat_widget.has_active_modal());
+        assert!(std::iter::from_fn(|| events.try_recv().ok()).any(|event| matches!(event,
+            AppEvent::SubmitThreadOp {
+                thread_id,
+                op: Op::ExecApproval { id, decision: codex_app_server_protocol::CommandExecutionApprovalDecision::Accept, .. },
+            } if thread_id == owner && id == "deferred"
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
 #[tokio::test]
 async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
     use std::os::fd::FromRawFd;
@@ -1273,6 +1355,12 @@ async fn unattended_modals_survive_unfinished_terminal_input() -> Result<()> {
             ..
         } if id == "delayed"
     )));
+
+    boxed_future!(check_side_return_with_buffered_input(
+        &mut tui,
+        &mut app_server
+    ))
+    .await?;
 
     // Overview can open before the first real input, and survives a server reconnect.
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;

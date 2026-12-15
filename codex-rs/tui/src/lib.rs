@@ -2447,13 +2447,8 @@ impl Drop for TerminalRestoreGuard {
     }
 }
 
-/// Determine whether to use the terminal's alternate screen buffer.
-///
-/// - If `--no-alt-screen` is explicitly passed, always disable alternate screen
-/// - Otherwise, respect the `tui.alternate_screen` config setting:
-///   - `always`: Use alternate screen
-///   - `never`: Inline mode only, preserves scrollback
-///   - `auto` (default): Use native scrollback for Terminal.app over SSH, otherwise alternate screen
+/// Decide whether temporary overlays use the alternate screen. The main conversation always runs inline.
+/// `--no-alt-screen` overrides `tui.alternate_screen`. Auto avoids the alternate screen in Terminal.app over SSH.
 fn determine_alt_screen_mode(
     no_alt_screen: bool,
     tui_alternate_screen: AltScreenMode,

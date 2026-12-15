@@ -1,4 +1,4 @@
-//! Read clipboard images and text on the TUI host. WSL image and text reads use the shared worker.
+//! Read clipboard images and keyboard fallback text on the TUI host.
 
 pub(crate) mod image_job;
 pub(crate) mod text;

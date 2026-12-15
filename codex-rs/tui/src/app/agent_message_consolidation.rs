@@ -42,10 +42,6 @@ impl App {
         // Walk backward to find the contiguous run of streaming AgentMessageCells that
         // belong to the just-finalized stream.
         let end = self.transcript_cells.len();
-        tracing::debug!(
-            "ConsolidateAgentMessage: transcript_cells.len()={end}, source_len={}",
-            source.copy_source().map_or(/*default*/ 0, str::len)
-        );
         let start = trailing_run_start::<history_cell::AgentMessageCell>(&self.transcript_cells);
         if start < end {
             tracing::debug!(

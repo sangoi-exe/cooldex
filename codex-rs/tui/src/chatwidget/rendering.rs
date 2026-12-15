@@ -312,13 +312,19 @@ impl ChatWidget {
     }
 
     /// Returns compact live-history lines using the current rich or raw presentation.
-    #[cfg(test)]
     pub(crate) fn active_cell_display_hyperlink_lines(
         &self,
         width: u16,
     ) -> Option<Vec<HyperlinkLine>> {
+        let mode = self.history_render_mode();
         self.active_cell_hyperlink_lines_with(width, |cell, width| {
-            cell.display_hyperlink_lines_for_mode(width, self.history_render_mode())
+            if cell.as_any().is::<history_cell::SessionInfoCell>() {
+                history_cell::fullscreen_session_lines(cell, width, /*detailed*/ false, mode)
+            } else if mode == HistoryRenderMode::Raw {
+                cell.display_hyperlink_lines_for_mode(width, mode)
+            } else {
+                cell.compact_hyperlink_lines(width)
+            }
         })
     }
 

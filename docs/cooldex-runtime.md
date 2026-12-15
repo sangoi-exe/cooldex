@@ -90,6 +90,8 @@ Results contain persisted assistant messages and visible reasoning, not syntheti
 
 The [main conversation](../codex-rs/tui/src/app.rs) always runs inline, with committed history in [native terminal scrollback](../codex-rs/tui/src/tui.rs). The [alternate-screen policy](../codex-rs/tui/src/lib.rs) controls temporary overlays independently: `--no-alt-screen` overrides `tui.alternate_screen`. The [transcript pager](../codex-rs/tui/src/app_backtrack.rs) has its [own viewport](../codex-rs/tui/src/pager_overlay.rs) and can request older pages within the [displayed history window](#fixed-displayed-history).
 
+The [Inspect activity shortcut](../codex-rs/tui/src/app/input.rs) opens the compact transcript overlay and focuses a committed activity. F4 is the default. A configured chord uses the same action. The [activity controls](../codex-rs/tui/src/transcript_view/disclosure.rs) use the current list bindings. Inspecting activity from the conversation does not start prompt editing. Closing the overlay returns to the draft.
+
 [`/side` and `/btw`](../codex-rs/tui/src/chatwidget/slash_dispatch.rs) use [ordinary thread navigation](../codex-rs/tui/src/app/side.rs) to enter a side conversation and return to its parent, without parking a companion pane. The terminal handles ordinary right-click paste. The TUI handles [keyboard and image paste](../codex-rs/tui/src/app/clipboard.rs).
 
 ### Fixed displayed history
@@ -149,6 +151,8 @@ MCP peers assign request IDs independently. When the [Streamable HTTP adapter](.
 The TUI matches a question or permission decision to its thread and RPC request ID, not to a tool item or its position in the turn. [Pending requests](../codex-rs/tui/src/app/app_server_requests.rs) retain the original connection. [Routing](../codex-rs/tui/src/app/thread_routing.rs) consumes stale decisions without sending them to another connection. The displayed thread gets a decision history entry only after its connection accepts the reply. A failure reports the owning thread without ending a running tool's display. [Replay](../codex-rs/tui/src/app/pending_interactive_replay.rs) tracks unanswered prompts separately. Remote resolution matches the original pair even before a replayed view has session metadata.
 
 Denying a permission or timing out a question leaves independent prompts pending. When a view closes, the [bottom pane](../codex-rs/tui/src/bottom_pane/mod.rs) identifies the exposed prompt or promotes an approval whose typing delay has elapsed before binding the closing key. The [TUI](../codex-rs/tui/src/app.rs) draws the recipient and discards buffered terminal input before accepting a decision. If an incomplete terminal sequence prevents the drain, the next input retries it without acting on the prompt. Idle redraws do not retry. The [incoming prompt](../codex-rs/tui/src/bottom_pane/bottom_pane_view.rs) ignores held repeats until a fresh press. Unless the terminal confirms support and event-type reporting is enabled, a bounded same-key guard starts after the drain. Discarded input cannot end startup protection. Tagged asynchronous answers and explicit interruption remain separate.
+
+When a thread switch exposes a pending approval or question, the [last transcript reset](../codex-rs/tui/src/app/event_dispatch.rs) arms the same input handoff before terminal polling resumes. This includes an agent's approval deferred during a side conversation. The reset does not rearm unrelated approvals that arrive later.
 
 ### Model requests, retry and remembered choice
 

@@ -46,7 +46,6 @@ pub(crate) use text::TextLayout;
 pub(crate) use bookmark::TranscriptBookmark;
 pub(crate) use input::JumpTarget;
 pub(crate) use input::ViewAction;
-pub(crate) use layout::ActivityTranscriptLines;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 enum EntryKey {

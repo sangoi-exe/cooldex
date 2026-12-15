@@ -53,6 +53,7 @@ const VOICE_TOGGLE_BLOCKED: u32 = 1 << 19;
 const TRANSCRIPT_ACTIONS: u32 = 1 << 20;
 const BACKEND_CYCLING: u32 = 1 << 21;
 const OPEN_AGENTS_DISABLED: u32 = 1 << 24;
+const ACTIVITY_DISABLED: u32 = 1 << 25;
 
 const TRANSCRIPT_BROWSING: u32 = 1 << 14;
 
@@ -76,7 +77,7 @@ impl KeymapContextSet {
         )
     }
 
-    /// Transcript overlays admit pager bindings plus the explicit selection and Find actions.
+    /// Transcript overlays admit pager bindings plus selection, Find and activity focus.
     pub(crate) const fn transcript() -> Self {
         Self(
             context_bit(KeymapContext::Pager)
@@ -101,6 +102,10 @@ impl KeymapContextSet {
     /// Leave configured shortcuts intact while excluding private-child dashboard navigation.
     pub(crate) const fn without_open_agents(self) -> Self {
         Self(self.0 | OPEN_AGENTS_DISABLED)
+    }
+
+    pub(crate) const fn without_activity(self) -> Self {
+        Self(self.0 | ACTIVITY_DISABLED)
     }
 
     /// Only function-key voice bindings extend beyond chat; other surfaces own editing keys.
@@ -151,6 +156,12 @@ impl KeymapContextSet {
 
     /// Whether this input path can dispatch the action, including focus-specific exclusions.
     pub(crate) fn contains_action(self, action: KeymapActionId) -> bool {
+        if self.0 & ACTIVITY_DISABLED != 0
+            && action.context == KeymapContext::Global
+            && action.action == "focus_activity"
+        {
+            return false;
+        }
         if action.context == KeymapContext::Global && action.action == "change_host" {
             return self.0 & BACKEND_CYCLING != 0;
         }
@@ -170,10 +181,10 @@ impl KeymapContextSet {
                 || action.action != "open_agents")
             && (self.0 & TRANSCRIPT_BROWSING == 0
                 || action.context != KeymapContext::Global
-                || matches!(action.action, "open_transcript" | "select_transcript"))
+                || matches!(action.action, "open_transcript" | "select_transcript" | "focus_activity"))
             && (self.0 & TRANSCRIPT_ACTIONS == 0
                 || action.context != KeymapContext::Global
-                || matches!(action.action, "find_transcript" | "select_transcript"))
+                || matches!(action.action, "find_transcript" | "select_transcript" | "focus_activity"))
             && (!self.is_warnings()
                 || action.context != KeymapContext::List
                 || action.action != "accept")
@@ -390,6 +401,9 @@ Reduce `tui.keymap.global.leader` alternatives or `leader ...` bindings."
             })
             .min_by_key(|binding| {
                 (
+                    !(contexts.contains(KeymapContext::List)
+                        && contexts.contains(KeymapContext::Pager)
+                        && binding.action.context == KeymapContext::List),
                     !(contexts.0 & TRANSCRIPT_ACTIONS != 0
                         && binding.action.context == KeymapContext::Pager),
                     contexts.is_warnings() && binding.action.context != KeymapContext::List,

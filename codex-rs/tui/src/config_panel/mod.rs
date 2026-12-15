@@ -197,6 +197,9 @@ impl ConfigSection {
     }
 }
 
+const COPY_ON_SELECT_DESCRIPTION: &str =
+    "Copy mouse selections on release in the transcript overlay and resume preview";
+
 struct ConfigSetting {
     section: ConfigSection,
     label: &'static str,
@@ -390,14 +393,14 @@ fn settings(tui: &Tui, status: ConfigPanelStatus) -> Vec<ConfigSetting> {
         ConfigSetting {
             section: ConfigSection::TextSelection,
             label: "Copy on select",
-            description: "Copy transcript, footer, and composer selections on release; Auto follows terminal defaults",
+            description: COPY_ON_SELECT_DESCRIPTION,
             keywords: "clipboard mouse selection automatic drag",
             value: ConfigEditor::CopyOnSelect.value(tui, status),
         },
         ConfigSetting {
             section: ConfigSection::TextSelection,
             label: "Deselect after copy",
-            description: "Remove read-only transcript and footer highlights after automatic copy succeeds",
+            description: "Clear mouse selections after a successful auto-copy in the transcript overlay or resume preview",
             keywords: "clipboard deselect clear highlight automatic mouse selection",
             value: ConfigSettingValue::DependentToggle {
                 setting: ConfigToggle::CopyOnSelectClearSelection,

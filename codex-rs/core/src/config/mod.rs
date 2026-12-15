@@ -849,20 +849,14 @@ pub struct Config {
     /// Mouse wheel speed multiplier for transcript scrolling; defaults to one row per event.
     pub tui_mouse_scroll_speed: Option<f64>,
 
-    /// Override the terminal default for copying transcript, footer, and composer selections.
+    /// When to copy mouse selections in the transcript overlay and resume preview on release.
     pub tui_copy_on_select: codex_config::types::CopyOnSelect,
 
-    /// Whether to deselect read-only transcript or footer text after confirmed automatic copy.
+    /// Clear the mouse selection in the transcript overlay or resume preview after automatic copy succeeds.
     pub tui_copy_on_select_clear_selection: bool,
 
-    /// Start the TUI in the specified collaboration mode (plan/default).
-
-    /// Controls whether the TUI uses the terminal's alternate screen buffer.
-    ///
-    /// This is the same `tui.alternate_screen` value from `config.toml`.
-    /// - `auto` (default): Use alternate screen.
-    /// - `always`: Always use alternate screen.
-    /// - `never`: Never use alternate screen (inline mode, preserves scrollback).
+    /// Alternate-screen policy for temporary overlays, overridden by `--no-alt-screen`.
+    /// The main conversation always runs inline.
     pub tui_alternate_screen: AltScreenMode,
     /// Ordered list of status line item identifiers for the TUI.
     ///

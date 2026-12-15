@@ -244,23 +244,24 @@ impl App {
         use crate::keymap::KeymapContextSet;
 
         if let Some(overlay) = &self.overlay {
-            let context = if matches!(overlay, Overlay::Transcript(view) if view.is_search_editing())
-            {
-                KeymapContext::Editor
-            } else {
-                KeymapContext::Pager
+            let Overlay::Transcript(view) = overlay else {
+                return KeymapContextSet::new(KeymapContext::Pager);
             };
-            let contexts =
-                if matches!(overlay, Overlay::Transcript(_)) && context == KeymapContext::Pager {
-                    KeymapContextSet::transcript()
-                } else {
-                    KeymapContextSet::new(context)
-                };
-            return if self.backtrack.overlay_preview_active && context == KeymapContext::Pager {
+            if view.is_search_editing() {
+                return KeymapContextSet::new(KeymapContext::Editor);
+            }
+            let contexts = if self.backtrack.overlay_preview_active {
                 KeymapContextSet::browsing()
             } else {
-                contexts
+                KeymapContextSet::transcript()
             };
+            if !view.can_focus_activity() {
+                return contexts.without_activity();
+            }
+            if view.is_activity_focused() {
+                return contexts.with(KeymapContext::List);
+            }
+            return contexts;
         }
         let voice_available = self.chat_widget.realtime_microphone_shortcut_available()
             || self.voice_owner_thread_id().is_some();
@@ -595,23 +596,28 @@ impl App {
 
         let find_transcript = self.keymap.app.find_transcript.is_pressed(key_event);
         let select_transcript = self.keymap.app.select_transcript.is_pressed(key_event);
+        let focus_activity = self.keymap.app.focus_activity.is_pressed(key_event);
         if app_keymap_shortcuts_available
             && (self.keymap.app.open_transcript.is_pressed(key_event)
                 || find_transcript
-                || select_transcript)
+                || select_transcript
+                || focus_activity)
         {
             self.scrollback_has_older_history = self
                 .chat_widget
                 .thread_id()
                 .is_some_and(|thread_id| app_server.has_older_history(thread_id));
             self.open_transcript_overlay(tui);
-            if find_transcript && let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
+            if let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
                 overlay.set_keymap_bindings(&self.keymap);
-                overlay.begin_search();
-            }
-            if select_transcript && let Some(Overlay::Transcript(overlay)) = &mut self.overlay {
-                overlay.set_keymap_bindings(&self.keymap);
-                overlay.begin_select_mode();
+                if find_transcript {
+                    overlay.begin_search();
+                } else if select_transcript {
+                    overlay.begin_select_mode();
+                } else if focus_activity {
+                    // Merge-safety anchor: inspect committed activity in the temporary pager, never in prompt edit mode.
+                    overlay.focus_activity(tui.terminal.last_known_screen_size.width);
+                }
             }
             return;
         }

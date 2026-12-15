@@ -47,6 +47,7 @@ pub enum SlashCommand {
     Copy,
     Export,
     Raw,
+    // Merge-safety anchor: /tui stays retired because the main conversation always runs inline.
     Diff,
     Mention,
     Status,

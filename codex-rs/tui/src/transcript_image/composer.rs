@@ -123,7 +123,6 @@ impl ComposerImages {
                 placements.push(ImagePlacement {
                     image: image.clone(),
                     area: tile,
-                    first_row: 0,
                     file: None,
                 });
             } else {
@@ -178,10 +177,7 @@ impl ComposerImages {
         );
         Some(TranscriptImage {
             protocol: self.protocol,
-            columns: WIDTH,
-            rows: HEIGHT,
             pixels: tile,
-            cell_height,
         })
     }
 }

@@ -13,29 +13,25 @@ use super::*;
 const MAX_CACHED_ENTRIES: usize = 64;
 const MAX_CACHED_LAYOUT_BYTES: usize = 8 * 1024 * 1024;
 
-/// The selected activity presentation and any live content that follows it.
-pub(crate) struct ActivityTranscriptLines {
-    pub(crate) activity: Vec<HyperlinkLine>,
-    pub(crate) auxiliary: Vec<HyperlinkLine>,
-    pub(crate) disclosure: Option<ActivityDisclosure>,
-}
-
 /// Keep disclosure controls outside selectable source without rendering hidden details.
-pub(super) fn activity_layout(
-    mut lines: ActivityTranscriptLines,
+fn activity_layout(
+    cell: &dyn HistoryCell,
     width: u16,
     expanded: bool,
     shortcut: Option<ShortcutHint>,
 ) -> TextLayout {
-    let has_details = !lines.activity.is_empty() && (expanded || lines.disclosure.is_some());
-    let source_offset = (!lines.auxiliary.is_empty())
-        .then(|| TextLayout::new(lines.activity.clone(), width).text().len());
-    lines.activity.extend(lines.auxiliary);
-    let layout = TextLayout::new(lines.activity, width);
+    let lines = if expanded {
+        cell.expanded_hyperlink_lines(width)
+    } else {
+        cell.compact_hyperlink_lines(width)
+    };
+    let disclosure = cell.activity_disclosure(width);
+    let has_details = !lines.is_empty() && (expanded || disclosure.is_some());
+    let layout = TextLayout::new(lines, width);
     if !has_details {
         return layout;
     }
-    let label = match (expanded, lines.disclosure) {
+    let label = match (expanded, disclosure) {
         (true, Some(ActivityDisclosure::OutputLines(_))) => "− Show less".to_owned(),
         (true, Some(ActivityDisclosure::Generic) | None) => "− Hide details".to_owned(),
         (false, Some(ActivityDisclosure::OutputLines(count))) => {
@@ -52,10 +48,7 @@ pub(super) fn activity_layout(
         }
         (false, Some(ActivityDisclosure::Generic) | None) => "+ Show details".to_owned(),
     };
-    match source_offset {
-        Some(offset) => layout.with_disclosure_control_at(label, offset),
-        None => layout.with_disclosure_control(label),
-    }
+    layout.with_disclosure_control(label)
 }
 
 fn cell_content_layout(
@@ -66,20 +59,7 @@ fn cell_content_layout(
     shortcut: Option<ShortcutHint>,
 ) -> TextLayout {
     if presentation.disclosure {
-        activity_layout(
-            ActivityTranscriptLines {
-                activity: if presentation.expanded {
-                    cell.expanded_hyperlink_lines(width)
-                } else {
-                    cell.compact_hyperlink_lines(width)
-                },
-                auxiliary: Vec::new(),
-                disclosure: cell.activity_disclosure(width),
-            },
-            width,
-            presentation.expanded,
-            shortcut,
-        )
+        activity_layout(cell, width, presentation.expanded, shortcut)
     } else {
         TextLayout::new(
             crate::history_cell::fullscreen_session_lines(cell, width, presentation.detailed, mode),

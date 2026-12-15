@@ -259,8 +259,6 @@ impl ChatWidget {
         snapshot: Option<RateLimitSnapshot>,
         source: RateLimitSnapshotSource,
     ) {
-        let was_blocked = self.codex_rate_limit_reached_type.is_some()
-            || self.codex_spend_control_reached == Some(true);
         if let Some(mut snapshot) = snapshot {
             let limit_id = snapshot
                 .limit_id
@@ -396,12 +394,6 @@ impl ChatWidget {
             self.rate_limit_snapshots_by_limit_id.clear();
             self.codex_rate_limit_reached_type = None;
             self.codex_spend_control_reached = None;
-        }
-        if was_blocked
-            != (self.codex_rate_limit_reached_type.is_some()
-                || self.codex_spend_control_reached == Some(true))
-        {
-            self.request_redraw();
         }
         self.refresh_status_line();
     }
@@ -644,40 +636,5 @@ impl ChatWidget {
         if hidden {
             self.rate_limit_switch_prompt = RateLimitSwitchPromptState::Idle;
         }
-    }
-}
-
-#[cfg(test)]
-#[tokio::test]
-async fn redraws_when_only_limit_blockers_change() {
-    let (frame_requester, mut draw_rx) = FrameRequester::test_channel();
-    let (mut chat, _, _, _) = super::tests::make_chatwidget_manual_with_sender().await;
-    chat.frame_requester = frame_requester;
-    chat.local_settings.tui.status_line = Some(Vec::new());
-    chat.local_settings.tui.terminal_title = Some(Vec::new());
-    let low: RateLimitSnapshot = serde_json::from_value(serde_json::json!({
-        "primary": {"usedPercent": 92, "windowDurationMins": 300, "resetsAt": 1000},
-    }))
-    .unwrap();
-    chat.on_rate_limit_snapshot(Some(low.clone()));
-    for (limit_id, spend_control_reached, rate_limit_reached_type) in [
-        (None, Some(true), None),
-        (None, None, Some(RateLimitReachedType::RateLimitReached)),
-        (
-            Some("codex_other".to_string()),
-            None,
-            Some(RateLimitReachedType::RateLimitReached),
-        ),
-    ] {
-        while draw_rx.try_recv().is_ok() {}
-        let mut blocked = low.clone();
-        blocked.limit_id = limit_id;
-        blocked.spend_control_reached = spend_control_reached;
-        blocked.rate_limit_reached_type = rate_limit_reached_type;
-        chat.on_rolling_rate_limit_snapshot(blocked);
-        assert!(draw_rx.try_recv().is_ok());
-        while draw_rx.try_recv().is_ok() {}
-        chat.on_rate_limit_snapshot(/*snapshot*/ None);
-        assert!(draw_rx.try_recv().is_ok());
     }
 }

@@ -578,8 +578,8 @@ impl HistoryCell for AgentMessageCell {
 /// because resolving their local file links depends on filesystem state that can change later.
 #[derive(Debug)]
 pub(crate) struct AgentMarkdownCell {
+    // Merge-safety anchor: retain visible Markdown for resize, not a second copy of the original response.
     markdown_source: String,
-    copy_source: Option<String>,
     cwd: PathBuf,
     inline_visualization_context: Option<crate::inline_visualization::InlineVisualizationContext>,
     rendered_lines: Option<MarkdownRenderCache>,
@@ -588,16 +588,9 @@ pub(crate) struct AgentMarkdownCell {
 }
 
 impl AgentMarkdownCell {
-    pub(crate) fn with_copy_source(mut self, source: Option<String>) -> Self {
-        self.copy_source = source;
-        self
-    }
-
     /// Create a finalized source-backed assistant message cell.
     ///
-    /// `markdown_source` must be the raw source accumulated by the stream controller, not already
-    /// wrapped terminal lines. Passing rendered lines here would make future resize reflow preserve
-    /// stale wrapping instead of repairing it.
+    /// Pass visible Markdown, not rendered lines that would preserve stale wrapping on resize.
     #[cfg(test)]
     pub(crate) fn new(markdown_source: String, cwd: &Path) -> Self {
         Self::new_with_inline_visualizations(
@@ -619,7 +612,6 @@ impl AgentMarkdownCell {
                 .then(MarkdownRenderCache::default);
         Self {
             markdown_source,
-            copy_source: None,
             cwd: cwd.to_path_buf(),
             inline_visualization_context,
             rendered_lines,
@@ -720,10 +712,6 @@ impl AgentMarkdownCell {
 }
 
 impl HistoryCell for AgentMarkdownCell {
-    fn copy_source(&self) -> Option<&str> {
-        Some(self.copy_source.as_deref().unwrap_or(&self.markdown_source))
-    }
-
     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
         visible_lines(self.display_hyperlink_lines(width))
     }

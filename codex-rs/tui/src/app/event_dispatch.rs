@@ -735,6 +735,14 @@ impl App {
             AppEvent::ResetTranscriptForThreadSwitch => {
                 self.reset_for_thread_switch(tui)?;
                 self.pending_thread_switch_resets -= 1;
+                // Merge-safety anchor: a switch can expose both replayed and deferred agent
+                // prompts. Arm the final recipient before the event loop resumes keyboard input.
+                if self.pending_thread_switch_resets == 0
+                    && let Some(handoff @ PromptHandoff::Ready) = self.chat_widget.prompt_handoff()
+                {
+                    *handoff = PromptHandoff::NeedsPaint(None);
+                    tui.frame_requester().schedule_frame();
+                }
             }
             AppEvent::ResetTranscriptForThreadSwitchPreservingScreen => {
                 self.reset_transcript_state_after_clear();
@@ -759,7 +767,6 @@ impl App {
             }
             AppEvent::ConsolidateAgentMessage {
                 source,
-                copy_source,
                 cwd,
                 inline_visualization_context,
                 scrollback_reflow,
@@ -767,7 +774,7 @@ impl App {
             } => {
                 self.handle_consolidate_agent_message(
                     tui,
-                    history_cell::AgentMarkdownCell::new_with_inline_visualizations(source, &cwd, inline_visualization_context).with_copy_source(copy_source),
+                    history_cell::AgentMarkdownCell::new_with_inline_visualizations(source, &cwd, inline_visualization_context),
                     scrollback_reflow,
                     deferred_history_cell,
                 )?;

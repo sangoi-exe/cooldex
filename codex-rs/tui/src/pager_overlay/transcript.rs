@@ -1,6 +1,6 @@
-//! Standalone transcript chrome around the same viewport used by the main conversation.
+//! Temporary transcript pager for history, activity inspection and resume previews.
 //!
-//! Inline Ctrl+T and the resume preview own their cells here. The viewport exclusively owns
+//! The overlay owns committed cells. The viewport exclusively owns
 //! scrolling, wrapped layouts, selection, search and the live tail.
 
 use super::*;
@@ -269,6 +269,19 @@ impl TranscriptOverlay {
 
     pub(crate) fn begin_search(&mut self) {
         self.view.begin_search();
+    }
+
+    pub(crate) fn focus_activity(&mut self, width: u16) {
+        self.view.prepare_width(width);
+        self.view.toggle_activity_focus(&self.cells);
+    }
+
+    pub(crate) fn is_activity_focused(&self) -> bool {
+        self.view.is_activity_focused()
+    }
+
+    pub(crate) fn can_focus_activity(&self) -> bool {
+        !self.pending_select_mode && self.view.can_focus_activity()
     }
 
     pub(crate) fn begin_select_mode(&mut self) {

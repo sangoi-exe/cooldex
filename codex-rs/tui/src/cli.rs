@@ -74,9 +74,7 @@ pub struct Cli {
     #[arg(long = "search", default_value_t = false)]
     pub web_search: bool,
 
-    /// Disable alternate screen mode
-    ///
-    /// Runs the TUI in inline mode, preserving terminal scrollback history.
+    /// Keep temporary overlays inline. The main conversation always runs inline.
     #[arg(long = "no-alt-screen", default_value_t = false)]
     pub no_alt_screen: bool,
 

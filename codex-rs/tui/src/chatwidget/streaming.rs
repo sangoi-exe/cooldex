@@ -105,17 +105,18 @@ impl ChatWidget {
                 };
             // Consolidate the run of streaming AgentMessageCells into a single AgentMarkdownCell
             // that can re-render from source on resize.
+            let source = completed_display.or_else(|| {
+                streamed_source.as_deref().map(|markdown| {
+                    parse_assistant_markdown(markdown, self.config.cwd.as_path()).visible_markdown
+                })
+            });
             if completed_message.is_none() {
                 self.transcript.last_flushed_agent_message = self
                     .transcript
                     .active_streamed_agent_message
                     .take()
-                    .zip(streamed_source.clone());
+                    .zip(streamed_source);
             }
-            let copy_source = completed_message.map(str::to_owned).or(streamed_source);
-            let source = copy_source.as_deref().map(|source| {
-                parse_assistant_markdown(source, self.config.cwd.as_path()).visible_markdown
-            });
             if let Some(source) = source {
                 let inline_visualization_context = self.thread_id.and_then(|thread_id| {
                     crate::inline_visualization::InlineVisualizationContext::from_config(
@@ -126,7 +127,6 @@ impl ChatWidget {
                 self.note_stream_consolidation_queued();
                 self.app_event_tx.send(AppEvent::ConsolidateAgentMessage {
                     source,
-                    copy_source,
                     cwd: self.config.cwd.to_path_buf(),
                     inline_visualization_context,
                     scrollback_reflow,
@@ -355,8 +355,7 @@ impl ChatWidget {
                     self.config.cwd.as_path(),
                     context,
                 )
-                .with_questions(questions)
-                .with_copy_source(Some(message.clone())),
+                .with_questions(questions),
             );
             self.handle_stream_finished();
             self.request_redraw();

@@ -441,7 +441,7 @@ where
                 let id = crate::transcript_image::FIRST_IMAGE_ID + index as u32;
                 placement.file = placement
                     .image
-                    .draw(&mut self.backend, placement.area, placement.first_row, id)
+                    .draw(&mut self.backend, placement.area, id)
                     .map_err(io::Error::other)?;
             }
         }
@@ -928,10 +928,7 @@ mod tests {
         ] {
             let image = std::sync::Arc::new(crate::transcript_image::TranscriptImage {
                 protocol,
-                columns: 4,
-                rows: 2,
                 pixels: image::RgbaImage::from_pixel(32, 32, image::Rgba([10, 110, 200, 255])),
-                cell_height: 16,
             });
             let mut terminal =
                 Terminal::with_options(CaptureBackend::new(/*width*/ 40, /*height*/ 12)).unwrap();
@@ -960,13 +957,7 @@ mod tests {
                             .image_placements
                             .push(crate::transcript_image::ImagePlacement {
                                 image: std::sync::Arc::clone(&image),
-                                area: Rect::new(
-                                    /*x*/ 2,
-                                    /*y*/ 2,
-                                    image.columns,
-                                    image.rows,
-                                ),
-                                first_row: 0,
+                                area: Rect::new(2, 2, 4, 2),
                                 file: None,
                             });
                     })
@@ -995,10 +986,7 @@ mod tests {
         let _pane = EnvVarGuard::new("TMUX_PANE", Some(""));
         let image = std::sync::Arc::new(crate::transcript_image::TranscriptImage {
             protocol: crate::pets::ImageProtocol::KittyLocalFile,
-            columns: 1,
-            rows: 1,
             pixels: image::RgbaImage::from_pixel(1, 1, image::Rgba([10, 110, 200, 255])),
-            cell_height: 16,
         });
         let mut terminal = Terminal::with_options(CaptureBackend::new(40, 12)).unwrap();
         let size = terminal.last_known_screen_size;
@@ -1013,7 +1001,6 @@ mod tests {
                     .push(crate::transcript_image::ImagePlacement {
                         image: std::sync::Arc::clone(&image),
                         area: Rect::new(2, 2, 1, 1),
-                        first_row: 0,
                         file: None,
                     });
             })

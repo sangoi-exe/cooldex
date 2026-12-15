@@ -4,7 +4,8 @@ expression: "render(&picker, 100)"
 ---
 
   Copy on select
-  Copy transcript, footer, and composer selections on release; Auto follows terminal defaults
+  Copy mouse selections on release in the transcript overlay and resume preview. Auto follows
+  terminal defaults.
 
 
 › 1. Auto (default) (current)

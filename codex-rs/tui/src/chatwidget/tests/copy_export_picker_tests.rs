@@ -129,7 +129,7 @@ async fn copy_export_picker_custom_keys_preserve_payloads_and_composer_draft() {
 }
 
 #[tokio::test]
-async fn completed_copy_source_survives_replay_and_stream_consolidation() {
+async fn copy_picker_preserves_exact_fenced_code_after_replay_and_completion() {
     let source = "Intro\r\n\r\n```sh\r\necho x  \r\n```\r\n";
     for replay in [false, true] {
         let (mut chat, mut rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
@@ -143,11 +143,16 @@ async fn completed_copy_source_survives_replay_and_stream_consolidation() {
                 Some(MessagePhase::FinalAnswer),
             );
         }
-        let retained = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
-            AppEvent::InsertHistoryCell(cell) => cell.copy_source().map(str::to_owned),
-            AppEvent::ConsolidateAgentMessage { copy_source, .. } => copy_source,
+        chat.show_copy_picker();
+        chat.handle_key_event(KeyEvent::from(KeyCode::Down));
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        let copied = std::iter::from_fn(|| rx.try_recv().ok()).find_map(|event| match event {
+            AppEvent::CopySelection { text, format, .. } => Some((text.to_string(), format)),
             _ => None,
         });
-        assert_eq!(retained.as_deref(), Some(source));
+        assert_eq!(
+            copied,
+            Some(("echo x  \r\n".to_string(), CopyFormat::PlainText))
+        );
     }
 }

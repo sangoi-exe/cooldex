@@ -8,8 +8,8 @@ expression: "render(&panel, 140)"
 
    Appearance   Notifications   Input   Sessions   Text selection
 
-› Copy on select        Auto · On ›          Copy transcript, footer, and composer selections on release; Auto follows terminal defaults
-  Deselect after copy   [ ] Off              Remove read-only transcript and footer highlights after automatic copy succeeds
+› Copy on select        Auto · On ›          Copy mouse selections on release in the transcript overlay and resume preview
+  Deselect after copy   [ ] Off              Clear mouse selections after a successful auto-copy in the transcript overlay or resume preview
 
 
 

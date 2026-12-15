@@ -1215,9 +1215,9 @@ pub(crate) enum AppEvent {
     /// terminal scrollback to be rebuilt from the consolidated source-backed cell.
     /// `deferred_history_cell` lets callers add the final stream tail to the
     /// transcript without first writing its provisional render to scrollback.
+    /// Merge-safety anchor: consolidation carries only visible Markdown for reflow. The chat widget retains the last response separately for the copy picker.
     ConsolidateAgentMessage {
         source: String,
-        copy_source: Option<String>,
         cwd: PathBuf,
         inline_visualization_context: Option<InlineVisualizationContext>,
         scrollback_reflow: ConsolidationScrollbackReflow,

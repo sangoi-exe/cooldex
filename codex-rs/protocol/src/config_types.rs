@@ -660,11 +660,11 @@ pub enum TrustLevel {
     Untrusted,
 }
 
-/// Controls whether the TUI uses the terminal's alternate screen buffer.
+/// Controls the alternate screen for temporary overlays. The main conversation always runs inline.
 ///
-/// - `auto` (default): Use alternate screen mode.
-/// - `always`: Always use alternate screen mode.
-/// - `never`: Never use alternate screen mode. Runs in inline mode, preserving scrollback.
+/// - `auto` (default): Use the alternate screen except in Terminal.app over SSH.
+/// - `always`: Use the alternate screen.
+/// - `never`: Keep overlays inline.
 ///
 /// The CLI flag `--no-alt-screen` can override this setting at runtime.
 #[derive(
@@ -673,12 +673,12 @@ pub enum TrustLevel {
 #[serde(rename_all = "lowercase")]
 #[strum(serialize_all = "lowercase")]
 pub enum AltScreenMode {
-    /// Use alternate screen mode.
+    /// Use the alternate screen except in Terminal.app over SSH.
     #[default]
     Auto,
-    /// Always use alternate screen mode.
+    /// Use the alternate screen for temporary overlays.
     Always,
-    /// Never use alternate screen (inline mode only).
+    /// Keep temporary overlays inline.
     Never,
 }
 

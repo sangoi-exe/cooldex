@@ -405,12 +405,7 @@ impl App {
                 if detailed {
                     chat_widget.active_cell_transcript_hyperlink_lines(width)
                 } else {
-                    chat_widget
-                        .active_cell_owned_transcript_lines(width, /*expanded*/ false)
-                        .map(|mut lines| {
-                            lines.activity.extend(lines.auxiliary);
-                            lines.activity
-                        })
+                    chat_widget.active_cell_display_hyperlink_lines(width)
                 }
             });
             // Refresh visible rows before selection captures this live revision.

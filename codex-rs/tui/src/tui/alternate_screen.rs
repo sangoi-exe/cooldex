@@ -1,9 +1,6 @@
 //! Pair alternate-screen transitions with that screen's independent keyboard-mode stack.
 //!
-//! Push only on entry and pop before leaving or yielding input to an editor. The main screen
-//! keeps its own TUI mode until the handoff returns to it. Transcript surfaces retain pointer
-//! reporting across overlays and disable it before yielding. Promoting an overlay must not push
-//! another keyboard frame.
+//! Push only on entry and pop before leaving or yielding input to an editor. Temporary overlays can change mouse capture without pushing another keyboard frame. Release mouse capture before yielding input.
 
 use std::io::Result;
 use std::io::Write;

@@ -43,7 +43,7 @@ pub(crate) fn render_streaming_markdown_lines_with_width_and_cwd(
     is_hidden_link_destination: &dyn Fn(&str) -> bool,
     list_spacing: ListSpacing,
 ) -> StreamingMarkdownRender {
-    render_with_copy_sources(
+    render_with_unwrapped_fences(
         input,
         width,
         cwd,
@@ -53,13 +53,13 @@ pub(crate) fn render_streaming_markdown_lines_with_width_and_cwd(
     )
 }
 
-pub(crate) fn render_with_copy_sources(
+pub(crate) fn render_with_unwrapped_fences(
     input: &str,
     width: Option<usize>,
     cwd: Option<&Path>,
     is_hidden_link_destination: &dyn Fn(&str) -> bool,
     list_spacing: ListSpacing,
-    code_sources: Vec<crate::markdown_copy::SourceBlock>,
+    unwrapped_fences: Vec<Range<usize>>,
 ) -> StreamingMarkdownRender {
     let mut options = Options::empty();
     options.insert(Options::ENABLE_STRIKETHROUGH);
@@ -87,7 +87,7 @@ pub(crate) fn render_with_copy_sources(
     // Drop the consumed parser before the rendering state, including on unwind.
     let mut parser = parser;
     writer.list_spacing = list_spacing;
-    writer.code_sources = code_sources;
+    writer.unwrapped_fences = unwrapped_fences;
     writer.run(&mut parser);
     StreamingMarkdownRender {
         lines: writer.text,

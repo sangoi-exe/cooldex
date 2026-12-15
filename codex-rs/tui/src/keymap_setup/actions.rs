@@ -127,6 +127,7 @@ define_keymap_actions! {
         toggle_vim_mode => "Turn Vim composer mode on or off.",
         toggle_fast_mode [FastMode] => "Turn Fast mode on or off.",
         toggle_raw_output => "Toggle raw scrollback mode.",
+        // Merge-safety anchor: keep ordinary side-thread switching editable, not retired Workspace pane commands.
         toggle_side_conversation => "Switch between a side conversation and its parent.",
         leader => "Set the prefix used by shared leader shortcuts.",
     }

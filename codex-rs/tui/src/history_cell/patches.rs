@@ -171,8 +171,8 @@ impl ViewImageHistoryCell {
     pub(crate) fn link_local_image(&mut self) {
         let start = "Viewed image ".len();
         let end = start + crate::width::display_width(&self.path_label);
-        self.link = self
-            .image_path()
+        self.link = LegacyAppPathString::from_string(self.path_label.clone())
+            .to_inferred_abs_path()
             .and_then(|path| TerminalHyperlink::viewed_image(start..end, path.as_path()));
     }
 }
@@ -180,10 +180,6 @@ impl ViewImageHistoryCell {
 impl HistoryCell for ViewImageHistoryCell {
     fn activity_ids(&self) -> Vec<String> {
         vec![self.activity_id.clone()]
-    }
-
-    fn image_path(&self) -> Option<AbsolutePathBuf> {
-        LegacyAppPathString::from_string(self.path_label.clone()).to_inferred_abs_path()
     }
 
     fn display_lines(&self, width: u16) -> Vec<Line<'static>> {
@@ -265,23 +261,19 @@ pub(crate) fn new_image_generation_call(
         vec!["• ".dim(), "Generated Image:".bold()].into()
     };
     let mut lines: Vec<Line<'static>> = vec![heading, vec!["  └ ".dim(), detail.dim()].into()];
-    if let Some(saved_path) = &saved_path {
+    if let Some(saved_path) = saved_path {
         let saved_path = Url::from_file_path(saved_path.as_path())
             .map(|url| url.to_string())
             .unwrap_or_else(|_| saved_path.display().to_string());
         lines.push(vec!["  └ ".dim(), "Saved to: ".dim(), saved_path.into()].into());
     }
 
-    ImageGenerationHistoryCell {
-        lines,
-        saved_path: saved_path.filter(|_| status != "failed"),
-    }
+    ImageGenerationHistoryCell { lines }
 }
 
 #[derive(Debug)]
 pub(crate) struct ImageGenerationHistoryCell {
     lines: Vec<Line<'static>>,
-    saved_path: Option<AbsolutePathBuf>,
 }
 
 impl HistoryCell for ImageGenerationHistoryCell {
@@ -291,9 +283,5 @@ impl HistoryCell for ImageGenerationHistoryCell {
 
     fn raw_lines(&self) -> Vec<Line<'static>> {
         plain_lines(self.lines.clone())
-    }
-
-    fn image_path(&self) -> Option<AbsolutePathBuf> {
-        self.saved_path.clone()
     }
 }

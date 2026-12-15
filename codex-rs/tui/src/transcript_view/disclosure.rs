@@ -125,32 +125,50 @@ impl TranscriptView {
         true
     }
 
+    pub(crate) fn can_focus_activity(&self) -> bool {
+        // Accepted Find results already in compact view support disclosure without changing presentation.
+        self.selection.is_none()
+            && self.select_mode.is_none()
+            && (!self.search.is_active()
+                || (self.search.is_reading()
+                    && !self.detailed
+                    && self.mode == HistoryRenderMode::Rich))
+    }
+
+    pub(crate) fn toggle_activity_focus(&mut self, cells: &[Arc<dyn HistoryCell>]) {
+        if self.is_activity_focused() {
+            self.clear_activity_focus();
+            return;
+        }
+        self.set_presentation(/*detailed*/ false, HistoryRenderMode::Rich);
+        let visible = self
+            .visible
+            .iter()
+            .rev()
+            .find_map(|row| self.canonical_activity_index(cells, &row.activity_ids));
+        for index in visible.into_iter().chain((0..cells.len()).rev()) {
+            if !cells[index].activity_ids().is_empty() && self.focus_activity(cells, index) {
+                break;
+            }
+        }
+    }
+
     pub(super) fn handle_disclosure_key(
         &mut self,
         key: KeyEvent,
         cells: &[Arc<dyn HistoryCell>],
     ) -> Option<ViewAction> {
-        if self.detailed || self.mode != HistoryRenderMode::Rich || self.is_search_editing() {
+        if self.is_search_editing() {
             return None;
         }
         if self.disclosure.keymap.app.focus_activity.is_pressed(key) {
-            if self.is_activity_focused() {
-                self.disclosure.focused = None;
-            } else {
-                self.end_selection(cells);
-                let visible = self
-                    .visible
-                    .iter()
-                    .rev()
-                    .find_map(|row| self.canonical_activity_index(cells, &row.activity_ids));
-                for index in visible.into_iter().chain((0..cells.len()).rev()) {
-                    if !cells[index].activity_ids().is_empty() && self.focus_activity(cells, index)
-                    {
-                        break;
-                    }
-                }
+            if self.can_focus_activity() {
+                self.toggle_activity_focus(cells);
             }
             return Some(ViewAction::Changed);
+        }
+        if self.detailed || self.mode != HistoryRenderMode::Rich {
+            return None;
         }
         let focused = self
             .disclosure

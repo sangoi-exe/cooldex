@@ -29,24 +29,18 @@ pub(crate) const FIRST_IMAGE_ID: u32 = 0xC100;
 pub(crate) struct ImagePlacement {
     pub(crate) image: Arc<TranscriptImage>,
     pub(crate) area: Rect,
-    pub(crate) first_row: usize,
     pub(crate) file: Option<tempfile::NamedTempFile>,
 }
 
 impl PartialEq for ImagePlacement {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.image, &other.image)
-            && self.area == other.area
-            && self.first_row == other.first_row
+        Arc::ptr_eq(&self.image, &other.image) && self.area == other.area
     }
 }
 
 pub(crate) struct TranscriptImage {
     pub(crate) protocol: ImageProtocol,
-    pub(crate) columns: u16,
-    pub(crate) rows: u16,
     pub(crate) pixels: RgbaImage,
-    pub(crate) cell_height: u32,
 }
 
 pub(crate) fn terminal_cell_size() -> Option<(u32, u32)> {
@@ -91,56 +85,37 @@ impl TranscriptImage {
         )
     }
 
-    /// Draw only the visible vertical slice, never covering the prompt header or composer.
     pub(crate) fn draw(
         &self,
         writer: &mut impl Write,
         area: Rect,
-        first_row: usize,
         id: u32,
     ) -> Result<Option<tempfile::NamedTempFile>> {
-        let (top, bottom) = match self.protocol {
-            ImageProtocol::Sixel => (
-                first_row as u32 * self.cell_height,
-                (first_row as u32 + u32::from(area.height)) * self.cell_height,
-            ),
-            // Kitty scales the entire raster to r=rows; clip at those scaled boundaries.
-            ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => (
-                first_row as u32 * self.pixels.height() / u32::from(self.rows),
-                (first_row as u32 + u32::from(area.height)) * self.pixels.height()
-                    / u32::from(self.rows),
-            ),
-        };
-        let top = top.min(self.pixels.height());
-        let height = bottom.min(self.pixels.height()) - top;
-        if height == 0 {
-            return Ok(None);
-        }
-        let cropped =
-            image::imageops::crop_imm(&self.pixels, 0, top, self.pixels.width(), height).to_image();
         let mut file = None;
         // Encoding and temp-file failures must not abort the TUI. Only writes to the actual
         // terminal below are fatal; the existing text entry remains usable without its preview.
         let payload = (|| -> Result<_> {
             Ok(match self.protocol {
                 ImageProtocol::Kitty | ImageProtocol::KittyLocalFile => {
-                    // Merge-safety anchor: transcript Kitty output must honor the tmux veto even when pet detection is bypassed.
+                    // Merge-safety anchor: composer Kitty output must honor the tmux veto even when pet detection is bypassed.
                     crate::pets::ensure_kitty_available()?;
                     let mut png = tempfile::Builder::new().suffix(".png").tempfile()?;
-                    DynamicImage::ImageRgba8(cropped).write_to(&mut png, ImageFormat::Png)?;
+                    self.pixels.write_to(&mut png, ImageFormat::Png)?;
                     png.flush()?;
                     let transmit = if self.protocol == ImageProtocol::KittyLocalFile {
                         crate::pets::kitty_transmit_png_file_with_id
                     } else {
                         crate::pets::kitty_transmit_png_with_id
                     };
-                    let command = transmit(png.path(), self.columns, area.height, Some(id))?;
+                    let command = transmit(png.path(), area.width, area.height, Some(id))?;
                     file = (self.protocol == ImageProtocol::KittyLocalFile).then_some(png);
                     command.into_bytes()
                 }
-                ImageProtocol::Sixel => {
-                    crate::pets::encode_rgba(cropped.as_raw(), cropped.width(), cropped.height())?
-                }
+                ImageProtocol::Sixel => crate::pets::encode_rgba(
+                    self.pixels.as_raw(),
+                    self.pixels.width(),
+                    self.pixels.height(),
+                )?,
             })
         })();
         let Ok(payload) = payload else {

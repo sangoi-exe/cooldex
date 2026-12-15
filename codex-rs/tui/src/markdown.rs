@@ -122,9 +122,9 @@ pub(crate) fn render_markdown_agent_with_list_spacing(
     list_spacing: ListSpacing,
 ) -> Vec<HyperlinkLine> {
     let rewritten = rewrite_inline_visualizations(markdown_source, inline_visualization_context);
-    let mut code_sources = Vec::new();
+    let mut unwrapped_fences = Vec::new();
     let normalized = if crate::markdown_render::preferences::current().tables {
-        unwrap_markdown_fences_with_sources(&rewritten.markdown, &mut code_sources)
+        unwrap_markdown_fences_with_ranges(&rewritten.markdown, Some(&mut unwrapped_fences))
     } else {
         Cow::Borrowed(rewritten.markdown.as_ref())
     };
@@ -132,13 +132,13 @@ pub(crate) fn render_markdown_agent_with_list_spacing(
         rewritten.trusted_file_links.contains_key(destination)
             || crate::markdown_render::hide_web_link_destination(destination)
     };
-    let mut lines = crate::markdown_render::render_with_copy_sources(
+    let mut lines = crate::markdown_render::render_with_unwrapped_fences(
         &normalized,
         width,
         cwd,
         &is_hidden_link_destination,
         list_spacing,
-        code_sources,
+        unwrapped_fences,
     )
     .lines;
     for hyperlink in lines.iter_mut().flat_map(|line| &mut line.hyperlinks) {
@@ -298,12 +298,12 @@ pub(crate) fn normalize_markdown_for_rendering(markdown_source: &str) -> Cow<'_,
 /// deciding, and an unclosed fence at end-of-input is re-emitted with its opening line so partial
 /// streams degrade to code display.
 pub(crate) fn unwrap_markdown_fences(markdown_source: &str) -> Cow<'_, str> {
-    unwrap_markdown_fences_with_sources(markdown_source, &mut Vec::new())
+    unwrap_markdown_fences_with_ranges(markdown_source, None)
 }
 
-fn unwrap_markdown_fences_with_sources<'a>(
+fn unwrap_markdown_fences_with_ranges<'a>(
     markdown_source: &'a str,
-    sources: &mut Vec<crate::markdown_copy::SourceBlock>,
+    mut ranges: Option<&mut Vec<Range<usize>>>,
 ) -> Cow<'a, str> {
     // Zero-copy fast path: most messages contain no fences at all.
     if !markdown_source.contains("```") && !markdown_source.contains("~~~") {
@@ -409,36 +409,14 @@ fn unwrap_markdown_fences_with_sources<'a>(
         false
     }
 
-    fn content_from_ranges(source: &str, ranges: &[Range<usize>]) -> String {
-        let total_len: usize = ranges.iter().map(ExactSizeIterator::len).sum();
-        let mut content = String::with_capacity(total_len);
-        for range in ranges {
-            content.push_str(&source[range.start..range.end]);
-        }
-        content
-    }
-
-    struct MarkdownCandidateData {
-        fence: Fence,
-        opening_range: Range<usize>,
-        content_ranges: Vec<Range<usize>>,
-    }
-
-    // Box the large variant to keep ActiveFence small (~pointer-sized).
     enum ActiveFence {
         Passthrough(Fence),
-        MarkdownCandidate(Box<MarkdownCandidateData>),
+        MarkdownCandidate { fence: Fence, opening: Range<usize> },
     }
 
     let mut out = String::with_capacity(markdown_source.len());
     let mut active_fence: Option<ActiveFence> = None;
     let mut source_offset = 0usize;
-
-    let push_source_range = |out: &mut String, range: Range<usize>| {
-        if !range.is_empty() {
-            out.push_str(&markdown_source[range]);
-        }
-    };
 
     for line in markdown_source.split_inclusive('\n') {
         let line_start = source_offset;
@@ -448,42 +426,34 @@ fn unwrap_markdown_fences_with_sources<'a>(
         if let Some(active) = active_fence.take() {
             match active {
                 ActiveFence::Passthrough(fence) => {
-                    push_source_range(&mut out, line_range);
+                    out.push_str(line);
                     if !is_close_fence(line, fence) {
                         active_fence = Some(ActiveFence::Passthrough(fence));
                     }
                 }
-                ActiveFence::MarkdownCandidate(mut data) => {
-                    if is_close_fence(line, data.fence) {
-                        if markdown_fence_contains_table(
-                            &content_from_ranges(markdown_source, &data.content_ranges),
-                            data.fence.is_blockquoted,
-                        ) {
-                            let start = out.len();
-                            for range in data.content_ranges {
-                                push_source_range(&mut out, range);
-                            }
-                            let fenced = &markdown_source[data.opening_range.start..line_range.end];
-                            if let Some(CopyTarget::Code { content, .. }) =
-                                extract_copy_targets(fenced)
-                                    .into_iter()
-                                    .find(|target| matches!(target, CopyTarget::Code { .. }))
-                            {
-                                sources.push(crate::markdown_copy::SourceBlock {
-                                    range: start..out.len(),
-                                    content,
-                                });
-                            }
-                        } else {
-                            push_source_range(&mut out, data.opening_range);
-                            for range in data.content_ranges {
-                                push_source_range(&mut out, range);
-                            }
-                            push_source_range(&mut out, line_range);
+                ActiveFence::MarkdownCandidate { fence, opening } => {
+                    if !is_close_fence(line, fence) {
+                        active_fence = Some(ActiveFence::MarkdownCandidate { fence, opening });
+                        continue;
+                    }
+                    let content = &markdown_source[opening.end..line_start];
+                    let fenced = &markdown_source[opening.start..source_offset];
+                    if markdown_fence_contains_table(content, fence.is_blockquoted) {
+                        let start = out.len();
+                        out.push_str(content);
+                        // Merge-safety anchor: only parser-recognized fences separate rendered lines. Keep their ranges, not copy targets.
+                        if let Some(ranges) = ranges.as_deref_mut()
+                            && pulldown_cmark::Parser::new(fenced).any(|event| {
+                                matches!(
+                                    event,
+                                    Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+                                )
+                            })
+                        {
+                            ranges.push(start..out.len());
                         }
                     } else {
-                        data.content_ranges.push(line_range);
-                        active_fence = Some(ActiveFence::MarkdownCandidate(data));
+                        out.push_str(fenced);
                     }
                 }
             }
@@ -492,33 +462,22 @@ fn unwrap_markdown_fences_with_sources<'a>(
 
         if let Some((fence, is_markdown)) = parse_open_fence(line) {
             if is_markdown {
-                active_fence = Some(ActiveFence::MarkdownCandidate(Box::new(
-                    MarkdownCandidateData {
-                        fence,
-                        opening_range: line_range,
-                        content_ranges: Vec::new(),
-                    },
-                )));
+                active_fence = Some(ActiveFence::MarkdownCandidate {
+                    fence,
+                    opening: line_range,
+                });
             } else {
-                push_source_range(&mut out, line_range);
+                out.push_str(line);
                 active_fence = Some(ActiveFence::Passthrough(fence));
             }
             continue;
         }
 
-        push_source_range(&mut out, line_range);
+        out.push_str(line);
     }
 
-    if let Some(active) = active_fence {
-        match active {
-            ActiveFence::Passthrough(_) => {}
-            ActiveFence::MarkdownCandidate(data) => {
-                push_source_range(&mut out, data.opening_range);
-                for range in data.content_ranges {
-                    push_source_range(&mut out, range);
-                }
-            }
-        }
+    if let Some(ActiveFence::MarkdownCandidate { opening, .. }) = active_fence {
+        out.push_str(&markdown_source[opening.start..]);
     }
 
     Cow::Owned(out)

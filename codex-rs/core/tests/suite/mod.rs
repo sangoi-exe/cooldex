@@ -33,6 +33,11 @@ pub static CODEX_ALIASES_TEMP_DIR: Option<TestBinaryDispatchGuard> = {
         if exe_name == CODEX_LINUX_SANDBOX_ARG0 {
             return TestBinaryDispatchMode::DispatchArg0Only;
         }
+        // The read-only socketpair child cannot create a temporary alias directory.
+        #[cfg(unix)]
+        if argv1 == Some("--exact") && std::env::var_os(sandbox::SOCKETPAIR_CHILD).is_some() {
+            return TestBinaryDispatchMode::Skip;
+        }
         TestBinaryDispatchMode::InstallAliases
     })
 };
@@ -197,8 +202,12 @@ mod rollout_list_find;
 mod runtime_auth;
 mod safety_buffering;
 mod safety_check_downgrade;
+// Merge-safety anchor: Core retains sandbox policy coverage independently of the retired exec CLI.
+mod sandbox;
 mod scenarios;
 mod search_tool;
+#[cfg(target_os = "macos")]
+mod seatbelt;
 mod settings_commits;
 mod settings_constraints;
 mod shell_snapshot;

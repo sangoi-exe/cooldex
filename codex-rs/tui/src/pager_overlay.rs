@@ -1,7 +1,6 @@
 //! Static pager overlays and standalone transcript adapters.
 //!
-//! Static content retains its generic pager. Transcript previews share the main conversation
-//! viewport, including its scrolling, selection, search and bounded text layouts.
+//! Static content uses a generic pager. The transcript overlay and resume preview share a viewport implementation independent of the inline conversation.
 
 mod scrolling;
 mod transcript;
