@@ -64,6 +64,7 @@ pub(crate) struct ResolvedThreadAppServerRequest {
 pub(in crate::app) struct BufferedServerRequest {
     pub(in crate::app) request: ServerRequest,
     pub(in crate::app) reply: AppServerReplyHandle,
+    pub(in crate::app) replayed_on_selection: bool,
 }
 
 impl BufferedServerRequest {
@@ -71,6 +72,7 @@ impl BufferedServerRequest {
         Self {
             reply: origin.server_request_reply_handle(request.id().clone()),
             request,
+            replayed_on_selection: false,
         }
     }
 }
@@ -116,17 +118,21 @@ impl PendingAppServerRequests {
         &mut self,
         request: &ServerRequest,
     ) -> Option<UnsupportedAppServerRequest> {
-        self.note_server_request_owned(request, /*reply*/ None)
+        self.note_server_request_owned(
+            request, /*reply*/ None, /*replayed_on_selection*/ false,
+        )
     }
 
     fn note_server_request_owned(
         &mut self,
         request: &ServerRequest,
         reply: Option<AppServerReplyHandle>,
+        replayed_on_selection: bool,
     ) -> Option<UnsupportedAppServerRequest> {
         let pending = |request_id: &AppServerRequestId| PendingServerRequest {
             request_id: request_id.clone(),
             reply: reply.clone(),
+            replayed_on_selection,
         };
         match request {
             ServerRequest::CommandExecutionRequestApproval { request_id, params } => {
@@ -234,7 +240,11 @@ impl PendingAppServerRequests {
         &mut self,
         request: &BufferedServerRequest,
     ) -> Option<UnsupportedAppServerRequest> {
-        self.note_server_request_owned(&request.request, Some(request.reply.clone()))
+        self.note_server_request_owned(
+            &request.request,
+            Some(request.reply.clone()),
+            request.replayed_on_selection,
+        )
     }
 
     #[cfg(test)]
@@ -506,6 +516,11 @@ impl PendingAppServerRequests {
             || self.pending_request(request).is_some()
     }
 
+    pub(super) fn replayed_on_selection(&self, request: &ServerRequest) -> bool {
+        self.pending_request(request)
+            .is_some_and(|pending| pending.replayed_on_selection)
+    }
+
     fn pending_request(&self, request: &ServerRequest) -> Option<&PendingServerRequest> {
         match request {
             ServerRequest::CommandExecutionRequestApproval { request_id, params } => {
@@ -557,8 +572,12 @@ impl PendingAppServerRequests {
         &self,
         request: ServerRequest,
     ) -> Option<BufferedServerRequest> {
-        let reply = self.pending_request(&request)?.reply.clone()?;
-        Some(BufferedServerRequest { request, reply })
+        let pending = self.pending_request(&request)?;
+        Some(BufferedServerRequest {
+            request,
+            reply: pending.reply.clone()?,
+            replayed_on_selection: pending.replayed_on_selection,
+        })
     }
 }
 
@@ -572,6 +591,7 @@ struct PendingUserInputRequest {
 pub(in crate::app) struct PendingServerRequest {
     pub(in crate::app) request_id: AppServerRequestId,
     pub(in crate::app) reply: Option<AppServerReplyHandle>,
+    replayed_on_selection: bool,
 }
 
 pub(in crate::app) struct PendingResolution {

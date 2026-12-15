@@ -2181,8 +2181,16 @@ impl App {
             None
         };
         let had_active_modal = self.chat_widget.has_active_modal();
+        let replayed_on_selection = matches!(
+            &event,
+            ThreadBufferedEvent::Request(request)
+                if self.pending_app_server_requests.replayed_on_selection(request)
+        );
         self.handle_thread_event_now_recovering_file_changes(event)
             .await;
+        if replayed_on_selection {
+            self.protect_selected_prompt(tui);
+        }
         if let Some(user_message) = automatic_title_user_message
             && !user_message.trim().is_empty()
             && let Some(thread_id) = self.active_thread_id

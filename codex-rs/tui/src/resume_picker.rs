@@ -1397,24 +1397,24 @@ impl PickerState {
     }
 
     fn route_key_chord(&mut self, key: KeyEvent) -> Option<KeyEvent> {
-        if matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.owns_interaction_key(key))
-        {
-            self.chord_matcher.cancel();
-            return Some(key);
-        }
-        let context = if matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.is_search_editing())
-        {
-            crate::keymap::KeymapContext::Editor
-        } else if self.overlay.is_some() {
-            crate::keymap::KeymapContext::Pager
-        } else {
-            crate::keymap::KeymapContext::List
+        use crate::keymap::KeymapContext;
+        use crate::keymap::KeymapContextSet;
+
+        let contexts = match &self.overlay {
+            Some(Overlay::Transcript(overlay)) => {
+                if overlay.owns_key_before_chords(key, self.chord_matcher.is_pending()) {
+                    self.chord_matcher.cancel();
+                    return Some(key);
+                }
+                overlay.keymap_contexts(/*browsing*/ false)
+            }
+            Some(_) => KeymapContextSet::new(KeymapContext::Pager),
+            None => KeymapContextSet::new(KeymapContext::List),
         };
-        match self.chord_matcher.advance(
-            key,
-            &self.keymap.chords,
-            crate::keymap::KeymapContextSet::new(context),
-        ) {
+        match self
+            .chord_matcher
+            .advance(key, &self.keymap.chords, contexts)
+        {
             crate::keymap::KeyChordMatch::PassThrough => Some(key),
             crate::keymap::KeyChordMatch::Completed(dispatch_event) => Some(dispatch_event),
             crate::keymap::KeyChordMatch::Pending(_)
@@ -6019,6 +6019,74 @@ mod tests {
             .map(ratatui::buffer::Cell::symbol)
             .collect::<String>();
         assert!(text.contains("BAtail"), "Find query: {text}");
+    }
+
+    #[tokio::test]
+    async fn loaded_preview_routes_activity_chords_and_keeps_the_selected_session() {
+        let (mut state, _) = local_db_first_state();
+        state.keymap = RuntimeKeymap::from_config(
+            &toml::from_str(
+                "[global]\nfocus_activity = 'ctrl-x t'\n[list]\naccept = 'ctrl-x enter'",
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let thread_id = ThreadId::new();
+        state.filtered_rows = vec![
+            make_row("first.jsonl", "2025-01-02T00:00:00Z", "first"),
+            make_row("second.jsonl", "2025-01-01T00:00:00Z", "second"),
+        ];
+        state.selected = 1;
+        state.filtered_rows[1].thread_id = Some(thread_id);
+        let activity =
+            crate::history_cell::new_plan_update(codex_protocol::plan_tool::UpdatePlanArgs {
+                explanation: Some("preview details".into()),
+                plan: Vec::new(),
+            });
+        state.transcript_cells.insert(
+            (state.backend_id, thread_id),
+            SessionTranscriptState::Loaded(LoadedTranscript {
+                cells: vec![Arc::new(activity)],
+                unread_revision: None,
+            }),
+        );
+        let toggle = KeyEvent::new(KeyCode::Char('t'), KeyModifiers::CONTROL);
+        state.handle_key(toggle).await.unwrap();
+        assert!(state.note_transcript_loading_frame_drawn());
+        state.open_pending_transcript_if_ready();
+        let mut tui = crate::tui::test_support::make_test_tui().unwrap();
+        state
+            .handle_overlay_event(&mut tui, TuiEvent::Draw)
+            .unwrap();
+        let prefix = KeyEvent::new(KeyCode::Char('x'), KeyModifiers::CONTROL);
+        for (completion, expanded) in [(KeyCode::Char('t'), false), (KeyCode::Enter, true)] {
+            assert_eq!(state.route_key_chord(prefix), None);
+            let key = state
+                .route_key_chord(completion.into())
+                .expect("activity chord");
+            state
+                .handle_overlay_event(&mut tui, TuiEvent::Key(key))
+                .unwrap();
+            state
+                .handle_overlay_event(&mut tui, TuiEvent::Draw)
+                .unwrap();
+            let text = crate::custom_terminal::test_support::last_rendered_buffer(&tui.terminal)
+                .content()
+                .iter()
+                .map(ratatui::buffer::Cell::symbol)
+                .collect::<String>();
+            assert!(text.contains("⌃x enter details"), "{text}");
+            assert_eq!(text.contains("preview details"), expanded, "{text}");
+        }
+        let close = state.route_key_chord(toggle).expect("close transcript");
+        state
+            .handle_overlay_event(&mut tui, TuiEvent::Key(close))
+            .unwrap();
+        assert!(state.overlay.is_none());
+        assert_eq!(
+            state.filtered_rows[state.selected].thread_id,
+            Some(thread_id)
+        );
     }
 
     #[tokio::test]

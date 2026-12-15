@@ -74,7 +74,7 @@ impl TranscriptView {
             .focused
             .as_ref()
             .is_some_and(|focused| ids.iter().any(|id| focused.contains(id)));
-        if !focused || !layout.disclosure {
+        if !focused || layout.disclosure_row().is_none() {
             return;
         }
         if layout.disclosure_row() == Some(row) {
@@ -180,7 +180,7 @@ impl TranscriptView {
             return None;
         };
         let Some(action) = self.disclosure.keymap.list.action_for(key) else {
-            // Ordinary text resumes composing; activity navigation never becomes a text editor.
+            // Release focus so the pager can handle its own shortcuts.
             self.disclosure.focused = None;
             return None;
         };
@@ -273,13 +273,13 @@ impl TranscriptView {
     fn focus_activity(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize) -> bool {
         if self
             .current_layout(cells, index)
-            .is_none_or(|layout| !layout.disclosure)
+            .is_none_or(|layout| layout.disclosure_row().is_none())
         {
             return false;
         }
         let ids = cells[index].activity_ids();
         let header_visible = self.visible.iter().any(|row| {
-            row.layout.disclosure
+            row.layout.disclosure_row().is_some()
                 && row.activity_ids.iter().any(|id| ids.contains(id))
                 && row.row == usize::from(row.layout.separated)
         });

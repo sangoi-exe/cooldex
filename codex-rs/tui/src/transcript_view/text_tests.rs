@@ -132,13 +132,20 @@ fn selection_highlights_wide_graphemes_without_trailing_padding() {
 
 #[test]
 fn selected_newlines_respect_wrapping_and_synthetic_rows() {
-    for (width, expected) in [(8, vec![(6, 5)]), (4, vec![])] {
-        let layout = TextLayout::new(
-            vec!["".into(), "alpha beta  ".into(), "".into(), "界".into()],
-            width,
-        )
-        .with_disclosure_control_at("details".into(), /*source_offset*/ 0)
-        .with_leading_separator();
+    let layout = TextLayout::new(
+        vec!["".into(), "alpha beta  ".into(), "".into(), "界".into()],
+        /*width*/ 16,
+    )
+    .with_disclosure_control("details".into())
+    .with_leading_separator();
+    for (width, expected) in [(8, vec![(6, 4)]), (4, vec![])] {
+        let layout = layout.rewrap(width);
+        let tail = layout.row_count() - 1;
+        assert_eq!(layout.text(), "\nalpha beta  \n\n界");
+        assert_eq!(layout.disclosure_row(), Some(tail));
+        assert_eq!(layout.first_cursor_position(tail), None);
+        assert_eq!(layout.position_at(tail, /*column*/ 2), layout.text().len());
+        assert_eq!(layout.row_for_offset(layout.text().len()), tail - 1);
         let area = Rect::new(/*x*/ 2, /*y*/ 1, width, /*height*/ 9);
         let mut buffer = Buffer::empty(area);
         layout.render(area, &mut buffer, /*start_row*/ 0);

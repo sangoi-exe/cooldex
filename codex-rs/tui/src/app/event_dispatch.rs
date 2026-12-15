@@ -737,11 +737,8 @@ impl App {
                 self.pending_thread_switch_resets -= 1;
                 // Merge-safety anchor: a switch can expose both replayed and deferred agent
                 // prompts. Arm the final recipient before the event loop resumes keyboard input.
-                if self.pending_thread_switch_resets == 0
-                    && let Some(handoff @ PromptHandoff::Ready) = self.chat_widget.prompt_handoff()
-                {
-                    *handoff = PromptHandoff::NeedsPaint(None);
-                    tui.frame_requester().schedule_frame();
+                if self.pending_thread_switch_resets == 0 {
+                    self.protect_selected_prompt(tui);
                 }
             }
             AppEvent::ResetTranscriptForThreadSwitchPreservingScreen => {

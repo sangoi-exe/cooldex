@@ -4,8 +4,6 @@
 //! Stable cells also invalidate when animation ticks, syntax themes, or terminal colors change.
 
 use crate::history_cell::ActivityDisclosure;
-use crate::key_hint::ShortcutHint;
-use crate::keymap::KeymapContext;
 use std::sync::Weak;
 
 use super::*;
@@ -14,12 +12,7 @@ const MAX_CACHED_ENTRIES: usize = 64;
 const MAX_CACHED_LAYOUT_BYTES: usize = 8 * 1024 * 1024;
 
 /// Keep disclosure controls outside selectable source without rendering hidden details.
-fn activity_layout(
-    cell: &dyn HistoryCell,
-    width: u16,
-    expanded: bool,
-    shortcut: Option<ShortcutHint>,
-) -> TextLayout {
+fn activity_layout(cell: &dyn HistoryCell, width: u16, expanded: bool) -> TextLayout {
     let lines = if expanded {
         cell.expanded_hyperlink_lines(width)
     } else {
@@ -36,15 +29,7 @@ fn activity_layout(
         (true, Some(ActivityDisclosure::Generic) | None) => "− Hide details".to_owned(),
         (false, Some(ActivityDisclosure::OutputLines(count))) => {
             let noun = if count == 1 { "line" } else { "lines" };
-            let mut label = format!("+ {count} {noun}");
-            if let Some(shortcut) = shortcut {
-                let hint = format!(" ({} to expand)", shortcut.display_label());
-                let indent = usize::from(width / 4).min(/*other*/ 4);
-                if Line::from(format!("{label}{hint}")).width() + indent <= usize::from(width) {
-                    label.push_str(&hint);
-                }
-            }
-            label
+            format!("+ {count} {noun}")
         }
         (false, Some(ActivityDisclosure::Generic) | None) => "+ Show details".to_owned(),
     };
@@ -56,10 +41,9 @@ fn cell_content_layout(
     width: u16,
     mode: HistoryRenderMode,
     presentation: CellPresentation,
-    shortcut: Option<ShortcutHint>,
 ) -> TextLayout {
     if presentation.disclosure {
-        activity_layout(cell, width, presentation.expanded, shortcut)
+        activity_layout(cell, width, presentation.expanded)
     } else {
         TextLayout::new(
             crate::history_cell::fullscreen_session_lines(cell, width, presentation.detailed, mode),
@@ -202,10 +186,6 @@ impl TranscriptView {
         }
         let mode = self.mode;
         let mut presentation = self.content_presentation(cell.as_ref(), full_content, mode);
-        let shortcut = self
-            .disclosure
-            .keymap
-            .primary_hint(KeymapContext::Global, "open_transcript");
         let shares_prompt_background = is_rich_user_prompt(cell.as_ref(), mode)
             && (0..index)
                 .rev()
@@ -228,7 +208,6 @@ impl TranscriptView {
                                 width,
                                 mode,
                                 previous_presentation,
-                                shortcut,
                             )
                         })
                 })
@@ -237,8 +216,7 @@ impl TranscriptView {
             index > 0 && !cell.is_stream_continuation() && !shares_prompt_background;
         presentation.shares_prompt_background = shares_prompt_background;
         Some(self.cache.get(cell, width, presentation, || {
-            let mut layout =
-                cell_content_layout(cell.as_ref(), width, mode, presentation, shortcut);
+            let mut layout = cell_content_layout(cell.as_ref(), width, mode, presentation);
             if shares_prompt_background {
                 layout = layout.without_leading_blank_row();
             }

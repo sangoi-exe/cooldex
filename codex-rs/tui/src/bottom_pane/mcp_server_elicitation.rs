@@ -46,6 +46,7 @@ use crate::bottom_pane::CancellationEvent;
 use crate::bottom_pane::ChatComposer;
 use crate::bottom_pane::ChatComposerConfig;
 use crate::bottom_pane::InputResult;
+use crate::bottom_pane::PromptHandoff;
 use crate::bottom_pane::bottom_pane_view::BottomPaneView;
 use crate::bottom_pane::scroll_state::ScrollState;
 use crate::bottom_pane::selection_popup_common::GenericDisplayRow;
@@ -820,6 +821,7 @@ pub(crate) struct McpServerElicitationOverlay {
     app_event_tx: AppEventSender,
     request: McpServerElicitationFormRequest,
     queue: VecDeque<McpServerElicitationFormRequest>,
+    handoff: PromptHandoff,
     composer: ChatComposer,
     answers: Vec<McpServerElicitationAnswerState>,
     current_idx: usize,
@@ -872,6 +874,7 @@ impl McpServerElicitationOverlay {
             app_event_tx,
             request,
             queue: VecDeque::new(),
+            handoff: PromptHandoff::Ready,
             composer,
             answers: Vec::new(),
             current_idx: 0,
@@ -1484,6 +1487,7 @@ impl McpServerElicitationOverlay {
     fn advance_queue_or_complete(&mut self) {
         if let Some(next) = self.queue.pop_front() {
             self.request = next;
+            self.handoff = PromptHandoff::NeedsPaint(None);
             self.reset_for_request();
             self.restore_current_draft();
         } else {
@@ -1898,6 +1902,13 @@ impl Renderable for McpServerElicitationOverlay {
 }
 
 impl BottomPaneView for McpServerElicitationOverlay {
+    // Merge-safety anchor: a message-only approval preselects Allow. It needs the
+    // same input handoff as other approvals, unlike a form with editable fields.
+    fn prompt_handoff(&mut self) -> Option<&mut PromptHandoff> {
+        (self.request.response_mode == McpServerElicitationResponseMode::ApprovalAction)
+            .then_some(&mut self.handoff)
+    }
+
     fn next_frame_delay(&self) -> Option<std::time::Duration> {
         self.composer.footer_flash_delay()
     }

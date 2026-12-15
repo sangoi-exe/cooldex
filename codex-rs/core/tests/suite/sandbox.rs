@@ -158,6 +158,7 @@ if __name__ == '__main__':
     p = Process(target=f, args=(lock,))
     p.start()
     p.join()
+    raise SystemExit(p.exitcode)
 "#;
 
     let command_cwd = AbsolutePathBuf::current_dir().expect("should be able to get current dir");

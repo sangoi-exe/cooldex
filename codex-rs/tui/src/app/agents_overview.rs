@@ -973,7 +973,10 @@ impl App {
             .extract_if(|id, _| *id == root_thread_id || self.agent_navigation.get(id).is_some())
             .flat_map(|(_, requests)| requests)
             .collect::<Vec<_>>();
-        for request in requests {
+        for mut request in requests {
+            // Merge-safety anchor: the active receiver can deliver this request after the
+            // thread-switch reset. Keep its origin distinct from a later live request.
+            request.replayed_on_selection = true;
             self.handle_server_request_event(app_server, request).await;
         }
     }

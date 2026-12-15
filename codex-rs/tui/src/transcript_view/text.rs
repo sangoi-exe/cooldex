@@ -47,15 +47,8 @@ pub(crate) struct TextLayout {
     rows: Vec<TextRow>,
     width: u16,
     pub(super) separated: bool,
-    pub(super) disclosure: bool,
     leading_blank_hidden: bool,
-    disclosure_control: Option<DisclosureControl>,
-}
-
-struct DisclosureControl {
-    label: String,
-    source_offset: usize,
-    row: usize,
+    disclosure_label: Option<String>,
 }
 
 struct TextRow {
@@ -78,9 +71,8 @@ impl TextLayout {
     /// Reflow the same displayed content revision, retaining styles, links and disclosure label.
     pub(super) fn rewrap(&self, width: u16) -> Self {
         let mut layout = Self::from_logical(self.logical.clone(), width);
-        if let Some(control) = &self.disclosure_control {
-            layout =
-                layout.with_disclosure_control_at(control.label.clone(), control.source_offset);
+        if let Some(label) = &self.disclosure_label {
+            layout = layout.with_disclosure_control(label.clone());
         }
         if self.leading_blank_hidden {
             layout = layout.without_leading_blank_row();
@@ -93,54 +85,26 @@ impl TextLayout {
     }
 
     /// Append a clipped interaction row outside the copied and searched source text.
-    pub(super) fn with_disclosure_control(self, label: String) -> Self {
-        let source_offset = self.text.len();
-        self.with_disclosure_control_at(label, source_offset)
-    }
-
-    /// Place a control after an activity, before any following auxiliary source text.
-    pub(super) fn with_disclosure_control_at(
-        mut self,
-        label: String,
-        source_offset: usize,
-    ) -> Self {
+    pub(super) fn with_disclosure_control(mut self, label: String) -> Self {
         if self.text.is_empty() || label.is_empty() {
             return self;
         }
-        if let Some(control) = self.disclosure_control.take() {
-            self.rows.remove(control.row);
-        }
-        let source_offset = self
-            .text
-            .floor_char_boundary(source_offset.min(self.text.len()));
-        let control_row = self
-            .rows
-            .iter()
-            .rposition(|row| row.source.end <= source_offset)
-            .map_or(/*default*/ 0, |row| row + 1);
+        let end = self.text.len();
         let indent = usize::from(self.width / 4).min(/*other*/ 4);
         let line = truncate_line_to_width(
             Line::from(format!("{}{label}", " ".repeat(indent))).dim(),
             usize::from(self.width),
         );
-        self.rows.insert(
-            control_row,
-            TextRow {
-                line: HyperlinkLine::from(line),
-                source: source_offset..source_offset,
-                line_end: None,
-                content_width: self.width,
-                first_column: indent,
-                prefix_columns: indent,
-                tabs: tabs::TabStops::default(),
-            },
-        );
-        self.disclosure = true;
-        self.disclosure_control = Some(DisclosureControl {
-            label,
-            source_offset,
-            row: control_row,
+        self.rows.push(TextRow {
+            line: HyperlinkLine::from(line),
+            source: end..end,
+            line_end: None,
+            content_width: self.width,
+            first_column: indent,
+            prefix_columns: indent,
+            tabs: tabs::TabStops::default(),
         });
+        self.disclosure_label = Some(label);
         self
     }
 
@@ -162,9 +126,6 @@ impl TextLayout {
         {
             self.rows.remove(/*index*/ 0);
             self.leading_blank_hidden = true;
-            if let Some(control) = &mut self.disclosure_control {
-                control.row = control.row.saturating_sub(/*rhs*/ 1);
-            }
         }
         self
     }
@@ -184,9 +145,6 @@ impl TextLayout {
                     tabs: tabs::TabStops::default(),
                 },
             );
-            if let Some(control) = &mut self.disclosure_control {
-                control.row += 1;
-            }
         }
         self
     }
@@ -239,7 +197,7 @@ impl TextLayout {
     }
 
     pub(super) fn disclosure_row(&self) -> Option<usize> {
-        self.disclosure_control.as_ref().map(|control| control.row)
+        self.disclosure_label.as_ref().map(|_| self.rows.len() - 1)
     }
 
     pub(super) fn disclosure_columns(&self) -> Range<u16> {
@@ -327,16 +285,7 @@ impl TextLayout {
 
     /// Find the display row containing a source position, including omitted wrapping whitespace.
     pub(super) fn row_for_offset(&self, offset: usize) -> usize {
-        let before_control = if let Some(control_row) = self.disclosure_row() {
-            let after_control = &self.rows[control_row + 1..];
-            let matching_rows = after_control.partition_point(|row| row.source.start <= offset);
-            if matching_rows > 0 {
-                return control_row + matching_rows;
-            }
-            control_row
-        } else {
-            self.rows.len()
-        };
+        let before_control = self.disclosure_row().unwrap_or(self.rows.len());
         self.rows[..before_control]
             .partition_point(|row| row.source.start <= offset)
             .saturating_sub(/*rhs*/ 1)
@@ -469,9 +418,8 @@ impl TextLayout {
             rows,
             width,
             separated: false,
-            disclosure: false,
             leading_blank_hidden: false,
-            disclosure_control: None,
+            disclosure_label: None,
         }
     }
 }

@@ -1207,6 +1207,13 @@ impl App {
         self.chat_widget.prepare_composer_images(protocol);
     }
 
+    fn protect_selected_prompt(&mut self, tui: &tui::Tui) {
+        if let Some(handoff @ PromptHandoff::Ready) = self.chat_widget.prompt_handoff() {
+            *handoff = PromptHandoff::NeedsPaint(None);
+            tui.frame_requester().schedule_frame();
+        }
+    }
+
     fn consume_prompt_handoff_input(
         &mut self,
         tui: &mut tui::Tui,

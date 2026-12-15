@@ -6,6 +6,8 @@
 use super::*;
 use crate::history_cell::HistoryRenderMode;
 use crate::history_cell::is_session_history_prefix_cell;
+use crate::keymap::KeymapContext;
+use crate::keymap::KeymapContextSet;
 use crate::keymap::RuntimeKeymap;
 use crate::motion::MotionMode;
 use crate::transcript_view::TranscriptBookmark;
@@ -276,12 +278,23 @@ impl TranscriptOverlay {
         self.view.toggle_activity_focus(&self.cells);
     }
 
-    pub(crate) fn is_activity_focused(&self) -> bool {
-        self.view.is_activity_focused()
-    }
-
-    pub(crate) fn can_focus_activity(&self) -> bool {
-        !self.pending_select_mode && self.view.can_focus_activity()
+    // Merge-safety anchor: App and resume previews share transcript actions, never the full global keymap.
+    pub(crate) fn keymap_contexts(&self, browsing: bool) -> KeymapContextSet {
+        if self.is_search_editing() {
+            return KeymapContextSet::new(KeymapContext::Editor);
+        }
+        let contexts = if browsing {
+            KeymapContextSet::browsing()
+        } else {
+            KeymapContextSet::transcript()
+        };
+        if self.pending_select_mode || !self.view.can_focus_activity() {
+            return contexts.without_activity();
+        }
+        if self.view.is_activity_focused() {
+            return contexts.with(KeymapContext::List);
+        }
+        contexts
     }
 
     pub(crate) fn begin_select_mode(&mut self) {
@@ -297,7 +310,11 @@ impl TranscriptOverlay {
     }
 
     pub(crate) fn owns_interaction_key(&self, key: KeyEvent) -> bool {
-        self.pending_select_mode || self.view.owns_interaction_key(key)
+        self.owns_key_before_chords(key, /*chord_pending*/ false)
+    }
+
+    pub(crate) fn owns_key_before_chords(&self, key: KeyEvent, chord_pending: bool) -> bool {
+        self.pending_select_mode || self.view.owns_interaction_key(key, chord_pending)
     }
 
     pub(crate) fn has_active_interaction(&self) -> bool {
@@ -471,7 +488,7 @@ impl TranscriptOverlay {
         }
         if !self.view.is_search_editing()
             && !self.view.is_select_mode()
-            && (!self.view.has_active_interaction() || !self.view.owns_interaction_key(key))
+            && (!self.view.has_active_interaction() || !self.owns_interaction_key(key))
             && self.keymap.find.is_pressed(key)
         {
             self.view.begin_search();

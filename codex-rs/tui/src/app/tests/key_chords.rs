@@ -1588,16 +1588,7 @@ async fn preset_menu_consumes_cancel_and_new_preset_keys() -> Result<()> {
     Ok(())
 }
 
-#[tokio::test]
-async fn activity_shortcuts_inspect_committed_details_and_return_to_the_draft() -> Result<()> {
-    use crate::app::test_support::buffer_text;
-    use crate::app::test_support::user_cell;
-    use crate::custom_terminal::test_support::last_rendered_buffer;
-    use crate::pager_overlay::Overlay;
-
-    let mut app = make_test_app().await;
-    let mut tui = crate::tui::test_support::make_test_tui()?;
-    let mut app_server = start_config_write_test_app_server(&app).await?;
+fn committed_activity() -> std::sync::Arc<dyn crate::history_cell::HistoryCell> {
     let mut activity = crate::exec_cell::new_active_exec_command(
         "activity".into(),
         vec!["echo visible\necho concealed".into()],
@@ -1608,10 +1599,26 @@ async fn activity_shortcuts_inspect_committed_details_and_return_to_the_draft() 
     );
     assert!(activity.complete_call(
         "activity",
-        crate::exec_cell::CommandOutput::new(/*exit_code*/ 0, String::new()),
+        crate::exec_cell::CommandOutput::new(
+            /*exit_code*/ 0,
+            "hidden output\nsecond\nthird\nlast output".into(),
+        ),
         std::time::Duration::ZERO,
     ));
-    app.transcript_cells = vec![user_cell("previous prompt"), std::sync::Arc::new(activity)];
+    std::sync::Arc::new(activity)
+}
+
+#[tokio::test]
+async fn activity_shortcuts_inspect_committed_details_and_return_to_the_draft() -> Result<()> {
+    use crate::app::test_support::buffer_text;
+    use crate::app::test_support::user_cell;
+    use crate::custom_terminal::test_support::last_rendered_buffer;
+    use crate::pager_overlay::Overlay;
+
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut app_server = start_config_write_test_app_server(&app).await?;
+    app.transcript_cells = vec![user_cell("previous prompt"), committed_activity()];
     app.chat_widget.apply_external_edit("draft".to_string());
 
     enum Entry {
@@ -1661,7 +1668,20 @@ async fn activity_shortcuts_inspect_committed_details_and_return_to_the_draft() 
         app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
             .await?;
         let preview = buffer_text(last_rendered_buffer(&tui.terminal));
-        assert!(preview.contains("details · esc back"), "{preview}");
+        let details = if matches!(entry, Entry::Default) {
+            "enter details · esc back"
+        } else {
+            "⌃x enter details · esc back"
+        };
+        assert!(preview.contains(details), "{preview}");
+        assert!(
+            preview.contains("last output") && preview.contains("+ 1 line"),
+            "{preview}"
+        );
+        assert!(
+            !preview.contains("to expand") && !preview.contains("hidden output"),
+            "{preview}"
+        );
         assert!(!preview.contains("concealed"), "{preview}");
         if !matches!(entry, Entry::Default) {
             press(&mut app, &mut tui, &mut app_server, ctrl('x')).await?;
@@ -1671,6 +1691,7 @@ async fn activity_shortcuts_inspect_committed_details_and_return_to_the_draft() 
             .await?;
         let expanded = buffer_text(last_rendered_buffer(&tui.terminal));
         assert!(expanded.contains("concealed"), "{expanded}");
+        assert!(expanded.contains("hidden output"), "{expanded}");
         press(
             &mut app,
             &mut tui,
@@ -1678,6 +1699,86 @@ async fn activity_shortcuts_inspect_committed_details_and_return_to_the_draft() 
             KeyCode::Char('q').into(),
         )
         .await?;
+        assert!(app.overlay.is_none());
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
+    }
+    app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn focused_activity_bindings_precede_passive_find_and_keep_the_match() -> Result<()> {
+    use crate::app::test_support::buffer_text;
+    use crate::app::test_support::user_cell;
+    use crate::custom_terminal::test_support::last_rendered_buffer;
+    use ratatui::style::Modifier;
+
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut app_server = start_config_write_test_app_server(&app).await?;
+    app.transcript_cells = vec![committed_activity(), user_cell("needle")];
+    app.chat_widget.apply_external_edit("draft".to_string());
+    for (binding, hint, keys) in [
+        (
+            "ctrl-x enter",
+            "⌃x enter details",
+            vec![ctrl('x'), KeyCode::Enter.into()],
+        ),
+        ("f3", "f3 details", vec![KeyCode::F(3).into()]),
+    ] {
+        let config: TuiKeymap = toml::from_str(&format!(
+            "[global]\nfocus_activity = 'ctrl-x t'\n[list]\naccept = '{binding}'"
+        ))?;
+        app.keymap = RuntimeKeymap::from_config(&config).expect("valid activity bindings");
+        app.chat_widget.apply_keymap_update(config, &app.keymap);
+        let focus = [ctrl('x'), KeyCode::Char('t').into()];
+        for key in focus {
+            press(&mut app, &mut tui, &mut app_server, key).await?;
+        }
+        for event in [
+            TuiEvent::Key(KeyCode::Char('/').into()),
+            TuiEvent::Paste("needle".into()),
+            TuiEvent::Draw,
+            TuiEvent::Key(KeyCode::Enter.into()),
+            TuiEvent::Draw,
+        ] {
+            app.handle_tui_event(&mut tui, &mut app_server, event)
+                .await?;
+        }
+        let accepted = buffer_text(last_rendered_buffer(&tui.terminal));
+        assert!(
+            accepted.contains("Find ·") && accepted.contains("esc latest"),
+            "{accepted}"
+        );
+        for key in focus {
+            press(&mut app, &mut tui, &mut app_server, key).await?;
+        }
+        app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+            .await?;
+        let preview = buffer_text(last_rendered_buffer(&tui.terminal));
+        assert!(
+            preview.contains(hint) && !preview.contains("hidden output"),
+            "{preview}"
+        );
+        for key in keys {
+            press(&mut app, &mut tui, &mut app_server, key).await?;
+        }
+        app.handle_tui_event(&mut tui, &mut app_server, TuiEvent::Draw)
+            .await?;
+        let buffer = last_rendered_buffer(&tui.terminal);
+        let expanded = buffer_text(buffer);
+        assert!(
+            expanded.contains("hidden output") && expanded.contains(hint),
+            "{expanded}"
+        );
+        let highlighted = buffer
+            .content()
+            .iter()
+            .filter(|cell| cell.modifier.contains(Modifier::REVERSED))
+            .map(ratatui::buffer::Cell::symbol)
+            .collect::<String>();
+        assert!(highlighted.contains("needle"), "{expanded}");
+        press(&mut app, &mut tui, &mut app_server, ctrl('t')).await?;
         assert!(app.overlay.is_none());
         assert_eq!(app.chat_widget.composer_text_with_pending(), "draft");
     }

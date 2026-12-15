@@ -254,10 +254,9 @@ fn page_keys_follow_pager_scroll_bindings() {
 }
 
 #[test]
-fn terminal_output_disclosure_follows_the_transcript_keymap() {
+fn terminal_output_disclosure_shows_only_the_count_outside_source_text() {
     use crate::exec_cell::CommandOutput;
     use crate::exec_cell::new_active_exec_command;
-    use crate::keymap::RuntimeKeymap;
     use codex_app_server_protocol::CommandExecutionSource;
 
     let mut cell = new_active_exec_command(
@@ -279,35 +278,9 @@ fn terminal_output_disclosure_follows_the_transcript_keymap() {
     let committed = text(&render(
         &mut view, &cells, /*width*/ 72, /*height*/ 6,
     ));
-    let hint = " (⌃t to expand)";
-    assert!(committed.contains(&format!("+ 5 lines{hint}")));
-    // Check where the hint is visible, so the copy/search exclusion cannot pass vacuously.
-    assert!(
-        !view
-            .layout(&cells, /*index*/ 0)
-            .unwrap()
-            .text()
-            .contains(hint)
-    );
-    // Warm layouts must follow config changes, including chords and disabling the action.
-    for (configured, expected) in [
-        (serde_json::json!("f12"), " (f12 to expand)"),
-        (serde_json::json!("ctrl-x t"), " (⌃x t to expand)"),
-        (serde_json::json!([]), ""),
-    ] {
-        let config = serde_json::from_value(serde_json::json!({
-            "global": {"open_transcript": configured}
-        }))
-        .unwrap();
-        let keymap = RuntimeKeymap::from_config(&config).unwrap();
-        view.set_keymap_bindings(&keymap);
-        assert_eq!(
-            text(&render(
-                &mut view, &cells, /*width*/ 72, /*height*/ 6,
-            )),
-            committed.replace(hint, expected),
-        );
-    }
+    assert!(committed.lines().any(|line| line.trim() == "+ 5 lines"));
+    let layout = view.layout(&cells, /*index*/ 0).unwrap();
+    assert!(!layout.text().contains("+ 5 lines"));
 }
 
 #[test]

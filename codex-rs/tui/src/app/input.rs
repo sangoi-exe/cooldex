@@ -129,13 +129,13 @@ impl App {
             self.cancel_pending_key_chord();
             return Some(key_event);
         }
-        if matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.owns_interaction_key(key_event))
+        let was_pending = self.key_chord_matcher.is_pending();
+        if matches!(&self.overlay, Some(Overlay::Transcript(overlay)) if overlay.owns_key_before_chords(key_event, was_pending))
             && !self.select_mode_owns_chord(key_event)
         {
             self.cancel_pending_key_chord();
             return Some(key_event);
         }
-        let was_pending = self.key_chord_matcher.is_pending();
         if !was_pending
             && contexts.is_warnings()
             && (crate::key_hint::plain(KeyCode::Char('k')).is_press(key_event)
@@ -247,21 +247,7 @@ impl App {
             let Overlay::Transcript(view) = overlay else {
                 return KeymapContextSet::new(KeymapContext::Pager);
             };
-            if view.is_search_editing() {
-                return KeymapContextSet::new(KeymapContext::Editor);
-            }
-            let contexts = if self.backtrack.overlay_preview_active {
-                KeymapContextSet::browsing()
-            } else {
-                KeymapContextSet::transcript()
-            };
-            if !view.can_focus_activity() {
-                return contexts.without_activity();
-            }
-            if view.is_activity_focused() {
-                return contexts.with(KeymapContext::List);
-            }
-            return contexts;
+            return view.keymap_contexts(self.backtrack.overlay_preview_active);
         }
         let voice_available = self.chat_widget.realtime_microphone_shortcut_available()
             || self.voice_owner_thread_id().is_some();
