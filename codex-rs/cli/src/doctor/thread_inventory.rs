@@ -444,25 +444,37 @@ fn parity_check_from_scan_and_rows(
 
 async fn scan_rollout_files(codex_home: &Path) -> RolloutScan {
     let mut scan = RolloutScan::default();
+    let mut roots = Vec::new();
     for (name, archived) in [
         (codex_rollout::SESSIONS_SUBDIR, false),
         (codex_rollout::ARCHIVED_SESSIONS_SUBDIR, true),
     ] {
         match RolloutCollection::resolve(codex_home, name) {
-            Ok(root) => {
-                scan_rollout_root(&root, archived, &mut scan).await;
-                scan.collections.push(root);
-            }
+            Ok(root) => roots.push((root, archived)),
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
             Err(err) => {
                 scan.record_scan_error(format!("{} ({err})", codex_home.join(name).display()))
             }
         }
     }
+    // Merge-safety anchor: a linked collection nested inside the other root owns its entire subtree, regardless of which collection Doctor visits first.
+    for (root, archived) in &roots {
+        let nested = roots.iter().find_map(|(other, _)| {
+            let suffix = other.target.strip_prefix(&root.target).ok()?;
+            (!suffix.as_os_str().is_empty()).then(|| root.configured.join(suffix))
+        });
+        scan_rollout_root(root, *archived, nested.as_deref(), &mut scan).await;
+    }
+    scan.collections = roots.into_iter().map(|(root, _)| root).collect();
     scan
 }
 
-async fn scan_rollout_root(root: &RolloutCollection, archived: bool, scan: &mut RolloutScan) {
+async fn scan_rollout_root(
+    root: &RolloutCollection,
+    archived: bool,
+    nested: Option<&Path>,
+    scan: &mut RolloutScan,
+) {
     let mut dirs = vec![root.configured.clone()];
     while let Some(dir) = dirs.pop() {
         if scan.reached_scan_cap {
@@ -496,7 +508,9 @@ async fn scan_rollout_root(root: &RolloutCollection, archived: bool, scan: &mut 
                 }
             };
             if file_type.is_dir() {
-                dirs.push(path);
+                if Some(path.as_path()) != nested {
+                    dirs.push(path);
+                }
                 continue;
             }
             let logical_path = codex_rollout::plain_rollout_path(&path);
@@ -892,8 +906,7 @@ mod tests {
     async fn thread_inventory_joins_linked_compressed_edit_and_reports_real_duplicate() {
         let fixture = Fixture::new().await;
         let home = fixture.codex_home.path();
-        let external = TempDir::new().expect("external storage");
-        let target = external.path().join("archived_sessions/history");
+        let target = home.join("archived_sessions/history");
         std::fs::create_dir_all(&target).expect("collection target");
         std::os::unix::fs::symlink(&target, home.join("sessions")).expect("linked collection");
         let thread = "00000000-0000-0000-0000-000000000001";
@@ -920,6 +933,8 @@ mod tests {
         let valid = check().await;
         assert_eq!(valid.status, CheckStatus::Ok);
         assert_detail(&valid, "rollout DB active files", "2");
+        assert_detail(&valid, "rollout DB archived files", "0");
+        assert_detail(&valid, "rollout DB archive mismatches", "0");
         assert_detail(&valid, "rollout DB missing active rows", "0");
         assert_detail(&valid, "rollout DB stale rows", "0");
         assert_detail(&valid, "rollout DB duplicate rollout thread ids", "0");
@@ -929,6 +944,34 @@ mod tests {
         let repeated = check().await;
         assert_eq!(repeated.status, CheckStatus::Warning);
         assert_detail(&repeated, "rollout DB duplicate rollout thread ids", "1");
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn thread_inventory_skips_nested_archive_before_visiting_it() {
+        let fixture = Fixture::new().await;
+        let home = fixture.codex_home.path();
+        let external = TempDir::new().expect("external storage");
+        let active = external.path().join("active");
+        let archive = active.join("2025/01/02/history");
+        std::fs::create_dir_all(&archive).expect("nested archive");
+        std::os::unix::fs::symlink(&active, home.join("sessions")).expect("linked active root");
+        std::os::unix::fs::symlink(&archive, home.join("archived_sessions"))
+            .expect("linked archive");
+        for (archived, id) in [
+            (false, "00000000-0000-0000-0000-000000000001"),
+            (true, "00000000-0000-0000-0000-000000000002"),
+        ] {
+            let path = fixture.write_rollout(archived, "2025-01-02T10-00-00", id);
+            let physical = path.canonicalize().expect("physical selection");
+            compress_rollout(&path);
+            fixture.insert_thread_row(id, &physical, archived).await;
+        }
+        let check =
+            thread_inventory_check_for_roots(home, &fixture.sqlite(), "test-provider").await;
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert_detail(&check, "rollout DB active files", "1");
+        assert_detail(&check, "rollout DB archived files", "1");
     }
 
     #[tokio::test]

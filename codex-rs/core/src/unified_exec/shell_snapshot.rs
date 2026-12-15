@@ -108,7 +108,7 @@ impl Session {
                     CODEX_THREAD_ID_ENV_VAR.to_string(),
                     session.thread_id().to_string(),
                 );
-                inject_session_env(&mut env, &session, environment);
+                inject_session_env(&mut env, &session, environment, config.codex_home.as_path());
                 inject_apply_patch_env(&mut env);
                 inject_permission_profile_env(
                     &mut env,

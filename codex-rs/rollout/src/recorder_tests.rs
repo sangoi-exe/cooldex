@@ -1815,22 +1815,34 @@ async fn list_threads_db_enabled_preserves_metadata_for_missing_rollout_paths()
     let cursor = page.next_cursor.expect("another thread remains");
     assert_eq!(cursor.thread_id(), Some(valid_thread_id));
     runtime.close().await;
-    let fallback = RolloutRecorder::list_threads(
-        Some(runtime),
-        &config,
-        /*page_size*/ 1,
-        Some(&cursor),
-        ThreadSortKey::CreatedAt,
-        SortDirection::Desc,
-        &[],
-        /*model_providers*/ None,
-        /*cwd_filters*/ None,
-        default_provider.as_str(),
-        /*search_term*/ None,
-    )
-    .await?;
+    let next_page = |state_db| {
+        RolloutRecorder::list_threads(
+            state_db,
+            &config,
+            /*page_size*/ 1,
+            Some(&cursor),
+            ThreadSortKey::CreatedAt,
+            SortDirection::Desc,
+            &[],
+            /*model_providers*/ None,
+            /*cwd_filters*/ None,
+            default_provider.as_str(),
+            /*search_term*/ None,
+        )
+    };
+    let error = next_page(Some(runtime))
+        .await
+        .expect_err("a failed catalog lookup cannot establish branch selection");
+    assert!(error.to_string().contains("closed pool"), "{error}");
+
+    let fallback = next_page(None).await?;
     assert_eq!(fallback.items.len(), 1);
     assert_eq!(fallback.items[0].path, older_path);
+    assert_eq!(
+        fallback.items[0].preview.as_deref(),
+        Some("Hello from user")
+    );
+    assert_eq!(fallback.next_cursor, None);
     Ok(())
 }
 

@@ -665,7 +665,7 @@ mod tests {
         assert_eq!(page.items[0].cli_version, "test_version");
         assert_eq!(page.items[0].source, SessionSource::Cli);
 
-        // Name query errors must abort DB-only lookup while ordinary listing keeps its fallback.
+        // A supplied catalog must answer both DB-only name queries and branch selection.
         codex_rollout::append_thread_name(home.path(), thread_id, "indexed name")
             .await
             .expect("write indexed name");
@@ -673,11 +673,25 @@ mod tests {
         resolve_thread_names(&store, &[thread_id], /*use_state_db_only*/ true)
             .await
             .expect_err("name query errors must be reported");
-        let fallback = store
+        let error = store
+            .list_threads(params.clone())
+            .await
+            .expect_err("ordinary listing must report a failed branch lookup");
+        assert!(
+            matches!(&error, ThreadStoreError::Internal { message } if message.contains("closed pool")),
+            "{error}"
+        );
+
+        let filesystem = LocalThreadStore::new(test_config(home.path()), /*state_db*/ None);
+        let fallback = filesystem
             .list_threads(params)
             .await
-            .expect("ordinary listing must preserve filesystem fallback");
+            .expect("ordinary listing without a catalog");
+        assert_eq!(fallback.next_cursor, None);
+        assert_eq!(fallback.items.len(), 1);
         assert_eq!(fallback.items[0].thread_id, thread_id);
+        assert_eq!(fallback.items[0].rollout_path, page.items[0].rollout_path);
+        assert_eq!(fallback.items[0].preview, "Hello from user");
         assert_eq!(fallback.items[0].name, None);
     }
 

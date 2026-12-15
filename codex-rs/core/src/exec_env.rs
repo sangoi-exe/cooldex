@@ -8,12 +8,14 @@ use codex_protocol::config_types::ShellEnvironmentPolicy;
 use codex_protocol::models::ActivePermissionProfile;
 use codex_protocol::shell_environment;
 use std::collections::HashMap;
+use std::path::Path;
 
 pub use codex_protocol::shell_environment::CODEX_SESSION_ID_ENV_VAR;
 pub use codex_protocol::shell_environment::CODEX_THREAD_ID_ENV_VAR;
 pub use codex_protocol::shell_environment::CODEX_TOOL_CALL_ID_ENV_VAR;
 pub(crate) use codex_protocol::shell_environment::set_tool_call_id_env_var;
 
+pub(crate) const CODEX_STATE_DB_OWNER_HOME_ENV_VAR: &str = "CODEX_STATE_DB_OWNER_HOME";
 pub(crate) const CODEX_STATE_DB_PATH_ENV_VAR: &str = "CODEX_STATE_DB_PATH";
 pub(crate) const CODEX_VERSION_ENV_VAR: &str = "CODEX_VERSION";
 
@@ -44,17 +46,31 @@ pub(crate) fn inject_session_env(
     env: &mut HashMap<String, String>,
     session: &Session,
     environment: &TurnEnvironment,
+    codex_home: &Path,
 ) {
     env.insert(
         CODEX_SESSION_ID_ENV_VAR.to_string(),
         session.session_id().to_string(),
     );
-    // Merge-safety anchor: only the local store knows which catalog won at startup.
-    // A shell reader cannot reconstruct session overrides or managed requirements from TOML.
-    env.remove(CODEX_STATE_DB_PATH_ENV_VAR);
+    // Merge-safety anchor: bind the open catalog to the session home, not to the
+    // shell's CODEX_HOME, which policy can remove and a nested command can change.
+    for key in [
+        CODEX_STATE_DB_OWNER_HOME_ENV_VAR,
+        CODEX_STATE_DB_PATH_ENV_VAR,
+    ] {
+        if cfg!(windows) {
+            env.retain(|name, _| !name.eq_ignore_ascii_case(key));
+        } else {
+            env.remove(key);
+        }
+    }
     if !environment.environment().is_remote()
         && let Some(db) = &session.services.state_db
     {
+        env.insert(
+            CODEX_STATE_DB_OWNER_HOME_ENV_VAR.to_string(),
+            codex_home.display().to_string(),
+        );
         env.insert(
             CODEX_STATE_DB_PATH_ENV_VAR.to_string(),
             db.sqlite().state_db_path().display().to_string(),

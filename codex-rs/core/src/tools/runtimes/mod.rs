@@ -6,6 +6,7 @@ small and focused and reuses the orchestrator for approvals + sandbox + retry.
 */
 use crate::exec_env::CODEX_PERMISSION_PROFILE_ENV_VAR;
 use crate::exec_env::CODEX_SESSION_ID_ENV_VAR;
+use crate::exec_env::CODEX_STATE_DB_OWNER_HOME_ENV_VAR;
 use crate::exec_env::CODEX_STATE_DB_PATH_ENV_VAR;
 use crate::exec_env::CODEX_THREAD_ID_ENV_VAR;
 use crate::exec_env::CODEX_TOOL_CALL_ID_ENV_VAR;
@@ -357,6 +358,7 @@ pub(crate) fn maybe_wrap_shell_lc_with_snapshot(
         &override_env,
         &[
             CODEX_PERMISSION_PROFILE_ENV_VAR,
+            CODEX_STATE_DB_OWNER_HOME_ENV_VAR,
             CODEX_STATE_DB_PATH_ENV_VAR,
             CODEX_APPLY_PATCH_PRESERVE_LINE_ENDINGS_ENV_VAR,
             PLUGIN_METRICS_OUTPUT_ENV_VAR,
