@@ -11,6 +11,12 @@ use super::*;
 use crate::app::tests::make_test_app_with_channels;
 use crate::chatwidget::tests::helpers::normalize_agent_center_snapshot;
 use codex_config::types::AgentsOverviewGrouping as PersistedAgentsOverviewGrouping;
+use codex_protocol::items::AgentMessageContent;
+use codex_protocol::items::AgentMessageItem;
+use codex_protocol::items::TurnItem;
+use codex_protocol::models::MessagePhase;
+use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ItemCompletedEvent;
 
 #[tokio::test]
 async fn overview_worktree_creation_busy_state() {
@@ -503,18 +509,50 @@ async fn shared_overview_seeds_once_and_retains_locally_resumed_history() -> Res
         "2025-01-11T12-00-00",
         &ids[10].to_string(),
     );
-    let mut history = std::fs::read_to_string(&message_path)?;
-    history.push_str(
-        &serde_json::json!({
-            "timestamp": "2025-01-11T12:00:01Z",
-            "ordinal": history.lines().count(),
-            "type": "event_msg",
-            "payload": { "type": "agent_message", "message": "Found the regression in the parser." }
+    let mut history = std::fs::read_to_string(&message_path)?
+        .lines()
+        .map(serde_json::from_str::<serde_json::Value>)
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let completion = history.pop().expect("seeded task completion");
+    assert_eq!(completion["payload"]["type"], "task_complete");
+    let turn_id = completion["payload"]["turn_id"]
+        .as_str()
+        .expect("seeded turn ID");
+    let timestamp = completion["timestamp"]
+        .as_str()
+        .expect("seeded completion time");
+    let answer = EventMsg::ItemCompleted(ItemCompletedEvent {
+        thread_id: ids[10],
+        turn_id: turn_id.to_string(),
+        item: TurnItem::AgentMessage(AgentMessageItem {
+            id: "final-answer".to_string(),
+            content: vec![AgentMessageContent::Text {
+                text: "Found the regression in the parser.".to_string(),
+            }],
+            phase: Some(MessagePhase::FinalAnswer),
+            memory_citation: None,
+            delivery: None,
+            questions: None,
+        }),
+        content_token_count: None,
+        started_at_ms: None,
+        completed_at_ms: chrono::DateTime::parse_from_rfc3339(timestamp)?.timestamp_millis(),
+    });
+    history.push(serde_json::json!({
+        "timestamp": timestamp,
+        "type": "event_msg",
+        "payload": answer,
+    }));
+    history.push(completion);
+    let contents = history
+        .into_iter()
+        .enumerate()
+        .map(|(ordinal, mut record)| {
+            record["ordinal"] = serde_json::json!(ordinal);
+            format!("{record}\n")
         })
-        .to_string(),
-    );
-    history.push('\n');
-    std::fs::write(message_path, history)?;
+        .collect::<String>();
+    std::fs::write(message_path, contents)?;
     let config = app.config.clone();
     let mut app_server = Box::pin(crate::start_embedded_app_server_for_picker(&config)).await?;
     for thread_id in [ids[0], ids[11]] {

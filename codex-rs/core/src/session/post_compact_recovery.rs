@@ -74,17 +74,6 @@ impl Session {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) async fn record_post_compact_recovery_sampling_success(
-        &self,
-        identity: &PostCompactRecoveryIdentity,
-        turn_id: &str,
-    ) -> CodexResult<()> {
-        let _persistence_guard = self.acquire_thread_settings_persistence().await;
-        self.record_post_compact_recovery_sampling_success_inner(identity, turn_id)
-            .await
-    }
-
     /// Records a recovery proof only while the sampling task remains uncancelled after persistence-publication admission, and publishes proof failures before retirement can hide them.
     pub(crate) async fn record_post_compact_recovery_sampling_success_for_task(
         &self,
@@ -98,7 +87,7 @@ impl Session {
             return Err(CodexErr::TurnAborted);
         }
         let result = self
-            .record_post_compact_recovery_sampling_success_inner(identity, &turn_context.sub_id)
+            .record_post_compact_recovery_sampling_success_inner(identity, turn_context)
             .await;
         if let Err(error) = &result {
             self.emit_turn_error_lifecycle(
@@ -120,35 +109,39 @@ impl Session {
     async fn record_post_compact_recovery_sampling_success_inner(
         &self,
         identity: &PostCompactRecoveryIdentity,
-        turn_id: &str,
+        turn_context: &TurnContext,
     ) -> CodexResult<()> {
         let application = {
             let state = self.state.lock().await;
             state
                 .post_compact_recovery
-                .application_for_sampling_success(identity, turn_id)
+                .application_for_sampling_success(identity, &turn_context.sub_id)
         };
         let application = match application {
             Ok(application) => application,
             Err(failure) => return Err(self.block_post_compact_recovery(failure).await),
         };
-        let live_thread = match self
-            .live_thread_for_persistence("append the post-compact recovery application proof")
-        {
-            Ok(live_thread) => live_thread,
-            Err(error) => {
+        if !turn_context.config.ephemeral {
+            let live_thread = match self
+                .live_thread_for_persistence("append the post-compact recovery application proof")
+            {
+                Ok(live_thread) => live_thread,
+                Err(error) => {
+                    return Err(CodexErr::Fatal(format!(
+                        "failed to persist post-compact recovery application proof: {error}"
+                    )));
+                }
+            };
+            if let Err(error) = live_thread
+                .append_items_durably(&[RolloutItem::PostCompactRecoveryApplied(
+                    application.clone(),
+                )])
+                .await
+            {
                 return Err(CodexErr::Fatal(format!(
                     "failed to persist post-compact recovery application proof: {error}"
                 )));
             }
-        };
-        if let Err(error) = live_thread
-            .append_items_durably(&[RolloutItem::PostCompactRecoveryApplied(application.clone())])
-            .await
-        {
-            return Err(CodexErr::Fatal(format!(
-                "failed to persist post-compact recovery application proof: {error}"
-            )));
         }
         let mut state = self.state.lock().await;
         if let Err(failure) = state
@@ -157,7 +150,7 @@ impl Session {
         {
             state.post_compact_recovery.block(failure);
             return Err(CodexErr::Fatal(format!(
-                "durable post-compact recovery proof no longer matches live state: {failure}"
+                "post-compact recovery application no longer matches live state: {failure}"
             )));
         }
         Ok(())

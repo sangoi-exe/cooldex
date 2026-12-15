@@ -583,7 +583,11 @@ async fn reconnect_restores_offscreen_profile_before_submitting_turn() -> Result
     app.active_thread_id = Some(displayed);
     for id in [primary, displayed] {
         let mut session = test_thread_session(id, cwd.clone());
-        session.permission_profile = PermissionProfile::Disabled;
+        session.permission_profile = if id == primary {
+            PermissionProfile::workspace_write()
+        } else {
+            PermissionProfile::Disabled
+        };
         app.ensure_thread_channel(id)
             .store
             .lock()

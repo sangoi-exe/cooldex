@@ -1148,23 +1148,33 @@ sandbox = "unelevated"
     Ok(())
 }
 
-// Merge-safety anchor: cold V1 resume restores the latest owned role policy from the explicit path or full managed lineage, not from inherited or bounded history.
-#[test_case(Some(false), false, true; "external_standard")]
-#[test_case(Some(true), false, true; "external_daybreak")]
-#[test_case(None, false, true; "external_cleared")]
+fn local_thread_store(codex_home: &Path) -> LocalThreadStore {
+    LocalThreadStore::new(
+        LocalThreadStoreConfig {
+            codex_home: codex_home.to_path_buf(),
+            sqlite: codex_state::SqliteConfig::new_for_testing(codex_home.abs()),
+            default_model_provider_id: "mock_provider".to_string(),
+        },
+        /*state_db*/ None,
+    )
+}
+
+// Merge-safety anchor: cold V1 resume restores the latest owned role policy from the selected explicit path or full managed lineage, not from inherited or bounded history.
+#[test_case(Some(false), false, true; "selected_path_standard")]
+#[test_case(Some(true), false, true; "selected_path_daybreak")]
+#[test_case(None, false, true; "selected_path_cleared")]
 #[test_case(Some(true), true, true; "managed_compaction")]
-#[test_case(Some(true), false, false; "external_root_ignores_child_policy")]
+#[test_case(Some(true), false, false; "selected_path_root_ignores_child_policy")]
 #[tokio::test]
 async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
     policy: Option<bool>,
-    managed: bool,
+    compacted: bool,
     threadspawn: bool,
 ) -> Result<()> {
     const STAMP: &str = "2025-01-05T12-00-00";
     const TIMESTAMP: &str = "2025-01-05T12:00:00Z";
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
-    let external_home = TempDir::new()?;
     MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
     let source = if threadspawn {
         RolloutSessionSource::SubAgent(SubAgentSource::ThreadSpawn {
@@ -1177,13 +1187,8 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
     } else {
         RolloutSessionSource::Cli
     };
-    let history_home = if managed {
-        codex_home.path()
-    } else {
-        external_home.path()
-    };
     let thread_id = create_fake_rollout_with_source(
-        history_home,
+        codex_home.path(),
         STAMP,
         TIMESTAMP,
         "Saved child history",
@@ -1191,7 +1196,7 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
         None,
         source.clone(),
     )?;
-    let path = rollout_path(history_home, STAMP, &thread_id);
+    let path = rollout_path(codex_home.path(), STAMP, &thread_id);
     let contents = std::fs::read_to_string(&path)?;
     let mut lines = contents
         .lines()
@@ -1237,7 +1242,7 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
         )
         .await?;
     }
-    if managed {
+    if compacted {
         append_rollout_item_to_path(
             &path,
             &RolloutItem::Compacted(Box::new(CompactedItem {
@@ -1271,15 +1276,8 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
         .await?;
     }
 
-    if managed {
-        let store = LocalThreadStore::new(
-            LocalThreadStoreConfig {
-                codex_home: codex_home.path().to_path_buf(),
-                sqlite: codex_state::SqliteConfig::new_for_testing(codex_home.path().abs()),
-                default_model_provider_id: "mock_provider".to_string(),
-            },
-            /*state_db*/ None,
-        );
+    if compacted {
+        let store = local_thread_store(codex_home.path());
         let context = store
             .load_latest_model_context(LoadThreadHistoryParams {
                 thread_id: thread_id_typed,
@@ -1297,18 +1295,6 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
             RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event))
                 if event.thread_id == Some(thread_id_typed)
         )));
-    } else {
-        // A same-ID rollout under CODEX_HOME must not replace the selected external path.
-        let competing_path = rollout_path(codex_home.path(), STAMP, &thread_id);
-        std::fs::create_dir_all(competing_path.parent().expect("rollout directory"))?;
-        std::fs::copy(&path, &competing_path)?;
-        let mut competing = owned;
-        competing.thread_settings.agent_role_daybreak = Some(!policy.unwrap_or(false));
-        append_rollout_item_to_path(
-            &competing_path,
-            &RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(competing)),
-        )
-        .await?;
     }
 
     let mut app = TestAppServer::builder()
@@ -1320,7 +1306,7 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
     let resume_id = app
         .send_thread_resume_request(ThreadResumeParams {
             thread_id: thread_id.clone(),
-            path: (!managed).then_some(path.clone()),
+            path: (!compacted).then_some(path.clone()),
             model: Some("mock-model".to_string()),
             cwd: Some(
                 normalized_existing_path(codex_home.path())?
@@ -1336,14 +1322,11 @@ async fn cold_resume_restores_v1_threadspawn_owned_role_policy(
     assert_eq!(resumed.thread.id, thread_id);
     assert_eq!(resumed.thread.history_mode, ThreadHistoryMode::Paginated);
     let selected = resumed.thread.path.expect("resumed path");
-    if managed {
-        assert!(!path.exists());
-    } else {
-        assert_eq!(
-            normalized_existing_path(&selected)?,
-            normalized_existing_path(&path)?
-        );
-    }
+    assert!(!path.exists());
+    assert_eq!(
+        read_session_meta_line(&selected).await?.meta.id,
+        thread_id_typed
+    );
     assert!(
         timeout(DEFAULT_READ_TIMEOUT, app.shutdown_gracefully())
             .await??
@@ -2086,22 +2069,37 @@ async fn thread_resume_preserves_goal_first_and_fork_human_reviewer() -> Result<
         } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
         assert_eq!(approvals_reviewer, ApprovalsReviewer::User);
         timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
-        let (items, _, _) =
-            RolloutRecorder::load_rollout_items(fork_thread.path.as_ref().expect("fork rollout"))
-                .await?;
-        assert_eq!(
+        let parent_id = ThreadId::from_string(&thread.id)?;
+        let child_id = ThreadId::from_string(&fork_thread.id)?;
+        let fork_path = fork_thread.path.as_ref().expect("fork rollout");
+        let base = read_session_meta_line(fork_path)
+            .await?
+            .meta
+            .history_base
+            .expect("inherited history");
+        assert_eq!(base.thread_id, parent_id);
+        let settings_owners = |items: &[RolloutItem]| {
             items
-                .into_iter()
+                .iter()
                 .filter_map(|item| match item {
-                    RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) =>
-                        event.thread_id,
+                    RolloutItem::EventMsg(EventMsg::ThreadSettingsApplied(event)) => {
+                        Some(event.thread_id)
+                    }
                     _ => None,
                 })
-                .collect::<Vec<_>>(),
-            vec![
-                ThreadId::from_string(&thread.id)?,
-                ThreadId::from_string(&fork_thread.id)?,
-            ]
+                .collect::<Vec<_>>()
+        };
+        let (items, _, _) = RolloutRecorder::load_rollout_items(fork_path).await?;
+        assert_eq!(settings_owners(&items), vec![Some(child_id)]);
+        let history = local_thread_store(codex_home.path())
+            .load_history(LoadThreadHistoryParams {
+                thread_id: child_id,
+                include_archived: false,
+            })
+            .await?;
+        assert_eq!(
+            settings_owners(&history.items),
+            vec![Some(parent_id), Some(child_id)]
         );
 
         (thread.id, fork_thread.id)
@@ -2207,6 +2205,16 @@ async fn thread_resume_preserves_acknowledged_model_effort_and_approval_settings
             .await?;
         let ThreadForkResponse { thread, .. } =
             timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(fork_id)).await??;
+
+        mcp.start_turn_and_wait_for_completion(TurnStartParams {
+            thread_id: thread.id.clone(),
+            input: vec![UserInput::Text {
+                text: "materialize the fork's local turn context".to_string(),
+                text_elements: Vec::new(),
+            }],
+            ..Default::default()
+        })
+        .await?;
 
         let update_id = mcp
             .send_thread_settings_update_request(ThreadSettingsUpdateParams {
@@ -7157,29 +7165,74 @@ async fn thread_resume_uses_path_over_non_running_thread_id() -> Result<()> {
 }
 
 #[tokio::test]
-async fn thread_resume_can_load_source_by_external_path() -> Result<()> {
-    assert_resume_from_external_path(/*windowed*/ false).await
-}
-
-#[tokio::test]
-async fn thread_resume_windowed_can_load_source_by_external_path() -> Result<()> {
-    assert_resume_from_external_path(/*windowed*/ true).await
-}
-
-async fn assert_resume_from_external_path(windowed: bool) -> Result<()> {
+async fn thread_resume_rejects_conflicting_external_path_without_writing() -> Result<()> {
+    const STAMP: &str = "2025-01-05T12-00-00";
     let server = create_mock_responses_server_repeating_assistant("Done").await;
     let codex_home = TempDir::new()?;
     let external_home = TempDir::new()?;
     mock_responses_config(&server.uri()).write(codex_home.path())?;
     let thread_id = create_fake_rollout(
-        external_home.path(),
+        codex_home.path(),
+        STAMP,
+        "2025-01-05T12:00:00Z",
+        "selected history",
+        Some("mock_provider"),
+        None,
+    )?;
+    let selected = rollout_path(codex_home.path(), STAMP, &thread_id);
+    let external = external_home
+        .path()
+        .join(selected.file_name().expect("rollout filename"));
+    let original = std::fs::read_to_string(&selected)?;
+    let conflicting = original.replace("selected history", "conflicting history");
+    assert_ne!(original, conflicting);
+    std::fs::write(&external, &conflicting)?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .build_initialized()
+        .await?;
+    let resume_id = mcp
+        .send_thread_resume_request(ThreadResumeParams {
+            thread_id,
+            path: Some(external.clone()),
+            ..Default::default()
+        })
+        .await?;
+    let error: JSONRPCError = timeout(
+        DEFAULT_READ_TIMEOUT,
+        mcp.read_stream_until_error_message(RequestId::Integer(resume_id)),
+    )
+    .await??;
+    assert!(error.error.message.contains("stale path"), "{error:?}");
+    timeout(DEFAULT_READ_TIMEOUT, mcp.shutdown_gracefully()).await??;
+    assert_eq!(std::fs::read_to_string(selected)?, original);
+    assert_eq!(std::fs::read_to_string(external)?, conflicting);
+    Ok(())
+}
+
+#[tokio::test]
+async fn thread_resume_can_load_source_by_selected_path() -> Result<()> {
+    assert_resume_from_selected_path(/*windowed*/ false).await
+}
+
+#[tokio::test]
+async fn thread_resume_windowed_can_load_source_by_selected_path() -> Result<()> {
+    assert_resume_from_selected_path(/*windowed*/ true).await
+}
+
+async fn assert_resume_from_selected_path(windowed: bool) -> Result<()> {
+    let server = create_mock_responses_server_repeating_assistant("Done").await;
+    let codex_home = TempDir::new()?;
+    mock_responses_config(&server.uri()).write(codex_home.path())?;
+    let thread_id = create_fake_rollout(
+        codex_home.path(),
         "2025-01-05T12-00-00",
         "2025-01-05T12:00:00Z",
-        "external path history",
+        "selected path history",
         Some("mock_provider"),
         /*git_info*/ None,
     )?;
-    let thread_path = rollout_path(external_home.path(), "2025-01-05T12-00-00", &thread_id);
+    let thread_path = rollout_path(codex_home.path(), "2025-01-05T12-00-00", &thread_id);
 
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -7207,18 +7260,19 @@ async fn assert_resume_from_external_path(windowed: bool) -> Result<()> {
     } = timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(resume_id)).await??;
     assert_eq!(resumed.id, thread_id);
     let resumed_path = resumed.path.as_ref().expect("resumed thread path");
+    assert!(!thread_path.exists());
     assert_eq!(
-        normalized_existing_path(resumed_path)?,
-        normalized_existing_path(&thread_path)?
+        read_session_meta_line(resumed_path).await?.meta.id,
+        ThreadId::from_string(&thread_id)?
     );
-    assert_eq!(resumed.preview, "external path history");
+    assert_eq!(resumed.history_mode, ThreadHistoryMode::Paginated);
+    assert_eq!(resumed.preview, "selected path history");
     assert_eq!(resumed.status, ThreadStatus::Idle);
     if windowed {
         assert_eq!(
             history_window,
             Some(codex_app_server_protocol::ThreadHistoryWindow::default())
         );
-        assert_eq!(resumed.history_mode, ThreadHistoryMode::Paginated);
         assert!(!resumed.turns.is_empty());
         assert!(
             resumed
@@ -7230,7 +7284,7 @@ async fn assert_resume_from_external_path(windowed: bool) -> Result<()> {
             matches!(
                 &item.payload,
                 ThreadItemPayload::UserMessage { content, .. }
-                    if content.iter().any(|input| matches!(input, UserInput::Text { text, .. } if text == "external path history"))
+                    if content.iter().any(|input| matches!(input, UserInput::Text { text, .. } if text == "selected path history"))
             )
         }));
         assert_eq!(

@@ -80,7 +80,7 @@ pub(super) async fn resume_thread(
     let _live_writer_guard = store.live_writer_locks.lock(params.thread_id).await;
     store.ensure_live_recorder_absent(params.thread_id).await?;
     let writer_lock = store.acquire_resume_writer_lock(params.thread_id)?;
-    let rollout_path = match params.rollout_path {
+    let requested = match params.rollout_path {
         Some(rollout_path) => rollout_path,
         None => {
             let resolved = if params.include_archived {
@@ -100,7 +100,7 @@ pub(super) async fn resume_thread(
         }
     };
     let rollout_path =
-        super::read_thread::resolve_requested_rollout_path(store, rollout_path).await?;
+        super::read_thread::resolve_requested_rollout_path(store, requested.clone()).await?;
     if !params.include_archived
         && super::helpers::rollout_path_is_archived(&store.config.codex_home, &rollout_path)
     {
@@ -117,9 +117,14 @@ pub(super) async fn resume_thread(
         })?;
     // Merge-safety anchor: publish old local history under writer ownership before validating
     // a cached revision or opening a recorder. Neither preview nor a warm attach may move it.
-    let rollout_path =
-        super::layout_import::on_resume(store, params.thread_id, rollout_path, writer_lock.clone())
-            .await?;
+    let rollout_path = super::layout_import::on_resume(
+        store,
+        params.thread_id,
+        &requested,
+        rollout_path,
+        writer_lock.clone(),
+    )
+    .await?;
     let history = match params.history {
         Some(history)
             if !matches!(

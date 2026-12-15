@@ -75,7 +75,6 @@ use codex_protocol::protocol::SessionSource as ProtocolSessionSource;
 use codex_protocol::protocol::ThreadMemoryMode;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::protocol::TurnStartedEvent;
-use codex_protocol::protocol::UserMessageEvent;
 use codex_protocol::user_input::ByteRange;
 use codex_protocol::user_input::TextElement;
 use codex_rollout::RolloutItem;
@@ -1048,7 +1047,7 @@ async fn thread_read_loaded_include_turns_reads_store_history_without_rollout_pa
     store
         .append_items(AppendThreadItemsParams {
             thread_id,
-            items: store_history_items(),
+            items: store_history_items(thread_id),
         })
         .await?;
 
@@ -1770,6 +1769,10 @@ async fn thread_read_include_turns_rejects_unmaterialized_loaded_thread() -> Res
             .contains("includeTurns is unavailable before first user message"),
         "unexpected error: {}",
         read_err.error.message
+    );
+    assert!(
+        !thread_path.exists(),
+        "a rejected read must not create a rollout"
     );
 
     Ok(())
@@ -2856,7 +2859,7 @@ async fn seed_pathless_store_thread(
     store
         .append_items(AppendThreadItemsParams {
             thread_id,
-            items: store_history_items(),
+            items: store_history_items(thread_id),
         })
         .await?;
     store
@@ -2872,17 +2875,35 @@ async fn seed_pathless_store_thread(
     Ok(())
 }
 
-fn store_history_items() -> Vec<RolloutItem> {
-    vec![RolloutItem::EventMsg(EventMsg::UserMessage(
-        UserMessageEvent {
-            client_id: None,
-            message: "history from store".to_string(),
-            images: None,
-            local_images: Vec::new(),
-            audio: Some(vec!["https://example.com/recording.mp3".to_string()]),
-            local_audio: vec!["recording.wav".into()],
-            text_elements: Vec::new(),
-            ..Default::default()
-        },
-    ))]
+// Merge-safety anchor: pathless history retains canonical completed items, not standalone user-message events.
+fn store_history_items(thread_id: codex_protocol::ThreadId) -> Vec<RolloutItem> {
+    use codex_protocol::user_input::UserInput;
+
+    let turn_id = Uuid::now_v7().to_string();
+    vec![
+        paginated_turn_started(&turn_id),
+        paginated_completed_item(
+            thread_id,
+            &turn_id,
+            CoreTurnItem::UserMessage(UserMessageItem {
+                id: Uuid::now_v7().to_string(),
+                client_id: None,
+                content: vec![
+                    UserInput::Text {
+                        text: "history from store".to_string(),
+                        text_elements: Vec::new(),
+                    },
+                    UserInput::Audio {
+                        audio: codex_protocol::models::AudioReference::Inline {
+                            audio_url: "https://example.com/recording.mp3".to_string(),
+                        },
+                    },
+                    UserInput::LocalAudio {
+                        path: "recording.wav".into(),
+                    },
+                ],
+            }),
+        ),
+        paginated_turn_completed(&turn_id),
+    ]
 }

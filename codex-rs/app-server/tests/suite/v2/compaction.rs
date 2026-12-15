@@ -124,6 +124,11 @@ async fn prediction_forks_do_not_auto_compact(post_turn_percent: u8) -> Result<(
         skill_dir.join("SKILL.md"),
         "---\nname: cache-test\ndescription: Retain this skill metadata across prediction forks.\n---\nUse the original context.\n",
     )?;
+    // Merge-safety anchor: discovery alone does not enable a skill in Cooldex.
+    std::fs::write(
+        codex_home.path().join("config-extensions.toml"),
+        "[[skills.config]]\nname = \"cache-test\"\nenabled = true\n",
+    )?;
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .build_initialized()
@@ -135,6 +140,7 @@ async fn prediction_forks_do_not_auto_compact(post_turn_percent: u8) -> Result<(
         })
         .await?;
     send_turn_and_wait(&mut mcp, &parent.thread.id, "Seed").await?;
+    assert!(mock.requests()[0].body_contains_text("Retain this skill metadata"));
     let fork_id = mcp
         .send_thread_fork_request(ThreadForkParams {
             thread_id: parent.thread.id.clone(),

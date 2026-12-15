@@ -8486,7 +8486,7 @@ async fn in_app_resume_uses_configured_or_explicit_cwd() -> Result<()> {
             )
             .map_err(std::io::Error::other)?;
         }
-        let config = ConfigBuilder::default()
+        let mut config = ConfigBuilder::default()
             .codex_home(codex_home.clone())
             .loader_overrides(LoaderOverrides::without_managed_config_for_tests())
             .harness_overrides(ConfigOverrides {
@@ -8495,6 +8495,7 @@ async fn in_app_resume_uses_configured_or_explicit_cwd() -> Result<()> {
             })
             .build()
             .await?;
+        config.sqlite = codex_state::SqliteConfig::new_for_testing(codex_home.as_path().abs());
         let filename_timestamp = "2025-01-05T12-00-00";
         let thread_id = app_test_support::create_fake_rollout(
             &codex_home,
@@ -8552,7 +8553,11 @@ async fn in_app_resume_uses_configured_or_explicit_cwd() -> Result<()> {
                     &crate::AppServerTarget::Embedded,
                     Vec::new(),
                     LoaderOverrides::without_managed_config_for_tests(),
-                    /*state_db*/ None,
+                    crate::init_state_db_for_app_server_target(
+                        &config,
+                        &crate::AppServerTarget::Embedded,
+                    )
+                    .await?,
                     Arc::clone(&environment_manager),
                 )
                 .await?,

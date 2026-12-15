@@ -1071,6 +1071,11 @@ async fn resume_revalidates_persisted_thread_after_config_load(
             let resumed: ThreadResumeResponse =
                 serde_json::from_value(resumed.expect("rejoin thread resumed during config load"))?;
             let concurrent: ThreadResumeResponse = serde_json::from_value(mutation_response)?;
+            let selected = concurrent.thread.path.expect("converted anchor");
+            assert_eq!(resumed.thread.path.as_ref(), Some(&selected));
+            assert_eq!(selected.file_name(), path.file_name());
+            assert!(selected.is_file());
+            assert!(!path.exists());
             assert_eq!(
                 (resumed.thread.id, concurrent.thread.id),
                 (thread_id.clone(), thread_id)

@@ -1087,9 +1087,11 @@ async fn assigned_forks_inherit_projects_for_persistent_and_ephemeral_children()
         .await?;
 
     server.clear_message_buffer();
+    // Merge-safety anchor: both forks request metadata only so a full-history notice cannot mask lifecycle ordering.
     let fork_id = server
         .send_thread_fork_request(ThreadForkParams {
             thread_id: started.thread.id.clone(),
+            exclude_turns: true,
             ..Default::default()
         })
         .await?;
@@ -1106,6 +1108,7 @@ async fn assigned_forks_inherit_projects_for_persistent_and_ephemeral_children()
         .send_thread_fork_request(ThreadForkParams {
             thread_id: started.thread.id,
             ephemeral: true,
+            exclude_turns: true,
             ..Default::default()
         })
         .await?;

@@ -22,6 +22,7 @@ use serde::Serialize;
 use super::LocalThreadStore;
 use super::WriterLockGuard;
 use super::helpers;
+use super::helpers::Collection;
 use crate::ThreadStoreError;
 use crate::ThreadStoreResult;
 
@@ -83,6 +84,7 @@ fn failure(error: impl std::fmt::Display) -> ThreadStoreError {
 pub(super) async fn on_resume(
     store: &LocalThreadStore,
     owner: ThreadId,
+    requested: &Path,
     path: PathBuf,
     lock: WriterLockGuard,
 ) -> ThreadStoreResult<PathBuf> {
@@ -91,11 +93,25 @@ pub(super) async fn on_resume(
         .map_err(failure)?;
     let marker = codex_rollout::layout_import_marker(&home, owner);
     let recovery = tokio::fs::try_exists(&marker).await.map_err(failure)?;
-    let Some((root, layout)) = [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR]
-        .into_iter()
-        .map(|name| home.join(name))
-        .find_map(|root| managed_rollout_layout(&root, &path).map(|layout| (root, layout)))
-    else {
+    let requested = store.config.codex_home.join(requested);
+    let mut managed = None;
+    for name in [SESSIONS_SUBDIR, ARCHIVED_SESSIONS_SUBDIR] {
+        let root = match Collection::resolve(&store.config.codex_home, name) {
+            Ok(root) => root,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => return Err(failure(err)),
+        };
+        if managed_rollout_layout(&root.configured, &requested).is_some()
+            && !path.starts_with(&root.target)
+        {
+            return Err(failure(invalid(&requested)));
+        }
+        if let Some(layout) = root.layout(&path) {
+            managed = Some((root, layout));
+            break;
+        }
+    }
+    let Some((root, layout)) = managed else {
         if recovery {
             return Err(failure(invalid(&path)));
         }
@@ -113,7 +129,10 @@ pub(super) async fn on_resume(
             operation: "paginated layout publication",
         })?;
     let selected = db
-        .find_rollout_path_by_id(owner, Some(root.ends_with(ARCHIVED_SESSIONS_SUBDIR)))
+        .find_rollout_path_by_id(
+            owner,
+            Some(root.configured.ends_with(ARCHIVED_SESSIONS_SUBDIR)),
+        )
         .await
         .map_err(failure)?
         .ok_or(ThreadStoreError::ThreadNotFound { thread_id: owner })?;
@@ -125,12 +144,17 @@ pub(super) async fn on_resume(
     let session = session_id(&path, owner).await?;
     let day = helpers::resolve_family_day(store, session, &path).await?;
     let directory = root
+        .target
         .join(day.format("%Y/%m/%d").to_string())
         .join(session.to_string())
         .join(owner.to_string());
-    let paths = codex_rollout::managed_thread_rollouts(&root, owner)
+    let mut paths = codex_rollout::managed_thread_rollouts(&root.configured, owner)
         .await
         .map_err(failure)?;
+    for candidate in &mut paths {
+        let suffix = candidate.strip_prefix(&root.configured).map_err(failure)?;
+        *candidate = root.target.join(suffix);
+    }
     if !paths.contains(&path) {
         return Err(failure(invalid(&path)));
     }
@@ -207,7 +231,7 @@ async fn session_id(path: &Path, owner: ThreadId) -> ThreadStoreResult<ThreadId>
 
 impl Operation {
     fn prepare(
-        root: &Path,
+        root: &Collection,
         owner: ThreadId,
         work: &Path,
         directory: &Path,
@@ -221,7 +245,7 @@ impl Operation {
         let mut branches = Vec::new();
         let mut ids = HashSet::new();
         for source in paths {
-            if managed_rollout_layout(root, source) != Some(ManagedRolloutLayout::Monolith)
+            if root.layout(source) != Some(ManagedRolloutLayout::Monolith)
                 || !ids.insert(codex_rollout::rollout_id_from_path(source))
             {
                 return Err(invalid(source));
@@ -285,7 +309,7 @@ impl Operation {
 
     fn validate(
         &self,
-        root: &Path,
+        root: &Collection,
         owner: ThreadId,
         directory: &Path,
         path: &Path,
@@ -299,7 +323,7 @@ impl Operation {
         let mut selected = None;
         for branch in &self.branches {
             let source = &branch.source;
-            if managed_rollout_layout(root, source) != Some(ManagedRolloutLayout::Monolith)
+            if root.layout(source) != Some(ManagedRolloutLayout::Monolith)
                 || codex_rollout::thread_id_from_rollout_path(source) != Some(owner)
                 || !ids.insert(codex_rollout::rollout_id_from_path(source))
             {

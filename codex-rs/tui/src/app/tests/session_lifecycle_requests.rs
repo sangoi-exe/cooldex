@@ -5597,9 +5597,10 @@ async fn command_center_read_only_open_requests_and_failure_preservation() -> Re
                 "2026-01-02T00-00-00",
                 &thread_id.to_string(),
             );
-            let mut contents = std::fs::read_to_string(&path)?;
+            let seed = std::fs::read_to_string(&path)?;
+            let header = seed.lines().next().expect("seeded session header");
+            let mut contents = format!("{header}\n");
             for index in 0..saved_turn_count {
-                let first_ordinal = contents.lines().count();
                 let events = [
                     EventMsg::TurnStarted(TurnStartedEvent {
                         turn_attribution: None,
@@ -5639,6 +5640,7 @@ async fn command_center_read_only_open_requests_and_failure_preservation() -> Re
                         completed_at_ms: 0,
                     }),
                 ];
+                let first_ordinal = 1 + index * events.len();
                 for (offset, event) in events.into_iter().enumerate() {
                     let record = serde_json::json!({
                         "timestamp": "2026-01-02T00:00:00Z",

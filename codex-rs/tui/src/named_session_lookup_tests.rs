@@ -90,7 +90,7 @@ fn thread_metadata(
     config: &Config,
     thread_id: ThreadId,
     rollout_path: PathBuf,
-    title: &str,
+    name: Option<&str>,
 ) -> codex_state::ThreadMetadata {
     let created_at = chrono::DateTime::parse_from_rfc3339("2025-02-01T10:00:00Z")
         .expect("timestamp should parse")
@@ -104,7 +104,7 @@ fn thread_metadata(
     );
     builder.cwd = config.codex_home.join("project").to_path_buf();
     let mut metadata = builder.build(config.model_provider_id.as_str());
-    metadata.title = title.to_string();
+    metadata.name = name.map(str::to_owned);
     metadata.first_user_message = Some("preview text".to_string());
     metadata.preview = metadata.first_user_message.clone();
     metadata
@@ -192,7 +192,7 @@ async fn resolves_name_and_preview_from_server_list() -> color_eyre::Result<()> 
     )?;
     upsert_thread(
         &runtime,
-        thread_metadata(&config, named_id, named_path, "saved-session"),
+        thread_metadata(&config, named_id, named_path, Some("saved-session")),
     )
     .await?;
     let preview_id = ThreadId::new();
@@ -205,7 +205,7 @@ async fn resolves_name_and_preview_from_server_list() -> color_eyre::Result<()> 
     )?;
     upsert_thread(
         &runtime,
-        thread_metadata(&config, preview_id, preview_path, "preview text"),
+        thread_metadata(&config, preview_id, preview_path, None),
     )
     .await?;
     let other_id = ThreadId::new();
@@ -220,7 +220,7 @@ async fn resolves_name_and_preview_from_server_list() -> color_eyre::Result<()> 
     )?;
     upsert_thread(
         &runtime,
-        thread_metadata(&other_config, other_id, other_path, "saved-session"),
+        thread_metadata(&other_config, other_id, other_path, Some("saved-session")),
     )
     .await?;
 
@@ -296,7 +296,7 @@ async fn rejects_duplicate_labels_across_server_pages() -> color_eyre::Result<()
         } else {
             format!("other-{index}")
         };
-        let mut metadata = thread_metadata(&config, thread_id, rollout_path, &name);
+        let mut metadata = thread_metadata(&config, thread_id, rollout_path, Some(&name));
         metadata.recency_at += chrono::Duration::seconds(index);
         metadata.updated_at += chrono::Duration::seconds(index);
         upsert_thread(&runtime, metadata).await?;
@@ -358,7 +358,7 @@ async fn skips_stale_listed_thread_before_valid_label() -> color_eyre::Result<()
     )?;
     upsert_thread(
         &runtime,
-        thread_metadata(&config, stale_id, stale_path.clone(), "same-label"),
+        thread_metadata(&config, stale_id, stale_path.clone(), Some("same-label")),
     )
     .await?;
     std::fs::remove_file(stale_path)?;
@@ -373,7 +373,12 @@ async fn skips_stale_listed_thread_before_valid_label() -> color_eyre::Result<()
     )?;
     upsert_thread(
         &runtime,
-        thread_metadata(&config, corrupt_id, corrupt_path.clone(), "same-label"),
+        thread_metadata(
+            &config,
+            corrupt_id,
+            corrupt_path.clone(),
+            Some("same-label"),
+        ),
     )
     .await?;
     std::fs::write(corrupt_path, "invalid session header\n")?;
@@ -388,13 +393,13 @@ async fn skips_stale_listed_thread_before_valid_label() -> color_eyre::Result<()
     )?;
     upsert_thread(
         &runtime,
-        thread_metadata(&config, valid_id, valid_path.clone(), "same-label"),
+        thread_metadata(&config, valid_id, valid_path.clone(), Some("same-label")),
     )
     .await?;
     let wrong_id = ThreadId::new();
     upsert_thread(
         &runtime,
-        thread_metadata(&config, wrong_id, valid_path, "same-label"),
+        thread_metadata(&config, wrong_id, valid_path, Some("same-label")),
     )
     .await?;
 
@@ -425,7 +430,7 @@ async fn verifies_name_uniqueness_across_server_pages() -> color_eyre::Result<()
     )?;
     upsert_thread(
         &runtime,
-        thread_metadata(&config, thread_id, path, "saved-session"),
+        thread_metadata(&config, thread_id, path, Some("saved-session")),
     )
     .await?;
     let mut embedded = AppServerSession::new(

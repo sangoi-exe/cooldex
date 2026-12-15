@@ -658,7 +658,7 @@ impl ThreadRequestProcessor {
     pub(crate) async fn thread_resume(
         &self,
         target: ThreadResumeTarget,
-        params: ThreadResumeParams,
+        mut params: ThreadResumeParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         client_mcp_extensions: ClientMcpExtensions,
@@ -667,7 +667,7 @@ impl ThreadRequestProcessor {
         // Keep the resume future off the request handler's stack.
         while Box::pin(self.thread_resume_inner(
             &target,
-            &params,
+            &mut params,
             app_server_client_name.clone(),
             app_server_client_version.clone(),
             client_mcp_extensions.clone(),
@@ -3339,6 +3339,9 @@ impl ThreadRequestProcessor {
                 "ephemeral threads do not support includeTurns".to_string(),
             ));
         }
+        if include_turns && persisted_thread.is_none() {
+            return Err(thread_read_not_materialized(thread_id));
+        }
         let fallback_thread =
             build_thread_from_loaded_snapshot(thread_id, &config_snapshot, loaded_thread);
         let mut thread = if let Some(mut thread) = persisted_thread {
@@ -3806,7 +3809,7 @@ impl ThreadRequestProcessor {
     async fn thread_resume_inner<'a>(
         &'a self,
         target: &ThreadResumeTarget,
-        params: &ThreadResumeParams,
+        params: &mut ThreadResumeParams,
         app_server_client_name: Option<String>,
         app_server_client_version: Option<String>,
         client_mcp_extensions: ClientMcpExtensions,
@@ -3861,6 +3864,18 @@ impl ThreadRequestProcessor {
             Some(permit) => permit,
             None => ResumePermit::acquire(self, params, exclusive).await?,
         };
+        // Merge-safety anchor: another resume can convert the selected file while we load
+        // config without the permit. Only this request's verified branch may follow that move.
+        if params.path.is_some()
+            && self.thread_store.as_any().is::<LocalThreadStore>()
+            && let Some(context) = retry
+                .prepared_config
+                .as_ref()
+                .and_then(|prepared| prepared.model_context.as_ref())
+            && let Some(path) = self.converted_resume_path(context).await
+        {
+            params.path = Some(path);
+        }
         let stored_thread_from_running_probe = match target {
             ThreadResumeTarget::Client(request_id) => match self
                 .resume_running_thread(
@@ -5094,6 +5109,34 @@ impl ThreadRequestProcessor {
             rollout_path: stored_thread.rollout_path.clone(),
         });
         Ok((history, stored_thread))
+    }
+
+    async fn converted_resume_path(&self, context: &ResumedHistory) -> Option<PathBuf> {
+        use codex_rollout::ManagedRolloutLayout;
+
+        let previous = context.rollout_path.as_deref()?;
+        let running = self
+            .thread_manager
+            .get_thread(context.conversation_id)
+            .await
+            .ok()?;
+        let current = running.rollout_path()?;
+        if previous == current
+            || codex_rollout::thread_id_from_rollout_path(previous) != Some(context.conversation_id)
+            || codex_rollout::plain_rollout_path(previous).file_name()
+                != codex_rollout::plain_rollout_path(&current).file_name()
+        {
+            return None;
+        }
+        let sessions = self.config.codex_home.join(codex_rollout::SESSIONS_SUBDIR);
+        let target = tokio::fs::canonicalize(&sessions).await.ok()?;
+        let layout = |path: &Path| {
+            let relative = path.strip_prefix(&target).ok()?;
+            codex_rollout::managed_rollout_layout(&sessions, &sessions.join(relative))
+        };
+        (layout(previous) == Some(ManagedRolloutLayout::Monolith)
+            && layout(&current) == Some(ManagedRolloutLayout::Family))
+        .then_some(current)
     }
 
     async fn read_stored_thread_for_resume(
@@ -6550,6 +6593,12 @@ fn thread_store_resume_read_error(err: ThreadStoreError) -> JSONRPCErrorError {
     }
 }
 
+fn thread_read_not_materialized(thread_id: ThreadId) -> ThreadReadViewError {
+    ThreadReadViewError::InvalidRequest(format!(
+        "thread {thread_id} is not materialized yet; includeTurns is unavailable before first user message"
+    ))
+}
+
 fn thread_read_history_load_error(
     thread_id: ThreadId,
     err: ThreadStoreError,
@@ -6558,15 +6607,11 @@ fn thread_read_history_load_error(
         ThreadStoreError::InvalidRequest { message }
             if message.starts_with("failed to resolve rollout path `") =>
         {
-            ThreadReadViewError::InvalidRequest(format!(
-                "thread {thread_id} is not materialized yet; includeTurns is unavailable before first user message"
-            ))
+            thread_read_not_materialized(thread_id)
         }
         ThreadStoreError::ThreadNotFound {
             thread_id: missing_thread_id,
-        } if missing_thread_id == thread_id => ThreadReadViewError::InvalidRequest(format!(
-            "thread {thread_id} is not materialized yet; includeTurns is unavailable before first user message"
-        )),
+        } if missing_thread_id == thread_id => thread_read_not_materialized(thread_id),
         ThreadStoreError::InvalidRequest { message } => {
             ThreadReadViewError::InvalidRequest(message)
         }

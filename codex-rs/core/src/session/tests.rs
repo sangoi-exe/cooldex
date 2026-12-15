@@ -13582,9 +13582,59 @@ async fn suspension_waits_for_compaction_live_publication() {
     assert_eq!(active_task_id(session.as_ref()).await, None);
 }
 
+#[tokio::test]
+async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
+    use crate::state::PostCompactRecoveryRuntimeState;
+
+    let identity = PostCompactRecoveryIdentity {
+        compaction_window_id: Uuid::now_v7().to_string(),
+        boundary_item_id: Uuid::now_v7().to_string(),
+    };
+    let packet = crate::context::PostCompactRecoveryContext::new(
+        &identity.compaction_window_id,
+        &identity.boundary_item_id,
+        "test recovery instructions",
+        Some("inherited handoff"),
+    )
+    .expect("recovery packet");
+    let pending = PostCompactRecoveryRuntimeState::pending_with_packet(identity.clone(), packet);
+    for ephemeral in [true, false] {
+        let (session, turn_context, _rx) = make_session_and_context_with_auth_and_config_and_rx(
+            CodexAuth::from_api_key("Test API Key"),
+            Vec::new(),
+            |config| config.ephemeral = ephemeral,
+        )
+        .await;
+        assert!(session.live_thread().is_none());
+        session.state.lock().await.post_compact_recovery = pending.clone();
+        let result = session
+            .record_post_compact_recovery_sampling_success_for_task(
+                &identity,
+                &turn_context,
+                &CancellationToken::new(),
+            )
+            .await;
+        if ephemeral {
+            result.expect("an ephemeral turn consumes its own copy");
+            assert_eq!(
+                session
+                    .prepare_post_compact_recovery(&turn_context, &mut Vec::new())
+                    .await
+                    .unwrap(),
+                None
+            );
+        } else {
+            assert!(
+                matches!(result, Err(CodexErr::Fatal(message)) if message.contains("Session persistence is disabled"))
+            );
+            assert_eq!(session.state.lock().await.post_compact_recovery, pending);
+        }
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn recovery_application_retains_live_recovery_until_durable_proof_returns() {
-    let (mut session, _turn_context, _rx) = make_session_and_context_with_rx().await;
+    let (mut session, turn_context, _rx) = make_session_and_context_with_rx().await;
     let store = attach_gated_in_memory_thread_store(
         Arc::get_mut(&mut session).expect("session should be uniquely owned"),
     )
@@ -13608,9 +13658,14 @@ async fn recovery_application_retains_live_recovery_until_durable_proof_returns(
     let application = tokio::spawn({
         let session = Arc::clone(&session);
         let identity = identity.clone();
+        let turn_context = Arc::clone(&turn_context);
         async move {
             session
-                .record_post_compact_recovery_sampling_success(&identity, "sampling-turn")
+                .record_post_compact_recovery_sampling_success_for_task(
+                    &identity,
+                    &turn_context,
+                    &CancellationToken::new(),
+                )
                 .await
         }
     });
@@ -13630,7 +13685,7 @@ async fn recovery_application_retains_live_recovery_until_durable_proof_returns(
             RolloutItem::PostCompactRecoveryApplied(applied)
                 if applied.compaction_window_id == identity.compaction_window_id
                     && applied.boundary_item_id == identity.boundary_item_id
-                    && applied.turn_id == "sampling-turn"
+                    && applied.turn_id == turn_context.sub_id
         )
     }));
     assert!(

@@ -129,7 +129,6 @@ fn comparable_request(body: Value) -> Value {
 }
 
 fn assert_sample_shares_parent_request(sample: Value, mut parent: Value, compact_parent: bool) {
-    let sample_items = sample["input"].as_array().expect("sample input");
     let parent_items = parent["input"].as_array_mut().expect("parent input");
     let has_kind = |item: &Value, kind: &str| {
         item.pointer("/internal_chat_message_metadata_passthrough/content_item_kinds")
@@ -148,7 +147,12 @@ fn assert_sample_shares_parent_request(sample: Value, mut parent: Value, compact
         })
     };
 
-    // Merge-safety anchor: this fixture's ephemeral sample lacks recall, and only its live compacted parent carries the synthesized handoff.
+    // Merge-safety anchor: both prediction paths inherit the saved handoff and recovery unchanged. Only the ephemeral Recall notice differs.
+    let handoffs = parent_items
+        .iter()
+        .filter(|item| has_kind(item, "compaction.post_compact_handoff"))
+        .count();
+    assert_eq!(handoffs, usize::from(compact_parent));
     if compact_parent {
         let recovery_index = parent_items
             .iter()
@@ -166,18 +170,7 @@ fn assert_sample_shares_parent_request(sample: Value, mut parent: Value, compact
                 "<post_compact_handoff>\nresume from the compacted state\n</post_compact_handoff>",
             )
         );
-        parent_items.remove(handoff_index);
     }
-    assert!(
-        !sample_items
-            .iter()
-            .any(|item| has_kind(item, "compaction.post_compact_handoff"))
-    );
-    assert!(
-        !parent_items
-            .iter()
-            .any(|item| has_kind(item, "compaction.post_compact_handoff"))
-    );
 
     let recall_notice = harness_message(
         "developer",
@@ -240,13 +233,8 @@ async fn prediction_fork(client: &mut TestAppServer, parent: &str) -> Result<Str
 }
 
 // Merge-safety anchor: sampling must not append to the active part after the parent has compacted.
-async fn source_history(path: &std::path::Path) -> Result<Vec<String>> {
-    let mut reader = codex_rollout::open_rollout_line_reader(path).await?;
-    let mut lines = Vec::new();
-    while let Some(line) = reader.next_line().await? {
-        lines.push(line);
-    }
-    Ok(lines)
+fn source_history(path: &std::path::Path) -> Result<Vec<u8>> {
+    Ok(codex_rollout::read_rollout_prefix(path, usize::MAX)?.expect("regular source rollout"))
 }
 
 #[test_case(false, TurnStatus::Completed; "completed")]
@@ -377,7 +365,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
         timeout(WAIT, client.read_notification("turn/completed")).await??;
     assert_eq!(completed.turn.status, parent_status);
     let path = parent.thread.path.as_ref().expect("persistent source path");
-    let before = source_history(path).await?;
+    let before = source_history(path)?;
     client.clear_message_buffer();
     let result = sample(
         &mut client,
@@ -411,7 +399,7 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
             output_tokens: Some(5),
         }
     );
-    assert_eq!(source_history(path).await?, before);
+    assert_eq!(source_history(path)?, before);
     assert!(
         !client
             .pending_notification_methods()
@@ -424,15 +412,20 @@ async fn sample_preserves_context_and_keeps_source_unchanged(
     let loaded: ThreadLoadedListResponse = timeout(WAIT, client.read_response(list_id)).await??;
     assert_eq!(loaded.data, vec![parent.thread.id.clone()]);
     let fork = prediction_fork(&mut client, &parent.thread.id).await?;
-    for thread_id in [fork, parent.thread.id] {
-        client
+    for thread_id in [&fork, &parent.thread.id] {
+        let completed = client
             .start_turn_and_wait_for_completion(TurnStartParams {
-                thread_id,
+                thread_id: thread_id.clone(),
                 input: input("Continue identically"),
                 effort: Some(ReasoningEffort::Medium),
                 ..Default::default()
             })
             .await?;
+        assert_eq!(completed.turn.error, None);
+        assert_eq!(completed.turn.status, TurnStatus::Completed);
+        if thread_id == &fork {
+            assert_eq!(source_history(path)?, before);
+        }
     }
     let requests = mock.requests();
     assert_eq!(requests.len(), sample_index + 3);

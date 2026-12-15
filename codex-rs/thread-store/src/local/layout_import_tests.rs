@@ -93,7 +93,7 @@ impl Fixture {
         let root = &self.store.config.codex_home;
         let work = root.join(".rollout-import").join(self.owner.to_string());
         let operation = Operation::prepare(
-            &root.join("sessions"),
+            &super::Collection::resolve(root, "sessions")?,
             self.owner,
             &work,
             &self.directory,
@@ -114,6 +114,52 @@ fn write_old(root: &Path, day: &Path, owner: ThreadId) -> TestResult<PathBuf> {
         "",
         Some("test-provider"),
     )?)
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_resume_converts_through_a_symlinked_collection_root() -> TestResult {
+    let f = Fixture::new().await?;
+    let sessions = f.store.config.codex_home.join("sessions");
+    let external = TempDir::new()?;
+    let target = external
+        .path()
+        .canonicalize()?
+        .join("archived_sessions/history");
+    fs::create_dir(target.parent().unwrap())?;
+    fs::rename(&sessions, &target)?;
+    std::os::unix::fs::symlink(&target, &sessions)?;
+    let original = fs::read(&f.source)?;
+    let destination = target.join(f.destination().strip_prefix(&sessions)?);
+    f.store.resume_thread(f.resume()).await?;
+    let db = f.store.state_db.as_ref().unwrap();
+    assert_eq!(
+        db.get_thread(f.owner).await?.unwrap().rollout_path,
+        destination
+    );
+    assert_eq!(f.store.live_rollout_path(f.owner).await?, destination);
+    assert_eq!(fs::read(&destination)?, original);
+    assert!(!f.source.exists());
+    f.store.shutdown_thread(f.owner).await?;
+    Ok(())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn first_resume_rejects_a_nested_link_outside_the_collection() -> TestResult {
+    let f = Fixture::new().await?;
+    let year = f.store.config.codex_home.join("sessions/2025");
+    let external = TempDir::new()?;
+    let target = external.path().join("year");
+    fs::rename(&year, &target)?;
+    std::os::unix::fs::symlink(&target, &year)?;
+    let original = fs::read(&f.source)?;
+    let mut params = f.resume();
+    params.rollout_path = Some(f.source.clone());
+    assert!(f.store.resume_thread(params).await.is_err());
+    assert_eq!(fs::read(&f.source)?, original);
+    assert!(!f.directory.exists());
+    Ok(())
 }
 
 #[tokio::test]

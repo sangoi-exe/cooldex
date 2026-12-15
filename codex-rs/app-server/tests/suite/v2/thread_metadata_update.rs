@@ -27,6 +27,8 @@ use codex_app_server_protocol::ThreadSectionListParams;
 use codex_app_server_protocol::ThreadSectionListResponse;
 use codex_app_server_protocol::ThreadSectionMoveParams;
 use codex_app_server_protocol::ThreadSectionMoveResponse;
+use codex_app_server_protocol::ThreadSetNameParams;
+use codex_app_server_protocol::ThreadSetNameResponse;
 use codex_app_server_protocol::ThreadSortKey;
 use codex_app_server_protocol::ThreadStartParams;
 use codex_app_server_protocol::ThreadStartResponse;
@@ -726,6 +728,23 @@ async fn thread_metadata_update_sanitizes_git_origin_before_persisting() -> Resu
     .await??;
     let ThreadStartResponse { thread, .. } = to_response::<ThreadStartResponse>(start_resp)?;
 
+    // Merge-safety anchor: naming materializes the rollout; a Git-only patch updates SQLite without rewriting history.
+    let name_id = mcp
+        .send_thread_set_name_request(ThreadSetNameParams {
+            thread_id: thread.id.clone(),
+            name: "Git metadata test".to_string(),
+        })
+        .await?;
+    let _: ThreadSetNameResponse =
+        timeout(DEFAULT_READ_TIMEOUT, mcp.read_response(name_id)).await??;
+    let thread_id = ThreadId::from_string(&thread.id)?;
+    let path = state_db
+        .get_thread(thread_id)
+        .await?
+        .expect("named thread")
+        .rollout_path;
+    let before = fs::read_to_string(&path)?;
+
     let update_id = mcp
         .send_thread_metadata_update_request(ThreadMetadataUpdateParams {
             thread_id: thread.id.clone(),
@@ -755,16 +774,18 @@ async fn thread_metadata_update_sanitizes_git_origin_before_persisting() -> Resu
     assert_eq!(updated.git_info, expected_git_info);
 
     let persisted = state_db
-        .get_thread(ThreadId::from_string(&thread.id)?)
+        .get_thread(thread_id)
         .await?
         .expect("updated thread must be persisted");
     assert_eq!(
         persisted.git_origin_url.as_deref(),
         Some("https://example.invalid/org/repo.git")
     );
-    let rollout = fs::read_to_string(persisted.rollout_path)?;
+    assert_eq!(persisted.rollout_path, path);
+    let rollout = fs::read_to_string(path)?;
     assert!(!rollout.contains("synthetic-git-secret"));
-    assert!(rollout.contains("https://example.invalid/org/repo.git"));
+    assert!(!rollout.contains("alice:"));
+    assert_eq!(rollout, before);
 
     let read_id = mcp
         .send_thread_read_request(ThreadReadParams {

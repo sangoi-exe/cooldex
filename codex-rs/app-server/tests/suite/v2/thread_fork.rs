@@ -1988,7 +1988,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
     let header = contents.lines().next().expect("session metadata");
     std::fs::write(&source_path, format!("{header}\n"))?;
     let source_id = ThreadId::from_string(source_thread_id.as_str())?;
-    let user_response_item = |id: &str| {
+    let user_response_item = |text: &str| {
         RolloutItem::ResponseItem(
             ResponseItem::Message {
                 status: None,
@@ -1996,7 +1996,7 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
                 id: None,
                 role: "user".to_string(),
                 content: vec![ContentItem::InputText {
-                    text: format!("{id} model input"),
+                    text: text.to_string(),
                 }],
                 phase: None,
                 internal_chat_message_metadata_passthrough: None,
@@ -2021,6 +2021,8 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
             completed_at_ms,
         }))
     };
+    // Keep the prior model input without projecting a second turn.
+    append_rollout_item_to_path(&source_path, &user_response_item("Saved user message")).await?;
     append_rollout_item_to_path(
         source_path.as_path(),
         &RolloutItem::EventMsg(EventMsg::TurnStarted(TurnStartedEvent {
@@ -2034,7 +2036,8 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         })),
     )
     .await?;
-    append_rollout_item_to_path(source_path.as_path(), &user_response_item("before-fork")).await?;
+    append_rollout_item_to_path(&source_path, &user_response_item("before-fork model input"))
+        .await?;
     append_rollout_item_to_path(
         source_path.as_path(),
         &completed_user_item("before-fork", /*completed_at_ms*/ 1),
@@ -2127,7 +2130,8 @@ async fn thread_fork_freezes_active_paginated_turn_as_interrupted(
         ) && aborted.turn_id.as_deref() == Some("active-turn")
     ));
 
-    append_rollout_item_to_path(source_path.as_path(), &user_response_item("after-fork")).await?;
+    append_rollout_item_to_path(&source_path, &user_response_item("after-fork model input"))
+        .await?;
     append_rollout_item_to_path(
         source_path.as_path(),
         &completed_user_item("after-fork", /*completed_at_ms*/ 2),

@@ -656,7 +656,8 @@ async fn cold_thread_resume_rechecks_non_local_history_after_config_load() -> Re
     client.shutdown().await?;
 
     let client = start_in_process_client(config, loader_overrides, /*capabilities*/ None).await?;
-    let reads_before_resume = thread_store.calls().await.read_thread_with_history;
+    // Merge-safety anchor: the two configuration phases probe raw history, not a metadata read with history attached.
+    let reads_before_resume = thread_store.calls().await.load_history;
     // The in-memory store is pathless, so resume currently fails later while
     // assembling the response. Reuse the probe within each attempt, but read it
     // again after loading configuration without the metadata permit.
@@ -670,7 +671,7 @@ async fn cold_thread_resume_rechecks_non_local_history_after_config_load() -> Re
         })
         .await?;
 
-    let reads_after_resume = thread_store.calls().await.read_thread_with_history;
+    let reads_after_resume = thread_store.calls().await.load_history;
     client.shutdown().await?;
     assert_eq!(reads_after_resume, reads_before_resume + 2);
     Ok(())
@@ -793,9 +794,11 @@ fn assert_no_local_persistence_artifacts(codex_home: &Path) -> Result<()> {
     #[cfg(windows)]
     entries.remove(".sandbox");
     entries.remove("shell_snapshots");
+    // Merge-safety anchor: global configuration owns config-extensions.toml even for pathless stores.
     assert_eq!(
         entries,
         BTreeSet::from([
+            "config-extensions.toml".to_string(),
             "config.toml".to_string(),
             "installation_id".to_string(),
             "skills".to_string(),

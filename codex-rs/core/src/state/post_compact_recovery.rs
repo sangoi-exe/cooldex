@@ -145,8 +145,7 @@ impl PostCompactRecoveryRuntimeState {
         identity: &PostCompactRecoveryIdentity,
         turn_id: &str,
     ) -> Result<PostCompactRecoveryAppliedItem, PostCompactRecoveryFailureClass> {
-        // Merge-safety anchor: only a matching durable application may consume pending recovery;
-        // explicit recall retains its independent thread-mismatch diagnostics.
+        // Merge-safety anchor: every application must match the pending packet. Persistent threads require durable proof; ephemeral threads consume only their own copy. Explicit recall retains its independent thread-mismatch diagnostics.
         match self {
             Self::Blocked(failure) => Err(*failure),
             Self::Pending(pending)

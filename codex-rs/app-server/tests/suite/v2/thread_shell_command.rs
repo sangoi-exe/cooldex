@@ -31,6 +31,7 @@ use codex_app_server_protocol::ThreadStatus;
 use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::TurnCompletedNotification;
+use codex_app_server_protocol::TurnItemsView;
 use codex_app_server_protocol::TurnStartParams;
 use codex_app_server_protocol::TurnStartResponse;
 use codex_app_server_protocol::TurnStartedNotification;
@@ -46,8 +47,7 @@ use tokio::time::timeout;
 const DEFAULT_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 #[tokio::test]
-async fn thread_shell_command_history_responses_exclude_persisted_command_executions() -> Result<()>
-{
+async fn thread_shell_command_full_history_retains_execution_but_summary_omits_it() -> Result<()> {
     let tmp = TempDir::new()?;
     let codex_home = tmp.path().join("codex_home");
     std::fs::create_dir(&codex_home)?;
@@ -136,7 +136,8 @@ async fn thread_shell_command_history_responses_exclude_persisted_command_execut
         })
         .await?;
     assert_eq!(thread.turns.len(), 1);
-    assert_no_command_executions(&thread.turns[0].items, "thread/read");
+    assert_eq!(thread.turns[0].items.len(), 1);
+    assert_persisted_shell_command(&thread.turns[0], &completed);
 
     let ThreadTurnsListResponse { data, .. } = mcp
         .request(|request_id| ClientRequest::ThreadTurnsList {
@@ -152,6 +153,7 @@ async fn thread_shell_command_history_responses_exclude_persisted_command_execut
         })
         .await?;
     assert_eq!(data.len(), 1);
+    assert_eq!(data[0].items_view, TurnItemsView::Summary);
     assert_no_command_executions(&data[0].items, "thread/turns/list");
 
     let ThreadForkResponse { thread, .. } = mcp
@@ -164,7 +166,8 @@ async fn thread_shell_command_history_responses_exclude_persisted_command_execut
         })
         .await?;
     assert_eq!(thread.turns.len(), 1);
-    assert_no_command_executions(&thread.turns[0].items, "thread/fork");
+    assert_eq!(thread.turns[0].items.len(), 1);
+    assert_persisted_shell_command(&thread.turns[0], &completed);
 
     Ok(())
 }
@@ -373,13 +376,13 @@ async fn check_thread_shell_command_in_active_turn(timeout_ms: Option<i64>) -> R
         })?,
     )
     .await?;
-    let completed: TurnCompletedNotification = timeout(
+    let turn_completed: TurnCompletedNotification = timeout(
         DEFAULT_READ_TIMEOUT,
         mcp.read_notification("turn/completed"),
     )
     .await??;
-    assert_eq!(completed.turn.id, turn.id);
-    assert_eq!(completed.turn.status, TurnStatus::Completed);
+    assert_eq!(turn_completed.turn.id, turn.id);
+    assert_eq!(turn_completed.turn.status, TurnStatus::Completed);
     let ThreadReadResponse { thread, .. } = mcp
         .request(|request_id| ClientRequest::ThreadRead {
             request_id,
@@ -390,7 +393,7 @@ async fn check_thread_shell_command_in_active_turn(timeout_ms: Option<i64>) -> R
         })
         .await?;
     assert_eq!(thread.turns.len(), 1);
-    assert_no_command_executions(&thread.turns[0].items, "thread/read");
+    assert_persisted_shell_command(&thread.turns[0], &completed);
     assert!(
         mcp.pending_notification_methods()
             .iter()
@@ -543,6 +546,42 @@ fn current_shell_slow_command() -> Result<(String, String)> {
         _ => "; exec sleep 60",
     };
     Ok((format!("{command}{suffix}"), expected_output))
+}
+
+// Merge-safety anchor: full reads and reference forks hydrate the completed user command; summaries omit it.
+fn assert_persisted_shell_command(
+    turn: &codex_app_server_protocol::Turn,
+    completed: &ItemCompletedNotification,
+) {
+    assert_eq!(turn.items_view, TurnItemsView::Full);
+    assert_eq!(turn.id, completed.turn_id);
+    let ThreadItemPayload::CommandExecution {
+        id,
+        status,
+        aggregated_output,
+        exit_code,
+        source: CommandExecutionSource::UserShell,
+        ..
+    } = &completed.item.payload
+    else {
+        panic!("expected a user shell completion");
+    };
+    let commands = turn
+        .items
+        .iter()
+        .filter_map(|item| match &item.payload {
+            ThreadItemPayload::CommandExecution {
+                id,
+                status,
+                aggregated_output,
+                exit_code,
+                source: CommandExecutionSource::UserShell,
+                ..
+            } => Some((id, status, aggregated_output, exit_code)),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(commands, vec![(id, status, aggregated_output, exit_code)]);
 }
 
 fn assert_no_command_executions(items: &[codex_app_server_protocol::ThreadItem], context: &str) {
