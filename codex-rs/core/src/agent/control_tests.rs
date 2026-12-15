@@ -49,8 +49,6 @@ use codex_extension_api::ThreadInstructionsProvider;
 use codex_extension_api::empty_extension_registry;
 use codex_features::Feature;
 use codex_history::CompactedItem;
-use codex_history::InitialHistory;
-use codex_history::ResumedHistory;
 use codex_history::RolloutItem;
 use codex_login::AuthManager;
 use codex_login::CodexAuth;
@@ -3801,19 +3799,7 @@ async fn cold_resume_with_thread_instructions_preserves_lazy_v2_child_inheritanc
         worker_thread_id
     };
 
-    let stored_parent = parent
-        .thread
-        .read_thread(
-            /*include_archived*/ true, /*include_history*/ true,
-        )
-        .await
-        .expect("read parent history");
-    let initial_history = InitialHistory::Resumed(ResumedHistory {
-        history_revision: None,
-        conversation_id: parent_thread_id,
-        history: Arc::new(stored_parent.history.expect("parent history").items),
-        rollout_path: stored_parent.rollout_path,
-    });
+    let parent_path = parent.thread.rollout_path().expect("parent rollout");
     let report = harness
         .manager
         .shutdown_all_threads_bounded(Duration::from_secs(5))
@@ -3821,6 +3807,10 @@ async fn cold_resume_with_thread_instructions_preserves_lazy_v2_child_inheritanc
     assert_eq!(report.submit_failed, Vec::<ThreadId>::new());
     assert_eq!(report.timed_out, Vec::<ThreadId>::new());
 
+    // Merge-safety anchor: cold restoration reads the closed root rollout, not a history payload on a metadata query.
+    let initial_history = codex_rollout::RolloutRecorder::get_rollout_history(&parent_path)
+        .await
+        .expect("read parent history");
     let resumed_manager = ThreadManager::with_models_provider_home_and_state_for_tests(
         CodexAuth::from_api_key("dummy"),
         harness.config.model_provider.clone(),

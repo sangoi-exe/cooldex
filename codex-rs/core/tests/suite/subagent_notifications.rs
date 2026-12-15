@@ -1293,6 +1293,7 @@ async fn grandchild_full_fork_preserves_context_baseline(
     const COMPACT_PROMPT: &str = "CONTEXT_BASELINE_COMPACTION_PROMPT";
     const COMPACT_SUMMARY: &str = "CONTEXT_BASELINE_COMPACTION_SUMMARY";
     const PRELUDE_CALL: &str = "context-baseline-prelude-call";
+    const RECOVERY_CALL: &str = "context-baseline-recovery-call";
 
     let server = start_mock_server().await;
     let (parent_fork_turns, compact_parent) = match parent_context {
@@ -1330,7 +1331,7 @@ async fn grandchild_full_fork_preserves_context_baseline(
         "message": GRANDCHILD_TASK,
         "fork_turns": "all",
     }))?;
-    if compact_parent {
+    let recovery_log = if compact_parent {
         mount_sse_once_match(
             &server,
             |req: &wiremock::Request| {
@@ -1360,18 +1361,40 @@ async fn grandchild_full_fork_preserves_context_baseline(
             ]),
         )
         .await;
-    }
+        // Merge-safety anchor: a spawn can start before response acceptance. Complete a separate sampling step so the inherited prefix follows recovery consumption.
+        Some(
+            mount_sse_once_match(
+                &server,
+                |req: &wiremock::Request| {
+                    body_contains(req, COMPACT_SUMMARY)
+                        && body_contains(req, r#"\"agent_name\":\"/root/child\""#)
+                        && !body_contains(req, RECOVERY_CALL)
+                },
+                sse(vec![
+                    ev_response_created("baseline-recovery"),
+                    ev_function_call(
+                        RECOVERY_CALL,
+                        "update_plan",
+                        r#"{"plan":[{"step":"Check inherited context","status":"completed"}]}"#,
+                    ),
+                    ev_completed("baseline-recovery"),
+                ]),
+            )
+            .await,
+        )
+    } else {
+        None
+    };
     let child_log = mount_sse_once_match(
         &server,
         move |req: &wiremock::Request| {
-            body_contains(
-                req,
-                if compact_parent {
-                    COMPACT_SUMMARY
-                } else {
-                    CHILD_TASK
-                },
-            ) && !body_contains(req, GRANDCHILD_TASK)
+            let ready = if compact_parent {
+                body_contains(req, COMPACT_SUMMARY) && body_contains(req, RECOVERY_CALL)
+            } else {
+                body_contains(req, CHILD_TASK)
+            };
+            ready
+                && !body_contains(req, GRANDCHILD_TASK)
                 && body_contains(req, r#"\"agent_name\":\"/root/child\""#)
                 && !body_contains(req, CHILD_CALL)
                 && !body_contains(req, COMPACT_PROMPT)
@@ -1617,6 +1640,34 @@ async fn grandchild_full_fork_preserves_context_baseline(
         );
     }
     let child_input = descendant_requests[0].input();
+    if let Some(recovery_log) = recovery_log {
+        let recovered = recovery_log.single_request().input();
+        let [handoff, recovery] = recovered.last_chunk().expect("recovery carriers");
+        assert_eq!(handoff["role"], "assistant");
+        assert_eq!(handoff["content"][0]["type"], "output_text");
+        assert_eq!(
+            handoff["content"][0]["text"],
+            "<post_compact_handoff>\nresume from the compacted state\n</post_compact_handoff>"
+        );
+        assert_eq!(recovery["role"], "developer");
+        assert_eq!(recovery["content"][0]["type"], "input_text");
+        assert!(
+            recovery["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .starts_with("<post_compact_recovery>")
+        );
+        for request in &descendant_requests {
+            assert!(!request.body_contains_text("<post_compact_handoff>"));
+            assert!(!request.body_contains_text("<post_compact_recovery>"));
+        }
+        let calls = child_input
+            .iter()
+            .filter(|item| item["call_id"] == RECOVERY_CALL)
+            .map(|item| item["type"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(calls, ["function_call", "function_call_output"]);
+    }
     assert_eq!(
         strip_response_item_ids_from_json(json!(
             &descendant_requests[1].input()[..child_input.len()]

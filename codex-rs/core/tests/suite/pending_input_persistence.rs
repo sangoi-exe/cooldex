@@ -36,6 +36,7 @@ use codex_thread_store::PersistContext;
 use codex_thread_store::ReadThreadByRolloutPathParams;
 use codex_thread_store::ReadThreadParams;
 use codex_thread_store::ResumeThreadParams;
+use codex_thread_store::StoredModelContext;
 use codex_thread_store::StoredThread;
 use codex_thread_store::StoredThreadHistory;
 use codex_thread_store::ThreadPage;
@@ -114,6 +115,8 @@ impl ThreadStore for GatedCheckpointStore {
         fn install_compaction(params: AppendThreadItemsParams) -> Option<AppendThreadItemsResult>;
         fn discard_thread(thread_id: ThreadId) -> ();
         fn load_history(params: LoadThreadHistoryParams) -> StoredThreadHistory;
+        // Merge-safety anchor: full-history spawn reads the parent context before it can reach the child checkpoint.
+        fn load_latest_model_context(params: LoadThreadHistoryParams) -> StoredModelContext;
         fn read_thread(params: ReadThreadParams) -> StoredThread;
         fn read_thread_by_rollout_path(params: ReadThreadByRolloutPathParams) -> StoredThread;
         fn list_threads(params: ListThreadsParams) -> ThreadPage;

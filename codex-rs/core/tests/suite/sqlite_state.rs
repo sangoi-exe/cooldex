@@ -18,11 +18,12 @@ use codex_protocol::dynamic_tools::DynamicToolFunctionSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceSpec;
 use codex_protocol::dynamic_tools::DynamicToolNamespaceTool;
 use codex_protocol::dynamic_tools::DynamicToolSpec;
+use codex_protocol::items::TurnItem;
+use codex_protocol::items::UserMessageItem;
 use codex_protocol::models::PermissionProfile;
-use codex_protocol::models::ResponseInputItem;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::AskForApproval;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ItemCompletedEvent;
 use codex_protocol::protocol::Op;
 use codex_protocol::protocol::SessionMeta;
 use codex_protocol::protocol::SessionMetaLine;
@@ -599,13 +600,18 @@ async fn backfill_scans_existing_rollouts() -> Result<()> {
                 RolloutLine {
                     timestamp: "2026-01-27T12:00:01Z".to_string(),
                     ordinal: Some(1),
-                    item: RolloutItem::ResponseItem(
-                        ResponseItem::from(ResponseInputItem::from(vec![UserInput::Text {
+                    // Merge-safety anchor: backfill derives human metadata from completed user items, not arbitrary model input.
+                    item: RolloutItem::EventMsg(EventMsg::ItemCompleted(ItemCompletedEvent {
+                        content_token_count: None,
+                        thread_id,
+                        turn_id: "turn-1".to_string(),
+                        item: TurnItem::UserMessage(UserMessageItem::new(&[UserInput::Text {
                             text: "hello from backfill".to_string(),
                             text_elements: Vec::new(),
-                        }]))
-                        .into(),
-                    ),
+                        }])),
+                        started_at_ms: None,
+                        completed_at_ms: 0,
+                    })),
                 },
             ];
 
@@ -651,7 +657,10 @@ async fn backfill_scans_existing_rollouts() -> Result<()> {
     assert_eq!(metadata.id, thread_id);
     assert_eq!(metadata.rollout_path, rollout_path.to_path_buf());
     assert_eq!(metadata.model_provider, default_provider);
-    assert!(metadata.first_user_message.is_some());
+    assert_eq!(
+        metadata.first_user_message.as_deref(),
+        Some("hello from backfill")
+    );
 
     Ok(())
 }

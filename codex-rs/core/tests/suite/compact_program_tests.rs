@@ -5,6 +5,7 @@ use codex_core::CodexThread;
 use codex_core::ForkSnapshot;
 use codex_core::StartThreadOptions;
 use codex_core::TurnStartOptions;
+use codex_protocol::protocol::ThreadRolledBackEvent;
 use codex_protocol::turn_input::CyberAccessProgram;
 use pretty_assertions::assert_eq;
 use test_case::test_case;
@@ -191,37 +192,31 @@ async fn model_switch_program_pair(
         | History::ApiKeyCustomProviderResume => {
             initial.codex.shutdown_and_wait().await?;
             let rollout_path = initial.codex.rollout_path().expect("rollout");
-            if matches!(history, History::Rollback | History::IncompleteRollback) {
-                // Live rollback is unsupported; replay its persisted marker, as older rollouts do.
+            if matches!(history, History::IncompleteRollback) {
                 let text = fs::read_to_string(&rollout_path)?;
-                let mut lines = text
-                    .lines()
-                    .map(serde_json::from_str::<Value>)
-                    .collect::<std::result::Result<Vec<_>, _>>()?;
-                if matches!(history, History::IncompleteRollback) {
-                    let completion = lines
-                        .iter()
-                        .rposition(|line| {
-                            line["type"] == "event_msg"
-                                && line["payload"]["type"] == "task_complete"
-                        })
-                        .expect("last completion");
-                    lines.truncate(completion);
-                }
-                lines.push(
-                    json!({"timestamp": "2026-01-01T00:00:00Z", "type": "event_msg", "payload": {
-                        "type": "thread_rolled_back", "num_turns": 1
-                    }}),
-                );
-                fs::write(
+                let lines = text.split_inclusive('\n').collect::<Vec<_>>();
+                let completion = lines
+                    .iter()
+                    .rposition(|line| {
+                        matches!(
+                            codex_rollout::parse_rollout_line(line)
+                                .expect("rollout record")
+                                .item,
+                            RolloutItem::EventMsg(EventMsg::TurnComplete(_))
+                        )
+                    })
+                    .expect("last completion");
+                fs::write(&rollout_path, lines[..completion].concat())?;
+            }
+            if matches!(history, History::Rollback | History::IncompleteRollback) {
+                // Merge-safety anchor: live rollback is unsupported, but a persisted rollback still needs the next paginated ordinal.
+                codex_rollout::append_rollout_item_to_path(
                     &rollout_path,
-                    lines
-                        .iter()
-                        .map(Value::to_string)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                        + "\n",
-                )?;
+                    &RolloutItem::EventMsg(EventMsg::ThreadRolledBack(ThreadRolledBackEvent {
+                        num_turns: 1,
+                    })),
+                )
+                .await?;
             }
             if matches!(
                 history,
