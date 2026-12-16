@@ -192,7 +192,7 @@ async fn skill_catalog_deltas_survive_resume_and_rebuild_after_compaction() -> R
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
-    // Both skill roots include the home path, so its length affects the metadata budget.
+    // The skill root includes the home path, so its length affects the metadata budget.
     let temp_root = dunce::canonicalize(std::env::temp_dir())?;
     let home = Arc::new(
         tempfile::Builder::new()
@@ -322,7 +322,8 @@ async fn skill_catalog_deltas_survive_resume_and_rebuild_after_compaction() -> R
 
     let limited = builder()
         .with_config(|config| {
-            config.skill_max_context_tokens = NonZeroUsize::new(172);
+            // Allow the root table and the three existing names and paths, but not translation.
+            config.skill_max_context_tokens = NonZeroUsize::new(57);
         })
         .restart_with_auto_env(&server, &resumed)
         .await?;

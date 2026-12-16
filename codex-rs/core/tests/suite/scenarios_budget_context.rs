@@ -185,15 +185,36 @@ async fn host_budget_context_refreshes_after_remote_compaction() -> Result<()> {
     remaining.store(300, Ordering::SeqCst);
     test.submit_turn("Finish the release plan.").await?;
 
-    let requests = received_responses_requests(&server).await;
-    assert_eq!(requests.len(), 6);
+    let mut requests = received_responses_requests(&server).await;
+    assert_eq!(requests.len(), 7);
+    let handoff = requests.remove(3).body_json();
+    let metadata: serde_json::Value = serde_json::from_str(
+        handoff["client_metadata"]["x-codex-turn-metadata"]
+            .as_str()
+            .expect("handoff metadata"),
+    )?;
+    assert_eq!(metadata["request_kind"], "pre_compact_handoff");
+    assert_eq!(handoff["tool_choice"], "none");
     for request in &requests {
         assert!(!request.has_content_kinds(&["rollout_budget.remaining_tokens"]));
     }
-    // Compare the actual wire input without normalization: both unchanged and
-    // threshold-crossing reminders must only append within a context window.
+    // The one-shot directive expires after acceptance. The note and host budget
+    // reminders must preserve the rest of the wire prefix, including item IDs.
     for (previous, next) in [(0, 1), (1, 2), (4, 5)] {
-        let previous_input = requests[previous].input();
+        let mut previous_input = requests[previous].input();
+        if previous == 4 {
+            let note = continuation_note_index(
+                &previous_input,
+                core_test_support::responses::DEFAULT_PRE_COMPACT_HANDOFF,
+            );
+            let recovery = previous_input.remove(note - 1);
+            assert_eq!(recovery["role"], "developer");
+            assert!(
+                recovery["content"][0]["text"]
+                    .as_str()
+                    .is_some_and(|text| text.starts_with("<post_compact_recovery>"))
+            );
+        }
         let next_input = requests[next].input();
         assert_eq!(
             next_input.get(..previous_input.len()),
