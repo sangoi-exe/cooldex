@@ -161,6 +161,10 @@ impl ControlledPage {
     }
 
     async fn pair(&mut self, id: u64) -> anyhow::Result<PairingPage> {
+        self.pair_observing(id, "unpaired").await
+    }
+
+    async fn pair_observing(&mut self, id: u64, observed: &str) -> anyhow::Result<PairingPage> {
         let (tx, mut rx) = oneshot::channel();
         self.commands.send(Control::Pair(id, tx))?;
         loop {
@@ -172,7 +176,7 @@ impl ControlledPage {
                     let value = if expression.contains(".startPairing(") {
                         self.pair_calls += 1;
                         assert!(expression.contains("true))"));
-                        json!({"state":"unpaired"})
+                        json!({"state":observed})
                     } else if expression.contains(".poll()") {
                         json!({"state":"unpaired","synced":false,"unpaired":true,"messages":[]})
                     } else {
@@ -723,6 +727,7 @@ async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
     let (reply_tx, _reply_rx) = oneshot::channel();
     let controller_cdp = Arc::clone(&cdp);
     let (incoming, mut events) = mpsc::unbounded_channel();
+    let (state, _state_rx) = watch::channel(BrowserState::Unlinked);
     let attempt = tokio::spawn(async move {
         let mut pairing = PairingState::Active(link);
         let result = begin_pairing(
@@ -730,6 +735,7 @@ async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
             &controller_cdp,
             "owned-session",
             WHATSAPP_ORIGIN,
+            &state,
             &incoming,
             8,
             &reply_tx,
@@ -776,6 +782,104 @@ async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn pairing_reuse_crossing_deadline_ends_before_link_and_never_returns_expired_url()
+-> anyhow::Result<()> {
+    let (client, server) = tokio::io::duplex(8192);
+    let (client_reader, client_writer) = tokio::io::split(client);
+    let (server_reader, mut server_writer) = tokio::io::split(server);
+    let mut server_reader = BufReader::new(server_reader);
+    let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
+    for observed in ["unpaired", "linked"] {
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let (incoming, mut events) = mpsc::unbounded_channel();
+        let (state, _state_rx) = watch::channel(BrowserState::Unlinked);
+        let lifetime = Duration::from_millis(100);
+        let link = PairingLink::open_with_lifetime(lifetime).await?;
+        let mut pairing = PairingState::Active(link);
+        let attempt = begin_pairing(
+            &mut pairing,
+            &cdp,
+            "owned-session",
+            WHATSAPP_ORIGIN,
+            &state,
+            &incoming,
+            9,
+            &reply_tx,
+        );
+        let respond = async {
+            let start = frame(&mut server_reader).await?;
+            assert!(
+                start["params"]["expression"]
+                    .as_str()
+                    .unwrap()
+                    .contains(".startPairing(")
+            );
+            tokio::time::sleep(lifetime).await;
+            reply(
+                &mut server_writer,
+                json!({"id":start["id"],"result":{"result":{"value":{"state":observed}}}}),
+            )
+            .await?;
+            let cleanup = timeout(Duration::from_secs(2), frame(&mut server_reader)).await??;
+            assert!(
+                cleanup["params"]["expression"]
+                    .as_str()
+                    .unwrap()
+                    .contains("observer.disconnect()")
+            );
+            reply(
+                &mut server_writer,
+                json!({"id":cleanup["id"],"result":{"result":{"value":true}}}),
+            )
+            .await
+        };
+        let (result, response) = tokio::join!(attempt, respond);
+        response?;
+        assert!(result.is_err());
+        assert!(matches!(pairing, PairingState::Idle));
+        assert!(matches!(events.try_recv(), Ok(PageEvent::PairingEnded)));
+        if observed == "linked" {
+            assert!(matches!(
+                events.try_recv(),
+                Ok(PageEvent::LinkState(LinkState::Linked))
+            ));
+        }
+        assert!(events.try_recv().is_err());
+    }
+    reader.abort();
+    writer.abort();
+    Ok(())
+}
+
+#[tokio::test]
+async fn pairing_reuse_during_sync_keeps_the_original_attempt() -> anyhow::Result<()> {
+    let mut page = ControlledPage::new().await?;
+    page.poll("unpaired", false, true).await?;
+    let original = page.pair(1).await?;
+    assert!(matches!(
+        page.event().await?,
+        PageEvent::LinkState(LinkState::Unlinked)
+    ));
+    assert!(matches!(page.event().await?, PageEvent::PairingStarted(1)));
+    assert!(page.pair_observing(2, "checking").await.is_err());
+    assert!(page.incoming.try_recv().is_err());
+    assert!(
+        http_request(&original.url, "GET", "")
+            .await?
+            .starts_with("HTTP/1.1 200")
+    );
+    assert!(page.pair_observing(3, "linked").await.is_err());
+    assert_eq!(page.pair_calls, 3);
+    assert!(matches!(
+        page.event().await?,
+        PageEvent::LinkState(LinkState::Linked)
+    ));
+    assert!(matches!(page.event().await?, PageEvent::PairingEnded));
+    assert_link_closed(&original.url).await?;
+    page.stop().await
+}
+
+#[tokio::test]
 async fn qr_sync_observation_revokes_the_link_before_another_poll() -> anyhow::Result<()> {
     let mut page = ControlledPage::new().await?;
     page.poll("unpaired", false, true).await?;
@@ -785,6 +889,10 @@ async fn qr_sync_observation_revokes_the_link_before_another_poll() -> anyhow::R
         PageEvent::LinkState(LinkState::Unlinked)
     ));
     assert!(matches!(page.event().await?, PageEvent::PairingStarted(5)));
+    let pending = request_qr(&mut page, &url, json!({"status":"pending"})).await?;
+    assert!(pending.starts_with(b"HTTP/1.1 204"));
+    assert!(http_body(&pending)?.is_empty());
+    assert!(page.incoming.try_recv().is_err());
     let _ = request_qr(&mut page, &url, json!({"status":"synced"})).await;
     timeout(Duration::from_secs(2), async {
         loop {
@@ -1338,7 +1446,7 @@ async fn assert_offline_qr_page(cdp: &Cdp, session: &str) -> anyhow::Result<()> 
     .await?;
     assert_eq!(
         evaluate(cdp, session, qr.clone(), false).await?["status"],
-        "unavailable"
+        "pending"
     );
     evaluate(
         cdp,

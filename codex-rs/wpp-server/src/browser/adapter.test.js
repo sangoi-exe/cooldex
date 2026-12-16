@@ -277,12 +277,18 @@ async function qrRefreshCases() {
     canvas.pixels = 'first-fresh';
     assert.equal(qr().data, 'data:image/png;base64,first-fresh');
 
-    bus.socketState = 'OPENING';
-    assert.equal(qr().status, 'unavailable');
+    // The socket can leave the QR screen between the two link checks.
+    canvas.toDataURL = () => {
+        bus.socketState = 'OPENING';
+        return 'data:image/png;base64,not-for-display';
+    };
+    assert.deepEqual({ ...qr() }, { status: 'pending' });
     assert.equal(adapter.poll().state, 'checking');
+    assert.deepEqual({ ...qr() }, { status: 'pending' });
+    assert.equal(qr(true).status, 'unavailable');
     delete modules.WAWebBackendEventBus;
     assert.equal(adapter.poll().state, 'checking');
-    assert.equal(qr().status, 'unavailable');
+    assert.deepEqual({ ...qr() }, { status: 'pending' });
     modules.WAWebSocketModel = { Socket: { hasSynced: true } };
     assert.equal(adapter.poll().state, 'linked');
     assert.equal(qr().status, 'synced');

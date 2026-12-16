@@ -380,6 +380,10 @@ impl Broker {
         self.status.link = link;
         self.status.pairing = match (link, self.status.pairing) {
             (LinkState::Linked, PairingStatus::Pending(id)) => PairingStatus::Confirmed(id),
+            // Checking suspends forwarding, but does not undo a confirmed scan.
+            (LinkState::Checking | LinkState::Linked, confirmed @ PairingStatus::Confirmed(_)) => {
+                confirmed
+            }
             (LinkState::Checking | LinkState::Unlinked, pending @ PairingStatus::Pending(_)) => {
                 pending
             }

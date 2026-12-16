@@ -119,6 +119,10 @@ async fn early_confirmation_waits_for_opener_then_enter_only_dismisses() -> colo
     let popup = render_bottom_popup(&app.chat_widget, 100);
     assert!(popup.contains("Vínculo efetuado com sucesso!"));
     assert!(popup.contains("Pressione Enter para continuar."));
+    snapshot.revision = 10;
+    snapshot.link = LinkState::Checking;
+    deliver(&mut app, &server, &mut rx, &updates, snapshot).await?;
+    assert!(render_bottom_popup(&app.chat_widget, 100).contains("Pressione Enter para continuar."));
     app.chat_widget.handle_key_event(KeyCode::Enter.into());
     assert!(!app.chat_widget.has_active_view());
     let AppEvent::WppAction(action @ WppAction::Dismiss(_)) = rx.try_recv()? else {
@@ -141,7 +145,8 @@ async fn matching_scan_survives_interleaved_settings_updates() -> color_eyre::Re
     app.finish_wpp_request(
         &server,
         2,
-        Ok(WppOutcome::PairOpened {
+        Ok(WppOutcome::Pairing {
+            opened: true,
             started: Some(11),
             revision: 7,
         }),
@@ -160,6 +165,105 @@ async fn matching_scan_survives_interleaved_settings_updates() -> color_eyre::Re
     deliver(&mut app, &server, &mut rx, &updates, snapshot).await?;
     app.finish_wpp_request(&server, 3, Ok(response));
     assert!(render_bottom_popup(&app.chat_widget, 100).contains("Vínculo efetuado com sucesso!"));
+    snapshot.revision = 12;
+    snapshot.link = LinkState::Unlinked;
+    snapshot.pairing = PairingStatus::Idle;
+    deliver(&mut app, &server, &mut rx, &updates, snapshot).await?;
+    let popup = render_bottom_popup(&app.chat_widget, 100);
+    assert!(popup.contains("Vínculo: não vinculado"));
+    assert!(!popup.contains("sucesso"));
+    assert!(app.wpp_menu.initiated.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn explicit_retry_reuses_receipt_and_remapped_accept_dismisses_after_recheck()
+-> color_eyre::Result<()> {
+    let (mut app, server, mut rx, updates) = live_menu().await?;
+    let mut control = fake();
+    let mut snapshot = status(LinkState::Unlinked);
+    for (request, started, opened) in [(2, Some(11), false), (3, None, true)] {
+        app.chat_widget.handle_key_event(KeyCode::Enter.into());
+        let AppEvent::WppAction(WppAction::Pair(revision)) = rx.try_recv()? else {
+            panic!("expected explicit pairing");
+        };
+        app.wpp_menu.pending = Some((request, server.backend_id()));
+        control.pair = Ok(PairingPage {
+            url: "http://127.0.0.1:4321/pair/00000000-0000-4000-8000-000000000000".into(),
+            started,
+        });
+        let result =
+            execute_wpp_request(&mut control, WppRequest::Pair(revision), |url| async move {
+                open_pairing_link(&url, |_| opened)
+            })
+            .await;
+        app.finish_wpp_request(&server, request, result);
+        if !opened {
+            snapshot.revision = 8;
+            snapshot.pairing = PairingStatus::Pending(11);
+            deliver(&mut app, &server, &mut rx, &updates, snapshot).await?;
+            let popup = render_bottom_popup(&app.chat_widget, 100);
+            assert!(popup.contains("Não foi possível abrir a página"));
+            assert!(!popup.contains("127.0.0.1"));
+        }
+    }
+    assert_eq!(control.calls, vec![Call::Pair(7), Call::Pair(8)]);
+    assert!(render_bottom_popup(&app.chat_widget, 100).contains("Aguardando a leitura"));
+
+    let config = serde_json::from_value(serde_json::json!({"list": {"accept": "f6"}}))?;
+    app.keymap = crate::keymap::RuntimeKeymap::from_config(&config).expect("valid remap");
+    app.chat_widget.apply_keymap_update(config, &app.keymap);
+    snapshot.pairing = PairingStatus::Confirmed(11);
+    for link in [LinkState::Linked, LinkState::Checking, LinkState::Linked] {
+        snapshot.revision += 1;
+        snapshot.link = link;
+        deliver(&mut app, &server, &mut rx, &updates, snapshot).await?;
+        let popup = render_bottom_popup(&app.chat_widget, 100);
+        assert!(popup.contains("Vínculo efetuado com sucesso!"));
+        assert!(popup.contains("Pressione F6 para continuar."));
+        assert!(!popup.contains("Pressione Enter"));
+    }
+    app.chat_widget.handle_key_event(KeyCode::Enter.into());
+    assert!(app.chat_widget.has_active_view());
+    assert!(rx.try_recv().is_err());
+    app.chat_widget.handle_key_event(KeyCode::F(6).into());
+    assert!(!app.chat_widget.has_active_view());
+    assert!(matches!(
+        rx.try_recv()?,
+        AppEvent::WppAction(WppAction::Dismiss(1))
+    ));
+    assert!(rx.try_recv().is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn broker_confirmation_outweighs_launch_failure_without_advertising_an_unbound_key()
+-> color_eyre::Result<()> {
+    let (mut app, server, mut rx, updates) = live_menu().await?;
+    let config = serde_json::from_value(serde_json::json!({"list": {"accept": []}}))?;
+    app.keymap = crate::keymap::RuntimeKeymap::from_config(&config).expect("unbound accept");
+    app.chat_widget.apply_keymap_update(config, &app.keymap);
+    app.wpp_menu.pending = Some((2, server.backend_id()));
+    let mut snapshot = status(LinkState::Linked);
+    snapshot.revision = 9;
+    snapshot.pairing = PairingStatus::Confirmed(11);
+    deliver(&mut app, &server, &mut rx, &updates, snapshot).await?;
+    app.finish_wpp_request(
+        &server,
+        2,
+        Ok(WppOutcome::Pairing {
+            started: Some(11),
+            revision: 7,
+            opened: false,
+        }),
+    );
+    let popup = render_bottom_popup(&app.chat_widget, 100);
+    assert!(popup.contains("Vínculo efetuado com sucesso!"));
+    assert!(popup.contains("Continuar"));
+    assert!(!popup.contains("Pressione"));
+    assert!(!popup.contains("tentar novamente"));
+    app.chat_widget.handle_key_event(KeyCode::Esc.into());
+    assert!(!app.chat_widget.has_active_view());
     Ok(())
 }
 
@@ -170,7 +274,8 @@ async fn expired_reused_and_retired_attempts_cannot_claim_a_later_link() -> colo
     app.finish_wpp_request(
         &server,
         2,
-        Ok(WppOutcome::PairOpened {
+        Ok(WppOutcome::Pairing {
+            opened: true,
             started: Some(11),
             revision: 7,
         }),
@@ -187,7 +292,8 @@ async fn expired_reused_and_retired_attempts_cannot_claim_a_later_link() -> colo
     app.finish_wpp_request(
         &server,
         3,
-        Ok(WppOutcome::PairOpened {
+        Ok(WppOutcome::Pairing {
+            opened: true,
             started: None,
             revision: 10,
         }),
@@ -209,7 +315,8 @@ async fn expired_reused_and_retired_attempts_cannot_claim_a_later_link() -> colo
     app.finish_wpp_request(
         &server,
         3,
-        Ok(WppOutcome::PairOpened {
+        Ok(WppOutcome::Pairing {
+            opened: true,
             started: Some(12),
             revision: 10,
         }),

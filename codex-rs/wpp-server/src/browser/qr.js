@@ -13,6 +13,12 @@
             state.waiting = true;
         }
     }
+    function suspendQr(link) {
+        if (state) state.waiting = true;
+        // A scan can leave the unpaired screen before synchronization. Keep the listener,
+        // but never treat that transition as permission to refresh the QR.
+        return { status: !beforeRefresh && link.state === 'checking' ? 'pending' : 'unavailable' };
+    }
 
     try {
         let link = window.__cooldexWhatsApp.linkState();
@@ -21,8 +27,7 @@
             return { status: 'synced' };
         }
         if (!link.unpaired || (beforeRefresh && link.pairing !== 'UNPAIRED_IDLE')) {
-            if (state) state.waiting = true;
-            return { status: 'unavailable' };
+            return suspendQr(link);
         }
 
         const holder = document.querySelector('[data-ref]');
@@ -79,8 +84,7 @@
             return { status: 'synced' };
         }
         if (!link.unpaired) {
-            state.waiting = true;
-            return { status: 'unavailable' };
+            return suspendQr(link);
         }
         if (link.pairing === 'UNPAIRED_IDLE') {
             state.previous = data;

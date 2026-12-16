@@ -787,6 +787,13 @@ async fn two_controllers_pair_without_any_publisher_and_only_requester_gets_url(
     expected.pairing = PairingStatus::Confirmed(id);
     expect_updates(&mut observers, expected).await;
 
+    for link in [LinkState::Checking, LinkState::Linked] {
+        fixture.link(link);
+        expected.revision += 1;
+        expected.link = link;
+        expect_updates(&mut observers, expected).await;
+    }
+
     expected.revision += 1;
     expected.settings.enabled = true;
     assert_eq!(b.set(SettingChange::Enabled(true)).await?, expected);

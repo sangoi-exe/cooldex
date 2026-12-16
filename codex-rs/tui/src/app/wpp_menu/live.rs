@@ -1,6 +1,31 @@
 //! A menu owns its status reader, not the controller or any dispatched operation.
 
 use super::*;
+use crate::key_hint::ShortcutHint;
+use crate::keymap::ListAction;
+use crossterm::event::KeyCode;
+use crossterm::event::KeyModifiers;
+
+fn acknowledgment_label(keymap: &crate::keymap::ListKeymap) -> String {
+    let Some(hint) = keymap.primary_hint(ListAction::Accept) else {
+        return "Continuar".to_string();
+    };
+    let key = match hint {
+        ShortcutHint::Single(binding) => match binding.parts() {
+            (KeyCode::Enter, KeyModifiers::NONE) => "Enter".to_string(),
+            (KeyCode::F(n), KeyModifiers::NONE) => format!("F{n}"),
+            _ => hint.display_label(),
+        },
+        ShortcutHint::Chord { .. } => hint.display_label(),
+    };
+    format!("Pressione {key} para continuar.")
+}
+
+impl InitiatedPairing {
+    fn matches(&self, status: ChannelStatus) -> bool {
+        matches!(status.pairing, PairingStatus::Pending(id) | PairingStatus::Confirmed(id) if id == self.id)
+    }
+}
 
 impl WppMenuState {
     fn observe(&mut self, status: ChannelStatus) -> bool {
@@ -9,6 +34,14 @@ impl WppMenuState {
             .is_some_and(|current| current.revision >= status.revision)
         {
             return false;
+        }
+        if let Some(receipt) = &self.initiated
+            && self
+                .status
+                .is_some_and(|previous| receipt.matches(previous))
+            && !receipt.matches(status)
+        {
+            self.initiated = None;
         }
         self.status = Some(status);
         true
@@ -61,10 +94,27 @@ impl App {
             WppOutcome::Status(status) => {
                 self.wpp_menu.observe(status);
             }
-            WppOutcome::PairOpened { started, revision } => {
+            WppOutcome::Pairing {
+                started,
+                revision,
+                opened,
+            } => {
                 // Reopening the same page is not a transfer of the original scan.
                 if let Some(id) = started {
-                    self.wpp_menu.initiated = Some((id, revision));
+                    self.wpp_menu.initiated = Some(InitiatedPairing {
+                        id,
+                        revision,
+                        opened,
+                    });
+                } else if let Some(receipt) = &mut self.wpp_menu.initiated {
+                    receipt.opened = opened;
+                }
+                if !opened
+                    && let Some(status) = self.wpp_menu.status
+                    && status.link == LinkState::Unlinked
+                {
+                    self.replace_wpp_menu(Some(status), Some(BROWSER_UNAVAILABLE));
+                    return;
                 }
             }
         }
@@ -104,8 +154,8 @@ impl App {
         let Some(status) = self.wpp_menu.status else {
             return;
         };
-        if let Some((id, revision)) = self.wpp_menu.initiated {
-            if status.pairing == PairingStatus::Confirmed(id) && status.link == LinkState::Linked {
+        if let Some(receipt) = &self.wpp_menu.initiated {
+            if status.pairing == PairingStatus::Confirmed(receipt.id) {
                 let mut header = vec![Line::from("Vínculo efetuado com sucesso!".bold())];
                 if let Some(message) = failure {
                     header.push(Line::from(message.dim()));
@@ -115,7 +165,7 @@ impl App {
                     allow_input_when_disconnected: true,
                     header: Box::new(WppHeader(header)),
                     items: vec![SelectionItem {
-                        name: "Pressione Enter para continuar.".to_string(),
+                        name: acknowledgment_label(&self.keymap.list),
                         dismiss_on_select: true,
                         actions: vec![Box::new(move |tx| {
                             tx.send(AppEvent::WppAction(WppAction::Dismiss(presentation)));
@@ -127,11 +177,15 @@ impl App {
                 return;
             }
             // A peer can change settings before PairingStarted arrives. A newer revision can clear the wait hint, not ownership of this job.
-            if status.revision <= revision || status.pairing == PairingStatus::Pending(id) {
-                self.replace_wpp_menu(
-                    Some(status),
-                    failure.or(Some("Aguardando a leitura do QR no navegador...")),
-                );
+            if status.revision <= receipt.revision
+                || status.pairing == PairingStatus::Pending(receipt.id)
+            {
+                let message = if receipt.opened {
+                    "Aguardando a leitura do QR no navegador..."
+                } else {
+                    BROWSER_UNAVAILABLE
+                };
+                self.replace_wpp_menu(Some(status), failure.or(Some(message)));
                 return;
             }
         }

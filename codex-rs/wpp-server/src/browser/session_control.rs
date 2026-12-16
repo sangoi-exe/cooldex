@@ -110,6 +110,21 @@ async fn revoke_pairing(
     }
 }
 
+// A page evaluation can outlast the listener while the event loop is waiting for CDP.
+async fn revoke_expired_pairing(
+    pairing: &mut PairingState,
+    incoming: &mpsc::UnboundedSender<PageEvent>,
+    cdp: &Cdp,
+    session: &str,
+    origin: &str,
+) -> bool {
+    if matches!(&*pairing, PairingState::Active(link) if link.is_expired()) {
+        revoke_pairing(pairing, incoming, cdp, session, origin).await;
+        return true;
+    }
+    false
+}
+
 fn publish_state(
     state: &watch::Sender<BrowserState>,
     incoming: &mpsc::UnboundedSender<PageEvent>,
@@ -138,13 +153,12 @@ pub(super) async fn begin_pairing(
     cdp: &Cdp,
     session: &str,
     origin: &str,
+    state: &watch::Sender<BrowserState>,
     incoming: &mpsc::UnboundedSender<PageEvent>,
     id: u64,
     reply: &oneshot::Sender<anyhow::Result<PairingPage>>,
 ) -> anyhow::Result<PairingPage> {
-    if matches!(&*pairing, PairingState::Active(link) if link.is_expired()) {
-        revoke_pairing(pairing, incoming, cdp, session, origin).await;
-    }
+    revoke_expired_pairing(pairing, incoming, cdp, session, origin).await;
     let result = timeout(
         SETUP_TIMEOUT,
         evaluate(cdp, session, pairing_expression(origin)?, true),
@@ -168,9 +182,18 @@ pub(super) async fn begin_pairing(
         revoke_pairing(pairing, incoming, cdp, session, origin).await;
         bail!("{error}");
     }
-    if result.get("state").and_then(Value::as_str) != Some("unpaired") {
-        revoke_pairing(pairing, incoming, cdp, session, origin).await;
-        bail!("WhatsApp is not explicitly unpaired");
+    let expired = revoke_expired_pairing(pairing, incoming, cdp, session, origin).await;
+    match result.get("state").and_then(Value::as_str) {
+        Some("unpaired") if expired => bail!("WhatsApp pairing expired"),
+        Some("unpaired") => {}
+        Some("checking") => bail!("WhatsApp link status is not confirmed"),
+        observed => {
+            if observed == Some("linked") {
+                publish_state(state, incoming, BrowserState::Linked(session.to_owned()));
+            }
+            revoke_pairing(pairing, incoming, cdp, session, origin).await;
+            bail!("WhatsApp is not explicitly unpaired");
+        }
     }
     if reply.is_closed() {
         bail!("WhatsApp pairing request was cancelled");
@@ -255,7 +278,7 @@ async fn run_page(
                         if reply.is_closed() { continue; }
                         let unpaired = matches!(&*state.borrow(), BrowserState::Unlinked);
                         let result = if unpaired {
-                            begin_pairing(pairing, cdp, &session, origin, incoming, id, &reply).await
+                            begin_pairing(pairing, cdp, &session, origin, state, incoming, id, &reply).await
                         } else {
                             Err(anyhow::anyhow!("WhatsApp is not explicitly unpaired"))
                         };
@@ -302,6 +325,7 @@ async fn run_page(
                         match respond_pairing_qr(cdp, &session, origin, request).await {
                             QrOutcome::Continue => {},
                             QrOutcome::Synced => {
+                                revoke_expired_pairing(pairing, incoming, cdp, &session, origin).await;
                                 publish_state(state, incoming, BrowserState::Linked(session.clone()));
                                 revoke_pairing(pairing, incoming, cdp, &session, origin).await;
                             }
@@ -366,6 +390,9 @@ async fn run_page(
         let is_unlinked = matches!(next, BrowserState::Unlinked);
         let unavailable = matches!(next, BrowserState::Unavailable(_));
         let link = next.link_state();
+        if is_linked {
+            revoke_expired_pairing(pairing, incoming, cdp, &session, origin).await;
+        }
         publish_state(state, incoming, next);
         complete_probe(&mut probe_wait, link);
         if is_unlinked {

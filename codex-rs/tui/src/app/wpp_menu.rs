@@ -27,6 +27,14 @@ use tokio_util::task::AbortOnDropHandle;
 mod live;
 
 const WPP_VIEW_ID: &str = "wpp-personal-channel";
+const BROWSER_UNAVAILABLE: &str =
+    "Não foi possível abrir a página no navegador. Selecione Vincular para tentar novamente.";
+
+struct InitiatedPairing {
+    id: u64,
+    revision: u64,
+    opened: bool,
+}
 
 #[derive(Default)]
 pub(super) struct WppMenuState {
@@ -37,7 +45,7 @@ pub(super) struct WppMenuState {
     pending: Option<(u64, crate::backend_id::BackendId)>,
     presentation: Option<(u64, crate::backend_id::BackendId)>,
     forwarder: Option<AbortOnDropHandle<()>>,
-    initiated: Option<(u64, u64)>,
+    initiated: Option<InitiatedPairing>,
     selected: Option<usize>,
 }
 
@@ -84,7 +92,11 @@ enum WppRequest {
 pub(crate) enum WppOutcome {
     Subscribed(ChannelStatus, watch::Receiver<Option<ChannelStatus>>),
     Status(ChannelStatus),
-    PairOpened { started: Option<u64>, revision: u64 },
+    Pairing {
+        started: Option<u64>,
+        revision: u64,
+        opened: bool,
+    },
 }
 
 #[derive(Debug)]
@@ -93,7 +105,6 @@ pub(crate) enum WppFailure {
     InvalidConfig,
     Unavailable,
     ActionUncertain,
-    BrowserUnavailable,
     LocalIdentity,
     OrphanSocket(OrphanSocket),
 }
@@ -126,9 +137,6 @@ fn failure_message(failure: WppFailure) -> &'static str {
         WppFailure::Unavailable => "Canal indisponível. Verifique a configuração e reabra /wpp.",
         WppFailure::ActionUncertain => {
             "A ação não pôde ser confirmada; o estado pode ter mudado. Reabra /wpp para verificar."
-        }
-        WppFailure::BrowserUnavailable => {
-            "Não foi possível solicitar a abertura da página de vínculo no navegador. Reabra /wpp para verificar."
         }
         WppFailure::LocalIdentity => {
             "Não foi possível confirmar a pasta local do servidor. Gerencie o canal no próprio host."
@@ -462,10 +470,8 @@ impl App {
             }
             Err(failure) => {
                 self.wpp_menu.orphan = None;
-                if matches!(
-                    failure,
-                    WppFailure::BrowserUnavailable | WppFailure::ActionUncertain
-                ) && let Some((presentation, _)) = self.wpp_menu.presentation
+                if matches!(failure, WppFailure::ActionUncertain)
+                    && let Some((presentation, _)) = self.wpp_menu.presentation
                 {
                     self.refresh_wpp_status(presentation, Some(failure_message(failure)));
                 } else {
@@ -681,10 +687,11 @@ where
                 .pair(revision)
                 .await
                 .map_err(|_| WppFailure::ActionUncertain)?;
-            if !open(url).await {
-                return Err(WppFailure::BrowserUnavailable);
-            }
-            Ok(WppOutcome::PairOpened { started, revision })
+            Ok(WppOutcome::Pairing {
+                started,
+                revision,
+                opened: open(url).await,
+            })
         }
     }
 }

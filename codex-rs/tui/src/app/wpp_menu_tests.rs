@@ -576,9 +576,16 @@ async fn browser_failure_is_generic_and_does_not_retry_or_poll_status() {
         started: Some(11),
     });
     let result = execute_wpp_request(&mut control, WppRequest::Pair(7), |_| async { false }).await;
-    assert!(matches!(result, Err(WppFailure::BrowserUnavailable)));
+    assert!(!format!("{result:?}").contains("127.0.0.1"));
+    assert!(matches!(
+        result,
+        Ok(WppOutcome::Pairing {
+            started: Some(11),
+            revision: 7,
+            opened: false
+        })
+    ));
     assert_eq!(control.calls, vec![Call::Pair(7)]);
-    assert!(!failure_message(WppFailure::BrowserUnavailable).contains("127.0.0.1"));
 }
 
 #[tokio::test]
@@ -600,8 +607,9 @@ async fn explicit_pair_opens_one_valid_loopback_link_without_polling() {
     .unwrap();
     assert!(matches!(
         result,
-        WppOutcome::PairOpened {
+        WppOutcome::Pairing {
             started: Some(11),
+            opened: true,
             ..
         }
     ));
