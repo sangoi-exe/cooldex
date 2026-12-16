@@ -1,6 +1,10 @@
 use std::path::Path;
 
 use anyhow::bail;
+use tokio::sync::mpsc;
+use tokio::sync::oneshot;
+use tokio::sync::watch;
+use tokio::task::JoinHandle;
 
 use super::Connection;
 use super::connect_or_start;
@@ -8,6 +12,7 @@ use crate::protocol::ChannelStatus;
 use crate::protocol::ClientMessage;
 use crate::protocol::ControlRequest;
 use crate::protocol::ControlResponse;
+use crate::protocol::PairingPage;
 use crate::protocol::ServerMessage;
 use crate::protocol::SettingChange;
 use crate::protocol::read_frame;
@@ -15,19 +20,82 @@ use crate::protocol::write_frame;
 
 /// A private connection to the lane's one running WhatsApp service.
 pub struct Controller {
-    connection: Option<Connection>,
+    connection: Option<ControlConnection>,
+    updates: watch::Receiver<Option<ChannelStatus>>,
+}
+
+struct ControlConnection {
+    requests: mpsc::Sender<(ControlRequest, oneshot::Sender<ControlResponse>)>,
+    reader: JoinHandle<()>,
+}
+
+impl Drop for ControlConnection {
+    fn drop(&mut self) {
+        self.reader.abort();
+    }
+}
+
+async fn run_controller(
+    (mut read, mut write): Connection,
+    mut requests: mpsc::Receiver<(ControlRequest, oneshot::Sender<ControlResponse>)>,
+    updates: watch::Sender<Option<ChannelStatus>>,
+) {
+    let mut pending = None;
+    loop {
+        // A request can arrive halfway through a notification. Keep that same read alive across the write.
+        let frame = read_frame::<ServerMessage>(&mut read);
+        tokio::pin!(frame);
+        let message = tokio::select! {
+            result = &mut frame => result,
+            request = requests.recv(), if pending.is_none() => {
+                let Some((request, reply)) = request else {
+                    return;
+                };
+                if write_frame(&mut write, &ClientMessage::Control(request)).await.is_err() {
+                    return;
+                }
+                pending = Some(reply);
+                frame.await
+            }
+        };
+        match message {
+            Ok(Some(ServerMessage::StatusChanged(status))) => {
+                updates.send_replace(Some(status));
+            }
+            Ok(Some(ServerMessage::Control(response))) => {
+                let Some(reply) = pending.take() else {
+                    return;
+                };
+                if reply.send(response).is_err() {
+                    return;
+                }
+            }
+            _ => return,
+        }
+    }
 }
 
 impl Controller {
     /// A rejected action can leave the scan lease intact; only a lost transport needs a new controller.
     pub fn is_connected(&self) -> bool {
-        self.connection.is_some()
+        self.connection
+            .as_ref()
+            .is_some_and(|connection| !connection.requests.is_closed())
     }
 
     pub async fn connect(executable: &Path, codex_home: &Path) -> anyhow::Result<Self> {
+        let socket = connect_or_start(executable, codex_home).await?;
+        let (requests, receiver) = mpsc::channel(1);
+        let (sender, updates) = watch::channel(None);
+        let reader = tokio::spawn(run_controller(socket, receiver, sender));
         Ok(Self {
-            connection: Some(connect_or_start(executable, codex_home).await?),
+            connection: Some(ControlConnection { requests, reader }),
+            updates,
         })
+    }
+
+    pub fn subscribe(&self) -> watch::Receiver<Option<ChannelStatus>> {
+        self.updates.clone()
     }
 
     pub async fn status(&mut self) -> anyhow::Result<ChannelStatus> {
@@ -38,7 +106,7 @@ impl Controller {
         self.status_request(ControlRequest::Set(change)).await
     }
 
-    pub async fn pair(&mut self, expected_revision: u64) -> anyhow::Result<String> {
+    pub async fn pair(&mut self, expected_revision: u64) -> anyhow::Result<PairingPage> {
         match self
             .request(ControlRequest::Pair { expected_revision })
             .await?
@@ -67,21 +135,20 @@ impl Controller {
     }
 
     async fn request(&mut self, request: ControlRequest) -> anyhow::Result<ControlResponse> {
-        let Some((mut read, mut write)) = self.connection.take() else {
+        let Some(connection) = self.connection.take() else {
             bail!("WhatsApp controller connection is closed");
         };
-        let result = async {
-            write_frame(&mut write, &ClientMessage::Control(request)).await?;
-            match read_frame::<ServerMessage>(&mut read).await? {
-                Some(ServerMessage::Control(response)) => Ok(response),
-                _ => bail!("WhatsApp controller connection ended"),
-            }
-        }
-        .await;
-        if result.is_ok() {
-            self.connection = Some((read, write));
-        }
         // On failure or cancellation the service may have acted; do not reuse or replay.
-        result
+        let (reply, response) = oneshot::channel();
+        connection
+            .requests
+            .send((request, reply))
+            .await
+            .map_err(|_| anyhow::anyhow!("WhatsApp controller connection is closed"))?;
+        let response = response
+            .await
+            .map_err(|_| anyhow::anyhow!("WhatsApp controller connection ended"))?;
+        self.connection = Some(connection);
+        Ok(response)
     }
 }

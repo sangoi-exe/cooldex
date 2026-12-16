@@ -9,6 +9,7 @@ use crate::browser::Browser;
 use crate::browser::PageEvent;
 use crate::browser::SendError;
 use crate::protocol::LinkState;
+use crate::protocol::PairingPage;
 
 use super::browser_diagnostic;
 
@@ -48,7 +49,7 @@ impl BrowserWork {
 
 pub(super) enum BrowserResult {
     Probe(LinkState),
-    Pair(anyhow::Result<String>),
+    Pair(anyhow::Result<PairingPage>),
     Logout(anyhow::Result<()>),
     Send(Result<String, SendError>),
 }
@@ -96,10 +97,10 @@ async fn fail_unavailable_jobs(
     }
 }
 
-async fn perform(browser: &mut Browser, work: BrowserWork) -> BrowserResult {
-    match work {
+async fn perform(browser: &mut Browser, job: BrowserJob) -> BrowserResult {
+    match job.work {
         BrowserWork::Probe => BrowserResult::Probe(browser.link_status().await),
-        BrowserWork::Pair => BrowserResult::Pair(browser.pair().await),
+        BrowserWork::Pair => BrowserResult::Pair(browser.pair(job.id).await),
         BrowserWork::Logout => BrowserResult::Logout(browser.logout().await),
         BrowserWork::Send { text, permit } => {
             BrowserResult::Send(browser.send_text(&text, permit).await)
@@ -159,7 +160,8 @@ pub(super) async fn browser_worker(
             },
         };
         let kind = job.work.kind();
-        let operation = perform(&mut browser, job.work);
+        let id = job.id;
+        let operation = perform(&mut browser, job);
         tokio::pin!(operation);
         loop {
             tokio::select! {
@@ -167,7 +169,7 @@ pub(super) async fn browser_worker(
                 _ = &mut shutdown => break 'worker,
                 result = &mut operation => {
                     browser_lost = matches!(&result, BrowserResult::Send(Err(SendError::Interrupted(_))));
-                    let _ = events.send(BrowserEvent::Finished { id: job.id, result });
+                    let _ = events.send(BrowserEvent::Finished { id, result });
                     if browser_lost { break 'worker; }
                     break;
                 }
@@ -176,7 +178,7 @@ pub(super) async fn browser_worker(
                     None => {
                         browser_lost = true;
                         let _ = events.send(BrowserEvent::Finished {
-                            id: job.id,
+                            id,
                             result: unavailable(kind, anyhow::anyhow!("Chromium controller stopped during operation")),
                         });
                         break 'worker;

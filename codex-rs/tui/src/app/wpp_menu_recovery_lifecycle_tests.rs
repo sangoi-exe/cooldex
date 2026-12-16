@@ -25,7 +25,7 @@ async fn cached_status_checks_current_config_only_after_transport_loss() -> colo
                 let response: &[u8] = if index == 2 {
                     b"{\"type\":\"control\",\"data\":{\"Status\":{\"Err\":\"not ready\"}}}\n"
                 } else {
-                    b"{\"type\":\"control\",\"data\":{\"Status\":{\"Ok\":{\"settings\":{\"enabled\":true,\"include_subagent_messages\":false},\"link\":\"Linked\",\"revision\":4}}}}\n"
+                    b"{\"type\":\"control\",\"data\":{\"Status\":{\"Ok\":{\"settings\":{\"enabled\":true,\"include_subagent_messages\":false},\"link\":\"Linked\",\"pairing\":\"Idle\",\"revision\":4}}}}\n"
                 };
                 input.get_mut().write_all(response).await.unwrap();
             }
@@ -41,7 +41,9 @@ async fn cached_status_checks_current_config_only_after_transport_loss() -> colo
 
         app.open_wpp_menu(&server);
         let (request_id, result) = wait_wpp_finished(&mut rx).await?;
-        assert!(matches!(&result, Ok(outcome) if outcome.status.link == LinkState::Linked));
+        assert!(
+            matches!(&result, Ok(WppOutcome::Subscribed(snapshot, _)) if snapshot.link == LinkState::Linked)
+        );
         app.finish_wpp_request(&server, request_id, result);
         if invalid {
             std::fs::write(home.path().join("config.toml"), "[whatsapp\n")?;
@@ -52,7 +54,9 @@ async fn cached_status_checks_current_config_only_after_transport_loss() -> colo
         // A still-healthy cached controller does not re-read the changed config.
         app.open_wpp_menu(&server);
         let (request_id, result) = wait_wpp_finished(&mut rx).await?;
-        assert!(matches!(&result, Ok(outcome) if outcome.status.link == LinkState::Linked));
+        assert!(
+            matches!(&result, Ok(WppOutcome::Subscribed(snapshot, _)) if snapshot.link == LinkState::Linked)
+        );
         app.finish_wpp_request(&server, request_id, result);
 
         // A rejected Status still leaves the cached controller connected.
@@ -328,7 +332,7 @@ async fn daemon_rotation_retires_pending_release_and_reopen_serializes_status()
             let mut line = String::new();
             input.read_line(&mut line).await.unwrap();
             assert_eq!(line, "{\"type\":\"control\",\"data\":\"Status\"}\n");
-            input.get_mut().write_all(b"{\"type\":\"control\",\"data\":{\"Status\":{\"Ok\":{\"settings\":{\"enabled\":false,\"include_subagent_messages\":true},\"link\":\"Linked\",\"revision\":77}}}}\n").await.unwrap();
+            input.get_mut().write_all(b"{\"type\":\"control\",\"data\":{\"Status\":{\"Ok\":{\"settings\":{\"enabled\":false,\"include_subagent_messages\":true},\"link\":\"Linked\",\"pairing\":\"Idle\",\"revision\":77}}}}\n").await.unwrap();
         }
         let mut extra = String::new();
         assert!(
@@ -341,7 +345,7 @@ async fn daemon_rotation_retires_pending_release_and_reopen_serializes_status()
     let (request_id, result) = wait_wpp_finished(&mut events).await?;
     assert_eq!(request_id, new_request_id);
     assert!(
-        matches!(&result, Ok(outcome) if outcome.status.revision == 77 && outcome.status.link == LinkState::Linked)
+        matches!(&result, Ok(WppOutcome::Subscribed(snapshot, _)) if snapshot.revision == 77 && snapshot.link == LinkState::Linked)
     );
     app.finish_wpp_request(&session, request_id, result);
     assert!(app.wpp_menu.pending.is_none());

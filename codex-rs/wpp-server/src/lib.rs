@@ -26,6 +26,10 @@ pub use protocol::Message;
 #[cfg(target_os = "linux")]
 pub use protocol::MessageBody;
 #[cfg(target_os = "linux")]
+pub use protocol::PairingPage;
+#[cfg(target_os = "linux")]
+pub use protocol::PairingStatus;
+#[cfg(target_os = "linux")]
 pub use protocol::PublicationOrigin;
 #[cfg(target_os = "linux")]
 pub use protocol::QuestionRef;

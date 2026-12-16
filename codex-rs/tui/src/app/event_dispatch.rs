@@ -56,7 +56,7 @@ impl App {
         }
         // Merge-safety anchor: local WPP controls must remain usable offline without admitting unrelated queued events.
         #[cfg(target_os = "linux")]
-        let wpp_event = matches!(&event, AppEvent::OpenWppMenu | AppEvent::WppAction(_) | AppEvent::WppFinished { .. });
+        let wpp_event = matches!(&event, AppEvent::OpenWppMenu | AppEvent::WppAction(_) | AppEvent::WppFinished { .. } | AppEvent::WppStatusChanged { .. });
         #[cfg(not(target_os = "linux"))]
         let wpp_event = false;
         if self.reconnect.offline
@@ -206,6 +206,9 @@ impl App {
         };
         match event {
             AppEvent::OpenDaemonMenu => self.open_daemon_menu(),
+            // Merge-safety anchor: refresh only the local presentation that subscribed to this controller.
+            #[cfg(target_os = "linux")]
+            AppEvent::WppStatusChanged { presentation, status } => self.wpp_status_changed(app_server, presentation, status),
             #[cfg(target_os = "linux")]
             AppEvent::OpenWppMenu => self.open_wpp_menu(app_server),
             #[cfg(target_os = "linux")]

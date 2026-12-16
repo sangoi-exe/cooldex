@@ -15,6 +15,7 @@ fn status(link: LinkState) -> ChannelStatus {
             include_subagent_messages: false,
         },
         link,
+        pairing: PairingStatus::Idle,
         revision: 7,
     }
 }
@@ -68,37 +69,9 @@ async fn embedded_menu_first_and_stale_logout_never_starts_control() -> color_ey
     assert!(render_bottom_popup(&app.chat_widget, 100).contains("mudou"));
 
     app.wpp_menu.pending = Some((42, crate::backend_id::BackendId::new()));
-    app.finish_wpp_request(
-        &server,
-        42,
-        Ok(WppOutcome {
-            status: linked,
-            pairing_open_requested: false,
-        }),
-    );
+    app.finish_wpp_request(&server, 42, Ok(WppOutcome::Status(linked)));
     assert!(app.wpp_menu.status.is_none());
     assert!(render_bottom_popup(&app.chat_widget, 100).contains("Não foi possível confirmar"));
-
-    app.wpp_menu.pending = Some((43, server.backend_id()));
-    app.finish_wpp_request(
-        &server,
-        43,
-        Ok(WppOutcome {
-            status: linked,
-            pairing_open_requested: true,
-        }),
-    );
-    let popup = render_bottom_popup(&app.chat_widget, 100);
-    assert!(popup.contains("foi solicitada"));
-    assert!(!popup.contains("Página aberta"));
-    app.wpp_menu.pending = Some((44, server.backend_id()));
-    app.finish_wpp_request(&server, 44, Err(WppFailure::OpenRequestedStatusUnknown));
-    let popup = render_bottom_popup(&app.chat_widget, 100);
-    assert!(popup.contains("foi solicitada"));
-    assert!(
-        failure_message(WppFailure::OpenRequestedStatusUnknown).contains("não pôde ser confirmado")
-    );
-    assert!(!popup.contains("Página aberta"));
     Ok(())
 }
 
@@ -144,7 +117,7 @@ with socket.socket(socket.AF_UNIX) as listener:
                 with (home / 'requests').open('ab') as log:
                     log.write(line)
                 assert json.loads(line) == {'type': 'control', 'data': 'Status'}
-                connection.sendall(b'{"type":"control","data":{"Status":{"Ok":{"settings":{"enabled":false,"include_subagent_messages":true},"link":"Linked","revision":91}}}}\n')
+                connection.sendall(b'{"type":"control","data":{"Status":{"Ok":{"settings":{"enabled":false,"include_subagent_messages":true},"link":"Linked","pairing":"Idle","revision":91}}}}\n')
 (home / 'stopped').touch()
 "##,
     )?;
@@ -179,10 +152,13 @@ with socket.socket(socket.AF_UNIX) as listener:
     app.handle_wpp_action(&server, action);
     let (request_id, result) = wait_wpp_finished(&mut rx).await?;
     let outcome = result.expect("explicit recovery reaches the isolated service");
-    assert_eq!(outcome.status.link, LinkState::Linked);
-    assert_eq!(outcome.status.revision, 91);
-    assert!(!outcome.status.settings.enabled);
-    assert!(outcome.status.settings.include_subagent_messages);
+    let WppOutcome::Subscribed(snapshot, _) = &outcome else {
+        panic!("expected a status subscription")
+    };
+    assert_eq!(snapshot.link, LinkState::Linked);
+    assert_eq!(snapshot.revision, 91);
+    assert!(!snapshot.settings.enabled);
+    assert!(snapshot.settings.include_subagent_messages);
     app.finish_wpp_request(&server, request_id, Ok(outcome));
     let popup = render_bottom_popup(&app.chat_widget, 100);
     assert!(popup.contains("Vínculo: vinculado"));
@@ -225,7 +201,7 @@ async fn reopening_menu_detects_orphan_after_cached_controller_status_fails()
         let mut line = String::new();
         input.read_line(&mut line).await.unwrap();
         assert_eq!(line, "{\"type\":\"control\",\"data\":\"Status\"}\n");
-        input.get_mut().write_all(b"{\"type\":\"control\",\"data\":{\"Status\":{\"Ok\":{\"settings\":{\"enabled\":true,\"include_subagent_messages\":false},\"link\":\"Linked\",\"revision\":4}}}}\n").await.unwrap();
+        input.get_mut().write_all(b"{\"type\":\"control\",\"data\":{\"Status\":{\"Ok\":{\"settings\":{\"enabled\":true,\"include_subagent_messages\":false},\"link\":\"Linked\",\"pairing\":\"Idle\",\"revision\":4}}}}\n").await.unwrap();
     });
     let mut app = make_test_app().await;
     app.config.codex_home = AbsolutePathBuf::from_absolute_path(home.path())?;
@@ -236,7 +212,9 @@ async fn reopening_menu_detects_orphan_after_cached_controller_status_fails()
     app.app_event_tx = sender;
     app.open_wpp_menu(&server);
     let (request_id, result) = wait_wpp_finished(&mut rx).await?;
-    assert!(matches!(&result, Ok(outcome) if outcome.status.link == LinkState::Linked));
+    assert!(
+        matches!(&result, Ok(WppOutcome::Subscribed(snapshot, _)) if snapshot.link == LinkState::Linked)
+    );
     app.finish_wpp_request(&server, request_id, result);
     service.await?;
 
@@ -252,6 +230,9 @@ async fn reopening_menu_detects_orphan_after_cached_controller_status_fails()
 
 #[path = "wpp_menu_recovery_lifecycle_tests.rs"]
 mod recovery_lifecycle;
+
+#[path = "wpp_menu_live_tests.rs"]
+mod live_menu;
 
 #[tokio::test]
 async fn menu_exposes_link_state_and_desired_global_settings_without_opening_a_browser() {
@@ -453,9 +434,12 @@ pub(crate) async fn assert_private_child_menu_reaches_broker(
     assert!(app.wpp_menu.pending.is_some());
     let (request_id, result) = wait_wpp_finished(&mut rx).await?;
     let outcome = result.expect("matching-home child should reach the production broker");
-    assert_eq!(outcome.status.link, LinkState::Unavailable);
-    assert!(!outcome.status.settings.enabled);
-    assert!(outcome.status.settings.include_subagent_messages);
+    let WppOutcome::Subscribed(snapshot, _) = &outcome else {
+        panic!("expected a status subscription")
+    };
+    assert_eq!(snapshot.link, LinkState::Unavailable);
+    assert!(!snapshot.settings.enabled);
+    assert!(snapshot.settings.include_subagent_messages);
     app.finish_wpp_request(server, request_id, Ok(outcome));
     let popup = render_bottom_popup(&app.chat_widget, 100);
     assert!(popup.contains("Canal: Desligado"));
@@ -478,12 +462,16 @@ enum Call {
 
 struct FakeControl {
     status: ChannelStatus,
-    pair: std::result::Result<String, ()>,
+    pair: std::result::Result<PairingPage, ()>,
     fail_logout: bool,
     calls: Vec<Call>,
 }
 
 impl WppControl for FakeControl {
+    fn subscribe(&self) -> watch::Receiver<Option<ChannelStatus>> {
+        watch::channel(None).1
+    }
+
     async fn status(&mut self) -> std::result::Result<ChannelStatus, ()> {
         self.calls.push(Call::Status);
         Ok(self.status)
@@ -500,9 +488,9 @@ impl WppControl for FakeControl {
         Ok(self.status)
     }
 
-    async fn pair(&mut self, revision: u64) -> std::result::Result<String, ()> {
+    async fn pair(&mut self, revision: u64) -> std::result::Result<PairingPage, ()> {
         self.calls.push(Call::Pair(revision));
-        self.pair.clone()
+        std::mem::replace(&mut self.pair, Err(()))
     }
 
     async fn logout(&mut self, revision: u64) -> std::result::Result<ChannelStatus, ()> {
@@ -541,7 +529,7 @@ async fn control_dispatch_passes_desired_values_and_never_opens_on_status_or_set
     )
     .await
     .unwrap();
-    assert!(!result.status.settings.enabled);
+    assert!(matches!(result, WppOutcome::Status(snapshot) if !snapshot.settings.enabled));
     let result = execute_wpp_request(
         &mut control,
         WppRequest::Set(SettingChange::IncludeSubagentMessages(true)),
@@ -549,7 +537,9 @@ async fn control_dispatch_passes_desired_values_and_never_opens_on_status_or_set
     )
     .await
     .unwrap();
-    assert!(result.status.settings.include_subagent_messages);
+    assert!(
+        matches!(result, WppOutcome::Status(snapshot) if snapshot.settings.include_subagent_messages)
+    );
     assert_eq!(
         control.calls,
         vec![
@@ -581,7 +571,10 @@ async fn pairing_and_logout_failures_are_not_retried_and_never_open_on_stale_pai
 #[tokio::test]
 async fn browser_failure_is_generic_and_does_not_retry_or_poll_status() {
     let mut control = fake();
-    control.pair = Ok("http://127.0.0.1:4321/pair/00000000-0000-4000-8000-000000000000".into());
+    control.pair = Ok(PairingPage {
+        url: "http://127.0.0.1:4321/pair/00000000-0000-4000-8000-000000000000".into(),
+        started: Some(11),
+    });
     let result = execute_wpp_request(&mut control, WppRequest::Pair(7), |_| async { false }).await;
     assert!(matches!(result, Err(WppFailure::BrowserUnavailable)));
     assert_eq!(control.calls, vec![Call::Pair(7)]);
@@ -589,9 +582,12 @@ async fn browser_failure_is_generic_and_does_not_retry_or_poll_status() {
 }
 
 #[tokio::test]
-async fn explicit_pair_opens_one_valid_loopback_link_and_refreshes_status() {
+async fn explicit_pair_opens_one_valid_loopback_link_without_polling() {
     let mut control = fake();
-    control.pair = Ok("http://127.0.0.1:4321/pair/00000000-0000-4000-8000-000000000000".into());
+    control.pair = Ok(PairingPage {
+        url: "http://127.0.0.1:4321/pair/00000000-0000-4000-8000-000000000000".into(),
+        started: Some(11),
+    });
     let count = Arc::new(AtomicUsize::new(0));
     let opened = Arc::clone(&count);
     let result = execute_wpp_request(&mut control, WppRequest::Pair(7), move |url| async move {
@@ -602,9 +598,15 @@ async fn explicit_pair_opens_one_valid_loopback_link_and_refreshes_status() {
     })
     .await
     .unwrap();
-    assert!(result.pairing_open_requested);
+    assert!(matches!(
+        result,
+        WppOutcome::PairOpened {
+            started: Some(11),
+            ..
+        }
+    ));
     assert_eq!(count.load(Ordering::SeqCst), 1);
-    assert_eq!(control.calls, vec![Call::Pair(7), Call::Status]);
+    assert_eq!(control.calls, vec![Call::Pair(7)]);
 }
 
 #[test]

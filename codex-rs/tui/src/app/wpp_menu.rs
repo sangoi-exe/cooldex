@@ -15,10 +15,16 @@ use codex_wpp_server::ChannelStatus;
 use codex_wpp_server::Controller;
 use codex_wpp_server::LinkState;
 use codex_wpp_server::OrphanSocket;
+use codex_wpp_server::PairingPage;
+use codex_wpp_server::PairingStatus;
 use codex_wpp_server::SettingChange;
 use ratatui::buffer::Buffer;
 use ratatui::widgets::Paragraph;
 use tokio::sync::Mutex;
+use tokio::sync::watch;
+use tokio_util::task::AbortOnDropHandle;
+
+mod live;
 
 const WPP_VIEW_ID: &str = "wpp-personal-channel";
 
@@ -29,11 +35,19 @@ pub(super) struct WppMenuState {
     orphan: Option<(u64, crate::backend_id::BackendId, OrphanSocket)>,
     next_request_id: u64,
     pending: Option<(u64, crate::backend_id::BackendId)>,
+    presentation: Option<(u64, crate::backend_id::BackendId)>,
+    forwarder: Option<AbortOnDropHandle<()>>,
+    initiated: Option<(u64, u64)>,
+    selected: Option<usize>,
 }
 
 impl WppMenuState {
     // In-flight work retains the shared controller lease; only its old-channel presentation ends.
     pub(super) fn retire_discarded_presentation(&mut self) {
+        self.presentation = None;
+        self.forwarder = None;
+        self.initiated = None;
+        self.selected = None;
         self.pending = None;
         self.status = None;
         self.orphan = None;
@@ -48,6 +62,7 @@ struct WppConnection {
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum WppAction {
+    Dismiss(u64),
     ReleaseSocket(u64),
     Pair(u64),
     ConfirmLogout(u64),
@@ -66,9 +81,10 @@ enum WppRequest {
 }
 
 #[derive(Debug)]
-pub(crate) struct WppOutcome {
-    status: ChannelStatus,
-    pairing_open_requested: bool,
+pub(crate) enum WppOutcome {
+    Subscribed(ChannelStatus, watch::Receiver<Option<ChannelStatus>>),
+    Status(ChannelStatus),
+    PairOpened { started: Option<u64>, revision: u64 },
 }
 
 #[derive(Debug)]
@@ -78,7 +94,6 @@ pub(crate) enum WppFailure {
     Unavailable,
     ActionUncertain,
     BrowserUnavailable,
-    OpenRequestedStatusUnknown,
     LocalIdentity,
     OrphanSocket(OrphanSocket),
 }
@@ -114,9 +129,6 @@ fn failure_message(failure: WppFailure) -> &'static str {
         }
         WppFailure::BrowserUnavailable => {
             "Não foi possível solicitar a abertura da página de vínculo no navegador. Reabra /wpp para verificar."
-        }
-        WppFailure::OpenRequestedStatusUnknown => {
-            "A abertura da página no navegador foi solicitada, mas o estado do vínculo não pôde ser confirmado. Reabra /wpp para verificar."
         }
         WppFailure::LocalIdentity => {
             "Não foi possível confirmar a pasta local do servidor. Gerencie o canal no próprio host."
@@ -191,9 +203,7 @@ fn wpp_menu_params(
             LinkState::Checking | LinkState::Unavailable => {
                 items.push(SelectionItem {
                     name: "Vincular / Desvincular".to_string(),
-                    disabled_reason: Some(
-                        "Aguarde o perfil estar disponível e reabra /wpp".to_string(),
-                    ),
+                    disabled_reason: Some("Aguarde o perfil estar disponível".to_string()),
                     ..Default::default()
                 });
             }
@@ -277,39 +287,49 @@ impl App {
     }
 
     pub(super) fn open_wpp_menu(&mut self, app_server: &AppServerSession) {
-        self.wpp_menu.orphan = None;
+        self.wpp_menu.retire_discarded_presentation();
         // Always show the menu first; opening it never opens the pairing page.
-        self.chat_widget
-            .show_selection_view(wpp_menu_params(None, Some("Verificando o canal...")));
+        let loading = || wpp_menu_params(None, Some("Verificando o canal..."));
+        if !self
+            .chat_widget
+            .replace_selection_view_if_present(WPP_VIEW_ID, loading())
+        {
+            self.chat_widget.show_selection_view(loading());
+        }
         let Some(server_home) = self.wpp_server_home(app_server) else {
-            self.wpp_menu.status = None;
             self.replace_wpp_menu(None, Some("Não foi possível confirmar este servidor e a pasta local do Codex. Gerencie o canal no próprio host."));
             return;
         };
         if self.daemon_cli_executable.is_none() {
-            self.wpp_menu.status = None;
             self.replace_wpp_menu(None, Some("Execute o CLI local para gerenciar o canal."));
-        } else if self.wpp_menu.pending.is_none() {
+        } else {
             self.begin_wpp_request(WppRequest::Status, server_home, app_server.backend_id());
         }
     }
 
     fn replace_wpp_menu(&mut self, status: Option<ChannelStatus>, message: Option<&'static str>) {
-        self.chat_widget
-            .replace_selection_view_if_present(WPP_VIEW_ID, wpp_menu_params(status, message));
+        self.replace_wpp_view(wpp_menu_params(status, message));
     }
 
     pub(super) fn handle_wpp_action(&mut self, app_server: &AppServerSession, action: WppAction) {
-        let Some(server_home) = self.wpp_server_home(app_server) else {
-            self.wpp_menu.status = None;
+        if let WppAction::Dismiss(id) = action {
+            if self
+                .wpp_menu
+                .presentation
+                .is_some_and(|(current, _)| current == id)
+            {
+                self.wpp_menu.retire_discarded_presentation();
+            }
+            return;
+        }
+        let Some(server_home) = self
+            .wpp_server_home(app_server)
+            .filter(|_| self.daemon_cli_executable.is_some())
+        else {
+            self.wpp_menu.retire_discarded_presentation();
             self.replace_wpp_menu(None, Some("Controle local indisponível. Reabra /wpp."));
             return;
         };
-        if self.daemon_cli_executable.is_none() {
-            self.wpp_menu.status = None;
-            self.replace_wpp_menu(None, Some("Controle local indisponível. Reabra /wpp."));
-            return;
-        }
         if self.wpp_menu.pending.is_some() {
             return;
         }
@@ -375,7 +395,7 @@ impl App {
             ),
             _ => self.replace_wpp_menu(
                 Some(status),
-                Some("O estado do vínculo mudou. Reabra /wpp para verificar."),
+                Some("O estado do vínculo mudou. Confira antes de tentar novamente."),
             ),
         }
     }
@@ -396,8 +416,13 @@ impl App {
         let home = self.config.codex_home.to_path_buf();
         self.wpp_menu.next_request_id = self.wpp_menu.next_request_id.wrapping_add(1);
         let request_id = self.wpp_menu.next_request_id;
+        if matches!(request, WppRequest::Status) {
+            self.wpp_menu.presentation = Some((request_id, backend_id));
+        }
         self.wpp_menu.pending = Some((request_id, backend_id));
-        self.wpp_menu.status = None;
+        self.wpp_menu.selected = self
+            .chat_widget
+            .selected_index_for_present_view(WPP_VIEW_ID);
         self.wpp_menu.orphan = None;
         self.replace_wpp_menu(None, Some("Aguarde..."));
         let controller = Arc::clone(&self.wpp_menu.controller);
@@ -424,27 +449,29 @@ impl App {
         self.wpp_menu.pending = None;
         if pending_backend != app_server.backend_id() || self.wpp_server_home(app_server).is_none()
         {
-            self.wpp_menu.status = None;
-            self.wpp_menu.orphan = None;
+            self.wpp_menu.retire_discarded_presentation();
             self.replace_wpp_menu(None, Some("Não foi possível confirmar este servidor e a pasta local do Codex. Gerencie o canal no próprio host."));
             return;
         }
         match result {
-            Ok(outcome) => {
-                self.wpp_menu.orphan = None;
-                self.wpp_menu.status = Some(outcome.status);
-                self.replace_wpp_menu(Some(outcome.status), outcome.pairing_open_requested.then_some("A abertura da página no navegador foi solicitada. Conclua o vínculo no navegador e reabra /wpp para atualizar."));
-            }
+            Ok(outcome) => self.apply_wpp_outcome(outcome),
             Err(WppFailure::OrphanSocket(orphan)) => {
                 self.wpp_menu.status = None;
                 self.wpp_menu.orphan = Some((request_id, pending_backend, orphan));
-                self.chat_widget
-                    .replace_selection_view_if_present(WPP_VIEW_ID, orphan_menu_params(request_id));
+                self.replace_wpp_view(orphan_menu_params(request_id));
             }
             Err(failure) => {
                 self.wpp_menu.orphan = None;
-                self.wpp_menu.status = None;
-                self.replace_wpp_menu(None, Some(failure_message(failure)));
+                if matches!(
+                    failure,
+                    WppFailure::BrowserUnavailable | WppFailure::ActionUncertain
+                ) && let Some((presentation, _)) = self.wpp_menu.presentation
+                {
+                    self.refresh_wpp_status(presentation, Some(failure_message(failure)));
+                } else {
+                    self.wpp_menu.retire_discarded_presentation();
+                    self.replace_wpp_menu(None, Some(failure_message(failure)));
+                }
             }
         }
     }
@@ -584,6 +611,7 @@ async fn same_home(local: &Path, server: &Path) -> bool {
 }
 
 trait WppControl {
+    fn subscribe(&self) -> watch::Receiver<Option<ChannelStatus>>;
     fn status(&mut self) -> impl Future<Output = std::result::Result<ChannelStatus, ()>> + Send;
     fn set(
         &mut self,
@@ -592,7 +620,7 @@ trait WppControl {
     fn pair(
         &mut self,
         revision: u64,
-    ) -> impl Future<Output = std::result::Result<String, ()>> + Send;
+    ) -> impl Future<Output = std::result::Result<PairingPage, ()>> + Send;
     fn logout(
         &mut self,
         revision: u64,
@@ -600,13 +628,17 @@ trait WppControl {
 }
 
 impl WppControl for Controller {
+    fn subscribe(&self) -> watch::Receiver<Option<ChannelStatus>> {
+        Controller::subscribe(self)
+    }
+
     async fn status(&mut self) -> std::result::Result<ChannelStatus, ()> {
         Controller::status(self).await.map_err(|_| ())
     }
     async fn set(&mut self, change: SettingChange) -> std::result::Result<ChannelStatus, ()> {
         Controller::set(self, change).await.map_err(|_| ())
     }
-    async fn pair(&mut self, revision: u64) -> std::result::Result<String, ()> {
+    async fn pair(&mut self, revision: u64) -> std::result::Result<PairingPage, ()> {
         Controller::pair(self, revision).await.map_err(|_| ())
     }
     async fn logout(&mut self, revision: u64) -> std::result::Result<ChannelStatus, ()> {
@@ -624,43 +656,35 @@ where
     F: FnOnce(String) -> Fut + Send,
     Fut: Future<Output = bool> + Send,
 {
-    let outcome = |status| WppOutcome {
-        status,
-        pairing_open_requested: false,
-    };
     match request {
         WppRequest::ReleaseSocket(_) => unreachable!("recovery connects before control dispatch"),
-        WppRequest::Status => control
-            .status()
-            .await
-            .map(outcome)
-            .map_err(|_| WppFailure::Unavailable),
+        WppRequest::Status => {
+            let updates = control.subscribe();
+            let status = control
+                .status()
+                .await
+                .map_err(|_| WppFailure::Unavailable)?;
+            Ok(WppOutcome::Subscribed(status, updates))
+        }
         WppRequest::Set(change) => control
             .set(change)
             .await
-            .map(outcome)
+            .map(WppOutcome::Status)
             .map_err(|_| WppFailure::ActionUncertain),
         WppRequest::Logout(revision) => control
             .logout(revision)
             .await
-            .map(outcome)
+            .map(WppOutcome::Status)
             .map_err(|_| WppFailure::ActionUncertain),
         WppRequest::Pair(revision) => {
-            let url = control
+            let PairingPage { url, started } = control
                 .pair(revision)
                 .await
                 .map_err(|_| WppFailure::ActionUncertain)?;
             if !open(url).await {
                 return Err(WppFailure::BrowserUnavailable);
             }
-            control
-                .status()
-                .await
-                .map(|status| WppOutcome {
-                    status,
-                    pairing_open_requested: true,
-                })
-                .map_err(|_| WppFailure::OpenRequestedStatusUnknown)
+            Ok(WppOutcome::PairOpened { started, revision })
         }
     }
 }

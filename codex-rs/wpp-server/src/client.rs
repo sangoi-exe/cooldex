@@ -112,7 +112,11 @@ async fn run_client(
                         warn!("WhatsApp publication failed or was not attempted");
                         send_failure(&thread_id, &turn_id);
                     }
-                    Ok(Some(ServerMessage::Ready | ServerMessage::Control(_)))
+                    Ok(Some(
+                        ServerMessage::Ready
+                        | ServerMessage::Control(_)
+                        | ServerMessage::StatusChanged(_),
+                    ))
                     | Ok(None)
                     | Err(_) => {
                         warn!("WhatsApp service connection ended");

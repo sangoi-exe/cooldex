@@ -37,6 +37,8 @@ use crate::protocol::ControlResponse;
 use crate::protocol::LinkState;
 use crate::protocol::Message;
 use crate::protocol::MessageBody;
+use crate::protocol::PairingPage;
+use crate::protocol::PairingStatus;
 use crate::protocol::PublicationOrigin;
 use crate::protocol::QuestionRef;
 use crate::protocol::SaveSetting;
@@ -64,6 +66,7 @@ fn save_ok() -> SaveSetting {
 struct TestClient {
     read: BufReader<OwnedReadHalf>,
     write: OwnedWriteHalf,
+    observing: bool,
 }
 
 impl TestClient {
@@ -75,7 +78,11 @@ impl TestClient {
             read_frame::<ServerMessage>(&mut read).await.unwrap(),
             Some(ServerMessage::Ready)
         ));
-        Self { read, write }
+        Self {
+            read,
+            write,
+            observing: false,
+        }
     }
 
     async fn send(&mut self, frame: ClientMessage) {
@@ -91,15 +98,37 @@ impl TestClient {
     }
 
     async fn control(&mut self, request: ControlRequest) -> ControlResponse {
+        let observe = matches!(request, ControlRequest::Status);
         self.send(ClientMessage::Control(request)).await;
+        let response = timeout(WAIT, self.control_reply()).await.unwrap();
+        if observe && matches!(response, ControlResponse::Status(Ok(_))) {
+            self.observing = true;
+        }
+        response
+    }
+
+    async fn control_reply(&mut self) -> ControlResponse {
+        loop {
+            match read_frame::<ServerMessage>(&mut self.read)
+                .await
+                .unwrap()
+                .unwrap()
+            {
+                ServerMessage::Control(response) => return response,
+                ServerMessage::StatusChanged(_) if self.observing => continue,
+                other => panic!("expected control response, got {other:?}"),
+            }
+        }
+    }
+
+    async fn notice(&mut self) -> ChannelStatus {
         match timeout(WAIT, read_frame::<ServerMessage>(&mut self.read))
             .await
             .unwrap()
             .unwrap()
-            .unwrap()
         {
-            ServerMessage::Control(response) => response,
-            other => panic!("expected control response, got {other:?}"),
+            Some(ServerMessage::StatusChanged(status)) => status,
+            other => panic!("expected status notification, got {other:?}"),
         }
     }
 
@@ -210,7 +239,10 @@ impl BrokerFixture {
             .unwrap()
             .unwrap()
         {
-            ServerMessage::Control(ControlResponse::Status(Ok(status))) => status,
+            ServerMessage::Control(ControlResponse::Status(Ok(status))) => {
+                client.observing = true;
+                status
+            }
             other => panic!("expected initial status, got {other:?}"),
         }
     }
@@ -244,8 +276,12 @@ impl BrokerFixture {
     }
 
     fn link(&self, link: LinkState) {
+        self.page(PageEvent::LinkState(link));
+    }
+
+    fn page(&self, event: PageEvent) {
         self.browser
-            .send(BrowserEvent::Page(PageEvent::LinkState(link)))
+            .send(BrowserEvent::Page(event))
             .unwrap_or_else(|_| panic!("broker stopped"));
     }
 
@@ -540,12 +576,14 @@ async fn master_off_invalidates_queues_replies_and_delayed_completion_for_both_p
     a.status().await;
     let off = b.set(SettingChange::Enabled(false)).await.unwrap();
     assert!(!off.settings.enabled);
+    assert_eq!(a.notice().await, off);
     assert!(!*permit.borrow());
     fixture.quote("off-quote", "old-id", "1");
     a.publish(question("off", 0, "Off", &["Yes"])).await;
     a.status().await;
     let on = b.set(SettingChange::Enabled(true)).await.unwrap();
     assert!(on.settings.enabled);
+    assert_eq!(a.notice().await, on);
     fixture.sent(active, "late-id");
     fixture.quote("old-quote", "old-id", "1");
     fixture.quote("late-quote", "late-id", "1");
@@ -654,7 +692,7 @@ async fn restore_probe_keeps_first_message_and_unlinked_pair_is_private_and_expl
     let status = a.wait_link(LinkState::Unlinked).await;
     assert!(status.settings.enabled);
     b.publish(question("unlinked", 0, "No backlog", &[])).await;
-    b.status().await;
+    b.set(SettingChange::Enabled(true)).await.unwrap();
     fixture.quiet().await;
     a.send(ClientMessage::Control(ControlRequest::Pair {
         expected_revision: status.revision,
@@ -664,15 +702,38 @@ async fn restore_probe_keeps_first_message_and_unlinked_pair_is_private_and_expl
     assert!(matches!(pair.work, BrowserWork::Pair));
     fixture.finish(
         pair.id,
-        BrowserResult::Pair(Ok("http://127.0.0.1:1234/private".into())),
+        BrowserResult::Pair(Ok(PairingPage {
+            url: "http://127.0.0.1:1234/private".into(),
+            started: Some(pair.id),
+        })),
     );
     assert!(matches!(
         timeout(WAIT, read_frame::<ServerMessage>(&mut a.read)).await.unwrap().unwrap(),
-        Some(ServerMessage::Control(ControlResponse::Pair(Ok(url)))) if url == "http://127.0.0.1:1234/private"
+        Some(ServerMessage::Control(ControlResponse::Pair(Ok(page)))) if page.url == "http://127.0.0.1:1234/private"
     ));
-    b.quiet().await;
+    fixture.page(PageEvent::PairingStarted(pair.id));
+    assert_eq!(a.notice().await.pairing, PairingStatus::Pending(pair.id));
+    fixture.link(LinkState::Checking);
+    let checking = a.notice().await;
+    assert_eq!(checking.link, LinkState::Checking);
+    assert_eq!(checking.pairing, PairingStatus::Pending(pair.id));
+    a.send(ClientMessage::Control(ControlRequest::Status)).await;
+    let probe = fixture.job().await;
+    assert!(matches!(probe.work, BrowserWork::Probe));
+    fixture.finish(probe.id, BrowserResult::Probe(LinkState::Linked));
+    fixture.page(PageEvent::PairingEnded);
     fixture.link(LinkState::Linked);
-    let status = a.wait_link(LinkState::Linked).await;
+    assert!(matches!(
+        timeout(WAIT, read_frame::<ServerMessage>(&mut a.read)).await.unwrap().unwrap(),
+        Some(ServerMessage::Control(ControlResponse::Status(Ok(status)))) if status == checking
+    ));
+    let ended = a.notice().await;
+    assert_eq!(ended.pairing, PairingStatus::Idle);
+    assert_eq!(ended.link, LinkState::Checking);
+    let status = a.notice().await;
+    assert_eq!(status.link, LinkState::Linked);
+    assert_eq!(status.pairing, PairingStatus::Idle);
+    b.quiet().await;
     assert!(status.settings.enabled);
     fixture.quote("stale", "first-id", "text");
     fixture.quiet().await;
@@ -685,37 +746,83 @@ async fn restore_probe_keeps_first_message_and_unlinked_pair_is_private_and_expl
 }
 
 #[tokio::test]
-async fn two_controllers_pair_without_any_publisher_and_only_requester_gets_url() {
+async fn two_controllers_pair_without_any_publisher_and_only_requester_gets_url()
+-> anyhow::Result<()> {
     let mut fixture = BrokerFixture::new(ChannelSettings::default(), save_ok());
-    let mut a = fixture.connect().await;
-    let status = fixture.initial_status(&mut a, LinkState::Unlinked).await;
-    let mut b = fixture.connect().await;
-    assert_eq!(b.status().await, status);
-    fixture.quiet().await;
-    a.send(ClientMessage::Control(ControlRequest::Pair {
-        expected_revision: status.revision,
-    }))
-    .await;
-    let job = fixture.job().await;
-    assert!(matches!(job.work, BrowserWork::Pair));
-    fixture.finish(
-        job.id,
-        BrowserResult::Pair(Ok("http://127.0.0.1:1234/private".into())),
-    );
-    assert!(matches!(
-        timeout(WAIT, read_frame::<ServerMessage>(&mut a.read))
-            .await
-            .unwrap()
-            .unwrap(),
-        Some(ServerMessage::Control(ControlResponse::Pair(Ok(_))))
-    ));
-    b.quiet().await;
+    let executable = std::env::current_exe()?;
+    let mut a = crate::Controller::connect(&executable, fixture.home.path()).await?;
+    let mut b = crate::Controller::connect(&executable, fixture.home.path()).await?;
+    let (status, ()) = tokio::join!(a.status(), async {
+        let probe = fixture.job().await;
+        assert!(matches!(probe.work, BrowserWork::Probe));
+        fixture.finish(probe.id, BrowserResult::Probe(LinkState::Unlinked));
+    });
+    let initial = status?;
+    assert_eq!(b.status().await?, initial);
+    let mut observers = [a.subscribe(), b.subscribe()];
+    let (page, id) = tokio::join!(a.pair(initial.revision), async {
+        let job = fixture.job().await;
+        assert!(matches!(job.work, BrowserWork::Pair));
+        fixture.page(PageEvent::PairingStarted(job.id));
+        fixture.finish(
+            job.id,
+            BrowserResult::Pair(Ok(PairingPage {
+                url: "http://127.0.0.1:1234/private".into(),
+                started: Some(job.id),
+            })),
+        );
+        job.id
+    });
+    let page = page?;
+    assert_eq!(page.url, "http://127.0.0.1:1234/private");
+    assert_eq!(page.started, Some(id));
+    let mut expected = initial;
+    expected.revision += 1;
+    expected.pairing = PairingStatus::Pending(id);
+    expect_updates(&mut observers, expected).await;
     fixture.link(LinkState::Linked);
-    let linked = b.wait_link(LinkState::Linked).await;
-    assert!(!linked.settings.enabled);
+    fixture.page(PageEvent::PairingEnded);
+    expected.revision += 1;
+    expected.link = LinkState::Linked;
+    expected.pairing = PairingStatus::Confirmed(id);
+    expect_updates(&mut observers, expected).await;
+
+    expected.revision += 1;
+    expected.settings.enabled = true;
+    assert_eq!(b.set(SettingChange::Enabled(true)).await?, expected);
+    expect_updates(&mut observers, expected).await;
+    expected.revision += 1;
+    expected.settings.include_subagent_messages = true;
+    assert_eq!(
+        a.set(SettingChange::IncludeSubagentMessages(true)).await?,
+        expected
+    );
+    expect_updates(&mut observers, expected).await;
+
+    let (logout, ()) = tokio::join!(b.logout(expected.revision), async {
+        let job = fixture.job().await;
+        assert!(matches!(job.work, BrowserWork::Logout));
+        fixture.finish(job.id, BrowserResult::Logout(Ok(())));
+    });
+    expected.revision += 1;
+    expected.link = LinkState::Unlinked;
+    expected.pairing = PairingStatus::Idle;
+    assert_eq!(logout?, expected);
+    expect_updates(&mut observers, expected).await;
     fixture.quiet().await;
     drop((a, b));
     fixture.stop().await;
+    Ok(())
+}
+
+async fn expect_updates(
+    observers: &mut [tokio::sync::watch::Receiver<Option<ChannelStatus>>],
+    expected: ChannelStatus,
+) {
+    for observer in observers {
+        timeout(WAIT, observer.changed()).await.unwrap().unwrap();
+        assert_eq!(*observer.borrow_and_update(), Some(expected));
+    }
 }
 
 #[tokio::test]
@@ -796,6 +903,7 @@ async fn logout_requires_current_revision_and_ambiguous_operation_is_never_repla
         job.id,
         BrowserResult::Logout(Err(anyhow::anyhow!("ambiguous"))),
     );
+    assert_eq!(a.notice().await.link, LinkState::Unavailable);
     assert!(matches!(
         timeout(WAIT, read_frame::<ServerMessage>(&mut a.read))
             .await
@@ -815,6 +923,7 @@ async fn logout_requires_current_revision_and_ambiguous_operation_is_never_repla
     let probe = fixture.job().await;
     assert!(matches!(probe.work, BrowserWork::Probe));
     fixture.finish(probe.id, BrowserResult::Probe(LinkState::Linked));
+    assert_eq!(a.notice().await.link, LinkState::Linked);
     assert!(matches!(
         timeout(WAIT, read_frame::<ServerMessage>(&mut a.read)).await.unwrap().unwrap(),
         Some(ServerMessage::Control(ControlResponse::Status(Ok(status)))) if status.link == LinkState::Linked
@@ -836,6 +945,7 @@ async fn confirmed_logout_changes_link_once_and_does_not_disable_setting() {
     let job = fixture.job().await;
     assert!(matches!(job.work, BrowserWork::Logout));
     fixture.finish(job.id, BrowserResult::Logout(Ok(())));
+    let notice = a.notice().await;
     let Some(ServerMessage::Control(ControlResponse::Status(Ok(after)))) =
         timeout(WAIT, read_frame::<ServerMessage>(&mut a.read))
             .await
@@ -844,6 +954,7 @@ async fn confirmed_logout_changes_link_once_and_does_not_disable_setting() {
     else {
         panic!("missing logout result")
     };
+    assert_eq!(after, notice);
     assert_eq!(after.link, LinkState::Unlinked);
     assert!(after.settings.enabled);
     assert!(after.revision > status.revision);
@@ -927,14 +1038,10 @@ while True:
         }))
         .await;
     assert!(matches!(
-        timeout(
-            Duration::from_secs(14),
-            read_frame::<ServerMessage>(&mut client.read)
-        )
-        .await
-        .unwrap()
-        .unwrap(),
-        Some(ServerMessage::Control(ControlResponse::Status(Err(_))))
+        timeout(Duration::from_secs(14), client.control_reply())
+            .await
+            .unwrap(),
+        ControlResponse::Status(Err(_))
     ));
     let actions_path = home.path().join("actions");
     let before = std::fs::read_to_string(&actions_path).unwrap();

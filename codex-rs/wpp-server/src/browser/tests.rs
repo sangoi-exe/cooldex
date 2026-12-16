@@ -42,6 +42,7 @@ use super::session_control::pairing_expression;
 use super::session_control::qr_expression;
 use super::spawn_chromium;
 use crate::protocol::LinkState;
+use crate::protocol::PairingPage;
 
 async fn frame(reader: &mut BufReader<tokio::io::ReadHalf<DuplexStream>>) -> anyhow::Result<Value> {
     let mut bytes = Vec::new();
@@ -159,9 +160,9 @@ impl ControlledPage {
         }
     }
 
-    async fn pair(&mut self) -> anyhow::Result<String> {
+    async fn pair(&mut self, id: u64) -> anyhow::Result<PairingPage> {
         let (tx, mut rx) = oneshot::channel();
-        self.commands.send(Control::Pair(tx))?;
+        self.commands.send(Control::Pair(id, tx))?;
         loop {
             tokio::select! {
                 result = &mut rx => return result?,
@@ -181,6 +182,12 @@ impl ControlledPage {
                 }
             }
         }
+    }
+
+    async fn event(&mut self) -> anyhow::Result<PageEvent> {
+        timeout(Duration::from_secs(2), self.incoming.recv())
+            .await?
+            .context("missing page event")
     }
 
     async fn stop(mut self) -> anyhow::Result<()> {
@@ -592,9 +599,15 @@ async fn pairing_is_manual_reused_bounded_and_reopenable() -> anyhow::Result<()>
     page.poll("unpaired", false, true).await?;
     assert!(page.incoming.try_recv().is_err());
 
-    let url = page.pair().await?;
+    let first = page.pair(1).await?;
+    assert_eq!(first.started, Some(1));
+    assert!(matches!(page.event().await?, PageEvent::PairingStarted(1)));
+    let url = first.url;
     assert_eq!(page.pair_calls, 1);
-    assert_eq!(page.pair().await?, url);
+    let reused = page.pair(2).await?;
+    assert_eq!(reused.started, None);
+    assert_eq!(reused.url, url);
+    assert!(page.incoming.try_recv().is_err());
     assert_eq!(page.pair_calls, 2);
     assert!(
         http_request(&url, "HEAD", "")
@@ -639,7 +652,17 @@ async fn pairing_is_manual_reused_bounded_and_reopenable() -> anyhow::Result<()>
     page.poll("linked", true, false).await?;
     assert_link_closed(&url).await?;
     page.poll("unpaired", false, true).await?;
-    let reopened = page.pair().await?;
+    assert!(matches!(
+        page.event().await?,
+        PageEvent::LinkState(LinkState::Linked)
+    ));
+    assert!(matches!(page.event().await?, PageEvent::PairingEnded));
+    assert!(matches!(
+        page.event().await?,
+        PageEvent::LinkState(LinkState::Unlinked)
+    ));
+    let reopened = page.pair(3).await?.url;
+    assert!(matches!(page.event().await?, PageEvent::PairingStarted(3)));
     assert_ne!(url, reopened);
     let invalid = request_qr(
         &mut page,
@@ -655,7 +678,9 @@ async fn pairing_is_manual_reused_bounded_and_reopenable() -> anyhow::Result<()>
         assert!(http_body(&response)?.is_empty());
     }
     assert_link_closed(&reopened).await?;
-    let retry = page.pair().await?;
+    assert!(matches!(page.event().await?, PageEvent::PairingEnded));
+    let retry = page.pair(4).await?.url;
+    assert!(matches!(page.event().await?, PageEvent::PairingStarted(4)));
     assert_ne!(reopened, retry);
     page.stop().await?;
     assert_link_closed(&retry).await
@@ -675,7 +700,9 @@ async fn pairing_link_expires_on_its_monotonic_deadline() -> anyhow::Result<()> 
             .starts_with("HTTP/1.1 410")
     );
     let mut state = PairingState::Active(link);
-    finish_pairing(&mut state).await;
+    let (incoming, mut events) = mpsc::unbounded_channel();
+    finish_pairing(&mut state, &incoming).await;
+    assert!(matches!(events.try_recv(), Ok(PageEvent::PairingEnded)));
     assert!(matches!(state, PairingState::Idle));
     assert_link_closed(&url).await
 }
@@ -695,6 +722,7 @@ async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
     let (cdp, reader, writer) = Cdp::new(client_writer, client_reader);
     let (reply_tx, _reply_rx) = oneshot::channel();
     let controller_cdp = Arc::clone(&cdp);
+    let (incoming, mut events) = mpsc::unbounded_channel();
     let attempt = tokio::spawn(async move {
         let mut pairing = PairingState::Active(link);
         let result = begin_pairing(
@@ -702,10 +730,12 @@ async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
             &controller_cdp,
             "owned-session",
             WHATSAPP_ORIGIN,
+            &incoming,
+            8,
             &reply_tx,
         )
         .await;
-        (pairing, result)
+        (pairing, result, incoming)
     });
     let cleanup = frame(&mut server_reader).await?;
     assert!(
@@ -731,10 +761,15 @@ async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
         json!({"id":start["id"],"result":{"result":{"value":{"state":"unpaired"}}}}),
     )
     .await?;
-    let (mut pairing, new_url) = attempt.await?;
-    assert_ne!(old_url, new_url?);
+    let (mut pairing, new_page, incoming) = attempt.await?;
+    assert_ne!(old_url, new_page?.url);
+    assert!(matches!(events.try_recv(), Ok(PageEvent::PairingEnded)));
+    assert!(matches!(
+        events.try_recv(),
+        Ok(PageEvent::PairingStarted(8))
+    ));
     assert_link_closed(&old_url).await?;
-    finish_pairing(&mut pairing).await;
+    finish_pairing(&mut pairing, &incoming).await;
     reader.abort();
     writer.abort();
     Ok(())
@@ -744,7 +779,12 @@ async fn explicit_pair_reopens_after_expired_attempt() -> anyhow::Result<()> {
 async fn qr_sync_observation_revokes_the_link_before_another_poll() -> anyhow::Result<()> {
     let mut page = ControlledPage::new().await?;
     page.poll("unpaired", false, true).await?;
-    let url = page.pair().await?;
+    let url = page.pair(5).await?.url;
+    assert!(matches!(
+        page.event().await?,
+        PageEvent::LinkState(LinkState::Unlinked)
+    ));
+    assert!(matches!(page.event().await?, PageEvent::PairingStarted(5)));
     let _ = request_qr(&mut page, &url, json!({"status":"synced"})).await;
     timeout(Duration::from_secs(2), async {
         loop {
@@ -756,6 +796,11 @@ async fn qr_sync_observation_revokes_the_link_before_another_poll() -> anyhow::R
     })
     .await??;
     assert_link_closed(&url).await?;
+    assert!(matches!(
+        page.event().await?,
+        PageEvent::LinkState(LinkState::Linked)
+    ));
+    assert!(matches!(page.event().await?, PageEvent::PairingEnded));
     page.stop().await
 }
 
@@ -763,7 +808,12 @@ async fn qr_sync_observation_revokes_the_link_before_another_poll() -> anyhow::R
 async fn detached_owned_page_revokes_manual_pairing() -> anyhow::Result<()> {
     let mut page = ControlledPage::new().await?;
     page.poll("unpaired", false, true).await?;
-    let url = page.pair().await?;
+    let url = page.pair(5).await?.url;
+    assert!(matches!(
+        page.event().await?,
+        PageEvent::LinkState(LinkState::Unlinked)
+    ));
+    assert!(matches!(page.event().await?, PageEvent::PairingStarted(5)));
     reply(
         &mut page.writer,
         json!({"method":"Target.detachedFromTarget","params":{"sessionId":"owned-session"}}),
@@ -779,6 +829,11 @@ async fn detached_owned_page_revokes_manual_pairing() -> anyhow::Result<()> {
     })
     .await??;
     assert_link_closed(&url).await?;
+    assert!(matches!(page.event().await?, PageEvent::PairingEnded));
+    assert!(matches!(
+        page.event().await?,
+        PageEvent::LinkState(LinkState::Unavailable)
+    ));
     page.stop().await
 }
 

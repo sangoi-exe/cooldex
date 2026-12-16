@@ -31,6 +31,7 @@ use super::pairing::QrRequest;
 use super::pairing::QrResponse;
 use super::poll_expression;
 use crate::protocol::LinkState;
+use crate::protocol::PairingPage;
 
 const QR_SCRIPT: &str = include_str!("qr.js");
 const MAX_QR_PNG_BYTES: usize = 1024 * 1024;
@@ -63,7 +64,7 @@ pub(super) async fn control_page(
         result = run_page(&cdp, &url, &origin, &number, &state, &incoming, &mut pairing, &mut commands) => result,
         _ = &mut stop => Ok(()),
     };
-    finish_pairing(&mut pairing).await;
+    finish_pairing(&mut pairing, &incoming).await;
     if let Err(error) = result {
         publish_state(
             &state,
@@ -78,9 +79,13 @@ pub(super) enum PairingState {
     Active(PairingLink),
 }
 
-pub(super) async fn finish_pairing(pairing: &mut PairingState) {
+pub(super) async fn finish_pairing(
+    pairing: &mut PairingState,
+    incoming: &mpsc::UnboundedSender<PageEvent>,
+) {
     if let PairingState::Active(mut link) = std::mem::replace(pairing, PairingState::Idle) {
         link.close().await;
+        let _ = incoming.send(PageEvent::PairingEnded);
     }
 }
 
@@ -91,9 +96,15 @@ async fn next_pairing_request(pairing: &mut PairingState) -> Option<PairingEvent
     }
 }
 
-async fn revoke_pairing(pairing: &mut PairingState, cdp: &Cdp, session: &str, origin: &str) {
+async fn revoke_pairing(
+    pairing: &mut PairingState,
+    incoming: &mpsc::UnboundedSender<PageEvent>,
+    cdp: &Cdp,
+    session: &str,
+    origin: &str,
+) {
     let had_link = matches!(pairing, PairingState::Active(_));
-    finish_pairing(pairing).await;
+    finish_pairing(pairing, incoming).await;
     if had_link {
         clear_pairing_qr(cdp, session, origin).await;
     }
@@ -127,10 +138,12 @@ pub(super) async fn begin_pairing(
     cdp: &Cdp,
     session: &str,
     origin: &str,
-    reply: &oneshot::Sender<anyhow::Result<String>>,
-) -> anyhow::Result<String> {
+    incoming: &mpsc::UnboundedSender<PageEvent>,
+    id: u64,
+    reply: &oneshot::Sender<anyhow::Result<PairingPage>>,
+) -> anyhow::Result<PairingPage> {
     if matches!(&*pairing, PairingState::Active(link) if link.is_expired()) {
-        revoke_pairing(pairing, cdp, session, origin).await;
+        revoke_pairing(pairing, incoming, cdp, session, origin).await;
     }
     let result = timeout(
         SETUP_TIMEOUT,
@@ -140,11 +153,11 @@ pub(super) async fn begin_pairing(
     let result = match result {
         Ok(Ok(result)) => result,
         Ok(Err(error)) => {
-            revoke_pairing(pairing, cdp, session, origin).await;
+            revoke_pairing(pairing, incoming, cdp, session, origin).await;
             return Err(error);
         }
         Err(_) => {
-            revoke_pairing(pairing, cdp, session, origin).await;
+            revoke_pairing(pairing, incoming, cdp, session, origin).await;
             bail!("timed out starting WhatsApp pairing");
         }
     };
@@ -152,25 +165,32 @@ pub(super) async fn begin_pairing(
         let error = serde_json::from_value::<ProviderError>(error.clone())
             .map(|error| error.describe())
             .unwrap_or_else(|_| "invalid WhatsApp pairing error".to_owned());
-        revoke_pairing(pairing, cdp, session, origin).await;
+        revoke_pairing(pairing, incoming, cdp, session, origin).await;
         bail!("{error}");
     }
     if result.get("state").and_then(Value::as_str) != Some("unpaired") {
-        revoke_pairing(pairing, cdp, session, origin).await;
+        revoke_pairing(pairing, incoming, cdp, session, origin).await;
         bail!("WhatsApp is not explicitly unpaired");
     }
     if reply.is_closed() {
         bail!("WhatsApp pairing request was cancelled");
     }
     if let PairingState::Active(link) = &*pairing {
-        return Ok(link.url().to_owned());
+        return Ok(PairingPage {
+            url: link.url().to_owned(),
+            started: None,
+        });
     }
     let link = PairingLink::open()
         .await
         .context("cannot start WhatsApp pairing listener")?;
     let url = link.url().to_owned();
     *pairing = PairingState::Active(link);
-    Ok(url)
+    let _ = incoming.send(PageEvent::PairingStarted(id));
+    Ok(PairingPage {
+        url,
+        started: Some(id),
+    })
 }
 
 async fn run_page(
@@ -231,11 +251,11 @@ async fn run_page(
                             poll.reset_immediately();
                         }
                     }
-                    Control::Pair(reply) => {
+                    Control::Pair(id, reply) => {
                         if reply.is_closed() { continue; }
                         let unpaired = matches!(&*state.borrow(), BrowserState::Unlinked);
                         let result = if unpaired {
-                            begin_pairing(pairing, cdp, &session, origin, &reply).await
+                            begin_pairing(pairing, cdp, &session, origin, incoming, id, &reply).await
                         } else {
                             Err(anyhow::anyhow!("WhatsApp is not explicitly unpaired"))
                         };
@@ -277,15 +297,15 @@ async fn run_page(
             }
             event = next_pairing_request(pairing) => {
                 match event {
-                    None | Some(PairingEvent::Expired) => revoke_pairing(pairing, cdp, &session, origin).await,
+                    None | Some(PairingEvent::Expired) => revoke_pairing(pairing, incoming, cdp, &session, origin).await,
                     Some(PairingEvent::Request(request)) => {
                         match respond_pairing_qr(cdp, &session, origin, request).await {
                             QrOutcome::Continue => {},
                             QrOutcome::Synced => {
                                 publish_state(state, incoming, BrowserState::Linked(session.clone()));
-                                revoke_pairing(pairing, cdp, &session, origin).await;
+                                revoke_pairing(pairing, incoming, cdp, &session, origin).await;
                             }
-                            QrOutcome::Failed => revoke_pairing(pairing, cdp, &session, origin).await,
+                            QrOutcome::Failed => revoke_pairing(pairing, incoming, cdp, &session, origin).await,
                         }
                     }
                 }
@@ -317,7 +337,7 @@ async fn run_page(
                             };
                             publish_state(state, incoming, BrowserState::Unavailable(reason));
                             complete_probe(&mut probe_wait, LinkState::Unavailable);
-                            revoke_pairing(pairing, cdp, &session, origin).await;
+                            revoke_pairing(pairing, incoming, cdp, &session, origin).await;
                         } else {
                             publish_state(state, incoming, BrowserState::Checking);
                         }
@@ -329,7 +349,7 @@ async fn run_page(
         let reply: PollReply = match serde_json::from_value(result) {
             Ok(reply) => reply,
             Err(_) => {
-                revoke_pairing(pairing, cdp, &session, origin).await;
+                revoke_pairing(pairing, incoming, cdp, &session, origin).await;
                 bail!("invalid WhatsApp adapter status");
             }
         };
@@ -355,7 +375,7 @@ async fn run_page(
             }
         }
         if is_linked || unavailable {
-            revoke_pairing(pairing, cdp, &session, origin).await;
+            revoke_pairing(pairing, incoming, cdp, &session, origin).await;
         }
         if is_linked {
             for message in reply.messages {

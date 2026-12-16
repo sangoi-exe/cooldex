@@ -3,14 +3,89 @@ use std::os::unix::fs::PermissionsExt;
 use std::sync::Arc;
 
 use super::*;
+use crate::protocol::ChannelSettings;
+use crate::protocol::ChannelStatus;
+use crate::protocol::ControlRequest;
+use crate::protocol::ControlResponse;
+use crate::protocol::LinkState;
+use crate::protocol::PairingPage;
+use crate::protocol::PairingStatus;
 use tempfile::tempdir;
 use tokio::net::UnixListener;
 
 #[test]
 fn private_pairing_url_is_redacted_from_frame_debug() {
     let url = "http://127.0.0.1:1234/private";
-    let frame = ServerMessage::Control(crate::protocol::ControlResponse::Pair(Ok(url.into())));
+    let frame = ServerMessage::Control(ControlResponse::Pair(Ok(PairingPage {
+        url: url.into(),
+        started: Some(1),
+    })));
     assert!(!format!("{frame:?}").contains(url));
+}
+
+#[tokio::test]
+async fn controller_routes_interleaved_updates_and_observer_does_not_hold_lease() {
+    let home = tempdir().unwrap();
+    let executable = std::env::current_exe().unwrap();
+    let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
+    let listener = UnixListener::bind(paths.socket).unwrap();
+    let pending = ChannelStatus {
+        settings: ChannelSettings {
+            enabled: true,
+            include_subagent_messages: false,
+        },
+        link: LinkState::Unlinked,
+        pairing: PairingStatus::Pending(42),
+        revision: 8,
+    };
+    let url = "http://127.0.0.1:1234/private";
+    let server = async {
+        let (mut stream, _) = listener.accept().await.unwrap();
+        write_frame(&mut stream, &ServerMessage::Ready)
+            .await
+            .unwrap();
+        let mut input = BufReader::new(stream);
+        assert!(matches!(
+            read_frame::<ClientMessage>(&mut input).await.unwrap(),
+            Some(ClientMessage::Control(ControlRequest::Pair {
+                expected_revision: 7
+            }))
+        ));
+        write_frame(input.get_mut(), &ServerMessage::StatusChanged(pending))
+            .await
+            .unwrap();
+        write_frame(
+            input.get_mut(),
+            &ServerMessage::Control(ControlResponse::Pair(Ok(PairingPage {
+                url: url.into(),
+                started: Some(42),
+            }))),
+        )
+        .await
+        .unwrap();
+        assert!(
+            read_frame::<ClientMessage>(&mut input)
+                .await
+                .unwrap()
+                .is_none()
+        );
+    };
+    let client = async {
+        let mut controller = Controller::connect(&executable, home.path()).await.unwrap();
+        let mut updates = controller.subscribe();
+        let page = controller.pair(7).await.unwrap();
+        assert_eq!(page.url, url);
+        assert_eq!(page.started, Some(42));
+        updates.changed().await.unwrap();
+        assert_eq!(*updates.borrow_and_update(), Some(pending));
+        drop(controller);
+        assert!(updates.changed().await.is_err());
+    };
+    tokio::time::timeout(Duration::from_secs(5), async {
+        tokio::join!(server, client);
+    })
+    .await
+    .unwrap();
 }
 
 #[tokio::test]
@@ -187,12 +262,6 @@ async fn orphan_click_preserves_bound_non_listening_socket_with_spaces_in_path()
 
 #[tokio::test]
 async fn orphan_click_preserves_a_recovered_listener_and_reads_its_status() {
-    use crate::protocol::ChannelSettings;
-    use crate::protocol::ChannelStatus;
-    use crate::protocol::ControlRequest;
-    use crate::protocol::ControlResponse;
-    use crate::protocol::LinkState;
-
     let home = tempdir().unwrap();
     let executable = home.path().join("not-started");
     let paths = RuntimePaths::prepare(&executable, home.path()).unwrap();
@@ -213,6 +282,7 @@ async fn orphan_click_preserves_a_recovered_listener_and_reads_its_status() {
             include_subagent_messages: true,
         },
         link: LinkState::Linked,
+        pairing: PairingStatus::Idle,
         revision: 99,
     };
     let server = tokio::spawn(async move {

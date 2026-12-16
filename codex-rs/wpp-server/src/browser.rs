@@ -34,6 +34,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 
 use crate::protocol::LinkState;
+use crate::protocol::PairingPage;
 
 mod pairing;
 mod session_control;
@@ -57,6 +58,8 @@ pub(crate) struct IncomingQuote {
 pub(crate) enum PageEvent {
     Quote(IncomingQuote),
     LinkState(LinkState),
+    PairingStarted(u64),
+    PairingEnded,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,7 +83,7 @@ impl BrowserState {
 
 enum Control {
     Probe(oneshot::Sender<LinkState>),
-    Pair(oneshot::Sender<anyhow::Result<String>>),
+    Pair(u64, oneshot::Sender<anyhow::Result<PairingPage>>),
     Logout(oneshot::Sender<anyhow::Result<()>>),
 }
 
@@ -171,10 +174,10 @@ impl Browser {
         }
     }
 
-    pub(crate) async fn pair(&mut self) -> anyhow::Result<String> {
+    pub(crate) async fn pair(&mut self, id: u64) -> anyhow::Result<PairingPage> {
         let (reply, result) = oneshot::channel();
         self.commands
-            .send(Control::Pair(reply))
+            .send(Control::Pair(id, reply))
             .map_err(|_| anyhow::anyhow!("Chromium controller stopped"))?;
         result.await.context("Chromium controller stopped")?
     }

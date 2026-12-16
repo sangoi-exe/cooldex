@@ -27,6 +27,7 @@ use crate::protocol::ControlResponse;
 use crate::protocol::LinkState;
 use crate::protocol::Message;
 use crate::protocol::MessageBody;
+use crate::protocol::PairingStatus;
 use crate::protocol::PublicationOrigin;
 use crate::protocol::QuestionRef;
 use crate::protocol::SaveSetting;
@@ -274,6 +275,7 @@ struct Broker {
     restore_pending: bool,
     probe_requested: bool,
     status_waiters: Vec<u64>,
+    observers: HashSet<u64>,
     controls: VecDeque<PendingControl>,
     seen_origins: HashSet<OriginKey>,
     seen_incoming: HashSet<String>,
@@ -292,6 +294,7 @@ impl Broker {
             status: ChannelStatus {
                 settings,
                 link: LinkState::Checking,
+                pairing: PairingStatus::Idle,
                 revision: 0,
             },
             persist,
@@ -302,6 +305,7 @@ impl Broker {
             restore_pending: true,
             probe_requested: false,
             status_waiters: Vec::new(),
+            observers: HashSet::new(),
             controls: VecDeque::new(),
             seen_origins: HashSet::new(),
             seen_incoming: HashSet::new(),
@@ -320,12 +324,30 @@ impl Broker {
         }
     }
 
+    fn observe_status(&mut self, connection: u64) {
+        self.respond(connection, ControlResponse::Status(Ok(self.status)));
+        self.observers.insert(connection);
+    }
+
     fn revision(&mut self) -> anyhow::Result<()> {
         self.status.revision = self
             .status
             .revision
             .checked_add(1)
             .context("WhatsApp status revision exhausted")?;
+        for connection in &self.observers {
+            if let Some(client) = self.connections.get(connection) {
+                let _ = client.send(ServerMessage::StatusChanged(self.status));
+            }
+        }
+        Ok(())
+    }
+
+    fn pairing_changed(&mut self, pairing: PairingStatus) -> anyhow::Result<()> {
+        if self.status.pairing != pairing {
+            self.status.pairing = pairing;
+            self.revision()?;
+        }
         Ok(())
     }
 
@@ -356,6 +378,13 @@ impl Broker {
             self.link_since = monotonic_time()?;
         }
         self.status.link = link;
+        self.status.pairing = match (link, self.status.pairing) {
+            (LinkState::Linked, PairingStatus::Pending(id)) => PairingStatus::Confirmed(id),
+            (LinkState::Checking | LinkState::Unlinked, pending @ PairingStatus::Pending(_)) => {
+                pending
+            }
+            _ => PairingStatus::Idle,
+        };
         self.revision()?;
         if matches!(
             link,
@@ -582,15 +611,20 @@ impl Broker {
         match (active, result) {
             (ActiveWork::Probe { .. }, BrowserResult::Probe(link)) => {
                 self.probe_requested = false;
-                if link != LinkState::Checking || self.status.link == LinkState::Checking {
+                // A probe can overtake a queued listener expiry. Only the ordered page events can confirm an attempt.
+                let awaiting_page = link == LinkState::Linked
+                    && matches!(self.status.pairing, PairingStatus::Pending(_));
+                if !awaiting_page
+                    && (link != LinkState::Checking || self.status.link == LinkState::Checking)
+                {
                     self.link_changed(link)?;
                 }
-                if self.status.link == LinkState::Checking {
+                if !awaiting_page && self.status.link == LinkState::Checking {
                     self.cut_forwarding()?;
                     self.restore_pending = false;
                 }
                 for connection in std::mem::take(&mut self.status_waiters) {
-                    self.respond(connection, ControlResponse::Status(Ok(self.status)));
+                    self.observe_status(connection);
                 }
             }
             (ActiveWork::Pair { connection, .. }, BrowserResult::Pair(result)) => {
@@ -737,7 +771,7 @@ pub(super) async fn run_broker(
                         broker.status_waiters.push(connection);
                         broker.request_probe();
                     }
-                    ControlRequest::Status => broker.respond(connection, ControlResponse::Status(Ok(broker.status))),
+                    ControlRequest::Status => broker.observe_status(connection),
                     ControlRequest::Set(change) => broker.set(connection, change).await?,
                     ControlRequest::Pair { expected_revision } => broker.controls.push_back(PendingControl::Pair { connection, expected_revision }),
                     ControlRequest::Logout { expected_revision } => broker.controls.push_back(PendingControl::Logout { connection, expected_revision }),
@@ -745,6 +779,7 @@ pub(super) async fn run_broker(
                 ConnectionEvent::Frame(_, ClientMessage::Control(_)) => {}
                 ConnectionEvent::Disconnected(connection) => {
                     broker.connections.remove(&connection);
+                    broker.observers.remove(&connection);
                     broker.status_waiters.retain(|owner| *owner != connection);
                     broker.pending_replies.retain(|_, owner| *owner != connection);
                     for route in broker.routes.values_mut() {
@@ -758,6 +793,12 @@ pub(super) async fn run_broker(
                 Some(BrowserEvent::Finished { id, result }) => broker.finish(id, result)?,
                 Some(BrowserEvent::Page(PageEvent::Quote(quote))) => broker.quote(quote),
                 Some(BrowserEvent::Page(PageEvent::LinkState(link))) => broker.link_changed(link)?,
+                Some(BrowserEvent::Page(PageEvent::PairingStarted(id))) => broker.pairing_changed(PairingStatus::Pending(id))?,
+                Some(BrowserEvent::Page(PageEvent::PairingEnded)) => {
+                    if matches!(broker.status.pairing, PairingStatus::Pending(_)) {
+                        broker.pairing_changed(PairingStatus::Idle)?;
+                    }
+                }
                 Some(BrowserEvent::Exited) | None => anyhow::bail!("WhatsApp browser worker stopped"),
             },
             _ = &mut first_client, if !had_client => { had_client = true; }

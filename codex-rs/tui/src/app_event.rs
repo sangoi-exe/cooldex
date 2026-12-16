@@ -308,8 +308,14 @@ pub(crate) enum AppEvent {
         notice: crate::security_setup::Notice,
     },
     OpenDaemonMenu,
+    // Merge-safety anchor: local WhatsApp menus receive revisioned state, never the private pairing URL.
     #[cfg(target_os = "linux")]
     OpenWppMenu,
+    #[cfg(target_os = "linux")]
+    WppStatusChanged {
+        presentation: u64,
+        status: Option<codex_wpp_server::ChannelStatus>,
+    },
     #[cfg(target_os = "linux")]
     WppAction(crate::app::wpp_menu::WppAction),
     #[cfg(target_os = "linux")]

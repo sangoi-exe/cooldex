@@ -45,9 +45,31 @@ pub enum LinkState {
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub enum PairingStatus {
+    Idle,
+    Pending(u64),
+    Confirmed(u64),
+}
+
+#[derive(Deserialize, Serialize)]
+pub struct PairingPage {
+    pub url: String,
+    pub started: Option<u64>,
+}
+
+impl std::fmt::Debug for PairingPage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingPage")
+            .field("started", &self.started)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 pub struct ChannelStatus {
     pub settings: ChannelSettings,
     pub link: LinkState,
+    pub pairing: PairingStatus,
     pub revision: u64,
 }
 
@@ -102,7 +124,7 @@ pub(crate) enum ControlRequest {
 #[derive(Deserialize, Serialize)]
 pub(crate) enum ControlResponse {
     Status(Result<ChannelStatus, String>),
-    Pair(Result<String, String>),
+    Pair(Result<PairingPage, String>),
 }
 
 impl std::fmt::Debug for ControlResponse {
@@ -130,6 +152,7 @@ pub(crate) enum ServerMessage {
     Answer(Answer),
     SendFailed { thread_id: String, turn_id: String },
     Control(ControlResponse),
+    StatusChanged(ChannelStatus),
 }
 
 // Same-host peers share CLOCK_MONOTONIC, so a publication retains its admission time while connecting without persisting a forwarding interval.
