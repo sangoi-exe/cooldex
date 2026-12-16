@@ -7036,7 +7036,8 @@ async fn mid_turn_compaction_uses_refreshed_global_instructions() -> Result<()> 
         test.workspace_path("AGENTS.override.md"),
         NEW_PROJECT_INSTRUCTIONS,
     )?;
-    test.submit_turn("trigger mid-turn compaction").await?;
+    // A permission change would independently invalidate the project cache before compaction.
+    test.submit_text_turn("trigger mid-turn compaction").await?;
 
     // The ordinary step picks up the global override; only compaction refreshes the project.
     let requests = response_mock.requests();
