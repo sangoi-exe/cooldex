@@ -2,7 +2,7 @@ use super::*;
 use tokio::sync::mpsc::UnboundedReceiver;
 
 async fn live_menu() -> color_eyre::Result<(
-    App,
+    Box<App>,
     AppServerSession,
     UnboundedReceiver<AppEvent>,
     watch::Sender<Option<ChannelStatus>>,
