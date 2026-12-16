@@ -135,16 +135,7 @@ fn recovery_fragment(request: &ResponsesRequest, marker: &str, role: &str) -> Re
 
 fn continuation_note(request: &ResponsesRequest) -> RecoveryFragment {
     let note = recovery_fragment(request, CONTINUATION_NOTE_PREFIX, "user");
-    let input = request.input();
-    let metadata = &input[note.0]["internal_chat_message_metadata_passthrough"];
-    assert_eq!(
-        metadata["content_item_kinds"],
-        json!(["continuation_note.internal_context"])
-    );
-    assert_eq!(
-        metadata["content_item_metadata"][0]["provenance"],
-        json!({"type": "harness", "hook": false})
-    );
+    assert!(note.1.contains("not a human message or permission"));
     assert!(!request.body_contains_text("<post_compact_handoff>"));
     note
 }
@@ -1324,6 +1315,12 @@ else:
     let ((retry_recovery_index, _), retry_handoff) = recovery_fragments(&requests[3]);
     let failed_input = requests[2].input();
     let retry_input = requests[3].input();
+    // The compatible provider receives the visible attribution, not internal metadata.
+    assert!(
+        retry_input[retry_handoff.0]
+            .get("internal_chat_message_metadata_passthrough")
+            .is_none()
+    );
     assert_eq!(
         &failed_input[failed_recovery_index..=failed_handoff.0],
         &retry_input[retry_recovery_index..=retry_handoff.0]
