@@ -3719,7 +3719,7 @@ enum LiveSuffix {
     OverBudgetRetainedTool,
 }
 
-// Merge-safety anchor: asynchronous compaction preserves a live Default-instruction update without Plan mode.
+// Merge-safety anchor: asynchronous compaction preserves a live Default-instruction update without Plan mode and supersedes stale project guidance even in the live suffix.
 #[test_case::test_case(LiveSuffix::User; "newer user")]
 #[test_case::test_case(LiveSuffix::Tool; "only assistant and tools")]
 #[test_case::test_case(LiveSuffix::RetainedTool; "retained standalone output")]
@@ -3736,6 +3736,9 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
 
     const INITIAL_INSTRUCTIONS: &str = "Collaboration instructions before compaction.";
     const UPDATED_INSTRUCTIONS: &str = "Collaboration instructions updated during compaction.";
+    const ORIGINAL_PROJECT: &str = "Drafts require a reviewer.";
+    const CURRENT_PROJECT: &str = "Drafts require two reviewers.";
+    const CURRENT_GLOBAL: &str = "Use the revised launch checklist.";
 
     skip_if_no_network!(Ok(()));
     let over_budget = matches!(suffix, LiveSuffix::OverBudgetRetainedTool);
@@ -3825,6 +3828,24 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         let mut extensions = ExtensionRegistryBuilder::new();
         extensions.prompt_contributor(reminders.clone());
         builder = builder.with_extensions(Arc::new(extensions.build()));
+    } else if matches!(suffix, LiveSuffix::Tool) {
+        let home = Arc::new(TempDir::new()?);
+        fs::write(
+            home.path().join("AGENTS.md"),
+            "Use the original launch checklist.",
+        )?;
+        builder = builder
+            .with_home(home)
+            .with_workspace_setup(|cwd, fs| async move {
+                fs.write_file(
+                    &executor_path_uri(cwd.join("AGENTS.md"))?,
+                    ORIGINAL_PROJECT.as_bytes().to_vec(),
+                    Default::default(),
+                    /*sandbox*/ None,
+                )
+                .await?;
+                Ok(())
+            });
     }
     let (_config_server, test) =
         async_compaction_test(builder, streaming.uri(), features, move |config| {
@@ -3877,6 +3898,9 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     test.submit_text_turn("Draft the launch notes.").await?;
     let timeout = Duration::from_secs(/*secs*/ 20);
     tokio::time::timeout(timeout, streaming.wait_for_request_count(/*count*/ 2)).await?;
+    if matches!(suffix, LiveSuffix::Tool) {
+        fs::write(test.codex_home_path().join("AGENTS.md"), CURRENT_GLOBAL)?;
+    }
     let next_input = if matches!(suffix, LiveSuffix::User) {
         reminders
             .remaining
@@ -3936,6 +3960,16 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         test.codex.wait_for_background_compaction_for_test(),
     )
     .await?;
+    if matches!(suffix, LiveSuffix::Tool) {
+        test.fs()
+            .write_file(
+                &test.workspace_path_uri("AGENTS.md")?,
+                CURRENT_PROJECT.as_bytes().to_vec(),
+                Default::default(),
+                /*sandbox*/ None,
+            )
+            .await?;
+    }
     reminders
         .remaining
         .store(325, std::sync::atomic::Ordering::SeqCst);
@@ -4049,6 +4083,24 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     );
     assert!(!compacted_baseline.state.contains_key("cutoff_budget"));
     assert!(!compacted_baseline.state.contains_key("install_budget"));
+    if matches!(suffix, LiveSuffix::Tool) {
+        let speculative = requests[1]["input"].to_string();
+        assert!(speculative.contains(ORIGINAL_PROJECT));
+        assert!(!speculative.contains(CURRENT_GLOBAL));
+        let live = requests[2]["input"].to_string();
+        assert!(live.contains(CURRENT_GLOBAL));
+        assert!(live.contains(ORIGINAL_PROJECT));
+        assert!(handoff_input.contains(ORIGINAL_PROJECT));
+        assert!(!handoff_input.contains(CURRENT_PROJECT));
+        let continuation = requests[4]["input"].to_string();
+        assert_eq!(continuation.matches(CURRENT_GLOBAL).count(), 1);
+        assert_eq!(continuation.matches(CURRENT_PROJECT).count(), 1);
+        assert!(!continuation.contains(ORIGINAL_PROJECT));
+        assert_eq!(
+            compacted_baseline.state["agents_md"]["text"],
+            format!("{CURRENT_GLOBAL}\n\n--- project-doc ---\n\n{CURRENT_PROJECT}")
+        );
+    }
     let checkpoints = history
         .iter()
         .filter_map(|item| match item {

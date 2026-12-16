@@ -230,13 +230,15 @@ async fn build_and_install_compaction(
     // Merge-safety anchor: install V2 compaction without looking up a retired reviewer model hash.
     let (window_number, window_ids) = sess.prepare_auto_compact_window().await;
     let installed = if let Some((prefix, model_info, cutoff_world_state)) = prefix {
-        let (initial_context, world_state_baseline) = sess
-            .build_initial_context_with_world_state_for_window(
+        // Merge-safety anchor: retain the cutoff for ordinary sections, but discover project instructions at adoption.
+        let (initial_context, world_state_baseline, staged) = sess
+            .prepare_compaction_context(
                 replacement_step_context,
                 &cutoff_world_state,
                 window_ids,
+                Some(cancellation_token),
             )
-            .await;
+            .await?;
         let (prefix_context, initial_context) = split_prefix_updates(initial_context);
         let initial_context = merge_world_state_updates(initial_context)
             .into_iter()
@@ -247,6 +249,7 @@ async fn build_and_install_compaction(
             compacted_history,
             replacement_step_context.to_turn_context_item(),
             world_state_baseline,
+            Some(staged),
             CompactedHistoryInstallation::Prefix {
                 prefix,
                 window_number,
@@ -267,14 +270,15 @@ async fn build_and_install_compaction(
         )
         .await?
     } else {
-        let (new_history, world_state_baseline) = build_compaction_replacement_history(
+        let (new_history, world_state_baseline, staged) = build_compaction_replacement_history(
             sess,
             replacement_step_context,
             world_state,
             window_ids,
             compacted_history,
+            cancellation_token,
         )
-        .await;
+        .await?;
         let installation = CompactedHistoryMetadata {
             message: String::new(),
             window_number,
@@ -288,6 +292,7 @@ async fn build_and_install_compaction(
             new_history,
             replacement_step_context.to_turn_context_item(),
             world_state_baseline,
+            Some(staged),
             installation.with_prepared_handoff(prepared_handoff),
         )
         .await?

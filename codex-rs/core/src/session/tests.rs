@@ -12418,14 +12418,16 @@ async fn build_initial_context_uses_retained_step_after_model_change() {
             .unwrap(),
     );
     let (_, reserved_window_ids) = session.prepare_auto_compact_window().await;
-    let (initial_a, expected_snapshot) = crate::compact::build_compaction_replacement_history(
+    let (initial_a, expected_snapshot, _) = crate::compact::build_compaction_replacement_history(
         &session,
         &step_a,
         &world_a,
         reserved_window_ids,
         Vec::new(),
+        &CancellationToken::new(),
     )
-    .await;
+    .await
+    .unwrap();
 
     let mut selected_b = step_a.settings.selected().clone();
     selected_b.collaboration_mode.settings.model = "model-b".to_string();
@@ -12459,14 +12461,16 @@ async fn build_initial_context_uses_retained_step_after_model_change() {
         .0;
     let initial_b = crate::context_manager::updates::merge_world_state_updates(initial_b);
     let turn_contributions_b = session.build_turn_context_contribution_items(&step_b).await;
-    let (restored_a, restored_snapshot) = crate::compact::build_compaction_replacement_history(
+    let (restored_a, restored_snapshot, _) = crate::compact::build_compaction_replacement_history(
         &session,
         &step_a,
         &world_a,
         reserved_window_ids,
         Vec::new(),
+        &CancellationToken::new(),
     )
-    .await;
+    .await
+    .unwrap();
 
     assert_eq!(restored_a, initial_a);
     assert_eq!(restored_snapshot, expected_snapshot);
@@ -13130,6 +13134,7 @@ impl SessionTask for DeferredCompactionPublicationTask {
                 ))],
                 ctx.to_turn_context_item(),
                 WorldStateSnapshot::default(),
+                /*staged*/ None,
                 CompactedHistoryMetadata {
                     message: "cancelled task compaction publication".to_string(),
                     window_number,

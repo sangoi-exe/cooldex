@@ -1199,13 +1199,15 @@ async fn get_context_remaining_returns_unknown_when_threshold_is_unbounded() -> 
     Ok(())
 }
 
-// Merge-safety anchor: token-budget history-drop assertions exclude the transient handoff.
+// Merge-safety anchor: token-budget rollover drops old history but refreshes project guidance independently of the transient handoff.
 #[test_case(false; "token_budget_only")]
 #[test_case(true; "with_client_developer_retention")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn token_budget_context_uses_new_window_after_compaction(
     retain_client_developer_messages: bool,
 ) -> Result<()> {
+    const OLD_PROJECT: &str = "Use the first budget policy.";
+    const NEW_PROJECT: &str = "Use the revised budget policy.";
     skip_if_no_network!(Ok(()));
 
     let server = start_mock_server().await;
@@ -1234,6 +1236,10 @@ async fn token_budget_context_uses_new_window_after_compaction(
     model_provider.supports_websockets = false;
 
     let test = test_codex()
+        .with_workspace_setup(|cwd, _| async move {
+            std::fs::write(cwd.join("AGENTS.md"), OLD_PROJECT)?;
+            Ok(())
+        })
         .with_config(move |config| {
             config.model_provider = model_provider;
             config.model_context_window = Some(CONFIGURED_CONTEXT_WINDOW);
@@ -1261,12 +1267,17 @@ async fn token_budget_context_uses_new_window_after_compaction(
             .await?;
     }
     test.submit_turn("before compact").await?;
+    std::fs::write(test.workspace_path("AGENTS.md"), NEW_PROJECT)?;
     test.codex.submit(Op::Compact).await?;
     assert_context_compaction_item_lifecycle(&test.codex).await;
     test.submit_turn("after compact").await?;
 
     let requests = responses.requests();
     assert_eq!(requests.len(), 2);
+    assert!(requests[0].body_contains_message_text_outside_handoff(OLD_PROJECT));
+    let instructions = requests[1].message_input_texts("user").join("\n");
+    assert_eq!(instructions.matches(NEW_PROJECT).count(), 1);
+    assert!(!instructions.contains(OLD_PROJECT));
 
     let initial_token_budget = token_budget_contexts(&requests[0]);
     assert_eq!(initial_token_budget.len(), 1);

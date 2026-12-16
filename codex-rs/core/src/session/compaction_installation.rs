@@ -18,10 +18,12 @@ use super::CompactionPrefix;
 use super::Session;
 use super::TurnContext;
 use super::thread_settings;
+use crate::agents_md_manager::StagedAgentsMd;
 use crate::compact;
 use crate::compact::CompactedHistoryMetadata;
 use crate::compact_handoff::PreparedPreCompactHandoff;
 use crate::context::PostCompactRecoveryContext;
+use crate::context::UserInstructions;
 use crate::context::world_state::WorldStateSnapshot;
 use crate::context_manager::HistoryReplacement;
 use crate::state::AutoCompactWindowIds;
@@ -73,6 +75,7 @@ impl Session {
             items,
             reference_context_item,
             world_state_baseline,
+            /*staged*/ None,
             metadata.into(),
             /*cancellation_token*/ None,
         )
@@ -87,12 +90,14 @@ impl Session {
         items: Vec<ResponseItemEnvelope>,
         reference_context_item: TurnContextItem,
         world_state_baseline: WorldStateSnapshot,
+        staged: Option<StagedAgentsMd<'_>>,
         metadata: impl Into<CompactedHistoryInstallation<'a>>,
     ) -> CodexResult<bool> {
         self.replace_compacted_history_inner(
             items,
             reference_context_item,
             world_state_baseline,
+            staged,
             metadata.into(),
             Some(cancellation_token),
         )
@@ -104,6 +109,7 @@ impl Session {
         mut items: Vec<ResponseItemEnvelope>,
         reference_context_item: TurnContextItem,
         mut world_state_baseline: WorldStateSnapshot,
+        mut staged: Option<StagedAgentsMd<'_>>,
         installation: CompactedHistoryInstallation<'a>,
         cancellation_token: Option<&CancellationToken>,
     ) -> CodexResult<bool> {
@@ -188,10 +194,13 @@ impl Session {
                     0..0,
                     prefix_context.into_iter().map(ResponseItemEnvelope::new),
                 );
-                items.extend_from_slice(suffix);
-                // The unchanged suffix already contains updates through this baseline.
+                items.extend(suffix.iter().cloned().filter_map(|mut envelope| {
+                    UserInstructions::retain_other_parts(&mut envelope.item).then_some(envelope)
+                }));
+                // The suffix advances every other section through the live checkpoint.
                 if let Some(checkpoint) = state.history.world_state_checkpoint() {
-                    world_state_baseline = WorldStateSnapshot::from(&checkpoint.state);
+                    world_state_baseline = WorldStateSnapshot::from(&checkpoint.state)
+                        .with_rendered_agents_md(world_state_baseline);
                 }
                 // Volatile sections must refresh in the new window even if their
                 // previous messages and comparison state survived in the suffix.
@@ -402,6 +411,9 @@ impl Session {
                 );
                 state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
                 state.history.set_world_state_baseline(world_state_baseline);
+                if let Some(staged) = staged.take() {
+                    staged.publish();
+                }
                 state.queue_pending_session_start_source(codex_hooks::SessionStartSource::Compact);
                 None
             }
@@ -457,6 +469,9 @@ impl Session {
             );
             state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
             state.history.set_world_state_baseline(world_state_baseline);
+            if let Some(staged) = staged {
+                staged.publish();
+            }
             state.post_compact_recovery = match recovery_packet {
                 Some(packet) => {
                     PostCompactRecoveryRuntimeState::pending_with_packet(recovery_identity, packet)

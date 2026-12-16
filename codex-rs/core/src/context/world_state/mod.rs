@@ -432,6 +432,13 @@ impl From<&Map<String, Value>> for WorldStateSnapshot {
 }
 
 impl WorldStateSnapshot {
+    pub(crate) fn with_rendered_agents_md(mut self, mut rendered: Self) -> Self {
+        if let Some(snapshot) = rendered.sections.remove(AgentsMdState::ID) {
+            self.insert_section(AgentsMdState::ID, snapshot);
+        }
+        self
+    }
+
     pub(crate) fn remove_section(&mut self, id: &str) {
         self.sections.remove(id);
     }
@@ -513,8 +520,8 @@ impl fmt::Debug for WorldState {
     }
 }
 
-enum RenderScope {
-    FullContext,
+enum RenderScope<'a> {
+    FullContext(Option<&'a AgentsMdState>),
     HistoryDiff,
 }
 
@@ -554,7 +561,18 @@ impl WorldState {
 
     /// Renders restorable sections as new, preserving update order and placement.
     pub(crate) fn render_full(&self) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
-        self.render_with(RenderScope::FullContext, /*stored*/ None, |_, _| {
+        self.render_with(
+            RenderScope::FullContext(None),
+            /*stored*/ None,
+            |_, _| PreviousSectionState::Absent,
+        )
+    }
+
+    pub(crate) fn render_compacted(
+        &self,
+        agents_md: &AgentsMdState,
+    ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
+        self.render_with(RenderScope::FullContext(Some(agents_md)), None, |_, _| {
             PreviousSectionState::Absent
         })
     }
@@ -584,17 +602,22 @@ impl WorldState {
 
     fn render_with<'a>(
         &self,
-        scope: RenderScope,
+        scope: RenderScope<'_>,
         stored: Option<&WorldStateSnapshot>,
         mut previous: impl FnMut(&str, &dyn ErasedWorldStateSection) -> PreviousSectionState<'a, Value>,
     ) -> (WorldStateSnapshot, Vec<WorldStateUpdate>) {
         let mut snapshot = WorldStateSnapshot::default();
         let mut updates = Vec::new();
         for (id, section) in &self.sections {
-            if matches!(scope, RenderScope::FullContext) && !section.include_in_full_context() {
+            if matches!(scope, RenderScope::FullContext(_)) && !section.include_in_full_context() {
                 continue;
             }
-            let prior = previous(id, section.as_ref());
+            // Merge-safety anchor: replace only the captured AGENTS slot, including when discovery now yields no instructions.
+            let section: &dyn ErasedWorldStateSection = match scope {
+                RenderScope::FullContext(Some(agents_md)) if *id == AgentsMdState::ID => agents_md,
+                _ => section.as_ref(),
+            };
+            let prior = previous(id, section);
             let (section_snapshot, section_updates) = section.render_diff(prior);
             // A skipped snapshot retains stored state even if history required a fresh render.
             let section_snapshot = section_snapshot

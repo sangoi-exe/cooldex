@@ -2,6 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::Prompt;
+use crate::agents_md_manager::StagedAgentsMd;
 use crate::client::ModelClientSession;
 use crate::client_common::ResponseEvent;
 use crate::compact_handoff::PreparedPreCompactHandoff;
@@ -163,22 +164,33 @@ impl CompactedHistoryMetadata {
 
 // Merge-safety anchor: rendered replacement context keeps its captured snapshot and reserved window identity paired through durable installation.
 /// Renders the window prefix and ordinary context with their comparison baseline.
-pub(crate) async fn build_compaction_replacement_history(
-    sess: &Session,
+pub(crate) async fn build_compaction_replacement_history<'a>(
+    sess: &'a Session,
     step_context: &StepContext,
     world_state: &WorldState,
     window_ids: AutoCompactWindowIds,
     compacted_history: Vec<ResponseItemEnvelope>,
-) -> (Vec<ResponseItemEnvelope>, WorldStateSnapshot) {
-    let (updates, snapshot) = sess
-        .build_initial_context_with_world_state_for_window(step_context, world_state, window_ids)
-        .await;
+    cancellation_token: &CancellationToken,
+) -> CodexResult<(
+    Vec<ResponseItemEnvelope>,
+    WorldStateSnapshot,
+    StagedAgentsMd<'a>,
+)> {
+    let (updates, snapshot, staged) = sess
+        .prepare_compaction_context(
+            step_context,
+            world_state,
+            window_ids,
+            Some(cancellation_token),
+        )
+        .await?;
     let (prefix, context) = split_prefix_updates(updates);
     let context = merge_world_state_updates(context);
-    (
+    Ok((
         assemble_compaction_history(compacted_history, prefix, context),
         snapshot,
-    )
+        staged,
+    ))
 }
 
 fn assemble_compaction_history(
@@ -550,19 +562,21 @@ async fn run_compact_task_inner_impl(
         .await;
     let (window_number, window_ids) = sess.prepare_auto_compact_window().await;
 
-    let (new_history, world_state_baseline) = build_compaction_replacement_history(
+    let (new_history, world_state_baseline, staged) = build_compaction_replacement_history(
         sess.as_ref(),
         &replacement_step_context,
         &world_state,
         window_ids,
         new_history,
+        cancellation_token,
     )
-    .await;
+    .await?;
     sess.replace_compacted_history_for_task(
         cancellation_token,
         new_history,
         replacement_step_context.to_turn_context_item(),
         world_state_baseline,
+        Some(staged),
         CompactedHistoryMetadata {
             message: summary_text,
             window_number,

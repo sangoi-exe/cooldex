@@ -734,14 +734,16 @@ async fn compaction_initial_context_preserves_separate_guardian_developer_messag
     );
     // Merge-safety anchor: compaction context is rendered against a reserved identity before the installer publishes the new window.
     let (_, reserved_window_ids) = session.prepare_auto_compact_window().await;
-    let (refreshed, _) = crate::compact::build_compaction_replacement_history(
+    let (refreshed, _, _) = crate::compact::build_compaction_replacement_history(
         &session,
         &step_context,
         &world_state,
         reserved_window_ids,
         Vec::new(),
+        &CancellationToken::new(),
     )
-    .await;
+    .await
+    .unwrap();
 
     let developer_messages = refreshed
         .iter()

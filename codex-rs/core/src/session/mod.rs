@@ -22,6 +22,7 @@ use crate::agent::api::AgentTurnOutcome;
 use crate::agent::control::AgentControlInit;
 use crate::agent::status::is_final;
 use crate::agents_md_manager::SessionInstructions;
+use crate::agents_md_manager::StagedAgentsMd;
 use crate::attestation::AttestationProvider;
 use crate::compact;
 use crate::compact::CompactedHistoryMetadata;
@@ -38,6 +39,7 @@ use crate::context::MultiAgentRoleInstructions;
 use crate::context::NetworkRuleSaved;
 use crate::context::PostCompactRecoveryContext;
 use crate::context::RecommendedPluginsInstructions;
+use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::Placement;
 use crate::context::world_state::WorldState;
 use crate::context::world_state::WorldStateSnapshot;
@@ -2567,7 +2569,6 @@ impl Session {
         self.services
             .agents_md_manager
             .get_loaded()
-            .await
             .as_ref()
             .map_or_else(Vec::new, |instructions| instructions.sources().collect())
     }
@@ -2643,10 +2644,7 @@ impl Session {
     }
 
     pub(crate) async fn inherited_instructions(&self) -> SessionInstructions {
-        self.services
-            .agents_md_manager
-            .inherited_instructions()
-            .await
+        self.services.agents_md_manager.inherited_instructions()
     }
 
     pub(crate) async fn emit_instruction_warnings(&self, warnings: Vec<String>) {
@@ -4928,16 +4926,50 @@ impl Session {
             step_context,
             world_state,
             auto_compact_window_ids,
+            /*agents_md*/ None,
         )
         .await
     }
 
+    // Merge-safety anchor: discover project instructions at replacement rendering, after handoff, without refreshing captured host inputs.
+    pub(crate) async fn prepare_compaction_context(
+        &self,
+        step_context: &StepContext,
+        world_state: &WorldState,
+        window_ids: AutoCompactWindowIds,
+        cancellation_token: Option<&CancellationToken>,
+    ) -> CodexResult<(
+        Vec<WorldStateUpdate>,
+        WorldStateSnapshot,
+        StagedAgentsMd<'_>,
+    )> {
+        let discovery = self.services.agents_md_manager.stage_compaction(
+            &step_context.turn.config,
+            &step_context.environments,
+            step_context.loaded_agents_md.as_deref(),
+        );
+        let staged = match cancellation_token {
+            Some(token) => discovery.or_cancel(token).await??,
+            None => discovery.await?,
+        };
+        let (updates, snapshot) = self
+            .build_initial_context_with_world_state_for_window(
+                step_context,
+                world_state,
+                window_ids,
+                Some(AgentsMdState::new(staged.loaded())),
+            )
+            .await;
+        Ok((updates, snapshot, staged))
+    }
+
     // Merge-safety anchor: compaction renders the reserved window identity without advancing live state, and returns the exact rendered WorldState baseline.
-    pub(crate) async fn build_initial_context_with_world_state_for_window(
+    async fn build_initial_context_with_world_state_for_window(
         &self,
         step_context: &StepContext,
         world_state: &WorldState,
         auto_compact_window_ids: AutoCompactWindowIds,
+        agents_md: Option<AgentsMdState>,
     ) -> (Vec<WorldStateUpdate>, WorldStateSnapshot) {
         let turn_context = step_context.turn.as_ref();
         let mut developer_sections = Vec::<RenderedFragment>::with_capacity(8);
@@ -5082,7 +5114,10 @@ impl Session {
                 .render_with_hints(context_window_hints),
             );
         }
-        let (snapshot, updates) = world_state.render_full();
+        let (snapshot, updates) = match agents_md {
+            Some(agents_md) => world_state.render_compacted(&agents_md),
+            None => world_state.render_full(),
+        };
         let (mut prefix, context) = split_prefix_updates(updates);
         let mut items = Vec::with_capacity(4);
         let mut context = context.into_iter();
@@ -5347,13 +5382,14 @@ impl Session {
             state.prepare_auto_compact_window()
         };
         let (window_number, window_ids) = window;
-        let (context_updates, world_state_snapshot) = self
-            .build_initial_context_with_world_state_for_window(
+        let (context_updates, world_state_snapshot, staged) = self
+            .prepare_compaction_context(
                 step_context,
                 world_state.as_ref(),
                 window_ids,
+                cancellation_token,
             )
-            .await;
+            .await?;
         let context_items =
             crate::context_manager::updates::merge_world_state_updates(context_updates)
                 .into_iter()
@@ -5373,6 +5409,7 @@ impl Session {
             context_items,
             turn_context_item,
             world_state_snapshot,
+            Some(staged),
             metadata.with_prepared_handoff(prepared_handoff),
             cancellation_token,
         )

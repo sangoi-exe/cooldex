@@ -16,8 +16,10 @@ use codex_protocol::protocol::TurnEnvironmentSelection;
 use codex_utils_string::approx_bytes_for_tokens;
 use codex_utils_string::approx_tokens_from_byte_count;
 use std::sync::Arc;
-use tokio::sync::Mutex;
+use std::sync::Mutex;
+use std::sync::MutexGuard;
 use tokio::sync::Semaphore;
+use tokio::sync::SemaphorePermit;
 
 /// Owns instruction sources, refresh serialization, and the applied snapshot.
 pub(crate) struct AgentsMdManager {
@@ -41,6 +43,23 @@ struct AgentsMdState {
     cache: AgentsMdCache,
 }
 
+// Merge-safety anchor: serialize compact discovery with step refreshes, but only publish the staged snapshot with an installed window.
+pub(crate) struct StagedAgentsMd<'a> {
+    manager: &'a AgentsMdManager,
+    _permit: SemaphorePermit<'a>,
+    state: AgentsMdState,
+}
+
+impl StagedAgentsMd<'_> {
+    pub(crate) fn loaded(&self) -> Option<&LoadedAgentsMd> {
+        self.state.cache.loaded.as_deref()
+    }
+
+    pub(crate) fn publish(self) {
+        *self.manager.state() = self.state;
+    }
+}
+
 #[derive(Default)]
 struct AgentsMdCache {
     selections: Option<Vec<TurnEnvironmentSelection>>,
@@ -48,7 +67,35 @@ struct AgentsMdCache {
     loaded: Option<Arc<LoadedAgentsMd>>,
 }
 
+fn selections(environments: &TurnEnvironmentSnapshot) -> Vec<TurnEnvironmentSelection> {
+    environments
+        .turn_environments()
+        .map(|environment| environment.selection.clone())
+        .collect()
+}
+
+async fn discover_project(
+    config: &Config,
+    environments: &TurnEnvironmentSnapshot,
+    instructions: &SessionInstructions,
+) -> CodexResult<LoadedAgentsMd> {
+    if let Some(project) = &instructions.project_snapshot {
+        return Ok(project.as_ref().clone());
+    }
+    Ok(
+        load_project_instructions(config, /*user_instructions*/ None, environments)
+            .await?
+            .unwrap_or_default(),
+    )
+}
+
 impl AgentsMdManager {
+    fn state(&self) -> MutexGuard<'_, AgentsMdState> {
+        self.state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     pub(crate) fn new(mut instructions: SessionInstructions) -> Self {
         instructions.user = normalize_instructions(instructions.user);
         instructions.thread = normalize_instructions(instructions.thread);
@@ -59,6 +106,38 @@ impl AgentsMdManager {
                 cache: AgentsMdCache::default(),
             }),
         }
+    }
+
+    pub(crate) async fn stage_compaction(
+        &self,
+        config: &Config,
+        environments: &TurnEnvironmentSnapshot,
+        captured: Option<&LoadedAgentsMd>,
+    ) -> CodexResult<StagedAgentsMd<'_>> {
+        let permit = self
+            .refresh_lock
+            .acquire()
+            .await
+            .map_err(|_| CodexErr::Fatal("instruction refresh semaphore closed".to_string()))?;
+        let mut instructions = self.state().instructions.clone();
+        instructions.user = captured.and_then(|loaded| loaded.user_instructions.clone());
+        instructions.thread = captured.and_then(|loaded| loaded.thread_instructions.clone());
+        let loaded = discover_project(config, environments, &instructions)
+            .await?
+            .with_instructions(instructions.user.clone(), instructions.thread.clone())
+            .map(Arc::new);
+        Ok(StagedAgentsMd {
+            manager: self,
+            _permit: permit,
+            state: AgentsMdState {
+                instructions,
+                cache: AgentsMdCache {
+                    selections: Some(selections(environments)),
+                    active_project_trust_level: config.active_project.trust_level,
+                    loaded,
+                },
+            },
+        })
     }
 
     /// Resolves and validates one coherent snapshot for startup or a request boundary.
@@ -79,13 +158,10 @@ impl AgentsMdManager {
                 Vec::new(),
             );
         };
-        let selections = environments
-            .turn_environments()
-            .map(|environment| environment.selection.clone())
-            .collect::<Vec<_>>();
+        let selections = selections(environments);
         let active_project_trust_level = config.active_project.trust_level;
         let (mut instructions, cached, refresh_repository) = {
-            let mut state = self.state.lock().await;
+            let mut state = self.state();
             let refresh_repository = state.cache.selections.as_ref() != Some(&selections)
                 || state.cache.active_project_trust_level != active_project_trust_level;
             if refresh_repository {
@@ -116,7 +192,7 @@ impl AgentsMdManager {
                 validate_thread_instruction_size(input.text.len())?;
             }
             if !refresh_repository {
-                let state = self.state.lock().await;
+                let state = self.state();
                 if state.instructions.user == instructions.user
                     && state.instructions.thread == instructions.thread
                 {
@@ -124,18 +200,14 @@ impl AgentsMdManager {
                 }
             }
 
-            let loaded = if let Some(project) = &instructions.project_snapshot {
-                project.as_ref().clone()
-            } else if refresh_repository {
-                load_project_instructions(config, /*user_instructions*/ None, environments)
-                    .await?
-                    .unwrap_or_default()
+            let loaded = if refresh_repository || instructions.project_snapshot.is_some() {
+                discover_project(config, environments, &instructions).await?
             } else {
                 cached.as_deref().cloned().unwrap_or_default()
             }
             .with_instructions(instructions.user.clone(), instructions.thread.clone())
             .map(Arc::new);
-            let mut state = self.state.lock().await;
+            let mut state = self.state();
             state.instructions = instructions;
             state.cache = AgentsMdCache {
                 selections: Some(selections),
@@ -148,12 +220,12 @@ impl AgentsMdManager {
         (result, warnings)
     }
 
-    pub(crate) async fn get_loaded(&self) -> Option<Arc<LoadedAgentsMd>> {
-        self.state.lock().await.cache.loaded.clone()
+    pub(crate) fn get_loaded(&self) -> Option<Arc<LoadedAgentsMd>> {
+        self.state().cache.loaded.clone()
     }
 
-    pub(crate) async fn inherited_instructions(&self) -> SessionInstructions {
-        let state = self.state.lock().await;
+    pub(crate) fn inherited_instructions(&self) -> SessionInstructions {
+        let state = self.state();
         SessionInstructions {
             user: state.instructions.user.clone(),
             thread: state.instructions.thread.clone(),

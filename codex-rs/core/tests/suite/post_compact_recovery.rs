@@ -1201,6 +1201,10 @@ async fn post_turn_compaction_installation_failure_fails_the_completed_turn() ->
     ])
     .await;
     let test = test_codex()
+        .with_workspace_setup(|cwd, _| async move {
+            fs::write(cwd.join("AGENTS.md"), "Installed project instructions.")?;
+            Ok(())
+        })
         .with_config(|config| {
             config.model_provider.name = "OpenAI-compatible test provider".to_string();
             config.compact_prompt = Some(SUMMARIZATION_PROMPT.to_string());
@@ -1214,6 +1218,12 @@ async fn post_turn_compaction_installation_failure_fails_the_completed_turn() ->
 
     test.codex.start_or_steer_turn(user_turn(LIVE_USER)).await?;
     server.wait_for_request_count(3).await;
+    let installed_sources = vec![test.workspace_path_uri("AGENTS.md")?];
+    assert_eq!(test.codex.instruction_sources().await, installed_sources);
+    fs::write(
+        test.workspace_path("AGENTS.override.md"),
+        "Uninstalled override.",
+    )?;
     test.thread_store
         .shutdown_thread(test.session_configured.thread_id)
         .await?;
@@ -1240,6 +1250,7 @@ async fn post_turn_compaction_installation_failure_fails_the_completed_turn() ->
         unreachable!("predicate guarantees a turn complete event");
     };
     assert_eq!(completed.error.as_ref(), Some(&error));
+    assert_eq!(test.codex.instruction_sources().await, installed_sources);
     Ok(())
 }
 

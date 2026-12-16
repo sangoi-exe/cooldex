@@ -385,6 +385,17 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
     let before = sess.clone_history().await;
     let window_before = sess.current_window().await;
     let (window_number, window_ids) = sess.prepare_auto_compact_window().await;
+    let manager = &sess.services.agents_md_manager;
+    let applied = manager.get_loaded();
+    let captured = crate::agents_md::LoadedAgentsMd::new_user(
+        "only for the rejected window".to_string(),
+        turn.config.cwd.join("AGENTS.md"),
+    );
+    let staged = manager
+        .stage_compaction(&turn.config, &step.environments, Some(&captured))
+        .await
+        .unwrap();
+    assert_ne!(staged.loaded(), applied.as_deref());
     let error = sess
         .replace_compacted_history_for_task(
             &cancellation,
@@ -395,6 +406,7 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
             })],
             step.to_turn_context_item(),
             Default::default(),
+            Some(staged),
             CompactedHistoryInstallation::Prefix {
                 prefix,
                 window_number,
@@ -412,6 +424,7 @@ async fn prefix_installation_rejects_user_input_admitted_after_handoff_preparati
         )
         .await
         .expect_err("a preserved suffix must not weaken handoff source validation");
+    assert_eq!(manager.get_loaded(), applied);
     assert!(
         error
             .to_string()

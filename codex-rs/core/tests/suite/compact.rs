@@ -61,6 +61,7 @@ use core_test_support::skip_if_no_network;
 use core_test_support::streaming_sse::StreamingSseChunk;
 use core_test_support::streaming_sse::start_streaming_sse_server;
 use core_test_support::test_codex::TestCodex;
+use core_test_support::test_codex::TestCodexBuilder;
 use core_test_support::test_codex::local_requests;
 use core_test_support::test_codex::test_codex;
 use core_test_support::test_codex::turn_permission_fields;
@@ -117,6 +118,8 @@ const GLOBAL_AGENTS_FILENAME: &str = "AGENTS.md";
 const GLOBAL_AGENTS_OVERRIDE_FILENAME: &str = "AGENTS.override.md";
 const NEW_GLOBAL_INSTRUCTIONS: &str = "new global instructions";
 const OLD_GLOBAL_INSTRUCTIONS: &str = "old global instructions";
+const OLD_PROJECT_INSTRUCTIONS: &str = "old project instructions";
+const NEW_PROJECT_INSTRUCTIONS: &str = "new project instructions";
 const REMOTE_V2_SUMMARY: &str = "global-instructions-remote-v2-summary";
 
 fn ev_exec_command_call(call_id: &str, command: &str) -> serde_json::Value {
@@ -411,8 +414,18 @@ fn instruction_fragments_in_items(items: &[Value]) -> Vec<String> {
         .collect()
 }
 
-fn expected_instruction_fragment(contents: &str) -> String {
-    format!("# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{contents}\n</INSTRUCTIONS>")
+fn test_with_project_instructions() -> TestCodexBuilder {
+    test_codex().with_workspace_setup(|cwd, _| async move {
+        fs::write(cwd.join("AGENTS.md"), OLD_PROJECT_INSTRUCTIONS)?;
+        Ok(())
+    })
+}
+
+fn project_instruction_fragment(test: &TestCodex, global: &str, project: &str) -> String {
+    let cwd = test.config.cwd.display();
+    format!(
+        "# AGENTS.md instructions for {cwd}\n\n<INSTRUCTIONS>\n{global}\n\n--- project-doc ---\n\n{project}\n</INSTRUCTIONS>"
+    )
 }
 
 fn assert_single_instruction_fragment(request: &responses::ResponsesRequest, expected: &str) {
@@ -6871,6 +6884,7 @@ async fn snapshot_request_shape_manual_compact_without_previous_user_messages() 
     );
 }
 
+// Merge-safety anchor: the compactor sees cached project guidance; installation refreshes both the replacement and its sources before the next turn.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn manual_compaction_refreshes_global_instructions_for_next_turn() -> Result<()> {
     // Set up an initial turn, a manual compaction response, and a post-compaction turn.
@@ -6903,7 +6917,7 @@ async fn manual_compaction_refreshes_global_instructions_for_next_turn() -> Resu
     let provider = local_compaction_provider(&server);
 
     // Create the thread with the old global source loaded into its instruction snapshot.
-    let mut builder = test_codex()
+    let mut builder = test_with_project_instructions()
         .with_home(Arc::clone(&home))
         .with_config(move |config| {
             config.model_provider = provider;
@@ -6913,7 +6927,10 @@ async fn manual_compaction_refreshes_global_instructions_for_next_turn() -> Resu
     // Assert the pre-compaction source list points at the creation-time file.
     assert_eq!(
         test.codex.instruction_sources().await,
-        vec![PathUri::from_abs_path(&source)],
+        vec![
+            PathUri::from_abs_path(&source),
+            test.workspace_path_uri("AGENTS.md")?
+        ],
         "thread reports the creation-time global source before compaction"
     );
 
@@ -6925,19 +6942,27 @@ async fn manual_compaction_refreshes_global_instructions_for_next_turn() -> Resu
         NEW_GLOBAL_INSTRUCTIONS,
     )?;
     assert_eq!(source, rewritten_source);
+    fs::remove_file(test.workspace_path("AGENTS.md"))?;
 
     test.codex.submit(Op::Compact).await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    assert_eq!(
+        test.codex.instruction_sources().await,
+        vec![PathUri::from_abs_path(&source)]
+    );
     test.submit_turn("after compact").await?;
 
-    // Compaction summarizes the existing history; the next turn injects the refreshed instructions.
+    // Removing the only project file leaves the global instructions without a cwd wrapper.
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 3);
-    let old_fragment = expected_instruction_fragment(OLD_GLOBAL_INSTRUCTIONS);
-    let new_fragment = expected_instruction_fragment(NEW_GLOBAL_INSTRUCTIONS);
+    let old_fragment =
+        project_instruction_fragment(&test, OLD_GLOBAL_INSTRUCTIONS, OLD_PROJECT_INSTRUCTIONS);
+    let new_fragment = format!(
+        "# AGENTS.md instructions\n\n<INSTRUCTIONS>\n{NEW_GLOBAL_INSTRUCTIONS}\n</INSTRUCTIONS>"
+    );
     assert_single_instruction_fragment(&requests[0], &old_fragment);
     assert_single_instruction_fragment(&requests[1], &old_fragment);
     assert_single_instruction_fragment(&requests[2], &new_fragment);
@@ -6981,7 +7006,7 @@ async fn mid_turn_compaction_uses_refreshed_global_instructions() -> Result<()> 
     let provider = local_compaction_provider(&server);
 
     // Create the thread with the old global source loaded into its instruction snapshot.
-    let mut builder = test_codex()
+    let mut builder = test_with_project_instructions()
         .with_home(Arc::clone(&home))
         .with_config(move |config| {
             config.model_provider = provider;
@@ -6993,7 +7018,10 @@ async fn mid_turn_compaction_uses_refreshed_global_instructions() -> Result<()> 
     // Assert the pre-compaction source list points at the creation-time file.
     assert_eq!(
         test.codex.instruction_sources().await,
-        vec![PathUri::from_abs_path(&source)],
+        vec![
+            PathUri::from_abs_path(&source),
+            test.workspace_path_uri("AGENTS.md")?
+        ],
         "thread reports the creation-time global source before mid-turn compaction"
     );
 
@@ -7004,18 +7032,28 @@ async fn mid_turn_compaction_uses_refreshed_global_instructions() -> Result<()> 
         NEW_GLOBAL_INSTRUCTIONS,
     )?;
     assert_ne!(source, new_source);
+    fs::write(
+        test.workspace_path("AGENTS.override.md"),
+        NEW_PROJECT_INSTRUCTIONS,
+    )?;
     test.submit_turn("trigger mid-turn compaction").await?;
 
-    // The next request boundary selects the override; compaction and continuation retain it.
+    // The ordinary step picks up the global override; only compaction refreshes the project.
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 3);
-    let expected_fragment = expected_instruction_fragment(NEW_GLOBAL_INSTRUCTIONS);
-    assert_single_instruction_fragment(&requests[0], &expected_fragment);
-    assert_single_instruction_fragment(&requests[1], &expected_fragment);
-    assert_single_instruction_fragment(&requests[2], &expected_fragment);
+    let before =
+        project_instruction_fragment(&test, NEW_GLOBAL_INSTRUCTIONS, OLD_PROJECT_INSTRUCTIONS);
+    let after =
+        project_instruction_fragment(&test, NEW_GLOBAL_INSTRUCTIONS, NEW_PROJECT_INSTRUCTIONS);
+    assert_single_instruction_fragment(&requests[0], &before);
+    assert_single_instruction_fragment(&requests[1], &before);
+    assert_single_instruction_fragment(&requests[2], &after);
     assert_eq!(
         test.codex.instruction_sources().await,
-        vec![PathUri::from_abs_path(&new_source)],
+        vec![
+            PathUri::from_abs_path(&new_source),
+            test.workspace_path_uri("AGENTS.override.md")?
+        ],
         "thread reports the refreshed global override after mid-turn compaction"
     );
 
@@ -7054,7 +7092,7 @@ async fn remote_v2_compaction_refreshes_instructions_and_preserves_them_on_cold_
         GLOBAL_AGENTS_FILENAME,
         OLD_GLOBAL_INSTRUCTIONS,
     )?;
-    let mut builder = test_codex()
+    let mut builder = test_with_project_instructions()
         .with_home(Arc::clone(&home))
         .with_model_info_override("gpt-5.5", |model| model.use_responses_lite = true)
         .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing());
@@ -7068,19 +7106,41 @@ async fn remote_v2_compaction_refreshes_instructions_and_preserves_them_on_cold_
         NEW_GLOBAL_INSTRUCTIONS,
     )?;
     assert_eq!(source, rewritten_source);
+    fs::write(test.workspace_path("AGENTS.md"), NEW_PROJECT_INSTRUCTIONS)?;
     test.codex.submit(Op::Compact).await?;
     wait_for_event(&test.codex, |event| {
         matches!(event, EventMsg::TurnComplete(_))
     })
     .await;
+    test.codex.flush_rollout().await?;
+    let history = test
+        .codex
+        .load_history(/*include_archived*/ false)
+        .await?
+        .items;
+    let baseline = history
+        .windows(2)
+        .find_map(|pair| match pair {
+            [RolloutItem::Compacted(_), RolloutItem::WorldState(state)] if state.full => {
+                Some(state)
+            }
+            _ => None,
+        })
+        .expect("full world state at the checkpoint");
+    assert_eq!(
+        baseline.state["agents_md"]["text"],
+        format!("{NEW_GLOBAL_INSTRUCTIONS}\n\n--- project-doc ---\n\n{NEW_PROJECT_INSTRUCTIONS}")
+    );
     test.submit_turn("after remote v2 compaction").await?;
     test.codex.flush_rollout().await?;
 
-    // Compaction summarizes the existing history; the follow-up injects the refreshed instructions.
+    // The follow-up must use the installed instructions without appending a correction.
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 3);
-    let old_fragment = expected_instruction_fragment(OLD_GLOBAL_INSTRUCTIONS);
-    let new_fragment = expected_instruction_fragment(NEW_GLOBAL_INSTRUCTIONS);
+    let old_fragment =
+        project_instruction_fragment(&test, OLD_GLOBAL_INSTRUCTIONS, OLD_PROJECT_INSTRUCTIONS);
+    let new_fragment =
+        project_instruction_fragment(&test, NEW_GLOBAL_INSTRUCTIONS, NEW_PROJECT_INSTRUCTIONS);
     assert_single_instruction_fragment(&requests[0], &old_fragment);
     assert_single_instruction_fragment(&requests[1], &old_fragment);
     assert_single_instruction_fragment(&requests[2], &new_fragment);
@@ -7098,7 +7158,10 @@ async fn remote_v2_compaction_refreshes_instructions_and_preserves_them_on_cold_
     );
     assert_eq!(
         test.codex.instruction_sources().await,
-        vec![PathUri::from_abs_path(&source)],
+        vec![
+            PathUri::from_abs_path(&source),
+            test.workspace_path_uri("AGENTS.md")?
+        ],
         "running thread retains the selected same-path source"
     );
     assert_eq!(
@@ -7159,7 +7222,10 @@ async fn remote_v2_compaction_refreshes_instructions_and_preserves_them_on_cold_
     );
     assert_eq!(
         resumed.codex.instruction_sources().await,
-        vec![PathUri::from_abs_path(&source)],
+        vec![
+            PathUri::from_abs_path(&source),
+            test.workspace_path_uri("AGENTS.md")?
+        ],
         "cold-resumed thread reports the same rewritten source path"
     );
 
