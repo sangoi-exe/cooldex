@@ -1807,7 +1807,8 @@ async fn run_sampling_request(
     let mut initial_input = Some(input);
     let mut notify_messages = Vec::new();
     let mut executed_tool_calls_by_output = HashMap::new();
-    let mut prepare_attempt = async |history: crate::context_manager::ContextManager| {
+    let mut prepare_attempt = async |history: crate::context_manager::ContextManager,
+                                     first_attempt: bool| {
         let input_item_count = history.raw_items().len();
         let mut prompt_input = history
             .for_prompt(
@@ -1818,6 +1819,10 @@ async fn run_sampling_request(
         sess.services
             .executed_tool_calls
             .attach_to_prompt(&mut prompt_input, &mut executed_tool_calls_by_output);
+        // Merge-safety anchor: notify sees the original human inputs, not the filtered prompt or its transient reminder.
+        if first_attempt && turn_context.config.notify.is_some() {
+            notify_messages = legacy_notify_input_messages(&prompt_input);
+        }
         let recovery = sess
             .prepare_post_compact_recovery(turn_context.as_ref(), &mut prompt_input)
             .await?;
@@ -1843,14 +1848,10 @@ async fn run_sampling_request(
         } else {
             sess.clone_history().await
         };
-        let mut attempt = prepare_attempt(history).await?;
+        let mut attempt = prepare_attempt(history, first_attempt).await?;
         let responses_metadata = sess
             .responses_metadata(step_context.as_ref(), CodexResponsesRequestKind::Turn)
             .await;
-        // Merge-safety anchor: notification extraction reads only user input, never transient assistant/developer recovery carriers.
-        if first_attempt && turn_context.config.notify.is_some() {
-            notify_messages = legacy_notify_input_messages(&attempt.prompt.input);
-        }
         let _native_search = crate::model_search::SearchOwner::reserve_server_fallback(
             &step_context.extension_data,
             &sess.services.thread_extension_data,

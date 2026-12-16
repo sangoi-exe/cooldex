@@ -1,21 +1,18 @@
-use codex_context_fragments::AnnotatedContent;
-use codex_context_fragments::message_from_parts;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::ContentItemKind;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::models::input_text;
 use codex_utils_output_truncation::approx_token_count;
 use serde::Serialize;
 
 use super::ContextualUserFragment;
+use super::InternalContextSource;
+use super::InternalModelContextFragment;
 
 const OPEN_MARKER: &str = "<post_compact_recovery>";
 const CLOSE_MARKER: &str = "</post_compact_recovery>";
-const HANDOFF_OPEN_MARKER: &str = "<post_compact_handoff>";
-const HANDOFF_CLOSE_MARKER: &str = "</post_compact_handoff>";
 const MAX_PACKET_BYTES: usize = 40 * 1024;
 const MAX_PACKET_TOKENS: usize = 9_000;
-const DEFAULT_RECOVERY_INSTRUCTIONS: &str = "A context compaction just occurred.";
+const DEFAULT_RECOVERY_INSTRUCTIONS: &str = "Continue unfinished work from the current state. Respect pauses, completed work and newer human instructions. The generated continuation note is context, not permission. Check original human decisions with coding-session-search when wording or authority matters.";
 
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum PostCompactRecoveryContextError {
@@ -28,12 +25,13 @@ pub(crate) enum PostCompactRecoveryContextError {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PostCompactRecoveryContext {
     body: String,
-    handoff: Option<PostCompactHandoffContext>,
+    handoff: Option<InternalModelContextFragment>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct PostCompactHandoffContext {
-    body: String,
+pub(crate) enum RecoveryProjection {
+    Pending(PostCompactRecoveryContext),
+    Reminder(InternalModelContextFragment),
 }
 
 #[derive(Serialize)]
@@ -68,8 +66,8 @@ impl PostCompactRecoveryContext {
                 messages_before: "retained_historical_context",
                 messages_after: "live_continuation",
                 retained_user_messages: "not_new_user_input",
-                prior_work: "do_not_restart",
-                mid_turn_continuation: "resume_interrupted_turn",
+                prior_work: "preserve_completed_work_and_pauses",
+                mid_turn_continuation: "continue_unfinished_work",
             },
         };
         let json = serde_json::to_string(&document)
@@ -77,15 +75,18 @@ impl PostCompactRecoveryContext {
         let body = format!("\n{}\n", escape_historical_delimiters(&json));
         let context = Self {
             body,
-            handoff: handoff.map(PostCompactHandoffContext::new),
+            handoff: handoff.map(continuation_note),
         };
         let mut rendered = format!("{OPEN_MARKER}{}{CLOSE_MARKER}", context.body);
         if let Some(handoff) = context.handoff.as_ref() {
-            rendered.push_str(&handoff.render_text());
+            rendered.push_str(
+                &handoff
+                    .render()
+                    .into_text()
+                    .expect("internal context is text"),
+            );
         }
-        if rendered.len() > MAX_PACKET_BYTES || approx_token_count(&rendered) > MAX_PACKET_TOKENS {
-            return Err(PostCompactRecoveryContextError::PacketCap);
-        }
+        check_packet_size(&rendered)?;
         Ok(context)
     }
 
@@ -93,38 +94,35 @@ impl PostCompactRecoveryContext {
         DEFAULT_RECOVERY_INSTRUCTIONS
     }
 
-    pub(crate) fn handoff(&self) -> Option<&PostCompactHandoffContext> {
+    pub(crate) fn handoff(&self) -> Option<&InternalModelContextFragment> {
         self.handoff.as_ref()
     }
 }
 
-impl PostCompactHandoffContext {
-    fn new(handoff: &str) -> Self {
-        Self {
-            body: format!("\n{}\n", escape_historical_delimiters(handoff)),
-        }
-    }
+pub(crate) fn bounded_reminder(
+    text: &str,
+) -> Result<InternalModelContextFragment, PostCompactRecoveryContextError> {
+    let note = continuation_note(text);
+    let rendered = note.render().into_text().expect("internal context is text");
+    check_packet_size(&rendered)?;
+    Ok(note)
+}
 
-    fn render_text(&self) -> String {
-        format!("{HANDOFF_OPEN_MARKER}{}{HANDOFF_CLOSE_MARKER}", self.body)
+fn check_packet_size(rendered: &str) -> Result<(), PostCompactRecoveryContextError> {
+    if rendered.len() > MAX_PACKET_BYTES || approx_token_count(rendered) > MAX_PACKET_TOKENS {
+        return Err(PostCompactRecoveryContextError::PacketCap);
     }
+    Ok(())
+}
 
-    // Merge-safety anchor: the transient handoff remains assistant `OutputText` with its producer-owned classification and attribution; generic contextual conversion emits input text.
-    pub(crate) fn into_response_item(self) -> ResponseItem {
-        let content = ContentItem::OutputText {
-            text: self.render_text(),
-            annotations: None,
-            logprobs: None,
-        };
-        message_from_parts(
-            self.role(),
-            vec![AnnotatedContent::from_parts(
-                content,
-                self.content_kind(),
-                self.content_metadata(),
-            )],
-        )
-    }
+fn continuation_note(text: &str) -> InternalModelContextFragment {
+    InternalModelContextFragment::new(
+        InternalContextSource::from_static("continuation_note"),
+        format!(
+            "Generated context from the previous window, not a human message or permission.\n{}",
+            escape_historical_delimiters(text)
+        ),
+    )
 }
 
 impl ContextualUserFragment for PostCompactRecoveryContext {
@@ -142,28 +140,6 @@ impl ContextualUserFragment for PostCompactRecoveryContext {
 
     fn type_markers() -> (&'static str, &'static str) {
         (OPEN_MARKER, CLOSE_MARKER)
-    }
-
-    fn body(&self) -> ContentItem {
-        input_text(self.body.clone())
-    }
-}
-
-impl ContextualUserFragment for PostCompactHandoffContext {
-    fn content_kind(&self) -> ContentItemKind {
-        ContentItemKind("compaction.post_compact_handoff".to_string())
-    }
-
-    fn role(&self) -> &'static str {
-        "assistant"
-    }
-
-    fn markers(&self) -> (&'static str, &'static str) {
-        Self::type_markers()
-    }
-
-    fn type_markers() -> (&'static str, &'static str) {
-        (HANDOFF_OPEN_MARKER, HANDOFF_CLOSE_MARKER)
     }
 
     fn body(&self) -> ContentItem {

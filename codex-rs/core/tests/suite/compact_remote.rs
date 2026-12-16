@@ -32,6 +32,7 @@ use codex_protocol::protocol::RealtimeOutputModality;
 use codex_protocol::user_input::UserInput;
 use core_test_support::ThreadIdle;
 use core_test_support::responses;
+use core_test_support::responses::DEFAULT_PRE_COMPACT_HANDOFF;
 use core_test_support::responses::mount_sse_once;
 use core_test_support::responses::sse;
 use core_test_support::responses::start_websocket_server;
@@ -289,7 +290,7 @@ fn assert_compact_request_omits_harness_metadata(request: &responses::ResponsesR
 }
 
 // Merge-safety anchor: remote V2 checkpoints durably bind replacement-history ids before
-// publishing live recovery and handoff overlays.
+// publishing the one-shot directive and the window's continuation note.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn remote_compact_v2_retains_metadata_from_resumed_history() -> Result<()> {
     skip_if_no_network!(Ok(()));
@@ -377,22 +378,13 @@ async fn remote_compact_v2_retains_metadata_from_resumed_history() -> Result<()>
         "remote-v2 handoff should receive admitted history before durable replacement"
     );
     let follow_up_input = requests[2].input();
-    let handoff_index = follow_up_input
-        .iter()
-        .position(|item| {
-            item.get("role").and_then(Value::as_str) == Some("assistant")
-                && item.to_string().contains("<post_compact_handoff>")
-                && item.to_string().contains("REMOTE_V2_HANDOFF")
-        })
-        .expect("remote-v2 follow-up handoff");
-    let recovery_index = follow_up_input
-        .iter()
-        .position(|item| {
-            item.get("role").and_then(Value::as_str) == Some("developer")
-                && item.to_string().contains("<post_compact_recovery>")
-        })
-        .expect("remote-v2 follow-up recovery boundary");
-    assert!(handoff_index < recovery_index);
+    assert!(!requests[2].body_contains_text(retained_text));
+    let note = responses::continuation_note_index(&follow_up_input, "REMOTE_V2_HANDOFF");
+    assert!(requests[2].has_content_kinds(&["continuation_note.internal_context"]));
+    assert_recovery_order(&follow_up_input, note);
+    assert!(follow_up_input[note + 1..].iter().any(|item| {
+        item["role"] == "user" && item["content"][0]["text"] == "continue after compaction"
+    }));
 
     Ok(())
 }
@@ -880,12 +872,11 @@ async fn remote_compact_v2_charges_retained_images_to_token_budget(
             })
             .collect::<Vec<_>>();
         assert_eq!(retained_images, expected_images);
-        assert!(
-            follow_up
-                .message_input_texts("user")
-                .iter()
-                .any(|text| text == "Compare these images")
-        );
+        assert!(follow_up.has_content_kinds(&vec!["user.image"; 7 - dropped]));
+        assert!(compact_request.body_contains_text("Compare these images"));
+        assert!(!follow_up.body_contains_text("Compare these images"));
+        assert!(follow_up.body_contains_text("after compact"));
+        responses::continuation_note_index(&follow_up.input(), DEFAULT_PRE_COMPACT_HANDOFF);
 
         if cycle == 1 {
             let append_mock = mount_sse_once(
@@ -1198,7 +1189,7 @@ async fn remote_compact_v2_reuses_compaction_trigger_for_followups() -> Result<(
 
     let follow_up_request = response_requests.last().expect("follow-up request missing");
     assert_eq!(
-        item_create_time(follow_up_request, "hello remote compact"),
+        item_create_time(compact_request, "hello remote compact"),
         original_user_create_time
     );
     assert_eq!(
@@ -1256,14 +1247,14 @@ async fn remote_compact_v2_reuses_compaction_trigger_for_followups() -> Result<(
         "expected follow-up request to include the compaction payload"
     );
     assert!(!follow_up_body.contains("IGNORED_COMPACT_REPLY"));
-    assert!(
-        follow_up_body.contains("hello remote compact"),
-        "expected v2 follow-up request to preserve retained original user messages"
-    );
+    assert!(!follow_up_body.contains("hello remote compact"));
+    assert!(!follow_up_body.contains("retained image source"));
+    responses::continuation_note_index(&follow_up_request.input(), DEFAULT_PRE_COMPACT_HANDOFF);
     assert!(
         follow_up_request.input().windows(2).any(|items| {
             items[0]["role"] == "user"
-                && items[0]["content"][0]["text"] == "retained image source"
+                && items[0]["content"][0]["type"] == "input_image"
+                && items[0]["content"][0]["image_url"] == image_url
                 && items[1]["role"] == "developer"
                 && items[1]["content"][0]["text"] == user_notice
         }),
@@ -1706,66 +1697,39 @@ async fn remote_mid_turn_compact_v2_sends_turn_state_over_http() -> Result<()> {
         Some("sampling-state")
     );
 
-    let post_compact_input = requests[2].input();
-    let item_text = |item: &Value| {
-        item.get("content")
-            .and_then(Value::as_array)
-            .and_then(|content| content.first())
-            .and_then(|content| content.get("text"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
-    let retained_user_index = post_compact_input
-        .iter()
-        .position(|item| {
-            item.get("role").and_then(Value::as_str) == Some("user")
-                && item_text(item).as_deref() == Some("RUN_WITH_MID_TURN_COMPACT_V2")
-        })
-        .expect("retained historical user");
-    let compaction_index = post_compact_input
-        .iter()
-        .position(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
-        .expect("compaction checkpoint");
-    let handoff_index = post_compact_input.iter().position(|item| {
-        item_text(item).is_some_and(|text| text.starts_with("<post_compact_handoff>"))
-    });
-    if let Some(handoff_index) = handoff_index {
-        let handoff = &post_compact_input[handoff_index];
-        assert_eq!(
-            handoff.get("role").and_then(Value::as_str),
-            Some("assistant"),
-            "post-compact handoff must not create a new user-authority item"
-        );
-        assert_eq!(
-            handoff
-                .get("content")
-                .and_then(Value::as_array)
-                .and_then(|content| content.first())
-                .and_then(|content| content.get("type"))
-                .and_then(Value::as_str),
-            Some("output_text"),
-            "assistant handoff must use native assistant message content"
-        );
-    }
-    let recovery_index = post_compact_input
-        .iter()
-        .position(|item| {
-            item.get("role").and_then(Value::as_str) == Some("developer")
-                && item_text(item).is_some_and(|text| text.starts_with("<post_compact_recovery>"))
-        })
-        .expect("developer recovery directive");
+    let input = requests[2].input();
+    let note = responses::continuation_note_index(&input, DEFAULT_PRE_COMPACT_HANDOFF);
+    assert_recovery_order(&input, note);
+    assert_eq!(note + 1, input.len());
+    assert!(!requests[2].body_contains_text("RUN_WITH_MID_TURN_COMPACT_V2"));
 
-    assert!(
-        retained_user_index < compaction_index
-            && handoff_index.is_none_or(|handoff_index| {
-                compaction_index < handoff_index && handoff_index < recovery_index
-            })
-            && compaction_index < recovery_index
-            && recovery_index + 1 == post_compact_input.len(),
-        "expected historical user < compaction < optional handoff < recovery directive, with no native tool batch"
+    let continuation = requests[3].input();
+    let continued_note =
+        responses::continuation_note_index(&continuation, DEFAULT_PRE_COMPACT_HANDOFF);
+    assert_eq!(
+        continuation[continued_note]["content"],
+        input[note]["content"]
     );
+    assert!(!requests[3].body_contains_text("RUN_WITH_MID_TURN_COMPACT_V2"));
+    assert!(!requests[3].body_contains_text("<post_compact_recovery>"));
+    assert!(continuation[continued_note + 1..].windows(2).any(|pair| {
+        pair[0]["type"] == "function_call"
+            && pair[0]["call_id"] == "call-after-compact"
+            && pair[1]["type"] == "function_call_output"
+            && pair[1]["call_id"] == "call-after-compact"
+    }));
 
     Ok(())
+}
+
+fn assert_recovery_order(input: &[Value], note: usize) {
+    assert_eq!(input[note - 2]["type"], "compaction");
+    assert_eq!(input[note - 1]["role"], "developer");
+    assert!(
+        input[note - 1]["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with("<post_compact_recovery>"))
+    );
 }
 
 // Merge-safety anchor: remote V2 recovery order remains structural across successive compactions.
@@ -1856,69 +1820,19 @@ async fn remote_mid_turn_compact_v2_keeps_three_successive_recoveries_structural
         );
     }
 
-    let item_text = |item: &Value| {
-        item.get("content")
-            .and_then(Value::as_array)
-            .and_then(|content| content.first())
-            .and_then(|content| content.get("text"))
-            .and_then(Value::as_str)
-            .map(str::to_string)
-    };
     for request_index in [2, 4, 6] {
-        let input = requests[request_index].input();
-        let retained_user_index = input
-            .iter()
-            .position(|item| {
-                item.get("role").and_then(Value::as_str) == Some("user")
-                    && item_text(item).as_deref() == Some(RETAINED_USER)
-            })
-            .expect("retained historical user");
-        let compaction_index = input
-            .iter()
-            .rposition(|item| item.get("type").and_then(Value::as_str) == Some("compaction"))
-            .expect("latest compaction checkpoint");
-        let handoff = input.iter().enumerate().find_map(|(index, item)| {
-            item_text(item)
-                .filter(|text| text.starts_with("<post_compact_handoff>"))
-                .map(|text| (index, item, text))
-        });
-        let recovery_index = input
-            .iter()
-            .position(|item| {
-                item.get("role").and_then(Value::as_str) == Some("developer")
-                    && item_text(item)
-                        .is_some_and(|text| text.starts_with("<post_compact_recovery>"))
-            })
-            .expect("developer recovery directive");
-        assert!(retained_user_index < compaction_index);
-        if let Some((handoff_index, handoff_item, handoff_text)) = handoff {
-            assert!(compaction_index < handoff_index && handoff_index < recovery_index);
-            assert_eq!(
-                handoff_item.get("role").and_then(Value::as_str),
-                Some("assistant"),
-                "request {request_index} must carry handoff as assistant history"
-            );
-            assert_eq!(
-                handoff_item
-                    .get("content")
-                    .and_then(Value::as_array)
-                    .and_then(|content| content.first())
-                    .and_then(|content| content.get("type"))
-                    .and_then(Value::as_str),
-                Some("output_text"),
-                "request {request_index} must use native assistant message content"
-            );
-            assert!(
-                !handoff_text.contains(RETAINED_USER),
-                "request {request_index} repeated the natively retained user inside handoff"
-            );
-        } else {
-            assert!(compaction_index < recovery_index);
-        }
+        let maintenance = &requests[request_index - 1];
+        assert!(maintenance.body_contains_text(RETAINED_USER));
+        assert!(!maintenance.body_contains_text(responses::CONTINUATION_NOTE_PREFIX));
+        let sample = &requests[request_index];
+        assert!(!sample.body_contains_text(RETAINED_USER));
+        let input = sample.input();
+        let note = responses::continuation_note_index(&input, DEFAULT_PRE_COMPACT_HANDOFF);
+        assert_recovery_order(&input, note);
+        assert_eq!(note + 1, input.len(), "unexpected trailing native batch");
         assert_eq!(
-            recovery_index + 1,
-            input.len(),
-            "request {request_index} appended a native tool batch after the recovery directive"
+            input[note - 2]["encrypted_content"],
+            format!("V2_COMPACT_SUMMARY_{}", request_index / 2)
         );
     }
 

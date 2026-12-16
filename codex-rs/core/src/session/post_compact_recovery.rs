@@ -1,16 +1,25 @@
+use codex_context_fragments::set_annotated_content;
+use codex_context_fragments::to_annotated_content;
 use codex_history::RolloutItem;
 use codex_protocol::ResponseItemId;
 use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemProvenance;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
 use tracing::warn;
 
 use super::Session;
 use super::TurnContext;
+use crate::context::CompactionSummary;
 use crate::context::ContextualUserFragment;
 use crate::context::PostCompactRecoveryContext;
 use crate::context::PostCompactRecoveryContextError;
+use crate::context::RecoveryProjection;
+use crate::context::UserGoalUpdate;
+use crate::context::is_contextual_user_fragment;
+use crate::event_mapping::user_input_parts;
 use crate::state::PendingPostCompactRecoveryContent;
 use crate::state::PostCompactRecoveryFailureClass;
 use crate::state::PostCompactRecoveryIdentity;
@@ -24,14 +33,26 @@ impl Session {
         turn_context: &TurnContext,
         input: &mut Vec<ResponseItem>,
     ) -> CodexResult<Option<PostCompactRecoveryIdentity>> {
-        let pending = {
-            let state = self.state.lock().await;
-            state.post_compact_recovery.pending_content()
-        };
-        let Some((identity, content)) = pending.map_err(blocked_error)? else {
+        let state = self.state.lock().await;
+        let Some((identity, content)) = state
+            .post_compact_recovery
+            .pending_content()
+            .map_err(blocked_error)?
+        else {
+            let projection = state
+                .post_compact_recovery
+                .projection_snapshot()
+                .map_err(blocked_error)?;
+            drop(state);
+            if let Some((identity, projection)) = projection
+                && let Err(failure) =
+                    insert_post_compact_recovery_packet(input, &identity, projection)
+            {
+                return Err(self.block_post_compact_recovery(failure).await);
+            }
             return Ok(None);
         };
-
+        drop(state);
         let packet = match content {
             PendingPostCompactRecoveryContent::Prepared(packet) => packet,
             PendingPostCompactRecoveryContent::Unprepared { handoff_text } => {
@@ -68,8 +89,12 @@ impl Session {
 
         // Merge-safety anchor: normal sampling retains its current failure-to-block behavior;
         // the extracted placement helper is also used by a read-only pre-compaction snapshot.
-        match insert_post_compact_recovery_packet(input, &identity, packet) {
-            Ok(prepared) => Ok(Some(prepared)),
+        match insert_post_compact_recovery_packet(
+            input,
+            &identity,
+            RecoveryProjection::Pending(packet),
+        ) {
+            Ok(()) => Ok(Some(identity)),
             Err(failure) => Err(self.block_post_compact_recovery(failure).await),
         }
     }
@@ -171,8 +196,8 @@ impl Session {
 pub(super) fn insert_post_compact_recovery_packet(
     input: &mut Vec<ResponseItem>,
     identity: &PostCompactRecoveryIdentity,
-    packet: PostCompactRecoveryContext,
-) -> Result<PostCompactRecoveryIdentity, PostCompactRecoveryFailureClass> {
+    projection: RecoveryProjection,
+) -> Result<(), PostCompactRecoveryFailureClass> {
     let mut boundary_index = None;
     for (index, item) in input.iter().enumerate() {
         if item
@@ -186,7 +211,7 @@ pub(super) fn insert_post_compact_recovery_packet(
     let Some(boundary_index) = boundary_index else {
         return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
     };
-    let insertion_index = match classify_tool_item(&input[boundary_index]) {
+    let mut insertion_index = match classify_tool_item(&input[boundary_index]) {
         ToolItemKind::Output => match complete_trailing_tool_batch(&input[..=boundary_index]) {
             Ok(batch) => batch.range.start,
             Err(reason) => {
@@ -204,32 +229,115 @@ pub(super) fn insert_post_compact_recovery_packet(
             boundary_index + 1
         }
     };
-    let handoff = packet.handoff().cloned();
+    let (directive, reminder) = match projection {
+        RecoveryProjection::Pending(packet) => {
+            let reminder = packet.handoff().cloned();
+            (Some(packet), reminder)
+        }
+        RecoveryProjection::Reminder(note) => (None, Some(note)),
+    };
+    // Merge-safety anchor: the proof binds the final replacement item, not the end of the covered conversation. A prepared prefix can have live steering before that proof.
+    if reminder.is_some() {
+        if let Some(checkpoint) = input[..insertion_index].iter().rposition(is_checkpoint) {
+            let removed = input
+                .extract_if(..checkpoint, |item| !retain_uncovered_content(item))
+                .count();
+            insertion_index = checkpoint + 1 - removed;
+        } else {
+            // Budget rollovers have no covered human range. Late native goals are live.
+            while insertion_index > 0
+                && UserGoalUpdate::message_text(&input[insertion_index - 1]).is_some()
+            {
+                insertion_index -= 1;
+            }
+        }
+    }
     let compaction_window_id = &identity.compaction_window_id;
-    if let Some(handoff) = handoff {
-        // Merge-safety anchor: replay the generated handoff as assistant output, not generic
-        // contextual input.
-        let mut handoff_item = handoff.into_response_item();
-        handoff_item.set_id(Some(ResponseItemId::with_suffix(
-            "msg",
-            format_args!("{compaction_window_id}-handoff"),
-        )));
-        let mut recovery_item = Box::new(packet).into_boxed_response_item();
-        recovery_item.set_id(Some(ResponseItemId::with_suffix(
-            "msg",
-            format_args!("{compaction_window_id}-recovery"),
-        )));
-        input.insert(insertion_index, handoff_item);
-        input.insert(insertion_index + 1, recovery_item);
-    } else {
-        let mut recovery_item = Box::new(packet).into_boxed_response_item();
+    if let Some(packet) = directive {
+        let mut recovery_item = ContextualUserFragment::into(packet);
         recovery_item.set_id(Some(ResponseItemId::with_suffix(
             "msg",
             format_args!("{compaction_window_id}-recovery"),
         )));
         input.insert(insertion_index, recovery_item);
+        insertion_index += 1;
     }
-    Ok(identity.clone())
+    if let Some(note) = reminder {
+        let mut item = ContextualUserFragment::into(note);
+        item.set_id(Some(ResponseItemId::with_suffix(
+            "msg",
+            format_args!("{compaction_window_id}-handoff"),
+        )));
+        input.insert(insertion_index, item);
+    }
+    Ok(())
+}
+
+fn is_checkpoint(item: &ResponseItem) -> bool {
+    match item {
+        ResponseItem::Compaction { .. } | ResponseItem::ContextCompaction { .. } => true,
+        ResponseItem::Message {
+            role,
+            internal_chat_message_metadata_passthrough: Some(metadata),
+            ..
+        } if role == "user" => metadata.content_item_kinds.as_deref().is_some_and(
+            |kinds| matches!(kinds, [kind] if kind.as_str() == CompactionSummary::KIND),
+        ),
+        _ => false,
+    }
+}
+
+fn retain_uncovered_content(item: &mut ResponseItem) -> bool {
+    let ResponseItem::Message {
+        role,
+        content,
+        internal_chat_message_metadata_passthrough,
+        ..
+    } = item
+    else {
+        return true;
+    };
+    if role != "user" {
+        return true;
+    }
+    let metadata = internal_chat_message_metadata_passthrough.as_ref();
+    let mut remove = vec![false; content.len()];
+    for (index, part) in user_input_parts(content) {
+        if !matches!(part, ContentItem::InputText { .. }) {
+            continue;
+        }
+        let kind = metadata
+            .and_then(|metadata| metadata.content_item_kinds.as_ref())
+            .and_then(|kinds| kinds.get(index));
+        let source = metadata
+            .and_then(|metadata| metadata.content_item_metadata.as_ref())
+            .and_then(|sources| sources.get(index));
+        remove[index] = kind.is_none_or(|kind| {
+            matches!(
+                kind.as_str(),
+                "user.text" | "user.answered_question" | "unknown" | ""
+            )
+        }) && source.is_none_or(|source| {
+            matches!(
+                source.provenance,
+                ContentItemProvenance::User | ContentItemProvenance::Unknown
+            )
+        }) && !is_contextual_user_fragment(part);
+    }
+    if !remove.contains(&true) {
+        return true;
+    }
+    if remove.iter().all(|covered| *covered) {
+        return false;
+    }
+    let parts: Vec<_> = to_annotated_content(item)
+        .expect("matched message")
+        .into_iter()
+        .zip(remove)
+        .filter_map(|(part, remove)| (!remove).then_some(part))
+        .collect();
+    set_annotated_content(item, parts).expect("matched message");
+    true
 }
 
 fn context_failure_class(

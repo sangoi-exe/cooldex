@@ -1,7 +1,10 @@
 use codex_history::PostCompactRecoveryAppliedItem;
 use codex_history::PostCompactRecoveryPayloadKind;
 
+use crate::context::InternalModelContextFragment;
 use crate::context::PostCompactRecoveryContext;
+use crate::context::RecoveryProjection;
+use crate::context::bounded_reminder;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PostCompactRecoveryIdentity {
@@ -42,6 +45,10 @@ pub(crate) enum PostCompactRecoveryRuntimeState {
     #[default]
     Absent,
     Pending(PendingPostCompactRecovery),
+    ReminderOnly {
+        identity: PostCompactRecoveryIdentity,
+        note: InternalModelContextFragment,
+    },
     Blocked(PostCompactRecoveryFailureClass),
 }
 
@@ -70,34 +77,48 @@ impl PostCompactRecoveryRuntimeState {
     pub(crate) fn pending_identity(&self) -> Option<&PostCompactRecoveryIdentity> {
         match self {
             Self::Pending(pending) => Some(&pending.identity),
-            Self::Absent | Self::Blocked(_) => None,
+            Self::Absent | Self::ReminderOnly { .. } | Self::Blocked(_) => None,
         }
     }
 
-    // Merge-safety anchor: pre-compaction synthesis may observe a cached handoff/recovery packet
-    // but must not trigger packet construction, cache population, application, or state mutation.
-    pub(crate) fn pending_packet_snapshot(
+    // Merge-safety anchor: synthesis and prewarm can read a saved note before developer recovery is prepared, without populating the cache or consuming the proof.
+    pub(crate) fn projection_snapshot(
         &self,
     ) -> Result<
-        Option<(PostCompactRecoveryIdentity, PostCompactRecoveryContext)>,
+        Option<(PostCompactRecoveryIdentity, RecoveryProjection)>,
         PostCompactRecoveryFailureClass,
     > {
         match self {
             Self::Absent => Ok(None),
             Self::Blocked(failure) => Err(*failure),
-            Self::Pending(pending) => Ok(match &pending.content {
-                PendingPostCompactRecoveryContent::Unprepared { .. } => None,
-                PendingPostCompactRecoveryContent::Prepared(packet) => {
-                    Some((pending.identity.clone(), packet.clone()))
-                }
-            }),
+            Self::ReminderOnly { identity, note } => Ok(Some((
+                identity.clone(),
+                RecoveryProjection::Reminder(note.clone()),
+            ))),
+            Self::Pending(pending) => {
+                let projection = match &pending.content {
+                    PendingPostCompactRecoveryContent::Unprepared { handoff_text: None } => {
+                        return Ok(None);
+                    }
+                    PendingPostCompactRecoveryContent::Unprepared {
+                        handoff_text: Some(text),
+                    } => RecoveryProjection::Reminder(
+                        bounded_reminder(text)
+                            .map_err(|_| PostCompactRecoveryFailureClass::PacketCap)?,
+                    ),
+                    PendingPostCompactRecoveryContent::Prepared(packet) => {
+                        RecoveryProjection::Pending(packet.clone())
+                    }
+                };
+                Ok(Some((pending.identity.clone(), projection)))
+            }
         }
     }
 
     pub(crate) fn blocked_failure(&self) -> Option<PostCompactRecoveryFailureClass> {
         match self {
             Self::Blocked(failure) => Some(*failure),
-            Self::Absent | Self::Pending(_) => None,
+            Self::Absent | Self::ReminderOnly { .. } | Self::Pending(_) => None,
         }
     }
 
@@ -111,7 +132,7 @@ impl PostCompactRecoveryRuntimeState {
         PostCompactRecoveryFailureClass,
     > {
         match self {
-            Self::Absent => Ok(None),
+            Self::Absent | Self::ReminderOnly { .. } => Ok(None),
             Self::Blocked(failure) => Err(*failure),
             Self::Pending(pending) => Ok(Some((pending.identity.clone(), pending.content.clone()))),
         }
@@ -134,7 +155,7 @@ impl PostCompactRecoveryRuntimeState {
                     Ok(())
                 }
             },
-            Self::Absent | Self::Pending(_) => {
+            Self::Absent | Self::ReminderOnly { .. } | Self::Pending(_) => {
                 Err(PostCompactRecoveryFailureClass::BoundaryMismatch)
             }
         }
@@ -171,7 +192,7 @@ impl PostCompactRecoveryRuntimeState {
                     payload_kind,
                 })
             }
-            Self::Absent | Self::Pending(_) => {
+            Self::Absent | Self::ReminderOnly { .. } | Self::Pending(_) => {
                 Err(PostCompactRecoveryFailureClass::BoundaryMismatch)
             }
         }
@@ -190,7 +211,16 @@ impl PostCompactRecoveryRuntimeState {
         {
             return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
         }
-        *self = Self::Absent;
+        let PendingPostCompactRecoveryContent::Prepared(packet) = &pending.content else {
+            return Err(PostCompactRecoveryFailureClass::BoundaryMismatch);
+        };
+        *self = match packet.handoff() {
+            Some(note) => Self::ReminderOnly {
+                identity: pending.identity.clone(),
+                note: note.clone(),
+            },
+            None => Self::Absent,
+        };
         Ok(())
     }
 

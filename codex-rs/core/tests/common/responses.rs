@@ -82,6 +82,27 @@ impl ResponseMock {
     }
 }
 
+pub const CONTINUATION_NOTE_PREFIX: &str = r#"<codex_internal_context source="continuation_note">"#;
+
+/// Locate the only continuation note in a full prompt and verify its wire role and payload.
+pub fn continuation_note_index(input: &[Value], expected: &str) -> usize {
+    let mut notes = input.iter().enumerate().filter(|(_, item)| {
+        item["content"][0]["text"]
+            .as_str()
+            .is_some_and(|text| text.starts_with(CONTINUATION_NOTE_PREFIX))
+    });
+    let (index, note) = notes.next().expect("continuation note");
+    assert!(notes.next().is_none(), "duplicate continuation note");
+    assert_eq!(note["role"], "user");
+    assert_eq!(note["content"][0]["type"], "input_text");
+    let text = note["content"][0]["text"].as_str().expect("note text");
+    assert!(
+        text.contains(expected),
+        "unexpected continuation note: {text}"
+    );
+    index
+}
+
 #[derive(Debug, Clone, Copy)]
 struct PreCompactHandoffRequest;
 
@@ -278,17 +299,22 @@ impl ResponsesRequest {
         self.body_json().to_string().contains(&json_fragment)
     }
 
-    // Merge-safety anchor: history-drop assertions exclude the transient post-compact handoff.
-    /// Returns true if any message text outside a post-compact handoff block
-    /// contains the provided substring.
+    // Merge-safety anchor: history-drop assertions distinguish the automatic note from historical messages.
+    /// Returns true if any message text outside the user-role continuation note contains the substring.
     pub fn body_contains_message_text_outside_handoff(&self, text: &str) -> bool {
-        self.inputs_of_type("message")
-            .into_iter()
-            .filter_map(|item| item.get("content").and_then(Value::as_array).cloned())
-            .flatten()
-            .filter_map(|span| span.get("text").and_then(Value::as_str).map(str::to_owned))
-            .filter(|message_text| !message_text.starts_with("<post_compact_handoff>"))
-            .any(|message_text| message_text.contains(text))
+        self.inputs_of_type("message").into_iter().any(|item| {
+            item["content"].as_array().is_some_and(|content| {
+                content.iter().any(|span| {
+                    let Some(message_text) = span["text"].as_str() else {
+                        return false;
+                    };
+                    let is_note = item["role"] == "user"
+                        && span["type"] == "input_text"
+                        && message_text.starts_with(CONTINUATION_NOTE_PREFIX);
+                    !is_note && message_text.contains(text)
+                })
+            })
+        })
     }
 
     pub fn tool_by_name(&self, namespace: &str, tool_name: &str) -> Option<Value> {
@@ -1311,7 +1337,7 @@ pub fn sse_response(body: String) -> ResponseTemplate {
         .set_body_raw(body, "text/event-stream")
 }
 
-const DEFAULT_PRE_COMPACT_HANDOFF: &str = "resume from the compacted state";
+pub const DEFAULT_PRE_COMPACT_HANDOFF: &str = "resume from the compacted state";
 
 // Merge-safety anchor: ordinary response mocks keep hidden handoff synthesis off their ordered
 // response sequences so compaction tests can opt into exact handoff evidence independently.

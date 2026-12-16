@@ -3,6 +3,7 @@ use codex_history::HandoffPreparation;
 use codex_history::RolloutItem;
 use uuid::Uuid;
 
+use crate::context::bounded_reminder;
 use crate::state::PostCompactRecoveryFailureClass;
 use crate::state::PostCompactRecoveryIdentity;
 use crate::state::PostCompactRecoveryRuntimeState;
@@ -83,12 +84,12 @@ pub(super) fn reconstruct_post_compact_recovery(
             _ => None,
         })
         .collect::<Vec<_>>();
+    let handoff_text = compacted
+        .post_compact_recovery
+        .as_ref()
+        .and_then(|marker| marker.handoff_text.as_deref());
     if applications.is_empty() {
-        let handoff_text = compacted
-            .post_compact_recovery
-            .as_ref()
-            .and_then(|marker| marker.handoff_text.clone());
-        return PostCompactRecoveryRuntimeState::pending(identity, handoff_text);
+        return PostCompactRecoveryRuntimeState::pending(identity, handoff_text.map(str::to_owned));
     }
     for (applied, containing_turn_id) in applications {
         if applied.compaction_window_id.is_empty()
@@ -109,7 +110,15 @@ pub(super) fn reconstruct_post_compact_recovery(
             );
         }
     }
-    PostCompactRecoveryRuntimeState::Absent
+    let Some(text) = handoff_text else {
+        return PostCompactRecoveryRuntimeState::Absent;
+    };
+    match bounded_reminder(text) {
+        Ok(note) => PostCompactRecoveryRuntimeState::ReminderOnly { identity, note },
+        Err(_) => {
+            PostCompactRecoveryRuntimeState::Blocked(PostCompactRecoveryFailureClass::PacketCap)
+        }
+    }
 }
 
 fn identity_from_compaction(

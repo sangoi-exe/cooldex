@@ -6933,10 +6933,13 @@ async fn compaction_persists_resume_metadata_and_companion_records(prefix_instal
         assert_eq!(identity.boundary_item_id, boundary_id);
         let (packet_identity, packet) = state
             .post_compact_recovery
-            .pending_packet_snapshot()
+            .projection_snapshot()
             .expect("recovery packet is not blocked")
             .expect("prepared handoff installs a recovery packet");
         assert_eq!(&packet_identity, identity);
+        let RecoveryProjection::Pending(packet) = packet else {
+            panic!("installed recovery must still require application");
+        };
         assert_eq!(
             packet,
             crate::context::PostCompactRecoveryContext::new(
@@ -13621,12 +13624,46 @@ async fn only_ephemeral_turns_consume_inherited_recovery_without_a_writer() {
             .await;
         if ephemeral {
             result.expect("an ephemeral turn consumes its own copy");
+            let mut checkpoint =
+                ContextualUserFragment::into(crate::context::CompactionSummary::new("summary"));
+            checkpoint.set_id(Some(ResponseItemId::from_server(
+                identity.boundary_item_id.clone(),
+            )));
+            let mut input = vec![user_message("old question"), checkpoint.clone()];
             assert_eq!(
                 session
-                    .prepare_post_compact_recovery(&turn_context, &mut Vec::new())
+                    .prepare_post_compact_recovery(&turn_context, &mut input)
                     .await
                     .unwrap(),
                 None
+            );
+            assert_eq!(input.len(), 2);
+            assert_eq!(input[0], checkpoint);
+            assert!(
+                matches!(&input[1], ResponseItem::Message { role, content, .. }
+                if role == "user" && matches!(content.as_slice(), [ContentItem::InputText { text }] if text.contains("inherited handoff")))
+            );
+
+            let (window_number, window_ids) = session.prepare_auto_compact_window().await;
+            session
+                .replace_compacted_history(
+                    vec![user_message("next window").into()],
+                    turn_context.to_turn_context_item(),
+                    WorldStateSnapshot::default(),
+                    CompactedHistoryMetadata {
+                        message: "summary".to_string(),
+                        window_number,
+                        window_ids,
+                        compaction_response_id: None,
+                        compaction_model_hash: None,
+                        reviewer_compaction_hash: None,
+                    },
+                )
+                .await
+                .expect("install writerless window");
+            assert_eq!(
+                session.state.lock().await.post_compact_recovery,
+                PostCompactRecoveryRuntimeState::Absent
             );
         } else {
             let error = result.expect_err("a persistent turn requires a writer");

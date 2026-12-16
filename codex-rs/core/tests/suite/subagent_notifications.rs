@@ -47,9 +47,11 @@ use codex_thread_store::LocalThreadStore;
 use codex_thread_store::LocalThreadStoreConfig;
 use codex_thread_store::ThreadStoreError;
 use core_test_support::hooks::trust_discovered_hooks;
+use core_test_support::responses::DEFAULT_PRE_COMPACT_HANDOFF;
 use core_test_support::responses::ResponsesRequest;
 use core_test_support::responses::assert_parent_turn;
 use core_test_support::responses::assert_root_turn;
+use core_test_support::responses::continuation_note_index;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
@@ -1652,13 +1654,10 @@ async fn grandchild_full_fork_preserves_context_baseline(
             .expect("first post-compact request")
             .input();
         assert!(recovered.next().is_none());
-        let [handoff, recovery] = recovered_input.last_chunk().expect("recovery carriers");
-        assert_eq!(handoff["role"], "assistant");
-        assert_eq!(handoff["content"][0]["type"], "output_text");
-        assert_eq!(
-            handoff["content"][0]["text"],
-            "<post_compact_handoff>\nresume from the compacted state\n</post_compact_handoff>"
-        );
+        let note_index = continuation_note_index(&recovered_input, DEFAULT_PRE_COMPACT_HANDOFF);
+        assert_eq!(note_index + 1, recovered_input.len());
+        let note_text = &recovered_input[note_index]["content"][0]["text"];
+        let recovery = &recovered_input[note_index - 1];
         assert_eq!(recovery["role"], "developer");
         assert_eq!(recovery["content"][0]["type"], "input_text");
         assert!(
@@ -1668,7 +1667,10 @@ async fn grandchild_full_fork_preserves_context_baseline(
                 .starts_with("<post_compact_recovery>")
         );
         for request in &descendant_requests {
-            assert!(!request.body_contains_text("<post_compact_handoff>"));
+            let input = request.input();
+            let index = continuation_note_index(&input, DEFAULT_PRE_COMPACT_HANDOFF);
+            assert_eq!(&input[index]["content"][0]["text"], note_text);
+            assert!(!request.body_contains_text(ROOT_PROMPT));
             assert!(!request.body_contains_text("<post_compact_recovery>"));
         }
         let calls = child_input

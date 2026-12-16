@@ -36,6 +36,7 @@ use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::responses::ResponsesRequest;
+use core_test_support::responses::continuation_note_index;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
@@ -1199,7 +1200,7 @@ async fn get_context_remaining_returns_unknown_when_threshold_is_unbounded() -> 
     Ok(())
 }
 
-// Merge-safety anchor: token-budget rollover drops old history but refreshes project guidance independently of the transient handoff.
+// Merge-safety anchor: token-budget rollover drops old history but refreshes project guidance independently of the window note.
 #[test_case(false; "token_budget_only")]
 #[test_case(true; "with_client_developer_retention")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1342,14 +1343,7 @@ async fn token_budget_context_uses_new_window_after_compaction(
         "token-budget handoff should receive admitted history before compaction"
     );
     let post_compact_input = requests[1].input();
-    let handoff_index = post_compact_input
-        .iter()
-        .position(|item| {
-            item.get("role").and_then(Value::as_str) == Some("assistant")
-                && item.to_string().contains("<post_compact_handoff>")
-                && item.to_string().contains("TOKEN_BUDGET_HANDOFF")
-        })
-        .expect("token-budget follow-up handoff");
+    let handoff_index = continuation_note_index(&post_compact_input, "TOKEN_BUDGET_HANDOFF");
     let recovery_index = post_compact_input
         .iter()
         .position(|item| {
@@ -1357,7 +1351,7 @@ async fn token_budget_context_uses_new_window_after_compaction(
                 && item.to_string().contains("<post_compact_recovery>")
         })
         .expect("token-budget follow-up recovery boundary");
-    assert!(handoff_index < recovery_index);
+    assert_eq!(handoff_index, recovery_index + 1);
 
     Ok(())
 }

@@ -101,7 +101,7 @@ fn matching_durable_application_clears_pending_state() {
 }
 
 #[test]
-fn pending_packet_snapshot_clones_only_an_already_cached_packet() {
+fn projection_snapshot_reads_saved_note_without_preparing_the_developer_packet() {
     // Merge-safety anchor: snapshot reads must not materialize recovery from recall or mutate the
     // pending state while a later compaction prepares its own prompt source.
     let identity = identity();
@@ -111,9 +111,12 @@ fn pending_packet_snapshot_clones_only_an_already_cached_packet() {
 
     assert_eq!(
         state
-            .pending_packet_snapshot()
+            .projection_snapshot()
             .expect("pending state should be readable"),
-        None
+        Some((
+            identity.clone(),
+            RecoveryProjection::Reminder(bounded_reminder(text).unwrap())
+        ))
     );
     assert_eq!(
         state.pending_content().expect("pending note"),
@@ -137,10 +140,11 @@ fn pending_packet_snapshot_clones_only_an_already_cached_packet() {
         .expect("cache packet");
 
     assert_eq!(
-        state
-            .pending_packet_snapshot()
-            .expect("cached packet snapshot"),
-        Some((identity.clone(), packet.clone()))
+        state.projection_snapshot().expect("cached packet snapshot"),
+        Some((
+            identity.clone(),
+            RecoveryProjection::Pending(packet.clone())
+        ))
     );
     assert_eq!(
         state.pending_content().expect("prepared packet"),
@@ -167,9 +171,12 @@ fn pending_with_packet_publishes_one_immutable_handoff_recovery_packet() {
     assert_eq!(state.pending_identity(), Some(&identity));
     assert_eq!(
         state
-            .pending_packet_snapshot()
+            .projection_snapshot()
             .expect("prepared packet should be readable without mutation"),
-        Some((identity.clone(), packet.clone()))
+        Some((
+            identity.clone(),
+            RecoveryProjection::Pending(packet.clone())
+        ))
     );
     assert_eq!(
         state.pending_content().expect("prepared packet"),

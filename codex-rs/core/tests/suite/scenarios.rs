@@ -86,6 +86,7 @@ use codex_utils_path_uri::PathUri;
 use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::context_snapshot::SnapshotEntry;
+use core_test_support::responses::continuation_note_index;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
@@ -4019,6 +4020,7 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         );
     }
     let handoff_input = handoff["input"].to_string();
+    assert!(handoff_input.contains("Draft the launch notes."));
     assert!(handoff_input.contains("I will check who is available."));
     assert!(
         handoff_input.contains(if matches!(suffix, LiveSuffix::User) {
@@ -4034,10 +4036,12 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
                 .expect("re-compaction handoff metadata"),
         )?;
         assert_eq!(metadata["request_kind"], "pre_compact_handoff");
-        assert!(
-            requests[4]["input"]
-                .to_string()
-                .contains("ASYNC_LAUNCH_CHECKPOINT")
+        let synthesis = &requests[4]["input"];
+        assert!(synthesis.to_string().contains("ASYNC_LAUNCH_CHECKPOINT"));
+        assert!(!synthesis.to_string().contains("Draft the launch notes."));
+        continuation_note_index(
+            synthesis.as_array().expect("second synthesis"),
+            "Continue the live launch-notes work.",
         );
         let continuation = requests[6]["input"].as_array().expect("continuation input");
         assert!(
@@ -4150,6 +4154,23 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
             .window_id
             .as_deref(),
     );
+    let continuation = requests.last().expect("continuation")["input"]
+        .as_array()
+        .expect("continuation input");
+    let note = continuation_note_index(continuation, "Continue the live launch-notes work.");
+    assert_eq!(continuation[note - 1]["role"], "developer");
+    assert!(
+        continuation[note - 1]
+            .to_string()
+            .contains("<post_compact_recovery>")
+    );
+    assert_eq!(continuation[note - 2]["type"], "compaction");
+    assert!(
+        !continuation
+            .iter()
+            .any(|item| item.to_string().contains("Draft the launch notes."))
+    );
+    // The over-budget case sends the unfiltered adopted history to a second provider compaction.
     let input = requests[if over_budget { 5 } else { 4 }]["input"]
         .as_array()
         .expect("request input");
@@ -4164,12 +4185,20 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
         positions[0]
     };
     let initial = position(INITIAL_INSTRUCTIONS);
-    let draft = position("Draft the launch notes.");
     let compaction = position("ASYNC_LAUNCH_CHECKPOINT");
     let updated = position(UPDATED_INSTRUCTIONS);
+    if over_budget {
+        assert!(position("Draft the launch notes.") < compaction);
+        assert!(!input.iter().any(|item| {
+            item.to_string()
+                .contains("Continue the live launch-notes work.")
+        }));
+    } else {
+        assert!(compaction < note && note < updated);
+    }
     if matches!(suffix, LiveSuffix::User) {
         let user = position("Check who can finish the notes.");
-        assert!(draft < compaction && compaction < initial && initial < updated && updated < user);
+        assert!(compaction < initial && initial < updated && updated < user);
         let entries = requests.iter().map(SnapshotEntry::body).collect::<Vec<_>>();
         insta::assert_snapshot!(
             "astra_async_compaction_with_live_suffix",
@@ -4185,13 +4214,9 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
             suffix,
             LiveSuffix::RetainedTool | LiveSuffix::OverBudgetRetainedTool
         ) {
-            assert!(
-                draft < compaction && compaction < initial && initial < updated && updated < tool
-            );
+            assert!(compaction < initial && initial < updated && updated < tool);
         } else {
-            assert!(
-                initial < draft && draft < compaction && compaction < updated && updated < tool
-            );
+            assert!(initial < compaction && compaction < updated && updated < tool);
         }
         let assistant = position("I will check who is available.");
         let call = input

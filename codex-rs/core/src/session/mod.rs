@@ -37,8 +37,8 @@ use crate::context::ManagedDeveloperInstructions;
 use crate::context::ModelSwitchInstructions;
 use crate::context::MultiAgentRoleInstructions;
 use crate::context::NetworkRuleSaved;
-use crate::context::PostCompactRecoveryContext;
 use crate::context::RecommendedPluginsInstructions;
+use crate::context::RecoveryProjection;
 use crate::context::world_state::AgentsMdState;
 use crate::context::world_state::Placement;
 use crate::context::world_state::WorldState;
@@ -1339,7 +1339,7 @@ async fn thread_title_from_thread_store(
 pub(crate) fn pre_compact_handoff_input_snapshot_from_parts(
     mut input: Vec<ResponseItem>,
     base_instructions: BaseInstructions,
-    recovery_packet: Option<(PostCompactRecoveryIdentity, PostCompactRecoveryContext)>,
+    recovery_packet: Option<(PostCompactRecoveryIdentity, RecoveryProjection)>,
 ) -> Result<PreCompactHandoffInputSnapshot, PostCompactRecoveryFailureClass> {
     if let Some((identity, packet)) = recovery_packet {
         post_compact_recovery::insert_post_compact_recovery_packet(&mut input, &identity, packet)?;
@@ -1713,7 +1713,7 @@ impl Session {
     }
 
     // Merge-safety anchor: a pre-compaction handoff snapshots live prompt source atomically and
-    // may overlay only an already-cached recovery packet without recall loading or state mutation.
+    // overlays the current reminder and any cached directive without recall loading or state mutation.
     pub(crate) async fn snapshot_pre_compact_handoff_input(
         &self,
         model_info: &ModelInfo,
@@ -1726,12 +1726,13 @@ impl Session {
             };
             let config = &state.session_configuration.original_config_do_not_use;
             let base_instructions = render_prompt_base_instructions(config, instructions);
-            let recovery_packet = state
-                .post_compact_recovery
-                .pending_packet_snapshot()
-                .map_err(|failure| {
-                    CodexErr::Fatal(format!("post-compact recovery is blocked: {failure}"))
-                })?;
+            let recovery_packet =
+                state
+                    .post_compact_recovery
+                    .projection_snapshot()
+                    .map_err(|failure| {
+                        CodexErr::Fatal(format!("post-compact recovery is blocked: {failure}"))
+                    })?;
             (state.clone_history(), base_instructions, recovery_packet)
         };
         let input = history

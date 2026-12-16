@@ -49,7 +49,10 @@ use codex_thread_store::ThreadStoreFuture;
 use codex_thread_store::UpdateThreadMetadataParams;
 use core_test_support::fs_wait;
 use core_test_support::hooks::trust_discovered_hooks;
+use core_test_support::responses::CONTINUATION_NOTE_PREFIX;
+use core_test_support::responses::DEFAULT_PRE_COMPACT_HANDOFF;
 use core_test_support::responses::ResponsesRequest;
+use core_test_support::responses::continuation_note_index;
 use core_test_support::responses::ev_assistant_message;
 use core_test_support::responses::ev_completed;
 use core_test_support::responses::ev_completed_with_tokens;
@@ -87,7 +90,7 @@ const AFTER_RECOVERY_USER: &str = "start a genuinely new turn";
 const STEER_DURING_STOP: &str = "steer while the stop hook is waiting";
 const CUSTOM_RECOVERY_INSTRUCTIONS: &str = "Use the configured post-compact recovery instructions.";
 
-type RecoveryFragment = (usize, (String, String));
+type RecoveryFragment = (usize, String);
 
 fn user_turn(text: &str) -> codex_protocol::turn_input::TurnInputRequest {
     codex_protocol::turn_input::TurnInputRequest::user_input(vec![UserInput::Text {
@@ -112,91 +115,52 @@ fn read_rollout_items(path: &Path) -> Vec<RolloutItem> {
         .collect()
 }
 
-fn matching_recovery_fragments(
-    request: &ResponsesRequest,
-    expected_role: &str,
-    expected_content_type: &str,
-    marker: &str,
-) -> Vec<RecoveryFragment> {
-    request
-        .input()
-        .into_iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            let id = item.get("id").and_then(serde_json::Value::as_str)?;
-            let content = item
-                .get("content")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|content| content.first())?;
-            let text = content.get("text").and_then(serde_json::Value::as_str)?;
-            (item.get("role").and_then(serde_json::Value::as_str) == Some(expected_role)
-                && content.get("type").and_then(serde_json::Value::as_str)
-                    == Some(expected_content_type)
-                && text.starts_with(marker))
-            .then(|| (index, (id.to_string(), text.to_string())))
-        })
-        .collect()
-}
-
-fn recovery_fragment(
-    request: &ResponsesRequest,
-    expected_role: &str,
-    expected_content_type: &str,
-    marker: &str,
-) -> RecoveryFragment {
-    let matches =
-        matching_recovery_fragments(request, expected_role, expected_content_type, marker);
-    assert_eq!(
-        matches.len(),
-        1,
-        "request should contain exactly one {expected_role}/{expected_content_type} item starting with {marker}"
-    );
-    matches.into_iter().next().expect("one recovery fragment")
-}
-
-fn recovery_fragments(request: &ResponsesRequest) -> (RecoveryFragment, Option<RecoveryFragment>) {
-    let mut handoff = matching_recovery_fragments(
-        request,
-        "assistant",
-        "output_text",
-        "<post_compact_handoff>",
-    );
-    let handoff_carrier_count = request
-        .input()
-        .iter()
-        .filter(|item| {
-            item.get("content")
-                .and_then(serde_json::Value::as_array)
-                .and_then(|content| content.first())
-                .and_then(|content| content.get("text"))
-                .and_then(serde_json::Value::as_str)
-                .is_some_and(|text| text.starts_with("<post_compact_handoff>"))
-        })
-        .count();
-    assert_eq!(
-        handoff.len(),
-        handoff_carrier_count,
-        "every post-compact handoff carrier must use assistant/output_text"
-    );
-    assert!(
-        handoff.len() <= 1,
-        "request should contain at most one post-compact handoff item"
-    );
+fn recovery_fragment(request: &ResponsesRequest, marker: &str, role: &str) -> RecoveryFragment {
+    let input = request.input();
+    let mut matches = input.iter().enumerate().filter(|(_, item)| {
+        item.pointer("/content/0/text")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|text| text.starts_with(marker))
+    });
+    let (index, item) = matches.next().expect("missing recovery fragment");
+    assert!(matches.next().is_none(), "duplicate {marker}");
+    assert!(item["id"].is_string());
+    assert_eq!(item["role"], role);
+    assert_eq!(item["content"][0]["type"], "input_text");
     (
-        recovery_fragment(
-            request,
-            "developer",
-            "input_text",
-            "<post_compact_recovery>",
-        ),
-        handoff.pop(),
+        index,
+        item["content"][0]["text"].as_str().unwrap().to_owned(),
     )
 }
 
-fn assert_no_recovery_fragments(request: &ResponsesRequest) {
-    let serialized = serde_json::to_string(&request.input()).expect("serialize request input");
-    assert!(!serialized.contains("<post_compact_recovery>"));
-    assert!(!serialized.contains("<post_compact_handoff>"));
+fn continuation_note(request: &ResponsesRequest) -> RecoveryFragment {
+    let note = recovery_fragment(request, CONTINUATION_NOTE_PREFIX, "user");
+    let input = request.input();
+    let metadata = &input[note.0]["internal_chat_message_metadata_passthrough"];
+    assert_eq!(
+        metadata["content_item_kinds"],
+        json!(["continuation_note.internal_context"])
+    );
+    assert_eq!(
+        metadata["content_item_metadata"][0]["provenance"],
+        json!({"type": "harness", "hook": false})
+    );
+    assert!(!request.body_contains_text("<post_compact_handoff>"));
+    note
+}
+
+fn recovery_fragments(request: &ResponsesRequest) -> (RecoveryFragment, RecoveryFragment) {
+    let recovery = recovery_fragment(request, "<post_compact_recovery>", "developer");
+    let note = continuation_note(request);
+    assert_eq!(note.0, recovery.0 + 1);
+    (recovery, note)
+}
+
+fn assert_applied_note(request: &ResponsesRequest, expected: &str) -> usize {
+    assert!(!request.body_contains_text("<post_compact_recovery>"));
+    let (index, text) = continuation_note(request);
+    assert_eq!(text, expected);
+    index
 }
 
 fn assert_pending_marker_without_application(items: &[RolloutItem]) {
@@ -555,8 +519,12 @@ async fn full_history_child_inherits_same_turn_token_budget_recovery_application
     wait_for_successful_turn_complete(&child).await;
 
     let requests = responses.requests();
-    let _ = recovery_fragments(&requests[1]);
-    assert_no_recovery_fragments(&requests[2]);
+    let (_, (_, note)) = recovery_fragments(&requests[1]);
+    assert_applied_note(&requests[2], &note);
+    assert_eq!(
+        requests[2].function_call_output_text("recovered"),
+        Some("Plan updated".to_string())
+    );
     let child_request = requests
         .iter()
         .find(|request| request.header("thread-id") == Some(child_id.to_string()))
@@ -573,7 +541,7 @@ async fn full_history_child_inherits_same_turn_token_budget_recovery_application
             Some("collab_spawn")
         );
     }
-    assert_no_recovery_fragments(child_request);
+    assert_applied_note(child_request, &note);
     Ok(())
 }
 
@@ -980,8 +948,8 @@ async fn post_compact_recovery_completion_before_blocking_tool_interrupt_remains
 
     let requests = requests.requests();
     assert_eq!(requests.len(), 4);
-    let _ = recovery_fragments(&requests[2]);
-    assert_no_recovery_fragments(&requests[3]);
+    let (_, (_, note)) = recovery_fragments(&requests[2]);
+    assert_applied_note(&requests[3], &note);
     Ok(())
 }
 
@@ -1353,12 +1321,17 @@ else:
     assert_eq!(requests.len(), 7);
     let ((failed_recovery_index, failed_recovery), failed_handoff) =
         recovery_fragments(&requests[2]);
-    let ((retry_recovery_index, retry_recovery), retry_handoff) = recovery_fragments(&requests[3]);
-    assert_eq!(failed_recovery, retry_recovery);
-    assert!(failed_recovery.1.contains(CUSTOM_RECOVERY_INSTRUCTIONS));
-    assert_eq!(failed_handoff, retry_handoff);
+    let ((retry_recovery_index, _), retry_handoff) = recovery_fragments(&requests[3]);
+    let failed_input = requests[2].input();
+    let retry_input = requests[3].input();
+    assert_eq!(
+        &failed_input[failed_recovery_index..=failed_handoff.0],
+        &retry_input[retry_recovery_index..=retry_handoff.0]
+    );
+    assert!(failed_recovery.contains(CUSTOM_RECOVERY_INSTRUCTIONS));
     for request in [&requests[4], &requests[5], &requests[6]] {
-        assert_no_recovery_fragments(request);
+        assert_applied_note(request, &retry_handoff.1);
+        assert!(!request.body_contains_message_text_outside_handoff(FIRST_USER));
     }
 
     let items = read_rollout_items(&rollout_path);
@@ -1368,7 +1341,7 @@ else:
         "the transient recovery packet must never enter persisted rollout items"
     );
     assert!(
-        !persisted_items.contains("<post_compact_handoff>"),
+        !persisted_items.contains("continuation_note.internal_context"),
         "the transient handoff packet must never enter persisted rollout items"
     );
     let compacted = items
@@ -1390,20 +1363,14 @@ else:
     );
     assert_eq!(
         marker.handoff_text.as_deref(),
-        Some("resume from the compacted state")
+        Some(DEFAULT_PRE_COMPACT_HANDOFF)
     );
+    assert!(retry_handoff.1.contains(DEFAULT_PRE_COMPACT_HANDOFF));
     for (request, recovery_index, handoff_index) in [
-        (
-            &requests[2],
-            failed_recovery_index,
-            failed_handoff.as_ref().map(|(index, _)| *index),
-        ),
-        (
-            &requests[3],
-            retry_recovery_index,
-            retry_handoff.as_ref().map(|(index, _)| *index),
-        ),
+        (&requests[2], failed_recovery_index, failed_handoff.0),
+        (&requests[3], retry_recovery_index, retry_handoff.0),
     ] {
+        assert!(!request.body_contains_message_text_outside_handoff(FIRST_USER));
         let input = request.input();
         let boundary_index = input
             .iter()
@@ -1412,12 +1379,7 @@ else:
                     == Some(marker.boundary_item_id.as_str())
             })
             .expect("prompt should retain exact compaction boundary item");
-        if let Some(handoff_index) = handoff_index {
-            assert_eq!(handoff_index, boundary_index + 1);
-            assert_eq!(recovery_index, boundary_index + 2);
-        } else {
-            assert_eq!(recovery_index, boundary_index + 1);
-        }
+        assert_eq!(recovery_index, boundary_index + 1);
         let live_user_index = input
             .iter()
             .position(|item| {
@@ -1432,8 +1394,8 @@ else:
             })
             .expect("genuinely new user input after standalone compact");
         assert!(
-            recovery_index < live_user_index,
-            "the recovery directive must precede genuinely new user input"
+            handoff_index < live_user_index,
+            "the automatic note must precede genuinely new user input"
         );
     }
     assert!(
@@ -1478,7 +1440,7 @@ else:
 async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -> Result<()> {
     skip_if_no_network!(Ok(()));
     const NOTE: &str = "  Pending note\nliteral <tag> & more\n  last line  ";
-    const ESCAPED_CARRIER: &str = "<post_compact_handoff>\n  Pending note\nliteral \\u003ctag\\u003e \\u0026 more\n  last line  \n</post_compact_handoff>";
+    const ESCAPED_NOTE: &str = "\n  Pending note\nliteral \\u003ctag\\u003e \\u0026 more\n  last line  \n</codex_internal_context>";
     const OLD_INSTRUCTIONS: &str = "Instructions before checkpoint.";
     const CURRENT_INSTRUCTIONS: &str = "Current recovery instructions after restart.";
     let server = start_mock_server().await;
@@ -1580,9 +1542,9 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
 
     let sent = requests.requests();
     assert_eq!(sent.len(), 3);
-    let ((recovery_index, (_, recovery_text)), handoff) = recovery_fragments(&sent[2]);
-    let (handoff_index, (_, handoff_text)) = handoff.expect("saved handoff carrier");
-    assert_eq!(handoff_text, ESCAPED_CARRIER);
+    let ((recovery_index, recovery_text), (handoff_index, handoff_text)) =
+        recovery_fragments(&sent[2]);
+    assert!(handoff_text.ends_with(ESCAPED_NOTE));
     let recovery_document: serde_json::Value = serde_json::from_str(
         recovery_text
             .strip_prefix("<post_compact_recovery>")
@@ -1609,14 +1571,13 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
                     == Some(LIVE_USER)
         })
         .expect("new user input");
-    assert_eq!(handoff_index, boundary_index + 1);
-    assert_eq!(recovery_index, handoff_index + 1);
-    assert!(recovery_index < user_index);
+    assert_eq!(recovery_index, boundary_index + 1);
+    assert!(handoff_index < user_index);
 
     let items = read_rollout_items(&rollout_path);
     let persisted_items = serde_json::to_string(&items)?;
     assert_eq!(persisted_items.matches("Pending note").count(), 1);
-    assert!(!persisted_items.contains("<post_compact_handoff>"));
+    assert!(!persisted_items.contains("continuation_note.internal_context"));
     assert!(!persisted_items.contains("<post_compact_recovery>"));
     let applications = items
         .iter()
@@ -1649,7 +1610,9 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
     second_resume.codex.shutdown_and_wait().await?;
     let sent = requests.requests();
     assert_eq!(sent.len(), 4);
-    assert_no_recovery_fragments(&sent[3]);
+    assert_applied_note(&sent[3], &handoff_text);
+    assert!(!sent[3].body_contains_message_text_outside_handoff(FIRST_USER));
+    assert!(sent[3].body_contains_message_text_outside_handoff(LIVE_USER));
     assert_eq!(
         read_rollout_items(&rollout_path)
             .iter()
@@ -1665,24 +1628,11 @@ async fn post_compact_recovery_reuses_exact_saved_handoff_after_cold_restart() -
 async fn lite_interrupted_terminal_keeps_pending_handoff_until_genuine_completion() -> Result<()> {
     skip_if_no_network!(Ok(()));
     const NOTE: &str = "note preserved through Lite interrupt";
-    const CARRIER: &str =
-        "<post_compact_handoff>\nnote preserved through Lite interrupt\n</post_compact_handoff>";
 
     fn handoff_carrier(request: &serde_json::Value) -> &str {
-        let carriers = request["input"]
-            .as_array()
-            .expect("request input")
-            .iter()
-            .filter_map(|item| {
-                let text = item.pointer("/content/0/text")?.as_str()?;
-                (item["role"] == "assistant"
-                    && item.pointer("/content/0/type")?.as_str() == Some("output_text")
-                    && text.starts_with("<post_compact_handoff>"))
-                .then_some(text)
-            })
-            .collect::<Vec<_>>();
-        assert_eq!(carriers.len(), 1, "exactly one assistant handoff carrier");
-        carriers[0]
+        let input = request["input"].as_array().expect("request input");
+        let index = continuation_note_index(input, NOTE);
+        input[index]["content"][0]["text"].as_str().unwrap()
     }
 
     let seed_server = start_mock_server().await;
@@ -1804,8 +1754,13 @@ async fn lite_interrupted_terminal_keeps_pending_handoff_until_genuine_completio
         }),
     )
     .await?;
-    let first_request = websocket.wait_for_request(0, 1).await.body_json();
-    assert_eq!(handoff_carrier(&first_request), CARRIER);
+    let initial = websocket.wait_for_request(0, 1).await.body_json();
+    let note = handoff_carrier(&initial);
+    assert!(
+        initial["input"]
+            .to_string()
+            .contains("<post_compact_recovery>")
+    );
     reasoning_gate.wait_until_reached().await?;
     let steer = codex.start_or_steer_turn(user_turn("live steer")).await?;
     assert!(matches!(steer, TurnInputSubmission::Steered { .. }));
@@ -1834,7 +1789,7 @@ async fn lite_interrupted_terminal_keeps_pending_handoff_until_genuine_completio
     })
     .await?;
     assert_ne!(follow_up["previous_response_id"], "resp-interrupted");
-    assert_eq!(handoff_carrier(&follow_up), handoff_carrier(&first_request));
+    assert_eq!(handoff_carrier(&follow_up), note);
     codex.flush_rollout().await?;
     assert_pending_marker_without_application(&read_rollout_items(&rollout_path));
 
@@ -1866,8 +1821,9 @@ async fn lite_interrupted_terminal_keeps_pending_handoff_until_genuine_completio
     assert!(
         !next_request["input"]
             .to_string()
-            .contains("<post_compact_handoff>")
+            .contains("<post_compact_recovery>")
     );
+    assert_eq!(handoff_carrier(&next_request), note);
 
     release_final.send(()).expect("release final completion");
     let mut saw_interrupted_usage = false;
@@ -2011,12 +1967,12 @@ print(json.dumps({{"systemMessage": "stop hook passed"}}))
 
     let requests = requests.requests();
     assert_eq!(requests.len(), 4);
-    let _ = recovery_fragments(&requests[2]);
-    assert_no_recovery_fragments(&requests[3]);
+    let (_, (_, note)) = recovery_fragments(&requests[2]);
+    let note_index = assert_applied_note(&requests[3], &note);
 
     let steer_input = requests[3].input();
     assert!(
-        steer_input.iter().any(|item| {
+        steer_input[note_index + 1..].iter().any(|item| {
             item.get("role").and_then(serde_json::Value::as_str) == Some("user")
                 && item
                     .get("content")

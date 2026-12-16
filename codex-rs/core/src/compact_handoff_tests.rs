@@ -189,7 +189,7 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
         .cache_packet(&identity, packet.clone())
         .expect("cache packet");
     let recovery_packet = state
-        .pending_packet_snapshot()
+        .projection_snapshot()
         .expect("cached recovery packet snapshot");
     let snapshot = pre_compact_handoff_input_snapshot_from_parts(
         input,
@@ -219,10 +219,11 @@ async fn cached_recovery_packet_is_read_only_overlay_at_the_existing_boundary() 
 
     assert_eq!(state.pending_identity(), Some(&identity));
     assert_eq!(
-        state
-            .pending_packet_snapshot()
-            .expect("matching packet read"),
-        Some((identity, packet))
+        state.projection_snapshot().expect("matching packet read"),
+        Some((
+            identity,
+            crate::context::RecoveryProjection::Pending(packet)
+        ))
     );
 }
 
@@ -267,7 +268,7 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
             provenance: None,
         },
         state
-            .pending_packet_snapshot()
+            .projection_snapshot()
             .expect("missing packet must remain a pure read"),
     )
     .expect("missing cached packet must not fail snapshot");
@@ -282,10 +283,77 @@ async fn pending_identity_without_cached_packet_neither_loads_recall_nor_mutates
     assert_eq!(state, state_before);
     assert_eq!(state.pending_identity(), Some(&identity));
     assert_eq!(
-        state
-            .pending_packet_snapshot()
-            .expect("matching packet read"),
+        state.projection_snapshot().expect("matching packet read"),
         None
+    );
+}
+
+#[test]
+fn synthesis_sees_one_reminder_before_the_live_suffix_even_when_cold_or_applied() {
+    let identity = PostCompactRecoveryIdentity {
+        compaction_window_id: "window-id".to_string(),
+        boundary_item_id: "live-steering".to_string(),
+    };
+    let summary =
+        ContextualUserFragment::into(crate::context::CompactionSummary::new("checkpoint"));
+    let steering = message(
+        Some(ResponseItemId::from_server(
+            identity.boundary_item_id.clone(),
+        )),
+        "user",
+        "new direction",
+    );
+    let input = vec![
+        message(None, "user", "answered question"),
+        summary.clone(),
+        steering.clone(),
+    ];
+    let mut state =
+        PostCompactRecoveryRuntimeState::pending(identity.clone(), Some("active work".to_string()));
+    let snapshot = |state: &PostCompactRecoveryRuntimeState| {
+        pre_compact_handoff_input_snapshot_from_parts(
+            input.clone(),
+            BaseInstructions {
+                text: "base".to_string(),
+                provenance: None,
+            },
+            state.projection_snapshot().unwrap(),
+        )
+        .unwrap()
+        .input
+    };
+    let cold = snapshot(&state);
+    assert_eq!(cold.len(), 3);
+    assert_eq!(cold[0], summary);
+    assert!(
+        matches!(&cold[1], ResponseItem::Message { role, content, .. }
+        if role == "user" && matches!(content.as_slice(), [ContentItem::InputText { text }]
+            if text.contains("continuation_note") && text.contains("active work")))
+    );
+    assert_eq!(cold[2], steering);
+    assert_eq!(state.pending_identity(), Some(&identity));
+
+    let packet = PostCompactRecoveryContext::new(
+        &identity.compaction_window_id,
+        &identity.boundary_item_id,
+        "one-shot directive",
+        Some("active work"),
+    )
+    .unwrap();
+    state.cache_packet(&identity, packet).unwrap();
+    let prepared = snapshot(&state);
+    assert_eq!(prepared.len(), 4);
+    assert!(matches!(&prepared[1], ResponseItem::Message { role, .. } if role == "developer"));
+    assert_eq!(&prepared[2..], &cold[1..]);
+    let proof = state
+        .application_for_sampling_success(&identity, "accepted-tool")
+        .unwrap();
+    state.clear_after_application(&proof).unwrap();
+    assert_eq!(snapshot(&state), cold);
+    assert!(
+        state
+            .application_for_sampling_success(&identity, "again")
+            .is_err()
     );
 }
 

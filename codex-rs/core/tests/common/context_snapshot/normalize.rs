@@ -302,15 +302,17 @@ fn known_segment_name(text: &str, source: TextSource<'_>) -> Option<String> {
             (GUARDIAN_PROVENANCE_PREFIX, "GUARDIAN_INSTRUCTIONS"),
             ("", "MODEL_INSTRUCTIONS"),
         ],
-        // Merge-safety anchor: context snapshots render the transient recovery carriers by their
-        // runtime markers and never revive the retired raw-recall carrier label.
+        // Merge-safety anchor: distinguish one-shot recovery from the window's automatic user note.
         TextSource::Message("developer") => &[
             (GUARDIAN_INSTRUCTIONS_PREFIX, "GUARDIAN_INSTRUCTIONS"),
             (GUARDIAN_PROVENANCE_PREFIX, "GUARDIAN_INSTRUCTIONS"),
             ("<post_compact_recovery>", "POST_COMPACT_RECOVERY"),
         ],
-        TextSource::Message("assistant") => &[("<post_compact_handoff>", "POST_COMPACT_HANDOFF")],
         TextSource::Message("user") => &[
+            (
+                crate::responses::CONTINUATION_NOTE_PREFIX,
+                "CONTINUATION_NOTE",
+            ),
             ("# AGENTS.md instructions", "AGENTS_MD"),
             (
                 "You are performing a CONTEXT CHECKPOINT COMPACTION.",

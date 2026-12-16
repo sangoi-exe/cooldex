@@ -1,16 +1,16 @@
 #![cfg(not(target_os = "windows"))]
 
 use codex_core::TurnInputRequest;
-
+use codex_login::CodexAuth;
 use codex_protocol::models::AudioReference;
 use codex_protocol::models::ImageReference;
 use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::Op;
 use codex_protocol::user_input::UserInput;
 use core_test_support::fs_wait;
 use core_test_support::responses;
 use core_test_support::skip_if_no_network;
-use core_test_support::test_codex::TestCodex;
 use core_test_support::test_codex::test_codex;
 use core_test_support::wait_for_event;
 use pretty_assertions::assert_eq;
@@ -30,9 +30,27 @@ async fn notify_receives_user_text_while_the_model_receives_attachments() -> any
 
     let server = start_mock_server().await;
 
-    let sse1 = sse(vec![ev_assistant_message("m1", "Done"), ev_completed("r1")]);
-
-    let response = responses::mount_sse_once(&server, sse1).await;
+    let response = responses::mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![ev_assistant_message("m1", "Done"), ev_completed("r1")]),
+            sse(vec![
+                json!({
+                    "type": "response.output_item.done",
+                    "item": {
+                        "type": "compaction",
+                        "encrypted_content": "NOTIFY_CHECKPOINT",
+                    },
+                }),
+                ev_completed("compact"),
+            ]),
+            sse(vec![
+                ev_assistant_message("m2", "Resumed"),
+                ev_completed("r2"),
+            ]),
+        ],
+    )
+    .await;
 
     let notify_dir = TempDir::new()?;
     // write a script to the notify that touches a file next to it
@@ -50,7 +68,8 @@ mv "${tmp_path}" "${payload_path}""#,
     let notify_file = notify_dir.path().join("notify.txt");
     let notify_script_str = notify_script.to_str().unwrap().to_string();
 
-    let TestCodex { codex, .. } = test_codex()
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
         .with_model_info_override("gpt-5.5", |info| {
             info.input_modalities.push(InputModality::Audio);
         })
@@ -60,7 +79,7 @@ mv "${tmp_path}" "${payload_path}""#,
 
     let image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR4nGP4z8DwHwAFAAH/iZk9HQAAAABJRU5ErkJggg==";
     let audio_url = "data:audio/wav;base64,AAAA";
-    codex
+    test.codex
         .start_or_steer_turn(TurnInputRequest::user_input(vec![
             UserInput::Text {
                 text: "hello world".into(),
@@ -79,7 +98,7 @@ mv "${tmp_path}" "${payload_path}""#,
             },
         ]))
         .await?;
-    wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
+    wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
     let request = response.single_request();
     assert_eq!(request.message_input_image_urls("user"), [image_url]);
     assert_eq!(request.message_input_audio_urls("user"), [audio_url]);
@@ -92,6 +111,29 @@ mv "${tmp_path}" "${payload_path}""#,
     assert_eq!(payload["type"], json!("agent-turn-complete"));
     assert_eq!(payload["input-messages"], json!(["hello world"]));
     assert_eq!(payload["last-assistant-message"], json!("Done"));
+
+    tokio::fs::remove_file(&notify_file).await?;
+    test.codex.submit(Op::Compact).await?;
+    wait_for_event(&test.codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
+    test.submit_turn("continue after compaction").await?;
+
+    let requests = response.requests();
+    assert_eq!(requests[1].inputs_of_type("compaction_trigger").len(), 1);
+    let follow_up = &requests[2];
+    assert!(!follow_up.body_contains_text("hello world"));
+    let input = follow_up.input();
+    let note = responses::continuation_note_index(&input, responses::DEFAULT_PRE_COMPACT_HANDOFF);
+    assert!(input[note + 1..].iter().any(|item| {
+        item["role"] == "user" && item["content"][0]["text"] == "continue after compaction"
+    }));
+
+    fs_wait::wait_for_path_exists(&notify_file, Duration::from_secs(5)).await?;
+    let payload: Value = serde_json::from_slice(&tokio::fs::read(&notify_file).await?)?;
+    assert_eq!(
+        payload["input-messages"],
+        json!(["hello world", "continue after compaction"])
+    );
+    assert_eq!(payload["last-assistant-message"], json!("Resumed"));
 
     Ok(())
 }

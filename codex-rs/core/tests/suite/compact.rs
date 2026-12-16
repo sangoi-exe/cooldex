@@ -54,6 +54,9 @@ use core_test_support::context_snapshot;
 use core_test_support::context_snapshot::ContextSnapshotOptions;
 use core_test_support::hooks::trust_discovered_hooks;
 use core_test_support::responses;
+use core_test_support::responses::CONTINUATION_NOTE_PREFIX;
+use core_test_support::responses::DEFAULT_PRE_COMPACT_HANDOFF;
+use core_test_support::responses::continuation_note_index;
 use core_test_support::responses::ev_reasoning_item;
 use core_test_support::responses::mount_models_once;
 use core_test_support::responses::strip_response_item_ids_from_json;
@@ -93,7 +96,7 @@ use test_case::test_case;
 use wiremock::MockServer;
 
 // Merge-safety anchor: local compaction coverage distinguishes the hidden operation-local
-// handoff request from provider compaction and verifies the assistant/developer recovery order.
+// handoff request from provider compaction and verifies developer recovery before the window note.
 // --- Test helpers -----------------------------------------------------------
 
 pub(super) const FIRST_REPLY: &str = "FIRST_REPLY";
@@ -241,6 +244,26 @@ fn response_item_text_starts_with(item: &Value, marker: &str) -> bool {
         .flatten()
         .filter_map(|content| content.get("text").and_then(Value::as_str))
         .any(|text| text.starts_with(marker))
+}
+
+fn assert_resumed_window(post_compact: &[Value], resumed: &[Value]) {
+    let note = continuation_note_index(post_compact, DEFAULT_PRE_COMPACT_HANDOFF);
+    assert!(response_item_text_starts_with(
+        &post_compact[note - 1],
+        "<post_compact_recovery>"
+    ));
+    assert_eq!(
+        continuation_note_index(resumed, DEFAULT_PRE_COMPACT_HANDOFF),
+        note - 1
+    );
+    assert!(
+        resumed
+            .iter()
+            .all(|item| !response_item_text_starts_with(item, "<post_compact_recovery>"))
+    );
+    let mut expected = post_compact.to_vec();
+    expected.remove(note - 1);
+    assert!(resumed.starts_with(&expected));
 }
 
 fn json_fragment(text: &str) -> String {
@@ -720,7 +743,7 @@ async fn summarize_context_three_requests_and_instructions(
         "expected summarize trigger, got `{text2}`"
     );
 
-    // Third request must contain the refreshed instructions, compacted user history, and new user message.
+    // Third request must contain refreshed instructions, the summary, the note and fresh input.
     let input3 = body3["input"].as_array().expect("follow-up input array");
 
     assert!(
@@ -750,37 +773,24 @@ async fn summarize_context_three_requests_and_instructions(
         }
     }
 
-    // No previous assistant messages should remain. The runtime injects one
-    // assistant handoff carrier between compacted history and recovery guidance.
-    let assistant_messages = input3
-        .iter()
-        .filter(|item| item.get("role").and_then(|role| role.as_str()) == Some("assistant"))
-        .collect::<Vec<_>>();
-    assert_eq!(
-        assistant_messages.len(),
-        1,
-        "only the post-compact handoff carrier should remain as assistant history"
-    );
-    assert_eq!(
-        assistant_messages[0]["content"][0]["type"], "output_text",
-        "post-compact handoff should use assistant output text"
-    );
-    assert!(
-        assistant_messages[0]["content"][0]["text"]
-            .as_str()
-            .is_some_and(|text| text.starts_with("<post_compact_handoff>")),
-        "assistant history should contain only the post-compact handoff carrier"
-    );
+    assert!(messages.iter().all(|(role, _)| role != "assistant"));
+    continuation_note_index(input3, DEFAULT_PRE_COMPACT_HANDOFF);
     assert!(
         messages
             .iter()
             .any(|(r, t)| r == "user" && t == THIRD_USER_MSG),
         "third request should include the new user message"
     );
-    assert!(
-        input3.contains(&original_user_message),
-        "third request should include the original user message"
-    );
+    for part in original_user_message["content"].as_array().unwrap() {
+        if let Some(text) = part["text"].as_str().filter(|text| !text.is_empty()) {
+            assert!(
+                !requests[2]
+                    .message_input_texts("user")
+                    .iter()
+                    .any(|item| item == text)
+            );
+        }
+    }
     assert!(
         messages
             .iter()
@@ -842,6 +852,10 @@ async fn summarize_context_three_requests_and_instructions(
                     .post_compact_recovery
                     .as_ref()
                     .expect("local compaction recovery marker");
+                assert_eq!(
+                    marker.handoff_text.as_deref(),
+                    Some(DEFAULT_PRE_COMPACT_HANDOFF)
+                );
                 let boundary = ci
                     .replacement_history
                     .as_ref()
@@ -1901,7 +1915,7 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
                 if response_item_text_starts_with(&value, "<post_compact_recovery>") {
                     return None;
                 }
-                if response_item_text_starts_with(&value, "<post_compact_handoff>") {
+                if response_item_text_starts_with(&value, CONTINUATION_NOTE_PREFIX) {
                     return None;
                 }
 
@@ -1922,7 +1936,7 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
     let initial_input = normalize_inputs(input);
     let environment_message = initial_input[0]["content"][0]["text"].as_str().unwrap();
 
-    // test 1: after compaction, we should have one environment message, one user message, and one user message with summary prefix
+    // Sampling sees the summary and note, while provider compaction retains the original request.
     let compaction_indices = [2, 4, 6];
     let expected_summaries = [
         prefixed_first_summary.as_str(),
@@ -1948,38 +1962,8 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
             .iter()
             .position(|item| response_item_text_starts_with(item, expected_summary))
             .expect("request after compaction should include the expected summary");
-        let handoff_indices = input
-            .iter()
-            .enumerate()
-            .filter_map(|(index, item)| {
-                response_item_text_starts_with(item, "<post_compact_handoff>").then_some(index)
-            })
-            .collect::<Vec<_>>();
-        assert!(
-            handoff_indices.len() <= 1,
-            "request after compaction at index {i} should contain at most one handoff carrier"
-        );
-        if let Some(handoff_index) = handoff_indices.first() {
-            assert!(
-                summary_index < *handoff_index && *handoff_index < recovery_indices[0],
-                "request after compaction at index {i} should order history before handoff before recovery"
-            );
-        }
-        assert!(
-            summary_index < recovery_indices[0],
-            "request after compaction at index {i} should place recovery after retained history"
-        );
-        let input = normalize_inputs(input);
-        assert_eq!(input.len(), 3);
-        let environment_message = input[0]["content"][0]["text"].as_str().unwrap();
-        let user_message_received = input[1]["content"][0]["text"].as_str().unwrap();
-        let summary_message = input[2]["content"][0]["text"].as_str().unwrap();
-        assert_eq!(environment_message, environment_message);
-        assert_eq!(user_message_received, user_message);
-        assert_eq!(
-            summary_message, expected_summary,
-            "compaction request at index {i} should include the prefixed summary"
-        );
+        let note_index = continuation_note_index(input, DEFAULT_PRE_COMPACT_HANDOFF);
+        assert!(summary_index < recovery_indices[0] && recovery_indices[0] < note_index);
     }
 
     // test 2: the expected requests inputs should be as follows:
@@ -2079,16 +2063,6 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
       {
         "content": [
           {
-            "text": "create an app",
-            "type": "input_text"
-          }
-        ],
-        "role": "user",
-        "type": "message"
-      },
-      {
-        "content": [
-          {
             "text": prefixed_first_summary.clone(),
             "type": "input_text"
           }
@@ -2170,16 +2144,6 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
         "content": [
           {
             "text": environment_message,
-            "type": "input_text"
-          }
-        ],
-        "role": "user",
-        "type": "message"
-      },
-      {
-        "content": [
-          {
-            "text": "create an app",
             "type": "input_text"
           }
         ],
@@ -2279,16 +2243,6 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
       {
         "content": [
           {
-            "text": "create an app",
-            "type": "input_text"
-          }
-        ],
-        "role": "user",
-        "type": "message"
-      },
-      {
-        "content": [
-          {
             "text": prefixed_third_summary.clone(),
             "type": "input_text"
           }
@@ -2302,6 +2256,14 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
     for (i, request) in requests_payloads.iter().enumerate() {
         let body = request.body_json();
         let input = body.get("input").and_then(|v| v.as_array()).unwrap();
+        if !compaction_indices.contains(&i) {
+            assert!(
+                input
+                    .iter()
+                    .all(|item| !response_item_text_starts_with(item, CONTINUATION_NOTE_PREFIX)),
+                "initial sampling and provider maintenance must not receive the note"
+            );
+        }
         let expected_input = expected_requests_inputs[i].as_array().unwrap();
         assert_eq!(normalize_inputs(input), normalize_inputs(expected_input));
     }
@@ -2376,7 +2338,7 @@ async fn post_turn_compaction_rechecks_review_after_handoff_started(
     assert!(
         handoff
             .to_string()
-            .contains("Prepare a concise, execution-ready prompt-to-self")
+            .contains("Write a concise continuation note")
     );
 
     // The response is still gated: observe the live phase before allowing synthesis to finish.
@@ -2570,7 +2532,10 @@ async fn refreshed_review_denies_handoff_but_preserves_token_budget_recovery() -
     let continuation: Value = serde_json::from_slice(&requests[1])?;
     assert_eq!(continuation["model"], MODEL);
     assert!(continuation.to_string().contains("<post_compact_recovery>"));
-    assert!(!continuation.to_string().contains("<post_compact_handoff>"));
+    assert!(!body_contains_text(
+        &continuation.to_string(),
+        CONTINUATION_NOTE_PREFIX
+    ));
 
     test.codex.shutdown_and_wait().await?;
     let rollout = super::read_rollout(rollout_path)?
@@ -2769,13 +2734,11 @@ async fn auto_compact_runs_after_token_limit_hit() {
         })
         .collect();
     assert!(
-        user_texts.iter().any(|text| text == FIRST_AUTO_MSG),
-        "auto compact follow-up request should include the first user message"
+        !user_texts
+            .iter()
+            .any(|text| text == FIRST_AUTO_MSG || text == SECOND_AUTO_MSG)
     );
-    assert!(
-        user_texts.iter().any(|text| text == SECOND_AUTO_MSG),
-        "auto compact follow-up request should include the second user message"
-    );
+    continuation_note_index(input_follow_up, DEFAULT_PRE_COMPACT_HANDOFF);
     assert!(
         user_texts.iter().any(|text| text == POST_AUTO_USER_MSG),
         "auto compact follow-up request should include the new user message"
@@ -5171,7 +5134,7 @@ async fn manual_compact_non_context_failure_retries_then_emits_task_error() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn manual_compact_twice_preserves_latest_user_messages() {
+async fn manual_compact_twice_replaces_the_window_note() {
     skip_if_no_network!();
 
     let first_user_message = "first manual turn";
@@ -5182,6 +5145,16 @@ async fn manual_compact_twice_preserves_latest_user_messages() {
     let expected_second_summary = summary_with_prefix(second_summary);
 
     let server = start_mock_server().await;
+    let first_note = "FIRST_WINDOW_NOTE";
+    let second_note = "SECOND_WINDOW_NOTE";
+    responses::mount_pre_compact_handoff_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("note1", first_note),
+            ev_completed("note1"),
+        ]),
+    )
+    .await;
 
     let first_turn = sse(vec![
         ev_assistant_message("m1", FIRST_REPLY),
@@ -5248,6 +5221,14 @@ async fn manual_compact_twice_preserves_latest_user_messages() {
         .unwrap();
     wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
 
+    let second_handoff = responses::mount_pre_compact_handoff_once(
+        &server,
+        sse(vec![
+            ev_assistant_message("note2", second_note),
+            ev_completed("note2"),
+        ]),
+    )
+    .await;
     codex.submit(Op::Compact).await.unwrap();
     wait_for_event(&codex, |ev| matches!(ev, EventMsg::TurnComplete(_))).await;
 
@@ -5339,10 +5320,20 @@ async fn manual_compact_twice_preserves_latest_user_messages() {
         next_turn_metadata.get("compaction").is_none(),
         "regular requests after compaction should not be marked as compact requests"
     );
+    assert!(!contains_user_text(&requests[2], first_user_message));
+    continuation_note_index(&requests[2].input(), first_note);
+    let synthesis = second_handoff.single_request();
+    continuation_note_index(&synthesis.input(), first_note);
+    assert!(!contains_user_text(&synthesis, first_user_message));
+    assert!(contains_user_text(&synthesis, second_user_message));
     assert!(
-        contains_user_text(&requests[2], first_user_message),
-        "second turn request should include the compacted user history"
+        !synthesis
+            .body_json()
+            .to_string()
+            .contains("<post_compact_recovery>")
     );
+    assert!(contains_user_text(&requests[3], first_user_message));
+    assert!(!requests[3].body_json().to_string().contains(first_note));
 
     assert!(
         contains_user_text(&requests[3], second_user_message),
@@ -5364,14 +5355,7 @@ async fn manual_compact_twice_preserves_latest_user_messages() {
         "compact requests should consistently include or omit the summarization prompt"
     );
 
-    let native_user_input_texts = |request: &core_test_support::responses::ResponsesRequest| {
-        request
-            .message_input_texts("user")
-            .into_iter()
-            .filter(|text| !text.starts_with("<post_compact_handoff>"))
-            .collect::<Vec<_>>()
-    };
-    let first_request_user_texts = native_user_input_texts(&requests[0]);
+    let first_request_user_texts = requests[0].message_input_texts("user");
     let first_turn_user_index = first_request_user_texts
         .len()
         .checked_sub(1)
@@ -5384,13 +5368,8 @@ async fn manual_compact_twice_preserves_latest_user_messages() {
 
     let final_request = requests.last().expect("final turn request missing");
     let final_request_input = final_request.input();
-    let handoff_indices = final_request_input
-        .iter()
-        .enumerate()
-        .filter_map(|(index, item)| {
-            response_item_text_starts_with(item, "<post_compact_handoff>").then_some(index)
-        })
-        .collect::<Vec<_>>();
+    let note_index = continuation_note_index(&final_request_input, second_note);
+    assert!(!final_request.body_json().to_string().contains(first_note));
     let recovery_indices = final_request_input
         .iter()
         .enumerate()
@@ -5398,11 +5377,6 @@ async fn manual_compact_twice_preserves_latest_user_messages() {
             response_item_text_starts_with(item, "<post_compact_recovery>").then_some(index)
         })
         .collect::<Vec<_>>();
-    assert_eq!(
-        handoff_indices.len(),
-        1,
-        "final request should contain exactly one transient handoff carrier"
-    );
     assert_eq!(
         recovery_indices.len(),
         1,
@@ -5417,13 +5391,13 @@ async fn manual_compact_twice_preserves_latest_user_messages() {
         .position(|item| response_item_text_starts_with(item, final_user_message))
         .expect("final request should include the submitted user message");
     assert!(
-        summary_index < handoff_indices[0]
-            && handoff_indices[0] < recovery_indices[0]
-            && recovery_indices[0] < final_user_index,
-        "final request should order retained history before handoff before recovery before new user input"
+        summary_index < recovery_indices[0]
+            && recovery_indices[0] < note_index
+            && note_index < final_user_index,
+        "expected summary, developer recovery, window note and fresh user input in order"
     );
 
-    let final_request_user_texts = native_user_input_texts(final_request);
+    let final_request_user_texts = final_request.message_input_texts("user");
     assert!(
         !initial_seeded_user_prefix.is_empty(),
         "first turn should include seeded user prefix before the submitted user message"
@@ -5435,9 +5409,14 @@ async fn manual_compact_twice_preserves_latest_user_messages() {
         final_request_last_user_text, final_user_message,
         "final turn request should end with the submitted user message"
     );
-    let mut expected_history = vec![first_user_message.to_string()];
-    expected_history.extend_from_slice(initial_seeded_user_prefix);
-    expected_history.extend([second_user_message.to_string(), expected_second_summary]);
+    let mut expected_history = initial_seeded_user_prefix.to_vec();
+    expected_history.push(expected_second_summary);
+    expected_history.push(
+        final_request_input[note_index]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .to_string(),
+    );
     assert_eq!(final_request_before_last_user, expected_history.as_slice());
 }
 
@@ -5721,11 +5700,7 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
         Some(test.session_configured.thread_id)
     );
     assert_eq!(saved_settings.thread_settings, updated_settings);
-    let replacement_len = compacted
-        .replacement_history
-        .as_ref()
-        .expect("replacement history")
-        .len();
+    assert!(compacted.replacement_history.is_some());
 
     let auth_manager = codex_core::test_support::auth_manager_from_auth_with_home(
         CodexAuth::from_api_key("test"),
@@ -5784,9 +5759,12 @@ async fn paginated_compaction_cold_resume_from_bounded_suffix() -> Result<()> {
 
     let requests = request_log.requests();
     assert_eq!(requests.len(), 4);
-    assert_eq!(
-        &requests[3].input()[..replacement_len],
-        &requests[2].input()[..replacement_len]
+    assert_resumed_window(&requests[2].input(), &requests[3].input());
+    assert!(
+        !requests[3]
+            .message_input_texts("user")
+            .iter()
+            .any(|text| text == FUNCTION_CALL_LIMIT_MSG)
     );
     insta::assert_snapshot!(
         "compaction_cold_resume_after_completion",
@@ -7194,32 +7172,12 @@ async fn remote_v2_compaction_refreshes_instructions_and_preserves_them_on_cold_
     let requests = response_mock.requests();
     assert_eq!(requests.len(), 4);
     assert_single_instruction_fragment(&requests[3], &new_fragment);
-    let resumed_input = requests[3].input();
-    assert_eq!(
-        resumed_input.get(..replacement_history.len()),
-        Some(replacement_history.as_slice()),
-        "remote-v2 cold resume should replay persisted replacement history verbatim"
-    );
-    let post_compact_input = requests[2].input();
-    let durable_post_compact_input = post_compact_input
-        .iter()
-        .filter(|item| {
-            !response_item_text_starts_with(item, "<post_compact_recovery>")
-                && !response_item_text_starts_with(item, "<post_compact_handoff>")
-        })
-        .cloned()
-        .collect::<Vec<_>>();
-    assert_eq!(
-        resumed_input.get(..durable_post_compact_input.len()),
-        Some(durable_post_compact_input.as_slice()),
-        "remote-v2 cold resume should replay the durable post-compaction structured prefix"
-    );
+    assert_resumed_window(&requests[2].input(), &requests[3].input());
     assert!(
-        resumed_input.iter().all(|item| {
-            !response_item_text_starts_with(item, "<post_compact_recovery>")
-                && !response_item_text_starts_with(item, "<post_compact_handoff>")
-        }),
-        "remote-v2 cold resume must not persist transient recovery carriers"
+        !requests[3]
+            .message_input_texts("user")
+            .iter()
+            .any(|text| text == "before remote v2 compaction")
     );
     assert_eq!(
         resumed.codex.instruction_sources().await,
@@ -7234,7 +7192,7 @@ async fn remote_v2_compaction_refreshes_instructions_and_preserves_them_on_cold_
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn local_pre_compact_handoff_excludes_unadmitted_input_and_precedes_recovery() -> Result<()> {
+async fn local_pre_compact_handoff_excludes_unadmitted_input_and_follows_recovery() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     const HANDOFF: &str = "LOCAL_PRE_COMPACT_HANDOFF";
@@ -7390,14 +7348,7 @@ async fn local_pre_compact_handoff_excludes_unadmitted_input_and_precedes_recove
     assert_eq!(requests.len(), 4);
     let follow_up = &requests[3];
     let input = follow_up.input();
-    let handoff_index = input
-        .iter()
-        .position(|item| {
-            item.get("role").and_then(Value::as_str) == Some("assistant")
-                && response_item_text_starts_with(item, "<post_compact_handoff>")
-                && item.to_string().contains(HANDOFF)
-        })
-        .expect("follow-up should contain the prepared handoff");
+    let note_index = continuation_note_index(&input, HANDOFF);
     let recovery_index = input
         .iter()
         .position(|item| {
@@ -7405,9 +7356,16 @@ async fn local_pre_compact_handoff_excludes_unadmitted_input_and_precedes_recove
                 && response_item_text_starts_with(item, "<post_compact_recovery>")
         })
         .expect("follow-up should contain the fixed recovery boundary");
+    let incoming = input
+        .iter()
+        .position(|item| response_item_text_starts_with(item, "LOCAL_UNADMITTED_THREE"))
+        .expect("fresh input");
+    assert!(recovery_index < note_index && note_index < incoming);
     assert!(
-        handoff_index < recovery_index,
-        "assistant handoff must precede developer recovery guidance"
+        !follow_up
+            .message_input_texts("user")
+            .iter()
+            .any(|text| text == "LOCAL_ADMITTED_ONE" || text == "LOCAL_ADMITTED_TWO")
     );
 
     Ok(())
@@ -7555,7 +7513,13 @@ async fn unavailable_handoff_continues_local_compaction_with_boundary_only_recov
     assert_eq!(requests.len(), 3);
     let follow_up = requests[2].body_json().to_string();
     assert!(follow_up.contains("<post_compact_recovery>"));
-    assert!(!follow_up.contains("<post_compact_handoff>"));
+    assert!(!body_contains_text(&follow_up, CONTINUATION_NOTE_PREFIX));
+    assert!(
+        requests[2]
+            .message_input_texts("user")
+            .iter()
+            .any(|text| text == "before unavailable handoff")
+    );
     assert!(!follow_up.contains("<post_compact_recall>"));
 
     Ok(())

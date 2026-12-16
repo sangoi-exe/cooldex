@@ -409,6 +409,8 @@ impl Session {
                         reviewer_compaction_hash: metadata.reviewer_compaction_hash.clone(),
                     },
                 );
+                // A writerless installation supersedes any recovery inherited from the previous window.
+                state.post_compact_recovery = PostCompactRecoveryRuntimeState::Absent;
                 state.reasoning_effort_pin = ReasoningEffortPin::Compacted;
                 state.history.set_world_state_baseline(world_state_baseline);
                 if let Some(staged) = staged.take() {

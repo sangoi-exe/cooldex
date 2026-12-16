@@ -13,6 +13,7 @@ use codex_protocol::protocol::TurnCompleteEvent;
 use pretty_assertions::assert_eq;
 
 use crate::context::PostCompactRecoveryContext;
+use crate::context::RecoveryProjection;
 use crate::session::post_compact_recovery::insert_post_compact_recovery_packet;
 use crate::state::PendingPostCompactRecoveryContent;
 
@@ -173,7 +174,7 @@ fn recovery_placement_precedes_an_interleaved_native_tool_batch() {
     let packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None)
         .expect("recovery packet");
 
-    insert_post_compact_recovery_packet(&mut input, &identity, packet)
+    insert_post_compact_recovery_packet(&mut input, &identity, RecoveryProjection::Pending(packet))
         .expect("place recovery before the complete native batch");
 
     assert!(matches!(
@@ -181,6 +182,75 @@ fn recovery_placement_precedes_an_interleaved_native_tool_batch() {
         ResponseItem::Message { role, .. } if role == "developer"
     ));
     assert_eq!(&input[1..], native_batch.as_slice());
+}
+
+#[test]
+fn applied_reminder_preserves_media_annotations_and_nonhuman_context() {
+    let mixed: ResponseItem = serde_json::from_value(serde_json::json!({
+        "type": "message", "role": "user",
+        "content": [
+            {"type": "input_text", "text": "<image>"},
+            {"type": "input_image", "image_url": "file://image.png"},
+            {"type": "input_text", "text": "</image>"},
+            {"type": "input_text", "text": "old request"},
+            {"type": "input_text", "text": "project instructions"}
+        ],
+        "internal_chat_message_metadata_passthrough": {
+            "content_item_kinds": ["user.text", "user.image", "user.text", "user.text", "project.context"],
+            "content_item_metadata": [
+                {"provenance": {"type": "user"}}, {"provenance": {"type": "user"}},
+                {"provenance": {"type": "user"}}, {"provenance": {"type": "user"}},
+                {"provenance": {"type": "agents_md"}}
+            ]
+        }
+    })).unwrap();
+    let checkpoint = ResponseItem::Compaction {
+        id: Some(ResponseItemId::from_server(BOUNDARY_ID.to_string())),
+        encrypted_content: "checkpoint".to_string(),
+        internal_chat_message_metadata_passthrough: None,
+    };
+    let mut input = vec![mixed, checkpoint.clone()];
+    let state = reconstruct(&[
+        marked_compaction_with_handoff(HandoffPreparation::Available, "saved note"),
+        application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
+    ]);
+    let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[1], checkpoint);
+    let parts = codex_context_fragments::to_annotated_content(&mut input[0]).unwrap();
+    assert_eq!(parts.len(), 4);
+    assert!(matches!(parts[0].content(), ContentItem::InputText { text } if text == "<image>"));
+    assert!(matches!(parts[1].content(), ContentItem::InputImage { .. }));
+    assert!(matches!(parts[2].content(), ContentItem::InputText { text } if text == "</image>"));
+    let (content, kind, source) = parts.into_iter().last().unwrap().into_parts();
+    assert_eq!(
+        content,
+        codex_protocol::models::input_text("project instructions")
+    );
+    assert_eq!(kind.as_str(), "project.context");
+    assert_eq!(
+        source,
+        codex_protocol::models::ContentItemMetadata::agents_md()
+    );
+}
+
+#[test]
+fn budget_reminder_precedes_late_goals_without_assuming_a_covered_range() {
+    let mut goal =
+        crate::context::ContextualUserFragment::into(crate::context::UserGoalUpdate::Clear);
+    goal.set_id(Some(ResponseItemId::from_server(BOUNDARY_ID.to_string())));
+    let original = boundary_item("not-covered").item;
+    let mut input = vec![original.clone(), goal.clone()];
+    let state = reconstruct(&[
+        marked_compaction_with_handoff(HandoffPreparation::Available, "saved note"),
+        application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
+    ]);
+    let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
+    assert_eq!(input.len(), 3);
+    assert_eq!(input[0], original);
+    assert_eq!(input[2], goal);
 }
 
 #[test]
@@ -202,8 +272,12 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
         PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None)
             .expect("recovery packet");
 
-    insert_post_compact_recovery_packet(&mut standalone_input, &identity, standalone_packet)
-        .expect("place recovery after the standalone output");
+    insert_post_compact_recovery_packet(
+        &mut standalone_input,
+        &identity,
+        RecoveryProjection::Pending(standalone_packet),
+    )
+    .expect("place recovery after the standalone output");
 
     assert_eq!(standalone_input[0], standalone_output);
     assert!(matches!(
@@ -223,8 +297,12 @@ fn recovery_placement_keeps_standalone_and_server_outputs_as_boundaries() {
     let server_packet = PostCompactRecoveryContext::new(WINDOW_ID, BOUNDARY_ID, "continue", None)
         .expect("recovery packet");
 
-    insert_post_compact_recovery_packet(&mut server_input, &identity, server_packet)
-        .expect("place recovery after the server output");
+    insert_post_compact_recovery_packet(
+        &mut server_input,
+        &identity,
+        RecoveryProjection::Pending(server_packet),
+    )
+    .expect("place recovery after the server output");
 
     assert_eq!(server_input[0], server_output);
     assert!(matches!(
@@ -268,7 +346,10 @@ fn saved_handoff_is_pending_without_constructing_a_packet() {
             },
         ))
     );
-    assert_eq!(state.pending_packet_snapshot().expect("snapshot"), None);
+    assert!(matches!(
+        state.projection_snapshot().expect("snapshot"),
+        Some((_, RecoveryProjection::Reminder(_)))
+    ));
 }
 
 #[test]
@@ -316,12 +397,33 @@ fn available_preparation_with_recovery_only_application_is_valid_after_reconstru
         payload_kind: PostCompactRecoveryPayloadKind::RecoveryOnly,
     });
 
-    for checkpoint in [
-        marked_compaction(),
+    assert_eq!(
+        reconstruct(&[marked_compaction(), application.clone()]),
+        PostCompactRecoveryRuntimeState::Absent
+    );
+    let state = reconstruct(&[
         marked_compaction_with_handoff(HandoffPreparation::Available, "saved note"),
+        application,
+    ]);
+    assert_eq!(state.pending_identity(), None);
+    assert!(matches!(
+        state,
+        PostCompactRecoveryRuntimeState::ReminderOnly { .. }
+    ));
+}
+
+#[test]
+fn oversized_saved_note_is_not_projected_before_or_after_application() {
+    let checkpoint =
+        marked_compaction_with_handoff(HandoffPreparation::Available, &"x".repeat(50 * 1024));
+    for items in [
+        vec![checkpoint.clone()],
+        vec![checkpoint, application(WINDOW_ID, BOUNDARY_ID, TURN_ID)],
     ] {
-        let state = reconstruct(&[checkpoint, application.clone()]);
-        assert_eq!(state, PostCompactRecoveryRuntimeState::Absent);
+        assert_eq!(
+            reconstruct(&items).projection_snapshot(),
+            Err(PostCompactRecoveryFailureClass::PacketCap)
+        );
     }
 }
 

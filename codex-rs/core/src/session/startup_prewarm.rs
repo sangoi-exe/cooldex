@@ -27,6 +27,7 @@ use codex_features::Feature;
 use codex_otel::STARTUP_PREWARM_AGE_AT_FIRST_TURN_METRIC;
 use codex_otel::STARTUP_PREWARM_DURATION_METRIC;
 use codex_otel::SessionTelemetry;
+use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result as CodexResult;
 use codex_protocol::models::BaseInstructions;
 use codex_protocol::protocol::SessionSource;
@@ -401,9 +402,18 @@ async fn schedule_startup_prewarm_inner(
         PrewarmInput::History => {
             // Use the same history projection and tool metadata as a sampling request.
             // The real turn still checks this prefix before reusing the prepared response.
-            let mut history = session
-                .clone_history()
-                .await
+            let (history, recovery) = {
+                let state = session.state.lock().await;
+                let recovery =
+                    state
+                        .post_compact_recovery
+                        .projection_snapshot()
+                        .map_err(|failure| {
+                            CodexErr::Fatal(format!("post-compact recovery is blocked: {failure}"))
+                        })?;
+                (state.clone_history(), recovery)
+            };
+            let mut history = history
                 .for_prompt(
                     &step_context.settings.model_info.input_modalities,
                     session.services.image_store.as_ref(),
@@ -413,6 +423,18 @@ async fn schedule_startup_prewarm_inner(
                 .services
                 .executed_tool_calls
                 .attach_to_prompt(&mut history, &mut HashMap::new());
+            if let Some((identity, projection)) = recovery {
+                super::post_compact_recovery::insert_post_compact_recovery_packet(
+                    &mut history,
+                    &identity,
+                    projection,
+                )
+                .map_err(|failure| {
+                    CodexErr::Fatal(format!(
+                        "post-compact recovery overlay could not be placed: {failure}"
+                    ))
+                })?;
+            }
             history
         }
     };

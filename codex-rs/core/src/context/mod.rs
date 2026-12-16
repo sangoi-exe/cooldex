@@ -107,6 +107,8 @@ pub(crate) use network_rule_saved::NetworkRuleSaved;
 pub(crate) use plugin_instructions::PluginInstructions;
 pub(crate) use post_compact_recovery::PostCompactRecoveryContext;
 pub(crate) use post_compact_recovery::PostCompactRecoveryContextError;
+pub(crate) use post_compact_recovery::RecoveryProjection;
+pub(crate) use post_compact_recovery::bounded_reminder;
 pub(crate) use realtime_delegation::RealtimeDelegation;
 pub(crate) use realtime_delegation::RealtimeDelegationSource;
 pub(crate) use realtime_end_instructions::RealtimeEndInstructions;
