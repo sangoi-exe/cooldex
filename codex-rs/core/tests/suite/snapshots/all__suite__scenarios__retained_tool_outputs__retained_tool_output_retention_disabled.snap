@@ -111,10 +111,10 @@ Scenario: With retention disabled, the client can still send retain=true. Tool o
 05:message/user:
     <ENVIRONMENT_CONTEXT>
 06:compaction:encrypted=true; chars=31; hash=dc1cfb1784ca88e3
-07:message/assistant:
-    <POST_COMPACT_HANDOFF>
-08:message/developer:
+07:message/developer:
     <POST_COMPACT_RECOVERY>
+08:message/user:
+    <CONTINUATION_NOTE>
 09:message/user:
     <ENVIRONMENT_CONTEXT>
 10:message/user:

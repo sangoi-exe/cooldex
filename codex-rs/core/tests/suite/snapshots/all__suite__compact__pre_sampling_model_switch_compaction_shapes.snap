@@ -52,13 +52,11 @@ Scenario: Pre-sampling compaction on model switch to a smaller context window: c
 02:message/user:
     <ENVIRONMENT_CONTEXT>
 03:message/user:
-    before switch
-04:message/user:
     <COMPACTION_SUMMARY>
     PRE_SAMPLING_SUMMARY
-05:message/assistant:
-    <POST_COMPACT_HANDOFF>
-06:message/developer:
+04:message/developer:
     <POST_COMPACT_RECOVERY>
-07:message/user:
+05:message/user:
+    <CONTINUATION_NOTE>
+06:message/user:
     after switch

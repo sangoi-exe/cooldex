@@ -133,7 +133,7 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
 13:function_call/collaboration.list_agents:{}
 14:function_call_output:{"agents":[{"agent_name":"/root","agent_status":"running"}]}
 15:message/developer:
-    Prepare a concise, execution-ready prompt-to-self as one operator-readable task-state note for continuin... historical user request again, and do not use tools. [hash=1787d77849401ac1]
+    Write a concise continuation note in the user's language and from their perspective, as a natural remind...se tools. Aim for about 1,000 visible tokens or less. [hash=dc5a2c4c46f75f87]
 
 ## Window 4 (after request 4: input diverged at item 02, settings changed (tool_choice))
 -- request 5 (request) --
@@ -154,33 +154,31 @@ Scenario: Astra compacts a completed launch-notes turn in the background. The us
           - function/wait_agent
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/user:
-    Draft the launch notes.
-03:compaction:encrypted=true; chars=23; hash=159cfcb231cc70f0
-04:message/developer[3]:
+02:compaction:encrypted=true; chars=23; hash=159cfcb231cc70f0
+03:message/developer:
+    <POST_COMPACT_RECOVERY>
+04:message/user:
+    <CONTINUATION_NOTE>
+05:message/developer[3]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <COLLABORATION_MODE>
     [03] install_budget: 400 tokens remain.
-05:message/developer:
-    <MULTI_AGENT_ROLE>
 06:message/developer:
+    <MULTI_AGENT_ROLE>
+07:message/developer:
     <MULTI_AGENT_MODE>
-07:message/user:
+08:message/user:
     <ENVIRONMENT_CONTEXT>
-08:message/developer[3]:
+09:message/developer[3]:
     [01] <COLLABORATION_MODE>
     [02] cutoff_budget: 350 tokens remain.
     [03] install_budget: 350 tokens remain.
-09:message/user:
+10:message/user:
     Check who can finish the notes.
-10:message/assistant:
-    I will check who is available.
 11:message/assistant:
-    <POST_COMPACT_HANDOFF>
-12:message/developer:
-    <POST_COMPACT_RECOVERY>
-13:function_call/collaboration.list_agents:{}
-14:function_call_output:{"agents":[{"agent_name":"/root","agent_status":"running"}]}
-15:message/developer[2]:
+    I will check who is available.
+12:function_call/collaboration.list_agents:{}
+13:function_call_output:{"agents":[{"agent_name":"/root","agent_status":"running"}]}
+14:message/developer[2]:
     [01] cutoff_budget: 325 tokens remain.
     [02] install_budget: 325 tokens remain.

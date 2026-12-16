@@ -76,10 +76,10 @@ Scenario: Retained thread instructions stop emergency tool-output trimming. Comp
     <ENVIRONMENT_CONTEXT>
 06:function_call_output/codex_app.send_message_to_thread:Report your findings without changing files.
 07:compaction:encrypted=true; chars=31; hash=dc1cfb1784ca88e3
-08:message/assistant:
-    <POST_COMPACT_HANDOFF>
-09:message/developer:
+08:message/developer:
     <POST_COMPACT_RECOVERY>
+09:message/user:
+    <CONTINUATION_NOTE>
 10:message/user:
     <ENVIRONMENT_CONTEXT>
 11:message/user:

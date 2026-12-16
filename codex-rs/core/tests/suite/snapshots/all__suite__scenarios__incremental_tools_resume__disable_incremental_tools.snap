@@ -1,6 +1,5 @@
 ---
 source: core/tests/suite/scenarios_incremental_tools_resume.rs
-assertion_line: 206
 expression: "context_snapshot::format_request_history_snapshot(\"Disabling incremental tools preserves updates in the existing window; after compaction the generated catalog survives resume.\",\n&requests,\n&ContextSnapshotOptions::default().rewrite_known_segments().include_request_settings(),)"
 ---
 Scenario: Disabling incremental tools preserves updates in the existing window; after compaction the generated catalog survives resume.
@@ -17,8 +16,8 @@ Settings:
   text: {"verbosity":"low"}
   tool_choice: "auto"
 -- request 1 (turn) --
-00:additional_tools/developer (2; hash=76e16bc3b03164a1):
-        - namespace/functions; hash=fcd44fb8d51d7e9f
+00:additional_tools/developer (2; hash=cebb809f87b120b8):
+        - namespace/functions; hash=aa24ad95b296c27a
           - function/exec_command
           - function/write_stdin
           - function/recall
@@ -58,8 +57,8 @@ Settings:
 ## Window 2 (after request 3: input diverged at item 00)
 Settings: same as window 1
 -- request 4 (turn) --
-00:additional_tools/developer (2; hash=d86a1354c2eeda12):
-        - namespace/functions; hash=c5ad2716a9791720
+00:additional_tools/developer (2; hash=9a61378f836981b9):
+        - namespace/functions; hash=12308d29050ab727
           - function/update_plan
           - function/recall
           - function/request_user_input
@@ -68,55 +67,49 @@ Settings: same as window 1
         - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
 01:message/developer:
     <MODEL_INSTRUCTIONS>
-02:message/user:
-    Begin with all tools.
-03:message/developer[2]:
+02:message/developer[2]:
     [01] <PERMISSIONS_INSTRUCTIONS>
     [02] <tools>
         Deferred tool namespaces:
         - multi_agent_v1: Tools for spawning and managing sub-agents.
         </tools>
-04:message/user:
+03:message/user:
     <ENVIRONMENT_CONTEXT>
-05:message/user:
-    Disable incremental tools, enable planning, and remove shell tools in the existing window.
-06:compaction:encrypted=true; chars=17; hash=6c10f5e81c1f8e16
-07:message/assistant:
-    <POST_COMPACT_HANDOFF>
-08:message/developer:
+04:compaction:encrypted=true; chars=17; hash=6c10f5e81c1f8e16
+05:message/developer:
     <POST_COMPACT_RECOVERY>
-09:message/user:
-    Continue in the new window.
-
-## Window 3 (after request 4: input diverged at item 07)
-Settings: same as window 1
--- request 5 (turn) --
-00:additional_tools/developer (2; hash=d86a1354c2eeda12):
-        - namespace/functions; hash=c5ad2716a9791720
-          - function/update_plan
-          - function/recall
-          - function/request_user_input
-          - custom/apply_patch
-          - function/view_image
-        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
-01:message/developer:
-    <MODEL_INSTRUCTIONS>
-02:message/user:
-    Begin with all tools.
-03:message/developer[2]:
-    [01] <PERMISSIONS_INSTRUCTIONS>
-    [02] <tools>
-        Deferred tool namespaces:
-        - multi_agent_v1: Tools for spawning and managing sub-agents.
-        </tools>
-04:message/user:
-    <ENVIRONMENT_CONTEXT>
-05:message/user:
-    Disable incremental tools, enable planning, and remove shell tools in the existing window.
-06:compaction:encrypted=true; chars=17; hash=6c10f5e81c1f8e16
+06:message/user:
+    <CONTINUATION_NOTE>
 07:message/user:
     Continue in the new window.
-08:message/user:
+
+## Window 3 (after request 4: input diverged at item 05)
+Settings: same as window 1
+-- request 5 (turn) --
+00:additional_tools/developer (2; hash=9a61378f836981b9):
+        - namespace/functions; hash=12308d29050ab727
+          - function/update_plan
+          - function/recall
+          - function/request_user_input
+          - custom/apply_patch
+          - function/view_image
+        - tool_search: # Tool discovery  Searches over deferred tool metadata with BM25 and exposes matching tools for t...; args=[limit, query]; hash=b573ed69c0b0e6c7
+01:message/developer:
+    <MODEL_INSTRUCTIONS>
+02:message/developer[2]:
+    [01] <PERMISSIONS_INSTRUCTIONS>
+    [02] <tools>
+        Deferred tool namespaces:
+        - multi_agent_v1: Tools for spawning and managing sub-agents.
+        </tools>
+03:message/user:
     <ENVIRONMENT_CONTEXT>
-09:message/user:
+04:compaction:encrypted=true; chars=17; hash=6c10f5e81c1f8e16
+05:message/user:
+    <CONTINUATION_NOTE>
+06:message/user:
+    Continue in the new window.
+07:message/user:
+    <ENVIRONMENT_CONTEXT>
+08:message/user:
     Resume with the same tools.
