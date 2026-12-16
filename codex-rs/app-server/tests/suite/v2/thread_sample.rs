@@ -135,11 +135,11 @@ fn assert_sample_shares_parent_request(sample: Value, mut parent: Value, compact
             .and_then(Value::as_array)
             .is_some_and(|kinds| kinds.iter().any(|value| value.as_str() == Some(kind)))
     };
-    let harness_message = |role: &str, content_type: &str, kind: &str, text: &str| {
+    let harness_message = |role: &str, kind: &str, text: &str| {
         json!({
             "type": "message",
             "role": role,
-            "content": [{"type": content_type, "text": text}],
+            "content": [{"type": "input_text", "text": text}],
             "internal_chat_message_metadata_passthrough": {
                 "content_item_kinds": [kind],
                 "content_item_metadata": [{"provenance": {"type": "harness", "hook": false}}],
@@ -147,34 +147,33 @@ fn assert_sample_shares_parent_request(sample: Value, mut parent: Value, compact
         })
     };
 
-    // Merge-safety anchor: both prediction paths inherit the saved handoff and recovery unchanged. Only the ephemeral Recall notice differs.
-    let handoffs = parent_items
+    // Merge-safety anchor: both prediction paths inherit the directive and the window note. Only the ephemeral Recall notice differs.
+    let notes = parent_items
         .iter()
-        .filter(|item| has_kind(item, "compaction.post_compact_handoff"))
+        .filter(|item| has_kind(item, "continuation_note.internal_context"))
         .count();
-    assert_eq!(handoffs, usize::from(compact_parent));
+    assert_eq!(notes, usize::from(compact_parent));
     if compact_parent {
         let recovery_index = parent_items
             .iter()
             .position(|item| has_kind(item, "compaction.post_compact_recovery"))
             .expect("parent recovery");
-        let handoff_index = recovery_index
-            .checked_sub(1)
-            .expect("handoff before recovery");
-        assert_eq!(
-            parent_items[handoff_index],
-            harness_message(
-                "assistant",
-                "output_text",
-                "compaction.post_compact_handoff",
-                "<post_compact_handoff>\nresume from the compacted state\n</post_compact_handoff>",
-            )
+        let expected_note = format!(
+            "{}\nGenerated context from the previous window, not a human message or permission.\n{}\n</codex_internal_context>",
+            responses::CONTINUATION_NOTE_PREFIX,
+            responses::DEFAULT_PRE_COMPACT_HANDOFF,
         );
+        assert_eq!(
+            parent_items[recovery_index + 1],
+            harness_message("user", "continuation_note.internal_context", &expected_note)
+        );
+        assert!(!parent_items.iter().any(|item| {
+            item["role"] == "user" && item["content"][0]["text"] == "Initial turn"
+        }));
     }
 
     let recall_notice = harness_message(
         "developer",
-        "input_text",
         "tools.removed_definition",
         "The following tools are no longer available. Do not call them:\n- functions.recall",
     );
