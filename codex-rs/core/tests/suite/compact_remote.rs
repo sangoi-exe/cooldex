@@ -905,7 +905,7 @@ async fn remote_compact_v2_reuses_compaction_trigger_for_followups() -> Result<(
         test_codex().with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing()),
     )
     .await?;
-    let image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAASsJTYQAAAAASUVORK5CYII=";
+    let image_url = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR4nGNgYAAAAAMAAbitOmMAAAAASUVORK5CYII=";
     let user_notice = "<image_resize_notice>retained user image</image_resize_notice>";
     let tool_notice = "<image_resize_notice>discarded tool image</image_resize_notice>";
     let unlisted_notice = "<unlisted_notice>discarded developer notice</unlisted_notice>";
@@ -1250,11 +1250,13 @@ async fn remote_compact_v2_reuses_compaction_trigger_for_followups() -> Result<(
     assert!(!follow_up_body.contains("hello remote compact"));
     assert!(!follow_up_body.contains("retained image source"));
     responses::continuation_note_index(&follow_up_request.input(), DEFAULT_PRE_COMPACT_HANDOFF);
+    let prepared_images = compact_request.message_input_image_urls("user");
+    assert_eq!(prepared_images.len(), 1);
     assert!(
         follow_up_request.input().windows(2).any(|items| {
             items[0]["role"] == "user"
                 && items[0]["content"][0]["type"] == "input_image"
-                && items[0]["content"][0]["image_url"] == image_url
+                && items[0]["content"][0]["image_url"] == prepared_images[0]
                 && items[1]["role"] == "developer"
                 && items[1]["content"][0]["text"] == user_notice
         }),

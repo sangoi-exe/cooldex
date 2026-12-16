@@ -1670,7 +1670,8 @@ async fn grandchild_full_fork_preserves_context_baseline(
             let input = request.input();
             let index = continuation_note_index(&input, DEFAULT_PRE_COMPACT_HANDOFF);
             assert_eq!(&input[index]["content"][0]["text"], note_text);
-            assert!(!request.body_contains_text(ROOT_PROMPT));
+            // The scheduled root heartbeat is not a covered human turn.
+            assert!(request.has_message_with_input_texts("user", |texts| texts == [ROOT_PROMPT]));
             assert!(!request.body_contains_text("<post_compact_recovery>"));
         }
         let calls = child_input
