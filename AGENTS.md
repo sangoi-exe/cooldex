@@ -151,7 +151,7 @@ Only for explicitly requested reusable releases, read the [WSL release procedure
   detailed current fork-feature inventory, operator-support layout, and evidence limits.
 - [Explicit Recall](docs/cooldex-runtime.md#explicit-recall) — closed persisted intervals, distinct from automatic recovery.
 - [Segmented session history](docs/cooldex-runtime.md#segmented-session-history) — family placement, branch selection, active hook paths, writable conversion and deletion. [Local shell metadata](codex-rs/core/src/exec_env.rs) exposes the writer's effective catalog to session readers.
-- [Compaction continuity](docs/cooldex-runtime.md#compaction-continuity) — model-facing continuity and its durable recovery boundary.
+- [Compaction continuity](docs/cooldex-runtime.md#compaction-continuity) — model-facing continuity, durable recovery, and the project instruction refresh staged by `codex-rs/core/src/agents_md_manager.rs` for the installed window.
 - [MultiAgentV2 child identity and role configuration](docs/cooldex-runtime.md#multiagentv2-child-identity-and-role-configuration) — fresh role projection and instruction sources, full-history identity, and child lifecycle owners.
 - [Native V2 coordination and turn lifecycle](docs/cooldex-runtime.md#native-v2-coordination-and-turn-lifecycle) — conditional wait, status presentation, terminal-error wake, admission, and finishing.
 - `scripts/cargo-guard.sh`, `scripts/cargo-validate.py`, `scripts/cargo-validation.toml`, and `scripts/cooldex/rust-blast-radius-guard.py` — guarded Rust execution, automatic WSL mapping, explicit native, affected-package WSL, and Python runtime case focus, validation policy, and impact-inventory owners.
