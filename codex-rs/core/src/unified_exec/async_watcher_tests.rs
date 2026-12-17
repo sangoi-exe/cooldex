@@ -114,6 +114,7 @@ async fn completed_output_preserves_bytes_before_subscription(
         /*network_denial_monitor*/ None,
         /*plugin_metrics_sidecar*/ None,
     );
+    // Merge-safety anchor: clearing the store must not release the ID while the detached watcher can still report it.
     manager.terminate_all_processes().await;
     assert!(manager.process_store.lock().await.try_reserve(id).is_none());
     stdout_tx.send(late_output.to_vec())?;

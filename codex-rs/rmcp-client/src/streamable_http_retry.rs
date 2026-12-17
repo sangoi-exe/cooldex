@@ -107,7 +107,7 @@ impl RmcpClient {
         unreachable!("initialize retry loop should return on success or final error")
     }
 
-    /// Only an explicit transient HTTP rejection before session establishment permits a later-turn retry.
+    /// Merge-safety anchor: only the final handshake POST can supply a transient rejection, not an earlier discovery attempt or message text.
     pub fn is_transient_http_initialize_error(error: &anyhow::Error) -> bool {
         let Some(error) = error.downcast_ref::<HandshakeError>() else {
             return false;

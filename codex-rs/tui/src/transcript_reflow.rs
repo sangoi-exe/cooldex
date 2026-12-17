@@ -27,7 +27,7 @@ pub(crate) const TRANSCRIPT_REFLOW_DEBOUNCE: Duration = Duration::from_millis(75
 pub(crate) struct TranscriptReflowState {
     /// Native replay deadline for accepted pages while another page is outstanding.
     pub(crate) refill_deadline: Option<Instant>,
-    /// A session banner alone must not delay the first visible conversation page.
+    /// Merge-safety anchor: a session banner alone must not delay the first visible conversation page.
     pub(crate) emitted_conversation: bool,
     last_observed_width: Option<u16>,
     last_reflow_width: Option<u16>,

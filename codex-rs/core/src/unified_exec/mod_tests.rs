@@ -1088,6 +1088,7 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
         .selection
         .environment_id
         .clone();
+    // Merge-safety anchor: cover a surviving Code Mode cell as well as a direct write when approval outlives its turn.
     for code_mode in [false, true] {
         let step = crate::session::step_context::StepContext::for_test(Arc::clone(&turn));
         let turn_cancel = step.turn_cancellation.clone();

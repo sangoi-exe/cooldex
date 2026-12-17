@@ -72,6 +72,7 @@ impl ChatWidget {
     fn flush_answer_stream(&mut self, completed_message: Option<&str>) {
         let had_stream_controller = self.stream_controller.is_some();
         if let Some(mut controller) = self.stream_controller.take() {
+            // Merge-safety anchor: changed tables still need the fragment count to reconcile notices, even when the prefix cannot be reused.
             let completed_table = completed_message.is_some() && controller.has_held_table();
             let has_references = controller.has_reference_definitions();
             let needs_scrollback_reflow = controller.has_live_tail() || has_references;

@@ -352,6 +352,7 @@ impl McpConnectionSet {
                     trace!(server_name = %server_name, "using cached MCP catalog without waiting for startup");
                     return (server_name, view, cached_tools);
                 }
+                // Merge-safety anchor: a zero-grace retry must not replace the shared startup deadline of another connection set.
                 if !must_wait_for_startup && optional_mcp_startup_grace.is_zero() {
                     if view.connection.startup_retries == 0 && let Some(cache) = view.connection.client.tool_catalog_cache_context.as_ref()
                     {

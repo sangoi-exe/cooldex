@@ -602,7 +602,7 @@ async fn next_turn_recovers_failed_http_startup_and_keeps_ready_server() -> anyh
     assert!(request.tool_by_name("mcp__healthy", tool).is_some());
     assert_eq!(startup.initialize_attempts(), 1);
 
-    // The retry may have used new credentials. A subagent must fetch its own catalog.
+    // Merge-safety anchor: the retry may use new credentials. An ordinary child, not the retired Review mode, must fetch its own catalog.
     recovering.reset().await;
     let mut options = fixture.start_thread_options().await;
     options.session_source = Some(SessionSource::SubAgent(SubAgentSource::Other(

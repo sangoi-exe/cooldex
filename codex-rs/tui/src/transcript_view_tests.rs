@@ -1347,6 +1347,7 @@ fn exploration(names: &[&str]) -> Arc<dyn HistoryCell> {
 
 #[test]
 fn exploration_commands_toggle_independently_and_copy_in_order() {
+    // Merge-safety anchor: individual controls belong to existing Explored groups, not a new group for ordinary commands.
     let cells = [exploration(&["first", "second"])];
     let mut view = TranscriptView::default();
     render(&mut view, &cells, 72, 20);

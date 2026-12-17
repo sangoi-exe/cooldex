@@ -361,7 +361,7 @@ impl PasteBurst {
         }
     }
 
-    /// A single directly inserted IME character is not enough to suppress submission.
+    /// Merge-safety anchor: a single directly inserted IME character must not delay Enter across a composer handoff.
     pub(super) fn paste_deadline(&self) -> Option<Instant> {
         let prefix = self
             .last_plain_char_time

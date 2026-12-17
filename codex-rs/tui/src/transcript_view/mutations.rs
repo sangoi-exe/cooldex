@@ -136,7 +136,7 @@ impl TranscriptView {
         self.retain_before_regroup(cells, range);
     }
 
-    /// Preserve the original order before notices move across a reader or Find cursor.
+    /// Merge-safety anchor: save the original Find position before moving notices across the reader's cursor.
     pub(crate) fn retain_before_regroup(
         &mut self,
         cells: &[Arc<dyn HistoryCell>],

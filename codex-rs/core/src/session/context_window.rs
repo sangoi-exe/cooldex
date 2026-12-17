@@ -133,8 +133,8 @@ async fn context_window_token_status_with_config(
                     >= i128::from(limit) * i128::from(post_turn_percent)
             }));
 
-    // Instructions injected just before the prompt belong to this turn. Don't let
-    // the prompt estimate trigger a summary before the model sees them together.
+    // Merge-safety anchor: guard fresh developer messages here, not output from the retired Plan mode.
+    // The pending prompt must not trigger a summary before the model sees both together.
     let can_compact_for_input = !state.history.annotated_items().is_empty()
         && !state
             .history
