@@ -19,22 +19,45 @@ impl ExecCell {
         width: u16,
         mode: HistoryRenderMode,
     ) -> Vec<HyperlinkLine> {
-        let mut lines: Vec<HyperlinkLine> = vec![];
-        for (i, call) in self.iter_calls().enumerate() {
-            if i > 0 {
+        let mut lines = Vec::new();
+        for call in self.command_transcripts(width, mode, |_| None) {
+            if !lines.is_empty() {
                 lines.push("".into());
             }
+            lines.extend(call);
+        }
+        lines
+    }
+
+    /// Merge-safety anchor: a compact exploration supplies a disclosure state per call. Other presentations
+    /// retain the complete source and their original shell prompt.
+    pub(crate) fn command_transcripts(
+        &self,
+        width: u16,
+        mode: HistoryRenderMode,
+        mut disclosure: impl FnMut(usize) -> Option<bool>,
+    ) -> impl Iterator<Item = Vec<HyperlinkLine>> {
+        self.iter_calls().enumerate().map(move |(i, call)| {
+            let expanded = disclosure(i);
+            let prompt = match expanded {
+                Some(true) => "− $ ",
+                Some(false) => "+ $ ",
+                None => "$ ",
+            };
+            let mut lines = Vec::new();
             let script = strip_bash_lc_and_escape(&call.command);
             let highlighted_script = highlight_bash_to_lines(&script);
             let cmd_display = adaptive_wrap_hyperlink_lines(
                 &plain_hyperlink_lines(highlighted_script),
                 RtOptions::new(width as usize)
-                    .initial_indent("$ ".magenta().into())
+                    .initial_indent(prompt.magenta().into())
                     .subsequent_indent("    ".into()),
             );
             lines.extend(cmd_display);
 
-            if let Some(output) = call.output.as_ref() {
+            if expanded != Some(false)
+                && let Some(output) = call.output.as_ref()
+            {
                 if !call.is_unified_exec_interaction() {
                     let wrap_width = width.max(/*other*/ 1) as usize;
                     let wrap_opts = RtOptions::new(wrap_width);
@@ -65,8 +88,8 @@ impl ExecCell {
                 }
             }
             lines.extend(self.group.details.lines_after(i + 1, width, mode));
-        }
-        lines
+            lines
+        })
     }
 }
 

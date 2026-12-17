@@ -49,6 +49,9 @@ pub(crate) struct TextLayout {
     pub(super) separated: bool,
     leading_blank_hidden: bool,
     disclosure_label: Option<String>,
+    /// Merge-safety anchor: command controls are prefixes, outside the copied and searched source.
+    /// Source starts are in the exploration's activity ID order.
+    pub(super) command_offsets: Vec<usize>,
 }
 
 struct TextRow {
@@ -68,9 +71,43 @@ impl TextLayout {
         Self::from_logical(logical, width)
     }
 
+    pub(super) fn exploration(
+        commands: impl Iterator<Item = Vec<HyperlinkLine>>,
+        width: u16,
+    ) -> Self {
+        let mut logical = Vec::new();
+        let mut offsets = Vec::new();
+        let mut offset = 0;
+        for command in commands {
+            if !logical.is_empty() {
+                logical.extend(logical_lines(&["".into()]));
+                offset += 1;
+            }
+            offsets.push(offset);
+            let lines = logical_lines(&command);
+            offset += lines
+                .iter()
+                .map(|line| line.origin.range.len() + 1)
+                .sum::<usize>();
+            logical.extend(lines);
+        }
+        let mut layout = Self::from_logical(logical, width);
+        layout.command_offsets = offsets;
+        layout
+    }
+
+    pub(super) fn command_at(&self, row: usize) -> Option<usize> {
+        let row = self.rows.get(row)?;
+        if row.prefix_columns == 0 {
+            return None;
+        }
+        self.command_offsets.binary_search(&row.source.start).ok()
+    }
+
     /// Reflow the same displayed content revision, retaining styles, links and disclosure label.
     pub(super) fn rewrap(&self, width: u16) -> Self {
         let mut layout = Self::from_logical(self.logical.clone(), width);
+        layout.command_offsets.clone_from(&self.command_offsets);
         if let Some(label) = &self.disclosure_label {
             layout = layout.with_disclosure_control(label.clone());
         }
@@ -420,6 +457,7 @@ impl TextLayout {
             separated: false,
             leading_blank_hidden: false,
             disclosure_label: None,
+            command_offsets: Vec::new(),
         }
     }
 }

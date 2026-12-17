@@ -43,7 +43,22 @@ fn cell_content_layout(
     width: u16,
     mode: HistoryRenderMode,
     presentation: CellPresentation,
+    disclosure: &disclosure::Disclosure,
 ) -> TextLayout {
+    // Merge-safety anchor: only existing committed exploration groups gain command
+    // controls. Find scans their full source without opening commands permanently.
+    if presentation.expanded
+        && let Some(group) = cell.as_any().downcast_ref::<crate::exec_cell::ExecCell>()
+        && group.group.calls.len() > 1
+        && group.is_exploring_cell()
+    {
+        let ids = cell.activity_ids();
+        let commands = group.command_transcripts(width, mode, |index| {
+            Some(presentation.detailed || disclosure.commands.contains(&ids[index]))
+        });
+        return TextLayout::exploration(commands, width)
+            .with_disclosure_control("− Hide details".to_owned());
+    }
     if presentation.disclosure {
         activity_layout(cell, width, presentation.expanded)
     } else {
@@ -210,6 +225,7 @@ impl TranscriptView {
                                 width,
                                 mode,
                                 previous_presentation,
+                                &self.disclosure,
                             )
                         })
                 })
@@ -218,7 +234,8 @@ impl TranscriptView {
             index > 0 && !cell.is_stream_continuation() && !shares_prompt_background;
         presentation.shares_prompt_background = shares_prompt_background;
         Some(self.cache.get(cell, width, presentation, || {
-            let mut layout = cell_content_layout(cell.as_ref(), width, mode, presentation);
+            let mut layout =
+                cell_content_layout(cell.as_ref(), width, mode, presentation, &self.disclosure);
             if shares_prompt_background {
                 layout = layout.without_leading_blank_row();
             }

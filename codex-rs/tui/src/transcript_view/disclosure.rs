@@ -14,9 +14,26 @@ use ratatui::style::Style;
 
 use super::*;
 
+// Merge-safety anchor: a group tracks all retained members; a command follows
+// its own ID even when an older page changes its ordinal in the group.
+pub(super) enum Focus {
+    Group(Vec<String>),
+    Command(String),
+}
+
+impl Focus {
+    fn ids(&self) -> &[String] {
+        match self {
+            Self::Group(ids) => ids,
+            Self::Command(id) => std::slice::from_ref(id),
+        }
+    }
+}
+
 pub(super) struct Disclosure {
     pub(super) expanded: HashSet<String>,
-    pub(super) focused: Option<Vec<String>>,
+    pub(super) commands: HashSet<String>,
+    pub(super) focused: Option<Focus>,
     pub(super) keymap: RuntimeKeymap,
 }
 
@@ -24,6 +41,7 @@ impl Default for Disclosure {
     fn default() -> Self {
         Self {
             expanded: HashSet::new(),
+            commands: HashSet::new(),
             focused: None,
             keymap: RuntimeKeymap::defaults(),
         }
@@ -69,31 +87,44 @@ impl TranscriptView {
         area: Rect,
         buf: &mut Buffer,
     ) {
-        let focused = self
-            .disclosure
-            .focused
-            .as_ref()
-            .is_some_and(|focused| ids.iter().any(|id| focused.contains(id)));
-        if !focused || layout.disclosure_row().is_none() {
+        let Some(focus) = &self.disclosure.focused else {
+            return;
+        };
+        if layout.disclosure_row().is_none() {
             return;
         }
-        if layout.disclosure_row() == Some(row) {
-            let columns = layout.disclosure_columns();
-            buf.set_style(
-                Rect::new(
-                    area.x + columns.start,
-                    area.y,
-                    columns.end - columns.start,
-                    /*height*/ 1,
-                ),
-                Style::default()
-                    .fg(accent_color())
-                    .bold()
-                    .remove_modifier(Modifier::DIM),
-            );
-        } else if row == usize::from(layout.separated) {
-            buf.set_style(area, Style::default().underlined());
-        }
+        let columns = match focus {
+            Focus::Command(id) => {
+                if layout.command_at(row).and_then(|index| ids.get(index)) != Some(id) {
+                    return;
+                }
+                0..area.width
+            }
+            Focus::Group(group) => {
+                if !ids.iter().any(|id| group.contains(id)) {
+                    return;
+                }
+                if layout.disclosure_row() != Some(row) {
+                    if row == usize::from(layout.separated) {
+                        buf.set_style(area, Style::default().underlined());
+                    }
+                    return;
+                }
+                layout.disclosure_columns()
+            }
+        };
+        buf.set_style(
+            Rect::new(
+                area.x + columns.start,
+                area.y,
+                columns.end - columns.start,
+                /*height*/ 1,
+            ),
+            Style::default()
+                .fg(accent_color())
+                .bold()
+                .remove_modifier(Modifier::DIM),
+        );
     }
 
     pub(super) fn toggle_disclosure_at(
@@ -111,16 +142,25 @@ impl TranscriptView {
         else {
             return false;
         };
-        if visible.layout.disclosure_row() != Some(visible.row)
-            || column
-                .checked_sub(self.area.x)
-                .is_none_or(|column| !visible.layout.disclosure_columns().contains(&column))
-        {
-            return false;
-        }
-        let Some(index) = self.canonical_activity_index(cells, &visible.activity_ids) else {
+        let Some(column) = column.checked_sub(self.area.x) else {
             return false;
         };
+        let focus = if visible.layout.disclosure_row() == Some(visible.row)
+            && visible.layout.disclosure_columns().contains(&column)
+        {
+            Focus::Group(visible.activity_ids.to_vec())
+        } else if column < 2
+            && let Some(command) = visible.layout.command_at(visible.row)
+            && let Some(id) = visible.activity_ids.get(command)
+        {
+            Focus::Command(id.clone())
+        } else {
+            return false;
+        };
+        let Some(index) = self.canonical_activity_index(cells, focus.ids()) else {
+            return false;
+        };
+        self.disclosure.focused = Some(focus);
         self.toggle_activity(cells, index);
         true
     }
@@ -174,7 +214,7 @@ impl TranscriptView {
             .disclosure
             .focused
             .as_ref()
-            .and_then(|ids| self.canonical_activity_index(cells, ids));
+            .and_then(|focus| self.canonical_activity_index(cells, focus.ids()));
         let Some(focused) = focused else {
             self.disclosure.focused = None;
             return None;
@@ -189,8 +229,11 @@ impl TranscriptView {
             ListAction::Accept => self.toggle_activity(cells, focused),
             ListAction::MoveLeft | ListAction::MoveRight => {
                 let ids = cells[focused].activity_ids();
-                let expanded = self.disclosure.is_expanded(&ids)
-                    || self.is_search_expanded(self.entry_key(cells, focused));
+                let expanded = self.is_search_expanded(EntryKey::cell(&cells[focused]))
+                    || match &self.disclosure.focused {
+                        Some(Focus::Command(id)) => self.disclosure.commands.contains(id),
+                        _ => self.disclosure.is_expanded(&ids),
+                    };
                 if expanded != (action == ListAction::MoveRight) {
                     self.toggle_activity(cells, focused);
                 }
@@ -201,48 +244,128 @@ impl TranscriptView {
             | ListAction::PageDown
             | ListAction::JumpTop
             | ListAction::JumpBottom => {
-                let (mut range, backwards, steps) = match action {
-                    ListAction::MoveUp => (0..focused, true, 1),
-                    ListAction::PageUp => (0..focused, true, 5),
-                    ListAction::JumpTop => (0..cells.len(), false, 1),
-                    ListAction::MoveDown => (focused + 1..cells.len(), false, 1),
-                    ListAction::PageDown => (focused + 1..cells.len(), false, 5),
-                    ListAction::JumpBottom => (0..cells.len(), true, 1),
-                    ListAction::MoveLeft
-                    | ListAction::MoveRight
-                    | ListAction::Accept
-                    | ListAction::Cancel => unreachable!(),
-                };
-                let mut next = focused;
-                for _ in 0..steps {
-                    let candidate = if backwards {
-                        range
-                            .by_ref()
-                            .rev()
-                            .find(|index| !cells[*index].activity_ids().is_empty())
-                    } else {
-                        range
-                            .by_ref()
-                            .find(|index| !cells[*index].activity_ids().is_empty())
-                    };
-                    let Some(index) = candidate else { break };
-                    next = index;
-                }
-                loop {
-                    if self.focus_activity(cells, next) {
-                        break;
-                    }
-                    let candidate = if backwards {
-                        range.next_back()
-                    } else {
-                        range.next()
-                    };
-                    let Some(index) = candidate else { break };
-                    next = index;
-                }
+                self.move_activity_focus(cells, action);
             }
         }
         Some(ViewAction::Changed)
+    }
+
+    fn move_activity_focus(&mut self, cells: &[Arc<dyn HistoryCell>], action: ListAction) {
+        let snapshot = self.snapshot_cells();
+        let cells = snapshot.as_deref().unwrap_or(cells);
+        let Some(focus) = &self.disclosure.focused else {
+            return;
+        };
+        let Some(index) = self.canonical_activity_index(cells, focus.ids()) else {
+            return;
+        };
+        let backwards = matches!(
+            action,
+            ListAction::MoveUp | ListAction::PageUp | ListAction::JumpBottom
+        );
+        let jump = matches!(action, ListAction::JumpTop | ListAction::JumpBottom);
+        let mut steps = if matches!(action, ListAction::PageUp | ListAction::PageDown) {
+            5
+        } else {
+            1
+        };
+        let range = if jump {
+            0..cells.len()
+        } else if backwards {
+            0..index + 1
+        } else {
+            index..cells.len()
+        };
+        let current = match focus {
+            Focus::Command(id) => cells[index]
+                .activity_ids()
+                .iter()
+                .position(|other| other == id)
+                .map_or(0, |i| i + 1),
+            Focus::Group(_) => 0,
+        };
+        // Control zero is the group. Skip whole runs when paging, without building
+        // a second list of all activities or laying out unrelated history.
+        let mut next = None;
+        let candidates = if backwards {
+            itertools::Either::Left(range.rev())
+        } else {
+            itertools::Either::Right(range)
+        };
+        for candidate in candidates {
+            if cells[candidate].activity_ids().is_empty() {
+                continue;
+            }
+            let Some(layout) = self.layout(cells, candidate) else {
+                continue;
+            };
+            if layout.disclosure_row().is_none() {
+                continue;
+            }
+            let mut controls = 0..layout.command_offsets.len() + 1;
+            if !jump && candidate == index {
+                if backwards {
+                    controls.end = current;
+                } else {
+                    controls.start = current + 1;
+                }
+            }
+            let count = controls.len();
+            if count == 0 {
+                continue;
+            }
+            let distance = steps.min(count);
+            let control = if backwards {
+                controls.end - distance
+            } else {
+                controls.start + distance - 1
+            };
+            next = Some((candidate, control));
+            steps -= distance;
+            if steps == 0 {
+                break;
+            }
+        }
+        if let Some((index, control)) = next {
+            if control == 0 {
+                self.focus_activity(cells, index);
+            } else {
+                let id = cells[index].activity_ids()[control - 1].clone();
+                self.focus_command(cells, index, id);
+            }
+        }
+    }
+
+    fn focus_command(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize, id: String) {
+        let Some(command) = cells[index]
+            .activity_ids()
+            .iter()
+            .position(|other| *other == id)
+        else {
+            return;
+        };
+        let Some(layout) = self.layout(cells, index) else {
+            return;
+        };
+        let Some(&offset) = layout.command_offsets.get(command) else {
+            return;
+        };
+        let key = EntryKey::cell(&cells[index]);
+        let row = layout.row_for_offset(offset);
+        if !self
+            .visible
+            .iter()
+            .any(|visible| visible.key == key && visible.row == row)
+        {
+            self.cancel_beginning();
+            self.position = Position::Reading(Anchor {
+                key,
+                index,
+                offset,
+                row_bias: 0,
+            });
+        }
+        self.disclosure.focused = Some(Focus::Command(id));
     }
 
     pub(super) fn canonical_activity_index(
@@ -283,7 +406,7 @@ impl TranscriptView {
                 && row.activity_ids.iter().any(|id| ids.contains(id))
                 && row.row == usize::from(row.layout.separated)
         });
-        self.disclosure.focused = Some(ids);
+        self.disclosure.focused = Some(Focus::Group(ids));
         if !header_visible {
             self.jump_to_entry(cells, index);
         }
@@ -295,8 +418,12 @@ impl TranscriptView {
         if ids.is_empty() {
             return;
         }
-        let key = self.entry_key(cells, index);
+        let key = EntryKey::cell(&cells[index]);
         let matched = self.is_search_expanded(key);
+        let command = match self.disclosure.focused.take() {
+            Some(Focus::Command(id)) => Some(id),
+            _ => None,
+        };
         let previous_top = self.visible.first().map(|visible| {
             let offset = visible.layout.position_at(visible.row, /*column*/ 0);
             (
@@ -319,7 +446,8 @@ impl TranscriptView {
             .and_then(|(key, top_ids, offset, row_bias)| {
                 let unchanged = cells.iter().position(|cell| EntryKey::cell(cell) == key);
                 let top = unchanged.or_else(|| self.canonical_activity_index(cells, &top_ids))?;
-                let preserve_offset = unchanged.is_some() && top != index;
+                let preserve_offset =
+                    unchanged.is_some() && (top != index || (command.is_some() && !matched));
                 Some(Anchor {
                     key: EntryKey::cell(&cells[top]),
                     index: top,
@@ -333,18 +461,26 @@ impl TranscriptView {
                 offset: 0,
                 row_bias: 0,
             });
-        if matched || self.disclosure.is_expanded(&ids) {
+        if let Some(id) = &command {
+            self.disclosure.expanded.extend(ids.iter().cloned());
+            if !self.disclosure.commands.remove(id) && !matched {
+                self.disclosure.commands.insert(id.clone());
+            }
+        } else if matched || self.disclosure.is_expanded(&ids) {
             self.disclosure.expanded.retain(|id| !ids.contains(id));
         } else {
             self.disclosure.expanded.extend(ids.iter().cloned());
         }
-        self.disclosure.focused = Some(ids);
+        self.disclosure.focused = Some(Focus::Group(ids));
         self.position = Position::Reading(anchor);
         self.cache.clear();
         self.live_key = None;
         self.live_separated = None;
         if matched {
             self.invalidate_held_search();
+        }
+        if let Some(id) = command {
+            self.focus_command(cells, index, id);
         }
     }
 

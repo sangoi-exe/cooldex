@@ -1312,3 +1312,139 @@ fn spoken_prompt_selection_keeps_its_fallback_contrast() {
         },
     );
 }
+
+fn exploration(names: &[&str]) -> Arc<dyn HistoryCell> {
+    let mut reads = names.iter().map(|name| {
+        let command = vec!["cat".to_owned(), format!("{name}.txt")];
+        let parsed = codex_shell_command::parse_command::parse_command(&command);
+        let mut cell = crate::exec_cell::new_active_exec_command(
+            name.to_string(),
+            command,
+            parsed,
+            codex_app_server_protocol::CommandExecutionSource::UnifiedExecStartup,
+            None,
+            false,
+        );
+        cell.complete_call(
+            name,
+            crate::exec_cell::CommandOutput::new(0, format!("{name} output")),
+            std::time::Duration::ZERO,
+        );
+        cell
+    });
+    let mut group = reads.next().unwrap();
+    for read in reads {
+        group
+            .append_reasoning(crate::history_cell::new_reasoning_summary_block(
+                vec!["Checking another file".to_owned()],
+                std::path::Path::new("."),
+            ))
+            .unwrap();
+        group.append_completed(read).unwrap();
+    }
+    Arc::new(group)
+}
+
+#[test]
+fn exploration_commands_toggle_independently_and_copy_in_order() {
+    let cells = [exploration(&["first", "second"])];
+    let mut view = TranscriptView::default();
+    render(&mut view, &cells, 72, 20);
+    for key in [KeyCode::F(4), KeyCode::Enter] {
+        view.handle_key(key.into(), &cells);
+    }
+    let summary = text(&render(&mut view, &cells, 72, 20));
+    assert!(summary.contains("+ $ cat first.txt"));
+    assert!(summary.contains("+ $ cat second.txt"));
+    assert!(!summary.contains("output"));
+    for key in [KeyCode::Down, KeyCode::Right] {
+        view.handle_key(key.into(), &cells);
+    }
+    let first = text(&render(&mut view, &cells, 72, 20));
+    assert!(first.contains("first output"));
+    assert!(!first.contains("second output"));
+    let second = first
+        .lines()
+        .position(|line| line.starts_with("+ $ cat second"))
+        .unwrap();
+    view.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: second as u16,
+            modifiers: KeyModifiers::NONE,
+        },
+        &cells,
+    );
+    let both = text(&render(&mut view, &cells, 72, 20));
+    let end = both
+        .lines()
+        .position(|line| line.starts_with("second output"))
+        .unwrap();
+    view.begin_selection(&cells, 0, 0, 1);
+    view.extend_selection(60, end as u16);
+    let copy = view.selected_text(&cells).unwrap();
+    let mut rest = copy.as_str();
+    for part in [
+        "cat first.txt",
+        "first output",
+        "Checking another file",
+        "cat second.txt",
+        "second output",
+    ] {
+        rest = rest
+            .split_once(part)
+            .expect("chronological command source")
+            .1;
+    }
+    assert!(!copy.contains('−') && !copy.contains('$'));
+    view.end_selection(&cells);
+    view.handle_key(KeyCode::Left.into(), &cells);
+    let collapsed = text(&render(&mut view, &cells, 72, 20));
+    assert!(collapsed.contains("first output"));
+    assert!(!collapsed.contains("second output"));
+    for key in [KeyCode::Home, KeyCode::Left] {
+        view.handle_key(key.into(), &cells);
+    }
+    let closed = text(&render(&mut view, &cells, 72, 20));
+    assert!(closed.contains("Explored") && !closed.contains("first output"));
+    view.handle_key(KeyCode::Right.into(), &cells);
+    assert_eq!(text(&render(&mut view, &cells, 72, 20)), collapsed);
+}
+
+#[test]
+fn exploration_focus_survives_regrouping_and_find_restores_manual_output() {
+    let mut cells = vec![exploration(&["first", "second"])];
+    let mut view = TranscriptView::default();
+    render(&mut view, &cells, 72, 20);
+    for key in [
+        KeyCode::F(4),
+        KeyCode::Enter,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Enter,
+    ] {
+        view.handle_key(key.into(), &cells);
+    }
+    let before = text(&render(&mut view, &cells, 72, 20));
+    assert!(before.contains("second output") && !before.contains("first output"));
+    cells.insert(0, exploration(&["older"]));
+    let joined = exploration(&["older", "first", "second"]);
+    view.history_loaded(&cells, 0..1);
+    view.replace_group(&cells, 0..2, &joined);
+    cells = vec![joined];
+    view.handle_key(KeyCode::Left.into(), &cells);
+    assert!(!view.layout(&cells, 0).unwrap().text().contains("output"));
+    view.handle_key(KeyCode::Right.into(), &cells);
+    let manual = view.layout(&cells, 0).unwrap();
+    assert!(manual.text().contains("second output"));
+    assert!(!manual.text().contains("first output"));
+    assert!(!manual.text().contains("older output"));
+    view.begin_search();
+    view.paste_search("first output");
+    assert!(!view.advance_search(&cells));
+    let found = text(&render(&mut view, &cells, 50, 20));
+    assert!(found.contains("first output"));
+    view.cancel_search();
+    assert_eq!(view.layout(&cells, 0).unwrap().text(), manual.text());
+}
