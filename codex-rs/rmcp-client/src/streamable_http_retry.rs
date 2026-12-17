@@ -14,6 +14,7 @@ use tracing::warn;
 
 use crate::elicitation_client_service::ElicitationClientService;
 use crate::http_client_adapter::StreamableHttpClientAdapterError;
+use crate::http_client_adapter::is_retryable_http_status;
 use crate::oauth::OAuthRuntime;
 
 use super::InitializeContext;
@@ -106,6 +107,20 @@ impl RmcpClient {
         unreachable!("initialize retry loop should return on success or final error")
     }
 
+    /// Only an explicit transient HTTP rejection before session establishment permits a later-turn retry.
+    pub fn is_transient_http_initialize_error(error: &anyhow::Error) -> bool {
+        let Some(error) = error.downcast_ref::<HandshakeError>() else {
+            return false;
+        };
+        matches!(
+            handshake_http_error(&error.source),
+            Some((
+                "send initialize request" | "send discover request",
+                StreamableHttpError::Client(StreamableHttpClientAdapterError::HandshakeRejected { status, .. }),
+            )) if StatusCode::from_u16(*status).is_ok_and(is_retryable_http_status)
+        )
+    }
+
     fn is_retryable_initialize_error(error: &anyhow::Error) -> bool {
         error.chain().any(|source| {
             source
@@ -118,31 +133,13 @@ impl RmcpClient {
     }
 
     fn is_retryable_client_initialize_error(error: &rmcp::service::ClientInitializeError) -> bool {
-        match error {
-            rmcp::service::ClientInitializeError::LegacyFallbackFailed { fallback, .. } => {
-                Self::is_retryable_client_initialize_error(fallback)
+        match handshake_http_error(error) {
+            Some(("send initialize request" | "send discover request", error)) => {
+                Self::is_retryable_streamable_http_error(error)
             }
-            rmcp::service::ClientInitializeError::TransportError { error, context }
-                if matches!(
-                    context.as_ref(),
-                    "send initialize request" | "send discover request"
-                ) =>
-            {
-                error
-                    .error
-                    .downcast_ref::<StreamableHttpError<StreamableHttpClientAdapterError>>()
-                    .is_some_and(Self::is_retryable_streamable_http_error)
-            }
-            rmcp::service::ClientInitializeError::TransportError { error, context }
-                if context.as_ref() == "send initialized notification" =>
-            {
-                error
-                    .error
-                    .downcast_ref::<StreamableHttpError<StreamableHttpClientAdapterError>>()
-                    .is_some_and(|error| {
-                        matches!(error, StreamableHttpError::TransportChannelClosed)
-                            || Self::is_retryable_streamable_http_error(error)
-                    })
+            Some(("send initialized notification", error)) => {
+                matches!(error, StreamableHttpError::TransportChannelClosed)
+                    || Self::is_retryable_streamable_http_error(error)
             }
             _ => false,
         }
@@ -152,6 +149,10 @@ impl RmcpClient {
         error: &StreamableHttpError<StreamableHttpClientAdapterError>,
     ) -> bool {
         match error {
+            StreamableHttpError::Client(StreamableHttpClientAdapterError::HandshakeRejected {
+                status,
+                ..
+            }) => StatusCode::from_u16(*status).is_ok_and(is_retryable_http_status),
             StreamableHttpError::Client(StreamableHttpClientAdapterError::Auth(
                 codex_api::AuthError::Transient(_),
             )) => true,
@@ -202,16 +203,16 @@ fn is_retryable_unexpected_server_response(message: &str) -> bool {
     is_retryable_http_status(status)
 }
 
-fn is_retryable_http_status(status: StatusCode) -> bool {
-    matches!(
-        status,
-        StatusCode::REQUEST_TIMEOUT
-            | StatusCode::TOO_MANY_REQUESTS
-            | StatusCode::INTERNAL_SERVER_ERROR
-            | StatusCode::BAD_GATEWAY
-            | StatusCode::SERVICE_UNAVAILABLE
-            | StatusCode::GATEWAY_TIMEOUT
-    )
+fn handshake_http_error(
+    mut error: &rmcp::service::ClientInitializeError,
+) -> Option<(&str, &StreamableHttpError<StreamableHttpClientAdapterError>)> {
+    while let rmcp::service::ClientInitializeError::LegacyFallbackFailed { fallback, .. } = error {
+        error = fallback;
+    }
+    let rmcp::service::ClientInitializeError::TransportError { error, context } = error else {
+        return None;
+    };
+    Some((context.as_ref(), error.error.downcast_ref()?))
 }
 
 fn remaining_initialize_timeout(

@@ -106,6 +106,8 @@ pub(crate) enum StreamableHttpClientAdapterError {
     Auth(#[from] codex_api::AuthError),
     #[error("streamable HTTP session expired with 404 Not Found")]
     SessionExpired404,
+    #[error("unexpected server response: HTTP {status}: {body}")]
+    HandshakeRejected { status: u16, body: String },
     #[error(transparent)]
     HttpRequest(#[from] ExecServerError),
     #[error("invalid HTTP header: {0}")]
@@ -372,13 +374,18 @@ impl StreamableHttpClient for StreamableHttpClientAdapter {
                 );
                 return Ok(StreamableHttpPostResponse::Json(legacy_error, session_id));
             }
+            let body = body_preview(String::from_utf8_lossy(&body).to_string());
+            // Merge-safety anchor: attach the status to this failed POST, never to a later retry or legacy fallback.
+            if is_discovery_request || mcp_method.as_deref() == Some("initialize") {
+                return Err(StreamableHttpError::Client(
+                    StreamableHttpClientAdapterError::HandshakeRejected {
+                        status: response.status,
+                        body,
+                    },
+                ));
+            }
             return Err(StreamableHttpError::UnexpectedServerResponse(
-                format!(
-                    "HTTP {}: {}",
-                    response.status,
-                    body_preview(String::from_utf8_lossy(&body).to_string())
-                )
-                .into(),
+                format!("HTTP {}: {body}", response.status).into(),
             ));
         }
         match content_type.as_deref() {
@@ -782,7 +789,7 @@ fn retryable_post_response_status(mcp_method: Option<&str>, status: u16) -> bool
         )
 }
 
-fn is_retryable_http_status(status: StatusCode) -> bool {
+pub(crate) fn is_retryable_http_status(status: StatusCode) -> bool {
     matches!(
         status,
         StatusCode::REQUEST_TIMEOUT

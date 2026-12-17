@@ -182,6 +182,11 @@ impl Session {
             error!("MCP runtime refresh semaphore closed");
             return;
         };
+        self.reconcile_mcp_runtime().await;
+    }
+
+    /// Caller holds the refresh permit through reconciliation and any subsequent capture.
+    async fn reconcile_mcp_runtime(self: &Arc<Self>) {
         loop {
             // Compare and rebuild from current environments, not choices saved for a future turn.
             let environments = self.services.turn_environments.snapshot().await;
@@ -406,7 +411,6 @@ impl Session {
         {
             self.mark_mcp_runtime_dirty();
         }
-        self.refresh_mcp_if_dirty().await;
         // Prewarm and other context-only captures must not start cloud discovery.
         let is_active_regular_turn = {
             let active_turn = self.active_turn.lock().await;
@@ -419,6 +423,7 @@ impl Session {
                 })
         };
         if is_active_regular_turn {
+            self.refresh_mcp_if_dirty().await;
             // Refresh cloud catalogs without holding the MCP permit or active-turn lock.
             for contributor in self.services.extensions.turn_lifecycle_contributors() {
                 if contributor
@@ -434,7 +439,23 @@ impl Session {
                     self.mark_mcp_runtime_dirty();
                 }
             }
-            self.refresh_mcp_if_dirty().await;
+        }
+        // Merge-safety anchor: refresh_mcp_if_dirty acquires this same permit; reconcile directly before binding.
+        let Ok(_refresh) = self.mcp_refresh.acquire().await else {
+            error!("MCP runtime refresh semaphore closed");
+            let config = Arc::new(self.runtime_mcp_config(&turn_context.config).await);
+            return Arc::new(codex_mcp::McpBinding::empty(config));
+        };
+        self.reconcile_mcp_runtime().await;
+        struct FirstMcpCapture;
+        if is_active_regular_turn
+            && turn_context
+                .extension_data
+                .insert_if(FirstMcpCapture, |seen| seen.is_none())
+        {
+            AuthStorageOriginator::from_client_name(&turn_context.originator)
+                .scope(self.services.mcp_runtime.retry_failed_http_startups())
+                .await;
         }
         let required_servers = required_servers
             .iter()

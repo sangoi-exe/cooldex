@@ -352,6 +352,19 @@ impl McpServerConnectionIdentity {
             && self.requires_read_only_mcp_tools == other.requires_read_only_mcp_tools
     }
 
+    /// A retry may resolve credentials again after the shared catalog key was captured.
+    pub(crate) fn has_fixed_http_credentials(&self) -> bool {
+        self.runtime_auth.is_none()
+            && self.oauth_store.is_none()
+            && !matches!(self.auth, McpServerAuth::EmaAuth)
+            && matches!(&self.transport, McpServerTransportConfig::StreamableHttp {
+                bearer_token_env_var: None,
+                env_http_headers,
+                http_headers_helper: None,
+                ..
+            } if env_http_headers.as_ref().is_none_or(HashMap::is_empty))
+    }
+
     pub(crate) fn oauth_credentials(&self) -> Result<Option<&StoredOAuthTokens>, &String> {
         self.oauth_credentials.as_ref().map(|credentials| {
             credentials

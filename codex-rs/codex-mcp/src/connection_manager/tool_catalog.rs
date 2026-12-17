@@ -21,6 +21,8 @@ use super::catalog_telemetry::emit_binding_catalog;
 use super::catalog_telemetry::record_binding_catalog_size;
 use super::catalog_telemetry::tool_definition_json_bytes;
 use crate::binding::McpBinding;
+use crate::binding::McpBindingCatalog;
+use crate::binding::McpCallSource;
 use crate::binding::PreparedMcpCall;
 use crate::binding::PreparedToolInfo;
 use crate::binding_clients::McpBindingClients;
@@ -127,6 +129,7 @@ impl McpConnectionSet {
         required_plugins: &HashSet<String>,
     ) -> Option<HashMap<String, BindingCatalogRevision>> {
         let mut revisions = HashMap::new();
+        let mut notifications = Vec::new();
         for (server_name, view) in &self.servers {
             let startup_complete = view
                 .connection
@@ -171,14 +174,16 @@ impl McpConnectionSet {
                 }
                 return None;
             };
-            if client.client.is_closed().await
-                || (view.refresh_tool_list
-                    && !view.connection.client.is_codex_apps_mcp_server
-                    && !client
-                        .tool_catalog
-                        .notifications_current(&client.client.tool_list_revision()))
-            {
+            if client.client.is_closed().await {
                 return None;
+            }
+            if view.refresh_tool_list && !view.connection.client.is_codex_apps_mcp_server {
+                let changes = client.client.tool_list_revision();
+                let epoch = changes.current();
+                if !client.tool_catalog.notifications_current(&changes) {
+                    return None;
+                }
+                notifications.push((changes, epoch));
             }
             let revision = client.tool_catalog.read(|catalog| catalog.revision).await;
             revisions.insert(
@@ -188,6 +193,13 @@ impl McpConnectionSet {
                     revision,
                 }),
             );
+        }
+        // A later read may yield while an earlier server notifies, even if another step consumes the change.
+        if notifications
+            .iter()
+            .any(|(changes, epoch)| changes.current() != *epoch)
+        {
+            return None;
         }
         Some(revisions)
     }
@@ -341,7 +353,7 @@ impl McpConnectionSet {
                     return (server_name, view, cached_tools);
                 }
                 if !must_wait_for_startup && optional_mcp_startup_grace.is_zero() {
-                    if let Some(cache) = view.connection.client.tool_catalog_cache_context.as_ref()
+                    if view.connection.startup_retries == 0 && let Some(cache) = view.connection.client.tool_catalog_cache_context.as_ref()
                     {
                         cache.optional_startup_deadline(
                             tokio::time::Instant::now(),
@@ -353,7 +365,7 @@ impl McpConnectionSet {
                     let optional_startup_deadline = if view.connection.startup_is_dormant() {
                         tokio::time::Instant::now() + optional_mcp_startup_grace
                     } else {
-                        *self.optional_startup_deadline.get_or_init(|| {
+                        *view.optional_startup_deadline.get_or_init(|| {
                             tokio::time::Instant::now() + optional_mcp_startup_grace
                         })
                     };
@@ -362,6 +374,7 @@ impl McpConnectionSet {
                         .client
                         .tool_catalog_cache_context
                         .as_ref()
+                        .filter(|_| view.connection.startup_retries == 0)
                         .map(|cache| {
                             cache.optional_startup_deadline(
                                 optional_startup_deadline,
@@ -500,12 +513,12 @@ impl McpConnectionSet {
         let mut pending_calls = Vec::with_capacity(listed_tools.len());
         for tool_info in listed_tools {
             let model_visible = crate::tool_is_model_visible(&tool_info);
-            let Some((client, snapshot)) = clients.get(&tool_info.server_name) else {
+            if !clients.contains_key(&tool_info.server_name) {
                 if model_visible {
                     tools.push(tool_info);
                 }
                 continue;
-            };
+            }
             if config
                 .permission_profile_for_server(&tool_info.server_name)
                 .is_none()
@@ -524,44 +537,98 @@ impl McpConnectionSet {
             } else {
                 PendingCallToolInfo::Owned(tool_info.into())
             };
-            pending_calls.push((pending_tool_info, Arc::clone(client), Arc::clone(snapshot)));
+            pending_calls.push(pending_tool_info);
         }
         let tools: Arc<[ToolInfo]> = tools.into();
-        let mut calls = std::collections::HashMap::with_capacity(pending_calls.len());
-        for (pending_tool_info, client, snapshot) in pending_calls {
+        let mut calls = HashMap::<_, HashMap<_, _>>::with_capacity(clients.len());
+        for pending_tool_info in pending_calls {
             let tool_info = match pending_tool_info {
                 PendingCallToolInfo::BindingCatalog(tool_index) => {
                     PreparedToolInfo::from_binding_catalog(Arc::clone(&tools), tool_index)
                 }
                 PendingCallToolInfo::Owned(tool_info) => tool_info,
             };
-            let Some(call) = self.prepare_call(tool_info, client, Arc::clone(&config), snapshot)
-            else {
-                continue;
-            };
-            calls.insert(
-                (
-                    call.server_name().to_string(),
-                    call.tool_info().tool.name.to_string(),
-                ),
-                call,
-            );
+            calls
+                .entry(tool_info.get().server_name.clone())
+                .or_default()
+                .insert(tool_info.get().tool.name.to_string(), tool_info);
         }
-        let clients = Arc::new(McpBindingClients::new(
-            clients
-                .into_iter()
-                .map(|(server_name, (client, _))| (server_name, client))
-                .collect(),
-            self.deferred_server_names(),
-        ));
-        McpBinding::new(
-            Arc::clone(self),
+        self.bind_catalog(
+            Arc::new(McpBindingCatalog { tools, calls }),
             clients,
             config,
             plugins_available,
-            tools,
-            calls,
         )
+    }
+
+    fn bind_catalog(
+        self: &Arc<Self>,
+        catalog: Arc<McpBindingCatalog>,
+        clients: HashMap<String, (Arc<ManagedClient>, Arc<ToolCatalogSnapshot>)>,
+        config: Arc<crate::McpConfig>,
+        plugins_available: bool,
+    ) -> McpBinding {
+        let mut sources = HashMap::with_capacity(catalog.calls.len());
+        let mut ready_clients = HashMap::with_capacity(clients.len());
+        for (name, (client, snapshot)) in clients {
+            if catalog.calls.contains_key(&name)
+                && let Some(source) = self.call_source(&name, snapshot)
+            {
+                sources.insert(name.clone(), source);
+            }
+            ready_clients.insert(name, client);
+        }
+        McpBinding::new(
+            Arc::clone(self),
+            Arc::new(McpBindingClients::new(
+                ready_clients,
+                self.deferred_server_names(),
+            )),
+            config,
+            plugins_available,
+            catalog,
+            sources,
+        )
+    }
+
+    /// Reacquire exact live snapshots, including clients that only provide resources.
+    pub(crate) async fn rebind_catalog(
+        self: &Arc<Self>,
+        catalog: Arc<McpBindingCatalog>,
+        revisions: &HashMap<String, BindingCatalogRevision>,
+        config: &Arc<crate::McpConfig>,
+        plugins_available: bool,
+        required_servers: &[String],
+        required_plugins: &HashSet<String>,
+    ) -> Option<McpBinding> {
+        let mut clients = HashMap::with_capacity(revisions.len());
+        for (name, revision) in revisions {
+            let BindingCatalogRevision::Ready(revision) = revision else {
+                continue;
+            };
+            let view = self.servers.get(name)?;
+            let mut client = view.connection.client.ready_client()?;
+            if !Arc::ptr_eq(&client.tool_catalog, &revision.catalog) {
+                return None;
+            }
+            let snapshot = client.tool_catalog.read(Arc::new).await;
+            if snapshot.revision != revision.revision {
+                return None;
+            }
+            client.tool_timeout = view.tool_timeout;
+            clients.insert(name.clone(), (Arc::new(client), snapshot));
+        }
+        if catalog.calls.keys().any(|name| {
+            !clients.contains_key(name) || config.permission_profile_for_server(name).is_none()
+        }) {
+            return None;
+        }
+        let binding = self.bind_catalog(catalog, clients, Arc::clone(config), plugins_available);
+        // Also catches pending notifications and cached servers that completed during the reads.
+        let current = self
+            .stable_catalog_revisions(required_servers, required_plugins)
+            .await?;
+        (current == *revisions).then_some(binding)
     }
 
     #[instrument(level = "trace", skip_all)]
@@ -628,26 +695,32 @@ impl McpConnectionSet {
         tool_catalog_snapshot: Arc<ToolCatalogSnapshot>,
     ) -> Option<PreparedMcpCall> {
         let tool_info = tool_info.into();
-        let (server_metadata, plugin_id, selected_plugin_server) = {
-            let server_name = &tool_info.get().server_name;
-            let view = self.servers.get(server_name)?;
-            (
-                view.metadata.clone(),
-                self.plugin_id_for_mcp_server_name(server_name)
-                    .map(str::to_string),
-                self.is_selected_plugin_mcp_server(server_name),
-            )
-        };
+        let source = self.call_source(&tool_info.get().server_name, tool_catalog_snapshot)?;
         PreparedMcpCall::new(
             Arc::clone(self),
             client,
             config,
-            tool_catalog_snapshot,
+            source.snapshot,
             tool_info,
-            server_metadata,
-            plugin_id,
-            selected_plugin_server,
+            source.metadata,
+            source.plugin_id,
+            source.selected_plugin_server,
         )
+    }
+
+    fn call_source(
+        &self,
+        server_name: &str,
+        snapshot: Arc<ToolCatalogSnapshot>,
+    ) -> Option<McpCallSource> {
+        Some(McpCallSource {
+            snapshot,
+            metadata: self.servers.get(server_name)?.metadata.clone(),
+            plugin_id: self
+                .plugin_id_for_mcp_server_name(server_name)
+                .map(str::to_string),
+            selected_plugin_server: self.is_selected_plugin_mcp_server(server_name),
+        })
     }
 
     /// Refreshes one exact Apps catalog, preserving the raw inventory for app policy.
