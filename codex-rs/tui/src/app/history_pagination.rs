@@ -93,8 +93,8 @@ impl App {
                 store.turns.clone(),
             )
         };
-        // Merge-safety anchor: an edit can remove a late item and replay the now-empty
-        // turn. Its notice is already present even if this page restores an earlier item.
+        // Merge-safety anchor: an edit can replay a known-empty turn before the
+        // preceding turn's page arrives. That page must not repeat the notice.
         let replayed_empty_turns = turns
             .iter()
             .filter(|turn| {

@@ -147,6 +147,7 @@ impl AppServerSession {
                 .map(|item| item.id().to_string())
                 .collect::<HashSet<_>>();
             let mut surviving = Vec::new();
+            let mut has_unloaded_items = false;
             let mut cursor = None;
             let mut seen_cursors = HashSet::new();
             loop {
@@ -167,6 +168,8 @@ impl AppServerSession {
                     }
                     if remaining.remove(entry.item.id()) {
                         surviving.push(ThreadItem::from(entry));
+                    } else {
+                        has_unloaded_items = true;
                     }
                 }
                 if remaining.is_empty() {
@@ -191,6 +194,11 @@ impl AppServerSession {
                 .eq(surviving.iter().filter(is_prompt).map(ThreadItem::id))
             {
                 color_eyre::eyre::bail!("retained prompts no longer match the reverted thread");
+            }
+            // Removing the only loaded result does not make a turn empty if an
+            // earlier item still exists. Its page owns the terminal notice.
+            if surviving.is_empty() && has_unloaded_items {
+                turn.items_view = TurnItemsView::NotLoaded;
             }
             turn.items = surviving;
         }

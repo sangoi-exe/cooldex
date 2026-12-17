@@ -137,6 +137,13 @@ async fn prompt_edit_keeps_itemless_notice_and_saved_duration() -> Result<()> {
 
 #[tokio::test]
 async fn prompt_edit_does_not_repeat_terminal_notices_when_older_items_arrive() -> Result<()> {
+    for neighbor_has_prompt in [false, true] {
+        Box::pin(check_edited_notice_order(neighbor_has_prompt)).await?;
+    }
+    Ok(())
+}
+
+async fn check_edited_notice_order(neighbor_has_prompt: bool) -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let (thread_id, path) = create_prompt_edit_rollout(&app.config, &[], None).await?;
     append_turn_start(&path, "early").await?;
@@ -146,15 +153,24 @@ async fn prompt_edit_does_not_repeat_terminal_notices_when_older_items_arrive() 
         &RolloutItem::EventMsg(interrupted_turn("early")),
     )
     .await?;
-    append_turn_start(&path, "empty").await?;
+    append_turn_start(&path, "neighbor").await?;
+    if neighbor_has_prompt {
+        append_item(
+            &path,
+            thread_id,
+            "neighbor",
+            user_item("neighbor-input", "neighbor prompt"),
+        )
+        .await?;
+    }
     let failure = ErrorEvent {
-        message: "itemless failure".into(),
+        message: "neighbor failure".into(),
         codex_error_info: None,
         misalignment: None,
     };
     codex_rollout::append_rollout_item_to_path(
         &path,
-        &RolloutItem::EventMsg(completed_turn("empty", Some(failure))),
+        &RolloutItem::EventMsg(completed_turn("neighbor", Some(failure))),
     )
     .await?;
     for id in ["retained", "selected"] {
@@ -182,21 +198,26 @@ async fn prompt_edit_does_not_repeat_terminal_notices_when_older_items_arrive() 
     let edited = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
     assert_eq!(app.chat_widget.composer_text_with_pending(), "selected");
     assert!(!edited.contains("older prompt"));
+    assert!(!edited.contains("neighbor prompt"));
+    assert!(!edited.contains("late answer"));
+    assert!(!edited.contains("Conversation interrupted"), "{edited}");
+    assert_eq!(
+        edited.matches("neighbor failure").count(),
+        usize::from(!neighbor_has_prompt),
+        "{edited}"
+    );
     load_older_prompts(&mut app, &mut tui, &mut server, &mut events, thread_id).await?;
     let paged = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
-    assert_eq!(paged.matches("older prompt").count(), 1);
-    for transcript in [edited, paged] {
-        assert!(!transcript.contains("late answer"), "{transcript}");
-        assert_eq!(
-            transcript.matches("Conversation interrupted").count(),
-            1,
-            "{transcript}"
-        );
-        assert_eq!(
-            transcript.matches("itemless failure").count(),
-            1,
-            "{transcript}"
-        );
+    assert!(!paged.contains("late answer"), "{paged}");
+    let mut expected = vec!["older prompt", "Conversation interrupted"];
+    if neighbor_has_prompt {
+        expected.push("neighbor prompt");
+    }
+    expected.extend(["neighbor failure", "retained"]);
+    let mut remaining = paged.as_str();
+    for marker in expected {
+        assert_eq!(paged.matches(marker).count(), 1, "{paged}");
+        remaining = remaining.split_once(marker).expect("ordered transcript").1;
     }
     server.shutdown().await?;
     Ok(())
