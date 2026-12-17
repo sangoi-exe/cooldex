@@ -424,6 +424,7 @@ impl ChatWidget {
     /// separated by newlines rather than auto-submitting the next one.
     pub(super) fn on_interrupted_turn(&mut self, reason: TurnAbortReason) {
         self.requeue_image_submission();
+        let turn_pending_start = self.input_queue.user_turn_pending_start;
         // Finalize, log a gentle prompt, and clear running state.
         self.finalize_turn();
         // Cancellation means idle in the program-status protocol, not a failed task.
@@ -431,13 +432,23 @@ impl ChatWidget {
             self.status_state.program_status_after_turn =
                 crate::terminal_program_status::ProgramStatus::Idle;
         }
-        let send_pending_steers_immediately =
-            self.input_queue.submit_pending_steers_after_interrupt;
-        self.input_queue.submit_pending_steers_after_interrupt = false;
+        // A receipt can acknowledge the last steer between Esc and the interruption.
+        let retry_requested =
+            std::mem::take(&mut self.input_queue.submit_pending_steers_after_interrupt);
+        let retry = retry_requested && !self.input_queue.pending_steers.is_empty();
         if self.interrupted_turn_notice_mode != InterruptedTurnNoticeMode::Suppress {
-            if send_pending_steers_immediately {
+            let steer_notice = if retry {
+                Some("Model interrupted to submit steer instructions.")
+            } else if !retry_requested || reason == TurnAbortReason::BudgetLimited {
+                None
+            } else if turn_pending_start || self.has_queued_follow_up_messages() {
+                Some("Interrupted.")
+            } else {
+                Some("Interrupted. Send a follow-up to continue.")
+            };
+            if let Some(message) = steer_notice {
                 self.add_to_history(history_cell::new_info_event(
-                    "Model interrupted to submit steer instructions.".to_owned(),
+                    message.to_owned(),
                     /*hint*/ None,
                 ));
             } else {
@@ -453,7 +464,7 @@ impl ChatWidget {
         // The server has already discarded pending input by the time the
         // interrupted turn reaches the UI, so any unacknowledged steers still
         // tracked here must be restored locally instead of waiting for a later commit.
-        if send_pending_steers_immediately {
+        if retry {
             let pending_steers = self
                 .input_queue
                 .pending_steers
@@ -463,7 +474,7 @@ impl ChatWidget {
                 .iter()
                 .any(|pending| pending.source == UserMessageSource::QuestionAnswer)
             {
-                // Keep answers intact when an interrupt retries uncommitted input.
+                // Merge-safety anchor: retry answers through the local queue in source order, never merged into a prompt.
                 for pending in pending_steers {
                     self.input_queue
                         .rejected_steers_queue
@@ -484,7 +495,7 @@ impl ChatWidget {
                         source,
                     );
                 }
-            } else if !pending_steers.is_empty() {
+            } else {
                 let (user_message, history_record) = merge_user_messages_with_history_record(
                     pending_steers
                         .into_iter()
@@ -497,8 +508,6 @@ impl ChatWidget {
                     ShellEscapePolicy::Allow,
                     UserMessageSource::Prompt,
                 );
-            } else if let Some(combined) = self.drain_pending_messages_for_restore() {
-                self.restore_composer_state(combined);
             }
         } else if let Some(combined) = self.drain_pending_messages_for_restore() {
             self.restore_composer_state(combined);

@@ -224,6 +224,84 @@ async fn esc_interrupt_sends_all_pending_steers_immediately_and_keeps_existing_d
 }
 
 #[tokio::test]
+async fn last_steer_receipt_arrives_between_esc_and_interrupt() {
+    for (queued, expected_notice, expected_draft) in [
+        (
+            false,
+            "• Interrupted. Send a follow-up to continue.",
+            "draft",
+        ),
+        (true, "• Interrupted.", "queued\ndraft"),
+    ] {
+        let (mut chat, mut rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+        chat.thread_id = Some(ThreadId::new());
+        handle_turn_started(&mut chat, "turn-1");
+        chat.apply_external_edit("correction".into());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        next_submit_op(&mut op_rx);
+        let client_id = chat.input_queue.pending_steers[0].client_id.clone();
+        if queued {
+            chat.input_queue
+                .queued_user_messages
+                .push_back(UserMessage::from("queued".to_string()).into());
+        }
+        chat.apply_external_edit("draft".into());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+        next_interrupt_op(&mut op_rx);
+
+        chat.handle_thread_item(
+            AppServerThreadItemPayload::UserMessage {
+                id: "user-1".to_string(),
+                client_id: Some(client_id),
+                content: vec![UserInput::Text {
+                    text: "correction".to_string(),
+                    text_elements: Vec::new(),
+                }],
+            },
+            "turn-1".to_string(),
+            ThreadItemRenderSource::Live,
+        );
+        assert!(chat.input_queue.pending_steers.is_empty());
+        let _ = drain_insert_history(&mut rx);
+        handle_turn_interrupted(&mut chat, "turn-1");
+
+        assert_no_submit_op(&mut op_rx);
+        assert_eq!(chat.bottom_pane.composer_text(), expected_draft);
+        let cells = drain_insert_history(&mut rx);
+        assert_eq!(cells.len(), 1);
+        assert_eq!(lines_to_single_string(&cells[0]).trim(), expected_notice);
+    }
+}
+
+#[tokio::test]
+async fn esc_retries_only_steers_still_pending_after_receipt() {
+    let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.thread_id = Some(ThreadId::new());
+    handle_turn_started(&mut chat, "turn-1");
+    for text in ["acknowledged", "remaining"] {
+        chat.apply_external_edit(text.into());
+        chat.handle_key_event(KeyEvent::from(KeyCode::Enter));
+        next_submit_op(&mut op_rx);
+    }
+    chat.handle_key_event(KeyEvent::from(KeyCode::Esc));
+    next_interrupt_op(&mut op_rx);
+    complete_user_message(&mut chat, "user-1", "acknowledged");
+    handle_turn_interrupted(&mut chat, "turn-1");
+
+    let Op::UserTurn { items, .. } = next_submit_op(&mut op_rx) else {
+        panic!("expected remaining steer to submit");
+    };
+    assert_eq!(
+        items,
+        vec![UserInput::Text {
+            text: "remaining".to_string(),
+            text_elements: Vec::new(),
+        }]
+    );
+    assert_no_submit_op(&mut op_rx);
+}
+
+#[tokio::test]
 async fn esc_with_pending_steers_overrides_agent_command_interrupt_behavior() {
     let (mut chat, _rx, mut op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
     chat.thread_id = Some(ThreadId::new());
