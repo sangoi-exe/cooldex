@@ -2,6 +2,8 @@
 //! Keep the projected declaration and invocation pin private to its sampling step.
 
 use super::McpBinding;
+use super::McpBindingCatalog;
+use super::PreparedToolInfo;
 use crate::CODEX_APPS_MCP_SERVER_NAME;
 use crate::MCP_TOOL_CODEX_APPS_META_KEY;
 use crate::pagination::MAX_CODEX_APPS_TOOL_CATALOG_ITEMS;
@@ -33,29 +35,25 @@ impl McpBinding {
             return None;
         }
         let tool = live.tool_info();
-        let scoped = self
-            .calls
-            .get(&(tool.server_name.clone(), tool.tool.name.to_string()))?;
-        if !Arc::ptr_eq(&scoped.client.client, &live.client.client) {
+        let scoped = self.clients.client(&tool.server_name)?;
+        if !Arc::ptr_eq(&scoped.client, &live.client.client) {
             return None;
         }
-        invocation_context(&scoped.tool_info().tool)
+        invocation_context(&self.tool_info(&tool.server_name, &tool.tool.name)?.tool)
     }
 
     /// A catalog omission, policy denial, or untrusted registration never authorizes fallback.
     pub async fn discover_model_search(&self, turn_metadata: JsonValue) -> SearchDiscovery {
         let Some((index, original)) = self
-            .tools
+            .tools()
             .iter()
             .enumerate()
             .find(|(_, tool)| is_model_search_tool(tool))
         else {
             return SearchDiscovery::Unavailable;
         };
-        let key = (original.server_name.clone(), original.tool.name.to_string());
         let Some(call) = self
-            .calls
-            .get(&key)
+            .prepare_call(&original.server_name, &original.tool.name)
             .filter(|call| call.is_host_owned_apps())
         else {
             return SearchDiscovery::Unavailable;
@@ -112,19 +110,22 @@ impl McpBinding {
         {
             return SearchDiscovery::Unavailable;
         }
-        let mut tools = self.tools.to_vec();
-        tools[index] = projected.clone();
-        let mut calls = self.calls.clone();
-        let mut call = call.clone();
-        call.tool_info = projected.into();
-        calls.insert(key, call);
+        let mut tools = self.tools().to_vec();
+        tools[index] = projected;
+        let tools: Arc<[_]> = tools.into();
+        let mut calls = self.catalog.calls.clone();
+        let search = calls
+            .get_mut(&original.server_name)
+            .and_then(|server| server.get_mut(original.tool.name.as_ref()))
+            .expect("the prepared search call is in this binding's catalog");
+        *search = PreparedToolInfo::from_binding_catalog(Arc::clone(&tools), index);
         SearchDiscovery::Ready(Arc::new(Self::new(
             Arc::clone(&self.connections),
             Arc::clone(&self.clients),
             Arc::clone(&self.config),
             self.plugins_available,
-            tools,
-            calls,
+            Arc::new(McpBindingCatalog { tools, calls }),
+            self.sources.clone(),
         )))
     }
 }

@@ -55,6 +55,7 @@ pub(crate) struct McpBindingCatalog {
     pub(crate) calls: HashMap<String, HashMap<String, PreparedToolInfo>>,
 }
 
+#[derive(Clone)]
 pub(crate) struct McpCallSource {
     pub(crate) snapshot: Arc<ToolCatalogSnapshot>,
     pub(crate) metadata: McpServerMetadata,
