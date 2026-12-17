@@ -59,6 +59,8 @@ struct GatedChildMetadataStore {
     gates: Mutex<HashMap<ThreadId, oneshot::Receiver<()>>>,
     failed_child: ThreadId,
     edited_child: ThreadId,
+    last_child: ThreadId,
+    last_settings_read: Mutex<Option<oneshot::Sender<()>>>,
     settings_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     started: mpsc::UnboundedSender<ThreadId>,
     completed: mpsc::UnboundedSender<ThreadId>,
@@ -106,9 +108,23 @@ impl ThreadStore for GatedChildMetadataStore {
                     release.await.expect("release settings read");
                 }
             }
-            self.inner
+            let thread_id = params.thread_id;
+            let settings = self
+                .inner
                 .load_latest_thread_settings_snapshot(params)
-                .await
+                .await?;
+            if thread_id == self.last_child {
+                assert!(settings.is_some(), "missing last child settings");
+                if let Some(read) = self
+                    .last_settings_read
+                    .lock()
+                    .expect("settings signal")
+                    .take()
+                {
+                    read.send(()).expect("last settings receiver");
+                }
+            }
+            Ok(settings)
         })
     }
 
@@ -264,6 +280,7 @@ async fn cold_root_resume_overlaps_child_reads_and_applies_identities_in_graph_o
     let (last_release, last_gate) = oneshot::channel();
     let (settings_started_tx, settings_started) = oneshot::channel();
     let (settings_release, settings_gate) = oneshot::channel();
+    let (last_settings_tx, last_settings_read) = oneshot::channel();
     let store = Arc::new(GatedChildMetadataStore {
         inner: Arc::clone(&initial.thread_store),
         gates: Mutex::new(HashMap::from([
@@ -273,6 +290,8 @@ async fn cold_root_resume_overlaps_child_reads_and_applies_identities_in_graph_o
         ])),
         failed_child: failed,
         edited_child: first,
+        last_child: last,
+        last_settings_read: Mutex::new(Some(last_settings_tx)),
         settings_gate: Mutex::new(Some((settings_started_tx, settings_gate))),
         started: started_tx,
         completed: completed_tx,
@@ -310,6 +329,9 @@ async fn cold_root_resume_overlaps_child_reads_and_applies_identities_in_graph_o
                 .context("first child settings read")?;
             failed_release.send(()).expect("release failed child");
             assert_eq!(completed.recv().await, Some(failed));
+            last_settings_read
+                .await
+                .context("last child settings read")?;
             settings_release
                 .send(())
                 .expect("release first child settings");

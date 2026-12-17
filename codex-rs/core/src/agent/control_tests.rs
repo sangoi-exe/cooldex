@@ -28,6 +28,7 @@ use crate::context::ContextualUserFragment;
 use crate::context::ManagedDeveloperInstructions;
 use crate::context::ModelInstructions;
 use crate::context::MultiAgentRoleInstructions;
+use crate::context::MultiAgentUsageHint;
 use crate::context::SubagentNotification;
 use crate::context::world_state::IncrementalToolsHint;
 use crate::context::world_state::split_prefix_updates;
@@ -2370,20 +2371,18 @@ async fn assert_reloaded_usage_hint(child: &CodexThread, step: &StepContext, exp
         .render_full();
     // Incremental tools put base instructions in the prefix, not among the usage-hint fragments.
     let (_, context) = split_prefix_updates(updates);
-    let rendered = expect_fragments(context)
+    // Merge-safety anchor: both marked and unmarked frozen parent hints must render exactly once on reload.
+    let hints = expect_fragments(context)
         .into_iter()
-        .filter_map(|fragment| fragment.body().into_text())
+        .filter(|fragment| {
+            matches!(
+                fragment.content_kind().as_str(),
+                MultiAgentUsageHint::KIND | MultiAgentRoleInstructions::KIND
+            )
+        })
+        .map(|fragment| fragment.body().into_text().expect("usage hint text"))
         .collect::<Vec<_>>();
-    assert!(
-        rendered.iter().any(|text| text == expected),
-        "the reloaded child should keep the frozen parent hint"
-    );
-    assert!(
-        !rendered
-            .iter()
-            .any(|text| text == "full-history child reload subagent guidance"),
-        "the reloaded child must not re-resolve its own hint"
-    );
+    assert_eq!(hints, [expected]);
 }
 
 // Merge-safety anchor: V2 reload and fork tests retain persisted identity, raw usage-hint text,
