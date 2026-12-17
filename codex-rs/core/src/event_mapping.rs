@@ -121,7 +121,8 @@ pub(crate) fn user_input_parts_with_kinds<'a>(
     };
     let audio_at = move |index| {
         matches!(message.get(index), Some(ContentItem::InputAudio { .. }))
-            || kinds.get(index).map(ContentItemKind::as_str) == Some(UnsupportedMedia::AUDIO_KIND)
+            // Audio preparation replaces a rejected payload in place, keeping its original kind.
+            || matches!(kinds.get(index).map(ContentItemKind::as_str), Some("user.audio" | UnsupportedMedia::AUDIO_KIND))
     };
     message
         .iter()

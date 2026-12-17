@@ -262,6 +262,8 @@ async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics()
     let dir = tempfile::tempdir().unwrap();
     let image = dir.path().join("example.png");
     let audio = dir.path().join("example.wav");
+    let empty_audio = dir.path().join("empty.wav");
+    std::fs::write(&empty_audio, []).unwrap();
     let unsupported = dir.path().join("example.flac");
     for path in [&image, &audio, &unsupported] {
         std::fs::write(path, b"deferred media").unwrap();
@@ -270,7 +272,7 @@ async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics()
         "Codex cannot attach audio at `{}`: unsupported audio format; use wav, mp3, m4a, webm, or ogg.",
         unsupported.display()
     );
-    let message = session.response_item_from_user_input(vec![
+    let mut message = session.response_item_from_user_input(vec![
         UserInput::Text {
             text: "an earlier question".into(),
             text_elements: Vec::new(),
@@ -282,6 +284,9 @@ async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics()
         UserInput::LocalAudio {
             path: audio.clone(),
         },
+        UserInput::LocalAudio {
+            path: empty_audio.clone(),
+        },
         UserInput::Text {
             text: diagnostic.clone(),
             text_elements: Vec::new(),
@@ -292,6 +297,7 @@ async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics()
             detail: None,
         },
     ]);
+    codex_utils_audio::prepare_response_items(std::slice::from_mut(&mut message));
     let mut history = crate::context_manager::ContextManager::new();
     history.replace(vec![
         message,
@@ -314,7 +320,7 @@ async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics()
     let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
     insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
     let parts = codex_context_fragments::to_annotated_content(&mut input[0]).unwrap();
-    assert_eq!(parts.len(), 8);
+    assert_eq!(parts.len(), 11);
     let text = |index: usize| parts[index].content().clone().into_text().unwrap();
     assert!(text(0).contains(&image.display().to_string()));
     assert_eq!(parts[1].kind().as_str(), "images.unsupported");
@@ -322,9 +328,16 @@ async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics()
     assert!(text(3).contains(&audio.display().to_string()));
     assert_eq!(parts[4].kind().as_str(), "audio.unsupported");
     assert_eq!(text(5), "</audio>");
-    assert_eq!(text(6), diagnostic);
-    assert!(text(7).contains("missing.png"));
-    for part in parts.into_iter().skip(6) {
+    assert!(text(6).contains(&empty_audio.display().to_string()));
+    assert_eq!(parts[7].kind().as_str(), "user.audio");
+    assert_eq!(
+        text(7),
+        "audio content omitted because it could not be processed"
+    );
+    assert_eq!(text(8), "</audio>");
+    assert_eq!(text(9), diagnostic);
+    assert!(text(10).contains("missing.png"));
+    for part in parts.into_iter().skip(9) {
         assert_eq!(part.into_parts().2, ContentItemMetadata::harness());
     }
 }
