@@ -32,6 +32,7 @@ use codex_prompts::ApprovalPromptContext;
 use codex_prompts::ResolvedModelMessages;
 use codex_prompts::render_model_instructions;
 use codex_protocol::error::Result as CodexResult;
+use codex_protocol::models::BaseInstructions;
 use codex_protocol::models::BaseInstructionsProvenance;
 use codex_protocol::models::ContentItemNamespace;
 use codex_protocol::protocol::MultiAgentVersion;
@@ -53,6 +54,18 @@ impl Session {
             return step_context.incremental_tools_enabled();
         }
         state.history.has_tool_declarations()
+    }
+
+    /// Incremental windows carry instructions and tool declarations in history.
+    pub(crate) async fn top_level_instructions(
+        &self,
+        step: &StepContext,
+    ) -> Option<BaseInstructions> {
+        if self.current_window_uses_incremental_tools(step).await {
+            None
+        } else {
+            Some(self.get_prompt_base_instructions().await)
+        }
     }
 
     #[tracing::instrument(name = "world_state.build", level = "info", skip_all)]
@@ -179,12 +192,11 @@ impl Session {
         let preserve_parent_tool_declarations =
             !new_window && self.preserve_parent_tool_declarations();
         if incremental_tools && !preserve_parent_tool_declarations {
-            let specs = step_context.tool_router.model_visible_specs();
-            let definitions = codex_tools::create_tools_json_for_responses_lite(&specs)?;
-            world_state.add_section(TopLevelToolsState::new(
+            world_state.add_section(TopLevelToolsState::for_specs(
                 model_messages.incremental_tools(),
-                definitions,
-                Some(Arc::clone(&extension_metrics)),
+                step_context.tool_router.model_visible_specs(),
+                &turn_context.extension_data,
+                Arc::clone(&extension_metrics),
             )?);
         }
         world_state.add_section(model_state);

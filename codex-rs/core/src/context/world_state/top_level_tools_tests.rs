@@ -16,6 +16,77 @@ use opentelemetry_sdk::metrics::data::ScopeMetrics;
 use pretty_assertions::assert_eq;
 use serde_json::json;
 
+impl TopLevelToolsState {
+    fn new(
+        messages: ResolvedIncrementalToolMessages,
+        definitions: Vec<Value>,
+        metrics: Option<Arc<dyn ExtensionMetrics>>,
+    ) -> Result<Self> {
+        Ok(Self {
+            messages,
+            declarations: Arc::new(ToolDeclarations::new(Arc::from([]), definitions)?),
+            metrics,
+        })
+    }
+}
+
+#[test]
+fn reuse_requires_the_same_ordered_tool_specs_within_a_turn() {
+    let turn = ExtensionData::new("turn");
+    let search = |parameters| ToolSpec::ToolSearch {
+        execution: "client".into(),
+        description: "Search tools.".into(),
+        parameters,
+    };
+    let namespace = ToolSpec::Namespace(codex_tools::ResponsesApiNamespace {
+        name: "files".into(),
+        description: "File tools.".into(),
+        tools: vec![],
+    });
+    let original = search(codex_tools::JsonSchema::default());
+    let specs = [original.clone(), namespace.clone()];
+    let first = ToolDeclarations::for_specs(Arc::from(specs.clone()), &turn).unwrap();
+    let same = ToolDeclarations::for_specs(Arc::from(specs.clone()), &turn).unwrap();
+    assert!(Arc::ptr_eq(&first, &same));
+    let other =
+        ToolDeclarations::for_specs(Arc::from(specs), &ExtensionData::new("other")).unwrap();
+    assert!(!Arc::ptr_eq(&first, &other));
+
+    let reversed =
+        ToolDeclarations::for_specs(Arc::from([namespace.clone(), original]), &turn).unwrap();
+    assert_eq!(
+        reversed.definitions,
+        first.definitions.iter().rev().cloned().collect::<Vec<_>>()
+    );
+
+    let changed = search(codex_tools::JsonSchema::string(/*description*/ None));
+    let updated =
+        ToolDeclarations::for_specs(Arc::from([namespace.clone(), changed]), &turn).unwrap();
+    assert_ne!(updated.hashes, reversed.hashes);
+    assert!(ToolDeclarations::for_specs(Arc::from([namespace.clone(), namespace]), &turn).is_err());
+    let restored = ToolDeclarations::for_specs(Arc::clone(&updated.specs), &turn).unwrap();
+    assert!(Arc::ptr_eq(&updated, &restored));
+}
+
+#[test]
+fn incremental_catalog_includes_web_search() {
+    let web = ToolSpec::WebSearch {
+        external_web_access: Some(true),
+        indexed_web_access: None,
+        filters: None,
+        user_location: None,
+        search_context_size: None,
+        search_content_types: None,
+    };
+    let declarations =
+        ToolDeclarations::for_specs(Arc::from([web]), &ExtensionData::new("turn")).unwrap();
+    assert_eq!(
+        declarations.definitions,
+        vec![json!({"type": "web_search", "external_web_access": true})]
+    );
+    assert!(declarations.hashes.contains_key("web_search"));
+}
+
 fn declaration(name: &str) -> Value {
     json!({"type": "function", "name": name, "description": "Look up a value.",
         "parameters": {"type": "object", "properties": {}}})

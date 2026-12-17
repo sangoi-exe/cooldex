@@ -11,6 +11,7 @@ use super::WorldStateSection;
 use super::WorldStateUpdate;
 use crate::context::ContextualUserFragment;
 use crate::context::DeveloperInstructions;
+use codex_extension_api::ExtensionData;
 use codex_extension_api::ExtensionMetrics;
 use codex_otel::TOOL_INCREMENTAL_UPDATES_METRIC;
 use codex_otel::TOOL_SPEC_DESCRIPTION_BYTES_METRIC;
@@ -23,6 +24,7 @@ use codex_protocol::models::ContentItemKind;
 use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::models::input_text;
+use codex_tools::ToolSpec;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::collections::BTreeSet;
@@ -32,24 +34,41 @@ const ACTION_ADDED: &str = "added";
 const ACTION_REMOVED: &str = "removed";
 const ACTION_SCHEMA_CHANGED: &str = "schema_changed";
 
-/// The exact serialized Responses Lite declarations visible in one captured step.
-pub(crate) struct TopLevelToolsState {
-    messages: ResolvedIncrementalToolMessages,
+/// Only ordered specs determine serialization and hashes. Hints and metrics belong to each step.
+struct ToolDeclarations {
+    specs: Arc<[ToolSpec]>,
     definitions: Vec<Value>,
     hashes: BTreeMap<String, WorldStateHash>,
+}
+
+pub(crate) struct TopLevelToolsState {
+    messages: ResolvedIncrementalToolMessages,
+    declarations: Arc<ToolDeclarations>,
     metrics: Option<Arc<dyn ExtensionMetrics>>,
 }
 
-impl TopLevelToolsState {
+impl ToolDeclarations {
+    fn for_specs(specs: Arc<[ToolSpec]>, turn_data: &ExtensionData) -> Result<Arc<Self>> {
+        if let Some(cached) = turn_data.get::<Self>()
+            && (Arc::ptr_eq(&cached.specs, &specs) || cached.specs == specs)
+        {
+            return Ok(cached);
+        }
+
+        // Serialize and check collisions outside the attachment lock. A failed build
+        // leaves the last valid entry intact.
+        // Merge-safety anchor: web search belongs in the incremental catalog alongside callable tools.
+        let definitions = codex_tools::create_tools_json_for_responses_lite(&specs)?;
+        let declarations = Arc::new(Self::new(specs, definitions)?);
+        turn_data.insert_arc(Arc::clone(&declarations));
+        Ok(declarations)
+    }
+
     #[expect(
         clippy::expect_used,
-        reason = "the Responses Lite serializer emits objects with array-valued namespace members"
+        reason = "the Responses Lite serializer emits objects"
     )]
-    pub(crate) fn new(
-        messages: ResolvedIncrementalToolMessages,
-        definitions: Vec<Value>,
-        metrics: Option<Arc<dyn ExtensionMetrics>>,
-    ) -> Result<Self> {
+    fn new(specs: Arc<[ToolSpec]>, definitions: Vec<Value>) -> Result<Self> {
         let mut hashes = BTreeMap::new();
         let mut insert_hash = |name: String, definition: &Value| -> Result<()> {
             let hash = WorldStateHash::from_json(definition);
@@ -60,23 +79,42 @@ impl TopLevelToolsState {
         };
         for definition in &definitions {
             let name = definition_name(definition);
-            let mut header = definition.clone();
-            if let Some(tools) = header
-                .as_object_mut()
-                .expect("serialized tool object")
-                .remove("tools")
-            {
-                for tool in tools.as_array().expect("serialized namespace members") {
-                    insert_hash(format!("{name}.{}", definition_name(tool)), tool)?;
-                }
+            let Some(members) = definition["tools"].as_array() else {
+                insert_hash(name.to_string(), definition)?;
+                continue;
+            };
+            for tool in members {
+                insert_hash(format!("{name}.{}", definition_name(tool)), tool)?;
             }
+            // Hash the namespace separately without cloning all of its members.
+            let header = definition
+                .as_object()
+                .expect("serialized namespace")
+                .iter()
+                .filter(|(key, _)| *key != "tools")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect::<Value>();
             insert_hash(name.to_string(), &header)?;
         }
         Ok(Self {
-            messages,
+            specs,
             definitions,
             hashes,
-            metrics,
+        })
+    }
+}
+
+impl TopLevelToolsState {
+    pub(crate) fn for_specs(
+        messages: ResolvedIncrementalToolMessages,
+        specs: Arc<[ToolSpec]>,
+        turn_data: &ExtensionData,
+        metrics: Arc<dyn ExtensionMetrics>,
+    ) -> Result<Self> {
+        Ok(Self {
+            messages,
+            declarations: ToolDeclarations::for_specs(specs, turn_data)?,
+            metrics: Some(metrics),
         })
     }
 }
@@ -139,11 +177,12 @@ impl WorldStateSection for TopLevelToolsState {
             PreviousSectionState::Known(previous) => Some(previous),
             PreviousSectionState::Absent | PreviousSectionState::Unknown => None,
         };
-        let changed =
-            |name: &str| previous.and_then(|previous| previous.get(name)) != self.hashes.get(name);
+        let changed = |name: &str| {
+            previous.and_then(|previous| previous.get(name)) != self.declarations.hashes.get(name)
+        };
         let mut namespace_updates = Vec::new();
         let mut tools = Vec::new();
-        for definition in &self.definitions {
+        for definition in &self.declarations.definitions {
             let name = definition_name(definition);
             let Some(members) = definition["tools"].as_array() else {
                 if changed(name) {
@@ -225,12 +264,13 @@ impl WorldStateSection for TopLevelToolsState {
                 .keys()
                 .filter_map(|key| key.split_once('.').map(|(namespace, _)| namespace))
                 .filter(|namespace| {
-                    previous.contains_key(*namespace) && !self.hashes.contains_key(*namespace)
+                    previous.contains_key(*namespace)
+                        && !self.declarations.hashes.contains_key(*namespace)
                 })
                 .collect::<BTreeSet<_>>();
             let tools = previous
                 .keys()
-                .filter(|key| !self.hashes.contains_key(*key))
+                .filter(|key| !self.declarations.hashes.contains_key(*key))
                 .filter(|key| !namespaces.contains(key.as_str()))
                 .inspect(|name| {
                     // Count members even when the notice collapses their removed namespace.
@@ -260,7 +300,7 @@ impl WorldStateSection for TopLevelToolsState {
             }
         }
         // Persist the empty map too: it is a known empty catalog, not missing state.
-        (Some(self.hashes.clone()), updates)
+        (Some(self.declarations.hashes.clone()), updates)
     }
 }
 

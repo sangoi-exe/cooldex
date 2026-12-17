@@ -1674,26 +1674,22 @@ pub(super) fn collect_explicit_app_ids_from_skill_items(
 pub(crate) fn build_prompt(
     input: Vec<ResponseItem>,
     step_context: &StepContext,
-    base_instructions: BaseInstructions,
-    incremental_tools: bool,
+    top_level_instructions: Option<BaseInstructions>,
 ) -> Prompt {
     let turn_context = &step_context.turn;
     Prompt {
         input,
-        tools: if incremental_tools {
+        // Merge-safety anchor: incremental history carries the complete catalog, including web search.
+        tools: if top_level_instructions.is_none() {
             Arc::default()
         } else {
             step_context.tool_router.model_visible_specs()
         },
         parallel_tool_calls: true,
-        base_instructions: if incremental_tools {
-            BaseInstructions {
-                text: String::new(),
-                provenance: None,
-            }
-        } else {
-            base_instructions
-        },
+        base_instructions: top_level_instructions.unwrap_or_else(|| BaseInstructions {
+            text: String::new(),
+            provenance: None,
+        }),
         output_schema: turn_context.final_output_json_schema.clone(),
         output_schema_strict: !crate::guardian::is_basic_session_source(
             &turn_context.session_source,
@@ -1782,7 +1778,6 @@ async fn run_sampling_request(
             step_context.preempt.clone(),
         )
         .await;
-    let base_instructions = sess.get_prompt_base_instructions().await;
 
     let tool_runtime = ToolCallRuntime::new(
         Arc::clone(&sess),
@@ -1795,13 +1790,11 @@ async fn run_sampling_request(
         Arc::clone(&turn_diff_tracker),
     );
     let max_retries = turn_context.provider.info().stream_max_retries();
-    let incremental_tools = sess
-        .current_window_uses_incremental_tools(&step_context)
-        .await;
+    let top_level_instructions = sess.top_level_instructions(&step_context).await;
     record_registration_metrics(
         &step_context.tool_router,
         &step_context.session_telemetry,
-        incremental_tools,
+        top_level_instructions.is_none(),
     );
     let mut retry_state = ResponsesStreamRetryState::default();
     let mut initial_input = Some(input);
@@ -1830,8 +1823,7 @@ async fn run_sampling_request(
             prompt: build_prompt(
                 prompt_input,
                 step_context.as_ref(),
-                base_instructions.clone(),
-                incremental_tools,
+                top_level_instructions.clone(),
             ),
             acceptance: SamplingAcceptance {
                 input_item_count,

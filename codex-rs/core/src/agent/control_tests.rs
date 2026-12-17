@@ -510,11 +510,7 @@ async fn mcp_attribution_in_constructed_request(thread: &CodexThread) -> McpAttr
             )
             .await,
         &step_context,
-        thread.session.get_prompt_base_instructions().await,
-        thread
-            .session
-            .current_window_uses_incremental_tools(&step_context)
-            .await,
+        thread.session.top_level_instructions(&step_context).await,
     );
     let metadata = thread
         .session
