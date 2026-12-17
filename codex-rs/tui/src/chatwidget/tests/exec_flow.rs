@@ -892,6 +892,42 @@ async fn final_worked_for_uses_cumulative_turn_duration_snapshot() {
     }
 }
 
+// Merge-safety anchor: the live /ps summary tracks the current process, not a restored background terminal.
+#[tokio::test]
+async fn ps_shows_recent_visible_rows_and_resets_them_on_process_reuse() {
+    let (mut chat, mut events, _operations) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.track_unified_exec_process_begin("call", Some("42"), "sleep 5");
+    for chunk in [
+        "starting\n\x1b]0;Building\x07Warning\n10%\r50%\r\x1b[",
+        "K\x1b]0;Done\x1b",
+        "\\\x1b[32m100%\x1b[0m\r",
+        "\ncleared\r\x1b[K\nDo",
+        "ne",
+    ] {
+        chat.on_exec_command_output_delta("call", chunk);
+    }
+    chat.add_ps_output();
+    let history = drain_insert_history(&mut events)
+        .into_iter()
+        .flatten()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>();
+    assert!(
+        history.ends_with(&[
+            "  • sleep 5".to_owned(),
+            "    ↳ Warning".to_owned(),
+            "      100%".to_owned(),
+            "      Done".to_owned(),
+        ]),
+        "{history:?}"
+    );
+
+    chat.track_unified_exec_process_begin("next", Some("42"), "sleep 10");
+    chat.on_exec_command_output_delta("call", "stale");
+    chat.on_exec_command_output_delta("next", "new");
+    assert_eq!(chat.unified_exec_processes[0].recent_lines(), ["new"]);
+}
+
 #[tokio::test]
 async fn unified_exec_wait_status_header_updates_on_late_command_display() {
     let (mut chat, _rx, _op_rx) = make_chatwidget_manual(/*model_override*/ None).await;
@@ -901,6 +937,7 @@ async fn unified_exec_wait_status_header_updates_on_late_command_display() {
         call_id: "call-1".to_string(),
         command_display: "sleep 5".to_string(),
         recent_chunks: Vec::new(),
+        pending: Default::default(),
     });
 
     terminal_interaction(&mut chat, "call-1", "proc-1", "");

@@ -136,28 +136,60 @@ fn incomplete_tool_payloads_preserve_last_known_status_and_output() {
     insta::assert_snapshot!("pending_tool_presentations", rendered);
 }
 
+fn exploration(call_id: &str) -> ThreadItemPayload {
+    let mut item = command_item(CommandExecutionStatus::Completed);
+    if let ThreadItemPayload::CommandExecution {
+        id,
+        command,
+        command_actions,
+        aggregated_output,
+        ..
+    } = &mut item
+    {
+        *id = call_id.to_owned();
+        *command = "cat README.md".to_owned();
+        *command_actions = vec![CommandAction::Read {
+            command: command.clone(),
+            name: "README.md".to_owned(),
+            path: LegacyAppPathString::from_string("/workspace/README.md"),
+        }];
+        *aggregated_output = Some(format!("reading file\r\x1b[K{call_id} output"));
+    }
+    item
+}
+
+// Merge-safety anchor: replay resolves each command's final row before applying its own disclosure state.
+#[test]
+fn replayed_redraws_respect_individual_command_disclosure() {
+    let cells = thread_items_to_transcript_cells(
+        /*thread_id*/ None,
+        &test_path_buf("/workspace").abs(),
+        [exploration("first"), exploration("second")],
+        RawReasoningVisibility::Hidden,
+        /*config*/ None,
+    );
+    assert_eq!(cells.len(), 1);
+    let group = cells[0].as_any().downcast_ref::<ExecCell>().unwrap();
+    let rows = group
+        .command_transcripts(
+            /*width*/ 80,
+            crate::history_cell::HistoryRenderMode::Rich,
+            |i| Some(i == 1),
+        )
+        .flat_map(crate::terminal_hyperlinks::visible_lines)
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>();
+    assert!(rows.iter().any(|row| row == "second output"));
+    assert!(
+        !rows
+            .iter()
+            .any(|row| row.contains("first output") || row.contains("reading file"))
+    );
+}
+
 #[test]
 fn historical_command_fallbacks_preserve_status_output_and_group_boundaries() {
     let cwd = test_path_buf("/workspace").abs();
-    let exploration = |call_id: &str| {
-        let mut item = command_item(CommandExecutionStatus::Completed);
-        if let ThreadItemPayload::CommandExecution {
-            id,
-            command,
-            command_actions,
-            ..
-        } = &mut item
-        {
-            *id = call_id.to_owned();
-            *command = "cat README.md".to_owned();
-            *command_actions = vec![CommandAction::Read {
-                command: command.clone(),
-                name: "README.md".to_owned(),
-                path: LegacyAppPathString::from_string("/workspace/README.md"),
-            }];
-        }
-        item
-    };
     let mut snapshots = Vec::new();
     for (source, status, recorded_exit, label) in [
         (
@@ -218,7 +250,9 @@ fn historical_command_fallbacks_preserve_status_output_and_group_boundaries() {
             } else if label == "UNC command" {
                 *command = r"\\server\share\tool.exe -arg".to_owned();
             }
-            *aggregated_output = Some("first line\n  indented output\nlast line".to_owned());
+            *aggregated_output = Some(
+                "first line\n  indented output\r\nlong stale message\r\x1b[Klast line".to_owned(),
+            );
             *exit_code = recorded_exit;
         }
         let cells = thread_items_to_transcript_cells(
