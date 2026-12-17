@@ -38,6 +38,8 @@ pub(crate) const HISTORY_ITEM_SCAN_LIMIT: usize = 4 * HISTORY_ITEM_PAGE_LIMIT as
 pub(crate) enum HistoryHydrationScope {
     Initial,
     Complete,
+    /// Read all item pages and reject known gaps before writing an export.
+    Export,
 }
 
 /// Limits initial hydration independently from the number of items retained by later paging.
@@ -56,7 +58,7 @@ impl HistoryLoadBudget {
         let rows = local_settings
             .and_then(|settings| resize_reflow_max_rows(settings.terminal_resize_reflow()));
         let items = match (scope, config, rows) {
-            (HistoryHydrationScope::Complete, _, _)
+            (HistoryHydrationScope::Complete | HistoryHydrationScope::Export, _, _)
             | (HistoryHydrationScope::Initial, Some(_), None) => None,
             (HistoryHydrationScope::Initial, Some(_), Some(max_rows)) => {
                 Some(max_rows.saturating_add(HISTORY_ITEM_SCAN_LIMIT))
@@ -108,15 +110,26 @@ fn advancing_cursor(
     current: Option<&str>,
     next: Option<String>,
     seen_cursors: &mut HashSet<String>,
-) -> Option<String> {
+    strict_export: bool,
+) -> Result<Option<String>> {
     if let Some(current) = current {
         seen_cursors.insert(current.to_string());
     }
-    next.filter(|next| seen_cursors.insert(next.clone()))
+    if let Some(cursor) = &next
+        && !seen_cursors.insert(cursor.clone())
+    {
+        if strict_export {
+            color_eyre::eyre::bail!("history pagination repeated a cursor");
+        }
+        return Ok(None);
+    }
+    Ok(next)
 }
 
 #[derive(Clone, Debug, Default)]
 pub(crate) struct ThreadHistoryPagination {
+    // Merge-safety anchor: only durable export rejects gaps; display paging remains best-effort.
+    strict_export: bool,
     // Merge-safety anchor: every transcript page reuses the resume-resolved window, including a fixed beginning.
     history_window: Option<ThreadHistoryWindow>,
     // Merge-safety anchor: the attachment boundary stays fixed while older-page cursors advance.
@@ -430,6 +443,9 @@ impl AppServerSession {
         for entry in &page.data {
             while !turns.iter().any(|turn| turn.id == entry.turn_id) {
                 let Some(cursor) = state.next_turn_cursor.take() else {
+                    if state.strict_export {
+                        color_eyre::eyre::bail!("a history item has no matching turn");
+                    }
                     break;
                 };
                 // Fetch only the remaining item-backed turns so metadata does not run ahead
@@ -448,7 +464,8 @@ impl AppServerSession {
                     Some(&cursor),
                     page.next_cursor,
                     &mut state.seen_turn_cursors,
-                );
+                    state.strict_export,
+                )?;
                 if state.rebased_turn_scan {
                     let mut insertion = state
                         .turn_scan_frontier
@@ -495,7 +512,8 @@ impl AppServerSession {
             state.next_item_cursor.as_deref(),
             page.next_cursor,
             &mut state.seen_item_cursors,
-        );
+            state.strict_export,
+        )?;
         let mut items = Vec::new();
         for entry in page.data {
             if let Some(turn) = turns.iter_mut().find(|turn| turn.id == entry.turn_id)
@@ -580,6 +598,7 @@ impl AppServerSession {
         let windowed = history_window.is_some();
         thread.turns = page.data.into_iter().rev().collect();
         let mut state = ThreadHistoryPagination {
+            strict_export: scope == HistoryHydrationScope::Export,
             history_window,
             attachment_item_cursor: item_cursor,
             next_turn_cursor: page.next_cursor,
@@ -622,7 +641,7 @@ impl AppServerSession {
                     state.history_window.clone(),
                 )
                 .await?;
-            if page.data.is_empty() {
+            if page.data.is_empty() && !state.strict_export {
                 state.next_item_cursor = None;
                 break;
             }

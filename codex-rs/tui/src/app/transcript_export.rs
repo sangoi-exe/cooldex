@@ -98,10 +98,12 @@ pub(super) async fn load_export_transcript(
             /*item_cursor*/ None,
             /*config*/ None,
             /*local_settings*/ None,
-            HistoryHydrationScope::Complete,
+            HistoryHydrationScope::Export,
         )
         .await
-        .map_err(|error| format!("could not load conversation history: {error}"))?;
+        .map_err(|error| {
+            format!("could not load conversation history: {error}. Try /export again.")
+        })?;
     let mut cells: Vec<Arc<dyn HistoryCell>> = Vec::new();
     // Merge-safety anchor: export projects retained items without native Review-only filtering.
     for item in thread

@@ -4,6 +4,7 @@ use super::disconnect::serve_reconnect_requests;
 use super::session_lifecycle_requests::recorded_params;
 use super::session_lifecycle_requests::start_recording_app_server;
 use super::*;
+use crate::app_event::TranscriptExportDestination;
 use crate::app_server_session::HistoryHydrationScope;
 use crate::app_server_session::ResumeWindow;
 use crate::legacy_core::config::TerminalResizeReflowMaxRows;
@@ -33,6 +34,143 @@ use pretty_assertions::assert_eq;
 use pretty_assertions::assert_ne;
 use serde_json::json;
 use tokio::net::TcpListener;
+
+// Merge-safety anchor: a persisted export must finish paging without substituting the visible excerpt or a legacy read.
+#[derive(Clone, Copy)]
+enum ExportPages {
+    ItemCycle,
+    RepeatedTurn,
+    Orphan,
+    FailedFetch,
+    Complete,
+}
+
+async fn export_with_pages(pages: ExportPages, path: PathBuf) -> Result<Result<(), String>> {
+    let mut app = make_test_app().await;
+    let id = ThreadId::new();
+    let cwd = app.config.cwd.to_path_buf();
+    app.chat_widget
+        .handle_thread_session(test_thread_session(id, cwd.clone()));
+    app.transcript_cells
+        .push(Arc::new(crate::history_cell::new_user_prompt(
+            "visible excerpt".into(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+        )));
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let header = |turn_id| {
+            let mut turn = test_turn(turn_id, TurnStatus::Completed, Vec::new());
+            turn.items_view = TurnItemsView::NotLoaded;
+            turn
+        };
+        let item = |turn_id: &str| {
+            let item = ThreadItem::untimed(ThreadItemPayload::UserMessage {
+                id: format!("item-{turn_id}"),
+                client_id: None,
+                content: vec![UserInput::Text {
+                    text: turn_id.into(),
+                    text_elements: Vec::new(),
+                }],
+            });
+            json!({"turnId": turn_id, "item": item, "startedAtMs": null, "completedAtMs": null})
+        };
+        serve_reconnect_requests(tokio_tungstenite::accept_async(stream).await?, |request| {
+            let params = request.params.unwrap_or_default();
+            assert!(params["historyWindow"].is_null());
+            let response = match (request.method.as_str(), params["cursor"].as_str()) {
+                ("thread/read", _) => {
+                    assert_ne!(params["includeTurns"], true);
+                    json!({"result": {"thread": {
+                        "id": id, "sessionId": id, "preview": "", "ephemeral": false,
+                        "historyMode": "paginated", "modelProvider": "test-provider",
+                        "createdAt": 1, "updatedAt": 2, "status": {"type": "idle"},
+                        "cwd": cwd, "cliVersion": "0.0.0", "source": "cli", "turns": []
+                    }}})
+                }
+                ("thread/turns/list", None) => json!({"result": {
+                    "data": [header("new")], "nextCursor": "headers", "backwardsCursor": null
+                }}),
+                ("thread/items/list", None) => json!({"result": {
+                    "data": [item("new")], "nextCursor": "middle", "backwardsCursor": null
+                }}),
+                ("thread/items/list", Some("middle")) => match pages {
+                    ExportPages::FailedFetch => json!({"error": {"code": -32603, "message": "fetch failed"}}),
+                    _ => json!({"result": {"data": [], "nextCursor": "last", "backwardsCursor": null}}),
+                },
+                ("thread/items/list", Some("last")) => match pages {
+                    ExportPages::ItemCycle => json!({"result": {"data": [], "nextCursor": "middle", "backwardsCursor": null}}),
+                    _ => json!({"result": {"data": [item("old")], "nextCursor": null, "backwardsCursor": null}}),
+                },
+                ("thread/turns/list", Some("headers")) => {
+                    let turns = if matches!(pages, ExportPages::Orphan) {
+                        Vec::new()
+                    } else {
+                        vec![header("old")]
+                    };
+                    let next = matches!(pages, ExportPages::RepeatedTurn).then_some("headers");
+                    json!({"result": {"data": turns, "nextCursor": next, "backwardsCursor": null}})
+                }
+                other => panic!("unexpected export request: {other:?}"),
+            };
+            std::future::ready(Some(response))
+        }).await
+    });
+    let mut session = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        crate::connect_remote_app_server(endpoint).await?,
+        crate::app_server_session::ThreadParamsMode::Remote,
+    );
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let result = app
+        .export_transcript(
+            &mut tui,
+            &mut session,
+            TranscriptExportDestination::File(path),
+        )
+        .await;
+    session.shutdown().await?;
+    server.await??;
+    Ok(result)
+}
+
+#[tokio::test]
+async fn durable_export_rejects_history_gaps_before_writing() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("conversation.md");
+    for (pages, reason) in [
+        (ExportPages::ItemCycle, "repeated a cursor"),
+        (ExportPages::RepeatedTurn, "repeated a cursor"),
+        (ExportPages::Orphan, "no matching turn"),
+        (
+            ExportPages::FailedFetch,
+            "failed to load a bounded thread item page",
+        ),
+    ] {
+        let error = export_with_pages(pages, path.clone()).await?.unwrap_err();
+        assert!(error.contains(reason), "{error}");
+        assert!(error.contains("Try /export again"), "{error}");
+        assert!(!path.try_exists()?);
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn durable_export_follows_empty_continuations_in_order() -> Result<()> {
+    let dir = tempdir()?;
+    let path = dir.path().join("conversation.md");
+    export_with_pages(ExportPages::Complete, path.clone())
+        .await?
+        .expect("complete export");
+    assert_eq!(
+        std::fs::read_to_string(path)?,
+        "# Codex conversation\n\n## User\n\nold\n\n## User\n\nnew\n"
+    );
+    Ok(())
+}
 
 #[tokio::test]
 async fn fresh_instance_pages_fixed_items_even_without_an_older_turn() -> Result<()> {
