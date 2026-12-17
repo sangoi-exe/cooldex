@@ -130,7 +130,7 @@ With the default bindings, focus a committed `Explored` group and press Enter to
 
 [`/side` and `/btw`](../codex-rs/tui/src/chatwidget/slash_dispatch.rs) use [ordinary thread navigation](../codex-rs/tui/src/app/side.rs) to enter a side conversation and return to its parent, without parking a companion pane. The terminal handles ordinary right-click paste. The TUI handles [keyboard and image paste](../codex-rs/tui/src/app/clipboard.rs).
 
-For terminals without bracketed paste, the [paste detector](../codex-rs/tui/src/bottom_pane/paste_burst.rs) keeps a short continuation interval after a timed flush. A line break or tab that continues the paste belongs to the draft, including during startup and reconnection. An explicit submission ends the interval.
+For terminals without bracketed paste, the [paste detector](../codex-rs/tui/src/bottom_pane/paste_burst.rs) keeps a short continuation interval after a timed flush. With detection enabled, line breaks and indentation in a recognized paste stay in the draft, including during startup. An explicit submission ends the interval. [Restricted editing](../codex-rs/tui/src/bottom_pane/chat_composer/reconnect.rs) while disconnected or on an unavailable thread preserves accepted text but disables burst detection and reserves Enter and Tab for its own controls.
 
 ### Fixed displayed history
 
