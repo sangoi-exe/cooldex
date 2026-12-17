@@ -44,21 +44,12 @@ fn unified_exec_env_overrides_existing_values() {
 #[tokio::test]
 async fn deterministic_process_ids_are_not_reused_after_release() {
     let manager = UnifiedExecProcessManager::default();
-    let first = manager.allocate_process_id().await;
-    manager.release_process_id(first).await;
-    let second = manager.allocate_process_id().await;
-
-    assert_eq!((first, second), (1000, 1001));
-}
-
-#[tokio::test]
-async fn deterministic_process_ids_are_not_reused_after_removal() {
-    let manager = UnifiedExecProcessManager::default();
-    let first = manager.allocate_process_id().await;
-    let _removed = manager.process_store.lock().await.remove(first);
-    let second = manager.allocate_process_id().await;
-
-    assert_eq!((first, second), (1000, 1001));
+    let first = manager.reserve_process_id().await;
+    assert_eq!(first.id, 1000);
+    drop(first);
+    assert_eq!(manager.reserve_process_id().await.id, 1001);
+    manager.terminate_all_processes().await;
+    assert_eq!(manager.reserve_process_id().await.id, 1000);
 }
 
 #[test]
@@ -515,6 +506,168 @@ async fn late_network_denial_grace_observes_cancellation_after_exit() {
     assert!(wait_for_late_network_denial(Some(cancellation)).await);
 }
 
+#[cfg(unix)]
+async fn remote_terminal(
+    write_status: codex_exec_server::WriteStatus,
+    tty: bool,
+) -> (UnifiedExecContext, TerminalSession) {
+    let (session, turn, _events) = crate::session::tests::make_session_and_context_with_rx().await;
+    let manager = &session.services.unified_exec_manager;
+    let context = UnifiedExecContext::new(
+        Arc::clone(&session),
+        crate::session::step_context::StepContext::for_test(Arc::clone(&turn)),
+        CancellationToken::new(),
+        "call".to_string(),
+    );
+    let environment = turn
+        .initial_environments
+        .primary()
+        .expect("default environment");
+    let process = crate::unified_exec::process_tests::remote_process(
+        write_status,
+        /*terminate_error*/ None,
+        /*sandbox_type*/ None,
+    )
+    .await;
+    let process = Arc::new(process);
+    let reservation = manager.reserve_process_id().await;
+    start_streaming_output(&process, &context);
+    manager
+        .store_process(
+            Arc::clone(&process),
+            &context,
+            &["command".to_string()],
+            "command".to_string(),
+            environment.cwd().clone(),
+            environment.selection.environment_id.clone(),
+            super::super::TerminalPermissions::for_launch(
+                environment,
+                &turn,
+                super::super::TerminalSandboxSource::Native,
+                crate::sandboxing::SandboxPermissions::UseDefault,
+                /*additional_permissions*/ None,
+                /*internal_permissions*/ None,
+            ),
+            /*plugin_attribution*/ None,
+            Instant::now(),
+            Arc::clone(&reservation),
+            tty,
+            /*network_approval*/ None,
+            /*network_denial_monitor*/ None,
+            /*metrics_sidecar*/ None,
+            Arc::clone(&process.output_handles().output_buffer),
+            Arc::new(AtomicBool::new(false)),
+        )
+        .await;
+    let terminal = manager.resolve_terminal(reservation.id).await.unwrap();
+    (context, terminal)
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn accepted_terminal_input_starts_the_output_window_immediately() {
+    let (context, terminal) =
+        remote_terminal(codex_exec_server::WriteStatus::Accepted, /*tty*/ true).await;
+    let manager = &context.session.services.unified_exec_manager;
+    let mut write = Box::pin(
+        manager.write_stdin(
+            &context,
+            WriteStdinRequest {
+                terminal: &terminal,
+                input: "hello\n",
+                yield_time_ms: MIN_YIELD_TIME_MS,
+                max_output_tokens: None,
+                truncation_policy: context
+                    .step_context
+                    .turn
+                    .model_info()
+                    .truncation_policy
+                    .into(),
+                interaction_event: None,
+            },
+        ),
+    );
+    // The mock acknowledges immediately. Output can arrive anywhere in the yield window.
+    let started = Instant::now();
+    assert!(futures::poll!(&mut write).is_pending());
+    let output = terminal.process.output_handles();
+    output
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"reply");
+    output.output_notify.notify_waiters();
+    assert!(futures::poll!(&mut write).is_pending());
+    let response = write.await.unwrap();
+    assert_eq!(started.elapsed(), response.wall_time);
+    assert_eq!(response.raw_output, CapturedStream::from("reply"));
+    assert_eq!(response.process_id, Some(terminal.process_id));
+    manager
+        .release_process(terminal.process_id, &terminal.process)
+        .await;
+}
+
+#[cfg(unix)]
+#[tokio::test(start_paused = true)]
+async fn cancelled_write_after_remote_exit_preserves_output() {
+    let (context, terminal) = remote_terminal(
+        codex_exec_server::WriteStatus::StdinClosed,
+        /*tty*/ false,
+    )
+    .await;
+    let manager = &context.session.services.unified_exec_manager;
+    let process_id = terminal.process_id;
+    let process = &terminal.process;
+
+    // A rejected write ends collection without an exit report from the executor.
+    assert!(matches!(
+        process.write(b"input").await,
+        Err(UnifiedExecError::WriteToStdin)
+    ));
+    process
+        .output_handles()
+        .output_buffer
+        .lock()
+        .await
+        .push_chunk(ExecOutputStream::Stdout, b"final output");
+
+    // A surviving Code Mode call still has a live call token after its turn is cancelled.
+    let request = |input| WriteStdinRequest {
+        terminal: &terminal,
+        input,
+        yield_time_ms: MIN_YIELD_TIME_MS,
+        max_output_tokens: None,
+        truncation_policy: context
+            .step_context
+            .turn
+            .model_info()
+            .truncation_policy
+            .into(),
+        interaction_event: None,
+    };
+    context.cancellation_token.cancel();
+    assert!(matches!(
+        manager.write_stdin(&context, request("stale")).await,
+        Err(UnifiedExecError::Cancelled)
+    ));
+    let context = UnifiedExecContext::new(
+        Arc::clone(&context.session),
+        Arc::clone(&context.step_context),
+        CancellationToken::new(),
+        "surviving-cell".to_string(),
+    );
+    context.step_context.turn_cancellation.cancel();
+    let write = manager.write_stdin(&context, request("stale")).await;
+    assert!(
+        matches!(write, Err(UnifiedExecError::Cancelled)),
+        "{write:?}"
+    );
+    let poll = manager.write_stdin(&context, request("")).await.unwrap();
+    assert_eq!(poll.raw_output, CapturedStream::from("final output"));
+
+    manager.release_process(process_id, process).await;
+}
+
 #[tokio::test]
 async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
     let (session, turn, rx_event) = crate::session::tests::make_session_and_context_with_rx().await;
@@ -539,7 +692,14 @@ async fn failed_initial_end_for_unstored_process_uses_fallback_output() {
     .expect("prepare command");
     let request = ExecCommandRequest {
         prepared,
-        process_id: 123,
+        reservation: session
+            .services
+            .unified_exec_manager
+            .process_store
+            .lock()
+            .await
+            .try_reserve(123)
+            .unwrap(),
         network: None,
     };
 
@@ -687,6 +847,7 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
 
     for process_id in 1..=max_process_id {
         let is_exited = process_id == 1;
+        let reservation = store.try_reserve(process_id).unwrap();
         store.processes.insert(
             process_id,
             ProcessEntry {
@@ -697,7 +858,7 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
                 },
                 plugin_metrics_sidecar: None,
                 call_id: format!("call-{process_id}"),
-                process_id,
+                reservation,
                 cwd: cwd.clone(),
                 initial_exec_command_active: Arc::new(AtomicBool::new(false)),
                 hook_command: format!("command-{process_id}"),
@@ -727,7 +888,10 @@ async fn pruning_does_not_evict_live_process_while_exited_process_is_finalizing(
     let pruned = UnifiedExecProcessManager::prune_processes_if_needed(&mut store);
 
     assert_eq!(
-        (pruned.map(|entry| entry.process_id), store.processes.len()),
+        (
+            pruned.map(|entry| entry.reservation.id),
+            store.processes.len()
+        ),
         (None, MAX_UNIFIED_EXEC_PROCESSES)
     );
 }

@@ -102,7 +102,8 @@ async fn exec_command_with_tty(
     tty: bool,
 ) -> Result<ExecCommandToolOutput, UnifiedExecError> {
     let manager = &session.services.unified_exec_manager;
-    let process_id = manager.allocate_process_id().await;
+    let reservation = manager.reserve_process_id().await;
+    let process_id = reservation.id;
     #[allow(deprecated)]
     let cwd = workdir
         .as_ref()
@@ -140,7 +141,7 @@ async fn exec_command_with_tty(
             process: Arc::clone(&process),
             plugin_metrics_sidecar: None,
             call_id: context.call_id.clone(),
-            process_id,
+            reservation,
             cwd: cwd.clone().into(),
             initial_exec_command_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             hook_command: cmd.to_string(),
@@ -186,7 +187,7 @@ async fn exec_command_with_tty(
     let response_process_id = if process_started_alive && !has_exited {
         Some(process_id)
     } else {
-        manager.release_process_id(process_id).await;
+        manager.release_process(process_id, &process).await;
         None
     };
     if response_process_id.is_some()
@@ -450,6 +451,109 @@ async fn multi_unified_exec_sessions() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test_case::test_case(false; "denied after clearing terminals")]
+#[test_case::test_case(true; "cancelled during approval")]
+#[tokio::test]
+async fn failed_launch_releases_only_its_own_id(drop_launch: bool) -> anyhow::Result<()> {
+    use crate::session::tests::active_turn_for_tests;
+    use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
+    use crate::tools::handlers::unified_exec::preparation::ExecCommandLifetime;
+    use crate::tools::handlers::unified_exec::preparation::ParsedExecCommand;
+    use codex_protocol::protocol::EventMsg;
+    use codex_protocol::protocol::ReviewDecision;
+
+    skip_if_sandbox!(Ok(()));
+    let (session, turn, events) = make_session_and_context_with_auth_and_config_and_rx(
+        codex_login::CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config.permissions.approval_policy = crate::config::Constrained::allow_any(
+                codex_protocol::protocol::AskForApproval::OnRequest,
+            );
+            config.approvals_reviewer = codex_protocol::config_types::ApprovalsReviewer::User;
+        },
+    )
+    .await;
+    *session.active_turn.lock().await = active_turn_for_tests();
+    let manager = &session.services.unified_exec_manager;
+    let context = UnifiedExecContext::new(
+        Arc::clone(&session),
+        crate::session::step_context::StepContext::for_test(Arc::clone(&turn)),
+        CancellationToken::new(),
+        "pending".to_string(),
+    );
+    let environment = turn
+        .initial_environments
+        .primary()
+        .expect("turn environment");
+    let parsed = ParsedExecCommand::parse(
+        r#"{"cmd":"echo pending","sandbox_permissions":"require_escalated","justification":"test"}"#,
+        &session,
+        &context.step_context,
+        environment,
+    )?;
+    let prepared = parsed.prepare(ExecCommandLifetime::Interactive)?;
+    let request = ExecCommandRequest {
+        prepared,
+        reservation: manager.reserve_process_id().await,
+        network: None,
+    };
+    let pending_id = request.reservation.id;
+    let mut launch = Box::pin(manager.exec_command(request, &context));
+
+    let approval_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            tokio::select! {
+                result = &mut launch => panic!("launch ended before approval: {result:?}"),
+                event = events.recv() => if let EventMsg::ExecApprovalRequest(approval) = event?.msg {
+                    break anyhow::Ok(approval.effective_approval_id());
+                }
+            }
+        }
+    })
+    .await??;
+    session.close_unified_exec_processes().await;
+    let opened = exec_command(
+        &session,
+        &turn,
+        r#"read -r code && exit "$code""#,
+        /*yield_time_ms*/ 250,
+        /*workdir*/ None,
+    )
+    .await?;
+    let process_id = opened.process_id.expect("running terminal");
+    // Only the stored terminal retains its own ID after the launch helper returned.
+    assert!(
+        manager
+            .process_store
+            .lock()
+            .await
+            .try_reserve(process_id)
+            .is_none()
+    );
+    if drop_launch {
+        drop(launch);
+    } else {
+        session
+            .notify_approval(&approval_id, ReviewDecision::denied("test denial"))
+            .await;
+        let denied = launch.await.unwrap_err();
+        assert!(denied.to_string().contains("test denial"), "{denied}");
+    }
+
+    // A write can yield before the shell reads its input.
+    let mut response = write_stdin(&session, &turn, process_id, "42\n", MIN_YIELD_TIME_MS).await?;
+    while let Some(id) = response.process_id {
+        response = write_stdin(&session, &turn, id, "", MIN_EMPTY_YIELD_TIME_MS).await?;
+    }
+    assert_eq!(response.exit_code, Some(42));
+    assert_ne!(process_id, pending_id);
+    // A production draw of the first ID can now succeed.
+    let store = manager.process_store.lock().await;
+    assert!(store.try_reserve(pending_id).is_some());
+    Ok(())
+}
+
 #[tokio::test]
 async fn unified_exec_timeouts() -> anyhow::Result<()> {
     skip_if_sandbox!(Ok(()));
@@ -595,7 +699,8 @@ async fn reusing_completed_process_returns_unknown_process() -> anyhow::Result<(
 async fn terminating_initial_exec_command_rechecks_initial_response_state() -> anyhow::Result<()> {
     let (session, turn) = test_session_and_turn().await;
     let manager = &session.services.unified_exec_manager;
-    let process_id = manager.allocate_process_id().await;
+    let reservation = manager.reserve_process_id().await;
+    let process_id = reservation.id;
     let (terminate_started_tx, mut terminate_started_rx) = watch::channel(false);
     let allow_terminate = Arc::new(Notify::new());
     let process = blocking_terminate_unified_process(
@@ -612,7 +717,7 @@ async fn terminating_initial_exec_command_rechecks_initial_response_state() -> a
             process,
             plugin_metrics_sidecar: None,
             call_id: "call".to_string(),
-            process_id,
+            reservation,
             cwd: cwd.into(),
             initial_exec_command_active: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             hook_command: "sleep 60".to_string(),
@@ -684,7 +789,8 @@ async fn terminating_during_stdin_poll_returns_exited_response(
 ) -> anyhow::Result<()> {
     let (session, turn) = test_session_and_turn().await;
     let manager = &session.services.unified_exec_manager;
-    let process_id = manager.allocate_process_id().await;
+    let reservation = manager.reserve_process_id().await;
+    let process_id = reservation.id;
     let (terminate_started_tx, _terminate_started_rx) = watch::channel(false);
     let allow_terminate = Arc::new(Notify::new());
     let process = blocking_terminate_unified_process(
@@ -702,7 +808,7 @@ async fn terminating_during_stdin_poll_returns_exited_response(
             process: Arc::clone(&process),
             plugin_metrics_sidecar: None,
             call_id: "call".to_string(),
-            process_id,
+            reservation,
             cwd: cwd.into(),
             initial_exec_command_active: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             hook_command: "sleep 60".to_string(),
@@ -764,7 +870,7 @@ async fn terminating_during_stdin_poll_returns_exited_response(
         entry.process = Arc::new(replacement);
         entry.call_id = "replacement".into();
     } else {
-        manager.release_process_id(process_id).await;
+        manager.release_process(process_id, &process).await;
     }
     allow_terminate.notify_one();
     process.terminate_confirmed().await?;
@@ -883,8 +989,23 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
     use codex_protocol::protocol::EventMsg;
     use codex_protocol::protocol::ReviewDecision;
 
+    struct StdinFinish(watch::Sender<Option<codex_extension_api::ToolCallOutcome>>);
+
+    impl codex_extension_api::ToolLifecycleContributor for StdinFinish {
+        fn on_tool_finish<'a>(
+            &'a self,
+            input: codex_extension_api::ToolFinishInput<'a>,
+        ) -> codex_extension_api::ToolLifecycleFuture<'a> {
+            Box::pin(async move {
+                if input.tool_name.name == "write_stdin" {
+                    self.0.send_replace(Some(input.outcome));
+                }
+            })
+        }
+    }
+
     skip_if_sandbox!(Ok(()));
-    let (session, mut turn, events) = make_session_and_context_with_auth_and_config_and_rx(
+    let (mut session, mut turn, events) = make_session_and_context_with_auth_and_config_and_rx(
         codex_login::CodexAuth::from_api_key("Test API Key"),
         Vec::new(),
         |config| {
@@ -895,6 +1016,13 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
         },
     )
     .await;
+    let (finish, outcome) = watch::channel(None);
+    let mut registry = codex_extension_api::ExtensionRegistryBuilder::new();
+    registry.tool_lifecycle_contributor(Arc::new(StdinFinish(finish)));
+    Arc::get_mut(&mut session)
+        .expect("unshared test session")
+        .services
+        .extensions = Arc::new(registry.build());
     *session.active_turn.lock().await = active_turn_for_tests();
     let manager = &session.services.unified_exec_manager;
     let command = "while IFS= read -r line; do printf 'received:%s\\n' \"$line\"; done";
@@ -959,6 +1087,69 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
         .selection
         .environment_id
         .clone();
+    for code_mode in [false, true] {
+        let step = crate::session::step_context::StepContext::for_test(Arc::clone(&turn));
+        let turn_cancel = step.turn_cancellation.clone();
+        let review = async {
+            loop {
+                let EventMsg::ExecApprovalRequest(approval) = events.recv().await?.msg else {
+                    continue;
+                };
+                turn_cancel.cancel();
+                session
+                    .notify_approval(&approval.effective_approval_id(), ReviewDecision::Approved)
+                    .await;
+                return anyhow::Ok(());
+            }
+        };
+        let write = async {
+            if code_mode {
+                let result = crate::tools::code_mode::submit_stdin_for_test(
+                    Arc::clone(&session),
+                    step,
+                    process_id,
+                )
+                .await;
+                assert!(
+                    matches!(result, Err(crate::function_tool::FunctionCallError::RespondToModel(ref message)) if message.contains("aborted by user")),
+                    "{result:?}"
+                );
+            } else {
+                let context = UnifiedExecContext::new(
+                    Arc::clone(&session),
+                    step,
+                    CancellationToken::new(),
+                    "stale".to_string(),
+                );
+                let result = manager
+                    .write_stdin(
+                        &context,
+                        WriteStdinRequest {
+                            terminal: &original,
+                            input: "stale\n",
+                            yield_time_ms: MIN_YIELD_TIME_MS,
+                            max_output_tokens: None,
+                            truncation_policy: TruncationPolicy::Tokens(10_000),
+                            interaction_event: None,
+                        },
+                    )
+                    .await;
+                assert!(
+                    matches!(result, Err(UnifiedExecError::Cancelled)),
+                    "{result:?}"
+                );
+            }
+        };
+        tokio::time::timeout(Duration::from_secs(5), async {
+            tokio::join!(write, review)
+        })
+        .await?
+        .1?;
+    }
+    assert_eq!(
+        *outcome.borrow(),
+        Some(codex_extension_api::ToolCallOutcome::Aborted)
+    );
     for (input, decision) in [
         ("rejected\n", ReviewDecision::denied("test denial")),
         ("accepted\n", ReviewDecision::Approved),
@@ -1014,6 +1205,7 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
                 let output = result?.truncated_output(DEFAULT_MAX_OUTPUT_TOKENS);
                 assert!(output.contains("received:accepted"), "{output}");
                 assert!(!output.contains("received:rejected"), "{output}");
+                assert!(!output.contains("received:stale"), "{output}");
             }
             _ => assert!(
                 matches!(result, Err(UnifiedExecError::UnknownProcessId { process_id: id }) if id == process_id)
@@ -1044,6 +1236,8 @@ async fn stdin_approval_preserves_the_reviewed_terminal() -> anyhow::Result<()> 
     assert!(
         matches!(stale, Err(UnifiedExecError::UnknownProcessId { process_id: id }) if id == process_id)
     );
+    // Late cleanup from the displaced process must not remove its replacement.
+    manager.release_process(process_id, &original.process).await;
     original.process.terminate();
     assert!(session.terminate_background_terminal(process_id).await);
     Ok(())

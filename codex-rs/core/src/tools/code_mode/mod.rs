@@ -465,6 +465,8 @@ fn submit_nested_tool(
             call_id: call.call_id.clone(),
             cell_id: cell_id.to_string(),
         });
+    let is_write_stdin =
+        call.tool_name.is_default_namespace() && call.tool_name.name == "write_stdin";
     let result = tool_runtime.handle_tool_call_with_source(
         step_context,
         call,
@@ -475,7 +477,50 @@ fn submit_nested_tool(
         cancellation_token,
         Arc::default(),
     );
-    Ok(async move { Ok(result.await?.code_mode_result()) })
+    Ok(async move {
+        let output = result.await?;
+        if is_write_stdin && let Some(message) = output.result.abort_message() {
+            return Err(FunctionCallError::RespondToModel(message.to_owned()));
+        }
+        Ok(output.code_mode_result())
+    })
+}
+
+#[cfg(all(test, unix))]
+pub(crate) async fn submit_stdin_for_test(
+    session: Arc<Session>,
+    step: Arc<StepContext>,
+    process_id: i32,
+) -> Result<JsonValue, FunctionCallError> {
+    use crate::tools::handlers::WriteStdinHandler;
+    use crate::tools::registry::ToolRegistry;
+    use crate::tools::router::ToolRouter;
+    use crate::turn_diff_tracker::TurnDiffTracker;
+    let router = ToolRouter::from_registry(
+        &step.turn,
+        step.turn.model_info(),
+        ToolRegistry::with_handler_for_test(Arc::new(WriteStdinHandler)),
+        Vec::new(),
+        &Default::default(),
+    );
+    let step = step.with_tool_router_for_test(Arc::new(router));
+    let tracker = Arc::new(tokio::sync::Mutex::new(TurnDiffTracker::new()));
+    let runtime = ToolCallRuntime::new(Arc::clone(&session), Arc::clone(&step), tracker);
+    submit_nested_tool(
+        session,
+        step,
+        runtime,
+        CodeModeNestedToolCall {
+            cell_id: CellId::new("surviving-cell".to_string()),
+            runtime_tool_call_id: "nested-write".to_string(),
+            tool_name: ToolName::plain("write_stdin"),
+            tool_kind: CodeModeToolKind::Function,
+            input: Some(serde_json::json!({"session_id": process_id, "chars": "stale\n"})),
+        },
+        "exec-stdin".to_string(),
+        CancellationToken::new(),
+    )?
+    .await
 }
 
 fn build_nested_tool_payload(

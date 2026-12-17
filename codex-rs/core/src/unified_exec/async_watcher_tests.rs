@@ -99,18 +99,23 @@ async fn completed_output_preserves_bytes_before_subscription(
     start_streaming_output(&process, &context);
     #[allow(deprecated)]
     let cwd = context.step_context.turn.cwd.clone().into();
+    let manager = &context.session.services.unified_exec_manager;
+    let reservation = manager.reserve_process_id().await;
+    let id = reservation.id;
     spawn_exit_watcher(
         Arc::clone(&process),
         &context,
         vec!["proof".to_string()],
         cwd,
-        /*process_id*/ 123,
+        reservation,
         /*plugin_attribution*/ None,
         output_buffer,
         Instant::now(),
         /*network_denial_monitor*/ None,
         /*plugin_metrics_sidecar*/ None,
     );
+    manager.terminate_all_processes().await;
+    assert!(manager.process_store.lock().await.try_reserve(id).is_none());
     stdout_tx.send(late_output.to_vec())?;
     drop(stdout_tx);
     exit_tx.send(0).expect("send exit");
@@ -125,6 +130,13 @@ async fn completed_output_preserves_bytes_before_subscription(
         }
     })
     .await??;
+    assert_eq!(item.process_id, Some(id.to_string()));
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while manager.process_store.lock().await.try_reserve(id).is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await?;
     let expected_output = String::from_utf8([b"early\n".as_slice(), late_output].concat())?;
     assert_eq!(
         (item.status, item.exit_code, item.aggregated_output),
@@ -328,7 +340,12 @@ async fn exit_watcher_waits_for_late_network_denial_before_classifying_end() -> 
         &context,
         vec!["proof".to_string()],
         cwd,
-        /*process_id*/ 123,
+        context
+            .session
+            .services
+            .unified_exec_manager
+            .reserve_process_id()
+            .await,
         /*plugin_attribution*/ None,
         output_buffer,
         Instant::now(),

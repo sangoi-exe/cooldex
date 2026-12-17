@@ -18,6 +18,11 @@ pub trait ToolOutput: Send {
 
     fn success_for_logging(&self) -> bool;
 
+    /// Distinguishes cancellation from a completed tool reporting failure.
+    fn abort_message(&self) -> Option<&str> {
+        None
+    }
+
     /// Finalizes output using the same completed handler duration reported in tool-call logs.
     /// Called before recording model-visible history; implementations must not measure time here.
     fn set_handler_duration_ms(&mut self, _handler_duration_ms: u64) {}
@@ -91,6 +96,10 @@ where
 
     fn success_for_logging(&self) -> bool {
         (**self).success_for_logging()
+    }
+
+    fn abort_message(&self) -> Option<&str> {
+        (**self).abort_message()
     }
 
     fn set_handler_duration_ms(&mut self, handler_duration_ms: u64) {

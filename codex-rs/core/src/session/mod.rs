@@ -4637,6 +4637,7 @@ impl Session {
         }
         let (executor_hook_sources, mcp, tool_router, extension_data) = prepared_tools??;
         Ok(Arc::new(StepContext {
+            turn_cancellation: cancellation_token.clone(),
             preempt: turn_context
                 .config
                 .features

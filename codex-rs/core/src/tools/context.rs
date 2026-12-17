@@ -390,7 +390,19 @@ pub struct AbortedToolOutput {
     pub message: String,
 }
 
+impl AbortedToolOutput {
+    pub(crate) fn user(secs: f32) -> Self {
+        Self {
+            message: format!("aborted by user after {secs:.1}s"),
+        }
+    }
+}
+
 impl ToolOutput for AbortedToolOutput {
+    fn abort_message(&self) -> Option<&str> {
+        Some(&self.message)
+    }
+
     fn log_output(&self) -> String {
         self.message.clone()
     }

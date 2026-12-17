@@ -134,7 +134,7 @@ pub(crate) fn spawn_exit_watcher(
     context: &UnifiedExecContext,
     command: Vec<String>,
     cwd: PathUri,
-    process_id: i32,
+    reservation: Arc<super::ProcessIdReservation>,
     plugin_attribution: Option<PluginCommandAttribution>,
     output_buffer: Arc<Mutex<OutputBuffers>>,
     started_at: Instant,
@@ -150,6 +150,7 @@ pub(crate) fn spawn_exit_watcher(
     let output_drained = process.output_drained_notify();
     let interaction_lock = process.interaction_lock();
 
+    // Merge-safety anchor: this detached watcher still publishes the ID after the store is cleared.
     tokio::spawn(async move {
         exit_token.cancelled().await;
         output_drained.notified().await;
@@ -175,7 +176,7 @@ pub(crate) fn spawn_exit_watcher(
                 call_id,
                 command,
                 cwd,
-                Some(process_id.to_string()),
+                Some(reservation.id.to_string()),
                 plugin_attribution,
                 output_buffer,
                 String::new(),
@@ -203,7 +204,7 @@ pub(crate) fn spawn_exit_watcher(
                 call_id,
                 command,
                 cwd,
-                Some(process_id.to_string()),
+                Some(reservation.id.to_string()),
                 plugin_attribution,
                 output_buffer,
                 String::new(),

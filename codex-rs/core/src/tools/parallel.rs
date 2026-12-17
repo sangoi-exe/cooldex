@@ -482,21 +482,23 @@ impl ToolCallRuntime {
         AnyToolResult {
             call_id: call.call_id.clone(),
             payload: call.payload.clone(),
-            result: Box::new(AbortedToolOutput {
-                message: Self::abort_message(call, elapsed_secs),
-            }),
+            result: Box::new(Self::aborted_output(call, elapsed_secs)),
             post_tool_use_payload: None,
         }
     }
 
-    fn abort_message(call: &ToolCall, elapsed_secs: Option<f32>) -> String {
+    fn aborted_output(call: &ToolCall, elapsed_secs: Option<f32>) -> AbortedToolOutput {
         let Some(secs) = elapsed_secs else {
-            return "aborted before dispatch".to_string();
+            return AbortedToolOutput {
+                message: "aborted before dispatch".to_string(),
+            };
         };
         if call.tool_name.is_default_namespace() && call.tool_name.name == "exec_command" {
-            format!("Wall time: {secs:.1} seconds\naborted by user")
+            AbortedToolOutput {
+                message: format!("Wall time: {secs:.1} seconds\naborted by user"),
+            }
         } else {
-            format!("aborted by user after {secs:.1}s")
+            AbortedToolOutput::user(secs)
         }
     }
 }

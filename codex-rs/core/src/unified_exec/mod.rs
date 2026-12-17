@@ -26,6 +26,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::sync::Arc;
+use std::sync::Mutex as StdMutex;
 use std::sync::Weak;
 
 use codex_network_proxy::NetworkProxy;
@@ -103,10 +104,9 @@ impl UnifiedExecContext {
     }
 }
 
-#[derive(Debug)]
 pub(crate) struct ExecCommandRequest {
     pub prepared: PreparedExecCommand,
-    pub process_id: i32,
+    pub reservation: Arc<ProcessIdReservation>,
     pub network: Option<NetworkProxy>,
 }
 
@@ -141,17 +141,41 @@ impl std::fmt::Debug for WriteStdinInteractionEvent<'_> {
 }
 
 #[derive(Default)]
-pub(crate) struct ProcessStore {
+struct ProcessStore {
     processes: HashMap<i32, ProcessEntry>,
-    reserved_process_ids: HashSet<i32>,
+    reserved_ids: Arc<StdMutex<HashSet<i32>>>,
+    last_deterministic_id: i32,
 }
 
 impl ProcessStore {
-    fn remove(&mut self, process_id: i32) -> Option<ProcessEntry> {
-        if !process_manager::should_use_deterministic_process_ids() {
-            self.reserved_process_ids.remove(&process_id);
-        }
-        self.processes.remove(&process_id)
+    // A terminal can stay pollable after its last event, or finish publishing
+    // after removal. Both the entry and the last publisher must be gone.
+    fn try_reserve(&self, id: i32) -> Option<Arc<ProcessIdReservation>> {
+        let mut reserved_ids = self
+            .reserved_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reserved_ids.insert(id).then(|| {
+            Arc::new(ProcessIdReservation {
+                id,
+                reserved_ids: Arc::clone(&self.reserved_ids),
+            })
+        })
+    }
+}
+
+/// Merge-safety anchor: the pollable entry, detached exit watcher, and stdin interaction publisher share the launch reservation.
+pub(crate) struct ProcessIdReservation {
+    id: i32,
+    reserved_ids: Arc<StdMutex<HashSet<i32>>>,
+}
+
+impl Drop for ProcessIdReservation {
+    fn drop(&mut self) {
+        self.reserved_ids
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.id);
     }
 }
 
@@ -180,7 +204,7 @@ struct ProcessEntry {
     process: Arc<UnifiedExecProcess>,
     plugin_metrics_sidecar: Option<SharedPluginMetricsSidecar>,
     call_id: String,
-    process_id: i32,
+    reservation: Arc<ProcessIdReservation>,
     cwd: PathUri,
     initial_exec_command_active: Arc<std::sync::atomic::AtomicBool>,
     hook_command: String,

@@ -955,6 +955,7 @@ impl ToolRegistry {
             {
                 ToolCallOutcome::Aborted
             }
+            Ok(output) if output.result.abort_message().is_some() => ToolCallOutcome::Aborted,
             Ok(_) => ToolCallOutcome::Completed { success },
             Err(_) => ToolCallOutcome::Failed {
                 handler_executed: true,
