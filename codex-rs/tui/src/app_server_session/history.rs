@@ -21,6 +21,7 @@ use codex_app_server_protocol::ThreadTurnsListParams;
 use codex_app_server_protocol::ThreadTurnsListResponse;
 use codex_app_server_protocol::Turn;
 use codex_app_server_protocol::TurnItemsView;
+use codex_app_server_protocol::TurnStatus;
 use codex_app_server_protocol::TurnsPage;
 use codex_protocol::ThreadId;
 use color_eyre::eyre::Result;
@@ -151,6 +152,21 @@ pub(super) struct WindowedHistorySeed {
     pub(super) initial_turns_page: TurnsPage,
 }
 
+// Merge-safety anchor: headers can run ahead of descending item pages. Only replay empty
+// terminal turns inside the reached suffix, or all known headers once items are exhausted.
+fn mark_reached_terminal_turns(turns: &mut [Turn], has_older_items: bool) {
+    let mut reached = !has_older_items;
+    for turn in turns {
+        reached |= !turn.items.is_empty();
+        if reached
+            && turn.status != TurnStatus::InProgress
+            && turn.items_view == TurnItemsView::NotLoaded
+        {
+            turn.items_view = TurnItemsView::Summary;
+        }
+    }
+}
+
 impl AppServerSession {
     pub(crate) fn history_pagination_for_reconnect(
         &self,
@@ -236,6 +252,7 @@ impl AppServerSession {
         let items = self
             .merge_thread_item_page(thread_id, page, &mut state, turns)
             .await?;
+        mark_reached_terminal_turns(turns, state.next_item_cursor.is_some());
         state.loading_older = false;
         self.history_pagination.insert(thread_id, state);
         Ok(items)
@@ -546,6 +563,7 @@ impl AppServerSession {
                 rendered_rows = rendered_rows.saturating_add(items.len());
             }
         }
+        mark_reached_terminal_turns(&mut thread.turns, state.next_item_cursor.is_some());
         if config.is_some() {
             self.history_pagination.insert(thread_id, state);
         }

@@ -11,6 +11,7 @@ use crate::thread_transcript::RawReasoningVisibility;
 use crate::thread_transcript::thread_items_with_turns_to_transcript_cells;
 use codex_app_server_protocol::ClientRequest;
 use codex_app_server_protocol::ThreadItemsListResponse;
+use codex_app_server_protocol::TurnItemsView;
 
 #[path = "history_completion.rs"]
 mod completion;
@@ -132,7 +133,7 @@ impl App {
         Ok(())
     }
 
-    /// Project successful turn completion metadata after the corresponding page's final item.
+    /// Project terminal rows with their history, without replaying live turn events.
     fn project_older_history_cells(
         &mut self,
         items: Vec<(String, ThreadItemPayload)>,
@@ -142,7 +143,7 @@ impl App {
         visibility: RawReasoningVisibility,
     ) -> Vec<Arc<dyn HistoryCell>> {
         let mut cells = Vec::new();
-        for (items, completed_turn) in completion::group_completed_turn_items(items, turns) {
+        for (items, turn) in completion::group_turn_items(items, turns) {
             cells.extend(thread_items_with_turns_to_transcript_cells(
                 Some(thread_id),
                 cwd,
@@ -150,12 +151,10 @@ impl App {
                 visibility,
                 Some(&self.config),
             ));
-            if let Some(turn) = completed_turn
-                && let Some(completion) = self
-                    .chat_widget
-                    .completion_cell(turn, Some(ReplayKind::ResumeInitialMessages))
+            if let Some(turn) = turn
+                && let Some(cell) = self.chat_widget.older_turn_end_cell(turn)
             {
-                cells.push(Arc::new(completion));
+                cells.push(cell);
             }
         }
         for cell in cells.iter_mut().filter_map(Arc::get_mut) {
@@ -244,6 +243,9 @@ fn merge_older_turns(current_turns: &mut Vec<Turn>, older_turns: Vec<Turn>) {
             .position(|current| current.id == turn.id)
         {
             let current = &mut current_turns[index];
+            if current.items_view == TurnItemsView::NotLoaded {
+                current.items_view = turn.items_view;
+            }
             let overlaps = turn
                 .items
                 .iter()

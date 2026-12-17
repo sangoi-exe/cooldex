@@ -4,6 +4,49 @@
 use super::*;
 
 impl ChatWidget {
+    // Merge-safety anchor: loading an older page must not finalize the active turn,
+    // restore queued inputs, or reopen a recovery prompt for a historical error.
+    pub(crate) fn older_turn_end_cell(&mut self, turn: &Turn) -> Option<Arc<dyn HistoryCell>> {
+        match turn.status {
+            TurnStatus::Completed => Some(Arc::new(
+                self.completion_cell(turn, Some(ReplayKind::ResumeInitialMessages))?,
+            )),
+            TurnStatus::Interrupted => match self.interrupted_turn_notice_mode {
+                InterruptedTurnNoticeMode::Default => {
+                    Some(Arc::new(history_cell::new_interruption_notice()))
+                }
+                InterruptedTurnNoticeMode::Suppress => None,
+            },
+            TurnStatus::Failed => {
+                let error = turn.error.as_ref()?;
+                let info = error.codex_error_info.as_ref();
+                if info == Some(&AppServerCodexErrorInfo::MisalignmentPolicyViolation) {
+                    return None;
+                }
+                if info.is_some_and(is_app_server_cyber_policy_error) {
+                    return Some(Arc::new(history_cell::new_cyber_policy_error_event(
+                        self.cyber_policy_notice(),
+                    )));
+                }
+                if turn_runtime::is_bio_policy_error(&error.message) {
+                    return Some(Arc::new(history_cell::new_safety_access_block_event()));
+                }
+                if matches!(
+                    info.and_then(app_server_rate_limit_error_kind),
+                    Some(RateLimitErrorKind::ServerOverloaded)
+                ) {
+                    return Some(Arc::new(history_cell::new_overload_event(
+                        error.message.clone(),
+                    )));
+                }
+                Some(Arc::new(history_cell::new_error_event(
+                    error.message.clone(),
+                )))
+            }
+            TurnStatus::InProgress => None,
+        }
+    }
+
     pub(crate) fn completion_cell(
         &mut self,
         turn: &Turn,

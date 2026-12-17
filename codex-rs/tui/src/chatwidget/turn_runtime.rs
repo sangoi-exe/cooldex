@@ -302,14 +302,7 @@ impl ChatWidget {
     pub(super) fn on_server_overloaded_error(&mut self, message: String) {
         self.input_queue.submit_pending_steers_after_interrupt = false;
         self.finalize_turn();
-
-        let message = if message.trim().is_empty() {
-            "Codex is currently experiencing high load.".to_string()
-        } else {
-            message
-        };
-
-        self.add_to_history(history_cell::new_error_event(message));
+        self.add_to_history(history_cell::new_overload_event(message));
         self.request_redraw();
         self.maybe_send_next_queued_input();
     }

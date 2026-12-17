@@ -42,11 +42,11 @@ fn split_turn_only_completes_on_the_page_with_its_last_item() {
         &["first", "second", "last"],
     )];
     assert_eq!(
-        group_completed_turn_items(payloads(&turns[0], &turns[0].items[1..]), &turns),
+        group_turn_items(payloads(&turns[0], &turns[0].items[1..]), &turns),
         vec![(payloads(&turns[0], &turns[0].items[1..]), Some(&turns[0]))],
     );
     assert_eq!(
-        group_completed_turn_items(payloads(&turns[0], &turns[0].items[..1]), &turns),
+        group_turn_items(payloads(&turns[0], &turns[0].items[..1]), &turns),
         vec![(payloads(&turns[0], &turns[0].items[..1]), None)],
     );
 }
@@ -63,7 +63,7 @@ fn multiple_turns_keep_item_groups_and_completion_order() {
         .flat_map(|turn| payloads(turn, &turn.items))
         .collect();
     assert_eq!(
-        group_completed_turn_items(items, &turns),
+        group_turn_items(items, &turns),
         vec![
             (payloads(&turns[0], &turns[0].items), Some(&turns[0])),
             (payloads(&turns[1], &turns[1].items), Some(&turns[1])),
@@ -73,10 +73,19 @@ fn multiple_turns_keep_item_groups_and_completion_order() {
 }
 
 #[test]
-fn unsuccessful_and_running_turns_separate_groups_without_completion_metadata() {
+fn reached_empty_turns_keep_their_position_without_replaying_full_or_pending_headers() {
     let turns = vec![
+        Turn {
+            items_view: TurnItemsView::NotLoaded,
+            ..turn("pending", TurnStatus::Interrupted, &[])
+        },
+        turn("leading", TurnStatus::Completed, &[]),
         turn("failed", TurnStatus::Failed, &["a"]),
-        turn("interrupted", TurnStatus::Interrupted, &["b"]),
+        turn("interrupted", TurnStatus::Interrupted, &[]),
+        Turn {
+            items_view: TurnItemsView::Full,
+            ..turn("replayed", TurnStatus::Completed, &[])
+        },
         turn("running", TurnStatus::InProgress, &["c"]),
     ];
     let items = turns
@@ -84,10 +93,12 @@ fn unsuccessful_and_running_turns_separate_groups_without_completion_metadata() 
         .flat_map(|turn| payloads(turn, &turn.items))
         .collect::<Vec<_>>();
     assert_eq!(
-        group_completed_turn_items(items, &turns),
-        turns
-            .iter()
-            .map(|turn| (payloads(turn, &turn.items), None))
-            .collect::<Vec<_>>(),
+        group_turn_items(items, &turns),
+        vec![
+            (vec![], Some(&turns[1])),
+            (payloads(&turns[2], &turns[2].items), Some(&turns[2])),
+            (vec![], Some(&turns[3])),
+            (payloads(&turns[5], &turns[5].items), Some(&turns[5])),
+        ],
     );
 }

@@ -115,9 +115,9 @@ impl ChatWidget {
         let latest_turn_id = turns.last().map(|turn| turn.id.clone());
         for turn in turns {
             self.restore_realtime_transcripts_before_turn(&turn.id);
-            // Defer completed metadata-only turns until their page loads. Active
+            // Merge-safety anchor: historical notices belong to their item page. Active
             // turns must restore their lifecycle even before any items are available.
-            if turn.status == TurnStatus::Completed
+            if turn.status != TurnStatus::InProgress
                 && turn.items_view == codex_app_server_protocol::TurnItemsView::NotLoaded
                 && turn.items.is_empty()
             {

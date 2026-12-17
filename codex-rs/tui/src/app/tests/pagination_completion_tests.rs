@@ -1,7 +1,15 @@
 //! Older page completion preserves answer order, navigation intent, and pending request ownership.
 
+use super::active_reconnect::drain_history;
+use super::prompt_edit_tests::append_checkpoint;
+use super::prompt_edit_tests::append_item;
+use super::prompt_edit_tests::append_turn_start;
+use super::prompt_edit_tests::create_prompt_edit_rollout;
+use super::session_lifecycle_requests::recorded_params;
 use super::session_lifecycle_requests::start_recording_app_server;
 use super::*;
+use crate::app_server_session::ResumeModelSettings;
+use crate::app_server_session::ResumeWindow;
 use crate::pager_overlay::TranscriptHistoryState;
 use app_test_support::create_fake_rollout;
 use app_test_support::rollout_path;
@@ -11,7 +19,10 @@ use codex_protocol::items::AgentMessageContent;
 use codex_protocol::items::AgentMessageItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
+use codex_protocol::protocol::ErrorEvent;
 use codex_protocol::protocol::ItemCompletedEvent;
+use codex_protocol::protocol::TurnAbortReason;
+use codex_protocol::protocol::TurnAbortedEvent;
 use codex_protocol::protocol::TurnCompleteEvent;
 use codex_protocol::user_input::UserInput as CoreUserInput;
 use codex_state::SqliteConfig;
@@ -127,6 +138,142 @@ pub(super) fn transcript_overlay(app: &mut App) -> &mut crate::pager_overlay::Tr
         panic!("expected an open transcript overlay");
     };
     overlay
+}
+
+async fn replay_fixed_page(
+    app: &mut App,
+    server: &mut AppServerSession,
+    thread_id: ThreadId,
+) -> Result<()> {
+    app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
+    let started = server
+        .resume_thread_with_window(
+            &app.local_settings,
+            app.config.clone(),
+            thread_id,
+            ResumeModelSettings::RestoreFromThread,
+            crate::resume_permissions::ResumePermissions::default(),
+            Some(ResumeWindow::FreshInstance),
+        )
+        .await?;
+    app.enqueue_primary_thread_session(started.session, started.turns)
+        .await
+}
+
+fn completed_turn(id: &str, error: Option<ErrorEvent>) -> EventMsg {
+    EventMsg::TurnComplete(TurnCompleteEvent {
+        root_turn_id: None,
+        turn_id: id.to_string(),
+        last_agent_message: None,
+        error,
+        started_at: None,
+        completed_at: None,
+        duration_ms: Some(65_000),
+        time_to_first_token_ms: None,
+    })
+}
+
+// Merge-safety anchor: page historical errors and interruptions with their own turns,
+// even when all the turn headers fit in the initial fixed window.
+#[tokio::test]
+async fn paged_notices_follow_their_own_turns_once() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (thread_id, path) = create_prompt_edit_rollout(&app.config, &[], None).await?;
+    for id in ["alpha", "beta", "gamma", "delta"] {
+        append_turn_start(&path, id).await?;
+        append_item(
+            &path,
+            thread_id,
+            id,
+            TurnItem::UserMessage(UserMessageItem {
+                id: format!("prompt-{id}"),
+                client_id: None,
+                content: vec![CoreUserInput::Text {
+                    text: format!("message-{id}"),
+                    text_elements: Vec::new(),
+                }],
+            }),
+        )
+        .await?;
+        let event = match id {
+            "alpha" => EventMsg::TurnAborted(TurnAbortedEvent {
+                root_turn_id: None,
+                turn_id: Some(id.into()),
+                reason: TurnAbortReason::Interrupted,
+                error: None,
+                started_at: None,
+                completed_at: None,
+                duration_ms: None,
+            }),
+            "beta" => completed_turn(
+                id,
+                Some(ErrorEvent {
+                    message: "beta failed".into(),
+                    codex_error_info: None,
+                    misalignment: None,
+                }),
+            ),
+            _ => completed_turn(id, None),
+        };
+        codex_rollout::append_rollout_item_to_path(&path, &RolloutItem::EventMsg(event)).await?;
+    }
+    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    replay_fixed_page(&mut app, &mut server, thread_id).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let first = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert!(first.contains("message-delta"));
+    assert!(!first.contains("Conversation interrupted"));
+    assert!(!first.contains("beta failed"));
+
+    assert!(app.request_older_history_page(&mut server, thread_id));
+    let page = tokio::time::timeout(Duration::from_secs(5), async {
+        while let Some(event) = events.recv().await {
+            if matches!(event, AppEvent::OlderThreadHistoryLoaded { .. }) {
+                return event;
+            }
+        }
+        panic!("missing older page")
+    })
+    .await?;
+    Box::pin(app.handle_event(&mut tui, &mut server, page)).await?;
+    let all = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    let mut remaining = all.as_str();
+    for text in [
+        "message-alpha",
+        "Conversation interrupted",
+        "message-beta",
+        "beta failed",
+        "message-gamma",
+        "message-delta",
+    ] {
+        assert_eq!(all.matches(text).count(), 1, "{all}");
+        remaining = remaining.split_once(text).expect("ordered transcript").1;
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn fixed_itemless_turn_replays_saved_duration_without_fetching_items() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (thread_id, path) = create_prompt_edit_rollout(&app.config, &[], None).await?;
+    append_turn_start(&path, "cut").await?;
+    append_checkpoint(&path).await?;
+    codex_rollout::append_rollout_item_to_path(
+        &path,
+        &RolloutItem::EventMsg(completed_turn("cut", None)),
+    )
+    .await?;
+    let (mut server, requests, proxy) = start_recording_app_server(&app.config, None, None).await?;
+    replay_fixed_page(&mut app, &mut server, thread_id).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let rendered = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(rendered.matches("1m 5s").count(), 1, "{rendered}");
+    assert!(recorded_params(&requests, "thread/items/list").is_empty());
+    server.shutdown().await?;
+    proxy.await??;
+    Ok(())
 }
 
 #[tokio::test]
