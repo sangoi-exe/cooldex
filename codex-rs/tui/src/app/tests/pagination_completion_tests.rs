@@ -178,9 +178,16 @@ fn completed_turn(id: &str, error: Option<ErrorEvent>) -> EventMsg {
 // even when all the turn headers fit in the initial fixed window.
 #[tokio::test]
 async fn paged_notices_follow_their_own_turns_once() -> Result<()> {
+    for late_item in [false, true] {
+        Box::pin(check_paged_notices(late_item)).await?;
+    }
+    Ok(())
+}
+
+async fn check_paged_notices(late_item: bool) -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let (thread_id, path) = create_prompt_edit_rollout(&app.config, &[], None).await?;
-    for id in ["alpha", "beta", "gamma", "delta"] {
+    for id in ["earlier", "alpha", "beta", "gamma", "delta"] {
         append_turn_start(&path, id).await?;
         append_item(
             &path,
@@ -218,11 +225,33 @@ async fn paged_notices_follow_their_own_turns_once() -> Result<()> {
         };
         codex_rollout::append_rollout_item_to_path(&path, &RolloutItem::EventMsg(event)).await?;
     }
-    let mut server = crate::start_embedded_app_server_for_picker(&app.config).await?;
+    if late_item {
+        append_item(
+            &path,
+            thread_id,
+            "earlier",
+            TurnItem::AgentMessage(AgentMessageItem {
+                id: "late".into(),
+                content: vec![AgentMessageContent::Text {
+                    text: "late answer".into(),
+                }],
+                phase: None,
+                memory_citation: None,
+                delivery: None,
+                questions: None,
+            }),
+        )
+        .await?;
+    }
+    let (mut server, requests, proxy) = start_recording_app_server(&app.config, None, None).await?;
     replay_fixed_page(&mut app, &mut server, thread_id).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let first = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
-    assert!(first.contains("message-delta"));
+    assert!(first.contains(if late_item {
+        "late answer"
+    } else {
+        "message-delta"
+    }));
     assert!(!first.contains("Conversation interrupted"));
     assert!(!first.contains("beta failed"));
 
@@ -238,6 +267,16 @@ async fn paged_notices_follow_their_own_turns_once() -> Result<()> {
     .await?;
     Box::pin(app.handle_event(&mut tui, &mut server, page)).await?;
     let all = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    let reads = recorded_params(&requests, "thread/items/list");
+    if late_item {
+        assert_eq!(reads.len(), 3);
+        assert_eq!(reads[1]["turnId"], "alpha");
+        assert_eq!(reads[1]["limit"], 1);
+        assert_eq!(reads[1]["cursor"], reads[2]["cursor"]);
+        assert_eq!(reads[1]["historyWindow"], reads[0]["historyWindow"]);
+    } else {
+        assert_eq!(reads.len(), 2);
+    }
     let mut remaining = all.as_str();
     for text in [
         "message-alpha",
@@ -251,6 +290,7 @@ async fn paged_notices_follow_their_own_turns_once() -> Result<()> {
         remaining = remaining.split_once(text).expect("ordered transcript").1;
     }
     server.shutdown().await?;
+    proxy.await??;
     Ok(())
 }
 
