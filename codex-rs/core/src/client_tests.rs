@@ -159,13 +159,36 @@ fn test_model_provider() -> SharedModelProvider {
     test_model_client(SessionSource::Cli).state.provider.clone()
 }
 
+async fn count_http_connections(
+    origin: &MockServer,
+) -> anyhow::Result<(String, Arc<AtomicUsize>, tokio::task::JoinSet<()>)> {
+    use tokio::net::TcpListener;
+    use tokio::net::TcpStream;
+    use tokio::task::JoinSet;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let base_url = format!("http://{}", listener.local_addr()?);
+    let upstream = *origin.address();
+    let accepts = Arc::new(AtomicUsize::default());
+    let count = Arc::clone(&accepts);
+    let mut proxy = JoinSet::new();
+    proxy.spawn(async move {
+        let mut streams = JoinSet::new();
+        while let Ok((mut incoming, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::Relaxed);
+            streams.spawn(async move {
+                let mut outgoing = TcpStream::connect(upstream).await?;
+                tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await
+            });
+        }
+    });
+    Ok((base_url, accepts, proxy))
+}
+
 #[tokio::test]
 async fn responses_http_pool_requires_completion_and_matching_settings() -> anyhow::Result<()> {
     use codex_client::HttpTransport;
     use codex_login::default_client::USER_AGENT_SUFFIX;
-    use tokio::net::TcpListener;
-    use tokio::net::TcpStream;
-    use tokio::task::JoinSet;
 
     core_test_support::skip_if_no_network!(Ok(()));
     const CHILD: &str = "CODEX_TEST_HTTP_SETTINGS_CHILD";
@@ -194,25 +217,11 @@ async fn responses_http_pool_requires_completion_and_matching_settings() -> anyh
         .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
         .mount(&origin)
         .await;
-    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let (base_url, accepts, _proxy) = count_http_connections(&origin).await?;
     let mut setup = test_model_client(SessionSource::Cli)
         .current_client_setup(super::ClientRouting::Workspace)
         .await?;
-    setup.api_provider.base_url = format!("http://{}", listener.local_addr()?);
-    let upstream = *origin.address();
-    let accepts = Arc::new(AtomicUsize::default());
-    let count = Arc::clone(&accepts);
-    let mut proxy = JoinSet::new();
-    proxy.spawn(async move {
-        let mut streams = JoinSet::new();
-        while let Ok((mut incoming, _)) = listener.accept().await {
-            count.fetch_add(1, Ordering::Relaxed);
-            streams.spawn(async move {
-                let mut outgoing = TcpStream::connect(upstream).await?;
-                tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await
-            });
-        }
-    });
+    setup.api_provider.base_url = base_url;
     let mut turn =
         super::ResponsesTurnState::new(setup.auth_owner_generation, Some("route".into()));
     let send = async |turn: &mut super::ResponsesTurnState,
@@ -443,6 +452,7 @@ async fn workspace_routed_http_rejects_redirects_without_a_routing_header(
 #[derive(Debug)]
 enum SetupRefresh {
     Command(PathBuf),
+    CommandAfterSelection(PathBuf),
     ChatGpt {
         home: PathBuf,
         token: String,
@@ -470,6 +480,28 @@ impl ModelProvider for SetupRefreshProvider {
         self.inner.auth()
     }
 
+    fn request_auth(
+        &self,
+        scope: Option<codex_model_provider::ProviderAuthScope>,
+    ) -> ModelProviderFuture<
+        '_,
+        codex_protocol::error::Result<codex_model_provider::ResolvedProviderAuth>,
+    > {
+        Box::pin(async move {
+            let selected = self.inner.request_auth(scope).await?;
+            if let SetupRefresh::CommandAfterSelection(token_path) = &self.refresh {
+                std::fs::write(token_path, "other-owner")?;
+                self.inner
+                    .auth_manager()
+                    .unwrap()
+                    .refresh_token_from_authority()
+                    .await
+                    .unwrap();
+            }
+            Ok(selected)
+        })
+    }
+
     fn account_state(&self) -> ProviderAccountResult {
         self.inner.account_state()
     }
@@ -488,6 +520,7 @@ impl ModelProvider for SetupRefreshProvider {
                         .await
                         .expect("refresh command token");
                 }
+                SetupRefresh::CommandAfterSelection(_) => {}
                 SetupRefresh::ChatGpt {
                     home,
                     token,
@@ -512,8 +545,10 @@ impl ModelProvider for SetupRefreshProvider {
     }
 }
 
+#[test_case::test_case(false; "before_selection")]
+#[test_case::test_case(true; "rejects_replacement_after_selection")]
 #[tokio::test]
-async fn client_setup_accepts_command_credential_refresh() {
+async fn client_setup_accepts_command_credential_refresh(replace_after_selection: bool) {
     for routing in [
         super::ClientRouting::Workspace,
         super::ClientRouting::ConfiguredProvider,
@@ -538,33 +573,152 @@ async fn client_setup_accepts_command_credential_refresh() {
         });
         let provider = Arc::new(SetupRefreshProvider {
             inner: create_model_provider(info, /*auth_manager*/ None),
-            refresh: SetupRefresh::Command(token_path),
+            refresh: if replace_after_selection {
+                SetupRefresh::CommandAfterSelection(token_path)
+            } else {
+                SetupRefresh::Command(token_path)
+            },
             setup_calls: AtomicUsize::new(/*v*/ 0),
         });
         let manager = provider.auth_manager().unwrap();
         let mut client = test_model_client(SessionSource::Exec);
         Arc::get_mut(&mut client.state).unwrap().provider = provider;
 
-        let setup = client.current_client_setup(routing).await.unwrap();
+        let setup = client.current_client_setup(routing).await;
+        if replace_after_selection {
+            assert_eq!(
+                setup
+                    .err()
+                    .expect("replaced credential must fail")
+                    .to_string(),
+                "account changed while preparing model request"
+            );
+            continue;
+        }
+        let setup = setup.unwrap();
         let mut headers = http::HeaderMap::new();
         setup.api_auth.add_auth_headers(&mut headers).unwrap();
         assert_eq!(
             headers.get(http::header::AUTHORIZATION).unwrap(),
             "Bearer refreshed-token"
         );
-        let refreshed_revision = Some(*manager.auth_change_receiver().borrow());
-        assert_ne!(
-            codex_model_provider::ResponsesConnectionKey::new(
-                &setup.api_provider,
-                setup.auth_revision
-            ),
-            codex_model_provider::ResponsesConnectionKey::new(
-                &setup.api_provider,
-                refreshed_revision
-            ),
+        let refreshed = *manager.auth_change_state_receiver().borrow();
+        assert_eq!(setup.auth_revision, Some(refreshed.generation));
+        assert_eq!(
+            setup.auth_owner_generation,
+            Some(refreshed.owner_generation)
         );
-        assert_ne!(setup.auth_owner_generation, client.auth_owner_generation());
     }
+}
+
+#[test_case::test_case(custom_model_provider(); "configured")]
+#[test_case::test_case(ModelProviderInfo::create_gcp_provider(); "vertex")]
+#[test_case::test_case(ModelProviderInfo::create_amazon_bedrock_provider(None); "bedrock")]
+#[tokio::test]
+async fn rotating_command_credentials_reach_responses_once_per_attempt(
+    mut info: ModelProviderInfo,
+) -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    #[derive(Debug, Default)]
+    struct RotatingAuth(AtomicUsize);
+
+    impl codex_login::ExternalAuth for RotatingAuth {
+        fn resolve(&self) -> codex_login::ExternalAuthFuture<'_, CodexAuth> {
+            Box::pin(async move {
+                let index = self.0.fetch_add(1, Ordering::SeqCst);
+                Ok(CodexAuth::from_api_key(&format!("token-{index}")))
+            })
+        }
+
+        fn refresh(
+            &self,
+            _: codex_login::ExternalAuthRefreshContext,
+        ) -> codex_login::ExternalAuthFuture<'_, CodexAuth> {
+            self.resolve()
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/responses"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "owner-route")
+                .set_body_string(
+                    "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"done\"}}\n\n",
+                ),
+        )
+        .expect(2)
+        .mount(&server)
+        .await;
+    let (base_url, accepts, _proxy) = count_http_connections(&server).await?;
+    info.base_url = Some(base_url);
+    info.supports_websockets = false;
+    info.auth = Some(codex_protocol::config_types::ModelProviderAuthInfo {
+        command: "unused-test-command".into(),
+        args: vec![],
+        timeout_ms: std::num::NonZeroU64::new(5000).unwrap(),
+        refresh_interval_ms: 1,
+        cwd: std::env::current_dir()?.try_into()?,
+    });
+    let provider = create_model_provider(info, None);
+    let rotating = Arc::new(RotatingAuth::default());
+    // Installation resolves token-0. Every subsequent read changes the owner.
+    provider
+        .auth_manager()
+        .unwrap()
+        .set_external_auth(rotating.clone())
+        .await
+        .unwrap();
+    let mut client = test_model_client(SessionSource::Cli);
+    Arc::get_mut(&mut client.state).unwrap().provider = provider;
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        None,
+        format!("{}:0", client.state.thread_id),
+        None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    let mut session = client.new_session();
+    for attempt in 1..=2 {
+        let mut stream = tokio::time::timeout(
+            Duration::from_secs(5),
+            session.stream(
+                &Prompt::default(),
+                &test_model_info(),
+                &test_session_telemetry(),
+                None,
+                codex_protocol::config_types::ReasoningSummary::None,
+                None,
+                &metadata,
+                &InferenceTraceContext::disabled(),
+            ),
+        )
+        .await??;
+        loop {
+            let event = stream
+                .next()
+                .await
+                .expect("response ended before completion")?;
+            if matches!(event, ResponseEvent::Completed { .. }) {
+                break;
+            }
+        }
+        assert_eq!(rotating.0.load(Ordering::SeqCst), attempt + 1);
+        assert_eq!(accepts.load(Ordering::Relaxed), attempt);
+        assert_eq!(
+            session.turn_state_with_auth_owner(),
+            (Some("owner-route".into()), client.auth_owner_generation())
+        );
+    }
+    let requests = server.received_requests().await.unwrap();
+    assert_eq!(requests.len(), 2);
+    for (request, key) in requests.iter().zip(["Bearer token-1", "Bearer token-2"]) {
+        assert_eq!(request.headers[http::header::AUTHORIZATION], key);
+        assert!(!request.headers.contains_key("x-codex-turn-state"));
+    }
+    Ok(())
 }
 
 #[tokio::test]

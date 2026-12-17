@@ -108,8 +108,24 @@ enum CompactionRequestTransport<'a> {
 pub(crate) enum CompactionFallback {
     Foreground,
     /// Reserve incoming text when checking the installed history.
-    BeforeInput(i64),
+    BeforeInput {
+        tokens: i64,
+        foreground_required: bool,
+    },
     Skip,
+}
+
+impl CompactionFallback {
+    pub(crate) fn requires_foreground(self) -> bool {
+        match self {
+            Self::BeforeInput {
+                foreground_required,
+                ..
+            } => foreground_required,
+            Self::Foreground => true,
+            Self::Skip => false,
+        }
+    }
 }
 
 #[allow(clippy::too_many_arguments)]

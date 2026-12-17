@@ -2,7 +2,6 @@ use super::session::Session;
 use super::turn_context::TurnContext;
 use crate::config::Config;
 use codex_protocol::config_types::AutoCompactTokenLimitScope;
-use codex_protocol::models::ResponseItem;
 use codex_protocol::openai_models::ModelInfo;
 
 #[derive(Debug)]
@@ -29,6 +28,10 @@ enum PendingInputPolicy {
 }
 
 impl ContextWindowTokenStatus {
+    pub(crate) fn can_compact_for_input(&self) -> bool {
+        !matches!(self.pending_input_policy, PendingInputPolicy::Ignore)
+    }
+
     pub(crate) fn input_reaches_limit(&self, tokens: i64, already_compacted: bool) -> bool {
         let full_window_reached = self
             .full_context_window_limit
@@ -136,10 +139,7 @@ async fn context_window_token_status_with_config(
     // Merge-safety anchor: guard fresh developer messages here, not output from the retired Plan mode.
     // The pending prompt must not trigger a summary before the model sees both together.
     let can_compact_for_input = !state.history.annotated_items().is_empty()
-        && !state
-            .history
-            .items_since_last_usage()
-            .any(|item| matches!(item, ResponseItem::Message { role, .. } if role == "developer"));
+        && !state.history.has_unsampled_developer_message();
 
     let pending_input_policy = match (can_compact_for_input, buffered_auto_compact_limit) {
         (false, _) => PendingInputPolicy::Ignore,

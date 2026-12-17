@@ -1449,3 +1449,77 @@ fn exploration_focus_survives_regrouping_and_find_restores_manual_output() {
     view.cancel_search();
     assert_eq!(view.layout(&cells, 0).unwrap().text(), manual.text());
 }
+
+#[test]
+fn retained_find_command_collapses_by_mouse_or_keyboard_after_a_page_join() {
+    for mouse in [false, true] {
+        let mut cells = vec![exploration(&["first", "second"])];
+        let mut view = TranscriptView::default();
+        render(&mut view, &cells, 72, 20);
+        view.begin_search();
+        view.paste_search("second output");
+        assert!(!view.advance_search(&cells));
+        view.handle_key(KeyCode::Enter.into(), &cells);
+        let hit = text(&render(&mut view, &cells, 72, 20));
+        assert!(hit.contains("second output"));
+        cells.insert(0, exploration(&["older"]));
+        view.history_loaded(&cells, 0..1);
+        let joined = exploration(&["older", "first", "second"]);
+        view.replace_group(&cells, 0..2, &joined);
+        cells = vec![joined];
+        let retained = text(&render(&mut view, &cells, 72, 20));
+        let row = retained
+            .lines()
+            .position(|line| line.starts_with("− $ cat second"))
+            .unwrap();
+        if mouse {
+            view.handle_mouse(
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: 0,
+                    row: row as u16,
+                    modifiers: KeyModifiers::NONE,
+                },
+                &cells,
+            );
+        } else {
+            for key in [KeyCode::F(4), KeyCode::Down, KeyCode::Down, KeyCode::Left] {
+                view.handle_key(key.into(), &cells);
+            }
+        }
+        let collapsed = text(&render(&mut view, &cells, 72, 20));
+        assert!(collapsed.contains("+ $ cat second.txt"));
+        assert!(!view.layout(&cells, 0).unwrap().text().contains("output"));
+        // The command still has focus, now at its new ordinal in canonical history.
+        view.handle_key(KeyCode::Right.into(), &cells);
+        let reopened = text(&render(&mut view, &cells, 72, 20));
+        assert!(reopened.contains("second output"));
+        view.handle_key(KeyCode::Left.into(), &cells);
+        view.cancel_search();
+        let restored = text(&render(&mut view, &cells, 72, 20));
+        assert!(restored.contains("+ $ cat older.txt"));
+        assert!(!restored.contains("output"));
+    }
+}
+
+#[test]
+fn manually_open_single_exploration_keeps_only_its_output_after_a_page_join() {
+    let mut cells = vec![exploration(&["second"])];
+    let mut view = TranscriptView::default();
+    render(&mut view, &cells, 72, 20);
+    for key in [KeyCode::F(4), KeyCode::Enter] {
+        view.handle_key(key.into(), &cells);
+    }
+    assert!(text(&render(&mut view, &cells, 72, 20)).contains("second output"));
+    cells.insert(0, exploration(&["first"]));
+    view.history_loaded(&cells, 0..1);
+    let joined = exploration(&["first", "second"]);
+    view.replace_group(&cells, 0..2, &joined);
+    cells = vec![joined];
+    view.jump_to_latest();
+    let after = text(&render(&mut view, &cells, 72, 20));
+    assert!(after.contains("+ $ cat first.txt"));
+    assert!(after.contains("− $ cat second.txt"));
+    assert!(after.contains("second output"));
+    assert!(!after.contains("first output"));
+}

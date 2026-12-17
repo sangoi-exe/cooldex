@@ -225,16 +225,20 @@ impl App {
         thread_id: ThreadId,
         width: u16,
     ) {
-        let mut continue_to_start = false;
         if let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut() {
             let previous_state = overlay.set_history_state(if self.scrollback_has_older_history {
                 TranscriptHistoryState::Partial
             } else {
                 TranscriptHistoryState::Complete
             });
-            continue_to_start = previous_state == TranscriptHistoryState::LoadingBeginning
-                && self.scrollback_has_older_history;
-            if self.transcript_reflow.refill_deadline.is_some() {
+            if previous_state == TranscriptHistoryState::LoadingBeginning
+                && self.scrollback_has_older_history
+                && self.request_older_history_page(app_server, thread_id)
+                && let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut()
+            {
+                overlay.set_history_state(TranscriptHistoryState::LoadingBeginning);
+            } else if self.transcript_reflow.refill_deadline.take().is_some() {
+                // Without a successor, native replay can resume top-ups on close.
                 self.schedule_immediate_resize_reflow(tui);
             }
         } else {
@@ -259,13 +263,8 @@ impl App {
                 }
                 return;
             }
+            self.transcript_reflow.refill_deadline = None;
             self.schedule_immediate_resize_reflow(tui);
-        }
-        if continue_to_start
-            && self.request_older_history_page(app_server, thread_id)
-            && let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut()
-        {
-            overlay.set_history_state(TranscriptHistoryState::LoadingBeginning);
         }
         if self.backtrack.overlay_preview_active {
             self.apply_backtrack_selection_internal(self.backtrack.nth_user_message);

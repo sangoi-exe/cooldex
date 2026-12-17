@@ -209,6 +209,151 @@ async fn dispatch_lifecycle_trace_records_direct_and_code_mode_requesters() -> a
     Ok(())
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn stdin_trace_distinguishes_cancelled_writes_from_denials() -> anyhow::Result<()> {
+    use crate::session::tests::active_turn_for_tests;
+    use crate::session::tests::make_session_and_context_with_auth_and_config_and_rx;
+    use crate::tools::handlers::ExecCommandHandler;
+    use crate::tools::handlers::WriteStdinHandler;
+    use codex_protocol::config_types::ApprovalsReviewer;
+    use codex_protocol::models::PermissionProfile;
+    use codex_protocol::protocol::AskForApproval;
+    use codex_protocol::protocol::EventMsg;
+    use codex_protocol::protocol::ReviewDecision;
+    use tokio::time::Duration;
+    use tokio::time::timeout;
+
+    core_test_support::skip_if_sandbox!(Ok(()));
+    let temp = TempDir::new()?;
+    let (mut session, turn, events) = make_session_and_context_with_auth_and_config_and_rx(
+        codex_login::CodexAuth::from_api_key("Test API Key"),
+        Vec::new(),
+        |config| {
+            config
+                .permissions
+                .set_permission_profile(PermissionProfile::workspace_write())
+                .expect("set baseline sandbox");
+            config.permissions.approval_policy =
+                crate::config::Constrained::allow_any(AskForApproval::OnRequest);
+            config.approvals_reviewer = ApprovalsReviewer::User;
+        },
+    )
+    .await;
+    attach_test_trace(
+        Arc::get_mut(&mut session).expect("unshared test session"),
+        &turn,
+        temp.path(),
+    )?;
+    *session.active_turn.lock().await = active_turn_for_tests();
+    let registry = ToolRegistry::from_tools([
+        Arc::new(ExecCommandHandler::default()) as Arc<dyn CoreToolRuntime>,
+        Arc::new(WriteStdinHandler),
+    ]);
+    let direct = |id, name, args| {
+        test_invocation(
+            Arc::clone(&session),
+            Arc::clone(&turn),
+            id,
+            name,
+            ToolCallSource::Direct,
+            args,
+        )
+    };
+    let review = async |cancel: Option<CancellationToken>, decision: ReviewDecision| {
+        loop {
+            if let EventMsg::ExecApprovalRequest(approval) = events.recv().await?.msg {
+                if let Some(cancel) = cancel {
+                    cancel.cancel();
+                }
+                session
+                    .notify_approval(&approval.effective_approval_id(), decision)
+                    .await;
+                return anyhow::Ok(());
+            }
+        }
+    };
+    let launch = direct(
+        "shell",
+        "exec_command",
+        r#"{"cmd":"read -r line","tty":true,"yield_time_ms":250,"sandbox_permissions":"require_escalated","justification":"test"}"#,
+    );
+    timeout(Duration::from_secs(10), async {
+        tokio::try_join!(
+            async { anyhow::Ok(registry.dispatch_any_with_state(launch, None).await?) },
+            review(None, ReviewDecision::Approved),
+        )
+    })
+    .await??;
+    let terminals = session.list_background_terminals().await;
+    let [terminal] = terminals.as_slice() else {
+        anyhow::bail!("expected one live terminal");
+    };
+    let process_id: i32 = terminal.process_id.parse()?;
+    let args = serde_json::json!({"session_id": process_id, "chars": "stale\n"}).to_string();
+    session.services.rollout_thread_trace.start_code_cell_trace(
+        turn.sub_id.as_str(),
+        "surviving-cell",
+        "cell-call",
+        format!("await tools.write_stdin({args})"),
+    );
+    let step = StepContext::for_test(Arc::clone(&turn));
+    let cancel = step.turn_cancellation.clone();
+    let (nested, reviewed) = timeout(Duration::from_secs(5), async {
+        tokio::join!(
+            crate::tools::code_mode::submit_stdin_for_test(Arc::clone(&session), step, process_id),
+            review(Some(cancel), ReviewDecision::Approved),
+        )
+    })
+    .await?;
+    reviewed?;
+    assert!(
+        matches!(nested, Err(FunctionCallError::RespondToModel(message)) if message.contains("aborted by user"))
+    );
+
+    for (id, decision) in [
+        ("cancelled", ReviewDecision::Approved),
+        ("denied", ReviewDecision::denied("test denial")),
+    ] {
+        let write = direct(id, "write_stdin", &args);
+        let cancel = (id == "cancelled").then(|| write.step_context.turn_cancellation.clone());
+        let (result, reviewed) = timeout(Duration::from_secs(5), async {
+            tokio::join!(
+                registry.dispatch_any_with_state(write, None),
+                review(cancel, decision),
+            )
+        })
+        .await?;
+        reviewed?;
+        if id == "cancelled" {
+            assert!(result?.result.abort_message().is_some());
+        } else {
+            assert!(
+                matches!(result, Err(FunctionCallError::RespondToModel(message)) if message.contains("write_stdin rejected"))
+            );
+        }
+    }
+    let replayed = codex_rollout_trace::replay_bundle(single_bundle_dir(temp.path())?)?;
+    for (id, expected) in [
+        ("exec-stdin", ExecutionStatus::Aborted),
+        ("cancelled", ExecutionStatus::Aborted),
+        ("denied", ExecutionStatus::Failed),
+    ] {
+        let call = &replayed.tool_calls[id];
+        let operation_id = call
+            .terminal_operation_id
+            .as_ref()
+            .expect("stdin operation");
+        assert_eq!(call.execution.status, expected);
+        assert_eq!(
+            replayed.terminal_operations[operation_id].execution.status,
+            expected
+        );
+    }
+    assert!(session.terminate_background_terminal(process_id).await);
+    Ok(())
+}
+
 #[tokio::test]
 async fn dispatch_lifecycle_trace_records_unsupported_tool_failures() -> anyhow::Result<()> {
     let temp = TempDir::new()?;
@@ -319,6 +464,10 @@ async fn missing_code_mode_wait_traces_only_the_wait_tool_call() -> anyhow::Resu
 
     let replayed = codex_rollout_trace::replay_bundle(single_bundle_dir(temp.path())?)?;
     assert_eq!(replayed.code_cells.len(), 0);
+    assert_eq!(
+        replayed.tool_calls["wait-call"].execution.status,
+        ExecutionStatus::Failed
+    );
     assert!(
         replayed.tool_calls["wait-call"]
             .raw_result_payload_id

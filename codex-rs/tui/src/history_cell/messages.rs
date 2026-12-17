@@ -562,13 +562,9 @@ impl HistoryCell for AgentMessageCell {
     }
 }
 
-/// A consolidated agent message cell that stores raw markdown source and re-renders from it.
+/// A consolidated agent message that re-renders from visible Markdown on resize.
 ///
-/// After a stream finalizes, the `ConsolidateAgentMessage` handler in `App`
-/// replaces the contiguous run of `AgentMessageCell`s with a single
-/// `AgentMarkdownCell`. On terminal resize, `display_lines(width)` re-renders
-/// from source via `append_markdown_agent`, producing correctly-sized tables
-/// with box-drawing borders.
+/// `ConsolidateAgentMessage` replaces the trailing stream fragments with this cell. For held tables it uses the emitted count to group fragments across intervening notices. The whole source stays here even when native scrollback needs only the verified completion suffix.
 ///
 /// The cell snapshots `cwd` at construction so local file-link display remains aligned with the
 /// session that produced the message. Reusing the current process cwd during reflow would make old

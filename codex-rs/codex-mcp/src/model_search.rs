@@ -114,6 +114,10 @@ impl McpBinding {
         tools[index] = projected;
         let tools: Arc<[_]> = tools.into();
         let mut calls = self.catalog.calls.clone();
+        #[expect(
+            clippy::expect_used,
+            reason = "prepare_call already verified this entry in the same immutable catalog"
+        )]
         let search = calls
             .get_mut(&original.server_name)
             .and_then(|server| server.get_mut(original.tool.name.as_ref()))

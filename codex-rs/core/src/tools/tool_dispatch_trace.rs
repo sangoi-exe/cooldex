@@ -46,7 +46,10 @@ impl ToolDispatchTrace {
         else {
             return;
         };
-        let status = if result.success_for_logging() {
+        // Merge-safety anchor: this adapter owns the trace status even when a surviving cell receives a typed abort as output.
+        let status = if result.abort_message().is_some() {
+            ExecutionStatus::Aborted
+        } else if result.success_for_logging() {
             ExecutionStatus::Completed
         } else {
             ExecutionStatus::Failed

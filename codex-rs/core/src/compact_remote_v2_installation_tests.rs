@@ -56,6 +56,7 @@ async fn prepared_candidate(
 
 #[test_case(HistoryChange::Replacement, CompactionFallback::Skip; "replacement optional")]
 #[test_case(HistoryChange::Account, CompactionFallback::Skip; "account optional")]
+#[test_case(HistoryChange::Account, CompactionFallback::BeforeInput { tokens: 100, foreground_required: false }; "optional pending input")]
 #[test_case(HistoryChange::Replacement, CompactionFallback::Foreground; "replacement required")]
 #[test_case(HistoryChange::Account, CompactionFallback::Foreground; "account required")]
 #[tokio::test]
@@ -188,7 +189,11 @@ async fn prepared_prefix_rejection_respects_caller_intent(
         })
         .collect::<Vec<_>>();
     match fallback {
-        CompactionFallback::Skip => {
+        CompactionFallback::Skip
+        | CompactionFallback::BeforeInput {
+            foreground_required: false,
+            ..
+        } => {
             assert!(!installed);
             assert!(started.is_empty());
             assert!(phases.is_empty());
@@ -197,7 +202,11 @@ async fn prepared_prefix_rejection_respects_caller_intent(
             assert_eq!(after, before);
             assert_eq!(sess.current_window().await, window_before);
         }
-        CompactionFallback::Foreground | CompactionFallback::BeforeInput(_) => {
+        CompactionFallback::Foreground
+        | CompactionFallback::BeforeInput {
+            foreground_required: true,
+            ..
+        } => {
             assert!(installed);
             assert_eq!(started.len(), 1);
             assert_eq!(

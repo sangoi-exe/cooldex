@@ -2272,6 +2272,108 @@ async fn multiple_auto_compact_per_task_runs_after_token_limit_hit() {
     assert_eq!(requests_payloads.len(), 7);
 }
 
+#[test_case(RemoteCompactionSupport::Unsupported; "local")]
+#[test_case(RemoteCompactionSupport::V2; "remote_v2")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn interrupt_during_pre_turn_foreground_compaction_preserves_prompt(
+    compaction: RemoteCompactionSupport,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    const MODEL: &str = "gpt-5.5";
+    const PROMPT: &str = "FOREGROUND_PENDING_PROMPT";
+    let (release, gate) = tokio::sync::oneshot::channel();
+    let (server, _) = start_streaming_sse_server(vec![
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_assistant_message("seed", FIRST_REPLY),
+                ev_completed_with_tokens("seed", /*total_tokens*/ 1_998),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: None,
+            body: sse(vec![
+                ev_assistant_message("handoff", "continue after compaction"),
+                ev_completed("handoff"),
+            ]),
+        }],
+        vec![StreamingSseChunk {
+            gate: Some(gate),
+            body: match compaction {
+                RemoteCompactionSupport::V2 => remote_v2_compaction_response(),
+                RemoteCompactionSupport::Unsupported => sse(vec![
+                    ev_assistant_message("summary", AUTO_SUMMARY_TEXT),
+                    ev_completed("summary"),
+                ]),
+            },
+        }],
+    ])
+    .await;
+    let test = test_codex()
+        .with_model(MODEL)
+        .with_config(move |config| {
+            config.model_provider.name = "OpenAI-compatible test provider".to_string();
+            config.model_provider.supports_websockets = false;
+            config.model_provider.capabilities = Some(ModelProviderCapabilities {
+                remote_compaction: Some(compaction),
+                ..Default::default()
+            });
+            config.model_auto_compact_token_limit = Some(2_000);
+            config.features.disable(Feature::AsyncCompaction).unwrap();
+            config.features.disable(Feature::TokenBudget).unwrap();
+            set_test_compact_prompt(config);
+        })
+        .build_with_streaming_server(&server)
+        .await?;
+    test.submit_text_turn("seed").await?;
+    let input = |text: &str| {
+        TurnInputRequest::user_input(vec![UserInput::Text {
+            text: text.to_owned(),
+            text_elements: Vec::new(),
+        }])
+    };
+    test.codex.start_or_steer_turn(input(PROMPT)).await?;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(10),
+        server.wait_for_request_count(3),
+    )
+    .await?;
+    let requests = server.requests().await;
+    assert!(std::str::from_utf8(&requests[1])?.contains("Write a concise continuation note"));
+    let foreground = std::str::from_utf8(&requests[2])?;
+    match compaction {
+        RemoteCompactionSupport::V2 => assert!(foreground.contains("compaction_trigger")),
+        RemoteCompactionSupport::Unsupported => {
+            assert!(body_contains_text(foreground, SUMMARIZATION_PROMPT))
+        }
+    }
+    assert!(!foreground.contains(PROMPT));
+    assert!(matches!(
+        test.codex
+            .start_or_steer_turn(input("pending steer"))
+            .await?,
+        codex_core::TurnInputSubmission::Steered { .. }
+    ));
+    test.codex.submit(Op::Interrupt).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnAborted(_))
+    })
+    .await;
+    drop(release);
+
+    let restart = start_mock_server().await;
+    let response = mount_sse_once(&restart, sse(vec![ev_completed("resumed")])).await;
+    let resumed = test_codex()
+        .with_model(MODEL)
+        .restart_with_auto_env(&restart, &test)
+        .await?;
+    resumed.submit_text_turn("after restart").await?;
+    let messages = response.single_request().message_input_texts("user");
+    assert_eq!(messages.iter().filter(|text| *text == PROMPT).count(), 1);
+    assert!(!messages.iter().any(|text| text == "pending steer"));
+    Ok(())
+}
+
 // Merge-safety anchor: a completed answer survives refusal of a later local or V2 compaction request under refreshed requirements.
 #[test_case(RemoteCompactionSupport::Unsupported; "local")]
 #[test_case(RemoteCompactionSupport::V2; "remote_v2")]
@@ -6526,6 +6628,71 @@ async fn large_first_input_has_no_history_to_compact() -> Result<()> {
             .message_input_texts("user")
             .contains(&incoming)
     );
+    Ok(())
+}
+
+#[test_case(false; "accepted setup no longer blocks pending compaction")]
+#[test_case(true; "new developer message still belongs with next prompt")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pending_prompt_after_completion_without_usage(fresh_injection: bool) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let mut responses = vec![
+        sse(vec![
+            ev_assistant_message("seed", FIRST_REPLY),
+            ev_completed_with_tokens("seed", /*total_tokens*/ 2_000),
+        ]),
+        sse(vec![
+            ev_assistant_message("accepted", "setup accepted"),
+            json!({"type":"response.completed", "response":{"id":"accepted"}}),
+        ]),
+    ];
+    if !fresh_injection {
+        responses.push(remote_v2_compaction_response());
+    }
+    responses.push(sse(vec![
+        ev_assistant_message("answer", FINAL_REPLY),
+        ev_completed("answer"),
+    ]));
+    let requests = mount_sse_sequence(&server, responses).await;
+    let test = test_codex()
+        .with_model("gpt-5.5")
+        .with_config(|config| config.model_auto_compact_token_limit = Some(30_000))
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_text_turn("first").await?;
+    let developer = |text: &str| {
+        serde_json::from_value(json!({
+            "type": "message", "role": "developer",
+            "content": [{"type": "input_text", "text": text}]
+        }))
+    };
+    test.codex
+        .inject_response_items_for_turn(vec![developer("setup")?])
+        .await?;
+    test.submit_text_turn("acknowledge").await?;
+    if fresh_injection {
+        test.codex
+            .inject_response_items_for_turn(vec![developer("fresh instructions")?])
+            .await?;
+    }
+    let prompt = "word".repeat(28_000);
+    test.submit_text_turn(&prompt).await?;
+    let requests = requests.requests();
+    assert_eq!(requests.len(), if fresh_injection { 3 } else { 4 });
+    let sample = requests.last().expect("follow-up sample");
+    assert!(sample.message_input_texts("user").contains(&prompt));
+    if fresh_injection {
+        assert!(
+            sample
+                .message_input_texts("developer")
+                .iter()
+                .any(|text| text == "fresh instructions")
+        );
+    } else {
+        assert_eq!(requests[2].inputs_of_type("compaction_trigger").len(), 1);
+        assert!(!requests[2].message_input_texts("user").contains(&prompt));
+    }
     Ok(())
 }
 

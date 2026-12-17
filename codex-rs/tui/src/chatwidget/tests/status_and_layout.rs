@@ -553,7 +553,14 @@ async fn flush_answer_stream_requests_scrollback_reflow_for_tables() {
                     saw_consolidate = true;
                     assert_eq!(
                         scrollback_reflow,
-                        crate::app_event::ConsolidationScrollbackReflow::Required
+                        if definition.is_none() {
+                            crate::app_event::ConsolidationScrollbackReflow::HeldTable {
+                                emitted_cells: 1,
+                                verify_prefix: false,
+                            }
+                        } else {
+                            crate::app_event::ConsolidationScrollbackReflow::Required
+                        }
                     );
                     assert!(
                         deferred_history_cell.is_some() == definition.is_none(),

@@ -973,6 +973,29 @@ fn total_token_usage_respects_saved_reasoning_accounting(
 }
 
 #[test]
+fn sampling_acceptance_only_covers_captured_input_and_does_not_report_usage() {
+    let mut history = create_history_with_items(vec![developer_msg("setup"), user_msg("first")]);
+    let captured = history.raw_items().len();
+    history.record_items(
+        [&assistant_msg("partial reply")],
+        TruncationPolicy::Tokens(10_000),
+    );
+    assert!(history.has_unsampled_developer_message());
+    let unreported = history.estimated_tokens_since_last_usage();
+    history.accept_sampling_input(captured);
+    assert!(!history.has_unsampled_developer_message());
+    assert_eq!(history.estimated_tokens_since_last_usage(), unreported);
+    history.record_items(
+        [&developer_msg("late injection")],
+        TruncationPolicy::Tokens(10_000),
+    );
+    history.accept_sampling_input(captured);
+    assert!(history.has_unsampled_developer_message());
+    history.replace(vec![developer_msg("new window")]);
+    assert!(!history.has_unsampled_developer_message());
+}
+
+#[test]
 fn items_since_last_usage_include_user_and_tool_output() {
     let mut history = create_history_with_items(vec![assistant_msg("already counted by API")]);
     history.update_token_info(

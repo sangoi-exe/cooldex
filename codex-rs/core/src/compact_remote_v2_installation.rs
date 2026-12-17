@@ -4,11 +4,11 @@
 
 use super::*;
 use crate::compact::build_compaction_replacement_history;
+use crate::compact::wait_for_compaction_request;
 use crate::compact_handoff::prepare_pre_compact_handoff;
 use crate::context::world_state::split_prefix_updates;
 use crate::context_manager::updates::merge_world_state_updates;
 use crate::session::CompactedHistoryInstallation;
-use codex_async_utils::OrCancelExt;
 use codex_rollout_trace::CompactionCheckpointTracePayload;
 
 #[cfg(test)]
@@ -31,14 +31,12 @@ pub(super) async fn run_compaction(
     cancellation_token: &CancellationToken,
 ) -> CodexResult<bool> {
     // Merge-safety anchor: keep the cancellable wait inside progress and analytics cleanup so the turn can preserve its initial prompt.
-    let candidate = if candidate.is_none() && fallback != CompactionFallback::Skip {
+    let candidate = if candidate.is_none() && fallback.requires_foreground() {
         let pending =
             crate::session::async_compaction::wait_for_pending(sess, step_context, progress);
-        let prepared = if matches!(compaction_metadata.phase(), CompactionPhase::PreTurn) {
-            pending.or_cancel(cancellation_token).await?
-        } else {
-            pending.await
-        };
+        let prepared =
+            wait_for_compaction_request(compaction_metadata.phase(), cancellation_token, pending)
+                .await?;
         prepared.map(|candidate| *candidate)
     } else {
         candidate
@@ -65,7 +63,7 @@ pub(super) async fn run_compaction(
             )
             .await;
             let input_overflow = match fallback {
-                CompactionFallback::BeforeInput(tokens) => {
+                CompactionFallback::BeforeInput { tokens, .. } => {
                     status.input_reaches_limit(tokens, /*already_compacted*/ true)
                 }
                 CompactionFallback::Foreground | CompactionFallback::Skip => false,
@@ -77,7 +75,7 @@ pub(super) async fn run_compaction(
             // foreground path once, with a new item: adoption already completed its item.
             *progress = CompactionProgress::new();
             started_item = false;
-        } else if fallback == CompactionFallback::Skip {
+        } else if !fallback.requires_foreground() {
             return Ok(false);
         } else if !started_item {
             progress.clear(sess, &step_context.turn).await;
@@ -174,8 +172,10 @@ async fn build_and_install_compaction(
             compaction_metadata,
             analytics_details,
             RemoteCompactV2AttemptInput::Foreground(client_session.as_deref_mut(), progress),
-        )
-        .await;
+        );
+        let attempt =
+            wait_for_compaction_request(compaction_metadata.phase(), cancellation_token, attempt)
+                .await?;
         let (attempt, compaction_turn_context) = match attempt {
             Ok(attempt) => (attempt, turn_context),
             Err(error) => {
@@ -199,8 +199,13 @@ async fn build_and_install_compaction(
                     compaction_metadata,
                     analytics_details,
                     RemoteCompactV2AttemptInput::Foreground(client_session, progress),
+                );
+                let fallback_result = wait_for_compaction_request(
+                    compaction_metadata.phase(),
+                    cancellation_token,
+                    fallback_result,
                 )
-                .await;
+                .await?;
                 record_model_fallback(
                     &sess.services.session_telemetry,
                     turn_context.model_info().slug.as_str(),

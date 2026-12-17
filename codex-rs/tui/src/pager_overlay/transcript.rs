@@ -410,11 +410,19 @@ impl TranscriptOverlay {
         start: usize,
         ordered: &[Arc<dyn HistoryCell>],
         fragments: usize,
+        deferred: Option<Arc<dyn HistoryCell>>,
         consolidated: Arc<dyn HistoryCell>,
     ) {
+        // Merge-safety anchor: retain the displayed revision before adding a provisional copy of the pinned live tail.
+        if deferred.is_some() || fragments < ordered.len() {
+            self.view
+                .retain_before_regroup(&self.cells, start..self.cells.len());
+        }
+        if let Some(tail) = deferred {
+            self.cells.push(tail);
+        }
         if fragments < ordered.len() {
             let range = start..start + ordered.len();
-            self.view.retain_before_regroup(&self.cells, range.clone());
             // Merge-safety anchor: highlights follow the notice, not its old position among fragments.
             for highlight in [&mut self.highlight_cell, &mut self.pending_highlight] {
                 if let Some(index) = highlight.as_mut().filter(|index| range.contains(index)) {

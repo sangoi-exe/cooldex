@@ -131,6 +131,16 @@ impl BottomPane {
         self.composer.paste_deadline()
     }
 
+    pub(crate) fn continue_startup_paste(&mut self, separators: &str) {
+        let now = tokio::time::Instant::now().into_std();
+        self.composer.continue_startup_paste(separators, now);
+        self.record_composer_activity_at(now);
+    }
+
+    pub(crate) fn display_startup_input(&mut self) {
+        self.composer.display_pending_paste_burst();
+    }
+
     /// Preserve buffered composer input before its owner or input mode changes.
     pub(crate) fn flush_composer_paste_burst(&mut self) {
         self.composer.flush_pending_paste_burst();

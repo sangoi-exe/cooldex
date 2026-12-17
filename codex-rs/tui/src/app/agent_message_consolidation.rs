@@ -54,18 +54,14 @@ impl App {
         // Some finalize paths must preserve a last provisional stream cell long
         // enough for queue ordering, then fold it into the canonical
         // source-backed cell during consolidation.
-        let has_deferred = deferred_history_cell.is_some();
-        if let Some(cell) = deferred_history_cell {
-            let cell: Arc<dyn HistoryCell> = cell.into();
-            if let Some(Overlay::Transcript(t)) = &mut self.overlay {
-                t.insert_cell(cell.clone());
-            }
-            self.transcript_cells.push(cell);
+        let deferred = deferred_history_cell.map(Arc::<dyn HistoryCell>::from);
+        if let Some(cell) = &deferred {
+            self.transcript_cells.push(cell.clone());
         }
 
         let end = self.transcript_cells.len();
         let (start, fragments) = match scrollback_reflow {
-            ConsolidationScrollbackReflow::CompletedTable { emitted_cells, .. } => {
+            ConsolidationScrollbackReflow::HeldTable { emitted_cells, .. } => {
                 table_fragments(&self.transcript_cells, emitted_cells)
             }
             _ => {
@@ -79,13 +75,13 @@ impl App {
                 "ConsolidateAgentMessage: replacing cells [{start}..{end}] with AgentMarkdownCell"
             );
             let consolidated: Arc<dyn HistoryCell> = Arc::new(source);
-            let appended = has_deferred
-                && matches!(scrollback_reflow, ConsolidationScrollbackReflow::CompletedTable { emitted_cells, verify_prefix: true } if emitted_cells == fragments)
+            let appended = deferred.is_some()
+                && matches!(scrollback_reflow, ConsolidationScrollbackReflow::HeldTable { emitted_cells, verify_prefix: true } if emitted_cells == fragments)
                 && end - start == fragments
                 && !self.transcript_cells[start].is_stream_continuation()
                 && self.append_verified_table(tui, start, &consolidated);
-            if has_deferred && !appended {
-                self.native_history.defer(&self.transcript_cells[end - 1]);
+            if !appended && let Some(cell) = &deferred {
+                self.native_history.defer(cell);
             }
             // Keep notices in arrival order after the complete answer, never inside its source.
             if end - start > fragments {
@@ -102,6 +98,7 @@ impl App {
                     start,
                     &self.transcript_cells[start..end],
                     fragments,
+                    deferred,
                     consolidated.clone(),
                 );
                 tui.frame_requester().schedule_frame();
@@ -201,7 +198,7 @@ impl App {
                 self.maybe_finish_stream_reflow(tui)?;
             }
             ConsolidationScrollbackReflow::Required
-            | ConsolidationScrollbackReflow::CompletedTable { .. } => {
+            | ConsolidationScrollbackReflow::HeldTable { .. } => {
                 self.finish_required_stream_reflow(tui)?;
             }
         }

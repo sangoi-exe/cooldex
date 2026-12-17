@@ -258,6 +258,8 @@
 //! Submission flushes expired characters and buffers before classifying Enter, independent of
 //! UI flush ticks. Plain Enter after a rapid Unicode pair or a recently displayed burst starts a
 //! new buffer for the newline and its indentation. A lone IME commit still permits submission.
+//! Startup defers ambiguous newlines until text or indentation confirms them. The composer buffers
+//! those separators with the continuing line and retains its Enter deadline across display flushes.
 //! `disable_paste_burst` bypasses detection; setting it flushes and clears in-flight state.
 //! Clipboard text fallback captures the active draft or search query and its edit target in [`paste_input`].
 //!
@@ -3136,7 +3138,7 @@ impl ChatComposer {
         }
         self.draft.pending_pastes.clear();
         if !self.is_in_paste_burst() {
-            // A directly inserted prefix must not span two submitted drafts.
+            // Merge-safety anchor: a directly inserted prefix must not span two submitted drafts.
             self.draft.paste_burst.clear_window_after_non_char();
         }
         Some((text, text_elements))

@@ -36,6 +36,7 @@ use codex_analytics::CompactionStatus;
 use codex_analytics::CompactionStrategy;
 use codex_analytics::CompactionTrigger;
 use codex_analytics::now_unix_seconds;
+use codex_async_utils::OrCancelExt;
 use codex_context_fragments::AnnotatedContent;
 use codex_context_fragments::set_annotated_content;
 use codex_context_fragments::truncate_annotated_text;
@@ -207,6 +208,22 @@ fn assemble_compaction_history(
         .map(ResponseItemEnvelope::new)
         .chain(history)
         .collect()
+}
+
+// Merge-safety anchor: pre-turn request waits must yield to prompt preservation before forced teardown. Never race durable installation against cancellation.
+pub(crate) async fn wait_for_compaction_request<T: Send>(
+    phase: CompactionPhase,
+    cancellation_token: &CancellationToken,
+    request: impl Future<Output = T> + Send,
+) -> CodexResult<T> {
+    if matches!(phase, CompactionPhase::PreTurn) {
+        request
+            .or_cancel(cancellation_token)
+            .await
+            .map_err(CodexErr::from)
+    } else {
+        Ok(request.await)
+    }
 }
 
 pub(crate) async fn run_inline_auto_compact_task(
@@ -457,15 +474,17 @@ async fn run_compact_task_inner_impl(
         let responses_metadata = sess
             .compaction_responses_metadata(turn_context.as_ref(), compaction_metadata)
             .await;
-        let attempt_result = drain_to_completed(
+        let request = drain_to_completed(
             &sess,
             step_context.as_ref(),
             &mut client_session,
             &responses_metadata,
             &prompt,
             progress,
-        )
-        .await;
+        );
+        let attempt_result =
+            wait_for_compaction_request(compaction_metadata.phase(), cancellation_token, request)
+                .await?;
 
         match attempt_result {
             Ok(response) => {
@@ -499,7 +518,12 @@ async fn run_compact_task_inner_impl(
                 let retry_at = retry_after
                     .map(RetryAfter::deadline)
                     .unwrap_or_else(|| tokio::time::Instant::now() + delay);
-                tokio::time::sleep_until(retry_at).await;
+                wait_for_compaction_request(
+                    compaction_metadata.phase(),
+                    cancellation_token,
+                    tokio::time::sleep_until(retry_at),
+                )
+                .await?;
             }
             Err(e) => return Err(e),
         }

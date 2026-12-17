@@ -30,8 +30,10 @@ use codex_protocol::error::CodexErr;
 use codex_protocol::error::Result;
 use codex_protocol::openai_models::ModelsResponse;
 
+use crate::ProviderAuthScope;
 use crate::ProviderCapabilities;
 use crate::RemoteCompactionSupport;
+use crate::ResolvedProviderAuth;
 use crate::auth::auth_manager_for_provider;
 use crate::auth::resolve_provider_auth as resolve_configured_provider_auth;
 use crate::provider::ModelProvider;
@@ -222,7 +224,7 @@ impl AmazonBedrockModelProvider {
         Ok(Some(base_url))
     }
 
-    async fn api_auth(&self) -> Result<SharedAuthProvider> {
+    async fn resolve_auth(&self) -> Result<ResolvedProviderAuth> {
         let http_client_factory = self.http_client_factory.clone().with_network_policy(
             self.http_client_factory
                 .network_policy()
@@ -231,8 +233,14 @@ impl AmazonBedrockModelProvider {
         );
         let source = self.auth_source();
         if source == auth::BedrockAuthSource::CommandBearerToken {
+            // Merge-safety anchor: retain the selected command credential without changing the AWS signing paths.
             let auth = self.auth().await;
-            return resolve_configured_provider_auth(auth.as_ref(), &self.info);
+            let mut resolved = ResolvedProviderAuth::new(resolve_configured_provider_auth(
+                auth.as_ref(),
+                &self.info,
+            )?);
+            resolved.credential = auth;
+            return Ok(resolved);
         }
 
         let managed_auth = self.managed_auth();
@@ -244,6 +252,7 @@ impl AmazonBedrockModelProvider {
             &http_client_factory,
         )
         .await
+        .map(ResolvedProviderAuth::new)
     }
 
     fn default_model_catalog(&self) -> ModelsResponse {
@@ -422,7 +431,14 @@ impl ModelProvider for AmazonBedrockModelProvider {
     }
 
     fn api_auth(&self) -> ModelProviderFuture<'_, Result<SharedAuthProvider>> {
-        Box::pin(AmazonBedrockModelProvider::api_auth(self))
+        Box::pin(async move { Ok(self.resolve_auth().await?.auth) })
+    }
+
+    fn request_auth(
+        &self,
+        _scope: Option<ProviderAuthScope>,
+    ) -> ModelProviderFuture<'_, Result<ResolvedProviderAuth>> {
+        Box::pin(self.resolve_auth())
     }
 
     fn models_manager(

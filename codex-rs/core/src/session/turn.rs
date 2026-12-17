@@ -1401,8 +1401,11 @@ async fn run_pre_sampling_compact(
     let candidate = super::async_compaction::take_ready(sess, turn_context).await;
     // A synchronous submit hook can still reject the input. Keep the recorded
     // usage decision in that case, including after a background summary.
+    let input_overflow =
+        pending_tokens > 0 && token_status.input_reaches_limit(pending_tokens, compacted);
     let fallback = if pending_tokens > 0
-        && token_status.input_reaches_limit(pending_tokens, compacted)
+        && (input_overflow || candidate.is_some())
+        && token_status.can_compact_for_input()
         && with_environment_hooks(
             sess,
             turn_context,
@@ -1411,13 +1414,16 @@ async fn run_pre_sampling_compact(
         .execution_mode_for_event(HookEventName::UserPromptSubmit)
             != Some(HookExecutionMode::Sync)
     {
-        CompactionFallback::BeforeInput(pending_tokens)
+        CompactionFallback::BeforeInput {
+            tokens: pending_tokens,
+            foreground_required: token_status.token_limit_reached || input_overflow,
+        }
     } else if token_status.token_limit_reached {
         CompactionFallback::Foreground
     } else {
         CompactionFallback::Skip
     };
-    if fallback != CompactionFallback::Skip || candidate.is_some() {
+    if fallback.requires_foreground() || candidate.is_some() {
         // Pre-turn compaction runs before run_turn creates the normal sampling step.
         let step_context = sess
             .capture_step_context(Arc::clone(turn_context), cancellation_token)
@@ -1763,7 +1769,16 @@ impl SamplingAcceptance {
         )
         .await
         .map_err(SamplingFailure::Request)?;
-        if !interrupted && let Some(recovery) = self.recovery {
+        if interrupted {
+            return Ok(());
+        }
+        // Merge-safety anchor: response acceptance covers the captured input even without usage, never developer items appended during sampling.
+        sess.state
+            .lock()
+            .await
+            .history
+            .accept_sampling_input(self.input_item_count);
+        if let Some(recovery) = self.recovery {
             sess.record_post_compact_recovery_sampling_success_for_task(
                 &recovery,
                 &step_context.turn,

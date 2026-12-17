@@ -747,6 +747,85 @@ fn transcript_overlay_history_rebuild_preserves_only_the_live_tail() {
 }
 
 #[test]
+fn find_on_stream_intro_retains_one_live_table_until_latest() {
+    use crate::history_cell::HistoryRenderMode;
+    use crate::streaming::controller::StreamController;
+
+    let area = Rect::new(0, 0, 60, 18);
+    let content = Rect::new(0, 1, area.width, area.height - 5);
+    let cwd = std::path::Path::new("/workspace");
+    let source = "Stable intro\n\n| Key | Value |\n| --- | --- |\n| Live row | Preserved |\n";
+    let mut stream = StreamController::new(Some(58), cwd, HistoryRenderMode::Rich);
+    stream.push(source);
+    let (intro, _) = stream.on_commit_tick_batch(usize::MAX);
+    let intro: Arc<dyn HistoryCell> = intro.expect("stable intro").into();
+    let mut overlay = transcript_overlay(vec![intro.clone()]);
+    overlay.sync_live_tail(
+        area.width,
+        Some(ActiveCellTranscriptKey {
+            cacheable: true,
+            revision: 1,
+            is_stream_continuation: true,
+            animation_tick: None,
+        }),
+        |_| Some(stream.current_tail_lines()),
+    );
+    overlay.render(area, &mut Buffer::empty(area));
+    overlay.begin_search();
+    assert!(overlay.view.paste_search("Stable intro"));
+    assert!(!overlay.view.advance_search(&overlay.cells));
+    let mut before = Buffer::empty(area);
+    overlay.render(area, &mut before);
+    let highlighted = |buffer: &Buffer| {
+        content
+            .positions()
+            .filter(|&pos| {
+                buffer[pos]
+                    .modifier
+                    .contains(ratatui::style::Modifier::REVERSED)
+            })
+            .map(|pos| (pos, buffer[pos].symbol().to_owned()))
+            .collect::<Vec<_>>()
+    };
+    let found = highlighted(&before);
+    assert_eq!(
+        found.iter().map(|(_, s)| s.as_str()).collect::<String>(),
+        "Stable intro"
+    );
+    assert_eq!(
+        buffer_to_text(&before, content)
+            .matches("Preserved")
+            .count(),
+        1
+    );
+
+    let (tail, _) = stream.finalize();
+    let tail: Arc<dyn HistoryCell> = tail.expect("deferred table").into();
+    overlay.regroup_answer(
+        0,
+        &[intro, tail.clone()],
+        2,
+        Some(tail),
+        Arc::new(history_cell::AgentMarkdownCell::new(source.into(), cwd)),
+    );
+    overlay.sync_live_tail(area.width, None, |_| None);
+    assert!(!overlay.view.advance_search(&overlay.cells));
+    let mut after = Buffer::empty(area);
+    overlay.render(area, &mut after);
+    assert_eq!(highlighted(&after), found);
+    assert_eq!(
+        buffer_to_text(&after, content),
+        buffer_to_text(&before, content)
+    );
+    overlay.view.jump_to_latest();
+    let mut latest = Buffer::empty(area);
+    overlay.render(area, &mut latest);
+    let latest = buffer_to_text(&latest, content);
+    assert_eq!(latest.matches("Stable intro").count(), 1);
+    assert_eq!(latest.matches("Preserved").count(), 1);
+}
+
+#[test]
 fn regrouping_split_answer_keeps_notice_highlight_and_find_revision() {
     let cell = |text: &'static str| {
         Arc::new(TestCell {
@@ -764,7 +843,13 @@ fn regrouping_split_answer_keeps_notice_highlight_and_find_revision() {
     assert!(overlay.view.paste_search("notice"));
     let mut before = Buffer::empty(area);
     overlay.render(area, &mut before);
-    overlay.regroup_answer(0, &[first, last, notice.clone()], 2, cell("final answer"));
+    overlay.regroup_answer(
+        0,
+        &[first, last, notice.clone()],
+        2,
+        None,
+        cell("final answer"),
+    );
     assert_eq!(overlay.highlight_cell, Some(1));
     assert!(Arc::ptr_eq(&overlay.cells[1], &notice));
     let mut after = Buffer::empty(area);

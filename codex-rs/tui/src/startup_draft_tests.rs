@@ -368,18 +368,58 @@ fn startup_draft_preserves_multiline_editing_without_submitting() {
     assert!(pump.app_event_rx.try_recv().is_err());
 }
 
-#[tokio::test(start_paused = true)]
-async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitting() {
-    let payload = "问题\n\tfirst line\n\nsecond line\nthird line";
-    let events = payload.chars().map(|character| {
+fn raw_paste_events(text: &'static str) -> impl Iterator<Item = TuiEvent> {
+    text.chars().map(|character| {
         let key = match character {
             '\n' => KeyCode::Enter,
             '\t' => KeyCode::Tab,
             ch => KeyCode::Char(ch),
         };
         TuiEvent::Key(KeyEvent::from(key))
-    });
-    let mut pump = startup_test_pump(events);
+    })
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_draft_keeps_indentation_and_short_lines_without_confirmation() {
+    let mut pump = quiet_startup_test_pump();
+    let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
+    let payload = "问题\n\t\tx\ny";
+    for event in raw_paste_events(payload) {
+        pump.handle_event(&mut tui, event).unwrap();
+        assert!(!pump.submission_pending);
+    }
+    assert_eq!(pump.into_draft().text, payload);
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_draft_keeps_short_line_continuations_across_handoff() {
+    for (before, after) in [("问题\n\t\tx", "\ny"), ("问题\n", "\t\tx\ny")] {
+        let (tx, rx) = unbounded_channel();
+        let mut pump = startup_test_pump(std::iter::empty());
+        pump.events = Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+        let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
+        for event in raw_paste_events(before) {
+            tx.send(event).unwrap();
+        }
+        pump.flush_pending_events(&mut tui).await.unwrap();
+        assert!(!pump.submission_pending);
+        let continuation = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            for event in raw_paste_events(after) {
+                tx.send(event).unwrap();
+            }
+        });
+        pump.flush_pending_paste_newline(&mut tui).await.unwrap();
+        continuation.await.unwrap();
+        assert!(!pump.take_submission_intent());
+        assert_eq!(pump.into_draft().text, "问题\n\t\tx\ny");
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitting() {
+    let payload = "问题\n\tfirst line\n\nsecond line\nthird line";
+    let mut pump = startup_test_pump(raw_paste_events(payload));
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
 
     pump.flush_pending_events(&mut tui)

@@ -17,8 +17,10 @@ use codex_protocol::error::Result;
 use codex_protocol::openai_models::ModelsResponse;
 use codex_protocol::openai_models::ToolMode;
 
+use crate::ProviderAuthScope;
 use crate::ProviderCapabilities;
 use crate::RemoteCompactionSupport;
+use crate::ResolvedProviderAuth;
 use crate::auth::auth_manager_for_provider;
 use crate::auth::resolve_provider_auth;
 use crate::provider::ModelProvider;
@@ -121,6 +123,14 @@ impl ModelProvider for GcpModelProvider {
     }
 
     fn api_auth(&self) -> ModelProviderFuture<'_, Result<SharedAuthProvider>> {
+        Box::pin(async move { Ok(self.request_auth(None).await?.auth) })
+    }
+
+    // Merge-safety anchor: retain the command credential that produced the Vertex headers so request setup never reads a different token.
+    fn request_auth(
+        &self,
+        _scope: Option<ProviderAuthScope>,
+    ) -> ModelProviderFuture<'_, Result<ResolvedProviderAuth>> {
         Box::pin(async move {
             let auth = self.auth().await.ok_or_else(|| {
                 CodexErr::InvalidRequest(
@@ -129,7 +139,12 @@ impl ModelProvider for GcpModelProvider {
                         .to_string(),
                 )
             })?;
-            resolve_provider_auth(Some(&auth), &self.info)
+            let mut resolved =
+                ResolvedProviderAuth::new(resolve_provider_auth(Some(&auth), &self.info)?);
+            if self.info.has_command_auth() {
+                resolved.credential = Some(auth);
+            }
+            Ok(resolved)
         })
     }
 

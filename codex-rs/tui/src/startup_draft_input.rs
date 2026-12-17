@@ -21,7 +21,7 @@ use crate::tui::Tui;
 use crate::tui::TuiEvent;
 
 impl StartupDraftPump {
-    pub(super) fn handle_event(&mut self, tui: &mut Tui, mut event: TuiEvent) -> io::Result<()> {
+    pub(super) fn handle_event(&mut self, tui: &mut Tui, event: TuiEvent) -> io::Result<()> {
         let screen_size = tui.screen_size_for_event(&event)?;
         if matches!(&event, TuiEvent::Paste(_) | TuiEvent::FocusLost)
             || matches!(&event, TuiEvent::Mouse(mouse) if mouse.kind != crossterm::event::MouseEventKind::Moved)
@@ -60,13 +60,7 @@ impl StartupDraftPump {
                     modifiers,
                     kind: KeyEventKind::Press | KeyEventKind::Repeat,
                     ..
-                }) if modifiers.is_empty()
-                    && pending.started_at.elapsed() <= STARTUP_PASTE_NEWLINE_TIMEOUT =>
-                {
-                    pending.text.push('\t');
-                    event = TuiEvent::Paste(std::mem::take(&mut pending.text));
-                    false
-                }
+                }) => modifiers.is_empty(),
                 TuiEvent::Paste(text) => !text.is_empty(),
                 TuiEvent::Draw | TuiEvent::Resize(_) | TuiEvent::Resume | TuiEvent::FocusGained => {
                     self.pending_paste_newline = Some(pending);
@@ -82,10 +76,25 @@ impl StartupDraftPump {
                 TuiEvent::Key(_) => false,
             };
             if continues_paste && pending.started_at.elapsed() <= STARTUP_PASTE_NEWLINE_TIMEOUT {
-                self.bottom_pane.handle_paste(pending.text);
+                self.bottom_pane.continue_startup_paste(&pending.text);
             }
         }
         match event {
+            TuiEvent::Key(KeyEvent {
+                code: KeyCode::Tab,
+                modifiers,
+                kind: KeyEventKind::Press | KeyEventKind::Repeat,
+                ..
+            }) if self.initial_screen == StartupDraftInitialScreen::Composer
+                && modifiers.is_empty()
+                && self
+                    .bottom_pane
+                    .composer_paste_deadline()
+                    .is_some_and(|deadline| Instant::now().into_std() <= deadline) =>
+            {
+                self.cancel_submission();
+                self.bottom_pane.continue_startup_paste("\t");
+            }
             TuiEvent::Key(key) => {
                 if self.initial_screen != StartupDraftInitialScreen::Composer
                     && !key_hint::ctrl(KeyCode::Char('c')).is_press(key)
@@ -104,7 +113,7 @@ impl StartupDraftPump {
                     | crate::keymap::KeyChordMatch::Cancelled
                     | crate::keymap::KeyChordMatch::Ignored => return Ok(()),
                 };
-                // Merge-safety anchor: capture the deadline before startup's forced flush clears it.
+                // Merge-safety anchor: deferring a raw newline must not force a submission flush.
                 if key.code == KeyCode::Enter
                     && key.modifiers.is_empty()
                     && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
@@ -113,22 +122,18 @@ impl StartupDraftPump {
                     && let Some(deadline) = self.bottom_pane.composer_paste_deadline()
                     && Instant::now().into_std() <= deadline
                 {
-                    self.bottom_pane.flush_composer_paste_burst();
                     self.pending_paste_newline = Some(super::PendingPasteNewline {
                         started_at: Instant::now(),
                         enter_deadline: deadline.into(),
                         text: "\n".to_string(),
                     });
-                }
-                if self.initial_screen == StartupDraftInitialScreen::Composer
+                } else if self.initial_screen == StartupDraftInitialScreen::Composer
                     && matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat)
                     && self.session_action != super::StartupDraftSessionAction::NewFromCommandCenter
                     && self.bottom_pane.is_startup_submit_key(key)
                 {
                     self.bottom_pane.flush_composer_paste_burst();
-                    if self.pending_paste_newline.is_none()
-                        && !self.bottom_pane.composer_text().trim().is_empty()
-                    {
+                    if !self.bottom_pane.composer_text().trim().is_empty() {
                         self.submission_pending = true;
                         self.bottom_pane.set_footer_hint_override(Some(vec![
                             ("Waiting for startup".into(), String::new()),

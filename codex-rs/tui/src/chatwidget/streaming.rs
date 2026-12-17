@@ -72,8 +72,8 @@ impl ChatWidget {
     fn flush_answer_stream(&mut self, completed_message: Option<&str>) {
         let had_stream_controller = self.stream_controller.is_some();
         if let Some(mut controller) = self.stream_controller.take() {
-            // Merge-safety anchor: changed tables still need the fragment count to reconcile notices, even when the prefix cannot be reused.
-            let completed_table = completed_message.is_some() && controller.has_held_table();
+            // Merge-safety anchor: interrupted and changed tables still need the fragment count to reconcile notices, even when the prefix cannot be reused.
+            let held_table = controller.has_held_table();
             let has_references = controller.has_reference_definitions();
             let needs_scrollback_reflow = controller.has_live_tail() || has_references;
             self.clear_active_stream_tail();
@@ -88,10 +88,12 @@ impl ChatWidget {
                 // Stream finalization supplies one trailing newline when the last delta omitted it.
                 !streamed_message_matches_completed(streamed, completed)
             });
-            let scrollback_reflow = if completed_table {
-                ConsolidationScrollbackReflow::CompletedTable {
+            let scrollback_reflow = if held_table {
+                ConsolidationScrollbackReflow::HeldTable {
                     emitted_cells: controller.emitted_cells(),
-                    verify_prefix: !has_references && !completed_message_differs,
+                    verify_prefix: completed_message.is_some()
+                        && !has_references
+                        && !completed_message_differs,
                 }
             } else if needs_scrollback_reflow || completed_message_differs {
                 ConsolidationScrollbackReflow::Required

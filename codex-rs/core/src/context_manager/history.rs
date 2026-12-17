@@ -121,6 +121,8 @@ pub(crate) struct ContextManager {
     /// History items at this index and later are estimated on top of the saved token count.
     /// Failed responses preserve this index. It is not saved in rollouts.
     last_server_reported_usage_item_count: usize,
+    /// Input covered by a completed, non-interrupted sample, independent of token accounting.
+    last_accepted_input_item_count: usize,
     /// Index immediately after the latest model output, including failed responses.
     last_model_output_item_count: Option<usize>,
     /// Reference context snapshot used for diffing and producing model-visible
@@ -259,6 +261,7 @@ impl ContextManager {
             guardian_review_context_revision: next_guardian_review_context_revision(),
             token_info: None,
             last_server_reported_usage_item_count: 0,
+            last_accepted_input_item_count: 0,
             last_model_output_item_count: None,
             reference_context_item: None,
             world_state_baseline: None,
@@ -957,8 +960,9 @@ impl ContextManager {
         self.set_token_info_with_boundary(Some(info), covered_item_count);
     }
 
-    /// Restored or rewritten history keeps the existing last-model-output approximation.
+    /// A replacement starts a new input baseline. Only token accounting approximates coverage from the last model output.
     fn reset_last_usage_boundary(&mut self) {
+        self.last_accepted_input_item_count = self.items.len();
         self.last_model_output_item_count = self
             .items
             .iter()
@@ -996,8 +1000,18 @@ impl ContextManager {
             .fold(0i64, i64::saturating_add)
     }
 
+    pub(crate) fn accept_sampling_input(&mut self, input_item_count: usize) {
+        self.last_accepted_input_item_count = input_item_count;
+    }
+
+    pub(crate) fn has_unsampled_developer_message(&self) -> bool {
+        self.items[self.last_accepted_input_item_count..].iter().any(|entry| {
+            matches!(&entry.item, ResponseItem::Message { role, .. } if role == "developer")
+        })
+    }
+
     // Keep failed or usage-less output in the estimate until a usable count covers it.
-    pub(crate) fn items_since_last_usage(
+    fn items_since_last_usage(
         &self,
     ) -> impl Clone + ExactSizeIterator<Item = &ResponseItem> + DoubleEndedIterator {
         self.items[self.last_server_reported_usage_item_count..]

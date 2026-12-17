@@ -250,8 +250,11 @@ impl StartupDraftPump {
                 .as_ref()
                 .is_none_or(|items| !items.is_empty()),
         );
-        self.bottom_pane
-            .set_disable_paste_burst(local_settings.tui.disable_paste_burst.unwrap_or(false));
+        let disabled = local_settings.tui.disable_paste_burst.unwrap_or(false);
+        if disabled {
+            self.pending_paste_newline = None;
+        }
+        self.bottom_pane.set_disable_paste_burst(disabled);
         self.bottom_pane.request_redraw();
         if let Ok(keymap) = RuntimeKeymap::from_config(&local_settings.tui.keymap) {
             if crate::keymap::keymap_action_id("composer", "submit").is_none_or(|submit| {
@@ -344,7 +347,7 @@ impl StartupDraftPump {
                 })
                 .await
                 else {
-                    self.bottom_pane.flush_composer_paste_burst();
+                    self.bottom_pane.display_startup_input();
                     return Ok(());
                 };
                 self.handle_event(tui, event)?;
@@ -354,21 +357,29 @@ impl StartupDraftPump {
         }
     }
 
-    /// Resolve an ambiguous paste newline before its provisional input owner disappears.
+    /// Merge-safety anchor: finish a recognized raw paste here because the live draft snapshot
+    /// carries text, not the provisional editor's paste detector. A single IME key has no deadline.
     pub(crate) async fn flush_pending_paste_newline(&mut self, tui: &mut Tui) -> io::Result<()> {
-        while let Some(pending) = &self.pending_paste_newline {
-            let Some(remaining) =
-                STARTUP_PASTE_NEWLINE_TIMEOUT.checked_sub(pending.started_at.elapsed())
-            else {
-                self.pending_paste_newline = None;
+        while let Some(deadline) = self
+            .pending_paste_newline
+            .as_ref()
+            .map(|pending| pending.started_at + STARTUP_PASTE_NEWLINE_TIMEOUT)
+            .or_else(|| {
+                self.bottom_pane
+                    .composer_paste_deadline()
+                    .map(Instant::from_std)
+            })
+        {
+            if Instant::now() > deadline {
                 break;
-            };
-            let Ok(Some(event)) = tokio::time::timeout(remaining, self.events.next()).await else {
-                self.pending_paste_newline = None;
+            }
+            let Ok(Some(event)) = tokio::time::timeout_at(deadline, self.events.next()).await
+            else {
                 break;
             };
             self.handle_event(tui, event)?;
         }
+        self.pending_paste_newline = None;
         self.bottom_pane.flush_composer_paste_burst();
         Ok(())
     }

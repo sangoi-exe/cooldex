@@ -88,6 +88,61 @@ async fn streamed_table_appends_only_held_rows_and_resizes_before_paint() -> Res
 }
 
 #[tokio::test]
+async fn interrupted_table_keeps_one_answer_before_blocked_clear_notice() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let mut server = start_config_write_test_app_server(&app).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let thread_id = ThreadId::new();
+    app.chat_widget.handle_server_notification(
+        turn_started_notification(thread_id, "turn-1"),
+        /*replay_kind*/ None,
+    );
+    app.chat_widget.handle_server_notification(
+        agent_message_delta_notification(thread_id, "turn-1", "msg-1", TABLE),
+        /*replay_kind*/ None,
+    );
+    app.chat_widget.on_commit_tick();
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    app.handle_tui_event(
+        &mut tui,
+        &mut server,
+        TuiEvent::Key(KeyEvent::new(KeyCode::Char('l'), KeyModifiers::CONTROL)),
+    )
+    .await?;
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    let before = queued_text(&tui);
+    assert!(
+        before.contains("Intro line") && before.contains("Ctrl+L is disabled"),
+        "{before}"
+    );
+    assert!(!before.contains("Preserved"));
+    app.chat_widget.handle_server_notification(
+        turn_completed_notification(thread_id, "turn-1", TurnStatus::Interrupted),
+        /*replay_kind*/ None,
+    );
+    drain_app_events(&mut app, &mut tui, &mut server, &mut events).await?;
+    let transcript = app
+        .transcript_cells
+        .iter()
+        .flat_map(|cell| cell.transcript_lines(80))
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>()
+        .join("\n");
+    for text in [transcript, queued_text(&tui)] {
+        for marker in ["Intro line", "Preserved", "Ctrl+L is disabled"] {
+            assert_eq!(text.matches(marker).count(), 1, "{text}");
+        }
+        assert!(text.find("Intro line") < text.find("Preserved"), "{text}");
+        assert!(
+            text.find("Preserved") < text.find("Ctrl+L is disabled"),
+            "{text}"
+        );
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn completed_table_replays_changed_prefix_and_preserves_interleaved_notices() -> Result<()> {
     let (mut app, mut events, _ops) = make_test_app_with_channels().await;
     let mut server = start_config_write_test_app_server(&app).await?;
@@ -151,7 +206,7 @@ async fn completed_table_replays_when_visible_text_matches_but_style_or_link_dif
                 "Intro\n\n| A | B |\n|---|---|\n| final | value |\n".into(),
                 Path::new("/tmp"),
             ),
-            ConsolidationScrollbackReflow::CompletedTable {
+            ConsolidationScrollbackReflow::HeldTable {
                 emitted_cells: 2,
                 verify_prefix: true,
             },

@@ -102,6 +102,21 @@ impl ChatComposer {
         self.draft.paste_burst.paste_deadline()
     }
 
+    /// A startup lookahead already identified these separators as part of raw input.
+    pub(in crate::bottom_pane) fn continue_startup_paste(
+        &mut self,
+        separators: &str,
+        now: Instant,
+    ) {
+        let burst = &mut self.draft.paste_burst;
+        if !burst.is_active() {
+            burst.begin_with_retro_grabbed(String::new(), now);
+        }
+        for separator in separators.chars() {
+            burst.append_control_char_if_active(separator, now);
+        }
+    }
+
     /// Enable or disable paste-burst handling.
     ///
     /// `disable_paste_burst` is an escape hatch for terminals/platforms where the burst heuristic
@@ -139,7 +154,18 @@ impl ChatComposer {
     /// - Input handling via [`ChatComposer::handle_input_basic`], so a due burst does not lag.
     /// - Submission, before deciding whether Enter belongs to an active paste burst.
     pub(super) fn handle_paste_burst_flush(&mut self, now: Instant) -> bool {
-        match self.draft.paste_burst.flush_if_due(now) {
+        let flush = self.draft.paste_burst.flush_if_due(now);
+        self.display_paste_burst(flush)
+    }
+
+    /// The startup event drain can display input before the next redraw without ending the burst.
+    pub(in crate::bottom_pane) fn display_pending_paste_burst(&mut self) {
+        let flush = self.draft.paste_burst.flush_pending();
+        self.display_paste_burst(flush);
+    }
+
+    fn display_paste_burst(&mut self, flush: FlushResult) -> bool {
+        match flush {
             FlushResult::Paste(pasted) => {
                 self.insert_paste(pasted);
                 true

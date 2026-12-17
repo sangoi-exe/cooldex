@@ -4234,6 +4234,7 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
 
 #[test_case::test_case(40_000, false; "oversized prompt alone cannot benefit from another summary")]
 #[test_case::test_case(29_999, true; "installed history and prompt still exceed the limit")]
+#[test_case::test_case(27_999, true; "optional adoption grows beyond remaining prompt budget")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn async_compaction_rechecks_pending_input(
     tokens: usize,
@@ -4241,12 +4242,17 @@ async fn async_compaction_rechecks_pending_input(
 ) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
+    // The 2k seed plus 27,999 tokens fits. A 36k-byte encrypted checkpoint costs 3k tokens before any retained context.
+    let checkpoint = "A".repeat(36_000);
     let mut responses = vec![
         sse(vec![
             ev_assistant_message("seed", "seed"),
             ev_completed_with_tokens("seed", /*total_tokens*/ 2_000),
         ]),
-        sse(vec![compaction_output("ASYNC"), ev_completed("background")]),
+        sse(vec![
+            compaction_output(&checkpoint),
+            ev_completed("background"),
+        ]),
     ];
     if needs_foreground {
         responses.push(sse(vec![
@@ -4272,7 +4278,20 @@ async fn async_compaction_rechecks_pending_input(
     let requests = requests.requests();
     assert_eq!(requests.len(), if needs_foreground { 4 } else { 3 });
     let sample = requests.last().expect("follow-up sample");
-    let summary = if needs_foreground { "SYNC" } else { "ASYNC" };
+    let summary = if needs_foreground {
+        "SYNC"
+    } else {
+        checkpoint.as_str()
+    };
+    if needs_foreground {
+        assert!(
+            requests[2]
+                .input()
+                .iter()
+                .any(|item| item["encrypted_content"] == checkpoint)
+        );
+        assert!(!requests[2].message_input_texts("user").contains(&follow_up));
+    }
     assert!(
         sample
             .input()

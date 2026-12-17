@@ -19,7 +19,6 @@ use codex_login::default_client::ClientRedirectPolicy;
 use codex_login::default_client::create_client_for_route;
 use codex_model_provider_info::ModelProviderInfo;
 use codex_protocol::error::Result;
-use codex_runtime_agent_instance::RuntimeAuth;
 use codex_runtime_agent_instance::RuntimeAuthManager;
 use std::sync::Arc;
 
@@ -117,6 +116,7 @@ pub async fn resolve_request(
             let (api_provider, resolved_auth) = provider.request_provider_and_auth(scope).await?;
             let auth = match &resolved_auth.credential {
                 Some(auth) => Some(auth.clone()),
+                None if provider.info().has_command_auth() => None,
                 None => provider.auth().await,
             };
             let (api_provider, redirect_policy) = match routing {
@@ -129,10 +129,23 @@ pub async fn resolve_request(
                 None => (api_provider, ClientRedirectPolicy::Default),
             };
             resolved_auth.validate_headers(&api_provider.headers)?;
-            let runtime_state = resolved_auth
-                .runtime
-                .as_ref()
-                .map(RuntimeAuth::change_state);
+            // Merge-safety anchor: a command can rotate the owner on every read. Bind both revisions to the credential that supplied these headers, without invoking the command again.
+            let state = if let Some(runtime) = &resolved_auth.runtime {
+                Some(runtime.change_state())
+            } else if provider.info().has_command_auth()
+                && let Some(auth) = &auth
+            {
+                Some(
+                    provider
+                        .auth_manager()
+                        .and_then(|manager| manager.auth_change_state_for(auth))
+                        .ok_or_else(|| {
+                            std::io::Error::other("account changed while preparing model request")
+                        })?,
+                )
+            } else {
+                state
+            };
             let http_client_factory = resolved_auth
                 .bind_http_client_factory(http_client_factory)
                 .map_err(|error| provider.map_api_error(error.into()))?;
@@ -142,12 +155,8 @@ pub async fn resolve_request(
                 .map(|selected| selected.runtime().id().to_owned());
             Ok(ResolvedProviderRequest {
                 auth,
-                auth_owner_generation: runtime_state
-                    .map(|state| state.owner_generation)
-                    .or(state.map(|state| state.owner_generation)),
-                auth_revision: runtime_state
-                    .map(|state| state.generation)
-                    .or(state.map(|state| state.generation)),
+                auth_owner_generation: state.map(|state| state.owner_generation),
+                auth_revision: state.map(|state| state.generation),
                 api_provider,
                 redirect_policy,
                 api_auth: resolved_auth.auth,

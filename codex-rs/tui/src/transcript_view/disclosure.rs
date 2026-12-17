@@ -52,6 +52,35 @@ impl Disclosure {
     pub(super) fn is_expanded(&self, ids: &[String]) -> bool {
         ids.iter().any(|id| self.expanded.contains(id))
     }
+
+    fn is_open(&self, focus: &Focus) -> bool {
+        match focus {
+            Focus::Command(id) => self.commands.contains(id),
+            Focus::Group(ids) => self.is_expanded(ids),
+        }
+    }
+
+    fn set_open(&mut self, focus: &Focus, cell: &dyn HistoryCell, ids: &[String], open: bool) {
+        if open || matches!(focus, Focus::Command(_)) {
+            self.expanded.extend(ids.iter().cloned());
+        } else {
+            self.expanded.retain(|id| !ids.contains(id));
+        }
+        // A singleton's one control also opens its output. Remember just that
+        // call if a later page turns the exploration into a multi-call group.
+        if let [id] = focus.ids()
+            && cell
+                .as_any()
+                .downcast_ref::<crate::exec_cell::ExecCell>()
+                .is_some_and(crate::exec_cell::ExecCell::is_exploring_cell)
+        {
+            if open {
+                self.commands.insert(id.clone());
+            } else {
+                self.commands.remove(id);
+            }
+        }
+    }
 }
 
 impl TranscriptView {
@@ -157,11 +186,12 @@ impl TranscriptView {
         } else {
             return false;
         };
+        let displayed_key = visible.key;
         let Some(index) = self.canonical_activity_index(cells, focus.ids()) else {
             return false;
         };
         self.disclosure.focused = Some(focus);
-        self.toggle_activity(cells, index);
+        self.toggle_activity(cells, index, displayed_key);
         true
     }
 
@@ -181,6 +211,8 @@ impl TranscriptView {
             return;
         }
         self.set_presentation(/*detailed*/ false, HistoryRenderMode::Rich);
+        let snapshot = self.snapshot_cells();
+        let cells = snapshot.as_deref().unwrap_or(cells);
         let visible = self
             .visible
             .iter()
@@ -210,12 +242,10 @@ impl TranscriptView {
         if self.detailed || self.mode != HistoryRenderMode::Rich {
             return None;
         }
-        let focused = self
-            .disclosure
-            .focused
-            .as_ref()
-            .and_then(|focus| self.canonical_activity_index(cells, focus.ids()));
-        let Some(focused) = focused else {
+        let focus = self.disclosure.focused.as_ref()?;
+        let snapshot = self.snapshot_cells();
+        let displayed = snapshot.as_deref().unwrap_or(cells);
+        let Some(focused) = self.canonical_activity_index(displayed, focus.ids()) else {
             self.disclosure.focused = None;
             return None;
         };
@@ -226,16 +256,18 @@ impl TranscriptView {
         };
         match action {
             ListAction::Cancel => self.disclosure.focused = None,
-            ListAction::Accept => self.toggle_activity(cells, focused),
-            ListAction::MoveLeft | ListAction::MoveRight => {
-                let ids = cells[focused].activity_ids();
-                let expanded = self.is_search_expanded(EntryKey::cell(&cells[focused]))
-                    || match &self.disclosure.focused {
-                        Some(Focus::Command(id)) => self.disclosure.commands.contains(id),
-                        _ => self.disclosure.is_expanded(&ids),
+            ListAction::Accept | ListAction::MoveLeft | ListAction::MoveRight => {
+                // Merge-safety anchor: Find can still display the retired group after a page join.
+                // Decide the action against that revision before resolving its member in history.
+                let displayed_key = EntryKey::cell(&displayed[focused]);
+                let expanded =
+                    self.is_search_expanded(displayed_key) || self.disclosure.is_open(focus);
+                if action == ListAction::Accept || expanded != (action == ListAction::MoveRight) {
+                    let Some(index) = self.canonical_activity_index(cells, focus.ids()) else {
+                        self.clear_activity_focus();
+                        return Some(ViewAction::Changed);
                     };
-                if expanded != (action == ListAction::MoveRight) {
-                    self.toggle_activity(cells, focused);
+                    self.toggle_activity(cells, index, displayed_key);
                 }
             }
             ListAction::MoveUp
@@ -244,19 +276,19 @@ impl TranscriptView {
             | ListAction::PageDown
             | ListAction::JumpTop
             | ListAction::JumpBottom => {
-                self.move_activity_focus(cells, action);
+                self.move_activity_focus(displayed, focused, action);
             }
         }
         Some(ViewAction::Changed)
     }
 
-    fn move_activity_focus(&mut self, cells: &[Arc<dyn HistoryCell>], action: ListAction) {
-        let snapshot = self.snapshot_cells();
-        let cells = snapshot.as_deref().unwrap_or(cells);
+    fn move_activity_focus(
+        &mut self,
+        cells: &[Arc<dyn HistoryCell>],
+        index: usize,
+        action: ListAction,
+    ) {
         let Some(focus) = &self.disclosure.focused else {
-            return;
-        };
-        let Some(index) = self.canonical_activity_index(cells, focus.ids()) else {
             return;
         };
         let backwards = matches!(
@@ -277,8 +309,8 @@ impl TranscriptView {
             index..cells.len()
         };
         let current = match focus {
-            Focus::Command(id) => cells[index]
-                .activity_ids()
+            Focus::Command(id) => self
+                .displayed_activity_ids(cells, index)
                 .iter()
                 .position(|other| other == id)
                 .map_or(0, |i| i + 1),
@@ -330,15 +362,20 @@ impl TranscriptView {
             if control == 0 {
                 self.focus_activity(cells, index);
             } else {
-                let id = cells[index].activity_ids()[control - 1].clone();
-                self.focus_command(cells, index, id);
+                let id = self.displayed_activity_ids(cells, index)[control - 1].clone();
+                self.focus_command(cells, id);
             }
         }
     }
 
-    fn focus_command(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize, id: String) {
-        let Some(command) = cells[index]
-            .activity_ids()
+    fn focus_command(&mut self, cells: &[Arc<dyn HistoryCell>], id: String) {
+        let snapshot = self.snapshot_cells();
+        let cells = snapshot.as_deref().unwrap_or(cells);
+        let Some(index) = self.canonical_activity_index(cells, std::slice::from_ref(&id)) else {
+            return;
+        };
+        let Some(command) = self
+            .displayed_activity_ids(cells, index)
             .iter()
             .position(|other| *other == id)
         else {
@@ -395,35 +432,45 @@ impl TranscriptView {
 
     fn focus_activity(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize) -> bool {
         if self
-            .current_layout(cells, index)
+            .layout(cells, index)
             .is_none_or(|layout| layout.disclosure_row().is_none())
         {
             return false;
         }
-        let ids = cells[index].activity_ids();
+        let ids = self.displayed_activity_ids(cells, index);
         let header_visible = self.visible.iter().any(|row| {
             row.layout.disclosure_row().is_some()
                 && row.activity_ids.iter().any(|id| ids.contains(id))
                 && row.row == usize::from(row.layout.separated)
         });
-        self.disclosure.focused = Some(Focus::Group(ids));
+        self.disclosure.focused = Some(Focus::Group(ids.to_vec()));
         if !header_visible {
-            self.jump_to_entry(cells, index);
+            self.cancel_beginning();
+            self.position = Position::Reading(Anchor {
+                key: EntryKey::cell(&cells[index]),
+                index,
+                offset: 0,
+                row_bias: 0,
+            });
         }
         true
     }
 
-    fn toggle_activity(&mut self, cells: &[Arc<dyn HistoryCell>], index: usize) {
+    fn toggle_activity(
+        &mut self,
+        cells: &[Arc<dyn HistoryCell>],
+        index: usize,
+        displayed_key: EntryKey,
+    ) {
         let ids = cells[index].activity_ids();
         if ids.is_empty() {
             return;
         }
-        let key = EntryKey::cell(&cells[index]);
-        let matched = self.is_search_expanded(key);
-        let command = match self.disclosure.focused.take() {
-            Some(Focus::Command(id)) => Some(id),
-            _ => None,
+        let matched = self.is_search_expanded(displayed_key);
+        let Some(focus) = self.disclosure.focused.take() else {
+            return;
         };
+        let open = !matched && !self.disclosure.is_open(&focus);
         let previous_top = self.visible.first().map(|visible| {
             let offset = visible.layout.position_at(visible.row, /*column*/ 0);
             (
@@ -436,7 +483,7 @@ impl TranscriptView {
         self.end_selection(cells);
         if self.search.has_active_query() && !matched {
             if let Some(snapshot) = &mut self.held_reading {
-                snapshot.pinned.remove(&key);
+                snapshot.pinned.remove(&displayed_key);
             }
         } else {
             self.release_live_reading();
@@ -446,8 +493,8 @@ impl TranscriptView {
             .and_then(|(key, top_ids, offset, row_bias)| {
                 let unchanged = cells.iter().position(|cell| EntryKey::cell(cell) == key);
                 let top = unchanged.or_else(|| self.canonical_activity_index(cells, &top_ids))?;
-                let preserve_offset =
-                    unchanged.is_some() && (top != index || (command.is_some() && !matched));
+                let preserve_offset = unchanged.is_some()
+                    && (top != index || (matches!(focus, Focus::Command(_)) && !matched));
                 Some(Anchor {
                     key: EntryKey::cell(&cells[top]),
                     index: top,
@@ -461,16 +508,8 @@ impl TranscriptView {
                 offset: 0,
                 row_bias: 0,
             });
-        if let Some(id) = &command {
-            self.disclosure.expanded.extend(ids.iter().cloned());
-            if !self.disclosure.commands.remove(id) && !matched {
-                self.disclosure.commands.insert(id.clone());
-            }
-        } else if matched || self.disclosure.is_expanded(&ids) {
-            self.disclosure.expanded.retain(|id| !ids.contains(id));
-        } else {
-            self.disclosure.expanded.extend(ids.iter().cloned());
-        }
+        self.disclosure
+            .set_open(&focus, cells[index].as_ref(), &ids, open);
         self.disclosure.focused = Some(Focus::Group(ids));
         self.position = Position::Reading(anchor);
         self.cache.clear();
@@ -479,8 +518,8 @@ impl TranscriptView {
         if matched {
             self.invalidate_held_search();
         }
-        if let Some(id) = command {
-            self.focus_command(cells, index, id);
+        if let Focus::Command(id) = focus {
+            self.focus_command(cells, id);
         }
     }
 

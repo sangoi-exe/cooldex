@@ -174,7 +174,7 @@ pub(crate) enum HistoryLookupResponse {
 pub(crate) enum ConsolidationScrollbackReflow {
     IfResizeReflowRan,
     Required,
-    CompletedTable {
+    HeldTable {
         emitted_cells: usize,
         verify_prefix: bool,
     },
@@ -1213,18 +1213,9 @@ pub(crate) enum AppEvent {
     /// Finish buffering initial resume replay after all replay events have been queued.
     EndInitialHistoryReplayBuffer,
 
-    /// Replace the contiguous run of streaming `AgentMessageCell`s at the end of
-    /// the transcript with a single `AgentMarkdownCell` that stores the raw
-    /// markdown source and re-renders from it on resize.
+    /// Replace the stream's fragments with one source-backed `AgentMarkdownCell` for resize. Ordinary streams use the trailing run. For held tables, the emitted fragment count bounds the search across notices, which stay after the answer even on interruption.
     ///
-    /// Emitted by `ChatWidget::flush_answer_stream_with_separator` after stream
-    /// finalization. The `App` handler walks backward through `transcript_cells`
-    /// to find the `AgentMessageCell` run and splices in the consolidated cell.
-    /// The `cwd` keeps local file-link display stable across the final re-render.
-    /// `scrollback_reflow` lets table-tail finalization force the already-emitted
-    /// terminal scrollback to be rebuilt from the consolidated source-backed cell.
-    /// `deferred_history_cell` lets callers add the final stream tail to the
-    /// transcript without first writing its provisional render to scrollback.
+    /// `cwd` keeps local links stable. The deferred tail has not been printed. Only an authoritative completion with a verified native prefix can append the remaining table rows instead of replaying the answer.
     /// Merge-safety anchor: consolidation carries only visible Markdown for reflow. The chat widget retains the last response separately for the copy picker.
     ConsolidateAgentMessage {
         source: String,
