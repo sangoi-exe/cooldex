@@ -16,6 +16,8 @@ use codex_app_server_protocol::TurnItemsView;
 #[path = "history_completion.rs"]
 mod completion;
 
+const SCROLLBACK_REFILL_MAX_WAIT: Duration = Duration::from_secs(5);
+
 impl App {
     /// Start one bounded page request shared by scrollback refill and the transcript overlay.
     pub(crate) fn request_older_history_page(
@@ -232,18 +234,32 @@ impl App {
             });
             continue_to_start = previous_state == TranscriptHistoryState::LoadingBeginning
                 && self.scrollback_has_older_history;
+            if self.transcript_reflow.refill_deadline.is_some() {
+                self.schedule_immediate_resize_reflow(tui);
+            }
         } else {
             let wrap_width = self.chat_widget.history_wrap_width(width);
             let rendered_rows = self
                 .render_transcript_lines_for_reflow(wrap_width)
                 .lines
                 .len();
-            self.schedule_immediate_resize_reflow(tui);
             if self.scrollback_history_needs_top_up(rendered_rows)
                 && self.request_older_history_page(app_server, thread_id)
             {
+                // Merge-safety anchor: never batch the first visible tail behind another page.
+                // Keep the refill marker until replay so it cannot start a duplicate request.
+                if !self.transcript_reflow.emitted_conversation {
+                    self.transcript_reflow.refill_deadline = Some(Instant::now());
+                    self.schedule_immediate_resize_reflow(tui);
+                } else if self.transcript_reflow.refill_deadline.is_none() {
+                    self.transcript_reflow.refill_deadline =
+                        Some(Instant::now() + SCROLLBACK_REFILL_MAX_WAIT);
+                    tui.frame_requester()
+                        .schedule_frame_in(SCROLLBACK_REFILL_MAX_WAIT);
+                }
                 return;
             }
+            self.schedule_immediate_resize_reflow(tui);
         }
         if continue_to_start
             && self.request_older_history_page(app_server, thread_id)

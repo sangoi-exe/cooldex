@@ -47,6 +47,11 @@ struct ReflowCellDisplay {
     is_stream_continuation: bool,
 }
 
+fn is_conversation_cell(cell: &dyn HistoryCell) -> bool {
+    !history_cell::is_session_history_prefix_cell(cell)
+        && !cell.as_any().is::<history_cell::ClearScreenHeader>()
+}
+
 /// Rendered transcript lines ready to be replayed into terminal scrollback.
 ///
 /// This is intentionally line-oriented rather than cell-oriented because the terminal only accepts
@@ -54,6 +59,7 @@ struct ReflowCellDisplay {
 /// rows here are a transient render product for a single terminal width.
 pub(super) struct ReflowRenderResult {
     pub(super) lines: Vec<HyperlinkLine>,
+    has_conversation: bool,
 }
 
 pub(super) fn trailing_run_start<T: 'static>(transcript_cells: &[Arc<dyn HistoryCell>]) -> usize {
@@ -79,6 +85,8 @@ pub(super) fn trailing_run_start<T: 'static>(transcript_cells: &[Arc<dyn History
 
 impl App {
     pub(super) fn reset_history_emission_state(&mut self) {
+        self.transcript_reflow.emitted_conversation = false;
+        self.transcript_reflow.refill_deadline = None;
         self.has_emitted_history_lines = false;
         self.deferred_history_lines.clear();
         self.last_rendered_history_tail = None;
@@ -91,6 +99,9 @@ impl App {
     ) -> Vec<HyperlinkLine> {
         let mut display =
             cell.display_hyperlink_lines_for_mode(width, self.chat_widget.history_render_mode());
+        if !display.is_empty() && is_conversation_cell(cell) {
+            self.transcript_reflow.emitted_conversation = true;
+        }
         if !display.is_empty() && !cell.is_stream_continuation() {
             if self.has_emitted_history_lines {
                 display.insert(/*index*/ 0, HyperlinkLine::new(Line::from("")));
@@ -425,7 +436,13 @@ impl App {
         tui: &mut tui::Tui,
         screen_size: ratatui::layout::Size,
     ) -> Result<()> {
-        let Some(deadline) = self.transcript_reflow.pending_until() else {
+        let Some(deadline) = self
+            .transcript_reflow
+            .pending_until()
+            .into_iter()
+            .chain(self.transcript_reflow.refill_deadline)
+            .min()
+        else {
             return Ok(());
         };
         let now = Instant::now();
@@ -477,6 +494,7 @@ impl App {
         }
 
         self.native_history.replayed();
+        let flushing_refill = self.transcript_reflow.refill_deadline.take().is_some();
         let reflow_result = self.render_transcript_lines_for_reflow(width);
         let reflowed_lines = reflow_result.lines;
         let reflowed_rows = reflowed_lines.len();
@@ -486,6 +504,8 @@ impl App {
         self.clear_terminal_for_resize_replay(tui)?;
 
         self.deferred_history_lines.clear();
+        self.has_emitted_history_lines = !reflowed_lines.is_empty();
+        self.transcript_reflow.emitted_conversation = reflow_result.has_conversation;
         if !reflowed_lines.is_empty() {
             tui.insert_history_hyperlink_lines_with_wrap_policy(
                 reflowed_lines,
@@ -516,7 +536,9 @@ impl App {
         if self.pending_thread_usage_history_refresh {
             self.refresh_thread_usage_history_tail(tui)?;
         }
-        self.request_scrollback_history_top_up(reflowed_rows);
+        if !flushing_refill {
+            self.request_scrollback_history_top_up(reflowed_rows);
+        }
 
         Ok(terminal_width)
     }
@@ -560,12 +582,16 @@ impl App {
         terminal_width: TerminalWidth,
     ) -> Result<()> {
         self.native_history.replayed();
+        self.transcript_reflow.refill_deadline = None;
         let width = self.chat_widget.history_wrap_width(terminal_width.0);
         let reflowed_lines = if self.transcript_cells.is_empty() {
             self.reset_history_emission_state();
             Vec::new()
         } else {
-            self.render_transcript_lines_for_reflow(width).lines
+            let rendered = self.render_transcript_lines_for_reflow(width);
+            self.has_emitted_history_lines = !rendered.lines.is_empty();
+            self.transcript_reflow.emitted_conversation = rendered.has_conversation;
+            rendered.lines
         };
 
         tui.clear_pending_history_lines();
@@ -589,8 +615,9 @@ impl App {
     /// to include the run's first cell; otherwise separators would be inserted as if the continuation
     /// were a new top-level history item. The final row trim happens after separators are restored,
     /// so the returned rows obey the cap exactly.
-    pub(super) fn render_transcript_lines_for_reflow(&mut self, width: u16) -> ReflowRenderResult {
+    pub(super) fn render_transcript_lines_for_reflow(&self, width: u16) -> ReflowRenderResult {
         let row_cap = self.resize_reflow_max_rows();
+        let mut has_conversation = false;
         let mut cell_displays = VecDeque::new();
         let mut rendered_rows = 0usize;
         let mut start = self
@@ -605,6 +632,7 @@ impl App {
             let lines = cell
                 .display_hyperlink_lines_for_mode(width, self.chat_widget.history_render_mode());
             rendered_rows += lines.len();
+            has_conversation |= !lines.is_empty() && is_conversation_cell(cell.as_ref());
             cell_displays.push_front(ReflowCellDisplay {
                 lines,
                 is_stream_continuation: cell.is_stream_continuation(),
@@ -655,10 +683,9 @@ impl App {
             reflowed_lines = reflowed_lines.split_off(trimmed_line_count);
         }
         self.prepend_scrollback_history_notice(&mut reflowed_lines, history_was_truncated, width);
-        self.has_emitted_history_lines = !reflowed_lines.is_empty();
-
         ReflowRenderResult {
             lines: reflowed_lines,
+            has_conversation,
         }
     }
 

@@ -3372,7 +3372,7 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
         model_context_window: None,
         collaboration_mode_kind: Default::default(),
     }))
-    .chain((0..120).map(|index| {
+    .chain((0..620).map(|index| {
         EventMsg::ItemCompleted(ItemCompletedEvent {
             content_token_count: None,
             thread_id,
@@ -3444,8 +3444,7 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
         .await?;
     app.transcript_cells = initial_cells;
     app.scrollback_has_older_history = app_server.has_older_history(thread_id);
-    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(32);
-    let initial_cell_count = app.transcript_cells.len();
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1050);
     let initial_page_requests = recorded_params(&requests, "thread/items/list").len();
     let mut tui = crate::tui::test_support::make_test_tui()?;
 
@@ -3495,6 +3494,8 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
     }
     app.close_transcript_overlay(&mut tui);
 
+    // Model a seed whose items had no visible output. A session banner is not a conversation.
+    app.transcript_cells.truncate(1);
     let terminal_width = tui.terminal.last_known_screen_size.into();
     app.reflow_transcript_now(&mut tui, terminal_width)?;
     let request = loop {
@@ -3506,27 +3507,72 @@ async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcri
     };
     // Keep the large dispatcher future off the Windows test thread's stack.
     Box::pin(app.handle_event(&mut tui, &mut app_server, request)).await?;
-    let loaded = loop {
-        match app_event_rx.recv().await {
-            Some(event @ AppEvent::OlderThreadHistoryLoaded { .. }) => break event,
-            Some(_) => {}
-            None => panic!("older history page channel closed"),
+    let size = tui.terminal.last_known_screen_size;
+    let mut first_deadline = None;
+    for attempt in 1..=7 {
+        let mut loaded = loop {
+            match tokio::time::timeout(Duration::from_secs(10), app_event_rx.recv()).await? {
+                Some(event @ AppEvent::OlderThreadHistoryLoaded { .. }) => break event,
+                Some(AppEvent::RequestOlderScrollbackHistory { .. }) => panic!("duplicate refill"),
+                Some(_) => {}
+                None => panic!("older history page channel closed"),
+            }
+        };
+        if attempt == 3
+            && let AppEvent::OlderThreadHistoryLoaded { result, .. } = &mut loaded
+        {
+            *result = Err("page unavailable".to_string());
         }
-    };
-    Box::pin(app.handle_event(&mut tui, &mut app_server, loaded)).await?;
+        Box::pin(app.handle_event(&mut tui, &mut app_server, loaded)).await?;
+        assert_eq!(
+            app.transcript_reflow.has_pending_reflow(),
+            matches!(attempt, 1 | 3 | 7),
+            "after page request {attempt}"
+        );
+        if attempt == 4 {
+            first_deadline = app.transcript_reflow.refill_deadline;
+            assert!(first_deadline.is_some());
+        }
+        if attempt == 5 {
+            assert_eq!(app.transcript_reflow.refill_deadline, first_deadline);
+            app.transcript_reflow.refill_deadline = Some(Instant::now());
+        }
+        app.maybe_run_resize_reflow(&mut tui, size)?;
+        let oldest = tui
+            .pending_history_lines_for_test()
+            .into_iter()
+            .map(|row| row.line.to_string())
+            .find(|line| line.contains("scrollback output"))
+            .expect("queued history");
+        let expected = match attempt {
+            1 | 2 => 512,
+            3 | 4 => 412,
+            5 | 6 => 212,
+            _ => 87,
+        };
+        assert_eq!(oldest, format!("• scrollback output {expected}"));
+        if attempt == 3 {
+            while let Ok(event) = app_event_rx.try_recv() {
+                assert!(!matches!(
+                    event,
+                    AppEvent::RequestOlderScrollbackHistory { .. }
+                ));
+            }
+            assert!(app.request_older_history_page(&mut app_server, thread_id));
+        }
+        if attempt == 5 {
+            assert!(app_server.pending_older_history_cursor(thread_id).is_some());
+        }
+    }
 
     assert!(app.overlay.is_none());
-    assert!(app.transcript_cells.len() > initial_cell_count);
+    assert!(app.transcript_reflow.refill_deadline.is_none());
+    assert_eq!(app.transcript_cells.len(), 601);
     assert_eq!(
         recorded_params(&requests, "thread/items/list").len(),
-        initial_page_requests + 1
+        initial_page_requests + 7
     );
-    assert_eq!(
-        app.render_transcript_lines_for_reflow(/*width*/ 80)
-            .lines
-            .len(),
-        32
-    );
+    assert_eq!(tui.pending_history_lines_for_test().len(), 1050);
 
     app_server.shutdown().await?;
     proxy.await??;

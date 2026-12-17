@@ -25,6 +25,10 @@ pub(crate) const TRANSCRIPT_REFLOW_DEBOUNCE: Duration = Duration::from_millis(75
 /// final rebuild instead of assuming the latest observed size has already been repaired.
 #[derive(Debug, Default)]
 pub(crate) struct TranscriptReflowState {
+    /// Native replay deadline for accepted pages while another page is outstanding.
+    pub(crate) refill_deadline: Option<Instant>,
+    /// A session banner alone must not delay the first visible conversation page.
+    pub(crate) emitted_conversation: bool,
     last_observed_width: Option<u16>,
     last_reflow_width: Option<u16>,
     pending_reflow_width: Option<u16>,

@@ -22,6 +22,35 @@ fn rendered_line_text(line: &HyperlinkLine) -> String {
 }
 
 #[tokio::test]
+async fn refill_sizing_does_not_emit_history_and_resize_can_flush_before_deadline() -> Result<()> {
+    let mut app = make_test_app().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let size = tui.terminal.last_known_screen_size;
+    app.transcript_cells = plain_history_cells(/*count*/ 1);
+    assert_eq!(
+        app.render_transcript_lines_for_reflow(size.width)
+            .lines
+            .len(),
+        1
+    );
+    assert!(!app.has_emitted_history_lines);
+    assert!(!app.transcript_reflow.emitted_conversation);
+
+    app.transcript_reflow.refill_deadline =
+        Some(Instant::now() + std::time::Duration::from_secs(5));
+    app.transcript_reflow.set_due_for_test();
+    app.maybe_run_resize_reflow(&mut tui, size)?;
+    assert_eq!(
+        tui.pending_history_lines_for_test()[0].line.to_string(),
+        "cell 0"
+    );
+    assert!(app.has_emitted_history_lines);
+    assert!(app.transcript_reflow.emitted_conversation);
+    assert!(app.transcript_reflow.refill_deadline.is_none());
+    Ok(())
+}
+
+#[tokio::test]
 async fn resize_reflow_preserves_configured_scrollback_beyond_the_visible_viewport() {
     let mut app = make_test_app().await;
     app.local_settings.tui.terminal_resize_reflow_max_rows = Some(32);
