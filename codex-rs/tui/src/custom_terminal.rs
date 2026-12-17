@@ -697,6 +697,17 @@ fn diff_buffers(a: &Buffer, b: &Buffer) -> Vec<DrawCommand> {
     cell_updates.sort_unstable_by_key(|(x, y, _)| (*y, *x));
     cell_updates.dedup_by_key(|(x, y, _)| (*y, *x));
 
+    // Merge-safety anchor: reorder only emitted cells after forced-width repair and deduplication.
+    // Paint padding first so a terminal that advances two columns for • cannot write the
+    // space over the following text, even when only the prefix is redrawn.
+    for i in 1..cell_updates.len() {
+        let (x, y, cell) = cell_updates[i - 1];
+        let (next_x, next_y, next) = cell_updates[i];
+        if y == next_y && next_x == x + 1 && cell.symbol() == "•" && next.symbol() == " " {
+            cell_updates.swap(i - 1, i);
+        }
+    }
+
     for (x, y, cell) in cell_updates {
         let row = usize::from(y - a.area.y);
         if x <= last_nonblank_columns[row] {

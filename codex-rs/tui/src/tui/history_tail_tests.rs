@@ -149,7 +149,8 @@ fn replacing_soft_wrapped_history_counts_physical_terminal_rows() {
         width,
         /*height*/ 2,
     ));
-    let previous_lines = plain_hyperlink_lines(vec![Line::from("old-long-line-spanning-two-rows")]);
+    // Although the text occupies 24 cells, the first 界 leaves column 12 empty.
+    let previous_lines = plain_hyperlink_lines(vec![Line::from("old-long-xx界界界界界界x")]);
     let screen_size = terminal.last_known_screen_size;
     crate::insert_history::insert_history_hyperlink_lines_with_mode_and_wrap_policy(
         &mut terminal,
@@ -174,5 +175,5 @@ fn replacing_soft_wrapped_history_counts_physical_terminal_rows() {
     let contents = terminal.backend().vt100().screen().contents();
     assert!(contents.contains("new billing"), "{contents}");
     assert!(!contents.contains("old-long"), "{contents}");
-    assert!(!contents.contains("spanning"), "{contents}");
+    assert!(!contents.contains('界'), "{contents}");
 }
