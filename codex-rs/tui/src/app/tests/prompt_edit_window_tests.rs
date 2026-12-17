@@ -1,11 +1,19 @@
 //! Prompt-edit replacement windows, retained prefixes, and regular fork attachments.
 
 use super::*;
+use crate::app::tests::active_reconnect::drain_history;
+use crate::app::tests::pagination_completion_tests::completed_turn;
+use crate::app::tests::pagination_completion_tests::replay_fixed_page;
 use crate::app::tests::prompt_edit_regression_tests::drain_insertions;
 use crate::app::tests::prompt_edit_regression_tests::user_cells;
+use crate::app::tests::prompt_edit_regression_tests::user_item;
+use crate::app::tests::prompt_edit_tests::append_item;
+use crate::app::tests::prompt_edit_tests::append_turn_complete;
+use crate::app::tests::prompt_edit_tests::append_turn_start;
 use crate::app::tests::prompt_edit_tests::create_prompt_edit_rollout;
 use crate::history_cell::ForkedThreadHistoryCell;
 use crate::history_cell::SessionInfoCell;
+use codex_protocol::protocol::ErrorEvent;
 use pretty_assertions::assert_eq;
 
 async fn edit_visible_prompt(
@@ -74,6 +82,54 @@ async fn load_older_prompts(
         user_cells(app).len() > before,
         "older page must add prompts"
     );
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_edit_keeps_itemless_notice_and_saved_duration() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (thread_id, path) = create_prompt_edit_rollout(&app.config, &[], None).await?;
+    let error = ErrorEvent {
+        message: "retained failure".into(),
+        codex_error_info: None,
+        misalignment: None,
+    };
+    for (id, error) in [("timed", None), ("failed", Some(error))] {
+        append_turn_start(&path, id).await?;
+        codex_rollout::append_rollout_item_to_path(
+            &path,
+            &RolloutItem::EventMsg(completed_turn(id, error)),
+        )
+        .await?;
+    }
+    append_turn_start(&path, "edit").await?;
+    append_item(&path, thread_id, "edit", user_item("input", "edit me")).await?;
+    append_turn_complete(&path, "edit").await?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    replay_fixed_page(&mut app, &mut server, thread_id).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let before = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    edit_visible_prompt(
+        &mut app,
+        &mut tui,
+        &mut server,
+        &mut events,
+        thread_id,
+        "edit me",
+    )
+    .await?;
+    let after = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "edit me");
+    assert!(!server.has_older_history(thread_id));
+    for transcript in [before, after] {
+        assert_eq!(
+            transcript.matches("retained failure").count(),
+            1,
+            "{transcript}"
+        );
+        assert_eq!(transcript.matches("1m 5s").count(), 1, "{transcript}");
+    }
+    server.shutdown().await?;
     Ok(())
 }
 

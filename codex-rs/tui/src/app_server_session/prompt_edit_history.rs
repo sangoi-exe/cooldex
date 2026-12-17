@@ -521,6 +521,10 @@ impl AppServerSession {
                 .collect();
             if !turn.items.is_empty() {
                 turn.items_view = TurnItemsView::Summary;
+            } else if let Some(stored) = stored_turns.iter().find(|stored| stored.id == turn.id) {
+                // The fresh header has no items by request. Keep the display's distinction
+                // between a known-empty turn and one still awaiting its page.
+                turn.items_view = stored.items_view;
             }
         }
         Ok(turns)

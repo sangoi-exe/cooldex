@@ -140,7 +140,7 @@ pub(super) fn transcript_overlay(app: &mut App) -> &mut crate::pager_overlay::Tr
     overlay
 }
 
-async fn replay_fixed_page(
+pub(super) async fn replay_fixed_page(
     app: &mut App,
     server: &mut AppServerSession,
     thread_id: ThreadId,
@@ -161,7 +161,7 @@ async fn replay_fixed_page(
         .await
 }
 
-fn completed_turn(id: &str, error: Option<ErrorEvent>) -> EventMsg {
+pub(super) fn completed_turn(id: &str, error: Option<ErrorEvent>) -> EventMsg {
     EventMsg::TurnComplete(TurnCompleteEvent {
         root_turn_id: None,
         turn_id: id.to_string(),

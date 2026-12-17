@@ -115,9 +115,14 @@ impl ChatWidget {
         let latest_turn_id = turns.last().map(|turn| turn.id.clone());
         for turn in turns {
             self.restore_realtime_transcripts_before_turn(&turn.id);
-            // Merge-safety anchor: historical notices belong to their item page. Active
-            // turns must restore their lifecycle even before any items are available.
-            if turn.status != TurnStatus::InProgress
+            let latest = Some(&turn.id) == latest_turn_id.as_ref();
+            let precaution = turn.error.as_ref().is_some_and(|error| {
+                error.codex_error_info == Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation)
+            });
+            // Merge-safety anchor: defer historical notices to their item page, but restore active turns and the latest input block immediately.
+            let restore_immediately = turn.status == TurnStatus::InProgress
+                || (latest && precaution && turn.status == TurnStatus::Failed);
+            if !restore_immediately
                 && turn.items_view == codex_app_server_protocol::TurnItemsView::NotLoaded
                 && turn.items.is_empty()
             {
@@ -194,12 +199,7 @@ impl ChatWidget {
                 self.status_state.reasoning_resume_turn_id = Some(turn_id.clone());
             }
             // A resolved historical precaution must not clear the restored draft or input queue.
-            if Some(&turn_id) != latest_turn_id.as_ref()
-                && error.as_ref().is_some_and(|error| {
-                    error.codex_error_info
-                        == Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation)
-                })
-            {
+            if !latest && precaution {
                 error = None;
             }
             if matches!(

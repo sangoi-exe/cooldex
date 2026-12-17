@@ -812,6 +812,46 @@ async fn misalignment_buffered_replay_preserves_input_after_continuation() {
 }
 
 #[tokio::test]
+async fn pending_precaution_blocks_input_only_when_latest_before_paging() {
+    // Merge-safety anchor: an unresolved precaution must protect input even before its items arrive.
+    let pending = Turn {
+        items_view: codex_app_server_protocol::TurnItemsView::NotLoaded,
+        error: Some(AppServerTurnError {
+            misalignment: None,
+            message: "Chat stopped".into(),
+            codex_error_info: Some(AppServerCodexErrorInfo::MisalignmentPolicyViolation),
+            additional_details: None,
+        }),
+        ..test_turn("pending", TurnStatus::Failed, Vec::new())
+    };
+    for replay_kind in [
+        ReplayKind::ResumeInitialMessages,
+        ReplayKind::ThreadSnapshot,
+    ] {
+        let mut app = make_test_app().await;
+        app.chat_widget
+            .replay_thread_turns(vec![pending.clone()], replay_kind);
+        assert!(app.chat_widget.has_misalignment_policy_violation());
+        app.chat_widget
+            .handle_key_event(KeyEvent::from(KeyCode::Char('x')));
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "");
+
+        let mut app = make_test_app().await;
+        app.chat_widget
+            .restore_user_message_to_composer("keep draft".into());
+        app.chat_widget.replay_thread_turns(
+            vec![
+                pending.clone(),
+                test_turn("continued", TurnStatus::Completed, Vec::new()),
+            ],
+            replay_kind,
+        );
+        assert!(!app.chat_widget.has_misalignment_policy_violation());
+        assert_eq!(app.chat_widget.composer_text_with_pending(), "keep draft");
+    }
+}
+
+#[tokio::test]
 async fn misalignment_replay_blocks_when_turn_start_was_evicted() {
     let thread_id = ThreadId::new();
     let error = AppServerTurnError {

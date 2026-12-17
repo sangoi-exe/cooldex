@@ -277,7 +277,8 @@ async fn replayed_turn_completions_do_not_start_live_billing_refreshes() {
                     id: "replayed-turn".to_string(),
                     root_turn_id: None,
                     items: Vec::new(),
-                    items_view: TurnItemsView::NotLoaded,
+                    // Merge-safety anchor: an unloaded header defers completion and would bypass billing replay.
+                    items_view: TurnItemsView::Full,
                     status: status.clone(),
                     error,
                     started_at: None,

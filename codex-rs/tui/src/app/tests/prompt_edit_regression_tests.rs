@@ -17,7 +17,7 @@ use codex_protocol::user_input::UserInput as ProtocolUserInput;
 use core_test_support::responses;
 use pretty_assertions::assert_eq;
 
-fn user_item(id: &str, text: &str) -> TurnItem {
+pub(super) fn user_item(id: &str, text: &str) -> TurnItem {
     TurnItem::UserMessage(UserMessageItem {
         id: id.to_string(),
         client_id: None,
