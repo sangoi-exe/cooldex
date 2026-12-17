@@ -276,7 +276,7 @@ impl ProcessEntry {
             id: self.call_id.clone(),
             approval_id: context.call_id.clone(),
             environment_id: self.environment_id.clone(),
-            process_id: self.process_id,
+            process_id: self.reservation.id,
             original_command: self.hook_command.clone(),
             input: input.to_string(),
             cwd: self.cwd.clone(),
