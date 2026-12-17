@@ -34,8 +34,10 @@ use tracing::warn;
 use uuid::Uuid;
 
 use crate::context::APPROVED_COMMAND_PREFIX_SAVED_MESSAGE_PREFIX;
+use crate::context::UnsupportedMedia;
 use crate::context::is_contextual_user_fragment;
 use crate::context::parse_visible_hook_prompt_message;
+use crate::image_preparation::ImagePreparationError;
 use crate::web_search::web_search_action_detail;
 
 const CONTEXTUAL_DEVELOPER_PREFIXES: &[&str] = &[
@@ -98,23 +100,46 @@ fn is_contextual_dev_fragment(content_item: &ContentItem) -> bool {
 pub(crate) fn user_input_parts(
     message: &[ContentItem],
 ) -> impl Iterator<Item = (usize, &ContentItem)> {
+    user_input_parts_with_kinds(message, &[])
+}
+
+// Merge-safety anchor: normalized prompts can replace just the attachment with typed text. Its adjacent framing still carries the local path. Never infer a substitution from the text itself.
+pub(crate) fn user_input_parts_with_kinds<'a>(
+    message: &'a [ContentItem],
+    kinds: &'a [ContentItemKind],
+) -> impl Iterator<Item = (usize, &'a ContentItem)> {
+    let image_at = move |index| {
+        matches!(message.get(index), Some(ContentItem::InputImage { .. }))
+            || matches!(
+                kinds.get(index).map(ContentItemKind::as_str),
+                Some(
+                    UnsupportedMedia::IMAGE_KIND
+                        | ImagePreparationError::KIND
+                        | "images.unavailable"
+                )
+            )
+    };
+    let audio_at = move |index| {
+        matches!(message.get(index), Some(ContentItem::InputAudio { .. }))
+            || kinds.get(index).map(ContentItemKind::as_str) == Some(UnsupportedMedia::AUDIO_KIND)
+    };
     message
         .iter()
         .enumerate()
-        .filter(|(idx, content_item)| match content_item {
+        .filter(move |(idx, content_item)| match content_item {
             ContentItem::InputText { text } => {
                 let is_image_label = ((is_local_image_open_tag_text(text)
                     || is_image_open_tag_text(text))
-                    && matches!(message.get(idx + 1), Some(ContentItem::InputImage { .. })))
+                    && image_at(idx + 1))
                     || (*idx > 0
                         && (is_local_image_close_tag_text(text) || is_image_close_tag_text(text))
-                        && matches!(message.get(idx - 1), Some(ContentItem::InputImage { .. })));
+                        && image_at(idx - 1));
                 let is_audio_label = ((is_local_audio_open_tag_text(text)
                     || is_audio_open_tag_text(text))
-                    && matches!(message.get(idx + 1), Some(ContentItem::InputAudio { .. })))
+                    && audio_at(idx + 1))
                     || (*idx > 0
                         && (is_local_audio_close_tag_text(text) || is_audio_close_tag_text(text))
-                        && matches!(message.get(idx - 1), Some(ContentItem::InputAudio { .. })));
+                        && audio_at(idx - 1));
                 !is_image_label && !is_audio_label
             }
             ContentItem::InputImage { .. }

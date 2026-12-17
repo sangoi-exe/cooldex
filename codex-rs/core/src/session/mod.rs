@@ -4092,11 +4092,12 @@ impl Session {
         input: Vec<UserInput>,
         user_image_content_indices: &mut HashMap<usize, usize>,
     ) -> ResponseItem {
-        let mut item = ResponseItem::from(ResponseInputItem::from_user_input(
+        let (message, media_diagnostics) = ResponseInputItem::from_user_input(
             input,
             LocalImagePreparation::Defer,
             user_image_content_indices,
-        ));
+        );
+        let mut item = ResponseItem::from(message);
         if let ResponseItem::Message {
             content,
             internal_chat_message_metadata_passthrough,
@@ -4118,10 +4119,15 @@ impl Session {
                     )
                 })
                 .collect();
+            // Merge-safety anchor: preserve generated diagnostics through compaction without changing the source user turn or its image positions.
+            let mut sources = vec![ContentItemMetadata::user(); content.len()];
+            for index in media_diagnostics {
+                sources[index] = ContentItemMetadata::harness();
+            }
             *internal_chat_message_metadata_passthrough =
                 Some(InternalChatMessageMetadataPassthrough {
                     content_item_kinds: Some(content_item_kinds),
-                    content_item_metadata: Some(vec![ContentItemMetadata::user(); content.len()]),
+                    content_item_metadata: Some(sources),
                     ..Default::default()
                 });
         }

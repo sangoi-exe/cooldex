@@ -19,7 +19,7 @@ use crate::context::PostCompactRecoveryContextError;
 use crate::context::RecoveryProjection;
 use crate::context::UserGoalUpdate;
 use crate::context::is_contextual_user_fragment;
-use crate::event_mapping::user_input_parts;
+use crate::event_mapping::user_input_parts_with_kinds;
 use crate::state::PendingPostCompactRecoveryContent;
 use crate::state::PostCompactRecoveryFailureClass;
 use crate::state::PostCompactRecoveryIdentity;
@@ -301,14 +301,15 @@ fn retain_uncovered_content(item: &mut ResponseItem) -> bool {
         return true;
     }
     let metadata = internal_chat_message_metadata_passthrough.as_ref();
+    let kinds = metadata
+        .and_then(|metadata| metadata.content_item_kinds.as_deref())
+        .unwrap_or_default();
     let mut remove = vec![false; content.len()];
-    for (index, part) in user_input_parts(content) {
+    for (index, part) in user_input_parts_with_kinds(content, kinds) {
         if !matches!(part, ContentItem::InputText { .. }) {
             continue;
         }
-        let kind = metadata
-            .and_then(|metadata| metadata.content_item_kinds.as_ref())
-            .and_then(|kinds| kinds.get(index));
+        let kind = kinds.get(index);
         let source = metadata
             .and_then(|metadata| metadata.content_item_metadata.as_ref())
             .and_then(|sources| sources.get(index));

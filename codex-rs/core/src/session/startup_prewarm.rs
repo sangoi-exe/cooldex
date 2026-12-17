@@ -400,8 +400,7 @@ async fn schedule_startup_prewarm_inner(
     let prompt_input = match input {
         PrewarmInput::Base => Vec::new(),
         PrewarmInput::History => {
-            // Use the same history projection and tool metadata as a sampling request.
-            // The real turn still checks this prefix before reusing the prepared response.
+            // Merge-safety anchor: capture history and recovery atomically, then project the prewarm prompt without applying recovery or consuming its proof.
             let (history, recovery) = {
                 let state = session.state.lock().await;
                 let recovery =

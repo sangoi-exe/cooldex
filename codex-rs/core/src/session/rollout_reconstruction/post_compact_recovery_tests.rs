@@ -6,10 +6,13 @@ use codex_history::PostCompactRecoveryPayloadKind;
 use codex_history::ResponseItemEnvelope;
 use codex_protocol::ResponseItemId;
 use codex_protocol::models::ContentItem;
+use codex_protocol::models::ContentItemMetadata;
 use codex_protocol::models::FunctionCallOutputPayload;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::InputModality;
 use codex_protocol::protocol::EventMsg;
 use codex_protocol::protocol::TurnCompleteEvent;
+use codex_protocol::user_input::UserInput;
 use pretty_assertions::assert_eq;
 
 use crate::context::PostCompactRecoveryContext;
@@ -251,6 +254,79 @@ fn budget_reminder_precedes_late_goals_without_assuming_a_covered_range() {
     assert_eq!(input.len(), 3);
     assert_eq!(input[0], original);
     assert_eq!(input[2], goal);
+}
+
+#[tokio::test]
+async fn covered_local_media_keeps_normalized_labels_and_generated_diagnostics() {
+    let (session, _) = crate::session::tests::make_session_and_context().await;
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("example.png");
+    let audio = dir.path().join("example.wav");
+    let unsupported = dir.path().join("example.flac");
+    for path in [&image, &audio, &unsupported] {
+        std::fs::write(path, b"deferred media").unwrap();
+    }
+    let diagnostic = format!(
+        "Codex cannot attach audio at `{}`: unsupported audio format; use wav, mp3, m4a, webm, or ogg.",
+        unsupported.display()
+    );
+    let message = session.response_item_from_user_input(vec![
+        UserInput::Text {
+            text: "an earlier question".into(),
+            text_elements: Vec::new(),
+        },
+        UserInput::LocalImage {
+            path: image.clone(),
+            detail: None,
+        },
+        UserInput::LocalAudio {
+            path: audio.clone(),
+        },
+        UserInput::Text {
+            text: diagnostic.clone(),
+            text_elements: Vec::new(),
+        },
+        UserInput::LocalAudio { path: unsupported },
+        UserInput::LocalImage {
+            path: dir.path().join("missing.png"),
+            detail: None,
+        },
+    ]);
+    let mut history = crate::context_manager::ContextManager::new();
+    history.replace(vec![
+        message,
+        ResponseItem::Compaction {
+            id: Some(ResponseItemId::from_server(BOUNDARY_ID.to_string())),
+            encrypted_content: "checkpoint".into(),
+            internal_chat_message_metadata_passthrough: None,
+        },
+    ]);
+    let mut input = history
+        .for_prompt(
+            &[InputModality::Text],
+            &codex_attachment_store::InlineAttachmentStore,
+        )
+        .await;
+    let state = reconstruct(&[
+        marked_compaction_with_handoff(HandoffPreparation::Available, "saved note"),
+        application(WINDOW_ID, BOUNDARY_ID, TURN_ID),
+    ]);
+    let (identity, projection) = state.projection_snapshot().unwrap().unwrap();
+    insert_post_compact_recovery_packet(&mut input, &identity, projection).unwrap();
+    let parts = codex_context_fragments::to_annotated_content(&mut input[0]).unwrap();
+    assert_eq!(parts.len(), 8);
+    let text = |index: usize| parts[index].content().clone().into_text().unwrap();
+    assert!(text(0).contains(&image.display().to_string()));
+    assert_eq!(parts[1].kind().as_str(), "images.unsupported");
+    assert_eq!(text(2), "</image>");
+    assert!(text(3).contains(&audio.display().to_string()));
+    assert_eq!(parts[4].kind().as_str(), "audio.unsupported");
+    assert_eq!(text(5), "</audio>");
+    assert_eq!(text(6), diagnostic);
+    assert!(text(7).contains("missing.png"));
+    for part in parts.into_iter().skip(6) {
+        assert_eq!(part.into_parts().2, ContentItemMetadata::harness());
+    }
 }
 
 #[test]

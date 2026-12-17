@@ -1187,11 +1187,19 @@ async fn remote_compact_v2_reuses_compaction_trigger_for_followups() -> Result<(
         "expected v2 compaction trigger item to omit encrypted_content"
     );
 
+    let history = codex.conversation_history_snapshot().await;
+    let Some(ResponseItem::Message {
+        internal_chat_message_metadata_passthrough: Some(metadata),
+        ..
+    }) = history
+        .items()
+        .find(|item| is_retained_user_message(item, "hello remote compact"))
+    else {
+        panic!("installed history should retain the original user message and metadata");
+    };
+    assert_eq!(json!(metadata.create_time), original_user_create_time);
+
     let follow_up_request = response_requests.last().expect("follow-up request missing");
-    assert_eq!(
-        item_create_time(compact_request, "hello remote compact"),
-        original_user_create_time
-    );
     assert_eq!(
         item_create_time(follow_up_request, &delegated_task_ciphertext),
         delegated_task_create_time

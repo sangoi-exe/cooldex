@@ -2164,23 +2164,29 @@ pub enum ReasoningItemContent {
 
 impl From<Vec<UserInput>> for ResponseInputItem {
     fn from(items: Vec<UserInput>) -> Self {
-        Self::from_user_input(items, LocalImagePreparation::Process, &mut HashMap::new())
+        Self::from_user_input(items, LocalImagePreparation::Process, &mut HashMap::new()).0
     }
 }
 
 impl ResponseInputItem {
     /// Records original user-input indices to image slots in the generated message content.
     /// Inputs that do not produce an image, including failed local reads, have no entry.
+    /// Returns the message and the content indices of standalone local media diagnostics.
     pub fn from_user_input(
         items: Vec<UserInput>,
         local_image_preparation: LocalImagePreparation,
         user_image_content_indices: &mut HashMap<usize, usize>,
-    ) -> Self {
+    ) -> (Self, Vec<usize>) {
         user_image_content_indices.clear();
         let mut image_index = 0;
         let mut audio_index = 0;
         let mut content = Vec::new();
+        let mut media_diagnostics = Vec::new();
         for (input_index, input) in items.into_iter().enumerate() {
+            let local_media = matches!(
+                input,
+                UserInput::LocalImage { .. } | UserInput::LocalAudio { .. }
+            );
             let generated = match input {
                 UserInput::Text { text, .. } => vec![ContentItem::InputText { text }],
                 UserInput::Image { image, detail, .. } => {
@@ -2237,6 +2243,10 @@ impl ResponseInputItem {
                 }
                 UserInput::Skill { .. } | UserInput::Mention { .. } => Vec::new(), // Tool bodies are injected later in core
             };
+            // Merge-safety anchor: only expansion knows that the text came from a failed attachment, not from a user who quoted the same diagnostic.
+            if local_media && matches!(generated.as_slice(), [ContentItem::InputText { .. }]) {
+                media_diagnostics.push(content.len());
+            }
             // Local images add framing text, while mentions and skills add no content.
             // Capture the image's actual slot before preparation replaces its reference.
             for (offset, item) in generated.iter().enumerate() {
@@ -2246,11 +2256,12 @@ impl ResponseInputItem {
             }
             content.extend(generated);
         }
-        Self::Message {
+        let message = Self::Message {
             role: "user".to_string(),
             content,
             phase: None,
-        }
+        };
+        (message, media_diagnostics)
     }
 }
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
@@ -4542,9 +4553,10 @@ mod tests {
         ];
         for preparation in [LocalImagePreparation::Defer, LocalImagePreparation::Process] {
             let mut indices = HashMap::new();
-            let item =
+            let (item, diagnostics) =
                 ResponseInputItem::from_user_input(inputs.clone(), preparation, &mut indices);
             assert_eq!(indices, HashMap::from([(4, 3), (5, 5), (6, 6)]));
+            assert_eq!(diagnostics, [1]);
             let ResponseInputItem::Message { content, .. } = item else {
                 panic!("expected a user message");
             };
