@@ -54,7 +54,7 @@ pub struct RouteAwareClientPool {
     http_client_factory: HttpClientFactory,
     route_class: ClientRouteClass,
     pub(crate) client_builder: HttpClientBuilder,
-    default_headers: HeaderMap,
+    pub(super) default_headers: HeaderMap,
     custom_ca_fallback: CustomCaFallback,
     clients: Arc<Mutex<HashMap<OutboundProxyRoute, TransportClient>>>,
     client_build: Arc<tokio::sync::Mutex<()>>,

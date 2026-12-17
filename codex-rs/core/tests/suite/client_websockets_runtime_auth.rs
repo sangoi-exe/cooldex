@@ -191,6 +191,7 @@ async fn http_requests_keep_matching_runtime_and_credentials_across_retries_and_
         .respond_with(
             ResponseTemplate::new(200)
                 .insert_header("content-type", "text/event-stream")
+                .insert_header("x-codex-turn-state", "first-owner-route")
                 .set_body_string(responses::sse(vec![
                     ev_response_created("resp-1"),
                     ev_completed("resp-1"),
@@ -241,6 +242,7 @@ async fn http_requests_keep_matching_runtime_and_credentials_across_retries_and_
         .filter(|r| r.url.path() == "/v1/responses")
         .collect();
     assert_eq!(attempts.len(), 3);
+    assert!(!attempts[2].headers.contains_key("x-codex-turn-state"));
     let proofs: Vec<_> = attempts
         .iter()
         .zip(["key-a", "key-a", "key-other-user"])

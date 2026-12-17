@@ -9,7 +9,7 @@
 //! call site.
 //!
 //! A [`ModelClientSession`] is created per turn and is used to stream one or more Responses API
-//! requests during that turn. It caches a Responses WebSocket connection (opened lazily) and stores
+//! requests during that turn. It reuses the Responses HTTP pool or WebSocket connection and stores
 //! per-turn state such as the `x-codex-turn-state` token used for sticky routing.
 //! Cached connections, incremental response state, and turn routing are discarded when auth
 //! ownership changes.
@@ -32,6 +32,8 @@ use std::sync::OnceLock;
 use std::sync::atomic::AtomicBool;
 use std::sync::atomic::Ordering;
 
+mod http_transport;
+pub(crate) use http_transport::ResponsesTurnState;
 #[path = "client_tool_metadata.rs"]
 mod tool_metadata;
 
@@ -286,9 +288,9 @@ pub struct ModelClientSession {
     websocket_session: WebsocketSession,
     session_kind: ModelClientSessionKind,
     websocket_fallback_active: bool,
-    /// Turn state for sticky routing.
+    /// Turn state for HTTP pooling and sticky routing.
     ///
-    /// This is an `OnceLock` that stores the turn state value received from the server
+    /// A `OnceLock` stores the turn state value received from the server
     /// on turn start via the `x-codex-turn-state` response header. Once set, this value
     /// should be sent back to the server in the `x-codex-turn-state` request header for
     /// all subsequent requests within the same turn to maintain sticky routing.
@@ -297,7 +299,7 @@ pub struct ModelClientSession {
     /// keep sending it unchanged between turn requests (e.g., for retries, incremental
     /// appends, or continuation requests), and must not send it between different turns.
     /// An auth ownership change clears it so the new owner gets fresh routing state.
-    turn_state: Arc<OnceLock<String>>,
+    turn_state: ResponsesTurnState,
 }
 
 /// Executes HTTP Responses requests without owning a turn's WebSocket state.
@@ -721,7 +723,7 @@ impl ModelClient {
             websocket_session,
             session_kind: ModelClientSessionKind::Turn,
             websocket_fallback_active: false,
-            turn_state: Arc::new(OnceLock::new()),
+            turn_state: ResponsesTurnState::new(auth_owner_generation, None),
         }
     }
 
@@ -732,7 +734,7 @@ impl ModelClient {
             websocket_session: WebsocketSession::default(),
             session_kind: ModelClientSessionKind::Maintenance,
             websocket_fallback_active: false,
-            turn_state: Arc::new(OnceLock::new()),
+            turn_state: ResponsesTurnState::new(self.auth_owner_generation(), None),
         }
     }
 
@@ -1548,12 +1550,13 @@ impl ModelClientSession {
     /// Merge-safety anchor: an abandoned response must not supply a socket or continuation prefix to the next request.
     pub(crate) fn discard_response_continuation(&mut self) {
         self.websocket_session.reset(Some("other"));
+        self.turn_state.http = Default::default();
     }
 
     pub(crate) fn turn_state_with_auth_owner(&self) -> (Option<String>, Option<u64>) {
         let owner = self.client.auth_owner_generation();
-        let turn_state = (self.websocket_session.auth_owner_generation == owner)
-            .then(|| self.turn_state.get().cloned())
+        let turn_state = (self.turn_state.owner == owner)
+            .then(|| self.turn_state.token.get().cloned())
             .flatten();
         (turn_state, owner)
     }
@@ -1758,10 +1761,12 @@ impl ModelClientSession {
         };
         let needs_new = self.websocket_session.connection.is_none() || reset_reason.is_some();
         // Resolving an external auth provider can change ownership during client setup.
-        let owner_changed = self.websocket_session.auth_owner_generation != auth_owner_generation
-            || self.client.auth_owner_generation() != auth_owner_generation;
-        if owner_changed {
-            self.turn_state = Arc::new(OnceLock::new());
+        let stale_owner = self.client.auth_owner_generation() != auth_owner_generation;
+        let owner_changed =
+            self.websocket_session.auth_owner_generation != auth_owner_generation || stale_owner;
+        // Merge-safety anchor: resetting the socket must not discard a current HTTP routing token.
+        if self.turn_state.owner != auth_owner_generation || stale_owner {
+            self.turn_state = ResponsesTurnState::new(auth_owner_generation, None);
         }
 
         if needs_new || owner_changed {
@@ -1841,7 +1846,7 @@ impl ResponsesHttpExecutor<'_> {
     )]
     pub(crate) async fn stream_responses_http(
         &self,
-        turn_state: &Arc<OnceLock<String>>,
+        turn_state: &mut ResponsesTurnState,
         expected_auth_owner: Option<u64>,
         event_sender: Option<&Sender<ProtocolEvent>>,
         prompt: &Prompt,
@@ -1871,7 +1876,7 @@ impl ResponsesHttpExecutor<'_> {
                 return Err(CodexErr::TurnAborted);
             }
             tracing::Span::current().record("api.path", "/responses");
-            let transport = client_setup.http_transport("/responses")?;
+            let (transport, http_completed) = turn_state.http_for_request(&client_setup).await?;
             let request_auth_context = AuthRequestTelemetryContext::new(
                 client_setup.auth.as_ref().map(CodexAuth::auth_mode),
                 client_setup.api_auth.as_ref(),
@@ -1888,13 +1893,20 @@ impl ResponsesHttpExecutor<'_> {
             let compression = self.responses_request_compression(client_setup.auth.as_ref());
             let mut options = self
                 .build_responses_options(
-                    turn_state,
+                    &turn_state.token,
                     responses_metadata,
                     compression,
                     model_info.use_responses_lite,
                 )
                 .await;
 
+            // Client construction and attestation may block across a change of account.
+            if self.client.auth_owner_generation() != client_setup.auth_owner_generation {
+                if expected_auth_owner.is_some() {
+                    return Err(CodexErr::TurnAborted);
+                }
+                continue;
+            }
             let PreparedResponsesRequest {
                 mut request,
                 responses_headers,
@@ -1957,6 +1969,7 @@ impl ResponsesHttpExecutor<'_> {
                         Arc::clone(&self.client.state.provider),
                         interceptors,
                         /*last_response_tx*/ None,
+                        http_completed,
                     ));
                 }
                 Err(ApiError::Transport(unauthorized_transport))
@@ -2197,7 +2210,7 @@ impl ModelClientSession {
                     "true".to_string(),
                 );
             }
-            if let Some(turn_state) = self.turn_state.get() {
+            if let Some(turn_state) = self.turn_state.token.get() {
                 client_metadata.insert(X_CODEX_TURN_STATE_HEADER.to_string(), turn_state.clone());
             }
             ws_payload.client_metadata =
@@ -2259,7 +2272,7 @@ impl ModelClientSession {
                 .stream_request(
                     ws_request,
                     self.websocket_session.connection_reused(),
-                    Some(Arc::clone(&self.turn_state)),
+                    Some(Arc::clone(&self.turn_state.token)),
                 )
                 .await;
             if let Some(original_item_ids) = original_item_ids {
@@ -2287,6 +2300,7 @@ impl ModelClientSession {
                 Arc::clone(&self.client.state.provider),
                 interceptors,
                 Some(last_response_tx),
+                /*http_completed*/ None,
             );
             self.websocket_session.last_response_rx = Some(last_response_rx);
             return Ok(WebsocketStreamOutcome::Stream(stream));
@@ -2442,7 +2456,7 @@ impl ModelClientSession {
 
                 ResponsesHttpExecutor::new(&self.client)
                     .stream_responses_http(
-                        &self.turn_state,
+                        &mut self.turn_state,
                         /*expected_auth_owner*/ None,
                         self.client.event_sender.as_ref(),
                         prompt,
@@ -2582,9 +2596,18 @@ fn map_response_stream(
     provider: SharedModelProvider,
     interceptors: Vec<Box<dyn codex_extension_api::ModelResponseInterceptor>>,
     last_response_tx: Option<oneshot::Sender<LastResponse>>,
+    mut http_completed: Option<oneshot::Sender<()>>,
 ) -> ResponseStream {
     let upstream_request_id = api_stream.upstream_request_id.take();
     let interrupt = api_stream.interrupt.take();
+    // Merge-safety anchor: only raw provider completion releases the HTTP pool, not an interceptor's synthetic events.
+    let api_stream = api_stream.inspect(move |event| {
+        if matches!(event, Ok(ResponseEvent::Completed { .. }))
+            && let Some(tx) = http_completed.take()
+        {
+            let _ = tx.send(());
+        }
+    });
     let mut stream = map_response_events(
         upstream_request_id,
         crate::model_request::intercept_stream(Box::pin(api_stream), interceptors),

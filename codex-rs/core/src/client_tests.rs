@@ -159,6 +159,155 @@ fn test_model_provider() -> SharedModelProvider {
     test_model_client(SessionSource::Cli).state.provider.clone()
 }
 
+#[tokio::test]
+async fn responses_http_pool_requires_completion_and_matching_settings() -> anyhow::Result<()> {
+    use codex_client::HttpTransport;
+    use codex_login::default_client::USER_AGENT_SUFFIX;
+    use tokio::net::TcpListener;
+    use tokio::net::TcpStream;
+    use tokio::task::JoinSet;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    const CHILD: &str = "CODEX_TEST_HTTP_SETTINGS_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        let output = tokio::process::Command::new(std::env::current_exe()?)
+            .arg("--exact")
+            .arg("client::tests::responses_http_pool_requires_completion_and_matching_settings")
+            .env(CHILD, "1")
+            .env("HTTP_PROXY", "http://127.0.0.1:1")
+            .env("HTTPS_PROXY", "http://127.0.0.1:1")
+            .env("NO_PROXY", "127.0.0.1,localhost")
+            .env_remove("CODEX_CA_CERTIFICATE")
+            .env_remove("SSL_CERT_FILE")
+            .env_remove("SSL_CERT_DIR")
+            .output()
+            .await?;
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return Ok(());
+    }
+
+    let origin = MockServer::start().await;
+    Mock::given(path("/responses"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("ok"))
+        .mount(&origin)
+        .await;
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let mut setup = test_model_client(SessionSource::Cli)
+        .current_client_setup(super::ClientRouting::Workspace)
+        .await?;
+    setup.api_provider.base_url = format!("http://{}", listener.local_addr()?);
+    let upstream = *origin.address();
+    let accepts = Arc::new(AtomicUsize::default());
+    let count = Arc::clone(&accepts);
+    let mut proxy = JoinSet::new();
+    proxy.spawn(async move {
+        let mut streams = JoinSet::new();
+        while let Ok((mut incoming, _)) = listener.accept().await {
+            count.fetch_add(1, Ordering::Relaxed);
+            streams.spawn(async move {
+                let mut outgoing = TcpStream::connect(upstream).await?;
+                tokio::io::copy_bidirectional(&mut incoming, &mut outgoing).await
+            });
+        }
+    });
+    let mut turn =
+        super::ResponsesTurnState::new(setup.auth_owner_generation, Some("route".into()));
+    let send = async |turn: &mut super::ResponsesTurnState,
+                      setup: &super::CurrentClientSetup,
+                      expected: usize| {
+        let (transport, completed) = turn.http_for_request(setup).await.unwrap();
+        let request = setup
+            .api_provider
+            .build_request(http::Method::GET, "/responses");
+        transport.execute(request).await.unwrap();
+        assert_eq!(accepts.load(Ordering::Relaxed), expected);
+        completed.expect("eligible pool")
+    };
+    send(&mut turn, &setup, 1).await.send(()).unwrap();
+    // Abandon a request even though the socket itself is reusable.
+    drop(send(&mut turn, &setup, 1).await);
+    send(&mut turn, &setup, 2).await.send(()).unwrap();
+    setup.auth_revision = Some(71);
+    send(&mut turn, &setup, 3).await.send(()).unwrap();
+    setup.runtime_id = Some("other-runtime".into());
+    send(&mut turn, &setup, 4).await.send(()).unwrap();
+    setup.api_provider.headers.insert(
+        codex_model_provider::ACCOUNT_ROUTING_HEADER,
+        "first".parse()?,
+    );
+    send(&mut turn, &setup, 5).await.send(()).unwrap();
+    setup.api_provider.headers.insert(
+        codex_model_provider::ACCOUNT_ROUTING_HEADER,
+        "second".parse()?,
+    );
+    send(&mut turn, &setup, 6).await.send(()).unwrap();
+    *USER_AGENT_SUFFIX.lock().unwrap() = Some("new-default".into());
+    send(&mut turn, &setup, 7).await.send(()).unwrap();
+    setup.http_client_factory = setup.http_client_factory.with_sensitive_header_protection();
+    send(&mut turn, &setup, 8).await.send(()).unwrap();
+    assert_eq!(turn.token.get().map(String::as_str), Some("route"));
+    setup.auth_owner_generation = Some(73);
+    send(&mut turn, &setup, 9).await.send(()).unwrap();
+    assert_eq!(turn.token.get(), None);
+    assert!(
+        !HttpClientFactory::new(OutboundProxyPolicy::RespectSystemProxy).can_reuse_connections()
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_reconnect_preserves_only_the_current_http_owner_token() -> anyhow::Result<()> {
+    use core_test_support::responses;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_websocket_server_with_headers(vec![
+        responses::WebSocketConnectionConfig {
+            requests: vec![],
+            response_headers: vec![],
+            accept_delay: None,
+            close_after_requests: false,
+        }; 2
+    ])
+    .await;
+    let mut client = test_model_client(SessionSource::Cli);
+    let mut provider = custom_model_provider();
+    provider.base_url = Some(server.uri().to_owned());
+    provider.supports_websockets = true;
+    Arc::get_mut(&mut client.state).unwrap().provider = create_model_provider(provider, None);
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        None,
+        format!("{}:0", client.state.thread_id),
+        None,
+        TestCodexResponsesRequestKind::WebsocketConnection,
+    );
+    let current = client.auth_owner_generation();
+    let previous = Some(73);
+    assert_ne!(current, previous);
+    let mut session = client.new_session();
+    for (owner, expected) in [(previous, None), (current, Some("token"))] {
+        session.websocket_session.auth_owner_generation = previous;
+        session.turn_state = super::ResponsesTurnState::new(owner, Some("token".into()));
+        session
+            .preconnect_websocket(
+                &test_model_info(),
+                None,
+                &test_session_telemetry(),
+                &metadata,
+            )
+            .await?;
+        assert_eq!(
+            session.turn_state_with_auth_owner(),
+            (expected.map(str::to_owned), current)
+        );
+    }
+    assert_eq!(server.handshakes().len(), 2);
+    Ok(())
+}
+
 #[test_case::test_case(None; "credential_auth")]
 #[test_case::test_case(Some(RuntimeAuthMode::DualHeader); "dual_header")]
 #[test_case::test_case(Some(RuntimeAuthMode::AssertionOnly); "assertion_only")]
@@ -254,7 +403,15 @@ async fn workspace_routed_http_rejects_redirects_without_a_routing_header(
         }
         // Exercise the resolved route's redirect policy against loopback HTTP servers.
         setup.api_provider.base_url = origin.uri();
-        let transport = setup.http_transport("/responses").unwrap();
+        let mut turn = super::ResponsesTurnState::new(setup.auth_owner_generation, None);
+        let redirects = setup.redirect_policy;
+        setup.redirect_policy = codex_login::default_client::ClientRedirectPolicy::Default;
+        let (_, completed) = turn.http_for_request(&setup).await.unwrap();
+        if let Some(completed) = completed {
+            completed.send(()).unwrap();
+        }
+        setup.redirect_policy = redirects;
+        let (transport, _) = turn.http_for_request(&setup).await.unwrap();
         let request = setup
             .api_provider
             .build_request(http::Method::POST, "/responses")
@@ -1298,6 +1455,7 @@ fn maintenance_session_keeps_websocket_and_turn_state_isolated() {
     assert!(
         normal_session
             .turn_state
+            .token
             .set("normal-state".to_string())
             .is_ok()
     );
@@ -1331,10 +1489,11 @@ fn maintenance_session_keeps_websocket_and_turn_state_isolated() {
 
     let mut maintenance_session = client.new_maintenance_session();
     assert!(maintenance_session.websocket_session.last_request.is_none());
-    assert_eq!(maintenance_session.turn_state.get(), None);
+    assert_eq!(maintenance_session.turn_state.token.get(), None);
     assert!(
         maintenance_session
             .turn_state
+            .token
             .set("maintenance-state".to_string())
             .is_ok()
     );
@@ -1369,7 +1528,7 @@ fn maintenance_session_keeps_websocket_and_turn_state_isolated() {
         normal_session.websocket_session.last_request.as_ref(),
         Some(&cached_request)
     );
-    assert_eq!(normal_session.turn_state.get(), None);
+    assert_eq!(normal_session.turn_state.token.get(), None);
     assert!(normal_session.responses_websocket_enabled());
 }
 
@@ -2568,6 +2727,53 @@ async fn non_chatgpt_codex_endpoints_omit_attestation_generation() {
 }
 
 #[tokio::test]
+async fn interceptor_completion_cannot_release_an_unfinished_http_pool() {
+    struct SyntheticCompletion;
+    impl codex_extension_api::ModelResponseInterceptor for SyntheticCompletion {
+        fn intercept(
+            self: Box<Self>,
+            stream: codex_extension_api::ModelResponseStream,
+        ) -> codex_extension_api::ModelResponseStream {
+            Box::pin(stream.map(|_| {
+                Ok(ResponseEvent::Completed {
+                    response_id: "synthetic".into(),
+                    token_usage: None,
+                    usage_metadata: None,
+                    end_turn: None,
+                    interrupted: false,
+                })
+            }))
+        }
+    }
+    let (tx_event, rx_event) = tokio::sync::mpsc::channel(1);
+    tx_event
+        .send(Err(ApiError::Stream("early EOF".into())))
+        .await
+        .unwrap();
+    drop(tx_event);
+    let (completed, released) = tokio::sync::oneshot::channel();
+    let mut stream = super::map_response_stream(
+        codex_api::ResponseStream {
+            routing_affinity: None,
+            rx_event,
+            upstream_request_id: None,
+            interrupt: None,
+        },
+        test_session_telemetry(),
+        InferenceTraceContext::disabled().start_attempt(),
+        test_model_provider(),
+        vec![Box::new(SyntheticCompletion)],
+        None,
+        Some(completed),
+    );
+    assert!(matches!(
+        stream.next().await,
+        Some(Ok(ResponseEvent::Completed { .. }))
+    ));
+    assert!(released.await.is_err());
+}
+
+#[tokio::test]
 async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow::Result<()> {
     struct ReplaceOutput;
     impl codex_extension_api::ModelResponseInterceptor for ReplaceOutput {
@@ -2617,6 +2823,7 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
         test_model_provider(),
         vec![Box::new(ReplaceOutput)],
         Some(last_response_tx),
+        /*http_completed*/ None,
     );
     let mut delivered = Vec::new();
     while let Some(event) = stream.next().await {
