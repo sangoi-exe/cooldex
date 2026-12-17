@@ -3,7 +3,9 @@
 use super::*;
 use crate::app::tests::active_reconnect::drain_history;
 use crate::app::tests::pagination_completion_tests::completed_turn;
+use crate::app::tests::pagination_completion_tests::interrupted_turn;
 use crate::app::tests::pagination_completion_tests::replay_fixed_page;
+use crate::app::tests::prompt_edit_regression_tests::agent_item;
 use crate::app::tests::prompt_edit_regression_tests::drain_insertions;
 use crate::app::tests::prompt_edit_regression_tests::user_cells;
 use crate::app::tests::prompt_edit_regression_tests::user_item;
@@ -106,7 +108,7 @@ async fn prompt_edit_keeps_itemless_notice_and_saved_duration() -> Result<()> {
     append_item(&path, thread_id, "edit", user_item("input", "edit me")).await?;
     append_turn_complete(&path, "edit").await?;
     let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
-    replay_fixed_page(&mut app, &mut server, thread_id).await?;
+    replay_fixed_page(&mut app, &mut server, thread_id, 1).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let before = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
     edit_visible_prompt(
@@ -128,6 +130,73 @@ async fn prompt_edit_keeps_itemless_notice_and_saved_duration() -> Result<()> {
             "{transcript}"
         );
         assert_eq!(transcript.matches("1m 5s").count(), 1, "{transcript}");
+    }
+    server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn prompt_edit_does_not_repeat_terminal_notices_when_older_items_arrive() -> Result<()> {
+    let (mut app, mut events, _ops) = make_test_app_with_channels().await;
+    let (thread_id, path) = create_prompt_edit_rollout(&app.config, &[], None).await?;
+    append_turn_start(&path, "early").await?;
+    append_item(&path, thread_id, "early", user_item("old", "older prompt")).await?;
+    codex_rollout::append_rollout_item_to_path(
+        &path,
+        &RolloutItem::EventMsg(interrupted_turn("early")),
+    )
+    .await?;
+    append_turn_start(&path, "empty").await?;
+    let failure = ErrorEvent {
+        message: "itemless failure".into(),
+        codex_error_info: None,
+        misalignment: None,
+    };
+    codex_rollout::append_rollout_item_to_path(
+        &path,
+        &RolloutItem::EventMsg(completed_turn("empty", Some(failure))),
+    )
+    .await?;
+    for id in ["retained", "selected"] {
+        append_turn_start(&path, id).await?;
+        append_item(&path, thread_id, id, user_item(id, id)).await?;
+        append_turn_complete(&path, id).await?;
+    }
+    // The edit removes this answer, the only item from the early turn in the first page.
+    append_item(&path, thread_id, "early", agent_item("late", "late answer")).await?;
+    let mut server = Box::pin(crate::start_embedded_app_server_for_picker(&app.config)).await?;
+    replay_fixed_page(&mut app, &mut server, thread_id, 3).await?;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let initial = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert!(initial.contains("late answer"));
+    assert!(!initial.contains("older prompt"));
+    edit_visible_prompt(
+        &mut app,
+        &mut tui,
+        &mut server,
+        &mut events,
+        thread_id,
+        "selected",
+    )
+    .await?;
+    let edited = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "selected");
+    assert!(!edited.contains("older prompt"));
+    load_older_prompts(&mut app, &mut tui, &mut server, &mut events, thread_id).await?;
+    let paged = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
+    assert_eq!(paged.matches("older prompt").count(), 1);
+    for transcript in [edited, paged] {
+        assert!(!transcript.contains("late answer"), "{transcript}");
+        assert_eq!(
+            transcript.matches("Conversation interrupted").count(),
+            1,
+            "{transcript}"
+        );
+        assert_eq!(
+            transcript.matches("itemless failure").count(),
+            1,
+            "{transcript}"
+        );
     }
     server.shutdown().await?;
     Ok(())

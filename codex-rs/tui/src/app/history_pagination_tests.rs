@@ -198,6 +198,7 @@ async fn older_page_preserves_replayed_identical_prompts() {
     let older_cells = app.project_older_history_cells(
         page,
         &turns,
+        &HashSet::new(),
         ThreadId::new(),
         &app.config.cwd.clone(),
         RawReasoningVisibility::Hidden,
@@ -337,6 +338,7 @@ async fn paginated_items_keep_turn_groups_and_completion_boundaries() {
         let cells = app.project_older_history_cells(
             items.clone(),
             &turns,
+            &HashSet::new(),
             thread_id,
             &cwd,
             RawReasoningVisibility::Hidden,
@@ -369,6 +371,7 @@ async fn paginated_items_keep_turn_groups_and_completion_boundaries() {
         let repeated = app.project_older_history_cells(
             items,
             &turns,
+            &HashSet::new(),
             thread_id,
             &cwd,
             RawReasoningVisibility::Hidden,

@@ -28,7 +28,7 @@ pub(super) fn user_item(id: &str, text: &str) -> TurnItem {
     })
 }
 
-fn agent_item(id: &str, text: &str) -> TurnItem {
+pub(super) fn agent_item(id: &str, text: &str) -> TurnItem {
     TurnItem::AgentMessage(AgentMessageItem {
         id: id.to_string(),
         content: vec![AgentMessageContent::Text {

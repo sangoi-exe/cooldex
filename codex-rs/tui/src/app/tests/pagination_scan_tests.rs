@@ -61,7 +61,7 @@ async fn check_scan_boundary(before: usize, notices: usize, after: usize) -> Res
     }
 
     let (mut server, requests, proxy) = start_recording_app_server(&app.config, None, None).await?;
-    replay_fixed_page(&mut app, &mut server, thread_id).await?;
+    replay_fixed_page(&mut app, &mut server, thread_id, 1).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let first = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
     let initial = recorded_params(&requests, "thread/items/list");

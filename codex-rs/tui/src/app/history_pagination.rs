@@ -93,6 +93,17 @@ impl App {
                 store.turns.clone(),
             )
         };
+        // Merge-safety anchor: an edit can remove a late item and replay the now-empty
+        // turn. Its notice is already present even if this page restores an earlier item.
+        let replayed_empty_turns = turns
+            .iter()
+            .filter(|turn| {
+                turn.items.is_empty()
+                    && turn.items_view != TurnItemsView::NotLoaded
+                    && turn.status != TurnStatus::InProgress
+            })
+            .map(|turn| turn.id.clone())
+            .collect::<HashSet<_>>();
         let Some(items) = app_server
             .apply_older_history_page(thread_id, cursor, page, &mut turns)
             .await?
@@ -111,7 +122,14 @@ impl App {
         };
         let width = tui.terminal.last_known_screen_size.width;
         // Merge-safety anchor: older pages retain inputs without native Review-only filtering.
-        let cells = self.project_older_history_cells(items, &turns, thread_id, &cwd, visibility);
+        let cells = self.project_older_history_cells(
+            items,
+            &turns,
+            &replayed_empty_turns,
+            thread_id,
+            &cwd,
+            visibility,
+        );
         let inserted = self.prepend_older_transcript_cells(cells);
         if !inserted.is_empty() {
             self.join_older_activity_group(inserted.end, &turns);
@@ -145,6 +163,7 @@ impl App {
         &mut self,
         items: Vec<(String, ThreadItemPayload)>,
         turns: &[Turn],
+        replayed_empty_turns: &HashSet<String>,
         thread_id: ThreadId,
         cwd: &AbsolutePathBuf,
         visibility: RawReasoningVisibility,
@@ -159,6 +178,7 @@ impl App {
                 Some(&self.config),
             ));
             if let Some(turn) = turn
+                && !replayed_empty_turns.contains(&turn.id)
                 && let Some(cell) = self.chat_widget.older_turn_end_cell(turn)
             {
                 cells.push(cell);

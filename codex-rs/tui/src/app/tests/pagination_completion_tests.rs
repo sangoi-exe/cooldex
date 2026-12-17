@@ -148,9 +148,10 @@ pub(super) async fn replay_fixed_page(
     app: &mut App,
     server: &mut AppServerSession,
     thread_id: ThreadId,
+    max_rows: usize,
 ) -> Result<()> {
     app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
-    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1);
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(max_rows);
     let started = server
         .resume_thread_with_window(
             &app.local_settings,
@@ -163,6 +164,18 @@ pub(super) async fn replay_fixed_page(
         .await?;
     app.enqueue_primary_thread_session(started.session, started.turns)
         .await
+}
+
+pub(super) fn interrupted_turn(id: &str) -> EventMsg {
+    EventMsg::TurnAborted(TurnAbortedEvent {
+        root_turn_id: None,
+        turn_id: Some(id.into()),
+        reason: TurnAbortReason::Interrupted,
+        error: None,
+        started_at: None,
+        completed_at: None,
+        duration_ms: None,
+    })
 }
 
 pub(super) fn completed_turn(id: &str, error: Option<ErrorEvent>) -> EventMsg {
@@ -208,15 +221,7 @@ async fn check_paged_notices(late_item: bool) -> Result<()> {
         )
         .await?;
         let event = match id {
-            "alpha" => EventMsg::TurnAborted(TurnAbortedEvent {
-                root_turn_id: None,
-                turn_id: Some(id.into()),
-                reason: TurnAbortReason::Interrupted,
-                error: None,
-                started_at: None,
-                completed_at: None,
-                duration_ms: None,
-            }),
+            "alpha" => interrupted_turn(id),
             "beta" => completed_turn(
                 id,
                 Some(ErrorEvent {
@@ -248,7 +253,7 @@ async fn check_paged_notices(late_item: bool) -> Result<()> {
         .await?;
     }
     let (mut server, requests, proxy) = start_recording_app_server(&app.config, None, None).await?;
-    replay_fixed_page(&mut app, &mut server, thread_id).await?;
+    replay_fixed_page(&mut app, &mut server, thread_id, 1).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let first = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
     assert!(first.contains(if late_item {
@@ -310,7 +315,7 @@ async fn fixed_itemless_turn_replays_saved_duration_without_fetching_items() -> 
     )
     .await?;
     let (mut server, requests, proxy) = start_recording_app_server(&app.config, None, None).await?;
-    replay_fixed_page(&mut app, &mut server, thread_id).await?;
+    replay_fixed_page(&mut app, &mut server, thread_id, 1).await?;
     let mut tui = crate::tui::test_support::make_test_tui()?;
     let rendered = drain_history(&mut app, &mut tui, &mut server, &mut events).await?;
     assert_eq!(rendered.matches("1m 5s").count(), 1, "{rendered}");
