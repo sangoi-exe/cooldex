@@ -70,6 +70,7 @@ def classify(path, tip, fork, crates):
         and path.startswith(f"{crate}/src/")
         and name.endswith(".rs")
         and EXCLUDED.isdisjoint(folders)
+        and not any(folder.endswith("_tests") for folder in folders)
         and name not in TEST_NAMES
         and not name.endswith(TEST_SUFFIXES)
     ):
