@@ -2717,6 +2717,38 @@ async fn multiple_blocking_stop_hooks_persist_multiple_hook_prompt_fragments() -
     Ok(())
 }
 
+#[tokio::test]
+async fn blocked_user_prompt_does_not_trigger_pending_text_compaction() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    mount_sse_once(
+        &server,
+        sse(vec![ev_completed_with_tokens(
+            "seed", /*total_tokens*/ 96,
+        )]),
+    )
+    .await;
+    let test = test_codex()
+        .with_pre_build_hook(|home| {
+            write_user_prompt_submit_hook(home, "blocked prompt", BLOCKED_PROMPT_CONTEXT)
+                .expect("write user prompt submit hook");
+        })
+        .with_config(|config| {
+            trust_discovered_hooks(config);
+            config.model_auto_compact_token_limit = Some(100);
+        })
+        .build(&server)
+        .await?;
+    test.submit_text_turn("seed").await?;
+    // The submit hook rejects the four-token prompt before it can use the remaining budget.
+    test.submit_text_turn("blocked prompt").await?;
+    assert_eq!(
+        responses::received_responses_requests(&server).await.len(),
+        1
+    );
+    Ok(())
+}
+
 /// A blocked prompt keeps hook context but never reaches prompt telemetry, the rollout, or the model.
 #[tokio::test]
 #[traced_test]

@@ -14,6 +14,7 @@ use crate::client_common::ResponseStream;
 use crate::compact::AutoCompactionDisabled;
 use crate::compact::run_inline_auto_compact_task;
 use crate::compact_remote_v2::BackgroundCompactionCandidate;
+use crate::compact_remote_v2::CompactionFallback;
 use crate::compact_remote_v2::run_inline_remote_auto_compact_task as run_inline_remote_auto_compact_task_v2;
 use crate::connectors;
 use crate::context::ContextualUserFragment;
@@ -21,6 +22,7 @@ use crate::context::UserVerificationNotice;
 use crate::cyber_access_program;
 use crate::environment_selection::TurnEnvironmentSnapshot;
 use crate::feedback_tags;
+use crate::hook_environment_executor::with_environment_hooks;
 use crate::hook_runtime::drain_async_hook_results;
 use crate::hook_runtime::hooks_for_model_request;
 use crate::hook_runtime::inspect_pending_input;
@@ -133,6 +135,7 @@ use codex_skills_extension::validate_required_skills;
 use codex_thread_store::PersistContext;
 use codex_tools::DiscoverableTool;
 use codex_tools::filter_request_plugin_install_discoverable_tools_for_client;
+use codex_utils_output_truncation::approx_tokens_from_byte_count;
 use codex_utils_path_uri::PathUri;
 use codex_utils_stream_parser::AssistantTextChunk;
 use codex_utils_stream_parser::AssistantTextStreamParser;
@@ -205,16 +208,26 @@ pub(crate) async fn run_turn(
 
     let mut client_session =
         prewarmed_client_session.unwrap_or_else(|| sess.services.model_client.new_session());
-    // TODO(ccunningham): Pre-turn compaction runs before context updates and the
-    // new user message are recorded. Estimate pending incoming items (context
-    // diffs/full reinjection + user input) and trigger compaction preemptively
-    // when they would push the thread over the compaction threshold.
+    // Reserve only borrowed user text. Attachments and pending input stay outside the summary.
+    let pending_tokens = if auto_summarization_enabled {
+        let text_bytes = user_input_items(&input)
+            .filter_map(|item| match item {
+                UserInput::Text { text, .. } => Some(text.len()),
+                _ => None,
+            })
+            .sum();
+        i64::try_from(approx_tokens_from_byte_count(text_bytes)).unwrap_or(i64::MAX)
+    } else {
+        // Token-budget resets discard history and must use recorded usage alone.
+        0
+    };
     if auto_compaction_enabled
         && let Err(err) = run_pre_sampling_compact(
             &sess,
             &turn_context,
             &mut client_session,
             &cancellation_token,
+            pending_tokens,
         )
         .await
     {
@@ -627,11 +640,12 @@ pub(crate) async fn run_turn(
                 } else {
                     None
                 };
+                let reset_requested = auto_compaction_enabled
+                    && needs_follow_up
+                    && sess.take_new_context_window_request().await;
                 let should_roll_over = auto_compaction_enabled
                     && needs_follow_up
-                    && (sess.take_new_context_window_request().await
-                        || token_limit_reached
-                        || candidate.is_some());
+                    && (reset_requested || token_limit_reached || candidate.is_some());
                 if auto_compaction_enabled {
                     let allow_auto_compact_fallback = !should_roll_over && !token_limit_reached;
                     super::token_budget::maybe_record(
@@ -653,6 +667,11 @@ pub(crate) async fn run_turn(
                         CompactionReason::ContextLimit,
                         CompactionPhase::MidTurn,
                         candidate,
+                        if token_limit_reached || reset_requested {
+                            CompactionFallback::Foreground
+                        } else {
+                            CompactionFallback::Skip
+                        },
                         &cancellation_token,
                     )
                     .await;
@@ -778,6 +797,11 @@ pub(crate) async fn run_turn(
                                 CompactionReason::ContextLimit,
                                 CompactionPhase::PostTurn,
                                 candidate,
+                                if foreground_due {
+                                    CompactionFallback::Foreground
+                                } else {
+                                    CompactionFallback::Skip
+                                },
                                 &cancellation_token,
                             )
                             .await
@@ -971,7 +995,7 @@ fn is_uploaded_audio_file(input: &UserInput) -> bool {
     )
 }
 
-fn turn_user_input(input: &[TurnInput]) -> Vec<UserInput> {
+fn user_input_items(input: &[TurnInput]) -> impl Iterator<Item = &UserInput> {
     input
         .iter()
         .filter_map(|item| match item {
@@ -981,8 +1005,10 @@ fn turn_user_input(input: &[TurnInput]) -> Vec<UserInput> {
             | TurnInput::InterAgentCommunication(_) => None,
         })
         .flatten()
-        .cloned()
-        .collect()
+}
+
+fn turn_user_input(input: &[TurnInput]) -> Vec<UserInput> {
+    user_input_items(input).cloned().collect()
 }
 
 async fn required_mcp_servers_for_input(
@@ -1322,15 +1348,7 @@ async fn track_turn_resolved_config_analytics(
                     .get::<codex_extension_api::SelectedPluginSnapshot>()
                     .as_deref(),
             ),
-            num_input_images: input
-                .iter()
-                .filter_map(|item| match item {
-                    TurnInput::UserInput { content, .. } => Some(content.as_slice()),
-                    TurnInput::ResponseItem(_)
-                    | TurnInput::FunctionCallOutput(_)
-                    | TurnInput::InterAgentCommunication(_) => None,
-                })
-                .flatten()
+            num_input_images: user_input_items(input)
                 .filter(|item| {
                     matches!(item, UserInput::Image { .. } | UserInput::LocalImage { .. })
                 })
@@ -1368,15 +1386,38 @@ async fn run_pre_sampling_compact(
     turn_context: &Arc<TurnContext>,
     client_session: &mut ModelClientSession,
     cancellation_token: &CancellationToken,
+    pending_tokens: i64,
 ) -> CodexResult<()> {
-    maybe_run_previous_model_inline_compact(sess, turn_context, client_session, cancellation_token)
-        .await?;
+    let compacted = maybe_run_previous_model_inline_compact(
+        sess,
+        turn_context,
+        client_session,
+        cancellation_token,
+    )
+    .await?;
     let token_status =
         super::context_window::context_window_token_status(sess.as_ref(), turn_context.as_ref())
             .await;
     let candidate = super::async_compaction::take_ready(sess, turn_context).await;
-    // Compact if the configured auto-compaction budget or usable context window is exhausted.
-    if token_status.token_limit_reached || candidate.is_some() {
+    // A synchronous submit hook can still reject the input. Keep the recorded
+    // usage decision in that case, including after a background summary.
+    let fallback = if pending_tokens > 0
+        && token_status.input_reaches_limit(pending_tokens, compacted)
+        && with_environment_hooks(
+            sess,
+            turn_context,
+            &turn_context.initial_environments.refresh_readiness(),
+        )
+        .execution_mode_for_event(HookEventName::UserPromptSubmit)
+            != Some(HookExecutionMode::Sync)
+    {
+        CompactionFallback::BeforeInput(pending_tokens)
+    } else if token_status.token_limit_reached {
+        CompactionFallback::Foreground
+    } else {
+        CompactionFallback::Skip
+    };
+    if fallback != CompactionFallback::Skip || candidate.is_some() {
         // Pre-turn compaction runs before run_turn creates the normal sampling step.
         let step_context = sess
             .capture_step_context(Arc::clone(turn_context), cancellation_token)
@@ -1389,6 +1430,7 @@ async fn run_pre_sampling_compact(
             CompactionReason::ContextLimit,
             CompactionPhase::PreTurn,
             candidate,
+            fallback,
             cancellation_token,
         )
         .await?;
@@ -1407,15 +1449,15 @@ fn comp_hash_changed(previous: Option<&str>, current: Option<&str>) -> bool {
 /// Runs pre-sampling compaction against the previous model when its compaction compatibility
 /// hash changed or when switching to a smaller context-window model.
 ///
-/// Returns `Err(_)` only when compaction was attempted and failed.
+/// Returns whether compaction replaced the history.
 async fn maybe_run_previous_model_inline_compact(
     sess: &Arc<Session>,
     turn_context: &Arc<TurnContext>,
     client_session: &mut ModelClientSession,
     cancellation_token: &CancellationToken,
-) -> CodexResult<()> {
+) -> CodexResult<bool> {
     let Some(previous_turn_settings) = sess.previous_turn_settings().await else {
-        return Ok(());
+        return Ok(false);
     };
     let should_compact_for_comp_hash_change = comp_hash_changed(
         previous_turn_settings.comp_hash.as_deref(),
@@ -1423,7 +1465,7 @@ async fn maybe_run_previous_model_inline_compact(
     );
     let previous_model = previous_turn_settings.model;
     if !should_compact_for_comp_hash_change && previous_model == turn_context.model_info().slug {
-        return Ok(());
+        return Ok(false);
     }
     let mut previous_model_turn_context = turn_context
         .with_model(previous_model.clone(), &sess.services.models_manager)
@@ -1442,10 +1484,10 @@ async fn maybe_run_previous_model_inline_compact(
         CompactionReason::CompHashChanged
     } else {
         let Some(old_context_window) = previous_model_turn_context.model_context_window() else {
-            return Ok(());
+            return Ok(false);
         };
         let Some(new_context_window) = turn_context.model_context_window() else {
-            return Ok(());
+            return Ok(false);
         };
         let active_context_tokens = sess.get_total_token_usage().await;
         let previous_model_limit_reached =
@@ -1466,7 +1508,7 @@ async fn maybe_run_previous_model_inline_compact(
             || previous_model_turn_context.model_info().slug == turn_context.model_info().slug
             || old_context_window <= new_context_window
         {
-            return Ok(());
+            return Ok(false);
         }
         CompactionReason::ModelDownshift
     };
@@ -1500,10 +1542,10 @@ async fn maybe_run_previous_model_inline_compact(
         reason,
         CompactionPhase::PreTurn,
         /*candidate*/ None,
+        CompactionFallback::Foreground,
         cancellation_token,
     )
-    .await?;
-    Ok(())
+    .await
 }
 
 /// The replacement context may use a different model than the compactor.
@@ -1522,6 +1564,7 @@ async fn run_auto_compact(
     reason: CompactionReason,
     phase: CompactionPhase,
     candidate: Option<Box<BackgroundCompactionCandidate>>,
+    fallback: CompactionFallback,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<bool> {
     let turn_context = &step_context.turn;
@@ -1559,23 +1602,6 @@ async fn run_auto_compact(
                     /*manual*/ false,
                 );
             }
-            let fallback = if has_candidate && matches!(reason, CompactionReason::ContextLimit) {
-                let status =
-                    super::context_window::context_window_token_status(sess, turn_context).await;
-                let required = match phase {
-                    CompactionPhase::PostTurn => status.turn_end_compaction_threshold_reached,
-                    CompactionPhase::PreTurn
-                    | CompactionPhase::MidTurn
-                    | CompactionPhase::StandaloneTurn => status.token_limit_reached,
-                };
-                if required {
-                    crate::compact_remote_v2::CompactionFallback::Foreground
-                } else {
-                    crate::compact_remote_v2::CompactionFallback::Skip
-                }
-            } else {
-                crate::compact_remote_v2::CompactionFallback::Foreground
-            };
             let installed = run_inline_remote_auto_compact_task_v2(
                 Arc::clone(sess),
                 step_context,

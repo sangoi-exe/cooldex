@@ -197,7 +197,7 @@ async fn prepared_prefix_rejection_respects_caller_intent(
             assert_eq!(after, before);
             assert_eq!(sess.current_window().await, window_before);
         }
-        CompactionFallback::Foreground => {
+        CompactionFallback::Foreground | CompactionFallback::BeforeInput(_) => {
             assert!(installed);
             assert_eq!(started.len(), 1);
             assert_eq!(

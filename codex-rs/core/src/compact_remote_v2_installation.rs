@@ -8,6 +8,7 @@ use crate::compact_handoff::prepare_pre_compact_handoff;
 use crate::context::world_state::split_prefix_updates;
 use crate::context_manager::updates::merge_world_state_updates;
 use crate::session::CompactedHistoryInstallation;
+use codex_async_utils::OrCancelExt;
 use codex_rollout_trace::CompactionCheckpointTracePayload;
 
 #[cfg(test)]
@@ -29,6 +30,19 @@ pub(super) async fn run_compaction(
     fallback: CompactionFallback,
     cancellation_token: &CancellationToken,
 ) -> CodexResult<bool> {
+    // Merge-safety anchor: keep the cancellable wait inside progress and analytics cleanup so the turn can preserve its initial prompt.
+    let candidate = if candidate.is_none() && fallback != CompactionFallback::Skip {
+        let pending =
+            crate::session::async_compaction::wait_for_pending(sess, step_context, progress);
+        let prepared = if matches!(compaction_metadata.phase(), CompactionPhase::PreTurn) {
+            pending.or_cancel(cancellation_token).await?
+        } else {
+            pending.await
+        };
+        prepared.map(|candidate| *candidate)
+    } else {
+        candidate
+    };
     if let Some(candidate) = candidate {
         let installed = build_and_install_compaction(
             sess,
@@ -50,7 +64,13 @@ pub(super) async fn run_compaction(
                 &replacement_step_context.turn,
             )
             .await;
-            if !status.token_limit_reached {
+            let input_overflow = match fallback {
+                CompactionFallback::BeforeInput(tokens) => {
+                    status.input_reaches_limit(tokens, /*already_compacted*/ true)
+                }
+                CompactionFallback::Foreground | CompactionFallback::Skip => false,
+            };
+            if !status.token_limit_reached && !input_overflow {
                 return Ok(true);
             }
             // The live suffix can leave an adopted prefix over budget. Try the existing

@@ -4232,6 +4232,57 @@ async fn astra_async_compaction_keeps_work_added_after_its_snapshot(
     Ok(())
 }
 
+#[test_case::test_case(40_000, false; "oversized prompt alone cannot benefit from another summary")]
+#[test_case::test_case(29_999, true; "installed history and prompt still exceed the limit")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn async_compaction_rechecks_pending_input(
+    tokens: usize,
+    needs_foreground: bool,
+) -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let mut responses = vec![
+        sse(vec![
+            ev_assistant_message("seed", "seed"),
+            ev_completed_with_tokens("seed", /*total_tokens*/ 2_000),
+        ]),
+        sse(vec![compaction_output("ASYNC"), ev_completed("background")]),
+    ];
+    if needs_foreground {
+        responses.push(sse(vec![
+            compaction_output("SYNC"),
+            ev_completed("foreground"),
+        ]));
+    }
+    responses.push(sse(vec![
+        ev_assistant_message("answer", "Finished."),
+        ev_completed_with_tokens("answer", /*total_tokens*/ 100),
+    ]));
+    let requests = mount_sse_sequence(&server, responses).await;
+    let (_config_server, test) =
+        async_compaction_test(test_codex(), &server.uri(), vec![], |config| {
+            config.async_compaction_threshold_percent = 1;
+            config.model_auto_compact_token_limit = Some(30_000);
+        })
+        .await?;
+    test.submit_text_turn("first").await?;
+    test.codex.wait_for_background_compaction_for_test().await;
+    let follow_up = "word".repeat(tokens);
+    test.submit_text_turn(&follow_up).await?;
+    let requests = requests.requests();
+    assert_eq!(requests.len(), if needs_foreground { 4 } else { 3 });
+    let sample = requests.last().expect("follow-up sample");
+    let summary = if needs_foreground { "SYNC" } else { "ASYNC" };
+    assert!(
+        sample
+            .input()
+            .iter()
+            .any(|item| item["encrypted_content"] == summary)
+    );
+    assert!(sample.message_input_texts("user").contains(&follow_up));
+    Ok(())
+}
+
 #[derive(PartialEq)]
 enum PendingCompactionOutcome {
     Absent,
@@ -4241,6 +4292,7 @@ enum PendingCompactionOutcome {
     Failure,
     ReadyFailure,
     Interrupted,
+    InterruptedBeforeInput,
 }
 
 #[test_case::test_case(PendingCompactionOutcome::Success, CompactionTrigger::Auto; "auto uses pending result")]
@@ -4248,6 +4300,7 @@ enum PendingCompactionOutcome {
 #[test_case::test_case(PendingCompactionOutcome::ReadyFailure, CompactionTrigger::Auto; "auto falls back after failure before checkpoint")]
 #[test_case::test_case(PendingCompactionOutcome::StaleSuccess, CompactionTrigger::Auto; "auto falls back after account changes")]
 #[test_case::test_case(PendingCompactionOutcome::Interrupted, CompactionTrigger::Auto; "auto can be interrupted")]
+#[test_case::test_case(PendingCompactionOutcome::InterruptedBeforeInput, CompactionTrigger::Auto; "interrupt before sampling preserves prompt")]
 #[test_case::test_case(PendingCompactionOutcome::Absent, CompactionTrigger::Manual; "manual without background")]
 #[test_case::test_case(PendingCompactionOutcome::Success, CompactionTrigger::Manual; "manual uses pending result")]
 #[test_case::test_case(PendingCompactionOutcome::Failure, CompactionTrigger::Manual; "manual falls back after failure")]
@@ -4267,6 +4320,7 @@ async fn async_compaction_reuses_pending_work(
     let over_budget = outcome == PendingCompactionOutcome::SuccessOverBudget;
     let retained_output = format!("LATE_OUTPUT {}", "x ".repeat(12_000));
     let manual = matches!(trigger, CompactionTrigger::Manual);
+    let before_input = outcome == PendingCompactionOutcome::InterruptedBeforeInput;
     let has_background = outcome != PendingCompactionOutcome::Absent;
     let seed_tokens = if over_budget {
         2_000
@@ -4309,14 +4363,14 @@ async fn async_compaction_reuses_pending_work(
             ),
         )]);
     }
-    if !manual {
+    if !manual && !before_input {
         responses.push(immediate(response(
             "second",
             ev_function_call_with_namespace("team", "collaboration", "list_agents", "{}"),
             /*tokens*/ if over_budget { 9_000 } else { 91_000 },
         )));
     }
-    if outcome != PendingCompactionOutcome::Interrupted {
+    if outcome != PendingCompactionOutcome::Interrupted && !before_input {
         responses.push(compaction_handoff_stream());
         if over_budget {
             responses.push(compaction_handoff_stream());
@@ -4343,7 +4397,7 @@ async fn async_compaction_reuses_pending_work(
         extensions.thread_lifecycle_contributor(accounting.clone());
         builder = builder.with_extensions(Arc::new(extensions.build()));
     }
-    let (_config_server, test) = async_compaction_test(
+    let (config_server, test) = async_compaction_test(
         builder,
         streaming.uri(),
         if over_budget {
@@ -4355,6 +4409,9 @@ async fn async_compaction_reuses_pending_work(
             if over_budget {
                 config.async_compaction_threshold_percent = 1;
                 config.model_auto_compact_token_limit = Some(5_000);
+            } else if before_input {
+                // Only the two tokens of "newer" bring the turn to the limit.
+                config.model_auto_compact_token_limit = Some(seed_tokens + 2);
             }
         },
     )
@@ -4398,10 +4455,18 @@ async fn async_compaction_reuses_pending_work(
             if matches!(event.item, TurnItem::ContextCompaction(_)))
     })
     .await;
+    let expected_requests = if manual || before_input { 2 } else { 3 };
     if has_background && outcome != PendingCompactionOutcome::ReadyFailure {
-        assert_eq!(streaming.requests().await.len(), if manual { 2 } else { 3 });
+        assert_eq!(streaming.requests().await.len(), expected_requests);
     }
-    if outcome == PendingCompactionOutcome::Interrupted {
+    if outcome == PendingCompactionOutcome::Interrupted || before_input {
+        if before_input {
+            let steer = TurnInputRequest::user_input(vec![text("pending steer")]);
+            assert!(matches!(
+                test.codex.start_or_steer_turn(steer).await?,
+                codex_core::TurnInputSubmission::Steered { .. }
+            ));
+        }
         test.codex.submit(Op::Interrupt).await?;
         wait_for_event(&test.codex, |event| {
             matches!(event, EventMsg::TurnAborted(_))
@@ -4412,8 +4477,25 @@ async fn async_compaction_reuses_pending_work(
             .send(())
             .expect("release unused result");
         completions.remove(1).await?;
-        test.codex.shutdown_and_wait().await?;
-        assert_eq!(streaming.requests().await.len(), if manual { 2 } else { 3 });
+        if before_input {
+            let response = core_test_support::responses::mount_sse_once(
+                &config_server,
+                sse(vec![ev_completed("resumed")]),
+            )
+            .await;
+            let resumed = test_codex()
+                .with_model("gpt-6-astra")
+                .restart_with_auto_env(&config_server, &test)
+                .await?;
+            resumed.submit_text_turn("after restart").await?;
+            let messages = response.single_request().message_input_texts("user");
+            assert_eq!(messages.iter().filter(|text| *text == "newer").count(), 1);
+            // The client retries unacknowledged steers after the interrupt.
+            assert!(!messages.iter().any(|text| text == "pending steer"));
+        } else {
+            test.codex.shutdown_and_wait().await?;
+        }
+        assert_eq!(streaming.requests().await.len(), expected_requests);
         return Ok(());
     }
     if outcome == PendingCompactionOutcome::StaleSuccess {

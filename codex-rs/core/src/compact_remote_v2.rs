@@ -107,6 +107,8 @@ enum CompactionRequestTransport<'a> {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CompactionFallback {
     Foreground,
+    /// Reserve incoming text when checking the installed history.
+    BeforeInput(i64),
     Skip,
 }
 
@@ -223,11 +225,6 @@ async fn run_remote_compact_task_inner(
         sess.emit_turn_item_started(turn_context, progress.item())
             .await;
     }
-    let candidate = if candidate.is_none() && fallback == CompactionFallback::Foreground {
-        crate::session::async_compaction::wait_for_pending(sess, step_context, &mut progress).await
-    } else {
-        candidate
-    };
     // Box the combined request/install future to keep it off the turn stack.
     let result = Box::pin(run_compaction(
         sess,
