@@ -8,6 +8,7 @@ use crate::app_server_session::AppServerSession;
 use crate::app_server_session::AppServerStartedThread;
 use crate::app_server_session::ForkPermissionMode;
 use crate::app_server_session::ResumeModelSettings;
+use crate::app_server_session::ResumeWindow;
 use crate::legacy_core::config::Config;
 use crate::local_settings::LocalSettings;
 use crate::resume_picker::SessionTarget;
@@ -32,7 +33,7 @@ impl SessionStartAction {
         }
     }
 
-    async fn start(
+    pub(crate) async fn start(
         self,
         app_server: &mut AppServerSession,
         config: &Config,
@@ -42,13 +43,22 @@ impl SessionStartAction {
         target.ensure_backend(app_server.backend_id())?;
         match self {
             Self::Resume(settings, permissions) => {
+                // Merge-safety anchor: only a newly launched private server has no live-only items to preserve.
+                let window = AppServerSession::resume_window(local_settings).map(|window| {
+                    if app_server.is_instance_child() {
+                        ResumeWindow::FreshInstance
+                    } else {
+                        window
+                    }
+                });
                 app_server
-                    .resume_thread_with_permission_overrides(
+                    .resume_thread_with_window(
                         local_settings,
                         config.clone(),
                         target.thread_id,
                         settings,
                         permissions,
+                        window,
                     )
                     .await
             }

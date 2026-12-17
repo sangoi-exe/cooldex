@@ -144,20 +144,11 @@ impl ThreadHistoryPagination {
     }
 }
 
-// Merge-safety anchor: A resolved history window always comes with a full initial page.
+// Merge-safety anchor: fixed seeds must match the requested view; only Full includes live items.
 pub(super) struct WindowedHistorySeed {
     pub(super) window: ThreadHistoryWindow,
+    pub(super) items_view: TurnItemsView,
     pub(super) initial_turns_page: TurnsPage,
-}
-
-fn require_full_turn_items(turns: &[Turn]) -> Result<()> {
-    if turns
-        .iter()
-        .any(|turn| turn.items_view != TurnItemsView::Full)
-    {
-        color_eyre::eyre::bail!("windowed history page omitted full turn items");
-    }
-    Ok(())
 }
 
 impl AppServerSession {
@@ -447,29 +438,37 @@ impl AppServerSession {
     ) -> Result<()> {
         let thread_id = ThreadId::from_string(&thread.id)
             .wrap_err("invalid thread id in bounded history response")?;
-        let (page, history_window) = if let Some(seed) = seed {
+        let (page, history_window, next_item_cursor) = if let Some(seed) = seed {
             let page = seed.initial_turns_page;
-            require_full_turn_items(&page.data)?;
-            (page, Some(seed.window))
+            if page
+                .data
+                .iter()
+                .any(|turn| turn.items_view != seed.items_view)
+            {
+                color_eyre::eyre::bail!("windowed history page changed the requested items view");
+            }
+            // A header-only seed still needs item pages even when it covers every turn.
+            let next_item_cursor =
+                if seed.items_view == TurnItemsView::Full && page.next_cursor.is_none() {
+                    None
+                } else {
+                    item_cursor.clone()
+                };
+            (page, Some(seed.window), next_item_cursor)
         } else {
             (
                 self.thread_turns_page(thread_id, turn_cursor, INITIAL_HISTORY_TURN_LIMIT)
                     .await?
                     .into(),
                 None,
+                item_cursor.clone(),
             )
         };
         let windowed = history_window.is_some();
-        let attachment_item_cursor = item_cursor.clone();
-        let next_item_cursor = if windowed && page.next_cursor.is_none() {
-            None
-        } else {
-            item_cursor
-        };
         thread.turns = page.data.into_iter().rev().collect();
         let mut state = ThreadHistoryPagination {
             history_window,
-            attachment_item_cursor,
+            attachment_item_cursor: item_cursor,
             next_turn_cursor: page.next_cursor,
             next_item_cursor,
             ..ThreadHistoryPagination::default()

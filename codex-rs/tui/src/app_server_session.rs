@@ -31,6 +31,7 @@ pub(crate) use history::HistoryHydrationScope;
 pub(crate) use history::INITIAL_HISTORY_TURN_LIMIT;
 pub(crate) use history::ThreadHistoryPagination;
 pub(crate) use history::thread_items_page_params;
+pub(crate) use rollout_history::ResumeWindow;
 pub(crate) use startup_launch::SandboxLaunchChoices;
 pub(crate) use startup_launch::StartupLaunchChoices;
 

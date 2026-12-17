@@ -171,6 +171,28 @@ pub(in crate::agent) async fn inherited_dynamic_tools(
     }
 }
 
+async fn read_v2_restore_data(
+    state: &ThreadManagerState,
+    config: &Config,
+    thread_id: ThreadId,
+) -> Result<
+    (
+        codex_thread_store::StoredThread,
+        Option<AgentIdentitySnapshot>,
+    ),
+    V2AgentMetadataRestoreError,
+> {
+    let stored_thread = state
+        .read_stored_thread(ReadThreadParams {
+            thread_id,
+            include_archived: true,
+            include_history: false,
+        })
+        .await?;
+    let identity_snapshot = restore_v2_identity_snapshot(state, config, &stored_thread).await?;
+    Ok((stored_thread, identity_snapshot))
+}
+
 // Merge-safety anchor: cold V2 restoration reads developer instructions from the persisted birth
 // snapshot and fails closed for historical snapshots that lack that required field.
 async fn restore_v2_identity_snapshot(
@@ -178,22 +200,32 @@ async fn restore_v2_identity_snapshot(
     config: &Config,
     stored_thread: &codex_thread_store::StoredThread,
 ) -> Result<Option<AgentIdentitySnapshot>, V2AgentMetadataRestoreError> {
-    let model_context = load_agent_model_context(state, stored_thread.thread_id).await?;
-    let initial_history = InitialHistory::Resumed(ResumedHistory {
-        conversation_id: stored_thread.thread_id,
-        history: Arc::new(model_context.items.clone()),
-        history_revision: model_context.revision,
-        rollout_path: stored_thread.rollout_path.clone(),
-    });
-    if initial_history.get_multi_agent_version() != Some(MultiAgentVersion::V2) {
-        return Ok(None);
-    }
-    let agent_usage_hint_binding = initial_history
-        .get_resumed_agent_usage_hint_binding()
-        .flatten()
-        .ok_or(V2AgentMetadataRestoreError::MissingAgentUsageHintBinding {
+    let (agent_usage_hint_binding, base_instructions, session_source) = {
+        let model_context = load_agent_model_context(state, stored_thread.thread_id).await?;
+        let initial_history = InitialHistory::Resumed(ResumedHistory {
+            conversation_id: stored_thread.thread_id,
+            history: Arc::new(model_context.items),
+            history_revision: model_context.revision,
+            rollout_path: stored_thread.rollout_path.clone(),
+        });
+        if initial_history.get_multi_agent_version() != Some(MultiAgentVersion::V2) {
+            return Ok(None);
+        }
+        (
+            initial_history
+                .get_resumed_agent_usage_hint_binding()
+                .flatten(),
+            initial_history.get_base_instructions(),
+            initial_history
+                .get_resumed_session_sources()
+                .map(|(source, _)| source),
+        )
+    };
+    let agent_usage_hint_binding = agent_usage_hint_binding.ok_or(
+        V2AgentMetadataRestoreError::MissingAgentUsageHintBinding {
             thread_id: stored_thread.thread_id,
-        })?;
+        },
+    )?;
     validate_usage_hint_binding(
         &agent_usage_hint_binding,
         "persisted agent_usage_hint_binding",
@@ -220,8 +252,7 @@ async fn restore_v2_identity_snapshot(
                 CodexErr::InvalidRequest(format!("Model provider `{model_provider_id}` not found"))
             })?
     };
-    let base_instructions = initial_history
-        .get_base_instructions()
+    let base_instructions = base_instructions
         .ok_or_else(|| {
             CodexErr::InvalidRequest(format!(
                 "agent {} is missing persisted base instructions required to restore its identity snapshot",
@@ -271,10 +302,8 @@ async fn restore_v2_identity_snapshot(
             thread_id: stored_thread.thread_id,
             field: "model_auto_compact_token_limit_scope",
         })?;
-    let session_source = initial_history
-        .get_resumed_session_sources()
-        .map(|(session_source, _)| session_source)
-        .ok_or(V2AgentMetadataRestoreError::MissingSessionSource {
+    let session_source =
+        session_source.ok_or(V2AgentMetadataRestoreError::MissingSessionSource {
             thread_id: stored_thread.thread_id,
         })?;
 
@@ -342,35 +371,28 @@ impl LocalAgentControl {
             }
         };
 
-        // Overlap metadata reads, but reserve paths and nicknames in graph order.
-        let mut stored_threads = stream::iter(
+        // Merge-safety anchor: poll identity reads alongside sibling metadata reads that can hold the same pool's connections. Only publish in graph order.
+        let mut prepared_children = stream::iter(
             descendant_ids
                 .into_iter()
                 .filter(|thread_id| registry.agent_metadata_for_thread(*thread_id).is_none())
                 .map(|thread_id| {
                     let state = &state;
                     async move {
-                        let stored_thread = state
-                            .read_stored_thread(ReadThreadParams {
-                                thread_id,
-                                include_archived: true,
-                                include_history: false,
-                            })
-                            .await;
-                        (thread_id, stored_thread)
+                        (
+                            thread_id,
+                            read_v2_restore_data(state, config, thread_id).await,
+                        )
                     }
                 }),
         )
         .buffered(/*n*/ 8);
 
-        while let Some((thread_id, stored_thread)) = stored_threads.next().await {
+        while let Some((thread_id, prepared)) = prepared_children.next().await {
             if registry.agent_metadata_for_thread(thread_id).is_some() {
                 continue;
             }
-            let restore_result = async {
-                let stored_thread = stored_thread?;
-                let identity_snapshot =
-                    restore_v2_identity_snapshot(&state, config, &stored_thread).await?;
+            let restore_result = prepared.and_then(|(stored_thread, identity_snapshot)| {
                 let stored_agent_path = stored_thread
                     .agent_path
                     .as_deref()
@@ -393,9 +415,8 @@ impl LocalAgentControl {
                 )?;
                 metadata.agent_id = Some(thread_id);
                 reservation.commit_with_identity_snapshot(metadata, identity_snapshot);
-                Ok::<(), V2AgentMetadataRestoreError>(())
-            }
-            .await;
+                Ok(())
+            });
             match restore_result {
                 Ok(()) => {}
                 Err(V2AgentMetadataRestoreError::MissingThreadSettingsSnapshot { thread_id }) => {

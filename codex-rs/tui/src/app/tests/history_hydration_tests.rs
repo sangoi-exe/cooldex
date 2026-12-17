@@ -5,6 +5,7 @@ use super::session_lifecycle_requests::recorded_params;
 use super::session_lifecycle_requests::start_recording_app_server;
 use super::*;
 use crate::app_server_session::HistoryHydrationScope;
+use crate::app_server_session::ResumeWindow;
 use crate::legacy_core::config::TerminalResizeReflowMaxRows;
 use crate::session_start::SessionStartAction;
 use crate::session_start::SessionStartConfig;
@@ -13,10 +14,13 @@ use crate::session_start::complete_session_start;
 use app_test_support::create_fake_rollout;
 use app_test_support::rollout_path;
 use codex_app_server_protocol::ClientRequest;
+use codex_app_server_protocol::SortDirection;
 use codex_app_server_protocol::ThreadItemsListResponse;
 use codex_app_server_protocol::ThreadReadParams;
+use codex_app_server_protocol::ThreadResumeHistoryWindow;
 use codex_app_server_protocol::ThreadResumeParams;
 use codex_app_server_protocol::ThreadResumeResponse;
+use codex_app_server_protocol::TurnItemsView;
 use codex_protocol::items::FunctionCallOutputItem;
 use codex_protocol::items::TurnItem;
 use codex_protocol::items::UserMessageItem;
@@ -29,6 +33,103 @@ use pretty_assertions::assert_eq;
 use pretty_assertions::assert_ne;
 use serde_json::json;
 use tokio::net::TcpListener;
+
+#[tokio::test]
+async fn fresh_instance_pages_fixed_items_even_without_an_older_turn() -> Result<()> {
+    let (mut app, _, _) = make_test_app_with_channels().await;
+    app.local_settings.tui.resume_from_last_compaction = true;
+    app.local_settings.tui.terminal_resize_reflow_max_rows = Some(1_000);
+    let id = ThreadId::new();
+    let cwd = app.config.cwd.clone();
+    let fixed = json!({"checkpoint": null, "excludedItems": []});
+    let mut header = test_turn("only", TurnStatus::Completed, Vec::new());
+    header.items_view = TurnItemsView::NotLoaded;
+    let thread = json!({
+        "id": id, "sessionId": id, "preview": "", "ephemeral": false,
+        "historyMode": "paginated", "modelProvider": "test-provider",
+        "createdAt": 1, "updatedAt": 2, "status": {"type": "idle"},
+        "cwd": cwd, "cliVersion": "0.0.0", "source": "cli", "turns": []
+    });
+    let listener = TcpListener::bind("127.0.0.1:0").await?;
+    let endpoint = crate::resolve_remote_addr(&format!("ws://{}", listener.local_addr()?))?;
+    let server = tokio::spawn(async move {
+        let (stream, _) = listener.accept().await?;
+        let mut pages = [("tip", "new", Some("older")), ("older", "old", None)].into_iter();
+        serve_reconnect_requests(tokio_tungstenite::accept_async(stream).await?, |request| {
+            let params = request.params.unwrap_or_default();
+            let result = match request.method.as_str() {
+                "thread/read" => {
+                    assert_ne!(params["includeTurns"], true);
+                    json!({"thread": thread})
+                }
+                "thread/resume" => {
+                    let params: ThreadResumeParams = serde_json::from_value(params).unwrap();
+                    assert!(params.exclude_turns);
+                    assert_eq!(params.history_window, Some(ThreadResumeHistoryWindow::LatestCompaction));
+                    let page = params.initial_turns_page.expect("fixed initial page");
+                    assert_eq!(page.limit, Some(5));
+                    assert_eq!(page.sort_direction, Some(SortDirection::Desc));
+                    assert_eq!(page.items_view, Some(TurnItemsView::NotLoaded));
+                    json!({
+                        "thread": thread, "model": "gpt-test", "modelProvider": "test-provider", "cwd": cwd,
+                        "approvalPolicy": "never", "approvalsReviewer": "user",
+                        "sandbox": {"type": "dangerFullAccess"}, "reasoningEffort": null,
+                        "historyWindow": fixed, "itemsBackwardsCursor": "tip",
+                        "initialTurnsPage": {"data": [header], "nextCursor": null, "backwardsCursor": null}
+                    })
+                }
+                "thread/items/list" => {
+                    let (cursor, item_id, next) = pages.next().expect("only two bounded pages");
+                    assert_eq!(params["historyWindow"], fixed);
+                    assert_eq!(params["cursor"], cursor);
+                    assert_eq!(params["sortDirection"], "desc");
+                    assert!(matches!(params["limit"].as_u64(), Some(1..=100)));
+                    let item = ThreadItem::untimed(ThreadItemPayload::UserMessage {
+                        id: item_id.into(),
+                        client_id: None,
+                        content: vec![UserInput::Text {
+                            text: item_id.into(),
+                            text_elements: Vec::new(),
+                        }],
+                    });
+                    json!({"data": [{"turnId": "only", "item": item, "startedAtMs": null, "completedAtMs": null}],
+                        "nextCursor": next, "backwardsCursor": null})
+                }
+                method => panic!("unexpected history request: {method}"),
+            };
+            std::future::ready(Some(json!({"result": result})))
+        }).await
+    });
+    let mut session = AppServerSession::new(
+        crate::backend_id::BackendId::new(),
+        crate::connect_remote_app_server(endpoint).await?,
+        crate::app_server_session::ThreadParamsMode::Remote,
+    );
+    let started = session
+        .resume_thread_with_window(
+            &app.local_settings,
+            app.config.clone(),
+            id,
+            crate::app_server_session::ResumeModelSettings::PreserveExistingThread,
+            crate::resume_permissions::ResumePermissions::default(),
+            Some(ResumeWindow::FreshInstance),
+        )
+        .await?;
+    assert_eq!(started.turns.len(), 1);
+    assert_eq!(started.turns[0].id, "only");
+    assert_eq!(
+        started.turns[0]
+            .items
+            .iter()
+            .map(ThreadItem::id)
+            .collect::<Vec<_>>(),
+        vec!["old", "new"]
+    );
+    assert!(!session.has_older_history(id));
+    session.shutdown().await?;
+    server.await??;
+    Ok(())
+}
 
 #[tokio::test]
 async fn windowed_resume_reuses_full_seed_and_keeps_fixed_context_on_pages() -> Result<()> {

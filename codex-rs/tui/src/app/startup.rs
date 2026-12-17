@@ -698,19 +698,18 @@ impl App {
                     &config,
                     &harness_overrides,
                 );
+                // Merge-safety anchor: the first attempt and archived retry share the startup history policy.
+                let action = SessionStartAction::Resume(
+                    model_settings,
+                    crate::resume_permissions::ResumePermissions::from_overrides(
+                        &config,
+                        &harness_overrides,
+                    ),
+                );
                 let resumed = match startup_draft
                     .run_until(
                         tui,
-                        app_server.resume_thread_with_permission_overrides(
-                            &local_settings,
-                            config.clone(),
-                            target_session.thread_id,
-                            model_settings,
-                            crate::resume_permissions::ResumePermissions::from_overrides(
-                                &config,
-                                &harness_overrides,
-                            ),
-                        ),
+                        action.start(&mut app_server, &config, &local_settings, &target_session),
                     )
                     .await
                 {
@@ -761,13 +760,6 @@ impl App {
                         }
                     }
                 } else {
-                    let action = SessionStartAction::Resume(
-                        model_settings,
-                        crate::resume_permissions::ResumePermissions::from_overrides(
-                            &config,
-                            &harness_overrides,
-                        ),
-                    );
                     let resumed = complete_session_start(
                         &mut app_server,
                         SessionStartConfig {

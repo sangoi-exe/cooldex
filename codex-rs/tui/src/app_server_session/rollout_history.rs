@@ -29,6 +29,11 @@ use color_eyre::eyre::Result;
 // Bound recovery to recent messages when item paging is unavailable.
 const READ_ONLY_HISTORY_TURN_LIMIT: u32 = 100;
 
+pub(crate) enum ResumeWindow {
+    FreshInstance,
+    Full(ThreadResumeHistoryWindow),
+}
+
 impl AppServerSession {
     /// Read a conflicting thread without taking its writer lease. This is a snapshot, not an
     /// attachment: the caller must not route turns through this session.
@@ -122,19 +127,18 @@ impl AppServerSession {
     // Merge-safety anchor: deliberate resume resolves latest; automatic reattachment reuses the prior fixed window.
     pub(crate) fn resume_window(
         local_settings: &crate::local_settings::LocalSettings,
-    ) -> Option<ThreadResumeHistoryWindow> {
+    ) -> Option<ResumeWindow> {
         local_settings
             .tui
             .resume_from_last_compaction
-            .then_some(ThreadResumeHistoryWindow::LatestCompaction)
+            .then_some(ResumeWindow::Full(
+                ThreadResumeHistoryWindow::LatestCompaction,
+            ))
     }
 
-    pub(crate) fn reattachment_window(
-        &self,
-        thread_id: ThreadId,
-    ) -> Option<ThreadResumeHistoryWindow> {
+    pub(crate) fn reattachment_window(&self, thread_id: ThreadId) -> Option<ResumeWindow> {
         self.thread_history_window(thread_id)
-            .map(|window| ThreadResumeHistoryWindow::Resolved { window })
+            .map(|window| ResumeWindow::Full(ThreadResumeHistoryWindow::Resolved { window }))
     }
 
     #[cfg(test)]
@@ -212,7 +216,9 @@ impl AppServerSession {
             thread_id,
             ResumeModelSettings::PreserveExistingThread,
             crate::resume_permissions::ResumePermissions::default(),
-            Some(ThreadResumeHistoryWindow::LatestCompaction),
+            Some(ResumeWindow::Full(
+                ThreadResumeHistoryWindow::LatestCompaction,
+            )),
         )
         .await
         .map(Some)
@@ -225,7 +231,7 @@ impl AppServerSession {
         thread_id: ThreadId,
         model_settings: ResumeModelSettings,
         permission_overrides: crate::resume_permissions::ResumePermissions,
-        history_window: Option<ThreadResumeHistoryWindow>,
+        history_window: Option<ResumeWindow>,
     ) -> Result<AppServerStartedThread> {
         if self.thread_params_mode().settings_owner() == ThreadSettingsOwner::Client {
             self.thread_tool_transport().validate_config(&config)?;
@@ -246,7 +252,6 @@ impl AppServerSession {
             model_settings,
             permission_overrides,
         );
-        params.history_window = history_window.clone();
         if self.thread_params_mode().settings_owner() == ThreadSettingsOwner::Client
             && model_settings == ResumeModelSettings::OverrideFromCurrentConfig
         {
@@ -261,11 +266,19 @@ impl AppServerSession {
         let _ = Box::pin(self.thread_read(thread_id, /*include_turns*/ false)).await;
         // Merge-safety anchor: request bounded history without negotiating a full-history downgrade.
         params.exclude_turns = true;
-        if history_window.is_some() {
+        let seed_request = history_window.map(|window| match window {
+            ResumeWindow::FreshInstance => (
+                ThreadResumeHistoryWindow::LatestCompaction,
+                TurnItemsView::NotLoaded,
+            ),
+            ResumeWindow::Full(request) => (request, TurnItemsView::Full),
+        });
+        if let Some((requested, items_view)) = &seed_request {
+            params.history_window = Some(requested.clone());
             params.initial_turns_page = Some(ThreadResumeInitialTurnsPageParams {
                 limit: Some(INITIAL_HISTORY_TURN_LIMIT),
                 sort_direction: Some(SortDirection::Desc),
-                items_view: Some(TurnItemsView::Full),
+                items_view: Some(*items_view),
             });
         }
         let request_id = self.next_request_id();
@@ -276,7 +289,7 @@ impl AppServerSession {
             .map_err(|err| {
                 bootstrap_request_error("thread/resume failed during TUI bootstrap", err)
             })?;
-        let seed = if let Some(requested) = history_window {
+        let seed = if let Some((requested, items_view)) = seed_request {
             let window = response.history_window.clone().ok_or_else(|| {
                 color_eyre::eyre::eyre!("thread/resume omitted the requested history window")
             })?;
@@ -290,6 +303,7 @@ impl AppServerSession {
             })?;
             Some(WindowedHistorySeed {
                 window,
+                items_view,
                 initial_turns_page,
             })
         } else {

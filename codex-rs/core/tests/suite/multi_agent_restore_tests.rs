@@ -15,6 +15,7 @@ use codex_protocol::ThreadId;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::ResponseItem;
 use codex_protocol::protocol::EventMsg;
+use codex_protocol::protocol::ThreadSettingsSnapshot;
 use codex_thread_store::AppendThreadItemsParams;
 use codex_thread_store::AppendThreadItemsResult;
 use codex_thread_store::ArchiveThreadParams;
@@ -58,6 +59,7 @@ struct GatedChildMetadataStore {
     gates: Mutex<HashMap<ThreadId, oneshot::Receiver<()>>>,
     failed_child: ThreadId,
     edited_child: ThreadId,
+    settings_gate: Mutex<Option<(oneshot::Sender<()>, oneshot::Receiver<()>)>>,
     started: mpsc::UnboundedSender<ThreadId>,
     completed: mpsc::UnboundedSender<ThreadId>,
 }
@@ -90,6 +92,24 @@ impl ThreadStore for GatedChildMetadataStore {
         fn archive_thread(params: ArchiveThreadParams) -> ();
         fn unarchive_thread(params: ArchiveThreadParams) -> StoredThread;
         fn delete_thread(params: DeleteThreadParams) -> ();
+    }
+
+    fn load_latest_thread_settings_snapshot(
+        &self,
+        params: LoadThreadHistoryParams,
+    ) -> ThreadStoreFuture<'_, Option<ThreadSettingsSnapshot>> {
+        Box::pin(async move {
+            if params.thread_id == self.edited_child {
+                let gate = self.settings_gate.lock().expect("settings gate").take();
+                if let Some((started, release)) = gate {
+                    started.send(()).expect("settings started receiver");
+                    release.await.expect("release settings read");
+                }
+            }
+            self.inner
+                .load_latest_thread_settings_snapshot(params)
+                .await
+        })
     }
 
     fn resume_thread(
@@ -242,6 +262,8 @@ async fn cold_root_resume_overlaps_child_reads_and_applies_identities_in_graph_o
     let (first_release, first_gate) = oneshot::channel();
     let (failed_release, failed_gate) = oneshot::channel();
     let (last_release, last_gate) = oneshot::channel();
+    let (settings_started_tx, settings_started) = oneshot::channel();
+    let (settings_release, settings_gate) = oneshot::channel();
     let store = Arc::new(GatedChildMetadataStore {
         inner: Arc::clone(&initial.thread_store),
         gates: Mutex::new(HashMap::from([
@@ -251,6 +273,7 @@ async fn cold_root_resume_overlaps_child_reads_and_applies_identities_in_graph_o
         ])),
         failed_child: failed,
         edited_child: first,
+        settings_gate: Mutex::new(Some((settings_started_tx, settings_gate))),
         started: started_tx,
         completed: completed_tx,
     });
@@ -278,14 +301,22 @@ async fn cold_root_resume_overlaps_child_reads_and_applies_identities_in_graph_o
 
             last_release.send(()).expect("release last child");
             assert_eq!(completed.recv().await, Some(last));
-            failed_release.send(()).expect("release failed child");
-            assert_eq!(completed.recv().await, Some(failed));
             first_release.send(()).expect("release first child");
             assert_eq!(completed.recv().await, Some(first));
+
+            // Merge-safety anchor: a sibling must still be polled while the first child's identity read waits for it.
+            settings_started
+                .await
+                .context("first child settings read")?;
+            failed_release.send(()).expect("release failed child");
+            assert_eq!(completed.recv().await, Some(failed));
+            settings_release
+                .send(())
+                .expect("release first child settings");
             Ok::<(), anyhow::Error>(())
         })
         .await
-        .context("child metadata reads should overlap")?
+        .context("child metadata and identity reads should overlap")?
     })?;
 
     assert_eq!(resumed.thread_manager.list_thread_ids().await, vec![root]);
