@@ -28,6 +28,10 @@ use codex_protocol::user_input::UserInput as CoreUserInput;
 use codex_state::SqliteConfig;
 use pretty_assertions::assert_eq;
 
+// Merge-safety anchor: the initial and older scan limits must not strand a turn's terminal row.
+#[path = "pagination_scan_tests.rs"]
+mod scan_limits;
+
 pub(super) async fn completed_history_app(
     names: &[&str],
 ) -> Result<(Box<App>, tempfile::TempDir, ThreadId)> {

@@ -93,9 +93,16 @@ impl App {
                 store.turns.clone(),
             )
         };
-        let items = app_server
+        let Some(items) = app_server
             .apply_older_history_page(thread_id, cursor, page, &mut turns)
-            .await?;
+            .await?
+        else {
+            // Merge-safety anchor: keep the newly discovered headers, but wait for their owning item page
+            // before inserting any cells or moving the viewport.
+            merge_older_turns(&mut store.lock().await.turns, turns);
+            self.request_older_history_page(app_server, thread_id);
+            return Ok(());
+        };
         let overlap_only = items.is_empty();
         let visibility = if self.config.show_raw_agent_reasoning {
             RawReasoningVisibility::Visible

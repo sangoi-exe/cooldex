@@ -314,7 +314,8 @@ async fn windowed_resume_reuses_full_seed_and_keeps_fixed_context_on_pages() -> 
             result.map_err(color_eyre::eyre::Report::msg)?,
             &mut started.turns,
         )
-        .await?;
+        .await?
+        .expect("the older turn has no unresolved notices");
     assert_eq!(
         items
             .iter()
@@ -901,7 +902,8 @@ async fn history_hydration_metadata_tracks_missing_turns_and_stale_completions_k
         .await?;
     let items = server
         .apply_older_history_page(target.thread_id, &old_cursor, page, &mut thread.turns)
-        .await?;
+        .await?
+        .expect("the page fits the notice scan allowance");
     assert_eq!(
         items
             .iter()

@@ -128,7 +128,23 @@ pub(crate) struct ThreadHistoryPagination {
     turn_scan_frontier: Option<String>,
     seen_turn_cursors: HashSet<String>,
     seen_item_cursors: HashSet<String>,
+    // Empty neighbors confirmed for a page not yet ready to display.
+    pending_empty_turns: HashSet<String>,
     loading_older: bool,
+}
+
+impl ThreadHistoryPagination {
+    fn publish_empty_turns(&mut self, turns: &mut [Turn]) {
+        for turn in turns {
+            if turn.items_view == TurnItemsView::NotLoaded
+                && turn.status != TurnStatus::InProgress
+                && (self.next_item_cursor.is_none() || self.pending_empty_turns.contains(&turn.id))
+            {
+                turn.items_view = TurnItemsView::Summary;
+            }
+        }
+        self.pending_empty_turns.clear();
+    }
 }
 
 #[cfg(test)]
@@ -221,30 +237,34 @@ impl AppServerSession {
         }
     }
 
+    /// None defers the whole page at the same cursor until its notices are ready.
     pub(crate) async fn apply_older_history_page(
         &mut self,
         thread_id: ThreadId,
         cursor: &str,
         page: ThreadItemsListResponse,
         turns: &mut Vec<Turn>,
-    ) -> Result<Vec<(String, ThreadItemPayload)>> {
+    ) -> Result<Option<Vec<(String, ThreadItemPayload)>>> {
         if !self.is_older_history_page_pending(thread_id, cursor) {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         }
         let Some(mut state) = self.history_pagination.get(&thread_id).cloned() else {
-            return Ok(Vec::new());
+            return Ok(Some(Vec::new()));
         };
+        let mut gap_scans = 0;
         let items = self
-            .merge_thread_item_page(thread_id, page, &mut state, turns)
+            .merge_thread_item_page(
+                thread_id,
+                page,
+                &mut state,
+                turns,
+                Some(HISTORY_ITEM_PAGE_LIMIT as usize),
+                &mut gap_scans,
+            )
             .await?;
-        self.resolve_terminal_gaps(
-            thread_id,
-            turns,
-            &state,
-            Some(&items),
-            HISTORY_ITEM_PAGE_LIMIT as usize,
-        )
-        .await?;
+        if state.next_item_cursor.is_none() {
+            state.publish_empty_turns(turns);
+        }
         state.loading_older = false;
         self.history_pagination.insert(thread_id, state);
         Ok(items)
@@ -280,61 +300,64 @@ impl AppServerSession {
         .await
     }
 
-    // Merge-safety anchor: a late item can cross turn boundaries. An empty header
-    // after a loaded turn can still have items below the remaining page cursor.
-    async fn resolve_terminal_gaps(
+    // Merge-safety anchor: a late item can cross turn boundaries. Resolve each gap
+    // before releasing its preceding item, the only place its notice can be inserted.
+    async fn terminal_gaps_ready(
         &mut self,
         thread_id: ThreadId,
-        turns: &mut [Turn],
-        state: &ThreadHistoryPagination,
-        added_items: Option<&[(String, ThreadItemPayload)]>,
-        mut remaining_scans: usize,
-    ) -> Result<()> {
-        let page = added_items.map(|items| {
-            items
-                .iter()
-                .map(|(id, item)| (id.as_str(), item.id()))
-                .collect::<HashSet<_>>()
-        });
-        let mut reached = state.next_item_cursor.is_none();
+        turns: &[Turn],
+        state: &mut ThreadHistoryPagination,
+        page: &ThreadItemsListResponse,
+        scan_limit: Option<usize>,
+        scans: &mut usize,
+    ) -> Result<bool> {
+        // Complete reads reach the end without probes. An exhausted cursor proves emptiness.
+        let (Some(limit), Some(cursor)) = (scan_limit, &page.next_cursor) else {
+            return Ok(true);
+        };
+        let incoming = page
+            .data
+            .iter()
+            .map(|entry| entry.turn_id.as_str())
+            .collect::<HashSet<_>>();
+        let mut reached = false;
         for turn in turns {
-            if let Some(last) = turn.items.last() {
-                // Only a newly reached boundary can introduce another empty group.
-                reached = page
-                    .as_ref()
-                    .is_none_or(|page| page.contains(&(turn.id.as_str(), last.id())));
+            if !turn.items.is_empty() {
+                reached = false;
+                continue;
+            }
+            if incoming.contains(turn.id.as_str()) {
+                // The first item reached in descending order is the turn's last item.
+                reached = true;
                 continue;
             }
             if !reached
                 || turn.status == TurnStatus::InProgress
                 || turn.items_view != TurnItemsView::NotLoaded
+                || state.pending_empty_turns.contains(&turn.id)
             {
                 continue;
             }
-            if let Some(cursor) = &state.next_item_cursor {
-                if remaining_scans == 0 {
-                    break;
-                }
-                // Check only the unseen suffix. Neither the attachment nor the paging
-                // cursor moves until the ordinary page is consumed.
-                let page = self
-                    .thread_items_page_in_window(
-                        thread_id,
-                        Some(&turn.id),
-                        Some(cursor.clone()),
-                        1,
-                        state.history_window.clone(),
-                    )
-                    .await?;
-                remaining_scans -= 1;
-                if !page.data.is_empty() {
-                    reached = false;
-                    continue;
-                }
+            if *scans >= limit {
+                return Ok(false);
             }
-            turn.items_view = TurnItemsView::Summary;
+            let unseen = self
+                .thread_items_page_in_window(
+                    thread_id,
+                    Some(&turn.id),
+                    Some(cursor.clone()),
+                    1,
+                    state.history_window.clone(),
+                )
+                .await?;
+            *scans += 1;
+            if unseen.data.is_empty() {
+                state.pending_empty_turns.insert(turn.id.clone());
+            } else {
+                reached = false;
+            }
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn thread_items_page_ordered(
@@ -391,26 +414,20 @@ impl AppServerSession {
             .wrap_err("failed to load a bounded thread history page")
     }
 
-    async fn merge_thread_item_page(
+    async fn load_page_turns(
         &mut self,
         thread_id: ThreadId,
-        page: ThreadItemsListResponse,
+        page: &ThreadItemsListResponse,
         state: &mut ThreadHistoryPagination,
         turns: &mut Vec<Turn>,
-    ) -> Result<Vec<(String, ThreadItemPayload)>> {
-        state.next_item_cursor = advancing_cursor(
-            state.next_item_cursor.as_deref(),
-            page.next_cursor,
-            &mut state.seen_item_cursors,
-        );
+    ) -> Result<()> {
         let mut missing_turn_ids = page
             .data
             .iter()
             .filter(|entry| !turns.iter().any(|turn| turn.id == entry.turn_id))
             .map(|entry| entry.turn_id.clone())
             .collect::<HashSet<_>>();
-        let mut items = Vec::new();
-        for entry in page.data {
+        for entry in &page.data {
             while !turns.iter().any(|turn| turn.id == entry.turn_id) {
                 let Some(cursor) = state.next_turn_cursor.take() else {
                     break;
@@ -454,6 +471,33 @@ impl AppServerSession {
                     turns.splice(0..0, page.data.into_iter().rev());
                 }
             }
+        }
+        Ok(())
+    }
+
+    async fn merge_thread_item_page(
+        &mut self,
+        thread_id: ThreadId,
+        page: ThreadItemsListResponse,
+        state: &mut ThreadHistoryPagination,
+        turns: &mut Vec<Turn>,
+        scan_limit: Option<usize>,
+        scans: &mut usize,
+    ) -> Result<Option<Vec<(String, ThreadItemPayload)>>> {
+        self.load_page_turns(thread_id, &page, state, turns).await?;
+        if !self
+            .terminal_gaps_ready(thread_id, turns, state, &page, scan_limit, scans)
+            .await?
+        {
+            return Ok(None);
+        }
+        state.next_item_cursor = advancing_cursor(
+            state.next_item_cursor.as_deref(),
+            page.next_cursor,
+            &mut state.seen_item_cursors,
+        );
+        let mut items = Vec::new();
+        for entry in page.data {
             if let Some(turn) = turns.iter_mut().find(|turn| turn.id == entry.turn_id)
                 && !turn.items.iter().any(|item| item.id() == entry.item.id())
             {
@@ -462,8 +506,11 @@ impl AppServerSession {
                 turn.items_view = TurnItemsView::Summary;
             }
         }
+        if state.next_item_cursor.is_some() && !state.pending_empty_turns.is_empty() {
+            state.publish_empty_turns(turns);
+        }
         items.reverse();
-        Ok(items)
+        Ok(Some(items))
     }
 
     /// Hydrates paginated threads through bounded turn and item pages.
@@ -589,9 +636,26 @@ impl AppServerSession {
                     })?);
             }
             scanned_items = scanned_items.saturating_add(page.data.len());
-            let items = self
-                .merge_thread_item_page(thread_id, page, &mut state, &mut thread.turns)
-                .await?;
+            let Some(items) = self
+                .merge_thread_item_page(
+                    thread_id,
+                    page,
+                    &mut state,
+                    &mut thread.turns,
+                    budget.items,
+                    &mut scanned_items,
+                )
+                .await?
+            else {
+                // A first unwindowed read starts without a cursor. Its inclusive
+                // attachment tip lets older paging repeat this exact boundary.
+                if state.next_item_cursor.is_none() {
+                    state
+                        .next_item_cursor
+                        .clone_from(&state.attachment_item_cursor);
+                }
+                break;
+            };
             if state.next_item_cursor.is_none() {
                 break;
             }
@@ -612,11 +676,9 @@ impl AppServerSession {
                 rendered_rows = rendered_rows.saturating_add(items.len());
             }
         }
-        let remaining_scans = budget
-            .items
-            .map_or(usize::MAX, |max| max.saturating_sub(scanned_items));
-        self.resolve_terminal_gaps(thread_id, &mut thread.turns, &state, None, remaining_scans)
-            .await?;
+        if state.next_item_cursor.is_none() {
+            state.publish_empty_turns(&mut thread.turns);
+        }
         if config.is_some() {
             self.history_pagination.insert(thread_id, state);
         }
