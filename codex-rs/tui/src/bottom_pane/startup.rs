@@ -127,12 +127,12 @@ impl BottomPane {
         !self.delayed_approval_requests.is_empty()
     }
 
+    pub(crate) fn composer_paste_deadline(&self) -> Option<Instant> {
+        self.composer.paste_deadline()
+    }
+
     /// Preserve buffered composer input before its owner or input mode changes.
     pub(crate) fn flush_composer_paste_burst(&mut self) {
-        if self.composer.is_in_paste_burst() {
-            self.composer.set_disable_paste_burst(/*disabled*/ true);
-            self.composer
-                .set_disable_paste_burst(self.disable_paste_burst);
-        }
+        self.composer.flush_pending_paste_burst();
     }
 }

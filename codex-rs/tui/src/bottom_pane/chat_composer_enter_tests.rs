@@ -9,7 +9,6 @@ use crossterm::event::KeyModifiers;
 use pretty_assertions::assert_eq;
 
 use super::InputResult;
-use super::PasteBurst;
 use super::tests::new_test_composer;
 use super::tests::snapshot_composer_state_with_width;
 
@@ -36,7 +35,7 @@ fn enter_expires_paste_state_without_a_ui_tick() {
 
                 let result = composer.handle_submission_with_time(
                     /*should_queue*/ false,
-                    now + PasteBurst::recommended_active_flush_delay(),
+                    now + Duration::from_secs(1),
                 );
                 let expected = if parent_owned {
                     InputResult::ParentOwnedInputBlocked

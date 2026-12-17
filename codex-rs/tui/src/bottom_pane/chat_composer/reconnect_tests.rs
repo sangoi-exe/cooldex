@@ -175,6 +175,33 @@ fn unavailable_thread_dispatches_inline_commands_with_configured_submit_key() {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn restricted_input_ends_displayed_paste_without_appending_a_newline() {
+    for mode in [
+        RestrictedInputMode::Disconnected,
+        RestrictedInputMode::UnavailableThread,
+    ] {
+        let (mut composer, _rx) = new_test_composer();
+        for ch in "draft".chars() {
+            composer.handle_key_event(KeyCode::Char(ch).into());
+        }
+        tokio::time::advance(PasteBurst::recommended_active_flush_delay()).await;
+        assert!(composer.flush_paste_burst_if_due());
+        assert_eq!(
+            composer.handle_restricted_key(KeyCode::Enter.into(), mode),
+            InputResult::None
+        );
+        composer.set_disable_paste_burst(/*disabled*/ false);
+        assert_eq!(
+            composer.handle_key_event(KeyCode::Enter.into()).0,
+            InputResult::Submitted {
+                text: "draft".into(),
+                text_elements: Vec::new(),
+            }
+        );
+    }
+}
+
 #[test]
 fn restricted_input_preserves_blocked_drafts_and_attachments() {
     for mode in [

@@ -3,7 +3,7 @@
 //! including blank lines, but not after a single trailing newline. This happens before large pastes
 //! are collapsed, so their expanded text retains the quoting. Two unquoted newlines after the
 //! inserted text or placeholder leave the cursor in the next Markdown block, including in embedded
-//! answer fields.
+//! answer fields. A fragment consisting only of newlines and tabs stays literal.
 //! Provisional startup input, search queries, and shell input remain literal.
 //! Paste classification and insertion share one textarea edit target.
 
@@ -90,7 +90,16 @@ impl ChatComposer {
     pub(crate) fn flush_pending_paste_burst(&mut self) {
         if let Some(pasted) = self.draft.paste_burst.flush_before_modified_input() {
             self.apply_paste(pasted);
+        } else {
+            self.draft.paste_burst.clear_after_explicit_paste();
         }
+    }
+
+    pub(in crate::bottom_pane) fn paste_deadline(&self) -> Option<Instant> {
+        if self.draft.disable_paste_burst {
+            return None;
+        }
+        self.draft.paste_burst.paste_deadline()
     }
 
     /// Enable or disable paste-burst handling.
@@ -116,14 +125,13 @@ impl ChatComposer {
         self.draft.disable_paste_burst = disabled;
         if disabled && !was_disabled {
             self.flush_pending_paste_burst();
-            self.draft.paste_burst.clear_after_explicit_paste();
         }
     }
 
     /// Applies any due `PasteBurst` flush at time `now`.
     ///
     /// Converts [`PasteBurst::flush_if_due`] results into concrete textarea mutations.
-    /// Buffered keys have already been classified; paste results use [`Self::apply_paste`].
+    /// Displaying a line does not end the window for a trailing pasted newline.
     ///
     /// Callers:
     ///
@@ -133,7 +141,7 @@ impl ChatComposer {
     pub(super) fn handle_paste_burst_flush(&mut self, now: Instant) -> bool {
         match self.draft.paste_burst.flush_if_due(now) {
             FlushResult::Paste(pasted) => {
-                self.apply_paste(pasted);
+                self.insert_paste(pasted);
                 true
             }
             FlushResult::Typed(ch) => {
@@ -142,6 +150,12 @@ impl ChatComposer {
             }
             FlushResult::None => false,
         }
+    }
+
+    /// Explicit paste events and forced flushes end the previous burst.
+    pub(super) fn apply_paste(&mut self, pasted: String) -> bool {
+        self.draft.paste_burst.clear_after_explicit_paste();
+        self.insert_paste(pasted)
     }
 
     /// Integrate pasted text into the composer.
@@ -161,9 +175,7 @@ impl ChatComposer {
     /// - Otherwise, if the paste looks like an image path, attaches the image and inserts a
     ///   trailing space so the user can keep typing naturally.
     /// - Otherwise, inserts the pasted text directly into the textarea.
-    ///
-    /// Composer edits clear paste-burst Enter suppression and sync popups.
-    pub(super) fn apply_paste(&mut self, pasted: String) -> bool {
+    fn insert_paste(&mut self, pasted: String) -> bool {
         let pasted = pasted.replace("\r\n", "\n").replace('\r', "\n");
         let pasted = sanitize_user_text(pasted.into());
         if self.history_search.is_some() {
@@ -184,12 +196,10 @@ impl ChatComposer {
         let is_blockquote = self.config.blockquote_paste_enabled
             && !self.is_bang_shell_command()
             && current_line.starts_with("> ")
-            && pasted.contains('\n');
+            && pasted.contains('\n')
+            && pasted.contains(|ch: char| !matches!(ch, '\n' | '\t'));
         let pasted = if is_blockquote {
-            let pasted = pasted
-                .strip_suffix('\n')
-                .filter(|pasted| !pasted.is_empty())
-                .unwrap_or(pasted.as_ref());
+            let pasted = pasted.strip_suffix('\n').unwrap_or(pasted.as_ref());
             std::borrow::Cow::Owned(pasted.replace('\n', "\n> "))
         } else {
             pasted
@@ -216,7 +226,6 @@ impl ChatComposer {
             let textarea = &mut self.draft.textarea;
             textarea.insert_str_at(textarea.cursor(), "\n\n");
         }
-        self.draft.paste_burst.clear_after_explicit_paste();
         self.reconcile_deleted_elements(elements_before);
         self.sync_popups();
         if started_vim_edit {
@@ -226,39 +235,35 @@ impl ChatComposer {
     }
 
     pub(super) fn handle_paste_tab(&mut self, key: KeyEvent, now: Instant) -> bool {
-        if key.code != KeyCode::Tab
-            || !key.modifiers.is_empty()
-            || self.draft.disable_paste_burst
-            || !self.draft.textarea.allows_paste_burst()
-        {
+        if key.code != KeyCode::Tab || !key.modifiers.is_empty() {
+            return false;
+        }
+        self.handle_paste_burst_flush(now);
+        self.append_recent_paste_separator('\t', now)
+    }
+
+    pub(super) fn append_recent_paste_separator(&mut self, separator: char, now: Instant) -> bool {
+        if self.draft.disable_paste_burst || !self.draft.textarea.allows_paste_burst() {
             return false;
         }
 
-        self.handle_paste_burst_flush(now);
-        if self
-            .draft
-            .paste_burst
-            .append_control_char_if_active('\t', now)
-        {
-            return true;
+        // A newline after a displayed line starts another buffer for indentation.
+        // A standalone Tab after display resumes its usual shortcut instead.
+        let burst = &mut self.draft.paste_burst;
+        if !burst.is_active() {
+            let continues = if separator == '\n' {
+                burst
+                    .paste_deadline()
+                    .is_some_and(|deadline| now <= deadline)
+            } else {
+                burst.recent_plain_char_count(now) > 0
+            };
+            if !continues {
+                return false;
+            }
+            burst.begin_with_retro_grabbed(String::new(), now);
         }
-
-        // Short non-ASCII prefixes are inserted directly, without a held first character.
-        if self
-            .draft
-            .paste_burst
-            .direct_insert_newline_should_insert(now)
-        {
-            self.draft
-                .paste_burst
-                .begin_with_retro_grabbed(String::new(), now);
-            return self
-                .draft
-                .paste_burst
-                .append_control_char_if_active('\t', now);
-        }
-
-        false
+        burst.append_control_char_if_active(separator, now)
     }
 }
 

@@ -1,4 +1,4 @@
-//! Composer paste handling for literal paths and raw tabs.
+//! Composer paste handling for literal paths and raw multiline input.
 
 use super::tests::new_test_composer;
 use super::*;
@@ -25,6 +25,58 @@ fn pasting_fifo_path_keeps_it_editable() {
         composer.current_text().strip_prefix(prefix.as_ref()).unwrap(),
         @"/tty.usbserial-11"
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn paste_burst_keeps_newlines_after_short_unicode_and_flushed_lines() {
+    let (mut composer, _rx) = new_test_composer();
+    for ch in "问题".chars() {
+        composer.handle_key_event(KeyCode::Char(ch).into());
+    }
+    assert_eq!(composer.current_text(), "问题");
+    for line in ["first", "second"] {
+        for key in [KeyCode::Enter, KeyCode::Tab] {
+            assert_eq!(composer.handle_key_event(key.into()).0, InputResult::None);
+        }
+        for ch in line.chars() {
+            composer.handle_key_event(KeyCode::Char(ch).into());
+        }
+        tokio::time::advance(PasteBurst::recommended_active_flush_delay()).await;
+        assert!(composer.flush_paste_burst_if_due());
+    }
+    let text = "问题\n\tfirst\n\tsecond";
+    assert_eq!(composer.current_text(), text);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(
+        composer.handle_key_event(KeyCode::Enter.into()).0,
+        InputResult::Submitted {
+            text: text.into(),
+            text_elements: Vec::new(),
+        }
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn paste_window_does_not_capture_single_ime_or_modified_submit() {
+    let (mut composer, _rx) = new_test_composer();
+    for (text, modifiers) in [
+        ("界", KeyModifiers::NONE),
+        ("猫", KeyModifiers::NONE),
+        ("世界", KeyModifiers::CONTROL),
+    ] {
+        let key = KeyEvent::new(KeyCode::Enter, modifiers);
+        composer.submit_keys = vec![key_hint::KeyBinding::from_event(key)];
+        for ch in text.chars() {
+            composer.handle_key_event(KeyCode::Char(ch).into());
+        }
+        assert_eq!(
+            composer.handle_key_event(key).0,
+            InputResult::Submitted {
+                text: text.into(),
+                text_elements: Vec::new(),
+            }
+        );
+    }
 }
 
 #[test]

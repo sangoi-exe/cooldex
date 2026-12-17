@@ -95,6 +95,13 @@ pub(crate) struct StartupDraft {
     pump: StartupDraftPump,
 }
 
+/// Text may follow a deferred newline even after a fresh Enter would confirm the draft.
+struct PendingPasteNewline {
+    started_at: Instant,
+    enter_deadline: Instant,
+    text: String,
+}
+
 /// Keeps terminal input responsive and carries one submission intent into the live session.
 pub(crate) struct StartupDraftPump {
     header: Box<dyn HistoryCell>,
@@ -105,7 +112,7 @@ pub(crate) struct StartupDraftPump {
     session_action: StartupDraftSessionAction,
     resolved_selection: Option<SessionSelection>,
     configured_cwd: Option<PathBuf>,
-    pending_paste_newline: Option<(Instant, String)>,
+    pending_paste_newline: Option<PendingPasteNewline>,
     submission_pending: bool,
     key_chord_matcher: crate::keymap::KeyChordMatcher,
     key_chords: std::sync::Arc<crate::keymap::RuntimeChordKeymap>,
@@ -349,8 +356,9 @@ impl StartupDraftPump {
 
     /// Resolve an ambiguous paste newline before its provisional input owner disappears.
     pub(crate) async fn flush_pending_paste_newline(&mut self, tui: &mut Tui) -> io::Result<()> {
-        while let Some((started_at, _)) = &self.pending_paste_newline {
-            let Some(remaining) = STARTUP_PASTE_NEWLINE_TIMEOUT.checked_sub(started_at.elapsed())
+        while let Some(pending) = &self.pending_paste_newline {
+            let Some(remaining) =
+                STARTUP_PASTE_NEWLINE_TIMEOUT.checked_sub(pending.started_at.elapsed())
             else {
                 self.pending_paste_newline = None;
                 break;

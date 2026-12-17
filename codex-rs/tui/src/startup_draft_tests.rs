@@ -370,18 +370,15 @@ fn startup_draft_preserves_multiline_editing_without_submitting() {
 
 #[tokio::test(start_paused = true)]
 async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitting() {
-    let events = "first line\n\nsecond line\nthird line"
-        .chars()
-        .map(|character| {
-            TuiEvent::Key(KeyEvent::new(
-                if character == '\n' {
-                    KeyCode::Enter
-                } else {
-                    KeyCode::Char(character)
-                },
-                KeyModifiers::NONE,
-            ))
-        });
+    let payload = "问题\n\tfirst line\n\nsecond line\nthird line";
+    let events = payload.chars().map(|character| {
+        let key = match character {
+            '\n' => KeyCode::Enter,
+            '\t' => KeyCode::Tab,
+            ch => KeyCode::Char(ch),
+        };
+        TuiEvent::Key(KeyEvent::from(key))
+    });
     let mut pump = startup_test_pump(events);
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
 
@@ -390,10 +387,7 @@ async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitti
         .expect("preserve multiline non-bracketed paste");
     assert!(!pump.submission_pending);
 
-    assert_eq!(
-        pump.bottom_pane.composer_text(),
-        "first line\n\nsecond line\nthird line"
-    );
+    assert_eq!(pump.bottom_pane.composer_text(), payload);
     assert!(pump.app_event_rx.try_recv().is_err());
 
     pump.handle_event(
@@ -401,10 +395,7 @@ async fn startup_draft_preserves_non_bracketed_multiline_pastes_without_submitti
         TuiEvent::Key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)),
     )
     .expect("ignore standalone Enter after the paste finishes");
-    assert_eq!(
-        pump.bottom_pane.composer_text(),
-        "first line\n\nsecond line\nthird line"
-    );
+    assert_eq!(pump.bottom_pane.composer_text(), payload);
     assert!(pump.app_event_rx.try_recv().is_err());
 }
 
@@ -560,7 +551,12 @@ fn startup_draft_allows_local_editor_shortcuts_without_startup_actions() {
 async fn startup_draft_preserves_windows_altgr_text_input() {
     let mut pump = startup_test_pump(std::iter::empty());
     pump.bottom_pane.insert_str("first");
-    pump.pending_paste_newline = Some((tokio::time::Instant::now(), "\n".to_string()));
+    let now = tokio::time::Instant::now();
+    pump.pending_paste_newline = Some(super::PendingPasteNewline {
+        started_at: now,
+        enter_deadline: now + super::STARTUP_PASTE_NEWLINE_TIMEOUT,
+        text: "\n".to_string(),
+    });
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
     pump.handle_event(
         &mut tui,
@@ -647,7 +643,12 @@ async fn startup_draft_applies_super_editor_keymap_without_inserting_pending_new
     .expect("insert ordinary text despite the configured Vim mode");
     pump.bottom_pane.flush_composer_paste_burst();
     assert_eq!(pump.bottom_pane.composer_text(), "draftx");
-    pump.pending_paste_newline = Some((tokio::time::Instant::now(), "\n".to_string()));
+    let now = tokio::time::Instant::now();
+    pump.pending_paste_newline = Some(super::PendingPasteNewline {
+        started_at: now,
+        enter_deadline: now + super::STARTUP_PASTE_NEWLINE_TIMEOUT,
+        text: "\n".to_string(),
+    });
     let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
     pump.handle_event(
         &mut tui,

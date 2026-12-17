@@ -1,7 +1,7 @@
 //! Restricted editing retains drafts and allows local warnings, configuration, and quit commands.
 //! Unavailable threads also allow recovery and other local commands.
 //! Connected unavailable threads retain the empty-prompt agents shortcut.
-//! Paste Enter handling is shared with normal submission so buffered newlines survive both paths.
+//! Normal submission can buffer a pasted Enter. Restricted editing disables burst detection.
 //! Recovery commands must occupy one line and be visible before the submit key expands pastes.
 //! Offline draft edits also consume the Astra sparkle opportunity before rendering.
 
@@ -27,29 +27,7 @@ impl ChatComposer {
                     .next()
                     .unwrap_or("")
                     .starts_with('/'));
-        if !self.draft.disable_paste_burst
-            && self.draft.paste_burst.is_active()
-            && !in_slash_context
-            && self
-                .draft
-                .paste_burst
-                .append_control_char_if_active('\n', now)
-        {
-            return true;
-        }
-        if !in_slash_context
-            && !self.draft.disable_paste_burst
-            && self
-                .draft
-                .paste_burst
-                .newline_should_insert_instead_of_submit(now)
-        {
-            self.draft.textarea.insert_str("\n");
-            self.draft.paste_burst.extend_window(now);
-            return true;
-        }
-
-        false
+        !in_slash_context && self.append_recent_paste_separator('\n', now)
     }
 
     pub(crate) fn handle_restricted_key(
