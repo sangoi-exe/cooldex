@@ -405,6 +405,30 @@ impl TranscriptOverlay {
         self.view.set_highlight(self.highlight_cell);
     }
 
+    pub(crate) fn regroup_answer(
+        &mut self,
+        start: usize,
+        ordered: &[Arc<dyn HistoryCell>],
+        fragments: usize,
+        consolidated: Arc<dyn HistoryCell>,
+    ) {
+        if fragments < ordered.len() {
+            let range = start..start + ordered.len();
+            self.view.retain_before_regroup(&self.cells, range.clone());
+            // Merge-safety anchor: highlights follow the notice, not its old position among fragments.
+            for highlight in [&mut self.highlight_cell, &mut self.pending_highlight] {
+                if let Some(index) = highlight.as_mut().filter(|index| range.contains(index)) {
+                    let old = &self.cells[*index];
+                    if let Some(offset) = ordered.iter().position(|cell| Arc::ptr_eq(cell, old)) {
+                        *index = start + offset;
+                    }
+                }
+            }
+            self.cells[range].clone_from_slice(ordered);
+        }
+        self.regroup_cells(start..start + fragments, consolidated);
+    }
+
     /// Grouping may change compact previews; retain the reader's revision before replacing cells.
     pub(crate) fn regroup_cells(
         &mut self,

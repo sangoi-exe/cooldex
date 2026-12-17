@@ -4,6 +4,7 @@
 //! cells, commit ticks, and interrupt deferral.
 
 use super::*;
+use crate::app_event::ConsolidationScrollbackReflow;
 
 fn streamed_message_matches_completed(streamed: &str, completed: &str) -> bool {
     streamed == completed || streamed.strip_suffix('\n') == Some(completed)
@@ -71,7 +72,9 @@ impl ChatWidget {
     fn flush_answer_stream(&mut self, completed_message: Option<&str>) {
         let had_stream_controller = self.stream_controller.is_some();
         if let Some(mut controller) = self.stream_controller.take() {
-            let needs_scrollback_reflow = controller.needs_scrollback_reflow();
+            let completed_table = completed_message.is_some() && controller.has_held_table();
+            let has_references = controller.has_reference_definitions();
+            let needs_scrollback_reflow = controller.has_live_tail() || has_references;
             self.clear_active_stream_tail();
             let (cell, streamed_source) = controller.finalize();
             let completed_display = completed_message.map(|source| {
@@ -84,10 +87,15 @@ impl ChatWidget {
                 // Stream finalization supplies one trailing newline when the last delta omitted it.
                 !streamed_message_matches_completed(streamed, completed)
             });
-            let scrollback_reflow = if needs_scrollback_reflow || completed_message_differs {
-                crate::app_event::ConsolidationScrollbackReflow::Required
+            let scrollback_reflow = if completed_table {
+                ConsolidationScrollbackReflow::CompletedTable {
+                    emitted_cells: controller.emitted_cells(),
+                    verify_prefix: !has_references && !completed_message_differs,
+                }
+            } else if needs_scrollback_reflow || completed_message_differs {
+                ConsolidationScrollbackReflow::Required
             } else {
-                crate::app_event::ConsolidationScrollbackReflow::IfResizeReflowRan
+                ConsolidationScrollbackReflow::IfResizeReflowRan
             };
             // Match newline-committed streaming behavior: once assistant output is ready to be
             // committed into history, hide the inline status row so transcript content replaces it.
@@ -95,7 +103,7 @@ impl ChatWidget {
                 self.bottom_pane.hide_status_indicator();
             }
             let deferred_history_cell =
-                if scrollback_reflow == crate::app_event::ConsolidationScrollbackReflow::Required {
+                if scrollback_reflow != ConsolidationScrollbackReflow::IfResizeReflowRan {
                     cell
                 } else {
                     if let Some(cell) = cell {

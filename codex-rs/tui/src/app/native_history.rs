@@ -16,6 +16,8 @@ struct PendingCell {
 #[derive(Default)]
 pub(super) struct NativeHistory {
     pending: VecDeque<PendingCell>,
+    // Merge-safety anchor: count only contiguous fragments handed to native output at one width.
+    streamed: Option<(u16, usize)>,
 }
 
 pub(super) fn is_pending(cell: &dyn HistoryCell) -> bool {
@@ -25,6 +27,22 @@ pub(super) fn is_pending(cell: &dyn HistoryCell) -> bool {
 }
 
 impl NativeHistory {
+    pub(super) fn record_insert(&mut self, cell: &dyn HistoryCell, width: u16, raw: bool) {
+        self.streamed = if raw || !cell.as_any().is::<history_cell::AgentMessageCell>() {
+            None
+        } else if !cell.is_stream_continuation() {
+            Some((width, 1))
+        } else {
+            self.streamed
+                .filter(|(previous, _)| *previous == width)
+                .map(|(_, count)| (width, count + 1))
+        };
+    }
+
+    pub(super) fn can_append_table(&self, width: u16, printed: usize) -> bool {
+        self.pending.is_empty() && (printed == 0 || self.streamed == Some((width, printed)))
+    }
+
     pub(super) fn contains(&self, cell: &Arc<dyn HistoryCell>) -> bool {
         self.pending
             .iter()
@@ -54,6 +72,7 @@ impl NativeHistory {
         previous: &[Arc<dyn HistoryCell>],
         consolidated: &Arc<dyn HistoryCell>,
     ) {
+        self.streamed = None;
         let belongs = |entry: &PendingCell| {
             previous
                 .iter()
@@ -105,6 +124,7 @@ impl NativeHistory {
 
     /// A deliberate native resize/rollback replay supersedes queued settled output.
     pub(super) fn replayed(&mut self) {
+        self.streamed = None;
         let mut blocked = false;
         self.pending.retain(|entry| {
             blocked |= is_pending(entry.source.as_ref());

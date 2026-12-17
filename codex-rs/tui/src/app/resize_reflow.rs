@@ -92,7 +92,7 @@ impl App {
         self.last_rendered_history_tail = None;
     }
 
-    fn display_lines_for_history_insert(
+    pub(super) fn display_lines_for_history_insert(
         &mut self,
         cell: &dyn HistoryCell,
         width: u16,
@@ -125,6 +125,8 @@ impl App {
         if self.overlay.is_some() {
             self.deferred_history_lines.extend(display);
         } else {
+            self.native_history
+                .record_insert(cell, width, self.chat_widget.raw_output_mode());
             tui.insert_history_hyperlink_lines_with_wrap_policy(
                 display,
                 self.history_line_wrap_policy(),
@@ -345,6 +347,7 @@ impl App {
         let screen_size = tui.terminal.last_known_screen_size;
         self.maybe_run_resize_reflow(tui, screen_size)?;
         if !self.transcript_reflow.has_pending_reflow() {
+            tui.mark_finalized_history();
             self.transcript_reflow.clear_stream_flags();
         }
         Ok(())
@@ -415,7 +418,14 @@ impl App {
             tui.terminal.last_known_screen_size,
             &tui.frame_requester(),
         );
-        if should_rebuild_transcript {
+        // Merge-safety anchor: a finalized table leaves the live pane before its queued rows paint.
+        // A subsequent stream must not hide it for the resize debounce interval.
+        let finalized_resize = tui.has_finalized_history()
+            && (should_rebuild_transcript || size != tui.terminal.last_known_screen_size);
+        if finalized_resize {
+            self.schedule_immediate_resize_reflow(tui);
+        }
+        if should_rebuild_transcript || finalized_resize {
             // Resize-sensitive history inserts queued before this frame may be wrapped for the old
             // viewport or targeted at rows no longer visible. Drop them and let resize reflow
             // rebuild from transcript cells.

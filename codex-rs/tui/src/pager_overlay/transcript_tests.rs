@@ -747,6 +747,38 @@ fn transcript_overlay_history_rebuild_preserves_only_the_live_tail() {
 }
 
 #[test]
+fn regrouping_split_answer_keeps_notice_highlight_and_find_revision() {
+    let cell = |text: &'static str| {
+        Arc::new(TestCell {
+            lines: vec![text.into()],
+        }) as Arc<dyn HistoryCell>
+    };
+    let first = cell("first fragment");
+    let notice = cell("notice");
+    let last = cell("last fragment");
+    let mut overlay = transcript_overlay(vec![first.clone(), notice.clone(), last.clone()]);
+    let area = Rect::new(0, 0, 50, 12);
+    overlay.set_highlight_cell(Some(1));
+    overlay.render(area, &mut Buffer::empty(area));
+    overlay.begin_search();
+    assert!(overlay.view.paste_search("notice"));
+    let mut before = Buffer::empty(area);
+    overlay.render(area, &mut before);
+    overlay.regroup_answer(0, &[first, last, notice.clone()], 2, cell("final answer"));
+    assert_eq!(overlay.highlight_cell, Some(1));
+    assert!(Arc::ptr_eq(&overlay.cells[1], &notice));
+    let mut after = Buffer::empty(area);
+    overlay.render(area, &mut after);
+    let text = buffer_to_text(&after, area);
+    assert!(
+        text.contains("first fragment") && text.contains("last fragment"),
+        "{text}"
+    );
+    assert!(text.find("notice") < text.find("last fragment"));
+    assert!(overlay.view.is_search_editing());
+}
+
+#[test]
 fn transcript_overlay_consolidation_remaps_highlight_inside_range() {
     let mut overlay = transcript_overlay(
         (0..6)

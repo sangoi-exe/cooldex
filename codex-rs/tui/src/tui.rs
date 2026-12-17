@@ -726,6 +726,7 @@ pub struct Tui {
 struct PendingHistoryLines {
     lines: Vec<HyperlinkLine>,
     wrap_policy: HistoryLineWrapPolicy,
+    finalized: bool,
 }
 
 fn clear_for_viewport_change<B>(terminal: &mut CustomTerminal<B>, new_area: Rect) -> Result<()>
@@ -1139,10 +1140,25 @@ impl Tui {
         {
             last.lines.extend(lines);
         } else {
-            self.pending_history_lines
-                .push(PendingHistoryLines { lines, wrap_policy });
+            self.pending_history_lines.push(PendingHistoryLines {
+                lines,
+                wrap_policy,
+                finalized: false,
+            });
         }
         self.frame_requester().schedule_frame();
+    }
+
+    pub(crate) fn mark_finalized_history(&mut self) {
+        if let Some(batch) = self.pending_history_lines.last_mut() {
+            batch.finalized = true;
+        }
+    }
+
+    pub(crate) fn has_finalized_history(&self) -> bool {
+        self.pending_history_lines
+            .iter()
+            .any(|batch| batch.finalized)
     }
 
     pub fn clear_pending_history_lines(&mut self) {

@@ -574,7 +574,7 @@ impl StreamCore {
 /// Wraps [`StreamCore`] and adds `AgentMessageCell` emission styling.
 pub(crate) struct StreamController {
     core: StreamCore,
-    header_emitted: bool,
+    emitted_cells: usize,
 }
 
 impl StreamController {
@@ -601,7 +601,7 @@ impl StreamController {
     ) -> Self {
         Self {
             core: StreamCore::new(width, cwd, render_mode, inline_visualization_context),
-            header_emitted: false,
+            emitted_cells: 0,
         }
     }
 
@@ -655,7 +655,7 @@ impl StreamController {
 
     #[inline]
     pub(crate) fn tail_starts_stream(&self) -> bool {
-        !self.header_emitted && self.core.enqueued_stable_len == 0
+        self.emitted_cells == 0 && self.core.enqueued_stable_len == 0
     }
 
     #[inline]
@@ -673,9 +673,21 @@ impl StreamController {
         )
     }
 
+    pub(crate) fn emitted_cells(&self) -> usize {
+        self.emitted_cells
+    }
+
+    pub(crate) fn has_held_table(&self) -> bool {
+        self.has_live_tail()
+            && matches!(
+                self.core.holdback_scanner.state(),
+                TableHoldbackState::Confirmed { .. }
+            )
+    }
+
     /// Completion must repair emitted rows when reference definitions can change earlier blocks.
-    pub(crate) fn needs_scrollback_reflow(&self) -> bool {
-        if self.has_live_tail() || self.core.render.has_reference_link_definition {
+    pub(crate) fn has_reference_definitions(&self) -> bool {
+        if self.core.render.has_reference_link_definition {
             return true;
         }
         if self.core.render_mode == HistoryRenderMode::Raw
@@ -708,12 +720,9 @@ impl StreamController {
         if lines.is_empty() {
             return None;
         }
+        self.emitted_cells += 1;
         Some(Box::new(
-            history_cell::AgentMessageCell::new_hyperlink_lines(lines, {
-                let header_emitted = self.header_emitted;
-                self.header_emitted = true;
-                !header_emitted
-            }),
+            history_cell::AgentMessageCell::new_hyperlink_lines(lines, self.emitted_cells == 1),
         ))
     }
 }
@@ -1251,7 +1260,7 @@ mod tests {
                 "the completed table should be released"
             );
             assert!(
-                ctrl.needs_scrollback_reflow(),
+                ctrl.has_reference_definitions(),
                 "late definitions must repair scrollback"
             );
             let (_, source) = ctrl.finalize();
