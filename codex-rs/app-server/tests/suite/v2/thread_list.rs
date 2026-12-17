@@ -971,7 +971,13 @@ async fn thread_search_returns_content_matches() -> Result<()> {
         /*git_info*/ None,
     )?;
 
-    let mut mcp = init_mcp(codex_home.path()).await?;
+    let rg_config = codex_home.path().join("ripgreprc");
+    fs::write(&rg_config, "--max-filesize=1\n")?;
+    let mut mcp = TestAppServer::builder()
+        .with_codex_home(codex_home.path())
+        .with_env_overrides(&[("RIPGREP_CONFIG_PATH", rg_config.to_str())])
+        .build_initialized()
+        .await?;
     let request_id = mcp
         .send_thread_search_request(codex_app_server_protocol::ThreadSearchParams {
             current_account_only: false,
@@ -3027,17 +3033,28 @@ async fn thread_list_archived_filter() -> Result<()> {
     assert_eq!(data.len(), 1);
     assert_eq!(data[0].id, active_id);
 
-    let ThreadListResponse { data, .. } = list_threads(
-        &mut mcp,
-        /*cursor*/ None,
-        Some(10),
-        Some(vec!["mock_provider".to_string()]),
-        /*source_kinds*/ None,
-        Some(true),
-    )
-    .await?;
-    assert_eq!(data.len(), 1);
-    assert_eq!(data[0].id, archived_id);
+    for (sort_key, provider, expected_ids) in [
+        (None, "mock_provider", vec![archived_id.as_str()]),
+        (
+            Some(ThreadSortKey::UpdatedAt),
+            "mock_provider",
+            vec![archived_id.as_str()],
+        ),
+        (Some(ThreadSortKey::UpdatedAt), "other_provider", vec![]),
+    ] {
+        let page = list_threads_with_sort(
+            &mut mcp,
+            /*cursor*/ None,
+            Some(10),
+            Some(vec![provider.to_string()]),
+            /*source_kinds*/ None,
+            sort_key,
+            /*archived*/ Some(true),
+        )
+        .await?;
+        let ids: Vec<_> = page.data.iter().map(|thread| thread.id.as_str()).collect();
+        assert_eq!(ids, expected_ids);
+    }
 
     Ok(())
 }

@@ -1378,21 +1378,55 @@ async fn test_list_threads_scans_past_head_for_user_event() {
         .unwrap();
 
     let provider_filter = provider_vec(&[TEST_PROVIDER]);
-    let page = get_threads(
-        home,
-        /*page_size*/ 10,
-        /*cursor*/ None,
-        ThreadSortKey::CreatedAt,
-        INTERACTIVE_SESSION_SOURCES.as_slice(),
-        Some(provider_filter.as_slice()),
-        /*cwd_filters*/ None,
-        TEST_PROVIDER,
-    )
-    .await
-    .unwrap();
+    let path = session_path(home, ts, uuid);
+    let rollout = fs::read_to_string(&path).unwrap();
+    let (headers, user_event) = rollout.trim_end().rsplit_once('\n').unwrap();
+    let malformed_event = r#"{"type":"event_msg"}"#;
+    for event in [
+        user_event.to_owned(),
+        user_event.replace(r#""event_msg""#, r#""event\u005fmsg""#),
+    ] {
+        fs::write(
+            &path,
+            format!("{headers}\ninvalid json\n{malformed_event}\n{event}\n"),
+        )
+        .unwrap();
+        let page = get_threads(
+            home,
+            /*page_size*/ 10,
+            /*cursor*/ None,
+            ThreadSortKey::CreatedAt,
+            INTERACTIVE_SESSION_SOURCES.as_slice(),
+            Some(provider_filter.as_slice()),
+            /*cwd_filters*/ None,
+            TEST_PROVIDER,
+        )
+        .await
+        .unwrap();
 
-    assert_eq!(page.items.len(), 1);
-    assert_eq!(page.items[0].thread_id, Some(thread_id_from_uuid(uuid)));
+        let [item] = page.items.as_slice() else {
+            panic!("expected one thread, got {}", page.items.len());
+        };
+        assert_eq!(item.thread_id, Some(thread_id_from_uuid(uuid)));
+        assert_eq!(item.first_user_message.as_deref(), Some("Hello from user"));
+    }
+}
+
+#[tokio::test]
+async fn preview_scan_counts_skipped_records_toward_limit() {
+    let temp = TempDir::new().unwrap();
+    let uuid = Uuid::from_u128(99);
+    let ts = "2025-05-01T10-30-00";
+    let path = session_path(temp.path(), ts, uuid);
+    // The first ten records plus two hundred more can contain the first user event.
+    for (headers, expected) in [(209, Some("Hello from user")), (210, None)] {
+        write_session_file_with_delayed_user_event(temp.path(), ts, uuid, headers).unwrap();
+        let item = crate::list::read_thread_item_from_rollout(path.clone()).await;
+        assert_eq!(
+            item.and_then(|item| item.first_user_message).as_deref(),
+            expected
+        );
+    }
 }
 
 #[tokio::test]

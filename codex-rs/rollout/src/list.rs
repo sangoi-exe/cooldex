@@ -1,6 +1,7 @@
 #![allow(warnings, clippy::all)]
 
 use codex_utils_path as path_utils;
+use memchr::memmem::Finder;
 use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::ffi::OsStr;
@@ -9,6 +10,8 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::LazyLock;
 use time::OffsetDateTime;
 use time::PrimitiveDateTime;
 use time::format_description::FormatItem;
@@ -139,6 +142,10 @@ struct HeadTailSummary {
 const MAX_SCAN_FILES: usize = 10000;
 const HEAD_RECORD_LIMIT: usize = 10;
 const USER_EVENT_SCAN_LIMIT: usize = 200;
+
+// Unicode escapes can spell part of the outer event tag.
+static EVENT_MSG_MARKERS: LazyLock<[Finder<'static>; 2]> =
+    LazyLock::new(|| [Finder::new(br#""event_msg""#), Finder::new(br"\u")]);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ThreadSortKey {
@@ -291,9 +298,14 @@ pub async fn get_threads_in_root(
 
     let anchor = cursor.map(AnchorState::new);
 
-    let provider_matcher = config
-        .model_providers
-        .and_then(|filters| ProviderMatcher::new(filters, config.default_provider));
+    let filters = Arc::new(SummaryFilters {
+        allowed_sources: config.allowed_sources.to_vec(),
+        provider_matcher: config
+            .model_providers
+            .and_then(|providers| ProviderMatcher::new(providers, config.default_provider)),
+        cwd_filters: config.cwd_filters.map(<[PathBuf]>::to_vec),
+        include_attached_threads: false,
+    });
 
     let archived = root.file_name() == Some(OsStr::new(ARCHIVED_SESSIONS_SUBDIR));
     let preview_filter = if archived {
@@ -355,12 +367,9 @@ pub async fn get_threads_in_root(
         }
         if let Some(item) = build_thread_item(
             candidate.path,
-            config.allowed_sources,
-            provider_matcher.as_ref(),
-            config.cwd_filters,
+            Arc::clone(&filters),
             format_rfc3339(updated_at),
             preview_filter,
-            /*include_attached_threads*/ false,
         )
         .await
             && item.thread_id == Some(id)
@@ -446,46 +455,16 @@ enum PreviewFilter {
 
 async fn build_thread_item(
     path: PathBuf,
-    allowed_sources: &[SessionSource],
-    provider_matcher: Option<&ProviderMatcher<'_>>,
-    cwd_filters: Option<&[PathBuf]>,
+    filters: Arc<SummaryFilters>,
     updated_at: Option<String>,
     preview_filter: PreviewFilter,
-    include_attached_threads: bool,
 ) -> Option<ThreadItem> {
-    // Read head and detect preview-bearing events; goal previews can appear before
-    // the first normal user message.
-    let summary = read_head_summary(&path, HEAD_RECORD_LIMIT)
-        .await
-        .unwrap_or_default();
-    if summary.attached_to_parent && !include_attached_threads {
-        return None;
-    }
-    if !allowed_sources.is_empty()
-        && !summary
-            .source
-            .as_ref()
-            .is_some_and(|source| allowed_sources.contains(source))
-    {
-        return None;
-    }
-    if let Some(matcher) = provider_matcher
-        && !matcher.matches(summary.model_provider.as_deref())
-    {
-        return None;
-    }
-    if let Some(cwd_filters) = cwd_filters
-        && !summary.cwd.as_ref().is_some_and(|cwd| {
-            cwd_filters
-                .iter()
-                .any(|filter| path_utils::paths_match_after_normalization(cwd, filter))
-        })
-    {
-        return None;
-    }
-    if summary.saw_session_meta
-        && (matches!(preview_filter, PreviewFilter::IncludeEmpty) || summary.preview.is_some())
-    {
+    // Merge-safety anchor: scan the selected logical rollout, including published parts after the birth file.
+    let summary =
+        compression::read_rollout_lines(&path, move |lines| read_head_summary(lines, &filters))
+            .await
+            .ok()??;
+    if matches!(preview_filter, PreviewFilter::IncludeEmpty) || summary.preview.is_some() {
         let HeadTailSummary {
             originator,
             thread_id,
@@ -545,12 +524,14 @@ async fn build_thread_item(
 pub async fn read_thread_item_from_rollout(path: PathBuf) -> Option<ThreadItem> {
     build_thread_item(
         path,
-        &[],
-        /*provider_matcher*/ None,
-        /*cwd_filters*/ None,
+        Arc::new(SummaryFilters {
+            allowed_sources: Vec::new(),
+            provider_matcher: None,
+            cwd_filters: None,
+            include_attached_threads: true,
+        }),
         /*updated_at*/ None,
         PreviewFilter::RequirePreview,
-        /*include_attached_threads*/ true,
     )
     .await
 }
@@ -580,20 +561,49 @@ impl ThreadCandidate {
     }
 }
 
-struct ProviderMatcher<'a> {
-    filters: &'a [String],
+struct SummaryFilters {
+    allowed_sources: Vec<SessionSource>,
+    provider_matcher: Option<ProviderMatcher>,
+    cwd_filters: Option<Vec<PathBuf>>,
+    include_attached_threads: bool,
+}
+
+impl SummaryFilters {
+    fn matches(&self, summary: &HeadTailSummary) -> bool {
+        (self.include_attached_threads || !summary.attached_to_parent)
+            && (self.allowed_sources.is_empty()
+                || summary
+                    .source
+                    .as_ref()
+                    .is_some_and(|source| self.allowed_sources.contains(source)))
+            && self
+                .provider_matcher
+                .as_ref()
+                .is_none_or(|matcher| matcher.matches(summary.model_provider.as_deref()))
+            && self.cwd_filters.as_deref().is_none_or(|filters| {
+                summary.cwd.as_ref().is_some_and(|cwd| {
+                    filters
+                        .iter()
+                        .any(|filter| path_utils::paths_match_after_normalization(cwd, filter))
+                })
+            })
+    }
+}
+
+struct ProviderMatcher {
+    filters: Vec<String>,
     matches_default_provider: bool,
 }
 
-impl<'a> ProviderMatcher<'a> {
-    fn new(filters: &'a [String], default_provider: &'a str) -> Option<Self> {
+impl ProviderMatcher {
+    fn new(filters: &[String], default_provider: &str) -> Option<Self> {
         if filters.is_empty() {
             return None;
         }
 
         let matches_default_provider = filters.iter().any(|provider| provider == default_provider);
         Some(Self {
-            filters,
+            filters: filters.to_vec(),
             matches_default_provider,
         })
     }
@@ -633,24 +643,35 @@ fn parse_head_record(line: &str, saw_session_meta: bool) -> io::Result<Option<cr
     }
 }
 
-async fn read_head_summary(path: &Path, head_limit: usize) -> io::Result<HeadTailSummary> {
-    let mut lines = compression::open_rollout_line_reader(path).await?;
+fn read_head_summary(
+    lines: &mut dyn Iterator<Item = io::Result<String>>,
+    filters: &SummaryFilters,
+) -> io::Result<Option<HeadTailSummary>> {
     let mut summary = HeadTailSummary::default();
     let mut lines_scanned = 0usize;
+    let markers = LazyLock::force(&EVENT_MSG_MARKERS);
 
-    while lines_scanned < head_limit
+    while lines_scanned < HEAD_RECORD_LIMIT
         || (summary.saw_session_meta
             && (summary.preview.is_none() || summary.first_user_message.is_none())
-            && lines_scanned < head_limit + USER_EVENT_SCAN_LIMIT)
+            && lines_scanned < HEAD_RECORD_LIMIT + USER_EVENT_SCAN_LIMIT)
     {
-        let line_opt = lines.next_line().await?;
-        let Some(line) = line_opt else { break };
+        let Some(line) = lines.next().transpose()? else {
+            break;
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
         lines_scanned += 1;
 
+        if summary.saw_session_meta
+            && !markers
+                .iter()
+                .any(|marker| marker.find(trimmed.as_bytes()).is_some())
+        {
+            continue;
+        }
         let Some(rollout_line) = parse_head_record(trimmed, summary.saw_session_meta)? else {
             continue;
         };
@@ -683,6 +704,9 @@ async fn read_head_summary(path: &Path, head_limit: usize) -> io::Result<HeadTai
                     summary.cli_version = Some(session_meta_line.meta.cli_version);
                     summary.created_at = Some(session_meta_line.meta.timestamp.clone());
                     summary.saw_session_meta = true;
+                    if !filters.matches(&summary) {
+                        return Ok(None);
+                    }
 
                     if codex_state::is_guardian_review_source(&session_meta_line.meta.source) {
                         // The synthetic prompt is not needed for the thread summary.
@@ -746,7 +770,7 @@ async fn read_head_summary(path: &Path, head_limit: usize) -> io::Result<HeadTai
         }
     }
 
-    Ok(summary)
+    Ok(summary.saw_session_meta.then_some(summary))
 }
 
 /// Read up to `HEAD_RECORD_LIMIT` records from the start of the rollout file at `path`.

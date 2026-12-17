@@ -250,12 +250,12 @@ async fn full_history_load_preserves_records_and_errors_across_representations()
 }
 
 #[tokio::test]
-async fn read_session_meta_line_stops_before_invalid_utf8_tail() -> anyhow::Result<()> {
+async fn metadata_and_preview_reads_stop_before_invalid_utf8_tail() -> anyhow::Result<()> {
     let home = TempDir::new()?;
     let uuid = Uuid::from_u128(16);
     let thread_id = ThreadId::from_string(&uuid.to_string())?;
     let rollout_path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
-    write_rollout(&rollout_path, thread_id, "ignored tail")?;
+    write_rollout(&rollout_path, thread_id, "first message")?;
     let mut contents = fs::read(&rollout_path)?;
     contents.resize(contents.len() + 64 * 1024, 0xff);
     fs::write(&rollout_path, contents)?;
@@ -263,16 +263,22 @@ async fn read_session_meta_line_stops_before_invalid_utf8_tail() -> anyhow::Resu
     let session_meta = read_session_meta_line(&rollout_path).await?;
 
     assert_eq!(session_meta.meta.id, thread_id);
+    let summary = crate::list::read_thread_item_from_rollout(rollout_path).await;
+    assert_eq!(
+        summary.and_then(|item| item.first_user_message),
+        Some("first message".to_string())
+    );
     Ok(())
 }
 
 #[tokio::test]
-async fn read_session_meta_line_stops_before_invalid_utf8_compressed_tail() -> anyhow::Result<()> {
+async fn metadata_and_preview_reads_stop_before_invalid_utf8_compressed_tail() -> anyhow::Result<()>
+{
     let home = TempDir::new()?;
     let uuid = Uuid::from_u128(17);
     let thread_id = ThreadId::from_string(&uuid.to_string())?;
     let rollout_path = rollout_path(home.path(), "2025-01-03T12-00-00", uuid);
-    write_rollout(&rollout_path, thread_id, "ignored compressed tail")?;
+    write_rollout(&rollout_path, thread_id, "first message")?;
     let mut contents = fs::read(&rollout_path)?;
     contents.resize(contents.len() + 64 * 1024, 0xff);
     fs::write(&rollout_path, contents)?;
@@ -283,6 +289,56 @@ async fn read_session_meta_line_stops_before_invalid_utf8_compressed_tail() -> a
     assert_eq!(session_meta.meta.id, thread_id);
     assert!(!rollout_path.exists());
     assert!(compressed_rollout_path(&rollout_path).exists());
+    let summary = crate::list::read_thread_item_from_rollout(rollout_path).await;
+    assert_eq!(
+        summary.and_then(|item| item.first_user_message),
+        Some("first message".to_string())
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn preview_reads_user_event_in_published_part_after_compressed_birth() -> anyhow::Result<()> {
+    use crate::segments::Part;
+    use crate::segments::SealedStart;
+    use crate::segments::publish_part;
+
+    let home = TempDir::new()?;
+    let id = Uuid::from_u128(71);
+    let anchor = rollout_path(home.path(), "2025-01-03T12-00-00", id);
+    write_rollout(
+        &anchor,
+        ThreadId::from_string(&id.to_string())?,
+        "after cut",
+    )?;
+    let contents = fs::read_to_string(&anchor)?;
+    let (birth, event) = contents.split_once('\n').expect("session metadata");
+    fs::write(&anchor, format!("{birth}\n"))?;
+    let sealed = SealedStart::scan_plain(&anchor, &Part::first())?;
+    let next = Part {
+        number: 1,
+        byte_start: fs::metadata(&anchor)?.len(),
+        line_start: 1,
+        ordinal_start: Some(1),
+        window_id: Some("window-1".to_string()),
+    };
+    let mut staged = tempfile::NamedTempFile::new_in(anchor.parent().unwrap())?;
+    let checkpoint = serde_json::json!({
+        "ordinal": 1,
+        "timestamp": "2025-01-03T12:00:00Z",
+        "type": "compacted",
+        "payload": {"message": "summary", "window_id": next.window_id},
+    });
+    let mut event: serde_json::Value = serde_json::from_str(event)?;
+    event["ordinal"] = serde_json::json!(2);
+    writeln!(staged, "{checkpoint}\n{event}")?;
+    drop(publish_part(&anchor, &sealed, &next, staged)?);
+    compress_now(&anchor)?;
+
+    let item = crate::list::read_thread_item_from_rollout(anchor)
+        .await
+        .expect("published preview");
+    assert_eq!(item.first_user_message.as_deref(), Some("after cut"));
     Ok(())
 }
 
