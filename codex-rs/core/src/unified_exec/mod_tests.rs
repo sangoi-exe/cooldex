@@ -501,6 +501,20 @@ async fn failed_launch_releases_only_its_own_id(drop_launch: bool) -> anyhow::Re
     let pending_id = request.reservation.id;
     let mut launch = Box::pin(manager.exec_command(request, &context));
 
+    // Reset numbering while the first ID is reserved. Open the other terminal
+    // before polling the launch: a pending approval pauses its output collector.
+    session.close_unified_exec_processes().await;
+    let opened = exec_command(
+        &session,
+        &turn,
+        r#"read -r code && exit "$code""#,
+        /*yield_time_ms*/ 250,
+        /*workdir*/ None,
+    )
+    .await?;
+    let process_id = opened.process_id.expect("running terminal");
+    assert_ne!(process_id, pending_id);
+
     let approval_id = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             tokio::select! {
@@ -512,25 +526,11 @@ async fn failed_launch_releases_only_its_own_id(drop_launch: bool) -> anyhow::Re
         }
     })
     .await??;
-    session.close_unified_exec_processes().await;
-    let opened = exec_command(
-        &session,
-        &turn,
-        r#"read -r code && exit "$code""#,
-        /*yield_time_ms*/ 250,
-        /*workdir*/ None,
-    )
-    .await?;
-    let process_id = opened.process_id.expect("running terminal");
-    // Only the stored terminal retains its own ID after the launch helper returned.
-    assert!(
-        manager
-            .process_store
-            .lock()
-            .await
-            .try_reserve(process_id)
-            .is_none()
-    );
+    {
+        let store = manager.process_store.lock().await;
+        assert!(store.try_reserve(pending_id).is_none());
+        assert!(store.try_reserve(process_id).is_none());
+    }
     if drop_launch {
         drop(launch);
     } else {
@@ -540,6 +540,11 @@ async fn failed_launch_releases_only_its_own_id(drop_launch: bool) -> anyhow::Re
         let denied = launch.await.unwrap_err();
         assert!(denied.to_string().contains("test denial"), "{denied}");
     }
+    {
+        let store = manager.process_store.lock().await;
+        assert!(store.try_reserve(pending_id).is_some());
+        assert!(store.try_reserve(process_id).is_none());
+    }
 
     // A write can yield before the shell reads its input.
     let mut response = write_stdin(&session, &turn, process_id, "42\n", MIN_YIELD_TIME_MS).await?;
@@ -547,10 +552,6 @@ async fn failed_launch_releases_only_its_own_id(drop_launch: bool) -> anyhow::Re
         response = write_stdin(&session, &turn, id, "", MIN_EMPTY_YIELD_TIME_MS).await?;
     }
     assert_eq!(response.exit_code, Some(42));
-    assert_ne!(process_id, pending_id);
-    // A production draw of the first ID can now succeed.
-    let store = manager.process_store.lock().await;
-    assert!(store.try_reserve(pending_id).is_some());
     Ok(())
 }
 
