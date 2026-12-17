@@ -30,6 +30,8 @@ use crate::context::ModelInstructions;
 use crate::context::MultiAgentRoleInstructions;
 use crate::context::SubagentNotification;
 use crate::context::world_state::IncrementalToolsHint;
+use crate::context::world_state::split_prefix_updates;
+use crate::context::world_state::test_support::expect_fragments;
 use crate::init_state_db;
 use crate::responses_metadata::CodexResponsesRequestKind;
 use crate::session::SessionSettingsUpdate;
@@ -2359,6 +2361,31 @@ async fn spawn_v2_reload_test_child(
         .expect("spawn_agent should succeed")
 }
 
+async fn assert_reloaded_usage_hint(child: &CodexThread, step: &StepContext, expected: &str) {
+    let (_, updates) = child
+        .session
+        .build_world_state_for_step(step, /*new_window*/ true)
+        .await
+        .expect("reloaded child world state should build")
+        .render_full();
+    // Incremental tools put base instructions in the prefix, not among the usage-hint fragments.
+    let (_, context) = split_prefix_updates(updates);
+    let rendered = expect_fragments(context)
+        .into_iter()
+        .filter_map(|fragment| fragment.body().into_text())
+        .collect::<Vec<_>>();
+    assert!(
+        rendered.iter().any(|text| text == expected),
+        "the reloaded child should keep the frozen parent hint"
+    );
+    assert!(
+        !rendered
+            .iter()
+            .any(|text| text == "full-history child reload subagent guidance"),
+        "the reloaded child must not re-resolve its own hint"
+    );
+}
+
 // Merge-safety anchor: V2 reload and fork tests retain persisted identity, raw usage-hint text,
 // catalog marker state, and post-compaction recovery-proof invariants as rollout fields evolve.
 async fn check_v2_agent_reload(
@@ -3131,29 +3158,12 @@ enabled = false
                     restored_turn.config.agent_usage_hint_binding,
                     expected_usage_hint_binding
                 );
-                let rendered = restored_child
-                    .session
-                    .build_world_state_for_step(
-                        StepContext::for_test(Arc::clone(&restored_turn)).as_ref(),
-                        /*new_window*/ true,
-                    )
-                    .await
-                    .expect("restored child world state should build")
-                    .render_full_fragments()
-                    .1
-                    .into_iter()
-                    .filter_map(|fragment| fragment.body().into_text())
-                    .collect::<Vec<_>>();
-                assert!(
-                    rendered.iter().any(|text| text == expected_usage_hint_text),
-                    "paginated resumed-root child should keep the frozen parent hint"
-                );
-                assert!(
-                    !rendered
-                        .iter()
-                        .any(|text| text == "full-history child reload subagent guidance"),
-                    "paginated resumed-root child must not re-resolve its child hint"
-                );
+                assert_reloaded_usage_hint(
+                    &restored_child,
+                    &StepContext::for_test(restored_turn),
+                    expected_usage_hint_text,
+                )
+                .await;
             }
             V2ReloadExpectation::CompactedColdIdentity => {
                 let resumed_root =
@@ -3458,27 +3468,12 @@ enabled = false
         let expected_usage_hint_text = expected_usage_hint_text
             .as_deref()
             .expect("full-history reload test should capture a parent usage hint");
-        let step_context = StepContext::for_test(Arc::clone(&reloaded_turn));
-        let rendered = reloaded_child
-            .session
-            .build_world_state_for_step(step_context.as_ref(), /*new_window*/ true)
-            .await
-            .expect("reloaded child world state should build")
-            .render_full_fragments()
-            .1
-            .into_iter()
-            .filter_map(|fragment| fragment.body().into_text())
-            .collect::<Vec<_>>();
-        assert!(
-            rendered.iter().any(|text| text == expected_usage_hint_text),
-            "ordinary child follow-up context should retain the frozen parent hint"
-        );
-        assert!(
-            !rendered
-                .iter()
-                .any(|text| text == "full-history child reload subagent guidance"),
-            "ordinary child follow-up context must not re-resolve the child hint"
-        );
+        assert_reloaded_usage_hint(
+            &reloaded_child,
+            &StepContext::for_test(Arc::clone(&reloaded_turn)),
+            expected_usage_hint_text,
+        )
+        .await;
     }
     let reloaded_snapshot = reloaded_child.config_snapshot().await;
     if matches!(route, V2ReloadRoute::Sender) {
