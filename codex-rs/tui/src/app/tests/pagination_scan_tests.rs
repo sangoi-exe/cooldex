@@ -4,6 +4,7 @@ use super::*;
 use crate::app::tests::prompt_edit_regression_tests::user_item;
 use crate::app::tests::prompt_edit_tests::append_turn_complete;
 use codex_protocol::items::ReasoningItem;
+use pretty_assertions::assert_eq;
 
 #[tokio::test]
 async fn last_initial_scan_keeps_the_answer_unless_its_notice_needs_another_read() -> Result<()> {
