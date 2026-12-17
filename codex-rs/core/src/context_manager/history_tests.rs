@@ -991,7 +991,13 @@ fn sampling_acceptance_only_covers_captured_input_and_does_not_report_usage() {
     );
     history.accept_sampling_input(captured);
     assert!(history.has_unsampled_developer_message());
-    history.replace(vec![developer_msg("new window")]);
+    history.replace_compacted(
+        vec![
+            ResponseItemEnvelope::new(assistant_msg("retained reply")),
+            ResponseItemEnvelope::new(developer_msg("new window")),
+        ],
+        /*reviewer_compaction_hash*/ None,
+    );
     assert!(!history.has_unsampled_developer_message());
 }
 

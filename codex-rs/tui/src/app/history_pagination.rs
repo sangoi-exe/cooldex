@@ -237,8 +237,10 @@ impl App {
                 && let Some(Overlay::Transcript(overlay)) = self.overlay.as_mut()
             {
                 overlay.set_history_state(TranscriptHistoryState::LoadingBeginning);
-            } else if self.transcript_reflow.refill_deadline.take().is_some() {
-                // Without a successor, native replay can resume top-ups on close.
+            } else if self.transcript_reflow.refill_deadline.take().is_some()
+                || previous_state == TranscriptHistoryState::Partial
+            {
+                // Merge-safety anchor: Latest can inherit a native request after replay consumed its deadline.
                 self.schedule_immediate_resize_reflow(tui);
             }
         } else {

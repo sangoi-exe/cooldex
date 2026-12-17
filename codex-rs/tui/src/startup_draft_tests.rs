@@ -368,7 +368,18 @@ fn startup_draft_preserves_multiline_editing_without_submitting() {
     assert!(pump.app_event_rx.try_recv().is_err());
 }
 
-fn raw_paste_events(text: &'static str) -> impl Iterator<Item = TuiEvent> {
+pub(crate) fn resume_paste_pump() -> (
+    StartupDraftPump,
+    tokio::sync::mpsc::UnboundedSender<TuiEvent>,
+) {
+    let (tx, rx) = unbounded_channel();
+    let mut pump = startup_test_pump(std::iter::empty());
+    pump.session_action = StartupDraftSessionAction::Resume;
+    pump.events = Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+    (pump, tx)
+}
+
+pub(crate) fn raw_paste_events(text: &'static str) -> impl Iterator<Item = TuiEvent> {
     text.chars().map(|character| {
         let key = match character {
             '\n' => KeyCode::Enter,
@@ -394,9 +405,7 @@ async fn startup_draft_keeps_indentation_and_short_lines_without_confirmation() 
 #[tokio::test(start_paused = true)]
 async fn startup_draft_keeps_short_line_continuations_across_handoff() {
     for (before, after) in [("问题\n\t\tx", "\ny"), ("问题\n", "\t\tx\ny")] {
-        let (tx, rx) = unbounded_channel();
-        let mut pump = startup_test_pump(std::iter::empty());
-        pump.events = Box::pin(tokio_stream::wrappers::UnboundedReceiverStream::new(rx));
+        let (mut pump, tx) = resume_paste_pump();
         let mut tui = crate::tui::test_support::make_test_tui().expect("create test terminal");
         for event in raw_paste_events(before) {
             tx.send(event).unwrap();

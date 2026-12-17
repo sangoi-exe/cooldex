@@ -847,6 +847,19 @@ impl TranscriptView {
 }
 
 impl Search {
+    // Merge-safety anchor: cancelling Find restores the reading revision, not stale manual
+    // disclosure choices. A page join can give the same activity a new display key.
+    pub(super) fn invalidate_saved_disclosure(&mut self, displayed_key: EntryKey, ids: &[String]) {
+        if let Some(snapshot) = &mut self.saved_snapshot {
+            snapshot.pinned.remove(&displayed_key);
+            for (key, members) in &snapshot.activities {
+                if members.iter().any(|id| ids.contains(id)) {
+                    snapshot.pinned.remove(key);
+                }
+            }
+        }
+    }
+
     pub(super) fn match_layout(&self, key: EntryKey) -> Option<Arc<TextLayout>> {
         self.current
             .as_ref()

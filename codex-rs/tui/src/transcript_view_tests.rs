@@ -1503,6 +1503,64 @@ fn retained_find_command_collapses_by_mouse_or_keyboard_after_a_page_join() {
 }
 
 #[test]
+fn cancelling_find_after_a_page_join_keeps_the_reading_command_closed() {
+    let mut cells = vec![exploration(&["first", "second"])];
+    let original = EntryKey::cell(&cells[0]);
+    let mut view = TranscriptView::default();
+    render(&mut view, &cells, 72, 20);
+    for key in [
+        KeyCode::F(4),
+        KeyCode::Enter,
+        KeyCode::Down,
+        KeyCode::Down,
+        KeyCode::Right,
+    ] {
+        view.handle_key(key.into(), &cells);
+    }
+    assert!(text(&render(&mut view, &cells, 72, 20)).contains("second output"));
+    assert!(matches!(view.position, Position::Reading(_)));
+    view.begin_search();
+    view.paste_search("second output");
+    assert!(!view.advance_search(&cells));
+    view.handle_key(KeyCode::Enter.into(), &cells);
+    render(&mut view, &cells, 72, 20);
+    cells.insert(0, exploration(&["older"]));
+    view.history_loaded(&cells, 0..1);
+    let joined = exploration(&["older", "first", "second"]);
+    view.replace_group(&cells, 0..2, &joined);
+    cells = vec![joined];
+    let retained = text(&render(&mut view, &cells, 72, 20));
+    assert!(retained.contains("− $ cat second.txt"));
+    for key in [KeyCode::F(4), KeyCode::Down, KeyCode::Down, KeyCode::Left] {
+        view.handle_key(key.into(), &cells);
+    }
+    view.cancel_search();
+    let restored = text(&render(&mut view, &cells, 72, 20));
+    assert_eq!(view.visible[0].key, original);
+    let row = restored
+        .lines()
+        .position(|line| line.starts_with("+ $ cat second.txt"))
+        .unwrap();
+    assert!(!restored.contains("output"));
+    view.handle_mouse(
+        MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: 0,
+            row: row as u16,
+            modifiers: KeyModifiers::NONE,
+        },
+        &cells,
+    );
+    let reopened = text(&render(&mut view, &cells, 72, 20));
+    assert!(reopened.contains("− $ cat second.txt"));
+    assert!(reopened.contains("second output"));
+    assert!(!reopened.contains("first output"));
+    assert!(!reopened.contains("older output"));
+    view.handle_key(KeyCode::Left.into(), &cells);
+    assert!(!text(&render(&mut view, &cells, 72, 20)).contains("output"));
+}
+
+#[test]
 fn manually_open_single_exploration_keeps_only_its_output_after_a_page_join() {
     let mut cells = vec![exploration(&["second"])];
     let mut view = TranscriptView::default();

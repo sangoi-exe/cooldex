@@ -3345,15 +3345,23 @@ async fn paginated_fork_survives_post_response_hydration_failure() -> Result<()>
 
 #[tokio::test]
 async fn underfilled_scrollback_fetches_older_pages_without_opening_the_transcript() -> Result<()> {
-    check_scrollback_refill(/*open_overlay_during_refill*/ false).await
+    check_scrollback_refill(None, &[512, 512, 412, 412, 212, 212, 87]).await
 }
 
 #[tokio::test]
 async fn underfilled_scrollback_resumes_after_a_page_arrives_in_the_transcript() -> Result<()> {
-    check_scrollback_refill(/*open_overlay_during_refill*/ true).await
+    check_scrollback_refill(Some(2), &[512, 512, 312, 312, 112, 87]).await
 }
 
-async fn check_scrollback_refill(open_overlay_during_refill: bool) -> Result<()> {
+#[tokio::test]
+async fn underfilled_scrollback_resumes_when_latest_opens_after_first_replay() -> Result<()> {
+    check_scrollback_refill(Some(1), &[512, 412, 412, 412, 112, 87]).await
+}
+
+async fn check_scrollback_refill(
+    open_overlay_after: Option<usize>,
+    expected_oldest: &[usize],
+) -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     // Keep initial hydration within the inline scrollback budget so refill has work to do.
     app.local_settings.tui.alternate_screen = codex_config::types::AltScreenMode::Never;
@@ -3515,12 +3523,8 @@ async fn check_scrollback_refill(open_overlay_during_refill: bool) -> Result<()>
     Box::pin(app.handle_event(&mut tui, &mut app_server, request)).await?;
     let size = tui.terminal.last_known_screen_size;
     let mut first_deadline = None;
-    // Page three either succeeds in the overlay or fails and needs an explicit retry.
-    let expected_oldest: &[usize] = if open_overlay_during_refill {
-        &[512, 512, 312, 312, 112, 87]
-    } else {
-        &[512, 512, 412, 412, 212, 212, 87]
-    };
+    // Without an overlay, fail page three and require an explicit retry.
+    let replay_after = open_overlay_after.map_or(3, |attempt| attempt + 1);
     for (index, expected) in expected_oldest.iter().enumerate() {
         let attempt = index + 1;
         let mut loaded = loop {
@@ -3532,19 +3536,19 @@ async fn check_scrollback_refill(open_overlay_during_refill: bool) -> Result<()>
             }
         };
         if attempt == 3
-            && !open_overlay_during_refill
+            && open_overlay_after.is_none()
             && let AppEvent::OlderThreadHistoryLoaded { result, .. } = &mut loaded
         {
             *result = Err("page unavailable".to_string());
         }
         Box::pin(app.handle_event(&mut tui, &mut app_server, loaded)).await?;
-        if attempt == 3 && open_overlay_during_refill {
+        if attempt == replay_after && open_overlay_after.is_some() {
             assert!(app_server.pending_older_history_cursor(thread_id).is_none());
             app.close_transcript_overlay(&mut tui);
         }
         assert_eq!(
             app.transcript_reflow.has_pending_reflow(),
-            matches!(attempt, 1 | 3) || attempt == expected_oldest.len(),
+            attempt == 1 || attempt == replay_after || attempt == expected_oldest.len(),
             "after page request {attempt}"
         );
         if attempt == 4 {
@@ -3563,7 +3567,7 @@ async fn check_scrollback_refill(open_overlay_during_refill: bool) -> Result<()>
             .find(|line| line.contains("scrollback output"))
             .expect("queued history");
         assert_eq!(oldest, format!("• scrollback output {expected}"));
-        if attempt == 2 && open_overlay_during_refill {
+        if open_overlay_after == Some(attempt) {
             assert!(app_server.pending_older_history_cursor(thread_id).is_some());
             app.handle_key_event(
                 &mut tui,
@@ -3576,7 +3580,7 @@ async fn check_scrollback_refill(open_overlay_during_refill: bool) -> Result<()>
                 Some(Overlay::Transcript(overlay)) if overlay.is_scrolled_to_bottom()
             ));
         }
-        if attempt == 3 && open_overlay_during_refill {
+        if attempt == replay_after && open_overlay_after.is_some() {
             let request = loop {
                 match app_event_rx.try_recv()? {
                     event @ AppEvent::RequestOlderScrollbackHistory { .. } => break event,
@@ -3585,7 +3589,7 @@ async fn check_scrollback_refill(open_overlay_during_refill: bool) -> Result<()>
                 }
             };
             Box::pin(app.handle_event(&mut tui, &mut app_server, request)).await?;
-        } else if attempt == 3 {
+        } else if attempt == replay_after {
             while let Ok(event) = app_event_rx.try_recv() {
                 assert!(!matches!(
                     event,
@@ -3606,7 +3610,18 @@ async fn check_scrollback_refill(open_overlay_during_refill: bool) -> Result<()>
         recorded_params(&requests, "thread/items/list").len(),
         initial_page_requests + expected_oldest.len()
     );
-    assert_eq!(tui.pending_history_lines_for_test().len(), 1050);
+    let retained = tui.pending_history_lines_for_test();
+    assert_eq!(retained.len(), 1050);
+    assert_eq!(
+        retained
+            .into_iter()
+            .map(|row| row.line.to_string())
+            .filter(|line| line.contains("scrollback output"))
+            .collect::<Vec<_>>(),
+        (87..612)
+            .map(|index| format!("• scrollback output {index}"))
+            .collect::<Vec<_>>()
+    );
 
     app_server.shutdown().await?;
     proxy.await??;

@@ -9,12 +9,70 @@ use super::reconnect::ReconnectState;
 use super::startup_bootstrap::bootstrap_server_owned_start;
 use super::startup_bootstrap::uses_server_owned_fresh_bootstrap;
 use super::*;
+use crate::bottom_pane::ComposerDraftSnapshot;
 use crate::session_start::SessionStartAction;
 use crate::session_start::SessionStartConfig;
 use crate::session_start::SessionStartOutcome;
 use crate::session_start::cancel_session_start;
 use crate::session_start::complete_session_start;
 use crate::unarchive_prompt::run_unarchive_prompt;
+
+pub(super) struct StartupInput {
+    pump: Option<StartupDraftPump>,
+    draft: Option<ComposerDraftSnapshot>,
+    confirmed: bool,
+    cancelled: bool,
+}
+
+impl StartupInput {
+    pub(super) fn new(pump: StartupDraftPump, cancelled: bool) -> Self {
+        Self {
+            pump: Some(pump),
+            draft: None,
+            confirmed: false,
+            cancelled,
+        }
+    }
+
+    pub(super) fn has_draft(&self) -> bool {
+        self.pump.is_some() || self.draft.is_some()
+    }
+
+    pub(super) async fn restore_when_ready(
+        &mut self,
+        app: &mut App,
+        tui: &mut tui::Tui,
+        app_events: &mpsc::UnboundedReceiver<AppEvent>,
+    ) -> std::io::Result<()> {
+        if app.reconnect.offline && !app.pending_startup_thread_start {
+            self.cancelled = true;
+            self.confirmed = false;
+            app.chat_widget.cancel_startup_submission();
+        }
+        // Merge-safety anchor: replay queues history before the first frame. Only the pump
+        // knows whether the next Enter continues a paste. A protected screen must own its keys.
+        if let Some(pump) = &mut self.pump
+            && app_events.is_empty()
+        {
+            if !app.reconnect.offline
+                && !app.has_queued_startup_protected_request()
+                && !app.startup_pending_protected_request
+                && !app.chat_widget.has_active_view()
+                && !app.chat_widget.has_pending_protected_request()
+            {
+                pump.flush_pending_paste_newline(tui).await?;
+            }
+            // Cancelled resume/fork text remains editable, but its confirmation cannot transfer.
+            self.confirmed = pump.take_submission_intent() && !self.cancelled;
+            self.draft = self.pump.take().map(StartupDraftPump::into_draft);
+        }
+        if app_events.is_empty() && !app.has_queued_startup_protected_request() {
+            app.chat_widget
+                .restore_startup_input_when_ready(&mut self.draft, &mut self.confirmed);
+        }
+        Ok(())
+    }
+}
 
 fn spawn_startup_thread_start(
     app_server: &AppServerSession,
@@ -1230,24 +1288,12 @@ See the Codex keymap documentation for supported actions and examples."
         {
             return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
         }
-        if app_event_rx.is_empty()
-            && !app.has_queued_startup_protected_request()
-            && !app.startup_pending_protected_request
-            && !app.chat_widget.has_active_view()
-            && !app.chat_widget.has_pending_protected_request()
-            && let Err(err) = startup_draft.flush_pending_paste_newline(tui).await
+        let mut startup_input = StartupInput::new(startup_draft, startup_session_cancelled);
+        if let Err(err) = startup_input
+            .restore_when_ready(&mut app, tui, &app_event_rx)
+            .await
         {
             return shutdown_on_startup_error(app_server, &mut other_backends, err).await;
-        }
-        // Keep cancelled resume/fork text editable, but never carry confirmation to another session.
-        let mut pending_startup_submission =
-            startup_draft.take_submission_intent() && !startup_session_cancelled;
-        let mut pending_startup_draft = Some(startup_draft.into_draft());
-        if app_event_rx.is_empty() && !app.has_queued_startup_protected_request() {
-            app.chat_widget.restore_startup_input_when_ready(
-                &mut pending_startup_draft,
-                &mut pending_startup_submission,
-            );
         }
 
         #[cfg(windows)]
@@ -1461,8 +1507,7 @@ See the Codex keymap documentation for supported actions and examples."
                     (!matches!(app.app_server_target, AppServerTarget::Embedded)
                         && has_pending_app_events)
                         || initial_session_header_pending
-                        || (pending_startup_draft.is_some()
-                            || app.startup_protected_input_boundary)
+                        || (startup_input.has_draft() || app.startup_protected_input_boundary)
                             && has_pending_app_events
                         || (!waiting_for_initial_session_configured
                             && app.has_queued_startup_protected_request());
@@ -1575,7 +1620,7 @@ See the Codex keymap documentation for supported actions and examples."
                             // Merge-safety anchor: empty startup queues alone do not make a buffered key fresh.
                             let startup_ready = app.startup_protected_input_boundary
                                 && !app.reconnect.offline
-                                && pending_startup_draft.is_none()
+                                && !startup_input.has_draft()
                                 && !waiting_for_initial_session_configured
                                 && app_event_rx.is_empty()
                                 && !app.startup_pending_protected_request
@@ -1742,15 +1787,11 @@ See the Codex keymap documentation for supported actions and examples."
                 }
                 match control {
                     AppRunControl::Continue => {
-                        if app.reconnect.offline && !app.pending_startup_thread_start {
-                            pending_startup_submission = false;
-                            app.chat_widget.cancel_startup_submission();
-                        }
-                        if app_event_rx.is_empty() && !app.has_queued_startup_protected_request() {
-                            app.chat_widget.restore_startup_input_when_ready(
-                                &mut pending_startup_draft,
-                                &mut pending_startup_submission,
-                            );
+                        if let Err(err) = startup_input
+                            .restore_when_ready(&mut app, tui, &app_event_rx)
+                            .await
+                        {
+                            break Err(err.into());
                         }
                         #[cfg(windows)]
                         if terminal_color_probe_pending

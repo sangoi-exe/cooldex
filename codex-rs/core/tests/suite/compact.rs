@@ -6696,45 +6696,63 @@ async fn pending_prompt_after_completion_without_usage(fresh_injection: bool) ->
     Ok(())
 }
 
+#[test_case(false, true; "live")]
+#[test_case(true, true; "cold resume")]
+#[test_case(true, false; "cold resume without injection compacts")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn pending_prompt_preserves_injected_instructions() -> Result<()> {
+async fn pending_prompt_preserves_injected_instructions(restart: bool, inject: bool) -> Result<()> {
     skip_if_no_network!(Ok(()));
     let server = start_mock_server().await;
-    let requests = mount_sse_sequence(
-        &server,
-        vec![
-            sse(vec![
-                ev_assistant_message("seed", FIRST_REPLY),
-                ev_completed_with_tokens("r1", /*total_tokens*/ 2_000),
-            ]),
-            sse(vec![
-                ev_assistant_message("answer", FINAL_REPLY),
-                ev_completed("r2"),
-            ]),
-        ],
-    )
-    .await;
-    let test = test_codex()
-        .with_config(|config| config.model_auto_compact_token_limit = Some(5_000))
-        .build_with_auto_env(&server)
-        .await?;
+    let mut responses = vec![sse(vec![
+        ev_assistant_message("seed", FIRST_REPLY),
+        ev_completed_with_tokens("r1", /*total_tokens*/ 2_000),
+    ])];
+    if !inject {
+        responses.push(remote_v2_compaction_response());
+    }
+    responses.push(sse(vec![
+        ev_assistant_message("answer", FINAL_REPLY),
+        ev_completed("r2"),
+    ]));
+    let requests = mount_sse_sequence(&server, responses).await;
+    let builder = || {
+        test_codex()
+            .with_model("gpt-5.5")
+            .with_config(|config| config.model_auto_compact_token_limit = Some(30_000))
+    };
+    let mut test = builder().build_with_auto_env(&server).await?;
     test.submit_text_turn("first").await?;
     let instruction = "Use the new workspace.";
-    test.codex
-        .inject_response_items_for_turn(vec![serde_json::from_value(json!({
-            "type": "message", "role": "developer",
-            "content": [{"type": "input_text", "text": instruction}]
-        }))?])
-        .await?;
-    let prompt = "word".repeat(3_500);
+    if inject {
+        test.codex
+            .inject_response_items(vec![serde_json::from_value(json!({
+                "type": "message", "role": "developer",
+                "content": [{"type": "input_text", "text": instruction}]
+            }))?])
+            .await?;
+    }
+    if restart {
+        test = builder().restart_with_auto_env(&server, &test).await?;
+    }
+    let prompt = "word".repeat(28_500);
     test.submit_text_turn(&prompt).await?;
     let requests = requests.requests();
+    if !inject {
+        assert_eq!(requests.len(), 3);
+        assert_eq!(requests[1].inputs_of_type("compaction_trigger").len(), 1);
+        assert!(!requests[1].message_input_texts("user").contains(&prompt));
+        assert!(requests[2].message_input_texts("user").contains(&prompt));
+        return Ok(());
+    }
     assert_eq!(requests.len(), 2);
-    assert!(
+    assert!(requests[1].inputs_of_type("compaction_trigger").is_empty());
+    assert_eq!(
         requests[1]
             .message_input_texts("developer")
             .iter()
-            .any(|text| text == instruction)
+            .filter(|text| text.as_str() == instruction)
+            .count(),
+        1
     );
     assert!(requests[1].message_input_texts("user").contains(&prompt));
     Ok(())

@@ -799,6 +799,8 @@ impl ContextManager {
         }
         self.items = Arc::new(items);
         self.reset_last_usage_boundary();
+        // Merge-safety anchor: replay can end with idle developer input, but an installed compaction starts a complete new baseline.
+        self.last_accepted_input_item_count = self.items.len();
         self.history_version = self.history_version.saturating_add(1);
         if promoted {
             self.reset_version = self.history_version;
@@ -960,9 +962,8 @@ impl ContextManager {
         self.set_token_info_with_boundary(Some(info), covered_item_count);
     }
 
-    /// A replacement starts a new input baseline. Only token accounting approximates coverage from the last model output.
+    /// Replay has no sampling cursor. Approximate coverage through the last model output, retaining the full baseline when there is none.
     fn reset_last_usage_boundary(&mut self) {
-        self.last_accepted_input_item_count = self.items.len();
         self.last_model_output_item_count = self
             .items
             .iter()
@@ -971,6 +972,7 @@ impl ContextManager {
         self.last_server_reported_usage_item_count = self
             .last_model_output_item_count
             .unwrap_or(self.items.len());
+        self.last_accepted_input_item_count = self.last_server_reported_usage_item_count;
     }
 
     fn get_non_last_reasoning_items_tokens(&self) -> i64 {

@@ -2,6 +2,7 @@ use super::session_lifecycle_requests::recorded_params;
 use super::session_lifecycle_requests::start_recording_remote_app_server;
 use super::*;
 use crate::ThreadParamsMode;
+use crate::app::startup::StartupInput;
 use crate::app_event_sender::AppEventSender;
 use crate::bottom_pane::BottomPane;
 use crate::bottom_pane::BottomPaneParams;
@@ -1576,26 +1577,102 @@ async fn fresh_startup_thread_drains_buffered_approval_before_draft_handoff() ->
 }
 
 #[tokio::test]
+async fn resumed_history_keeps_a_split_raw_paste_in_the_editable_draft() -> Result<()> {
+    use crate::startup_draft::tests::raw_paste_events;
+    use crate::startup_draft::tests::resume_paste_pump;
+
+    let (mut app, mut app_event_rx, mut op_rx) = make_test_app_with_channels().await;
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut app_server =
+        crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
+    app.startup_protected_input_boundary = true;
+    app.enqueue_primary_thread_session(
+        test_thread_session(ThreadId::new(), app.config.cwd.to_path_buf()),
+        vec![test_turn(
+            "turn-1",
+            TurnStatus::Completed,
+            vec![ThreadItemPayload::UserMessage {
+                id: "user-1".to_string(),
+                client_id: None,
+                content: vec![AppServerUserInput::Text {
+                    text: "earlier prompt".to_string(),
+                    text_elements: Vec::new(),
+                }],
+            }],
+        )],
+    )
+    .await?;
+
+    tokio::time::pause();
+    let (mut pump, keys) = resume_paste_pump();
+    for event in raw_paste_events("问题\n\t\tx") {
+        keys.send(event).unwrap();
+    }
+    pump.flush_pending_events(&mut tui).await?;
+    let mut input = StartupInput::new(pump, /*cancelled*/ false);
+    input
+        .restore_when_ready(&mut app, &mut tui, &app_event_rx)
+        .await?;
+    assert!(input.has_draft());
+    assert!(app.chat_widget.composer_is_empty());
+    for event in raw_paste_events("\ny") {
+        keys.send(event).unwrap();
+    }
+    drop(keys);
+
+    let mut replayed = false;
+    while let Ok(event) = app_event_rx.try_recv() {
+        replayed |= matches!(event, AppEvent::EndInitialHistoryReplayBuffer);
+        assert!(!matches!(
+            event,
+            AppEvent::SubmitThreadOp {
+                op: Op::UserTurn { .. },
+                ..
+            } | AppEvent::CodexOp(Op::UserTurn { .. })
+        ));
+        Box::pin(app.handle_event(&mut tui, &mut app_server, event)).await?;
+        input
+            .restore_when_ready(&mut app, &mut tui, &app_event_rx)
+            .await?;
+    }
+    tokio::time::resume();
+    assert!(replayed);
+    assert!(!input.has_draft());
+    assert_eq!(
+        app.chat_widget.composer_text_with_pending(),
+        "问题\n\t\tx\ny"
+    );
+    assert!(
+        !app.chat_widget
+            .handle_startup_submission_key(KeyCode::Enter.into())
+    );
+    while let Ok(op) = op_rx.try_recv() {
+        assert!(!matches!(op, Op::UserTurn { .. }));
+    }
+    app_server.shutdown().await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn queued_startup_app_event_owns_protected_view_before_draft_restore() -> Result<()> {
     let (mut app, mut app_event_rx, _op_rx) = make_test_app_with_channels().await;
     while app_event_rx.try_recv().is_ok() {}
 
-    let (mut startup_pane, _startup_app_event_rx) = startup_bottom_pane();
-    startup_pane.set_composer_text("inspect @src".to_string(), Vec::new(), Vec::new());
-    let mut pending_startup_draft = Some(startup_pane.composer_draft_snapshot());
+    let mut tui = crate::tui::test_support::make_test_tui()?;
+    let mut pump = crate::startup_draft::tests::startup_test_pump_with_input("inspect @src");
+    pump.flush_pending_events(&mut tui).await?;
+    let mut input = StartupInput::new(pump, /*cancelled*/ false);
     app.app_event_tx.send(AppEvent::OpenApprovalsPopup);
 
-    if app_event_rx.is_empty() {
-        app.chat_widget
-            .restore_startup_draft_when_ready(&mut pending_startup_draft);
-    }
-    assert!(pending_startup_draft.is_some());
+    input
+        .restore_when_ready(&mut app, &mut tui, &app_event_rx)
+        .await?;
+    assert!(input.has_draft());
     assert!(app.chat_widget.composer_is_empty());
 
     let event = app_event_rx
         .try_recv()
         .expect("protected startup app event should be queued");
-    let mut tui = crate::tui::test_support::make_test_tui()?;
     let mut app_server =
         crate::start_embedded_app_server_for_picker(app.chat_widget.config_ref()).await?;
     assert!(!app.chat_widget.has_active_view());
@@ -1603,14 +1680,10 @@ async fn queued_startup_app_event_owns_protected_view_before_draft_restore() -> 
 
     assert!(matches!(control, AppRunControl::Continue));
     assert!(app.chat_widget.has_active_view());
-    app.chat_widget
-        .restore_startup_draft_when_ready(&mut pending_startup_draft);
-    assert_eq!(
-        pending_startup_draft
-            .as_ref()
-            .map(|draft| draft.text.as_str()),
-        Some("inspect @src")
-    );
+    input
+        .restore_when_ready(&mut app, &mut tui, &app_event_rx)
+        .await?;
+    assert!(input.has_draft());
     assert!(app.chat_widget.composer_is_empty());
 
     while let Ok(event) = app_event_rx.try_recv() {
@@ -1620,6 +1693,12 @@ async fn queued_startup_app_event_owns_protected_view_before_draft_restore() -> 
         );
     }
 
+    app.chat_widget.handle_key_event(KeyCode::Esc.into());
+    input
+        .restore_when_ready(&mut app, &mut tui, &app_event_rx)
+        .await?;
+    assert!(!input.has_draft());
+    assert_eq!(app.chat_widget.composer_text_with_pending(), "inspect @src");
     app_server.shutdown().await?;
     Ok(())
 }

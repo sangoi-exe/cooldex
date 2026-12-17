@@ -510,6 +510,7 @@ impl TranscriptView {
             });
         self.disclosure
             .set_open(&focus, cells[index].as_ref(), &ids, open);
+        self.search.invalidate_saved_disclosure(displayed_key, &ids);
         self.disclosure.focused = Some(Focus::Group(ids));
         self.position = Position::Reading(anchor);
         self.cache.clear();
