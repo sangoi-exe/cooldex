@@ -3,6 +3,7 @@
 
 use super::McpBinding;
 use super::McpBindingCatalog;
+use super::PreparedMcpCall;
 use super::PreparedToolInfo;
 use crate::CODEX_APPS_MCP_SERVER_NAME;
 use crate::MCP_TOOL_CODEX_APPS_META_KEY;
@@ -54,7 +55,7 @@ impl McpBinding {
         };
         let Some(call) = self
             .prepare_call(&original.server_name, &original.tool.name)
-            .filter(|call| call.is_host_owned_apps())
+            .filter(PreparedMcpCall::is_host_owned_apps)
         else {
             return SearchDiscovery::Unavailable;
         };
