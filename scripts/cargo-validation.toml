@@ -922,6 +922,7 @@ patterns = [
   "tools/argument-comment-lint/test-with-clippy-compat.sh",
   "tools/argument-comment-lint/ui/uncommented_literal.stderr",
   "tools/argument-comment-lint/wrapper_common.py",
+  "tools/upstream-triage.py",
 ]
 
 # Repository metadata and documentation do not select executable validation.

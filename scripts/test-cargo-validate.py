@@ -6971,6 +6971,7 @@ class CargoValidateTests(unittest.TestCase):
             "tools/argument-comment-lint/test-with-clippy-compat.sh",
             "tools/argument-comment-lint/ui/uncommented_literal.stderr",
             "tools/argument-comment-lint/wrapper_common.py",
+            "tools/upstream-triage.py",
             "CHANGELOG.md",
             "README.md",
             "third_party/v8/README.md",
