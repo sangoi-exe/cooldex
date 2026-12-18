@@ -14092,17 +14092,22 @@ fn gate_before_registration(
 
 #[tokio::test]
 async fn shutdown_during_registration_never_reports_a_started_user_turn() {
-    let (mut session, turn) = make_session_and_context().await;
-    let gate = gate_before_registration(&mut session, &turn);
-    let session = Arc::new(session);
+    let (mut session, turn, rx) = make_session_and_context_with_rx().await;
+    let gate = gate_before_registration(Arc::get_mut(&mut session).expect("unique session"), &turn);
+    let before = session.thread_settings_snapshot().await;
+    assert_eq!(before.service_tier, None);
     let start = super::turn_input::handle(
         &session,
         TurnInputRequest::user_input(vec![UserInput::Text {
             text: "new user input".into(),
             text_elements: Vec::new(),
-        }]),
+        }])
+        .with_thread_settings(ThreadSettingsOverrides {
+            service_tier: Some(Some(ServiceTier::Fast.request_value().to_string())),
+            ..Default::default()
+        }),
         TurnInputMode::StartOrSteer,
-        turn.sub_id,
+        turn.sub_id.clone(),
     );
     tokio::pin!(start);
     tokio::select! {
@@ -14116,6 +14121,13 @@ async fn shutdown_during_registration_never_reports_a_started_user_turn() {
         TurnInputSubmission::NotSubmitted {
             reason: codex_protocol::turn_input::NotSubmittedReason::ServerDraining,
         }
+    );
+    let published = std::iter::from_fn(|| rx.try_recv().ok()).any(|event| {
+        event.id == turn.sub_id && matches!(event.msg, EventMsg::ThreadSettingsApplied(_))
+    });
+    assert_eq!(
+        (session.thread_settings_snapshot().await, published),
+        (before, false)
     );
 }
 

@@ -25,6 +25,7 @@ use codex_protocol::config_types::ModeKind;
 use codex_protocol::config_types::ReasoningSummary;
 use codex_protocol::config_types::ServiceTier;
 use codex_protocol::config_types::Settings;
+use codex_protocol::error::CodexErr;
 use codex_protocol::items::TurnItem;
 use codex_protocol::models::ImageReference;
 use codex_protocol::models::PermissionProfile;
@@ -4027,11 +4028,13 @@ async fn pre_sampling_compact_falls_back_after_previous_model_stream_retries_are
 
 /// Both compaction models keep the configured retry budget when the server supplies advice,
 /// including the selected model's final attempt.
-#[test_case::test_case(2; "selected_model_recovers")]
-#[test_case::test_case(3; "selected_model_exhausts_retries")]
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[test_case::test_case(2, false; "selected_model_recovers")]
+#[test_case::test_case(3, false; "selected_model_exhausts_retries")]
+#[test_case::test_case(3, true; "websocket_cooldown_expires_during_compaction")]
+#[tokio::test]
 async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_model(
     selected_model_failures: usize,
+    expire_websocket_cooldown: bool,
 ) {
     skip_if_no_network!();
 
@@ -4060,6 +4063,14 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
         overload.clone(),
         overload.clone(),
     ];
+    if expire_websocket_cooldown {
+        wiremock::Mock::given(wiremock::matchers::method("GET"))
+            .and(wiremock::matchers::path("/v1/responses"))
+            .respond_with(wiremock::ResponseTemplate::new(500))
+            .mount(&server)
+            .await;
+        responses[1] = overload.clone().insert_header("Retry-After", "30");
+    }
     responses.extend(vec![overload; selected_model_failures]);
     if selected_model_failures < 3 {
         responses.extend([
@@ -4072,6 +4083,7 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
     }
     let request_log = mount_response_sequence(&server, responses).await;
     let mut model_provider = openai_model_provider(&server);
+    model_provider.supports_websockets = expire_websocket_cooldown;
     model_provider.request_max_retries = Some(0);
     model_provider.stream_max_retries = Some(2);
     let test = test_codex()
@@ -4104,6 +4116,18 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
         ))
         .await
         .expect("submit selected-model turn");
+    if expire_websocket_cooldown {
+        // Hold the first old-model HTTP retry until the original fallback has expired.
+        let overload_details = Some(CodexErr::ServerOverloaded.to_string());
+        wait_for_event(&test.codex, |event| {
+            matches!(event, EventMsg::StreamError(error) if error.additional_details == overload_details)
+        })
+        .await;
+        assert_eq!(request_log.requests().len(), 2);
+        tokio::time::pause();
+        tokio::time::advance(std::time::Duration::from_mins(5)).await;
+        tokio::time::resume();
+    }
     if selected_model_failures < 3 {
         assert_compaction_uses_turn_lifecycle_id(&test.codex).await;
     } else {
@@ -4146,6 +4170,18 @@ async fn pre_sampling_compact_advised_errors_fall_back_then_retry_on_selected_mo
         expected_models.push(selected_model); // Sampling after compaction succeeds.
     }
     assert_eq!(actual_models, expected_models);
+    if expire_websocket_cooldown {
+        let requests = server.received_requests().await.unwrap();
+        let methods: Vec<_> = requests
+            .iter()
+            .filter(|req| req.url.path().ends_with("/responses"))
+            .map(|req| req.method.as_str())
+            .collect();
+        // Only prewarm and the first turn upgrade. HTTP covers that turn, the hidden
+        // handoff and three attempts on each model within the same compaction.
+        assert_eq!(methods[..4], ["GET"; 4]);
+        assert_eq!(methods[4..], ["POST"; 8]);
+    }
 }
 
 #[test_case::test_case("invalid", false, 1, 0; "invalid_request")]
