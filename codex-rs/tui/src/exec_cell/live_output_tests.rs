@@ -256,6 +256,56 @@ fn bounded_redraw_counts_a_joined_emoji_once_at_window_edges() {
 }
 
 #[test]
+fn bounded_redraw_keeps_a_joined_emoji_across_an_erase_and_raw_flush() {
+    // The erase leaves 5,136 blank cells. The first raw buffer ends just after
+    // the woman, but the joined emoji occupies two cells for the entire row.
+    let row = format!(
+        "{}\x1b[2K👩‍💻{}\r{}",
+        "é".repeat(5_136),
+        "y".repeat(6_862),
+        "x".repeat(11_000)
+    );
+    let mut pending = super::PendingLine::default();
+    pending.push_str(&row);
+    let mut live = LiveCommandOutput::default();
+    live.push_str(&"-".repeat(LIVE_COMMAND_OUTPUT_MAX_BYTES));
+    live.push_str("\n");
+    live.push_str(&row);
+    let preview = live.lines().next_back().expect("progress row").into_owned();
+    let suffixes = [pending.render(), preview].map(|line| {
+        let text = crate::exec_cell::plain_output_text(line);
+        text.len() - text.trim_end_matches('y').len()
+    });
+    assert_eq!(suffixes, [1_000, 1_000]);
+}
+
+#[test]
+fn short_redraws_preserve_the_styled_suffix() {
+    let initial = format!("\x1b[31m{}\x1b[0m\r", "y".repeat(5_000));
+    let updates = "X\r".repeat(4_096);
+    let source = format!("{initial}{updates}");
+    let started = std::time::Instant::now();
+    let intact = super::command_output_line(&source);
+    let intact_time = started.elapsed();
+    let mut row = super::PendingLine::default();
+    row.push_str(&initial);
+    let started = std::time::Instant::now();
+    row.push_str(&updates);
+    let bounded_time = started.elapsed();
+    eprintln!("intact={intact_time:?} bounded={bounded_time:?}");
+
+    let expected = format!("X\x1b[31m{}", "y".repeat(4_999));
+    let base = ratatui::style::Style::reset();
+    for actual in [intact.as_ref(), &row.render()] {
+        assert!(
+            ansi_escape_line(actual)
+                .styled_graphemes(base)
+                .eq(ansi_escape_line(&expected).styled_graphemes(base))
+        );
+    }
+}
+
+#[test]
 fn long_redraw_overwrites_columns_before_abbreviating_the_row() {
     let mut output = LiveCommandOutput::default();
     output.push_str(&"x".repeat(LIVE_COMMAND_OUTPUT_MAX_BYTES));

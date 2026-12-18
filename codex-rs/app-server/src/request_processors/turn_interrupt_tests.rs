@@ -241,6 +241,128 @@ impl TurnLifecycleContributor for ReservationGate {
 }
 
 #[tokio::test]
+async fn rejected_reservation_preserves_deferred_goal_and_never_owns_it() -> anyhow::Result<()> {
+    use codex_config::ConfigLayerStack;
+    use codex_config::Constrained;
+    use codex_core::ConfigRefreshOutcome;
+    use codex_core::TurnInputRequest;
+    use codex_goal_extension::GoalExtensionConfig;
+    use codex_goal_extension::GoalRuntimeHandle;
+    use codex_goal_extension::GoalService;
+    use codex_protocol::config_types::ApprovalsReviewer;
+    use codex_protocol::protocol::SessionSource;
+    use codex_protocol::user_input::UserInput;
+    use codex_state::ThreadGoalStatus;
+    use codex_utils_absolute_path::AbsolutePathBuf;
+
+    let home = Arc::new(tempfile::tempdir()?);
+    let state = codex_state::StateRuntime::init(
+        codex_state::SqliteConfig::new_for_testing(AbsolutePathBuf::try_from(home.path())?),
+        "test-provider".to_string(),
+    )
+    .await?;
+    let gate = Arc::new(ReservationGate::default());
+    let mut registry = ExtensionRegistryBuilder::new();
+    codex_goal_extension::install_with_backend(
+        &mut registry,
+        state.clone(),
+        AnalyticsEventsClient::disabled(),
+        /*metrics_client*/ None,
+        std::sync::Weak::new(),
+        Arc::new(GoalService::new()),
+        |_| GoalExtensionConfig {
+            enabled: true,
+            max_goal_token_budget: None,
+        },
+    );
+    registry.turn_lifecycle_contributor(gate.clone());
+    let server = wiremock::MockServer::start().await;
+    let test = test_codex()
+        .with_home(home)
+        .with_extensions(Arc::new(registry.build()))
+        .build_with_auto_env(&server)
+        .await?;
+    let thread_id = test.session_configured.thread_id;
+    let metadata = codex_state::ThreadMetadataBuilder::new(
+        thread_id,
+        test.session_configured
+            .rollout_path
+            .clone()
+            .expect("rollout"),
+        chrono::Utc::now(),
+        SessionSource::Cli,
+    );
+    state
+        .upsert_thread(&metadata.build("test-provider"))
+        .await?;
+    let goals = state.thread_goals();
+    let goal = goals
+        .replace_thread_goal(thread_id, "inherited", ThreadGoalStatus::Active, None)
+        .await?;
+    goals.replace_thread_goal_snapshot(&goal).await?;
+    assert!(
+        goals
+            .has_thread_goal_continuation_deferral(thread_id)
+            .await?
+    );
+
+    let start = test
+        .codex
+        .start_or_steer_turn(TurnInputRequest::user_input(vec![UserInput::Text {
+            text: "start".into(),
+            text_elements: vec![],
+        }]));
+    tokio::pin!(start);
+    tokio::select! {
+        result = tokio::time::timeout(std::time::Duration::from_secs(10), gate.entered.notified()) => result?,
+        result = &mut start => anyhow::bail!("turn start unexpectedly completed before the reservation gate: {result:?}"),
+    }
+    let turn_id = gate.turn_id.get().expect("captured reserved ID");
+    let current = test.codex.config().await;
+    let mut next = current.as_ref().clone();
+    let layers = &current.config_layer_stack;
+    let mut requirements = layers.requirements().clone();
+    requirements.approvals_reviewer.value = Constrained::allow_only(ApprovalsReviewer::AutoReview);
+    next.config_layer_stack = ConfigLayerStack::new(
+        layers.all_layers_low_to_high().cloned().collect(),
+        requirements,
+        layers.requirements_toml().clone(),
+    )?;
+    assert_eq!(
+        test.codex.refresh_mcp_config(current, next).await,
+        ConfigRefreshOutcome::Published
+    );
+    gate.release.notify_one();
+    let error = start
+        .await
+        .expect_err("live review requirement must reject start");
+    let CodexErrorDetails::InvalidRequest(message) = error.details() else {
+        anyhow::bail!("unexpected live-admission error: {error}");
+    };
+    assert!(message.contains("automatic approval review is unavailable"));
+    assert_eq!(test.codex.installed_turn_id().await, None);
+
+    // A usage limit for a rejected turn must not stop the inherited goal.
+    test.codex
+        .thread_extension_data()
+        .get::<GoalRuntimeHandle>()
+        .expect("goal runtime")
+        .usage_limit_active_goal_for_turn(turn_id)
+        .await
+        .map_err(anyhow::Error::msg)?;
+    let deferred = goals
+        .has_thread_goal_continuation_deferral(thread_id)
+        .await?;
+    let goal = goals
+        .get_thread_goal(thread_id)
+        .await?
+        .expect("inherited goal");
+    test.codex.shutdown_and_wait().await?;
+    assert_eq!((deferred, goal.status), (true, ThreadGoalStatus::Active));
+    Ok(())
+}
+
+#[tokio::test]
 async fn unopened_reservation_does_not_register_interrupt_waiter() -> anyhow::Result<()> {
     use codex_core::TurnInputRequest;
     use codex_core::TurnInputSubmission;
