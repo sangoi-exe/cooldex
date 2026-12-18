@@ -171,7 +171,7 @@ async fn handle_response_stream_error_inner(
     if retry_state.retries >= max_retries
         && client_session.try_switch_fallback_transport(
             &turn_context.session_telemetry,
-            turn_context.model_info(),
+            retry_after.map(|advice| advice.deadline()),
         )
     {
         // Changing transport must not bypass the server's retry deadline.
@@ -195,7 +195,7 @@ async fn handle_response_stream_error_inner(
 
         // Keep quick reconnects quiet in release builds, but explain long server-directed waits.
         let first_websocket_retry =
-            retry_count == 1 && sess.services.model_client.responses_websocket_enabled();
+            retry_count == 1 && client_session.responses_websocket_enabled();
         let long_first_wait =
             first_websocket_retry && should_report_first_websocket_retry(request, &err, delay);
         if long_first_wait && matches!(err.details(), CodexErrorDetails::ServerOverloaded) {

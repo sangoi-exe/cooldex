@@ -1837,6 +1837,7 @@ async fn run_sampling_request(
         &step_context.session_telemetry,
         top_level_instructions.is_none(),
     );
+    client_session.begin_foreground_request();
     let mut retry_state = ResponsesStreamRetryState::default();
     let mut initial_input = Some(input);
     let mut notify_messages = Vec::new();

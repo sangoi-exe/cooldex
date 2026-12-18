@@ -30,7 +30,7 @@ use wiremock::http::Method;
 use wiremock::matchers::method;
 use wiremock::matchers::path_regex;
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[tokio::test]
 async fn websocket_fallback_switches_to_http_on_upgrade_required_connect() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
@@ -41,9 +41,12 @@ async fn websocket_fallback_switches_to_http_on_upgrade_required_connect() -> Re
         .mount(&server)
         .await;
 
-    let response_mock = mount_sse_once(
+    let response_mock = mount_sse_sequence(
         &server,
-        sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+        vec![
+            sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
+            sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
+        ],
     )
     .await;
 
@@ -62,22 +65,20 @@ async fn websocket_fallback_switches_to_http_on_upgrade_required_connect() -> Re
     let test = builder.build(&server).await?;
 
     test.submit_turn("hello").await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(10)).await;
+    tokio::time::resume();
+    test.submit_turn("still here").await?;
 
     let requests = server.received_requests().await.unwrap_or_default();
-    let websocket_attempts = requests
+    let methods: Vec<_> = requests
         .iter()
-        .filter(|req| req.method == Method::GET && req.url.path().ends_with("/responses"))
-        .count();
-    let http_attempts = requests
-        .iter()
-        .filter(|req| req.method == Method::POST && req.url.path().ends_with("/responses"))
-        .count();
-
-    // The startup prewarm request sees 426 and immediately switches the session to HTTP fallback,
-    // so the first turn goes straight to HTTP with no additional websocket connect attempt.
-    assert_eq!(websocket_attempts, 1);
-    assert_eq!(http_attempts, 1);
-    assert_eq!(response_mock.requests().len(), 1);
+        .filter(|req| req.url.path().ends_with("/responses"))
+        .map(|req| req.method.as_str())
+        .collect();
+    // Unlike temporary fallback, the startup prewarm's 426 survives the cooldown.
+    assert_eq!(methods, ["GET", "POST", "POST"]);
+    assert_eq!(response_mock.requests().len(), 2);
 
     Ok(())
 }
@@ -206,8 +207,8 @@ async fn websocket_fallback_hides_first_websocket_retry_stream_error() -> Result
     Ok(())
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn websocket_fallback_is_sticky_across_turns() -> Result<()> {
+#[tokio::test]
+async fn websocket_fallback_retries_at_next_sample_after_cooldown() -> Result<()> {
     skip_if_no_network!(Ok(()));
 
     let server = responses::start_mock_server().await;
@@ -216,6 +217,7 @@ async fn websocket_fallback_is_sticky_across_turns() -> Result<()> {
         vec![
             sse(vec![ev_response_created("resp-1"), ev_completed("resp-1")]),
             sse(vec![ev_response_created("resp-2"), ev_completed("resp-2")]),
+            sse(vec![ev_response_created("resp-3"), ev_completed("resp-3")]),
         ],
     )
     .await;
@@ -226,7 +228,7 @@ async fn websocket_fallback_is_sticky_across_turns() -> Result<()> {
             config.model_provider.base_url = Some(base_url);
             config.model_provider.wire_api = WireApi::Responses;
             config.model_provider.supports_websockets = true;
-            config.model_provider.stream_max_retries = Some(2);
+            config.model_provider.stream_max_retries = Some(0);
             config.model_provider.request_max_retries = Some(0);
         }
     });
@@ -235,23 +237,19 @@ async fn websocket_fallback_is_sticky_across_turns() -> Result<()> {
     test.submit_turn("first").await?;
     test.submit_turn("second").await?;
 
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(5)).await;
+    tokio::time::resume();
+    test.submit_turn("third").await?;
+
     let requests = server.received_requests().await.unwrap_or_default();
-    let websocket_attempts = requests
+    let methods: Vec<_> = requests
         .iter()
-        .filter(|req| req.method == Method::GET && req.url.path().ends_with("/responses"))
-        .count();
-    let http_attempts = requests
-        .iter()
-        .filter(|req| req.method == Method::POST && req.url.path().ends_with("/responses"))
-        .count();
-
-    // WebSocket attempts all happen on the first turn:
-    // 1 deferred request prewarm attempt (startup) + 3 stream attempts
-    // (initial try + 2 retries) before fallback.
-    // Fallback is sticky, so the second turn stays on HTTP and adds no websocket attempts.
-    assert_eq!(websocket_attempts, 4);
-    assert_eq!(http_attempts, 2);
-    assert_eq!(response_mock.requests().len(), 2);
-
+        .filter(|req| req.url.path().ends_with("/responses"))
+        .map(|req| req.method.as_str())
+        .collect();
+    // Prewarm and the first handshake fail; only the third turn tries again.
+    assert_eq!(methods, ["GET", "GET", "POST", "POST", "GET", "POST"]);
+    assert_eq!(response_mock.requests().len(), 3);
     Ok(())
 }

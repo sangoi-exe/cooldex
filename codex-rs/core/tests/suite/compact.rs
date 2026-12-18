@@ -4203,6 +4203,56 @@ async fn manual_local_compaction_uses_typed_retry_policy(
     Ok(())
 }
 
+#[tokio::test]
+async fn foreground_remote_compaction_retries_websocket_after_cooldown() -> Result<()> {
+    skip_if_no_network!(Ok(()));
+    let server = start_mock_server().await;
+    let responses = mount_sse_sequence(
+        &server,
+        vec![
+            sse(vec![
+                ev_assistant_message("m1", FIRST_REPLY),
+                ev_completed("r1"),
+            ]),
+            remote_v2_compaction_response(),
+        ],
+    )
+    .await;
+    let mut provider = openai_model_provider(&server);
+    provider.supports_websockets = true;
+    provider.request_max_retries = Some(0);
+    provider.stream_max_retries = Some(0);
+    let test = test_codex()
+        .with_auth(CodexAuth::create_dummy_chatgpt_auth_for_testing())
+        .with_model("gpt-5.4")
+        .with_config(move |config| config.model_provider = provider)
+        .build_with_auto_env(&server)
+        .await?;
+    test.submit_turn("before compaction").await?;
+    tokio::time::pause();
+    tokio::time::advance(std::time::Duration::from_mins(5)).await;
+    tokio::time::resume();
+    test.codex.submit(Op::Compact).await?;
+    wait_for_event(&test.codex, |event| {
+        matches!(event, EventMsg::TurnComplete(_))
+    })
+    .await;
+
+    let requests = server.received_requests().await.unwrap();
+    let methods: Vec<_> = requests
+        .iter()
+        .filter(|req| req.url.path().ends_with("/responses"))
+        .map(|req| req.method.as_str())
+        .collect();
+    // The hidden handoff stays on HTTP; only the foreground compact can retry the upgrade.
+    assert_eq!(methods, ["GET", "GET", "POST", "POST", "GET", "POST"]);
+    assert_eq!(
+        responses.requests()[1].input().last(),
+        Some(&json!({"type": "compaction_trigger"}))
+    );
+    Ok(())
+}
+
 /// Manual compaction keeps the configured retry limit even when the server supplies advice.
 #[test_case::test_case(0; "no_retries")]
 #[test_case::test_case(2; "two_retries")]

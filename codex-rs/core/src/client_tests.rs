@@ -1632,14 +1632,7 @@ fn maintenance_session_keeps_websocket_and_turn_state_isolated() {
             /*include_internal*/ false,
         )
         .expect("build cached responses request");
-    {
-        let mut cached_websocket_session = client
-            .state
-            .cached_websocket_session
-            .lock()
-            .expect("cached websocket session mutex should not be poisoned");
-        cached_websocket_session.last_request = Some(cached_request.clone());
-    }
+    client.websocket_state().cached.last_request = Some(cached_request.clone());
 
     let mut maintenance_session = client.new_maintenance_session();
     assert!(maintenance_session.websocket_session.last_request.is_none());
@@ -1655,27 +1648,17 @@ fn maintenance_session_keeps_websocket_and_turn_state_isolated() {
     maintenance_request.max_output_tokens = Some(128);
     maintenance_session.websocket_session.last_request = Some(maintenance_request.clone());
     assert!(maintenance_session.responses_websocket_enabled());
-    assert!(
-        maintenance_session
-            .try_switch_fallback_transport(&test_session_telemetry(), &test_model_info())
-    );
+    assert!(maintenance_session.try_switch_fallback_transport(&test_session_telemetry(), None));
     assert!(!maintenance_session.responses_websocket_enabled());
     assert!(maintenance_session.websocket_session.last_request.is_none());
     assert!(client.responses_websocket_enabled());
     maintenance_session.websocket_session.last_request = Some(maintenance_request);
     drop(maintenance_session);
 
-    {
-        let cached_websocket_session = client
-            .state
-            .cached_websocket_session
-            .lock()
-            .expect("cached websocket session mutex should not be poisoned");
-        assert_eq!(
-            cached_websocket_session.last_request.as_ref(),
-            Some(&cached_request)
-        );
-    }
+    assert_eq!(
+        client.websocket_state().cached.last_request.as_ref(),
+        Some(&cached_request)
+    );
 
     let normal_session = client.new_session();
     assert_eq!(
@@ -1684,6 +1667,186 @@ fn maintenance_session_keeps_websocket_and_turn_state_isolated() {
     );
     assert_eq!(normal_session.turn_state.token.get(), None);
     assert!(normal_session.responses_websocket_enabled());
+}
+
+fn websocket_test_client(uri: &str) -> (ModelClient, CodexResponsesMetadata) {
+    let mut client = test_model_client(SessionSource::Cli);
+    let mut provider = custom_model_provider();
+    provider.base_url = Some(uri.to_owned());
+    provider.supports_websockets = true;
+    Arc::get_mut(&mut client.state).unwrap().provider = create_model_provider(provider, None);
+    let metadata = test_responses_metadata_for_client(
+        &client,
+        Some("turn"),
+        format!("{}:0", client.state.thread_id),
+        None,
+        TestCodexResponsesRequestKind::Turn,
+    );
+    (client, metadata)
+}
+
+#[tokio::test]
+async fn websocket_prewarm_invalidated_during_attestation_skips_upgrade() -> anyhow::Result<()> {
+    core_test_support::skip_if_no_network!(Ok(()));
+    #[derive(Debug)]
+    struct HoldAttestation(tokio::sync::Barrier);
+
+    impl AttestationProvider for HoldAttestation {
+        fn header_for_request(&self, _: AttestationContext) -> GenerateAttestationFuture<'_> {
+            Box::pin(async {
+                self.0.wait().await;
+                self.0.wait().await;
+                None
+            })
+        }
+    }
+
+    let server = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(426))
+        .expect(0)
+        .mount(&server)
+        .await;
+    let (mut client, metadata) = websocket_test_client(&server.uri());
+    let gate = Arc::new(HoldAttestation(tokio::sync::Barrier::new(2)));
+    let state = Arc::get_mut(&mut client.state).unwrap();
+    state.include_attestation = true;
+    state.attestation_provider = Some(gate.clone());
+    let mut startup = client.new_session();
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let (result, ()) = tokio::join!(
+        startup.preconnect_websocket(&model, None, &telemetry, &metadata),
+        async {
+            gate.0.wait().await;
+            let mut turn = client.new_session();
+            assert!(turn.try_switch_fallback_transport(&telemetry, None));
+            tokio::time::pause();
+            tokio::time::advance(Duration::from_mins(5)).await;
+            tokio::time::resume();
+            turn.begin_foreground_request();
+            gate.0.wait().await;
+        }
+    );
+    result?;
+    assert!(client.responses_websocket_enabled());
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_in_flight_upgrade_rejection_supersedes_temporary_fallback() -> anyhow::Result<()>
+{
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = MockServer::start().await;
+    let (client, metadata) = websocket_test_client(&server.uri());
+    let concurrent = client.clone();
+    Mock::given(method("GET"))
+        .respond_with(move |_: &wiremock::Request| {
+            assert!(
+                concurrent
+                    .new_session()
+                    .try_switch_fallback_transport(&test_session_telemetry(), None)
+            );
+            ResponseTemplate::new(426)
+        })
+        .expect(1)
+        .mount(&server)
+        .await;
+    let mut startup = client.new_session();
+    startup
+        .preconnect_websocket(
+            &test_model_info(),
+            None,
+            &test_session_telemetry(),
+            &metadata,
+        )
+        .await?;
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(10)).await;
+    client.new_session().begin_foreground_request();
+    assert!(!client.responses_websocket_enabled());
+    Ok(())
+}
+
+#[tokio::test]
+async fn websocket_recovery_discards_stale_prewarm_and_resumes_incremental_input()
+-> anyhow::Result<()> {
+    use core_test_support::responses;
+
+    core_test_support::skip_if_no_network!(Ok(()));
+    let server = responses::start_websocket_server(vec![
+        vec![vec![responses::ev_completed("warm")], vec![]],
+        vec![
+            vec![responses::ev_completed("recovered")],
+            vec![responses::ev_completed("next")],
+        ],
+    ])
+    .await;
+    let (client, metadata) = websocket_test_client(server.uri());
+    let model = test_model_info();
+    let telemetry = test_session_telemetry();
+    let mut startup = client.new_session();
+    let mut prompt = Prompt {
+        input: vec![output_message("first", "before fallback")],
+        ..Default::default()
+    };
+    startup
+        .prewarm_websocket(
+            &prompt,
+            &model,
+            &telemetry,
+            None,
+            codex_protocol::config_types::ReasoningSummary::None,
+            None,
+            &metadata,
+        )
+        .await?;
+    assert!(startup.is_websocket_prewarmed().await);
+    let mut turn = client.new_session();
+    turn.turn_state.token.set("http-route".into()).unwrap();
+    assert!(turn.try_switch_fallback_transport(&telemetry, None));
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(5)).await;
+    tokio::time::resume();
+    assert!(!client.responses_websocket_enabled());
+    assert!(!turn.responses_websocket_enabled());
+    turn.begin_foreground_request();
+    assert!(!startup.is_websocket_prewarmed().await);
+
+    drop(startup);
+    assert!(client.websocket_state().cached.connection.is_none());
+    for (id, text) in [("second", "after fallback"), ("third", "next")] {
+        prompt.input.push(output_message(id, text));
+        turn.begin_foreground_request();
+        let mut stream = turn
+            .stream(
+                &prompt,
+                &model,
+                &telemetry,
+                None,
+                codex_protocol::config_types::ReasoningSummary::None,
+                None,
+                &metadata,
+                &InferenceTraceContext::disabled(),
+            )
+            .await?;
+        while let Some(event) = stream.next().await {
+            event?;
+        }
+    }
+    let connections = server.connections();
+    assert_eq!(connections.len(), 2);
+    let first = connections[1][0].body_json();
+    assert!(first.get("previous_response_id").is_none());
+    assert_eq!(first["input"].as_array().unwrap().len(), 2);
+    assert_eq!(first["input"][0]["content"][0]["text"], "before fallback");
+    assert_eq!(first["client_metadata"]["x-codex-turn-state"], "http-route");
+    let second = connections[1][1].body_json();
+    assert_eq!(second["previous_response_id"], "recovered");
+    assert_eq!(second["input"].as_array().unwrap().len(), 1);
+    assert_eq!(second["input"][0]["content"][0]["text"], "next");
+    server.shutdown().await;
+    Ok(())
 }
 
 #[test]
@@ -3003,7 +3166,6 @@ async fn intercepted_output_reaches_trace_and_websocket_bookkeeping() -> anyhow:
 async fn inference_tools_changes_follow_full_specs_across_turns() {
     let client = test_model_client(SessionSource::Cli);
     let telemetry = test_session_telemetry();
-    let model_info = test_model_info();
     let alpha = ResponsesApiTool {
         name: "alpha".into(),
         description: "Original".into(),
@@ -3035,7 +3197,7 @@ async fn inference_tools_changes_follow_full_specs_across_turns() {
     .enumerate()
     {
         if index == 4 {
-            session.try_switch_fallback_transport(&telemetry, &model_info);
+            session.try_switch_fallback_transport(&telemetry, None);
             drop(session);
             session = client.new_session();
         }

@@ -75,6 +75,58 @@ async fn first_websocket_notice_requires_long_sampling_overload_or_rate_limit_ad
     ));
 }
 
+#[tokio::test(start_paused = true)]
+async fn websocket_fallback_respects_server_deadline_and_keeps_http_retries_pinned() {
+    let (session, turn_context) = make_session_and_context().await;
+    let step = StepContext::for_test(Arc::new(turn_context));
+    let client = &session.services.model_client;
+    let mut request = client.new_session();
+    let mut retries = ResponsesStreamRetryState::default();
+    let advice = RetryAfter::from_delay(Duration::from_mins(8)).expect("retry deadline");
+    {
+        let retry = handle_response_stream_error(
+            &mut retries,
+            /*max_retries*/ 0,
+            CodexErr::ServerOverloaded.with_retry_after(advice),
+            &mut request,
+            &session,
+            &step,
+            ResponsesStreamRequest::Sampling,
+        );
+        tokio::pin!(retry);
+        assert!(futures::poll!(&mut retry).is_pending());
+        tokio::time::advance(Duration::from_mins(5)).await;
+        let mut early = client.new_session();
+        early.begin_foreground_request();
+        assert!(!early.responses_websocket_enabled());
+        assert!(futures::poll!(&mut retry).is_pending());
+        retry.await.expect("HTTP replay after server wait");
+    }
+    assert!(Instant::now() >= advice.deadline());
+    let mut maintenance = client.new_maintenance_session();
+    maintenance.begin_foreground_request();
+    assert!(!client.responses_websocket_enabled());
+    let mut next_request = client.new_session();
+    next_request.begin_foreground_request();
+    assert!(next_request.responses_websocket_enabled());
+    assert!(!maintenance.responses_websocket_enabled());
+    assert!(!request.responses_websocket_enabled());
+    handle_response_stream_error(
+        &mut retries,
+        /*max_retries*/ 0,
+        CodexErr::ServerOverloaded,
+        &mut request,
+        &session,
+        &step,
+        ResponsesStreamRequest::Sampling,
+    )
+    .await
+    .expect_err("an old HTTP retry cannot restart fallback");
+    assert!(next_request.responses_websocket_enabled());
+    request.begin_foreground_request();
+    assert!(request.responses_websocket_enabled());
+}
+
 #[test_case::test_case(0; "disabled")]
 #[test_case::test_case(2; "configured_budget")]
 #[test_case::test_case(5; "default_budget")]
@@ -86,7 +138,7 @@ async fn overload_local_backoff_respects_stream_retry_budget(max_retries: u64) {
     // Isolate the final HTTPS phase: exhausting the initial WebSocket budget permits fallback.
     assert!(client_session.try_switch_fallback_transport(
         &step_context.turn.session_telemetry,
-        step_context.turn.model_info(),
+        /*retry_after*/ None,
     ));
     let mut retry_state = ResponsesStreamRetryState::default();
 

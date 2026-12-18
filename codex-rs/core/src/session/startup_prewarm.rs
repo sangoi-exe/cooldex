@@ -184,9 +184,13 @@ impl SessionStartupPrewarmHandle {
         started_at: Instant,
     ) -> SessionStartupPrewarmResolution {
         match result {
-            Ok(Ok(prewarmed_session)) => {
+            Ok(Ok(prewarmed_session)) if prewarmed_session.responses_websocket_enabled() => {
                 SessionStartupPrewarmResolution::Ready(Box::new(prewarmed_session))
             }
+            Ok(Ok(_)) => SessionStartupPrewarmResolution::Unavailable {
+                status: "stale",
+                prewarm_duration: None,
+            },
             Ok(Err(err)) => {
                 warn!("startup websocket prewarm setup failed: {err:#}");
                 SessionStartupPrewarmResolution::Unavailable {
@@ -241,7 +245,9 @@ impl Session {
             });
         }
 
-        if !self.services.model_client.responses_websocket_enabled() {
+        // Check out the generation before spawning: the task may first run after recovery.
+        let client_session = self.services.model_client.new_session();
+        if !client_session.responses_websocket_enabled() {
             // Without websocket prewarm, resolve auth once so Agent Identity bootstrap can
             // register or engage this session's bearer fallback before the first user request.
             let model_client = self.services.model_client.clone();
@@ -258,7 +264,9 @@ impl Session {
         let startup_prewarm_session = Arc::clone(self);
         let startup_prewarm = tokio::spawn(
             async move {
-                let result = schedule_startup_prewarm_inner(startup_prewarm_session, input).await;
+                let result =
+                    schedule_startup_prewarm_inner(startup_prewarm_session, input, client_session)
+                        .await;
                 let status = if result.is_ok() { "ready" } else { "failed" };
                 session_telemetry.record_startup_phase(
                     "startup_prewarm_total",
@@ -306,9 +314,9 @@ impl Session {
 async fn schedule_startup_prewarm_inner(
     session: Arc<Session>,
     input: PrewarmInput,
+    mut client_session: ModelClientSession,
 ) -> CodexResult<ModelClientSession> {
     let prewarm_started_at = Instant::now();
-    let mut client_session = session.services.model_client.new_session();
     let websocket_ready = client_session.is_websocket_prewarmed().await;
     // Count the decision before preparation can fail; fresh clients also need prewarm.
     session.services.session_telemetry.counter(
@@ -471,4 +479,35 @@ async fn schedule_startup_prewarm_inner(
         /*status*/ None,
     );
     Ok(client_session)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SessionStartupPrewarmHandle;
+    use super::SessionStartupPrewarmResolution;
+    use crate::session::tests::make_session_and_context;
+    use std::time::Duration;
+    use std::time::Instant;
+
+    #[tokio::test(start_paused = true)]
+    async fn startup_prewarm_completed_before_fallback_is_stale_after_recovery() {
+        let (session, turn) = make_session_and_context().await;
+        let client = &session.services.model_client;
+        let prewarm = client.new_session();
+        let mut request = client.new_session();
+        assert!(request.try_switch_fallback_transport(&turn.session_telemetry, None));
+        tokio::time::advance(Duration::from_mins(5)).await;
+        request.begin_foreground_request();
+        assert!(request.responses_websocket_enabled());
+        assert!(matches!(
+            SessionStartupPrewarmHandle::resolution_from_join_result(
+                Ok(Ok(prewarm)),
+                Instant::now()
+            ),
+            SessionStartupPrewarmResolution::Unavailable {
+                status: "stale",
+                ..
+            }
+        ));
+    }
 }
