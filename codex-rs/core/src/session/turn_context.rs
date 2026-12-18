@@ -1171,7 +1171,7 @@ impl Session {
                     .http_client_factory()
             })
         };
-        // An auth refresh may change allowed settings; finish it before capturing this turn.
+        // Merge-safety anchor: refresh once before validation. Rechecking a sparse patch must not restart the auth deadline.
         if let Some(http_client_factory) = refresh_client {
             self.services
                 .models_manager
@@ -1240,15 +1240,6 @@ impl Session {
             });
             if needs_preparation {
                 drop(state);
-                if !crate::guardian::is_basic_session_source(&candidate.session_source) {
-                    self.services
-                        .models_manager
-                        .refresh_after_auth_change(
-                            self.build_effective_session_config(&candidate)
-                                .http_client_factory(),
-                        )
-                        .await;
-                }
                 let model_info = candidate
                     .step_settings
                     .resolve_model_info(
