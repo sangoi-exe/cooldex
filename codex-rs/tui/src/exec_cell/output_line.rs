@@ -9,11 +9,11 @@ use std::sync::LazyLock;
 use unicode_segmentation::UnicodeSegmentation;
 
 // ansi-to-tui only recognizes BEL as an OSC terminator.
-static OSC: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static OSC: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\|\x1b?$)")
         .unwrap_or_else(|err| panic!("invalid OSC regex: {err}"))
 });
-static CSI: LazyLock<Regex> = LazyLock::new(|| {
+pub(super) static CSI: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(r"\x1b\[[0-?]*[ -/]*(?:[@-~]|$)")
         .unwrap_or_else(|err| panic!("invalid CSI regex: {err}"))
 });
@@ -27,40 +27,44 @@ pub(crate) fn plain_output_text(mut line: String) -> String {
     line
 }
 
+// Merge-safety anchor: bounded and intact rows keep the same contributing SGRs, including partial resets.
+pub(super) fn apply_sgr<'a, S: AsRef<str> + From<&'a str>>(
+    active: &mut Vec<(S, Style)>,
+    sgr: &'a str,
+) {
+    if !sgr.ends_with('m') || active.first().is_some_and(|(last, _)| last.as_ref() == sgr) {
+        return;
+    }
+    if matches!(sgr, "\x1b[m" | "\x1b[0m") {
+        active.clear();
+        return;
+    }
+    // The parser attaches the style to the next printable character.
+    let text = codex_ansi_escape::ansi_escape(&format!("{sgr} "));
+    let Some(span) = text.lines.first().and_then(|line| line.spans.first()) else {
+        return;
+    };
+    let mut newer = span.style;
+    // Newest first. Each retained code contributes at least one attribute.
+    active.retain(|(_, style)| {
+        let combined = style.patch(newer);
+        let needed = combined != newer;
+        newer = combined;
+        needed
+    });
+    active.insert(0, (sgr.into(), span.style));
+}
+
 /// Keep an SGR only while it supplies an attribute that later SGRs leave alone.
 /// Use the renderer's parser so compound codes and partial resets agree with layout.
 fn style_prefixes(raw: &str, offsets: impl Iterator<Item = usize>) -> Vec<Vec<&str>> {
     let mut active: Vec<(&str, Style)> = Vec::new();
-    let mut sample = String::new();
     let mut controls = CSI.find_iter(raw).peekable();
     offsets
         .map(|offset| {
             while let Some(control) = controls.next_if(|c| c.start() < offset) {
                 let sgr = control.as_str();
-                if !sgr.ends_with('m') || active.first().is_some_and(|(last, _)| *last == sgr) {
-                    continue;
-                }
-                if matches!(sgr, "\x1b[m" | "\x1b[0m") {
-                    active.clear();
-                    continue;
-                }
-                // The parser attaches the style to the next printable character.
-                sample.clear();
-                sample.push_str(sgr);
-                sample.push(' ');
-                let text = codex_ansi_escape::ansi_escape(&sample);
-                let Some(span) = text.lines.first().and_then(|line| line.spans.first()) else {
-                    continue;
-                };
-                let mut newer = span.style;
-                // Newest first. Each retained code contributes at least one attribute.
-                active.retain(|(_, style)| {
-                    let combined = style.patch(newer);
-                    let needed = combined != newer;
-                    newer = combined;
-                    needed
-                });
-                active.insert(0, (sgr, span.style));
+                apply_sgr(&mut active, sgr);
             }
             active.iter().rev().map(|(sgr, _)| *sgr).collect()
         })
@@ -88,63 +92,8 @@ pub(crate) fn command_output_line(raw: &str) -> Cow<'_, str> {
     for write in raw.rsplit('\r') {
         let start_of_write = end - write.len();
         end = start_of_write.saturating_sub(1);
-        let mut offset = start_of_write;
-        let mut erased = false;
-        let (column, suffix) = if write.is_ascii() && !write.contains(['\x1b', '\t']) {
-            (
-                write.len(),
-                Cow::Borrowed(write.get(covered..).unwrap_or_default()),
-            )
-        } else {
-            let mut column = 0;
-            let mut start = 0;
-            let mut suffix = String::new();
-            let mut visible_end = 0;
-            // A whole-line erase blanks earlier columns without moving the cursor.
-            let clear = write.rfind("\x1b[2K");
-            for control in CSI.find_iter(write).map(Some).chain([None]) {
-                let end = control
-                    .as_ref()
-                    .map_or(write.len(), regex_lite::Match::start);
-                for g in write[start..end].graphemes(true) {
-                    if g == "\x1b" {
-                        continue;
-                    }
-                    let width = if g == "\t" { 4 } else { display_width(g) };
-                    if clear.is_some_and(|clear| start < clear) {
-                        column += width;
-                        continue;
-                    }
-                    if suffix.is_empty() {
-                        offset = start_of_write + start;
-                    }
-                    if column >= covered {
-                        suffix.push_str(g);
-                    } else if column + width > covered {
-                        // Overwriting half a wide glyph clears its remaining cells.
-                        suffix.extend(std::iter::repeat_n(' ', column + width - covered));
-                    }
-                    column += width;
-                    visible_end = suffix.len();
-                }
-                if let Some(control) = control {
-                    match control.as_str() {
-                        "\x1b[K" | "\x1b[0K" => erased = true,
-                        "\x1b[2K" if Some(control.start()) == clear => {
-                            erased = true;
-                            offset = start_of_write + control.start();
-                            suffix.extend(std::iter::repeat_n(' ', column.saturating_sub(covered)));
-                            visible_end = suffix.len();
-                        }
-                        sgr if !suffix.is_empty() && sgr.ends_with('m') => suffix.push_str(sgr),
-                        _ => {}
-                    }
-                    start = control.end();
-                }
-            }
-            suffix.truncate(visible_end);
-            (column, Cow::Owned(suffix))
-        };
+        let (column, offset, suffix, erased) = project_write(write, covered);
+        let offset = start_of_write + offset;
         if column > covered {
             if styled {
                 fragments.push((offset, suffix));
@@ -179,4 +128,66 @@ pub(crate) fn command_output_line(raw: &str) -> Cow<'_, str> {
         current = (!text.contains('\x1b')).then_some(style.as_slice());
     }
     Cow::Owned(result)
+}
+
+/// Logical end, style source offset, surviving text and erase effect of a single write.
+pub(super) fn project_write(write: &str, covered: usize) -> (usize, usize, Cow<'_, str>, bool) {
+    let mut offset = 0;
+    let mut erased = false;
+    let (column, suffix) = if write.is_ascii() && !write.contains(['\x1b', '\t']) {
+        (
+            write.len(),
+            Cow::Borrowed(write.get(covered..).unwrap_or_default()),
+        )
+    } else {
+        let mut column = 0;
+        let mut start = 0;
+        let mut suffix = String::new();
+        let mut visible_end = 0;
+        // A whole-line erase blanks earlier columns without moving the cursor.
+        let clear = write.rfind("\x1b[2K");
+        for control in CSI.find_iter(write).map(Some).chain([None]) {
+            let end = control
+                .as_ref()
+                .map_or(write.len(), regex_lite::Match::start);
+            for g in write[start..end].graphemes(true) {
+                if g == "\x1b" {
+                    continue;
+                }
+                let width = if g == "\t" { 4 } else { display_width(g) };
+                if clear.is_some_and(|clear| start < clear) {
+                    column += width;
+                    continue;
+                }
+                if suffix.is_empty() {
+                    offset = start;
+                }
+                if column >= covered {
+                    suffix.push_str(g);
+                } else if column + width > covered {
+                    // Overwriting half a wide glyph clears its remaining cells.
+                    suffix.extend(std::iter::repeat_n(' ', column + width - covered));
+                }
+                column += width;
+                visible_end = suffix.len();
+            }
+            if let Some(control) = control {
+                match control.as_str() {
+                    "\x1b[K" | "\x1b[0K" => erased = true,
+                    "\x1b[2K" if Some(control.start()) == clear => {
+                        erased = true;
+                        offset = control.start();
+                        suffix.extend(std::iter::repeat_n(' ', column.saturating_sub(covered)));
+                        visible_end = suffix.len();
+                    }
+                    sgr if !suffix.is_empty() && sgr.ends_with('m') => suffix.push_str(sgr),
+                    _ => {}
+                }
+                start = control.end();
+            }
+        }
+        suffix.truncate(visible_end);
+        (column, Cow::Owned(suffix))
+    };
+    (column, offset, suffix, erased)
 }

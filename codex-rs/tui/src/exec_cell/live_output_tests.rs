@@ -238,6 +238,24 @@ fn assert_styled_redraw(mut output: LiveCommandOutput) {
 }
 
 #[test]
+fn bounded_redraw_counts_a_joined_emoji_once_at_window_edges() {
+    let emoji = "👩‍💻";
+    let text_cells = 11_998;
+    let tail_start = text_cells + emoji.len() - LIVE_COMMAND_OUTPUT_LINE_TAIL_BYTES;
+    for edge in [LIVE_COMMAND_OUTPUT_LINE_HEAD_BYTES, tail_start] {
+        let mut row = super::PendingLine::default();
+        row.push_str(&"x".repeat(15_000));
+        row.push_str("\r");
+        let before = edge - '👩'.len_utf8();
+        row.push_str(&"y".repeat(before));
+        row.push_str(emoji);
+        row.push_str(&"y".repeat(text_cells - before));
+        let visible = crate::exec_cell::plain_output_text(row.render());
+        assert_eq!(visible.len() - visible.trim_end_matches('x').len(), 3_000);
+    }
+}
+
+#[test]
 fn long_redraw_overwrites_columns_before_abbreviating_the_row() {
     let mut output = LiveCommandOutput::default();
     output.push_str(&"x".repeat(LIVE_COMMAND_OUTPUT_MAX_BYTES));

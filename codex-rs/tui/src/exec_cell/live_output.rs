@@ -1,7 +1,13 @@
 use super::command_output_line;
+use super::output_line::CSI;
+use super::output_line::OSC;
+use super::output_line::apply_sgr;
+use super::output_line::project_write;
 use itertools::Either;
+use ratatui::style::Style;
 use std::borrow::Cow;
 use std::collections::VecDeque;
+use unicode_segmentation::GraphemeCursor;
 
 const LIVE_COMMAND_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 const LIVE_COMMAND_OUTPUT_MAX_LINES: usize = 50;
@@ -10,6 +16,8 @@ const LIVE_COMMAND_OUTPUT_MAX_LINE_BYTES: usize =
 const LIVE_COMMAND_OUTPUT_LINE_HEAD_BYTES: usize = LIVE_COMMAND_OUTPUT_MAX_LINE_BYTES / 2;
 const LIVE_COMMAND_OUTPUT_LINE_TAIL_BYTES: usize =
     LIVE_COMMAND_OUTPUT_MAX_LINE_BYTES - LIVE_COMMAND_OUTPUT_LINE_HEAD_BYTES;
+const MAX_RENDERED_LINE_BYTES: usize =
+    LIVE_COMMAND_OUTPUT_MAX_BYTES / (2 * LIVE_COMMAND_OUTPUT_MAX_LINES + 1);
 
 /// A bounded, incremental preview of streamed command output.
 ///
@@ -104,7 +112,7 @@ impl LiveCommandOutput {
                 if line.len() <= LIVE_COMMAND_OUTPUT_MAX_LINE_BYTES {
                     line
                 } else {
-                    let mut truncated = LiveCommandOutputLine::default();
+                    let mut truncated = PendingLine::default();
                     truncated.push_str(&line);
                     Cow::Owned(truncated.render())
                 }
@@ -142,6 +150,10 @@ impl LiveCommandOutput {
 pub(crate) struct PendingLine {
     previous: LiveCommandOutputLine,
     write: LiveCommandOutputLine,
+    pending: String,
+    cursor: Option<Sgr>,
+    redrawn: bool,
+    oversized_control: bool,
 }
 
 impl PendingLine {
@@ -160,31 +172,129 @@ impl PendingLine {
             })
     }
 
-    fn push_str(&mut self, mut text: &str) {
-        while !text.is_empty() {
-            // Fold a batch of redraws together before abbreviating. A long
-            // single write still uses the ordinary bounded head/tail buffer.
-            let room = if self.previous.omitted_bytes > 0 && !self.previous.variable_width {
-                // Overlay individual writes directly at their original byte offsets.
-                0
+    fn push_str(&mut self, text: &str) {
+        // Merge-safety anchor: a CR ends a source write, never an abbreviated preview.
+        for part in text.split_inclusive('\r') {
+            if let Some(write) = part.strip_suffix('\r') {
+                self.buffer(write);
+                self.finish_write();
             } else {
-                LIVE_COMMAND_OUTPUT_MAX_LINE_BYTES
-                    .saturating_sub(self.write.head.len() + self.write.tail.len())
-            };
-            let end = text.floor_char_boundary(room.min(text.len()));
-            let Some(cr) = text[..end].rfind('\r').or_else(|| text.find('\r')) else {
-                self.write.push_str(text);
-                break;
-            };
-            self.write.push_str(text[..cr].trim_end_matches('\r'));
-            self.previous.overwrite(std::mem::take(&mut self.write));
-            text = &text[cr + 1..];
+                self.buffer(part);
+            }
         }
     }
 
+    // Coalesce small deltas and keep incomplete controls until their terminator arrives.
+    fn buffer(&mut self, mut text: &str) {
+        if !text.is_empty()
+            && let Some(cursor) = self.cursor.take()
+        {
+            self.write.restore(&cursor);
+            self.redrawn = true;
+        }
+        while !text.is_empty() {
+            let room = LIVE_COMMAND_OUTPUT_MAX_LINE_BYTES - self.pending.len();
+            let n = text.floor_char_boundary(room.min(text.len()));
+            self.pending.push_str(&text[..n]);
+            text = &text[n..];
+            if !text.is_empty() {
+                self.flush(false);
+            }
+        }
+    }
+
+    fn flush(&mut self, finish: bool) {
+        let mut raw = self.pending.as_str();
+        while let Some(start) = raw.find('\x1b') {
+            self.write.append(&raw[..start]);
+            raw = &raw[start..];
+            if raw.len() == 1 && !finish {
+                break;
+            }
+            let osc = raw.starts_with("\x1b]");
+            if !osc && !raw.starts_with("\x1b[") {
+                raw = &raw[1..];
+                continue;
+            }
+            let pattern = if osc { &*OSC } else { &*CSI };
+            let Some(control) = pattern.find(raw).filter(|m| m.start() == 0) else {
+                raw = &raw[1..];
+                continue;
+            };
+            let code = control.as_str();
+            let complete = if osc {
+                code.ends_with('\x07') || code.ends_with("\x1b\\")
+            } else {
+                code.len() > 2 && matches!(code.as_bytes().last(), Some(b'@'..=b'~'))
+            };
+            if !complete && !finish {
+                let start = self.pending.len() - raw.len();
+                if code.len() >= LIVE_COMMAND_OUTPUT_LINE_HEAD_BYTES {
+                    // Resume an oversized control from its introducer, not its payload.
+                    let trailing_escape = usize::from(osc && code.ends_with('\x1b'));
+                    let discarded = code.len() - 2 - trailing_escape;
+                    self.write.skip(discarded, 0);
+                    self.oversized_control = true;
+                    self.pending.drain(start + 2..start + 2 + discarded);
+                }
+                self.pending.drain(..start);
+                return;
+            }
+            match code {
+                _ if std::mem::take(&mut self.oversized_control) => self.write.skip(code.len(), 0),
+                "\x1b[K" | "\x1b[0K" => self.previous = LiveCommandOutputLine::default(),
+                "\x1b[2K" => {
+                    self.previous = LiveCommandOutputLine::default();
+                    self.write.clear_at_cursor();
+                }
+                _ if osc || !complete => {
+                    if code.len() > LIVE_COMMAND_OUTPUT_LINE_HEAD_BYTES {
+                        self.write.skip(code.len(), 0);
+                    }
+                }
+                _ => self.write.append(code),
+            }
+            raw = &raw[code.len()..];
+        }
+        if finish || !raw.ends_with('\x1b') {
+            self.write.append(raw);
+            self.pending.clear();
+        } else {
+            self.pending.drain(..self.pending.len() - raw.len());
+        }
+    }
+
+    fn finish_write(&mut self) {
+        if self.pending.is_empty() {
+            return;
+        }
+        self.flush(true);
+        self.write.trim_tail();
+        // The next write inherits the cursor, not styling at the end of an older suffix.
+        self.cursor = Some(self.write.end_style.clone());
+        self.previous.overwrite(std::mem::take(&mut self.write));
+    }
+
     pub(crate) fn render(mut self) -> String {
-        self.previous.overwrite(self.write);
-        self.previous.render()
+        self.finish_write();
+        self.previous.render(self.redrawn)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+struct Sgr(Vec<(String, Style)>);
+
+impl Sgr {
+    fn advance(&mut self, text: &str) {
+        if text.contains('\x1b') {
+            for control in CSI.find_iter(text) {
+                apply_sgr(&mut self.0, control.as_str());
+            }
+        }
+    }
+
+    fn prefix(&self) -> String {
+        self.0.iter().rev().map(|(code, _)| code.as_str()).collect()
     }
 }
 
@@ -192,13 +302,47 @@ impl PendingLine {
 struct LiveCommandOutputLine {
     head: String,
     tail: String,
+    gap_columns: usize,
     omitted_bytes: usize,
+    unknown_bytes: bool,
+    tail_style: Sgr,
+    end_style: Sgr,
     variable_width: bool,
 }
 
 impl LiveCommandOutputLine {
-    fn overwrite(&mut self, write: Self) {
-        if write.head.is_empty() {
+    fn columns(&self) -> usize {
+        project_write(&self.head, usize::MAX).0
+            + self.gap_columns
+            + project_write(&self.tail, usize::MAX).0
+    }
+
+    fn restore(&mut self, style: &Sgr) {
+        if &self.end_style != style {
+            if !self.end_style.0.is_empty() {
+                self.append("\x1b[0m");
+            }
+            self.append(&style.prefix());
+        }
+    }
+
+    fn clear_at_cursor(&mut self) {
+        let columns = self.columns();
+        let style = std::mem::take(&mut self.end_style);
+        *self = Self::default();
+        self.restore(&style);
+        let retained = columns.min(LIVE_COMMAND_OUTPUT_MAX_LINE_BYTES);
+        self.append(&" ".repeat(retained));
+        self.omitted_bytes = columns - retained;
+        self.gap_columns = self.omitted_bytes;
+    }
+
+    fn overwrite(&mut self, mut write: Self) {
+        if self.head.is_empty() && self.tail.is_empty() && self.omitted_bytes == 0 {
+            *self = write;
+            return;
+        }
+        if write.head.is_empty() && write.tail.is_empty() && write.omitted_bytes == 0 {
             return;
         }
         if !self.variable_width && !write.variable_width {
@@ -216,95 +360,153 @@ impl LiveCommandOutputLine {
             return;
         }
 
-        let mut raw = self.render();
-        if !raw.is_empty() {
-            raw.push('\r');
+        // Merge-safety anchor: crop each retained window in the original row's coordinates.
+        // The marker and its resets are presentation, not cells a later write can cover.
+        let covered = write.columns();
+        let head_end = write.append_suffix(&self.head, covered, Sgr::default());
+        let tail_start = head_end + self.gap_columns;
+        if covered < tail_start && self.gap_columns > 0 {
+            let remaining = tail_start - covered.max(head_end);
+            write.skip(self.omitted_bytes, remaining);
+            write.unknown_bytes |= self.unknown_bytes || covered > head_end;
         }
-        raw.push_str(&write.render());
-        match command_output_line(&raw) {
-            Cow::Borrowed(_) => *self = write,
-            Cow::Owned(line) => {
-                *self = Self::default();
-                self.push_str(&line);
-            }
-        }
-    }
-
-    fn push_str(&mut self, chunk: &str) {
-        self.variable_width |= !chunk.is_ascii() || chunk.contains(['\x1b', '\t', '\r']);
-        let head_remaining = if self.tail.is_empty() && self.omitted_bytes == 0 {
-            LIVE_COMMAND_OUTPUT_LINE_HEAD_BYTES.saturating_sub(self.head.len())
-        } else {
-            0
-        };
-        let mut head_end = head_remaining.min(chunk.len());
-        while !chunk.is_char_boundary(head_end) {
-            head_end -= 1;
-        }
-        self.head.push_str(&chunk[..head_end]);
-        let chunk = &chunk[head_end..];
-        if chunk.is_empty() {
-            return;
-        }
-
-        if chunk.len() >= LIVE_COMMAND_OUTPUT_LINE_TAIL_BYTES {
-            let mut tail_start = chunk.len() - LIVE_COMMAND_OUTPUT_LINE_TAIL_BYTES;
-            while !chunk.is_char_boundary(tail_start) {
-                tail_start += 1;
-            }
-            self.omitted_bytes = self
-                .omitted_bytes
-                .saturating_add(self.tail.len())
-                .saturating_add(tail_start);
-            self.tail.clear();
-            self.tail.push_str(&chunk[tail_start..]);
-            return;
-        }
-
-        self.tail.push_str(chunk);
-        let mut tail_start = self
-            .tail
-            .len()
-            .saturating_sub(LIVE_COMMAND_OUTPUT_LINE_TAIL_BYTES);
-        while !self.tail.is_char_boundary(tail_start) {
-            tail_start += 1;
-        }
-        if tail_start > 0 {
-            self.tail.drain(..tail_start);
-            self.omitted_bytes = self.omitted_bytes.saturating_add(tail_start);
-        }
-    }
-
-    /// Renders the retained line, closing truncated ANSI sequences before the omission marker.
-    fn render(&self) -> String {
-        let omission_marker = (self.omitted_bytes > 0)
-            .then(|| format!("... {} bytes omitted ...", self.omitted_bytes));
-        let mut line = String::with_capacity(
-            self.head
-                .len()
-                .saturating_add(self.tail.len())
-                .saturating_add(omission_marker.as_ref().map_or(0, String::len))
-                .saturating_add(1),
+        write.append_suffix(
+            &self.tail,
+            covered.saturating_sub(tail_start),
+            self.tail_style.clone(),
         );
-        line.push_str(&self.head);
-        if let Some(omission_marker) = omission_marker {
-            let terminator = self.head.rfind('\x1b').and_then(|start| {
-                let escape = &self.head.as_bytes()[start + 1..];
-                match escape.first() {
-                    Some(b']') if !escape.contains(&b'\x07') => Some('\x07'),
-                    Some(b'[') if !escape[1..].iter().any(u8::is_ascii_alphabetic) => Some('m'),
-                    _ => None,
-                }
-            });
-            if let Some(terminator) = terminator {
-                line.push(terminator);
-            }
-            line.push_str("\x1b[0m");
-            line.push_str(&omission_marker);
-        }
-        line.push_str(&self.tail);
-        line
+        write.trim_tail();
+        *self = write;
     }
+
+    fn append_suffix(&mut self, text: &str, covered: usize, mut style: Sgr) -> usize {
+        let (columns, offset, suffix, _) = project_write(text, covered);
+        if columns > covered {
+            style.advance(&text[..offset]);
+            self.restore(&style);
+            self.append(&suffix);
+        }
+        columns
+    }
+
+    fn skip(&mut self, bytes: usize, columns: usize) {
+        self.omitted_bytes += self.tail.len() + bytes;
+        self.gap_columns += project_write(&self.tail, usize::MAX).0 + columns;
+        self.tail.clear();
+        self.tail_style = self.end_style.clone();
+        self.variable_width = true;
+    }
+
+    fn append(&mut self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        self.variable_width |= !text.is_ascii() || text.contains(['\x1b', '\t']);
+        let mut rest = text;
+        if self.tail.is_empty() && self.omitted_bytes == 0 {
+            let room = LIVE_COMMAND_OUTPUT_LINE_HEAD_BYTES - self.head.len();
+            let cut = safe_cut(text, room.min(text.len()), false);
+            self.head.push_str(&text[..cut]);
+            self.end_style.advance(&text[..cut]);
+            rest = &text[cut..];
+            if rest.is_empty() {
+                return;
+            }
+            self.tail_style = self.end_style.clone();
+        }
+        self.tail.push_str(rest);
+        self.end_style.advance(rest);
+        // Amortize moving the tail over an entire window of incoming text.
+        if self.tail.len() >= 2 * LIVE_COMMAND_OUTPUT_LINE_TAIL_BYTES {
+            self.trim_tail();
+        }
+    }
+
+    fn trim_tail(&mut self) {
+        if self.tail.len() > LIVE_COMMAND_OUTPUT_LINE_TAIL_BYTES {
+            let cut = safe_cut(
+                &self.tail,
+                self.tail.len() - LIVE_COMMAND_OUTPUT_LINE_TAIL_BYTES,
+                true,
+            );
+            let removed = &self.tail[..cut];
+            self.omitted_bytes += cut;
+            self.gap_columns += project_write(removed, usize::MAX).0;
+            self.tail_style.advance(removed);
+            self.tail.drain(..cut);
+        }
+    }
+
+    fn marker(&self, redrawn: bool) -> String {
+        if self.unknown_bytes {
+            format!("... {} columns omitted ...", self.gap_columns)
+        } else if self.gap_columns > 0 || !redrawn {
+            format!("... {} bytes omitted ...", self.omitted_bytes)
+        } else {
+            String::new()
+        }
+    }
+
+    fn render(mut self, redrawn: bool) -> String {
+        if self.omitted_bytes > 0 {
+            // Charge the marker and style restoration to the same 101-row budget.
+            // Prefer the live tail if restoring a verbose style needs extra space.
+            let mut marker = self.marker(redrawn);
+            let mut prefix = self.tail_style.prefix();
+            let room = MAX_RENDERED_LINE_BYTES - self.tail.len() - "\x1b[0m".len();
+            while self.head.len() + marker.len() + prefix.len() > room {
+                if self.head.is_empty() {
+                    let cut = safe_cut(&prefix, prefix.len() + marker.len() - room, true);
+                    prefix.drain(..cut);
+                    break;
+                }
+                let cut = safe_cut(
+                    &self.head,
+                    room.saturating_sub(marker.len() + prefix.len()),
+                    false,
+                );
+                self.omitted_bytes += self.head.len() - cut;
+                self.gap_columns += project_write(&self.head[cut..], usize::MAX).0;
+                self.head.truncate(cut);
+                marker = self.marker(redrawn);
+            }
+            self.head.push_str("\x1b[0m");
+            self.head.push_str(&marker);
+            self.head.push_str(&prefix);
+        }
+        self.head.push_str(&self.tail);
+        self.head
+    }
+}
+
+fn safe_cut(text: &str, offset: usize, forward: bool) -> usize {
+    let cut = if forward {
+        text.ceil_char_boundary(offset)
+    } else {
+        text.floor_char_boundary(offset)
+    };
+    if cut == 0 || cut == text.len() {
+        return cut;
+    }
+    if let Some(start) = text[..cut].rfind('\x1b')
+        && let Some(control) = CSI.find_at(text, start)
+        && control.start() == start
+        && control.end() > cut
+    {
+        return if forward { control.end() } else { start };
+    }
+    // Measuring the halves of a joined emoji independently can count its columns twice.
+    let mut cursor = GraphemeCursor::new(cut, text.len(), /*is_extended*/ true);
+    if cursor.is_boundary(text, 0).expect("complete text window") {
+        return cut;
+    }
+    if forward {
+        cursor.next_boundary(text, 0)
+    } else {
+        cursor.prev_boundary(text, 0)
+    }
+    .expect("complete text window")
+    .expect("a cut inside a grapheme has a boundary on either side")
 }
 
 #[cfg(test)]
