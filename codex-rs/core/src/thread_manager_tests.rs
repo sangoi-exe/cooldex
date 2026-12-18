@@ -2567,7 +2567,7 @@ async fn resume_and_fork_do_not_restore_thread_environments_from_rollout() {
     let (prepared_turn, _) = resumed
         .thread
         .session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "resume-turn".to_string(),
             SessionSettingsUpdate::default(),
             Default::default(),
@@ -2612,7 +2612,7 @@ async fn resume_and_fork_do_not_restore_thread_environments_from_rollout() {
     let (prepared_turn, _) = forked
         .thread
         .session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "fork-turn".to_string(),
             SessionSettingsUpdate::default(),
             Default::default(),

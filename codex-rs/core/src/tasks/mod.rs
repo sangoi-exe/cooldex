@@ -319,11 +319,15 @@ impl Session {
     }
 
     /// Cancels only the matching unopened ActiveTurn reservation.
-    pub(crate) async fn cancel_reserved_turn_start(&self, turn_id: &str) {
+    pub(crate) async fn cancel_reserved_turn_start(
+        &self,
+        turn_id: &str,
+        reservation: &Arc<Mutex<TurnState>>,
+    ) {
         let mut active = self.active_turn.lock().await;
         if active
             .as_ref()
-            .is_some_and(|turn| turn.reserved_turn_id() == Some(turn_id))
+            .is_some_and(|turn| turn.matches_reservation(turn_id, reservation))
         {
             *active = None;
         }
@@ -366,40 +370,8 @@ impl Session {
                 None => return false,
             }
         };
-        // Replace the cache; in-flight acquisitions retain their previous Arc.
-        self.services
-            .thread_extension_data
-            .insert(ExecutorCapabilityDiscoveryV2Cache::default());
-        if turn_context
-            .config
-            .features
-            .enabled(Feature::ExecutorCapabilityDiscoveryV2)
-        {
-            // MCP contributors must project the new inventory even if their other inputs match.
-            self.request_mcp_runtime_reprojection();
-        }
-        self.activate_plugin_selection(&turn_context).await;
-        // Inherited or recovered roots are applied before task start. Otherwise this
-        // task owns its turn, including background work. Later mail cannot change it.
-        turn_context
-            .turn_metadata_state
-            .set_root_turn_id(turn_context.sub_id.clone());
-        let task: Arc<dyn AnySessionTask> = Arc::new(task);
-        let task_kind = task.kind();
-        let span_name = task.span_name();
-        let started_at = Instant::now();
-        let turn_started_at_unix_ms = turn_context
-            .turn_timing_state
-            .mark_turn_started(started_at)
-            .await;
-        turn_context
-            .turn_metadata_state
-            .set_turn_started_at_unix_ms(turn_started_at_unix_ms);
+        self.prepare_task_start(&turn_context).await;
         let token_usage_at_turn_start = self.total_token_usage().await.unwrap_or_default();
-
-        let cancellation_token = CancellationToken::new();
-        let done = Arc::new(Notify::new());
-
         self.emit_turn_start_lifecycle(
             turn_context.as_ref(),
             Some(&token_usage_at_turn_start),
@@ -418,6 +390,55 @@ impl Session {
         else {
             return false;
         };
+        self.install_task(turn, turn_context, input, task, token_usage_at_turn_start)
+            .await;
+        true
+    }
+
+    pub(crate) async fn prepare_task_start(self: &Arc<Self>, turn_context: &TurnContext) {
+        // Replace the cache; in-flight acquisitions retain their previous Arc.
+        self.services
+            .thread_extension_data
+            .insert(ExecutorCapabilityDiscoveryV2Cache::default());
+        if turn_context
+            .config
+            .features
+            .enabled(Feature::ExecutorCapabilityDiscoveryV2)
+        {
+            // MCP contributors must project the new inventory even if their other inputs match.
+            self.request_mcp_runtime_reprojection();
+        }
+        self.activate_plugin_selection(turn_context).await;
+        // Inherited or recovered roots are applied before task start. Otherwise this
+        // task owns its turn, including background work. Later mail cannot change it.
+        turn_context
+            .turn_metadata_state
+            .set_root_turn_id(turn_context.sub_id.clone());
+        let started_at = Instant::now();
+        let turn_started_at_unix_ms = turn_context
+            .turn_timing_state
+            .mark_turn_started(started_at)
+            .await;
+        turn_context
+            .turn_metadata_state
+            .set_turn_started_at_unix_ms(turn_started_at_unix_ms);
+    }
+
+    /// The caller holds the matching reservation under the active-turn lock. Admission is final.
+    pub(crate) async fn install_task<T: SessionTask>(
+        self: &Arc<Self>,
+        turn: &mut ActiveTurn,
+        turn_context: Arc<TurnContext>,
+        input: Vec<TurnInput>,
+        task: T,
+        token_usage_at_turn_start: TokenUsage,
+    ) {
+        let turn_state = &turn.turn_state;
+        let task: Arc<dyn AnySessionTask> = Arc::new(task);
+        let task_kind = task.kind();
+        let span_name = task.span_name();
+        let cancellation_token = CancellationToken::new();
+        let done = Arc::new(Notify::new());
         // Merge-safety anchor: mailbox transfer and task installation share the reservation lock; tasks that ignore mailbox input leave it queued for the next regular turn.
         if task.consumes_mailbox_input() {
             let pending_items = self.input_queue.drain_mailbox_input_items().await.0;
@@ -542,7 +563,6 @@ impl Session {
             _timer: timer,
         };
         turn.install(running_task);
-        true
     }
 
     /// Returns whether an extension has marked this thread as durably asleep.

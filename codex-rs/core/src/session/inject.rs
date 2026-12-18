@@ -253,7 +253,7 @@ impl Session {
             |item| matches!(item, TurnInput::UserInput { content, .. } if !content.is_empty()),
         );
         if self.input_queue.has_trigger_turn_mailbox_items().await {
-            self.cancel_reserved_turn_start(&sub_id).await;
+            self.cancel_reserved_turn_start(&sub_id, &turn_state).await;
             self.maybe_start_turn_for_pending_work().await;
             return Err(TryStartTurnIfIdleError::new(
                 TryStartTurnIfIdleRejectionReason::PendingTriggerTurn,
@@ -269,7 +269,7 @@ impl Session {
             Err(error) => {
                 self.report_turn_context_build_error(sub_id.clone(), error)
                     .await;
-                self.cancel_reserved_turn_start(&sub_id).await;
+                self.cancel_reserved_turn_start(&sub_id, &turn_state).await;
                 return Err(TryStartTurnIfIdleError::new(
                     TryStartTurnIfIdleRejectionReason::InvalidSettings,
                     input,
@@ -279,7 +279,7 @@ impl Session {
         self.maybe_emit_model_warnings_for_turn(turn_context.as_ref())
             .await;
         if self.input_queue.has_trigger_turn_mailbox_items().await {
-            self.cancel_reserved_turn_start(&sub_id).await;
+            self.cancel_reserved_turn_start(&sub_id, &turn_state).await;
             self.maybe_start_turn_for_pending_work().await;
             return Err(TryStartTurnIfIdleError::new(
                 TryStartTurnIfIdleRejectionReason::PendingTriggerTurn,

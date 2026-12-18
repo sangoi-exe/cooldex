@@ -79,7 +79,7 @@ where
 
 async fn activate_turn_with_new_review_authority(session: &Arc<Session>) -> Arc<TurnContext> {
     let (current_turn, _) = session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "current-authority-turn".to_string(),
             SessionSettingsUpdate {
                 step_settings: StepSettingsUpdate {

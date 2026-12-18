@@ -103,8 +103,9 @@ impl TurnLifecycleContributor for SkillTelemetry {
                 .collaboration_mode
                 .reasoning_effort()
                 .or_else(|| {
+                    // Merge-safety anchor: registration precedes thread settings publication. Use the model selected for this turn.
                     input
-                        .thread_store
+                        .turn_store
                         .get::<ModelInfo>()
                         .and_then(|model| model.default_reasoning_level.clone())
                 })

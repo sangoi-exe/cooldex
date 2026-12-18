@@ -16,6 +16,7 @@ use crate::shell_snapshot::ShellSnapshotFile;
 use crate::shell_snapshot::ShellSnapshotSandbox;
 use crate::tools::sandboxing::configured_windows_sandbox_selection;
 use crate::tools::sandboxing::executor_windows_sandbox_selection;
+use crate::turn_metadata::TurnStartMetadata;
 use arc_swap::ArcSwap;
 use codex_core_plugins::PluginCommandAttribution;
 use codex_core_plugins::ResolvedPluginMetricsOperation;
@@ -338,6 +339,32 @@ impl std::fmt::Debug for TurnEnvironment {
 pub(crate) struct NewTurnContextOptions {
     pub(crate) final_output_json_schema: Option<Value>,
     pub(crate) cyber_access_program: Option<CyberAccessProgram>,
+}
+
+/// Turn-local data that exists before an admitted turn can activate its environments.
+pub(super) struct TurnStartScope {
+    pub(super) extension_data: Arc<codex_extension_api::ExtensionData>,
+    pub(super) metadata: Arc<TurnStartMetadata>,
+}
+
+impl TurnStartScope {
+    pub(super) fn new(sub_id: String, configuration: &SessionConfiguration) -> Self {
+        Self {
+            extension_data: Arc::new(codex_extension_api::ExtensionData::new_with_init(
+                sub_id,
+                configuration.turn_extension_init.clone(),
+            )),
+            metadata: Arc::default(),
+        }
+    }
+}
+
+pub(super) struct PreparedTurnSettings {
+    pub(super) scope: TurnStartScope,
+    pub(super) step: ResolvedStepSettings,
+    overrides: ModelInfoOverrides,
+    updates: SessionSettingsUpdate,
+    options: NewTurnContextOptions,
 }
 
 /// Distinguishes live-work refusal from recipient-policy rejection after context construction.
@@ -1003,7 +1030,7 @@ impl Session {
 
     #[allow(clippy::too_many_arguments)]
     #[instrument(name = "turn_context.make", level = "trace", skip_all)]
-    pub(crate) fn make_turn_context(
+    pub(super) fn make_turn_context(
         thread_id: ThreadId,
         session_id: SessionId,
         session_grants: Arc<StdMutex<HashMap<String, AdditionalPermissionProfile>>>,
@@ -1018,9 +1045,14 @@ impl Session {
         network: Option<NetworkProxy>,
         environments: TurnEnvironmentSnapshot,
         cwd: AbsolutePathBuf,
-        sub_id: String,
+        scope: TurnStartScope,
         skills_snapshot: HostSkillsSnapshot,
     ) -> TurnContext {
+        let TurnStartScope {
+            extension_data,
+            metadata,
+        } = scope;
+        let sub_id = extension_data.level_id().to_owned();
         let model_info = &step_settings.model_info;
         let session_telemetry_for_context = step_settings.telemetry(session_telemetry);
         let session_source = session_configuration.session_source.clone();
@@ -1069,6 +1101,7 @@ impl Session {
             &session_configuration.session_source,
             session_configuration.thread_source.clone(),
             sub_id.clone(),
+            metadata,
             cwd.clone(),
             &permission_profile,
             windows_sandbox_selection,
@@ -1079,10 +1112,6 @@ impl Session {
         turn_metadata_state
             .set_responses_api_metadata(per_turn_config.responses_api_metadata.clone());
         let (current_date, timezone) = local_time_context();
-        let extension_data = Arc::new(codex_extension_api::ExtensionData::new_with_init(
-            sub_id.clone(),
-            session_configuration.turn_extension_init.clone(),
-        ));
         extension_data.insert(skills_snapshot);
         TurnContext {
             sub_id,
@@ -1127,14 +1156,13 @@ impl Session {
         }
     }
 
-    /// Prepares model metadata outside the state lock, then rechecks admission and
-    /// recipient policy against the candidate committed under that lock.
-    pub(crate) async fn new_turn_with_sub_id(
+    /// Resolve the inputs needed by the registration callback without publishing settings.
+    pub(super) async fn prepare_turn_settings(
         &self,
         sub_id: String,
         updates: SessionSettingsUpdate,
         options: NewTurnContextOptions,
-    ) -> CodexResult<(Arc<TurnContext>, ThreadSettingsSnapshot)> {
+    ) -> CodexResult<PreparedTurnSettings> {
         let refresh_client = {
             let state = self.state.lock().await;
             let configuration = &state.session_configuration;
@@ -1150,18 +1178,51 @@ impl Session {
                 .refresh_after_auth_change(http_client_factory)
                 .await;
         }
-        let service_tier_for_turn = updates.service_tier_for_turn.clone();
-        let mut prepared: Option<(
-            String,
-            Option<Personality>,
-            ModelInfoOverrides,
-            CatalogModel,
-        )> = None;
+        let (configuration, model_info) = self
+            .with_turn_settings(
+                &updates,
+                options.cyber_access_program,
+                None,
+                |_, configuration, model_info, _| (configuration, model_info),
+            )
+            .await?;
+        let scope = TurnStartScope::new(sub_id, &configuration);
+        scope.metadata.set_responses_api_metadata(
+            configuration
+                .original_config_do_not_use
+                .responses_api_metadata
+                .clone(),
+        );
+        Ok(PreparedTurnSettings {
+            scope,
+            step: ResolvedStepSettings::new(
+                configuration.step_settings,
+                model_info,
+                &self.features,
+            ),
+            overrides: configuration.model_info_overrides,
+            updates,
+            options,
+        })
+    }
+
+    async fn with_turn_settings<R>(
+        &self,
+        updates: &SessionSettingsUpdate,
+        requested_program: Option<CyberAccessProgram>,
+        mut prepared: Option<(ResolvedStepSettings, ModelInfoOverrides)>,
+        finish: impl FnOnce(
+            &mut SessionState,
+            SessionConfiguration,
+            Arc<CatalogModel>,
+            Option<CyberAccessProgram>,
+        ) -> R,
+    ) -> CodexResult<R> {
         // Merge-safety anchor: live reviewer and recipient admission share the final candidate with settings publication; asynchronous metadata preparation cannot commit a stale patch.
-        let (effects, model_info, program) = loop {
+        loop {
             let mut state = self.state.lock().await;
             let mut candidate =
-                match self.apply_session_settings(&state.session_configuration, &updates) {
+                match self.apply_session_settings(&state.session_configuration, updates) {
                     Ok(candidate) => candidate,
                     Err(error) => {
                         drop(state);
@@ -1171,14 +1232,12 @@ impl Session {
             if let Some(catalog) = self.services.models_manager.refreshed_model_catalog() {
                 model_catalog_settings::normalize(&mut candidate.step_settings, &catalog);
             }
-            let needs_preparation =
-                prepared
-                    .as_ref()
-                    .is_none_or(|(model, personality, overrides, _)| {
-                        model.as_str() != candidate.step_settings.collaboration_mode.model()
-                            || *personality != candidate.step_settings.personality
-                            || *overrides != candidate.model_info_overrides
-                    });
+            let needs_preparation = prepared.as_ref().is_none_or(|(step, overrides)| {
+                step.selected_collaboration_mode().model()
+                    != candidate.step_settings.collaboration_mode.model()
+                    || step.personality() != candidate.step_settings.personality
+                    || *overrides != candidate.model_info_overrides
+            });
             if needs_preparation {
                 drop(state);
                 if !crate::guardian::is_basic_session_source(&candidate.session_source) {
@@ -1198,18 +1257,17 @@ impl Session {
                     )
                     .await;
                 prepared = Some((
-                    candidate
-                        .step_settings
-                        .collaboration_mode
-                        .model()
-                        .to_owned(),
-                    candidate.step_settings.personality,
+                    ResolvedStepSettings::new(
+                        candidate.step_settings,
+                        Arc::new(model_info),
+                        &self.features,
+                    ),
                     candidate.model_info_overrides,
-                    model_info,
                 ));
                 continue;
             }
-            let (_, _, _, model_info) = prepared.take().expect("matching prepared model metadata");
+            let (step, _) = prepared.expect("matching prepared model metadata");
+            let model_info = step.model_info;
             if model_info.slug != candidate.step_settings.collaboration_mode.model()
                 && let Err(error) = validate_live_approval_review(
                     candidate
@@ -1228,25 +1286,44 @@ impl Session {
                 config.agent_role_daybreak,
                 &config,
                 &model_info,
-                options.cyber_access_program,
+                requested_program,
             )?;
-            break (
-                self.publish_settings(&mut state, candidate),
-                model_info,
-                program,
-            );
-        };
+            return Ok(finish(&mut state, candidate, model_info, program));
+        }
+    }
+
+    /// Reapply the sparse patch to live settings after registration wins. Only model lookup is reusable.
+    pub(super) async fn commit_turn_settings(
+        &self,
+        prepared: PreparedTurnSettings,
+    ) -> CodexResult<(Arc<TurnContext>, ThreadSettingsSnapshot)> {
+        let PreparedTurnSettings {
+            scope,
+            step,
+            overrides,
+            updates,
+            mut options,
+        } = prepared;
+        let (effects, model_info, program) = self
+            .with_turn_settings(
+                &updates,
+                options.cyber_access_program,
+                Some((step, overrides)),
+                |state, candidate, model_info, program| {
+                    (self.publish_settings(state, candidate), model_info, program)
+                },
+            )
+            .await?;
         let commit = self.finish_settings_commit(effects).await;
         let mut configuration = commit.configuration;
         // Apply the override only to the turn's copy, after persisting thread settings.
-        if let Some(service_tier) = service_tier_for_turn {
+        if let Some(service_tier) = updates.service_tier_for_turn {
             Arc::make_mut(&mut configuration.step_settings).service_tier = Some(service_tier);
         }
         let turn_environments = self.activate_turn_environments(&configuration).await;
-        let mut options = options;
         options.cyber_access_program = program;
         let mut turn_context = Box::pin(self.new_turn_context_with_model_info(
-            sub_id,
+            scope,
             configuration,
             turn_environments,
             options,
@@ -1350,13 +1427,13 @@ impl Session {
             )
             .await;
         self.new_turn_context_with_model_info(
-            sub_id,
+            TurnStartScope::new(sub_id, &session_configuration),
             session_configuration,
             turn_environments,
             options,
             build_mode,
             git_enrichment_policy,
-            model_info,
+            Arc::new(model_info),
         )
         .await
     }
@@ -1365,13 +1442,13 @@ impl Session {
     #[instrument(name = "turn_context.build", level = "trace", skip_all, fields(?build_mode))]
     async fn new_turn_context_with_model_info(
         &self,
-        sub_id: String,
+        scope: TurnStartScope,
         session_configuration: SessionConfiguration,
         turn_environments: TurnEnvironmentSnapshot,
         options: NewTurnContextOptions,
         build_mode: TurnContextBuildMode,
         git_enrichment_policy: GitEnrichmentPolicy,
-        model_info: CatalogModel,
+        model_info: Arc<CatalogModel>,
     ) -> TurnContext {
         let primary_turn_environment = turn_environments.primary();
         let per_turn_config =
@@ -1434,7 +1511,7 @@ impl Session {
         };
         let step_settings = Arc::new(ResolvedStepSettings::new(
             Arc::clone(&session_configuration.step_settings),
-            Arc::new(model_info),
+            model_info,
             &self.features,
         ));
         let mut turn_context: TurnContext = Self::make_turn_context(
@@ -1461,7 +1538,7 @@ impl Session {
                 }),
             turn_environments,
             cwd,
-            sub_id,
+            scope,
             skills_snapshot,
         );
         turn_context.code_mode_available = self.services.code_mode_service.is_available();

@@ -701,7 +701,7 @@ async fn prepared_user_updates_merge_with_settings_at_turn_start() {
             "gpt-5.2",
         ),
     ] {
-        let (mut session, _turn_context, _rx) = make_session_and_context_with_rx().await;
+        let (mut session, _turn_context, rx) = make_session_and_context_with_rx().await;
         let initial = CollaborationMode {
             mode: ModeKind::Default,
             settings: Settings {
@@ -723,19 +723,31 @@ async fn prepared_user_updates_merge_with_settings_at_turn_start() {
         let requested = ThreadSettingsOverrides {
             permission_profile: Some(PermissionProfile::read_only()),
             active_permission_profile: Some(ActivePermissionProfile::read_only()),
+            service_tier: Some(Some(ServiceTier::Fast.request_value().to_string())),
             ..requested
         };
-        let prepared =
-            PreparedTurnInputSettings::prepare(&session, requested, TurnStartOptions::default())
-                .await
-                .expect("prepare partial protocol update");
+        let prepared = PreparedTurnInputSettings::prepare(
+            &session,
+            requested,
+            TurnStartOptions {
+                service_tier: Some("flex".to_string()),
+                ..Default::default()
+            },
+        )
+        .await
+        .expect("prepare partial protocol update");
         let (models, lookup) =
             GatedModelsManager::new(admission_models(&["gpt-5.4", "gpt-5.2"]), gated_model);
         Arc::get_mut(&mut session)
             .expect("unique test session")
             .services
             .models_manager = models;
-        let starting = prepared.apply_started(&session, "sparse-user-start".to_string());
+        let starting = prepared.admit_start(
+            &session,
+            "sparse-user-start".to_string(),
+            None,
+            Default::default(),
+        );
         tokio::pin!(starting);
         tokio::select! {
             _ = &mut starting => panic!("admission must wait for model metadata"),
@@ -752,7 +764,9 @@ async fn prepared_user_updates_merge_with_settings_at_turn_start() {
         let turn_context = tokio::time::timeout(std::time::Duration::from_secs(10), starting)
             .await
             .expect("equivalent permission patches must not repeat preparation indefinitely")
-            .expect("apply prepared settings");
+            .expect("apply prepared settings")
+            .expect("accepted start")
+            .context;
         let expected = initial.with_updates(
             Some("gpt-5.2".to_string()),
             Some(Some(ReasoningEffort::High)),
@@ -769,6 +783,24 @@ async fn prepared_user_updates_merge_with_settings_at_turn_start() {
             turn_context.model_info(),
         ));
         assert_eq!(turn_context.model_info().slug, "gpt-5.2");
+        assert_eq!(
+            turn_context.initial_settings.service_tier.as_deref(),
+            Some("flex")
+        );
+        let snapshot = session.thread_settings_snapshot().await;
+        assert_eq!(
+            snapshot.service_tier.as_deref(),
+            Some(ServiceTier::Fast.request_value())
+        );
+        let published: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok())
+            .filter_map(|event| match event.msg {
+                EventMsg::ThreadSettingsApplied(applied) if event.id == "sparse-user-start" => {
+                    Some(applied.thread_settings)
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(published, [snapshot]);
         assert_eq!(
             session
                 .thread_settings_snapshot()
@@ -810,7 +842,12 @@ async fn admission_reprepares_model_metadata_when_personality_changes() {
         .expect("unique test session")
         .services
         .models_manager = models;
-    let starting = prepared.apply_started(&session, "personality-during-lookup".to_string());
+    let starting = prepared.admit_start(
+        &session,
+        "personality-during-lookup".to_string(),
+        None,
+        Default::default(),
+    );
     tokio::pin!(starting);
     tokio::select! {
         _ = &mut starting => panic!("admission must wait for model metadata"),
@@ -827,7 +864,11 @@ async fn admission_reprepares_model_metadata_when_personality_changes() {
         .await
         .expect("change personality during admission lookup");
     lookup.release();
-    let turn = starting.await.expect("admission should succeed");
+    let turn = starting
+        .await
+        .expect("admission should succeed")
+        .expect("accepted start")
+        .context;
     assert_eq!(turn.initial_settings.personality(), Some(Personality::None));
     assert_eq!(
         turn.model_info()
@@ -1027,13 +1068,13 @@ async fn recipient_daybreak_rejection_does_not_publish_started_input_settings() 
     assert!(std::iter::from_fn(|| rx.try_recv().ok()).all(|event| {
         event.id != "rejected-recipient" || !matches!(event.msg, EventMsg::ThreadSettingsApplied(_))
     }));
-    assert!(
-        session
-            .reserve_turn_start("after-rejection")
-            .await
-            .is_some()
-    );
-    session.cancel_reserved_turn_start("after-rejection").await;
+    let reservation = session
+        .reserve_turn_start("after-rejection")
+        .await
+        .expect("rejection released the slot");
+    session
+        .cancel_reserved_turn_start("after-rejection", &reservation)
+        .await;
 }
 
 #[test_case(Some(true), "openai", Some(CyberAccessProgram::DaybreakBlue); "supported recipient")]
@@ -1077,9 +1118,16 @@ async fn started_input_uses_effective_recipient_program(
     .await
     .expect("preview supported selection");
     let turn = prepared
-        .apply_started(&session, "supported-recipient".to_string())
+        .admit_start(
+            &session,
+            "supported-recipient".to_string(),
+            None,
+            Default::default(),
+        )
         .await
-        .expect("recipient policy accepts selection");
+        .expect("recipient policy accepts selection")
+        .expect("accepted start")
+        .context;
     assert_eq!(turn.model_info().slug, SUPPORTED);
     assert_eq!(turn.cyber_access_program, expected);
     assert_eq!(
@@ -1114,7 +1162,12 @@ async fn admission_revalidates_constraints_before_committing() {
         .services
         .models_manager = models;
     let submission_id = "constraints-after-preview";
-    let starting = prepared.apply_started(&session, submission_id.to_string());
+    let starting = prepared.admit_start(
+        &session,
+        submission_id.to_string(),
+        None,
+        Default::default(),
+    );
     tokio::pin!(starting);
     tokio::select! {
         _ = &mut starting => panic!("admission must wait for model metadata"),
@@ -1181,7 +1234,12 @@ async fn live_admission_rejects_retained_automatic_reviewer() {
     .await
     .expect("empty settings have no preview update");
     let error = prepared
-        .apply_started(&session, "unavailable-live-review".to_string())
+        .admit_start(
+            &session,
+            "unavailable-live-review".to_string(),
+            None,
+            Default::default(),
+        )
         .await
         .err()
         .expect("live work must reject the retained automatic reviewer");
@@ -1758,7 +1816,7 @@ async fn interrupted_terminal_error_wake_revalidates_before_consumption() {
             .is_some()
     );
     session
-        .cancel_reserved_turn_start("explicit-follow-up")
+        .cancel_reserved_turn_start("explicit-follow-up", &turn_state)
         .await;
     assert_eq!(
         session.input_queue.drain_mailbox_input_items().await.0,
@@ -2190,8 +2248,13 @@ async fn incompatible_recipient_policy_cancels_idle_admission_reservation() {
     .expect_err("unsupported policy must reject admission");
     assert!(error.to_string().contains("Daybreak"));
     assert!(session.active_turn.lock().await.is_none());
-    assert!(session.reserve_turn_start("next-admission").await.is_some());
-    session.cancel_reserved_turn_start("next-admission").await;
+    let reservation = session
+        .reserve_turn_start("next-admission")
+        .await
+        .expect("rejection released the slot");
+    session
+        .cancel_reserved_turn_start("next-admission", &reservation)
+        .await;
 }
 
 #[tokio::test]

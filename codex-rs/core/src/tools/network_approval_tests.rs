@@ -82,7 +82,7 @@ async fn execution_cancellation_respects_network_approval_boundary(
 
     let (session, _, events) = make_session_and_context_with_rx().await;
     let (mut turn, _) = session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "active-turn".to_string(),
             crate::session::SessionSettingsUpdate {
                 step_settings: crate::session::step_settings::StepSettingsUpdate {
@@ -313,7 +313,7 @@ async fn queued_prompt_rechecks_captured_model_after_requirements_refresh() {
 
     let (session, _, events) = make_session_and_context_with_rx().await;
     let (mut turn, _) = session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "active-turn".to_string(),
             crate::session::SessionSettingsUpdate {
                 step_settings: crate::session::step_settings::StepSettingsUpdate {

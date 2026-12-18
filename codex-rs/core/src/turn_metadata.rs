@@ -25,6 +25,7 @@ use crate::responses_metadata::subagent_metadata_kind;
 use crate::sandbox_tags::SandboxTags;
 use crate::sandbox_tags::record_policy_metadata;
 use crate::session::step_settings::ResolvedStepSettings;
+use codex_analytics::TurnAnalyticsMetadata;
 use codex_file_system::WindowsSandboxSelection;
 use codex_git_utils::SanitizedGitUrl;
 use codex_git_utils::get_git_remote_urls_assume_git_repo;
@@ -155,6 +156,71 @@ pub async fn detached_memory_responses_metadata(
     metadata
 }
 
+// Merge-safety anchor: pre-registration analytics and the accepted turn share live attribution, including later steer updates.
+#[derive(Debug, Default)]
+pub(crate) struct TurnStartMetadata {
+    root_turn_id: OnceLock<String>,
+    turn_trigger: OnceLock<String>,
+    responses_api_metadata: RwLock<BTreeMap<String, String>>,
+    responsesapi_client_metadata: RwLock<BTreeMap<String, String>>,
+}
+
+impl TurnStartMetadata {
+    pub(crate) fn set_root_turn_id(&self, root_turn_id: String) {
+        if root_turn_id.trim().is_empty() {
+            return;
+        }
+        let _ = self.root_turn_id.set(root_turn_id);
+    }
+
+    pub(crate) fn set_turn_trigger(&self, turn_trigger: String) {
+        if turn_trigger.trim().is_empty() {
+            return;
+        }
+        let _ = self.turn_trigger.set(turn_trigger);
+    }
+
+    pub(crate) fn update_responsesapi_client_metadata(
+        &self,
+        update: ResponsesApiClientMetadataUpdate,
+    ) {
+        let replacement = update.replacement.map(filter_extra_metadata);
+        let patch = update.patch.map(filter_extra_metadata).unwrap_or_default();
+        if replacement.is_none() && patch.is_empty() {
+            return;
+        }
+        let mut current = self
+            .responsesapi_client_metadata
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let continuation = current
+            .get("misalignment_override")
+            .filter(|value| is_targeted_continuation(value))
+            .cloned();
+        if let Some(replacement) = replacement {
+            *current = replacement;
+        }
+        current.extend(patch);
+        if let Some(continuation) = continuation {
+            // Steering may update other metadata, but cannot replace the reviewed block.
+            current.insert("misalignment_override".to_string(), continuation);
+        }
+    }
+
+    pub(crate) fn set_responses_api_metadata(
+        &self,
+        responses_api_metadata: BTreeMap<String, String>,
+    ) {
+        let mut metadata = filter_extra_metadata(responses_api_metadata);
+        // Only explicit per-turn metadata can acknowledge a reviewed block.
+        metadata.remove("misalignment_override");
+        *self
+            .responses_api_metadata
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = metadata;
+    }
+}
+
 #[derive(Debug)]
 pub(crate) struct TurnMetadataState {
     cwd: AbsolutePathBuf,
@@ -165,12 +231,11 @@ pub(crate) struct TurnMetadataState {
     parent_thread_id: Option<ThreadId>,
     parent_turn_id: OnceLock<String>,
     initiating_agent_path: OnceLock<AgentPath>,
-    root_turn_id: OnceLock<String>,
     subagent_header: Option<String>,
     subagent_kind: Option<String>,
     thread_source: Option<ThreadSource>,
-    turn_trigger: OnceLock<String>,
     turn_id: String,
+    start: Arc<TurnStartMetadata>,
     // TODO(anp): Derive this cached tag from TurnEnvironment::sandbox_context
     // so metadata reflects the selected environment's backend.
     pub(crate) sandbox_tags: SandboxTags,
@@ -179,16 +244,14 @@ pub(crate) struct TurnMetadataState {
     node_repl_disabled: bool,
     enriched_workspaces: RwLock<Option<BTreeMap<String, TurnMetadataWorkspace>>>,
     turn_started_at_unix_ms: RwLock<Option<i64>>,
-    responses_api_metadata: RwLock<BTreeMap<String, String>>,
-    responsesapi_client_metadata: RwLock<BTreeMap<String, String>>,
     user_input_requested_during_turn: AtomicBool,
     enrichment_task: Mutex<Option<AbortOnDropHandle<()>>>,
     git_enrichment_complete: watch::Sender<bool>,
 }
 
-impl codex_analytics::TurnAnalyticsMetadata for TurnMetadataState {
+impl TurnAnalyticsMetadata for TurnStartMetadata {
     fn root_turn_id(&self) -> Option<String> {
-        TurnMetadataState::root_turn_id(self)
+        self.root_turn_id.get().cloned()
     }
 
     fn turn_trigger(&self) -> Option<String> {
@@ -216,6 +279,20 @@ impl codex_analytics::TurnAnalyticsMetadata for TurnMetadataState {
     }
 }
 
+impl TurnAnalyticsMetadata for TurnMetadataState {
+    fn root_turn_id(&self) -> Option<String> {
+        self.start.root_turn_id()
+    }
+
+    fn turn_trigger(&self) -> Option<String> {
+        self.start.turn_trigger()
+    }
+
+    fn codex_turn_source(&self) -> Option<String> {
+        self.start.codex_turn_source()
+    }
+}
+
 impl TurnMetadataState {
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn new(
@@ -226,6 +303,7 @@ impl TurnMetadataState {
         session_source: &SessionSource,
         thread_source: Option<ThreadSource>,
         turn_id: String,
+        start: Arc<TurnStartMetadata>,
         cwd: AbsolutePathBuf,
         permission_profile: &PermissionProfile,
         windows_sandbox_selection: impl Into<WindowsSandboxSelection>,
@@ -252,20 +330,17 @@ impl TurnMetadataState {
             parent_thread_id,
             parent_turn_id: OnceLock::new(),
             initiating_agent_path: OnceLock::new(),
-            root_turn_id: OnceLock::new(),
             subagent_header: subagent_header_value(session_source),
             subagent_kind: subagent_metadata_kind(session_source),
             thread_source,
-            turn_trigger: OnceLock::new(),
             turn_id,
+            start,
             sandbox_tags,
             auto_review_enabled,
             node_repl_auto_review_required: model_info.computer_use_review_required(),
             node_repl_disabled: model_info.node_repl_disabled,
             enriched_workspaces: RwLock::new(None),
             turn_started_at_unix_ms: RwLock::new(None),
-            responses_api_metadata: RwLock::new(BTreeMap::new()),
-            responsesapi_client_metadata: RwLock::new(BTreeMap::new()),
             user_input_requested_during_turn: AtomicBool::new(false),
             enrichment_task: Mutex::new(None),
             git_enrichment_complete: watch::channel(/*init*/ true).0,
@@ -378,69 +453,39 @@ impl TurnMetadataState {
     }
 
     pub(crate) fn set_root_turn_id(&self, root_turn_id: String) {
-        if root_turn_id.trim().is_empty() {
-            return;
-        }
-        let _ = self.root_turn_id.set(root_turn_id);
+        self.start.set_root_turn_id(root_turn_id);
     }
 
     pub(crate) fn set_turn_trigger(&self, turn_trigger: String) {
-        if turn_trigger.trim().is_empty() {
-            return;
-        }
-        let _ = self.turn_trigger.set(turn_trigger);
+        self.start.set_turn_trigger(turn_trigger);
     }
 
     pub(crate) fn current_turn_trigger(&self) -> Option<String> {
-        self.turn_trigger.get().cloned()
+        self.start.turn_trigger.get().cloned()
     }
 
     pub(crate) fn root_turn_id(&self) -> Option<String> {
-        self.root_turn_id.get().cloned()
+        self.start.root_turn_id()
     }
 
     pub(crate) fn update_responsesapi_client_metadata(
         &self,
         update: ResponsesApiClientMetadataUpdate,
     ) {
-        let replacement = update.replacement.map(filter_extra_metadata);
-        let patch = update.patch.map(filter_extra_metadata).unwrap_or_default();
-        if replacement.is_none() && patch.is_empty() {
-            return;
-        }
-        let mut current = self
-            .responsesapi_client_metadata
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let continuation = current
-            .get("misalignment_override")
-            .filter(|value| is_targeted_continuation(value))
-            .cloned();
-        if let Some(replacement) = replacement {
-            *current = replacement;
-        }
-        current.extend(patch);
-        if let Some(continuation) = continuation {
-            // Steering may update other metadata, but cannot replace the reviewed block.
-            current.insert("misalignment_override".to_string(), continuation);
-        }
+        self.start.update_responsesapi_client_metadata(update);
     }
 
     pub(crate) fn set_responses_api_metadata(
         &self,
         responses_api_metadata: BTreeMap<String, String>,
     ) {
-        let mut metadata = filter_extra_metadata(responses_api_metadata);
-        // Only explicit per-turn metadata can acknowledge a reviewed block.
-        metadata.remove("misalignment_override");
-        *self
-            .responses_api_metadata
-            .write()
-            .unwrap_or_else(std::sync::PoisonError::into_inner) = metadata;
+        self.start
+            .set_responses_api_metadata(responses_api_metadata);
     }
 
     pub(crate) fn workspace_kind(&self) -> Option<String> {
-        self.responsesapi_client_metadata
+        self.start
+            .responsesapi_client_metadata
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(WORKSPACE_KIND_KEY)
@@ -453,7 +498,8 @@ impl TurnMetadataState {
             metadata.forked_from_thread_id = None;
         }
         metadata.extra.extend(
-            self.responses_api_metadata
+            self.start
+                .responses_api_metadata
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone(),
@@ -463,6 +509,7 @@ impl TurnMetadataState {
 
     fn mcp_metadata_template(&self) -> CodexResponsesMetadata {
         let mut extra = self
+            .start
             .responsesapi_client_metadata
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -476,6 +523,7 @@ impl TurnMetadataState {
                 None
             };
         for key in self
+            .start
             .responses_api_metadata
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -494,7 +542,7 @@ impl TurnMetadataState {
             subagent_header: self.subagent_header.clone(),
             subagent_kind: self.subagent_kind.clone(),
             thread_source: self.thread_source.clone(),
-            turn_trigger: self.turn_trigger.get().cloned(),
+            turn_trigger: self.current_turn_trigger(),
             auto_review_enabled: Some(self.auto_review_enabled),
             node_repl_auto_review_required: Some(self.node_repl_auto_review_required),
             node_repl_disabled: Some(self.node_repl_disabled),

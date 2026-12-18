@@ -1453,7 +1453,7 @@ async fn new_turn_refreshes_managed_network_proxy_for_sandbox_change() -> anyhow
         .store(Some(Arc::new(started_proxy)));
 
     session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "sandbox-policy-change".to_string(),
             SessionSettingsUpdate {
                 sandbox_policy: Some(SandboxPolicy::DangerFullAccess),
@@ -7204,7 +7204,7 @@ async fn permission_profile_updates_apply_to_next_turn_environment() {
 
         let next_turn = if apply_on_turn_start {
             let (next_turn, _) = session
-                .new_turn_with_sub_id(
+                .apply_turn_settings_for_test(
                     "permission-profile-update".to_string(),
                     updates,
                     Default::default(),
@@ -7331,7 +7331,7 @@ async fn absolute_cwd_update_with_turn_environment_is_allowed() {
     std::fs::create_dir_all(absolute_cwd.as_path()).expect("create absolute turn dir");
 
     let (turn_context, _) = session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "sub-1".to_string(),
             SessionSettingsUpdate {
                 environments: Some(TurnEnvironmentSelections::new(
@@ -7444,6 +7444,20 @@ async fn responses_metadata_uses_selected_harness_analytics_client() {
             .responses_metadata(&step_context, CodexResponsesRequestKind::Turn)
             .await;
         assert_eq!(metadata.analytics_enabled, Some(enabled));
+    }
+}
+
+impl Session {
+    /// Exercise the settings and environment commit without dispatching a task.
+    pub(crate) async fn apply_turn_settings_for_test(
+        &self,
+        sub_id: String,
+        updates: SessionSettingsUpdate,
+        options: NewTurnContextOptions,
+    ) -> CodexResult<(Arc<TurnContext>, ThreadSettingsSnapshot)> {
+        let prepared = self.prepare_turn_settings(sub_id, updates, options).await?;
+        let _permit = self.acquire_thread_settings_persistence().await;
+        self.commit_turn_settings(prepared).await
     }
 }
 
@@ -7774,7 +7788,7 @@ pub(crate) async fn make_session_and_context() -> (Session, TurnContext) {
         /*network*/ None,
         resolved_turn_environments,
         session_configuration.cwd().clone(),
-        "turn_id".to_string(),
+        super::turn_context::TurnStartScope::new("turn_id".to_string(), &session_configuration),
         skills_snapshot,
     );
     session.mark_mcp_runtime_dirty();
@@ -9246,7 +9260,7 @@ async fn turn_environments_set_primary_environment() {
             .expect("absolute path");
 
     let (turn_context, _) = session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "sub-1".to_string(),
             SessionSettingsUpdate {
                 environments: Some(TurnEnvironmentSelections::new(
@@ -9510,7 +9524,7 @@ async fn empty_turn_environments_clear_primary_environment() {
     let (session, _turn_context, _rx) = make_session_and_context_with_rx().await;
 
     let (turn_context, _) = session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "sub-1".to_string(),
             SessionSettingsUpdate {
                 environments: Some(TurnEnvironmentSelections::new(
@@ -10365,7 +10379,7 @@ where
         /*network*/ None,
         resolved_turn_environments,
         session_configuration.cwd().clone(),
-        "turn_id".to_string(),
+        super::turn_context::TurnStartScope::new("turn_id".to_string(), &session_configuration),
         skills_snapshot,
     ));
     session.mark_mcp_runtime_dirty();
@@ -10897,7 +10911,7 @@ async fn mcp_policy_changes_schedule_runtime_refresh() {
     let session = Arc::new(session);
 
     session
-        .new_turn_with_sub_id(
+        .apply_turn_settings_for_test(
             "policy-change".to_string(),
             SessionSettingsUpdate {
                 step_settings: StepSettingsUpdate {
@@ -14090,8 +14104,11 @@ fn gate_before_registration(
     gate
 }
 
+#[test_case(TurnInputMode::StartOrSteer, false; "shutdown during fresh start")]
+#[test_case(TurnInputMode::StartIfIdle, false; "shutdown during idle start")]
+#[test_case(TurnInputMode::StartIfIdle, true; "same id replacement during idle start")]
 #[tokio::test]
-async fn shutdown_during_registration_never_reports_a_started_user_turn() {
+async fn rejected_registration_preserves_thread_settings(mode: TurnInputMode, replace: bool) {
     let (mut session, turn, rx) = make_session_and_context_with_rx().await;
     let gate = gate_before_registration(Arc::get_mut(&mut session).expect("unique session"), &turn);
     let before = session.thread_settings_snapshot().await;
@@ -14106,7 +14123,7 @@ async fn shutdown_during_registration_never_reports_a_started_user_turn() {
             service_tier: Some(Some(ServiceTier::Fast.request_value().to_string())),
             ..Default::default()
         }),
-        TurnInputMode::StartOrSteer,
+        mode,
         turn.sub_id.clone(),
     );
     tokio::pin!(start);
@@ -14114,21 +14131,56 @@ async fn shutdown_during_registration_never_reports_a_started_user_turn() {
         () = gate.entered.notified() => {}
         result = &mut start => panic!("start completed before the registration gate: {result:?}"),
     }
-    session.shutting_down.cancel();
+    assert_eq!(session.thread_settings_snapshot().await, before);
+    let (reason, replacement) = if replace {
+        timeout(
+            Duration::from_secs(10),
+            session.abort_all_tasks(TurnAbortReason::Replaced),
+        )
+        .await
+        .expect("registration callback cannot block retirement");
+        let replacement = session
+            .reserve_turn_start(&turn.sub_id)
+            .await
+            .expect("reserve successor");
+        (
+            codex_protocol::turn_input::NotSubmittedReason::NotIdle,
+            Some(replacement),
+        )
+    } else {
+        session.shutting_down.cancel();
+        (
+            codex_protocol::turn_input::NotSubmittedReason::ServerDraining,
+            None,
+        )
+    };
     gate.release.notify_one();
     assert_eq!(
         start.await.expect("turn submission"),
-        TurnInputSubmission::NotSubmitted {
-            reason: codex_protocol::turn_input::NotSubmittedReason::ServerDraining,
-        }
+        TurnInputSubmission::NotSubmitted { reason }
     );
     let published = std::iter::from_fn(|| rx.try_recv().ok()).any(|event| {
-        event.id == turn.sub_id && matches!(event.msg, EventMsg::ThreadSettingsApplied(_))
+        event.id == turn.sub_id
+            && matches!(
+                event.msg,
+                EventMsg::ThreadSettingsApplied(_) | EventMsg::TurnStarted(_)
+            )
     });
     assert_eq!(
         (session.thread_settings_snapshot().await, published),
         (before, false)
     );
+    assert!(session.state.lock().await.last_started_turn_id.is_none());
+    let active = session.active_turn.lock().await;
+    if let Some(replacement) = replacement {
+        assert!(
+            active
+                .as_ref()
+                .is_some_and(|slot| slot.matches_reservation(&turn.sub_id, &replacement))
+        );
+    } else {
+        assert!(active.is_none());
+    }
 }
 
 #[tokio::test]
@@ -14228,7 +14280,9 @@ async fn replacement_during_before_task_registration_preserves_terminal_error_ma
         .reserve_turn_start(&turn.sub_id)
         .await
         .expect("reserve initial turn");
-    session.cancel_reserved_turn_start(&turn.sub_id).await;
+    session
+        .cancel_reserved_turn_start(&turn.sub_id, &retired_reservation)
+        .await;
     assert!(
         !session
             .start_task(
@@ -16224,13 +16278,13 @@ async fn rejected_recipient_daybreak_records_drained_mail_and_clears_reservation
             .iter()
             .any(|event| matches!(&event.msg, EventMsg::TurnStarted(_)))
     );
-    assert!(
-        session
-            .reserve_turn_start("after-rejection")
-            .await
-            .is_some()
-    );
-    session.cancel_reserved_turn_start("after-rejection").await;
+    let reservation = session
+        .reserve_turn_start("after-rejection")
+        .await
+        .expect("rejection released the slot");
+    session
+        .cancel_reserved_turn_start("after-rejection", &reservation)
+        .await;
 }
 
 #[tokio::test]

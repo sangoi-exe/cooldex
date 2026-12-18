@@ -282,6 +282,7 @@ fn turn_metadata_state_includes_sandbox_metadata() {
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -330,6 +331,7 @@ fn turn_metadata_state_includes_root_fork_lineage() {
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -371,6 +373,7 @@ fn turn_metadata_state_includes_thread_spawn_subagent_parent_without_fork() {
         }),
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -413,6 +416,7 @@ fn turn_metadata_state_omits_fork_lineage_for_context_inheriting_subagent() {
         }),
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -465,6 +469,7 @@ fn turn_metadata_state_includes_known_parent_for_non_thread_spawn_subagents_with
             &SessionSource::SubAgent(subagent_source),
             /*thread_source*/ None,
             "turn-a".to_string(),
+            Default::default(),
             cwd.clone(),
             &permission_profile,
             WindowsSandboxLevel::Disabled,
@@ -500,6 +505,7 @@ fn turn_metadata_state_includes_turn_started_at_unix_ms_after_start() {
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -532,6 +538,7 @@ fn turn_metadata_state_includes_model_and_reasoning_effort_only_in_request_meta(
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -622,6 +629,7 @@ fn turn_metadata_state_marks_user_input_requested_during_turn_only_for_mcp_reque
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -677,6 +685,7 @@ fn turn_metadata_state_ignores_client_reserved_metadata_before_start() {
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -759,6 +768,9 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
     let parent_thread_id =
         ThreadId::from_string("55555555-5555-4555-8555-555555555555").expect("thread id");
 
+    let start = Arc::new(TurnStartMetadata::default());
+    start.set_root_turn_id("root-turn-a".to_string());
+    let early_analytics: Arc<dyn TurnAnalyticsMetadata> = start.clone();
     let state = TurnMetadataState::new(
         "session-a".to_string(),
         "thread-a".to_string(),
@@ -773,6 +785,7 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
         }),
         Some(ThreadSource::Feature("automation".to_string())),
         "turn-a".to_string(),
+        start,
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -795,7 +808,6 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
         ),
     ]));
     state.set_parent_turn_id("parent-turn-a".to_string());
-    state.set_root_turn_id("root-turn-a".to_string());
     state.set_turn_trigger("goal".to_string());
     let client_metadata = HashMap::from([
         (
@@ -1012,6 +1024,11 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
         )
     );
     assert_eq!(model_request_json["source"], " Configured_Source ");
+    assert_eq!(early_analytics.turn_trigger().as_deref(), Some("goal"));
+    assert_eq!(
+        early_analytics.codex_turn_source().as_deref(),
+        Some(" Configured_Source ")
+    );
 
     for (configured, client, expected) in [
         (None, None, None),
@@ -1045,6 +1062,7 @@ fn turn_metadata_state_merges_client_metadata_without_replacing_reserved_fields(
             ..Default::default()
         });
         assert_eq!(state.codex_turn_source(), expected);
+        assert_eq!(early_analytics.codex_turn_source(), expected);
     }
 }
 
@@ -1060,6 +1078,7 @@ fn turn_metadata_state_bounds_trigger_only_for_analytics() {
             &SessionSource::Exec,
             /*thread_source*/ None,
             "turn-a".to_string(),
+            Default::default(),
             temp_dir.path().abs(),
             &PermissionProfile::read_only(),
             WindowsSandboxLevel::Disabled,
@@ -1095,6 +1114,7 @@ fn turn_metadata_state_overlays_compaction_only_on_compaction_requests(
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         cwd,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -1228,6 +1248,7 @@ async fn turn_metadata_state_preserves_subagent_parent_after_git_enrichment() {
         }),
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         repo_path,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -1269,6 +1290,7 @@ async fn turn_metadata_state_coalesces_concurrent_git_enrichment() {
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         repo_path.clone(),
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -1326,6 +1348,7 @@ async fn dropping_turn_metadata_aborts_unused_git_enrichment() {
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         temp_dir.path().abs(),
         &PermissionProfile::read_only(),
         WindowsSandboxLevel::Disabled,
@@ -1370,6 +1393,7 @@ async fn git_enrichment_discovers_the_repository_when_it_starts() {
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         repo_path.clone(),
         &PermissionProfile::read_only(),
         WindowsSandboxLevel::Disabled,
@@ -1403,6 +1427,7 @@ async fn turn_metadata_state_git_enrichment_cancellation_is_retryable_and_errors
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-a".to_string(),
+        Default::default(),
         repo_path,
         &permission_profile,
         WindowsSandboxLevel::Disabled,
@@ -1447,6 +1472,7 @@ async fn turn_metadata_state_git_enrichment_cancellation_is_retryable_and_errors
         &SessionSource::Exec,
         /*thread_source*/ None,
         "turn-b".to_string(),
+        Default::default(),
         invalid_repo.path().abs(),
         &permission_profile,
         WindowsSandboxLevel::Disabled,

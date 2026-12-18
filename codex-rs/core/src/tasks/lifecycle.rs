@@ -4,28 +4,49 @@ use codex_analytics::TurnAnalyticsMetadata;
 use codex_extension_api::ExtensionData;
 use codex_extension_api::ThreadIdleCause;
 use codex_extension_api::TurnStartPhase;
+use codex_otel::SessionTelemetry;
 use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::protocol::CodexErrorInfo;
 use codex_protocol::protocol::TokenUsage;
 use codex_protocol::protocol::TurnAbortReason;
 
 use crate::session::session::Session;
+use crate::session::step_settings::ResolvedStepSettings;
 use crate::session::turn_context::TurnContext;
 
 impl Session {
-    #[tracing::instrument(level = "trace", skip_all, fields(turn_id = %turn_context.sub_id, phase = ?phase))]
     pub(super) async fn emit_turn_start_lifecycle(
         self: &Arc<Self>,
         turn_context: &TurnContext,
         token_usage_at_turn_start: Option<&TokenUsage>,
         phase: TurnStartPhase,
     ) {
-        let metadata: Arc<dyn TurnAnalyticsMetadata> = turn_context.turn_metadata_state.clone();
-        turn_context.extension_data.insert(metadata);
-        turn_context
-            .extension_data
-            .insert(turn_context.session_telemetry.clone());
-        let collaboration_mode = turn_context.collaboration_mode();
+        self.emit_turn_start_contributors(
+            &turn_context.extension_data,
+            &turn_context.initial_settings,
+            turn_context.turn_metadata_state.clone(),
+            turn_context.session_telemetry.clone(),
+            token_usage_at_turn_start,
+            phase,
+        )
+        .await;
+    }
+
+    // Merge-safety anchor: submitted input can run registration contributors before it is allowed to publish thread settings.
+    #[tracing::instrument(level = "trace", skip_all, fields(turn_id = %turn_store.level_id(), phase = ?phase))]
+    pub(crate) async fn emit_turn_start_contributors(
+        self: &Arc<Self>,
+        turn_store: &ExtensionData,
+        settings: &ResolvedStepSettings,
+        metadata: Arc<dyn TurnAnalyticsMetadata>,
+        telemetry: SessionTelemetry,
+        token_usage_at_turn_start: Option<&TokenUsage>,
+        phase: TurnStartPhase,
+    ) {
+        turn_store.insert(metadata);
+        turn_store.insert(telemetry);
+        turn_store.insert_arc(Arc::clone(&settings.model_info.model));
+        let collaboration_mode = settings.effective_collaboration_mode();
         for contributor in self.services.extensions.turn_lifecycle_contributors() {
             if contributor.turn_start_phase(&self.services.thread_extension_data) != phase {
                 continue;
@@ -37,12 +58,12 @@ impl Session {
             }
             contributor
                 .on_turn_start(codex_extension_api::TurnStartInput {
-                    turn_id: turn_context.sub_id.as_str(),
+                    turn_id: turn_store.level_id(),
                     collaboration_mode: &collaboration_mode,
                     token_usage_at_turn_start,
                     session_store: &self.services.session_extension_data,
                     thread_store: &self.services.thread_extension_data,
-                    turn_store: turn_context.extension_data.as_ref(),
+                    turn_store,
                 })
                 .await;
         }

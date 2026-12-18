@@ -46,6 +46,8 @@ use codex_protocol::protocol::NonSteerableTurnKind;
 use codex_protocol::protocol::SessionSource;
 use codex_protocol::protocol::SubAgentSource;
 use codex_protocol::protocol::ThreadSettingsOverrides;
+use codex_protocol::protocol::TokenUsage;
+use codex_protocol::protocol::TurnAbortReason;
 use codex_protocol::turn_input::AnnotatedResponseItem;
 use codex_protocol::turn_input::NotSubmittedReason;
 use codex_protocol::turn_input::ResponsesApiClientMetadataUpdate;
@@ -58,6 +60,8 @@ use codex_protocol::user_input::UserInput;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use tokio::sync::Mutex;
+use tokio::sync::SemaphorePermit;
 use uuid::Uuid;
 
 #[path = "turn_input_agent.rs"]
@@ -79,7 +83,7 @@ enum TurnStartKind {
 /// turn input starts or steers.
 ///
 /// Thread settings are validated up front but only applied after Core accepts
-/// the input. Start-only options are only consumed by `apply_started`.
+/// the input. Start-only options are only consumed by `admit_start`.
 struct PreparedTurnInputSettings {
     thread_settings_update: Option<SessionSettingsUpdate>,
     start_options: TurnStartOptions,
@@ -120,12 +124,14 @@ impl PreparedTurnInputSettings {
         self.start_options.final_output_json_schema.as_ref()
     }
 
-    /// Applies persistent settings and start-only options before creating a new turn context.
-    async fn apply_started(
+    /// An idle caller supplies its reservation. Start-or-steer replaces previous work only after validating the requested settings.
+    async fn admit_start<'a>(
         self,
-        session: &Arc<Session>,
+        session: &'a Arc<Session>,
         submission_id: String,
-    ) -> CodexResult<Arc<TurnContext>> {
+        reservation: Option<Arc<Mutex<TurnState>>>,
+        client_metadata: ResponsesApiClientMetadataUpdate,
+    ) -> CodexResult<Option<AdmittedTurn<'a>>> {
         let TurnStartOptions {
             turn_trigger,
             final_output_json_schema,
@@ -135,46 +141,105 @@ impl PreparedTurnInputSettings {
             root_turn_id,
             cyber_access_program,
         } = self.start_options;
-        let emit_thread_settings_applied = self.thread_settings_update.is_some();
-        let _settings_guard = if emit_thread_settings_applied {
-            Some(thread_settings::acquire_persistence_lock(session).await)
-        } else {
-            None
-        };
+        let notify_settings = self.thread_settings_update.is_some();
         let mut updates = self.thread_settings_update.unwrap_or_default();
         updates.service_tier_for_turn = service_tier;
-
         let options = NewTurnContextOptions {
             final_output_json_schema,
             cyber_access_program,
         };
-        let (turn_context, settings_snapshot) = session
-            .new_turn_with_sub_id(submission_id.clone(), updates, options)
-            .await?;
-        if let Some(turn_trigger) = turn_trigger {
-            turn_context
-                .turn_metadata_state
-                .set_turn_trigger(turn_trigger);
+        let prepared = match session
+            .prepare_turn_settings(submission_id.clone(), updates, options)
+            .await
+        {
+            Ok(prepared) => prepared,
+            Err(error) => {
+                if let Some(reservation) = &reservation {
+                    session
+                        .cancel_reserved_turn_start(&submission_id, reservation)
+                        .await;
+                }
+                return Err(error);
+            }
+        };
+        let reservation = match reservation {
+            Some(reservation) => {
+                if !session
+                    .admits_reserved_start(&submission_id, &reservation)
+                    .await
+                {
+                    return Ok(None);
+                }
+                reservation
+            }
+            None => {
+                if session.shutting_down.is_cancelled() {
+                    return Ok(None);
+                }
+                session.abort_all_tasks(TurnAbortReason::Replaced).await;
+                let Some(reservation) = session.reserve_turn_start(&submission_id).await else {
+                    return Ok(None);
+                };
+                reservation
+            }
+        };
+        let metadata = &prepared.scope.metadata;
+        if let Some(trigger) = turn_trigger {
+            metadata.set_turn_trigger(trigger);
         }
-        if emit_thread_settings_applied {
-            thread_settings::emit_applied(session, submission_id, settings_snapshot).await;
+        if let Some(root) = root_turn_id {
+            metadata.set_root_turn_id(root);
+        }
+        metadata.set_root_turn_id(submission_id.clone());
+        metadata.update_responsesapi_client_metadata(client_metadata);
+        let token_usage = session.total_token_usage().await.unwrap_or_default();
+        session
+            .emit_turn_start_contributors(
+                &prepared.scope.extension_data,
+                &prepared.step,
+                metadata.clone(),
+                prepared.step.telemetry(&session.services.session_telemetry),
+                Some(&token_usage),
+                codex_extension_api::TurnStartPhase::BeforeTaskRegistration,
+            )
+            .await;
+
+        // Merge-safety anchor: retirement takes this permit before the active slot. Only the exact reservation that survived the callback may publish settings, and it cannot lose installation afterwards.
+        let permit = session.acquire_thread_settings_persistence().await;
+        if !session
+            .admits_reserved_start(&submission_id, &reservation)
+            .await
+        {
+            return Ok(None);
+        }
+        let (context, snapshot) = match session.commit_turn_settings(prepared).await {
+            Ok(committed) => committed,
+            Err(error) => {
+                session
+                    .cancel_reserved_turn_start(&submission_id, &reservation)
+                    .await;
+                return Err(error);
+            }
+        };
+        if notify_settings {
+            thread_settings::emit_applied(session, submission_id, snapshot).await;
         }
         if let Some(parent_turn_id) = parent_turn_id {
             if let Some(initiating_agent_path) = initiating_agent_path {
-                turn_context
+                context
                     .turn_metadata_state
                     .set_initiating_agent_path(initiating_agent_path);
             }
-            turn_context
+            context
                 .turn_metadata_state
                 .set_parent_turn_id(parent_turn_id);
         }
-        if let Some(root_turn_id) = root_turn_id {
-            turn_context
-                .turn_metadata_state
-                .set_root_turn_id(root_turn_id);
-        }
-        Ok(turn_context)
+        Ok(Some(AdmittedTurn {
+            context,
+            reservation,
+            token_usage,
+            _permit: permit,
+        }))
     }
 
     /// Applies only persistent settings after steering succeeds. The active
@@ -186,6 +251,69 @@ impl PreparedTurnInputSettings {
         thread_settings::apply_update(session, submission_id, thread_settings_update)
             .await
             .map_err(|error| CodexErr::InvalidRequest(error.to_string()))
+    }
+}
+
+/// Keep the settings and retirement fence until the accepted task owns the slot.
+struct AdmittedTurn<'a> {
+    context: Arc<TurnContext>,
+    reservation: Arc<Mutex<TurnState>>,
+    token_usage: TokenUsage,
+    _permit: SemaphorePermit<'a>,
+}
+
+impl AdmittedTurn<'_> {
+    #[expect(
+        clippy::await_holding_invalid_type,
+        reason = "mail transfer and installation must share the accepted reservation"
+    )]
+    async fn install(
+        self,
+        session: &Arc<Session>,
+        kind: TurnStartKind,
+        input: Option<TurnInput>,
+        additional_context: BTreeMap<String, AdditionalContextEntry>,
+    ) -> TurnInputSubmission {
+        session
+            .maybe_emit_model_warnings_for_turn(&self.context)
+            .await;
+        let mut task_input =
+            merge_additional_context_input(session, &self.context, additional_context).await;
+        match kind {
+            TurnStartKind::User => {
+                session.clear_connector_selection().await;
+                task_input.extend(input);
+            }
+            TurnStartKind::Automatic | TurnStartKind::Recovery => {
+                if let Some(input) = input {
+                    session
+                        .input_queue
+                        .extend_pending_input_for_turn_state(&self.reservation, vec![input])
+                        .await;
+                }
+            }
+        }
+        session.prepare_task_start(&self.context).await;
+        let turn_id = self.context.sub_id.clone();
+        let root_turn_id = self.context.root_turn_id();
+        let mut active = session.active_turn.lock().await;
+        let turn = active
+            .as_mut()
+            .filter(|turn| turn.matches_reservation(&turn_id, &self.reservation))
+            .expect("the persistence permit protects the admitted reservation");
+        session
+            .install_task(
+                turn,
+                self.context,
+                task_input,
+                RegularTask::new(),
+                self.token_usage,
+            )
+            .await;
+        TurnInputSubmission::Started {
+            turn_id,
+            root_turn_id,
+        }
     }
 }
 
@@ -442,39 +570,30 @@ async fn start_or_steer(
                 };
                 Some(admission)
             };
-            let turn_context = settings
-                .apply_started(session, submission_id.clone())
-                .await?;
-            turn_context
-                .turn_metadata_state
-                .update_responsesapi_client_metadata(responsesapi_client_metadata);
-            session
-                .maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-                .await;
-            let mut task_input =
-                merge_additional_context_input(session, &turn_context, additional_context).await;
-            if has_explicit_input {
-                task_input.push(
+            // Input order can wait for an older delivery that itself needs the persistence permit.
+            let pending = if has_explicit_input {
+                Some(
                     pending_turn_input(
                         session,
                         input,
                         sender_messages.as_ref(),
-                        &turn_context.sub_id,
+                        &submission_id,
                         input_metadata,
                     )
                     .await,
-                );
-            }
-            if !session
-                .spawn_task(Arc::clone(&turn_context), task_input, RegularTask::new())
-                .await
-            {
+                )
+            } else {
+                None
+            };
+            let Some(turn) = settings
+                .admit_start(session, submission_id, None, responsesapi_client_metadata)
+                .await?
+            else {
                 return Ok(rejected_start(session));
-            }
-            Ok(TurnInputSubmission::Started {
-                turn_id: submission_id,
-                root_turn_id: turn_context.root_turn_id(),
-            })
+            };
+            Ok(turn
+                .install(session, TurnStartKind::User, pending, additional_context)
+                .await)
         }
         Err(error) => Ok(TurnInputSubmission::NotSubmitted {
             reason: map_steer_rejection(error)?,
@@ -554,7 +673,9 @@ async fn start_if_idle(
     };
 
     if session.input_queue.has_trigger_turn_mailbox_items().await {
-        session.cancel_reserved_turn_start(&submission_id).await;
+        session
+            .cancel_reserved_turn_start(&submission_id, &turn_state)
+            .await;
         session.maybe_start_turn_for_pending_work().await;
         return Ok(TurnInputSubmission::NotSubmitted {
             reason: NotSubmittedReason::PendingTriggerTurn,
@@ -573,77 +694,42 @@ async fn start_if_idle(
     {
         Ok(settings) => settings,
         Err(error) => {
-            session.cancel_reserved_turn_start(&submission_id).await;
+            session
+                .cancel_reserved_turn_start(&submission_id, &turn_state)
+                .await;
             return Err(error);
         }
     };
-    let turn_context = match settings.apply_started(session, submission_id.clone()).await {
-        Ok(turn_context) => turn_context,
-        Err(error) => {
-            session.cancel_reserved_turn_start(&submission_id).await;
-            return Err(error);
-        }
-    };
-    turn_context
-        .turn_metadata_state
-        .update_responsesapi_client_metadata(responsesapi_client_metadata);
-    session
-        .maybe_emit_model_warnings_for_turn(turn_context.as_ref())
-        .await;
-
-    let mut task_input =
-        merge_additional_context_input(session, &turn_context, additional_context).await;
-    match kind {
-        TurnStartKind::User => {
-            session.clear_connector_selection().await;
-            task_input.push(
+    // Empty automatic user input resumes sampling without a new message.
+    let pending =
+        if kind != TurnStartKind::User && matches!(&input, SubmittedTurnInput::UserInput { .. }) {
+            None
+        } else {
+            Some(
                 pending_turn_input(
                     session,
                     input,
                     sender_messages.as_ref(),
-                    &turn_context.sub_id,
+                    &submission_id,
                     input_metadata,
                 )
                 .await,
-            );
-        }
-        TurnStartKind::Automatic | TurnStartKind::Recovery => {
-            // Empty automatic user input resumes sampling without a new message.
-            if !matches!(&input, SubmittedTurnInput::UserInput { .. }) {
-                session
-                    .input_queue
-                    .extend_pending_input_for_turn_state(
-                        turn_state.as_ref(),
-                        vec![
-                            pending_turn_input(
-                                session,
-                                input,
-                                sender_messages.as_ref(),
-                                &turn_context.sub_id,
-                                input_metadata,
-                            )
-                            .await,
-                        ],
-                    )
-                    .await;
-            }
-        }
-    }
-    if !session
-        .start_task(
-            Arc::clone(&turn_context),
-            task_input,
-            RegularTask::new(),
+            )
+        };
+    let Some(turn) = settings
+        .admit_start(
+            session,
+            submission_id,
             Some(turn_state),
+            responsesapi_client_metadata,
         )
-        .await
-    {
+        .await?
+    else {
         return Ok(rejected_start(session));
-    }
-    Ok(TurnInputSubmission::Started {
-        turn_id: submission_id,
-        root_turn_id: turn_context.root_turn_id(),
-    })
+    };
+    Ok(turn
+        .install(session, kind, pending, additional_context)
+        .await)
 }
 
 // Merge-safety anchor: explicit steering retains expected-turn routing and typed SteerInputError
@@ -723,6 +809,25 @@ async fn steer(
 }
 
 impl Session {
+    async fn admits_reserved_start(
+        &self,
+        turn_id: &str,
+        reservation: &Arc<Mutex<TurnState>>,
+    ) -> bool {
+        let mut active = self.active_turn.lock().await;
+        if !active
+            .as_ref()
+            .is_some_and(|turn| turn.matches_reservation(turn_id, reservation))
+        {
+            return false;
+        }
+        if self.shutting_down.is_cancelled() {
+            *active = None;
+            return false;
+        }
+        true
+    }
+
     /// Called under the active-turn lock when registering a task (or a realtime transcript turn).
     pub(crate) async fn record_started_turn(
         &self,
