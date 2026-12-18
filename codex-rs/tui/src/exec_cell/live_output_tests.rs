@@ -189,6 +189,55 @@ fn overwritten_colors_do_not_consume_the_preview_budget() {
 }
 
 #[test]
+fn styled_redraw_preserves_the_suffix_and_color_across_the_preview_gap() {
+    assert_styled_redraw(LiveCommandOutput::default());
+}
+
+#[test]
+fn styled_redraw_preserves_the_suffix_and_color_after_the_live_byte_limit() {
+    let mut output = LiveCommandOutput::default();
+    output.push_str(&"-".repeat(LIVE_COMMAND_OUTPUT_MAX_BYTES));
+    output.push_str("\n");
+    assert_styled_redraw(output);
+}
+
+fn assert_styled_redraw(mut output: LiveCommandOutput) {
+    let base = ratatui::style::Style::reset();
+    let green = ansi_escape_line("\x1b[32my")
+        .styled_graphemes(base)
+        .next()
+        .expect("green sample")
+        .style;
+    output.push_str(&"x".repeat(15_000));
+    output.push_str("\r\x1b[");
+    output.push_str("32m");
+    output.push_str(&"y".repeat(12_000));
+    output.push_str("\x1b[0m");
+
+    for ending in ["", "\n"] {
+        output.push_str(ending);
+        let row = output.lines().next_back().expect("progress row");
+        let line = ansi_escape_line(&row);
+        let text = line.to_string();
+        let (head, tail) = text.split_once("bytes omitted").expect("preview gap");
+        let head_end = head.find('.').expect("start of gap");
+        let tail_start = text.len() - tail.len() + tail.find('y').expect("green tail");
+        let suffix_start = text.trim_end_matches('x').len();
+        assert_eq!(text.len() - suffix_start, 3_000);
+        assert!(head_end > 0 && tail_start < suffix_start);
+        let cells = line.styled_graphemes(base).collect::<Vec<_>>();
+        for cell in cells[..head_end]
+            .iter()
+            .chain(&cells[tail_start..suffix_start])
+        {
+            assert_eq!(cell.symbol, "y");
+            assert_eq!(cell.style, green);
+        }
+        assert!(cells[suffix_start..].iter().all(|cell| cell.style == base));
+    }
+}
+
+#[test]
 fn long_redraw_overwrites_columns_before_abbreviating_the_row() {
     let mut output = LiveCommandOutput::default();
     output.push_str(&"x".repeat(LIVE_COMMAND_OUTPUT_MAX_BYTES));

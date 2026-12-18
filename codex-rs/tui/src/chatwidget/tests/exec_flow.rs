@@ -892,6 +892,21 @@ async fn final_worked_for_uses_cumulative_turn_duration_snapshot() {
     }
 }
 
+#[tokio::test]
+async fn ps_shows_short_redraw_after_redundant_color_sequences() {
+    let (mut chat, mut events, _operations) = make_chatwidget_manual(/*model_override*/ None).await;
+    chat.track_unified_exec_process_begin("call", Some("42"), "sleep 5");
+    chat.on_exec_command_output_delta("call", &"\x1b[31m".repeat(2_200));
+    chat.on_exec_command_output_delta("call", "abc\rX\n");
+    chat.add_ps_output();
+    let history = drain_insert_history(&mut events)
+        .into_iter()
+        .flatten()
+        .map(|line| line.to_string())
+        .collect::<Vec<_>>();
+    assert!(history.ends_with(&["  • sleep 5".to_owned(), "    ↳ Xbc".to_owned()]));
+}
+
 // Merge-safety anchor: the live /ps summary tracks the current process, not a restored background terminal.
 #[tokio::test]
 async fn ps_shows_recent_visible_rows_and_resets_them_on_process_reuse() {
